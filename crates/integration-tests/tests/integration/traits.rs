@@ -9,6 +9,94 @@ const SOURCE: &str = include_str!("../../fixtures/traits/annotations.smithy");
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.traits\n";
 
 #[test]
+fn groups_declared_conflicts_by_target_and_preserves_direction() {
+    let source = include_str!("../../fixtures/traits/conflicts.smithy");
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("conflicts", &doc)]);
+    assert!(report.model.is_none());
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            let DiagnosticKind::ConflictingTraits { target, pairs } = &finding.kind else {
+                panic!("{finding:?}")
+            };
+            assert_eq!(finding.severity(), Severity::Error);
+            (
+                target.as_str(),
+                pairs
+                    .iter()
+                    .map(|(left, right)| (left.as_str(), right.as_str()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            (
+                "example.traits#Get",
+                vec![
+                    ("smithy.api#idempotent", "smithy.api#readonly"),
+                    ("smithy.api#readonly", "smithy.api#idempotent")
+                ]
+            ),
+            (
+                "example.traits#Record$name",
+                vec![("smithy.api#recommended", "smithy.api#required")]
+            ),
+            (
+                "example.traits#Value",
+                vec![
+                    ("example.traits#first", "example.traits#second"),
+                    ("example.traits#first", "example.traits#third")
+                ]
+            ),
+        ]
+    );
+}
+
+#[test_case("@required", "@recommended"; "original required")]
+#[test_case("@recommended", "@required"; "original recommended")]
+fn conflicts_retain_cross_file_origins(original: &str, applied: &str) {
+    let a = format!("{HEADER}structure S {{ {original} x: String }}");
+    let b = format!("{HEADER}apply S$x {applied}");
+    let declaration = parse_document(&a).unwrap();
+    let application = parse_document(&b).unwrap();
+    let report = assemble_with_diagnostics(&[("a", &declaration), ("b", &application)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(finding.primary.source, "b");
+    assert_eq!(&b[finding.primary.span.clone()], applied);
+    assert_eq!(related.source, "a");
+    assert_eq!(&a[related.span.clone()], original);
+}
+
+#[test]
+fn detects_incompatibility_after_inheritance() {
+    let source = format!(
+        "{HEADER}@mixin @readonly operation Base {{}}\n@idempotent operation Update with [Base] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    assert!(
+        matches!(report.diagnostics.as_slice(), [finding] if matches!(&finding.kind, DiagnosticKind::ConflictingTraits {target, ..} if target == "example.traits#Update"))
+    );
+}
+
+#[test]
+fn rejects_conflicting_json_traits() {
+    let json = r#"{"smithy":"2","shapes":{"example#Invalid":{"type":"structure","traits":{"smithy.api#input":{},"smithy.api#output":{}}}}}"#;
+    let error = rusty_smithy_serialization::from_json_ast(json).unwrap_err();
+    assert!(
+        error.contains("conflicting traits on example#Invalid"),
+        "{error}"
+    );
+}
+
+#[test]
 fn attaches_documentation_before_explicit_traits() {
     let doc = parse_document(SOURCE).unwrap();
     assert!(doc.dangling_documentation.is_empty());

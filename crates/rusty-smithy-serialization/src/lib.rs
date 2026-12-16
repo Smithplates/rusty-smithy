@@ -213,9 +213,8 @@ fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_defaults()
         .and_then(|()| model.validate_indexes())
-        .map_err(|error| error.to_string())?;
-    model
-        .validate_trait_values()
+        .and_then(|()| model.validate_trait_values())
+        .and_then(|()| model.validate_trait_conflicts())
         .map_err(|error| error.to_string())?;
     model
         .metadata

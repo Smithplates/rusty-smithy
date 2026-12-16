@@ -73,3 +73,10 @@ For `@trait string note`, `@note(1) @mixin service Base {}` and
 value at the same position on both services. Rust reports the application
 once on `Base`. The [protocol index pass](../protocol-index) owns `idx`
 type and range diagnostics.
+
+## Declared conflicts
+
+`../assembly/Diagnostics.java conflicts.smithy` against the same pin reports
+`ERROR TraitConflict` at 13:16, 16:23 and 19:28. Java anchors the target.
+Rust reports one finding per target in absolute ID order, with sorted
+directed pairs and the later application linked to the earlier one.

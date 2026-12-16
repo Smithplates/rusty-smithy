@@ -10,6 +10,7 @@ use rusty_smithy_ast::{
 };
 
 mod aggregate;
+mod conflicts;
 mod defaults;
 mod diagnostic;
 mod entity;
@@ -377,7 +378,13 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     };
     resolver.model.inherit_shape_traits(&order, &mixins);
     applications.check_definitions(&resolver.model, emit)?;
-    let entities = resolve_shapes(files, bindings, &mut resolver, emit)?;
+    let mut invalid_io = std::collections::BTreeSet::new();
+    let entities = resolve_shapes(files, bindings, &mut resolver, &mut |diagnostic| {
+        if let DiagnosticKind::InvalidOperationTarget { target, .. } = &diagnostic.kind {
+            let _ = invalid_io.insert(target.clone());
+        }
+        emit(diagnostic)
+    })?;
     let mut model = resolver.model;
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
     model.check_enums(&resolver.ordered, &origins, emit)?;
@@ -386,6 +393,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     model.check_defaults(&resolver.ordered, &origins, emit)?;
     model.check_trait_values(&origins, emit)?;
     entities.check(&model, &declarations, emit)?;
+    model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }

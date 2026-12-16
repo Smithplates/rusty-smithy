@@ -185,6 +185,13 @@ pub enum DiagnosticKind {
     DuplicateIndex(String, u16),
     /// Inclusive range of skipped wire indexes.
     IndexGap(String, u16, u16),
+    /// Directed conflict declarations between effective traits on one target.
+    ConflictingTraits {
+        /// Shape or member receiving the conflicting traits.
+        target: String,
+        /// Sorted pairs of declaring trait and forbidden trait.
+        pairs: Vec<(String, String)>,
+    },
     /// Incompatible applications to the same target.
     TraitConflict {
         /// Shape or member that received both applications.
@@ -295,6 +302,13 @@ impl fmt::Display for DiagnosticKind {
             Self::DuplicateIndex(id, value) => write!(f, "duplicate idx {value} on {id}"),
             Self::IndexGap(id, first, last) => {
                 write!(f, "missing indexes {first} through {last} before {id}")
+            }
+            Self::ConflictingTraits { target, pairs } => {
+                write!(f, "conflicting traits on {target}")?;
+                for (left, right) in pairs {
+                    write!(f, "; {left} conflicts with {right}")?;
+                }
+                Ok(())
             }
             Self::TraitConflict { target, trait_id } => {
                 write!(f, "conflicting trait {trait_id} on {target}")
