@@ -158,6 +158,17 @@ pub enum DiagnosticKind {
     InvalidDefaultTarget(String),
     /// Default node incompatible with the target type.
     InvalidDefaultValue(String),
+    /// An effective trait node violates its definition.
+    InvalidTraitValue {
+        /// Shape or member receiving the trait.
+        target: String,
+        /// Absolute trait ID.
+        trait_id: String,
+        /// Node path and failed constraint.
+        reason: String,
+    },
+    /// Unrecognized structure field in a trait application.
+    UnknownTraitField(String, String, String),
     /// A blob default string is not standard Base64.
     InvalidBlobEncoding(String),
     /// A structure member must repeat its target's default or explicitly use null.
@@ -191,6 +202,7 @@ impl Diagnostic {
     pub fn severity(&self) -> Severity {
         match self.kind {
             DiagnosticKind::UnknownImport(_)
+            | DiagnosticKind::UnknownTraitField(..)
             | DiagnosticKind::DanglingDocumentation
             | DiagnosticKind::InvalidBlobEncoding(_) => Severity::Warning,
             DiagnosticKind::UnknownMetadataTarget(_)
@@ -203,6 +215,17 @@ impl Diagnostic {
 impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidTraitValue {
+                target,
+                trait_id,
+                reason,
+            } => write!(
+                f,
+                "invalid trait value for {trait_id} on {target}: {reason}"
+            ),
+            Self::UnknownTraitField(target, id, path) => {
+                write!(f, "unknown structure field {path} in {id} on {target}")
+            }
             Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
             Self::DuplicateShape(id) => write!(f, "duplicate shape ID {id}"),
             Self::ConflictingImports(id, previous) => {

@@ -19,6 +19,7 @@ mod metadata;
 mod mixins;
 mod operation;
 pub mod prelude;
+mod schema;
 mod shape_id;
 mod target;
 mod traits;
@@ -258,7 +259,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
 /// Findings follow declaration indexing, imports, mixin dependencies, traits, member
-/// targets, mixin expansion, enum values, aggregates, defaults, entities, then metadata.
+/// targets, mixin expansion, enum values, indexes, aggregates, defaults, trait values,
+/// entities, then metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -363,24 +365,26 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             emit,
         )?;
     }
-    let mut locations = traits::Locations::default();
+    let mut origins = traits::Origins::default();
     let mut resolver = target::Resolver {
         declarations: &declarations,
         model: Model {
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
-            traits: applications.finish(&mut locations, emit)?,
+            traits: applications.take_values(&mut origins),
         },
         ordered: Vec::new(),
     };
     resolver.model.inherit_shape_traits(&order, &mixins);
+    applications.check_definitions(&resolver.model, emit)?;
     let entities = resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
-    model.check_enums(&resolver.ordered, &locations.enum_values, emit)?;
-    model.check_indexes(&declarations, &locations.indexes, emit)?;
+    model.check_enums(&resolver.ordered, &origins, emit)?;
+    model.check_indexes(&declarations, &origins, emit)?;
     model.check_aggregates(&resolver.ordered, emit)?;
-    model.check_defaults(&resolver.ordered, &locations.defaults, emit)?;
+    model.check_defaults(&resolver.ordered, &origins, emit)?;
+    model.check_trait_values(&origins, emit)?;
     entities.check(&model, &declarations, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)

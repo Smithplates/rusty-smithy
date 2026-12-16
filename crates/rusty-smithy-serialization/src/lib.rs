@@ -215,6 +215,9 @@ fn validate_model(model: &Model) -> Result<(), String> {
         .and_then(|()| model.validate_indexes())
         .map_err(|error| error.to_string())?;
     model
+        .validate_trait_values()
+        .map_err(|error| error.to_string())?;
+    model
         .metadata
         .values()
         .try_for_each(|value| validate_value(value, 0))

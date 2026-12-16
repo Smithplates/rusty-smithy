@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
@@ -183,34 +184,58 @@ fn are_numbers_equal(left: &str, right: &str) -> bool {
     }
     let left = NumberParts::split(left);
     let right = NumberParts::split(right);
-    let digits = left.coefficient.trim_matches('0');
-    if left.is_decimal != right.is_decimal || digits != right.coefficient.trim_matches('0') {
-        return false;
-    }
-    digits.is_empty()
-        || (left.is_negative == right.is_negative
-            && is_exponent_difference_zero(
-                left.exponent,
-                right.exponent,
-                left.power_offset - right.power_offset,
-            ))
+    left.is_decimal == right.is_decimal && left.compare(&right).is_eq()
 }
 
-fn is_exponent_difference_zero(left: &str, right: &str, offset: i128) -> bool {
+pub(super) fn compare_numbers(left: &str, right: &str) -> Ordering {
+    NumberParts::split(left).compare(&NumberParts::split(right))
+}
+
+impl NumberParts<'_> {
+    fn compare(&self, other: &Self) -> Ordering {
+        let left = self.coefficient.trim_matches('0');
+        let right = other.coefficient.trim_matches('0');
+        let sign = |negative, zero| {
+            if zero {
+                0
+            } else if negative {
+                -1
+            } else {
+                1
+            }
+        };
+        let a = sign(self.is_negative, left.is_empty());
+        let b = sign(other.is_negative, right.is_empty());
+        if a != b || a == 0 {
+            return a.cmp(&b);
+        }
+        // Compare decimal point positions, then significant digits.
+        let offset =
+            self.power_offset + left.len() as i128 - other.power_offset - right.len() as i128;
+        let magnitude =
+            compare_powers(self.exponent, other.exponent, offset).then_with(|| left.cmp(right));
+        if self.is_negative {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
+    }
+}
+
+fn compare_powers(left: &str, right: &str, offset: i128) -> Ordering {
     // Compare powers digit by digit, without parsing or expanding the exponents.
     let width = left.len().max(right.len());
     let mut carry = offset;
+    let mut nonzero = false;
     for (left, right) in exponent_digits(left)
         .zip(exponent_digits(right))
         .take(width)
     {
         carry += left - right;
-        if carry % 10 != 0 {
-            return false;
-        }
-        carry /= 10;
+        nonzero |= carry % 10 != 0;
+        carry = carry.div_euclid(10);
     }
-    carry == 0
+    carry.cmp(&0).then(nonzero.cmp(&false))
 }
 
 fn exponent_digits(exponent: &str) -> impl Iterator<Item = i128> {

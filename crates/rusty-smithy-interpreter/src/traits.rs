@@ -11,8 +11,58 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct Applications {
-    values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
+    values: BTreeMap<String, BTreeMap<String, (Value, Origin)>>,
     pending: Vec<(String, SourceRange)>,
+    next_order: usize,
+}
+
+pub(super) type Origins = BTreeMap<String, BTreeMap<String, Origin>>;
+
+pub(super) struct Origin {
+    pub first: SourceRange,
+    pub order: usize,
+    // Starting element of each subsequent array application.
+    appended: Vec<(usize, SourceRange)>,
+}
+
+impl Origin {
+    fn new(first: SourceRange, next_order: &mut usize) -> Self {
+        let order = *next_order;
+        *next_order += 1;
+        Self {
+            first,
+            order,
+            appended: Vec::new(),
+        }
+    }
+
+    fn merge(
+        &mut self,
+        previous: &mut Value,
+        value: Value,
+        location: SourceRange,
+    ) -> Result<(), SourceRange> {
+        let start = match previous {
+            Value::Array(items) => Some(items.len()),
+            _ => None,
+        };
+        if !previous.merge(value) {
+            return Err(location);
+        }
+        if let Some(start) = start {
+            self.appended.push((start, location));
+        }
+        Ok(())
+    }
+
+    pub(super) fn location(&self, index: Option<usize>) -> &SourceRange {
+        let end = self
+            .appended
+            .partition_point(|(start, _)| Some(*start) <= index);
+        end.checked_sub(1)
+            .and_then(|i| self.appended.get(i))
+            .map_or(&self.first, |(_, location)| location)
+    }
 }
 
 struct File<'a> {
@@ -35,11 +85,8 @@ fn index_trait(index: &SpannedText) -> Trait {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Locations {
-    pub defaults: BTreeMap<String, SourceRange>,
-    pub enum_values: BTreeMap<String, SourceRange>,
-    pub indexes: BTreeMap<String, SourceRange>,
+pub(super) fn location(origins: &Origins, target: &str, id: &str) -> Option<SourceRange> {
+    Some(origins.get(target)?.get(id)?.first.clone())
 }
 
 impl Applications {
@@ -65,17 +112,19 @@ impl Applications {
             |id: String, value: Value, location: SourceRange, emit: &mut Emit<'_, E>| {
                 match values.entry(id) {
                     Entry::Vacant(entry) => {
-                        let _ = entry.insert((value, location));
+                        let origin = Origin::new(location, &mut self.next_order);
+                        let _ = entry.insert((value, origin));
                     }
                     Entry::Occupied(mut entry) => {
-                        if !entry.get_mut().0.merge(value) {
+                        let (previous, origin) = entry.get_mut();
+                        if let Err(location) = origin.merge(previous, value, location) {
                             emit(Diagnostic {
                                 kind: Kind::TraitConflict {
                                     target: target.to_owned(),
                                     trait_id: entry.key().clone(),
                                 },
                                 primary: location,
-                                related: Some(entry.get().1.clone()),
+                                related: Some(entry.get().1.first.clone()),
                             })?;
                         }
                     }
@@ -238,14 +287,15 @@ impl Applications {
         Ok(())
     }
 
-    pub(super) fn finish<E>(
+    // A trait definition can inherit the trait marker from a mixin.
+    pub(super) fn check_definitions<E>(
         self,
-        locations: &mut Locations,
+        model: &crate::Model,
         emit: &mut Emit<'_, E>,
-    ) -> Result<BTreeMap<String, Traits>, E> {
+    ) -> Result<(), E> {
         for (id, primary) in self.pending {
-            if !self
-                .values
+            if !model
+                .traits
                 .get(&id)
                 .is_some_and(|values| values.contains_key("smithy.api#trait"))
             {
@@ -256,28 +306,26 @@ impl Applications {
                 })?;
             }
         }
-        Ok(self
-            .values
+        Ok(())
+    }
+
+    pub(super) fn take_values(&mut self, origins: &mut Origins) -> BTreeMap<String, Traits> {
+        std::mem::take(&mut self.values)
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
-                for (id, (_, location)) in &values {
-                    let table = match id.as_str() {
-                        crate::defaults::ID => &mut locations.defaults,
-                        ENUM_VALUE => &mut locations.enum_values,
-                        crate::indexes::IDX | crate::indexes::INDEXED => &mut locations.indexes,
-                        _ => continue,
-                    };
-                    drop(table.insert(target.clone(), location.clone()));
-                }
+                let locations = origins.entry(target.clone()).or_default();
                 (
                     target,
                     values
                         .into_iter()
-                        .map(|(id, (value, _))| (id, value))
+                        .map(|(id, (value, origin))| {
+                            drop(locations.insert(id.clone(), origin));
+                            (id, value)
+                        })
                         .collect(),
                 )
             })
-            .collect())
+            .collect()
     }
 }

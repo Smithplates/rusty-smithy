@@ -1,6 +1,6 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedMember,
@@ -22,11 +22,16 @@ impl Model {
     pub(super) fn check_indexes<E>(
         &self,
         declarations: &Declarations<'_>,
-        locations: &BTreeMap<String, SourceRange>,
+        origins: &crate::traits::Origins,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_index_errors(&mut |id, kind| {
-            let primary = locations.get(id).cloned().unwrap_or_else(|| {
+            let marker = if matches!(kind, Kind::IndexedTarget(_)) {
+                INDEXED
+            } else {
+                IDX
+            };
+            let primary = crate::traits::location(origins, id, marker).unwrap_or_else(|| {
                 let (root, name) = id.split_once('$').unwrap_or((id, ""));
                 let declaration = &declarations[root];
                 let shape = declaration.shape;

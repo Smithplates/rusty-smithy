@@ -31,7 +31,7 @@ impl Model {
     pub(super) fn check_enums<E>(
         &self,
         ordered: &[(String, &str, Origin<'_>)],
-        locations: &BTreeMap<String, SourceRange>,
+        origins: &crate::traits::Origins,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         for (root, source, origin) in ordered {
@@ -47,12 +47,13 @@ impl Model {
                     .traits
                     .get(&id)
                     .and_then(|traits| traits.get(ENUM_VALUE));
-                let primary = locations.get(&id).cloned().unwrap_or_else(|| {
-                    let span = origin
-                        .local_member(&self.shapes[root], i)
-                        .map_or(&shape.name.span, |m| &m.name.span);
-                    SourceRange::new(source, span)
-                });
+                let primary =
+                    crate::traits::location(origins, &id, ENUM_VALUE).unwrap_or_else(|| {
+                        let span = origin
+                            .local_member(&self.shapes[root], i)
+                            .map_or(&shape.name.span, |m| &m.name.span);
+                        SourceRange::new(source, span)
+                    });
                 if let Err((kind, related)) = values.check(&id, value, primary.clone()) {
                     emit(Diagnostic {
                         kind,

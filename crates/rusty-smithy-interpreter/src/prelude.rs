@@ -28,7 +28,7 @@ pub struct Member {
     pub traits: &'static str,
 }
 
-static SHAPES: &[Shape] = include!("../prelude/catalog.in");
+pub(super) static SHAPES: &[Shape] = include!("../prelude/catalog.in");
 
 /// Look up an absolute root ID without applying visibility rules.
 #[must_use]

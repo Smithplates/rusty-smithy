@@ -215,7 +215,6 @@ fn rejects_invalid_applications(body: &str, expected: &str, kind: DiagnosticKind
 }
 
 #[test_case("tags", "[]"; "list")]
-#[test_case("externalDocumentation", "{}"; "map")]
 #[test_case("notes", "[]"; "custom list")]
 #[test_case("attrs", "{}"; "custom map")]
 #[test_case("note", "{}"; "structure")]

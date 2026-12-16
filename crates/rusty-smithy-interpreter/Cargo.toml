@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 chrono = { version = "0.4.45", default-features = false }
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+serde_json = "1"
 
 [lints]
 workspace = true
