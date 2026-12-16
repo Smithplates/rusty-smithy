@@ -82,10 +82,7 @@ pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
 }
 
 /// `None` for non-catalog roots; otherwise whether the public ID exists.
-pub(super) fn public_id_status(id: &str) -> Option<bool> {
-    let (root, member) = id
-        .split_once('$')
-        .map_or((id, None), |(root, member)| (root, Some(member)));
+pub(super) fn public_id_status(root: &str, member: Option<&str>) -> Option<bool> {
     lookup(root).map(|shape| {
         shape.is_public
             && member.is_none_or(|member| {

@@ -117,17 +117,20 @@ fn resolve_node<E>(
 }
 
 fn has_shape_id(shapes: &BTreeMap<String, ResolvedShape>, id: &str) -> bool {
-    if let Some(exists) = prelude::public_id_status(id) {
+    let (root, member) = id
+        .split_once('$')
+        .map_or((id, None), |(root, member)| (root, Some(member)));
+    if let Some(exists) = prelude::public_id_status(root, member) {
         return exists;
     }
-    if let Some((root, member)) = id.split_once('$') {
+    if let Some(member) = member {
         return matches!(
             shapes.get(root),
             Some(ResolvedShape::Structure(members))
                 if members.iter().any(|candidate| candidate.name == member)
         );
     }
-    shapes.contains_key(id)
+    shapes.contains_key(root)
 }
 
 fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
