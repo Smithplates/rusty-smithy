@@ -9,6 +9,7 @@ mod indexes;
 mod lexical;
 mod metadata;
 mod nodes;
+mod operations;
 mod prelude;
 mod resolution;
 mod shapes;

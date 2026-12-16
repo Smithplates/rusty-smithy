@@ -9,10 +9,12 @@ use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{DiagnosticKind, Model, assemble, assemble_with_diagnostics};
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use test_case::test_case;
 
 const FIXTURES: &str = "fixtures/assembly";
 const EXPECTED: &str = include_str!("../../fixtures/assembly/expected/model.json");
 const TRAITS: &str = include_str!("../../fixtures/assembly/traits/model.json");
+const OPERATIONS: &str = include_str!("../../fixtures/operations/model.json");
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
@@ -170,6 +172,23 @@ fn rejects_java_header_on_rust_output() {
     let source = &mut output.idl[0].1;
     *source = source.replacen(RUST_HEADER, JAVA_HEADER, 1);
     output.verify(EXPECTED);
+}
+
+#[test_case(["api.smithy", "types.smithy"]; "operations before definitions")]
+#[test_case(["types.smithy", "api.smithy"]; "definitions before operations")]
+fn operations_match_java(names: [&str; 2]) {
+    let files = names.map(|name| {
+        (
+            name.to_owned(),
+            fs::read_to_string(format!("fixtures/operations/{name}")).unwrap(),
+        )
+    });
+    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(OPERATIONS);
+}
+
+#[test]
+fn reloads_java_operations() {
+    Output::read(Path::new("fixtures/operations")).verify(OPERATIONS);
 }
 
 #[test]

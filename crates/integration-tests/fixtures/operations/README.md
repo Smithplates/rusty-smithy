@@ -1,0 +1,36 @@
+# Smithy 2.0 operations
+
+Generated `model.json` and `idl/` with [Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L1213-L1310).
+From this directory, use the compiled pin and model resources on `CP`:
+
+```sh
+java -cp "$CP" ../assembly/Interchange.java first api.smithy types.smithy
+java -cp "$CP" ../assembly/Interchange.java second types.smithy api.smithy
+cmp first/model.json second/model.json
+```
+
+Both orders produced identical JSON. `Read` uses custom suffixes and an
+imported member target. The other file applies `@required` to a generated
+member and uses default suffixes for `Write`. Named I/O has no implicit
+traits. `Empty` has two Unit targets. Java sorts and deduplicates error IDs;
+Rust preserves source order in syntax and sorts the resolved set on output.
+
+The offline tests compare compact JSON byte for byte and reload both writers'
+IDL. Java emits 2.1 headers and can inline default-named I/O. The fixture
+loader changes only the header to 2.0. Rust emits explicit named references.
+
+Additional probes used `$version: "2.0"` and `namespace example.weather` on
+separate lines, then the indicated body:
+
+| Body | Java result | Rust |
+| --- | --- | --- |
+| `operation O { input: Unit input: Unit }` | Duplicate property at 3:27 | Second `input` |
+| `operation O { input := String }` | Expected `{` at 3:24 | Same token |
+| `operation O {input: String }` | `Target` error at operation | Invalid target at `String` |
+| `operation O {errors: [E] }` then `structure E {}` | `Target` error: missing `@error` | Invalid target at `E` |
+| `operation O { output := {} }` then `string OOutput` | Conflicting definitions | Duplicate ID with both locations |
+| `operation O {input := {} }` then `structure OInput {}` | Equivalent duplicate accepted | Strict duplicate policy until model reconciliation |
+| `operation O {input: String}` | Expected whitespace before `}` | [OperationBody](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-OperationBody) permits optional whitespace; assembly rejects the scalar |
+
+Rust checks dedicated I/O reuse and direction, but does not emit Java's
+advisory operation naming warnings.

@@ -76,8 +76,19 @@ pub enum DiagnosticKind {
     ImportCollision(String, String),
     /// Import naming an undefined shape.
     UnknownImport(String),
-    /// Member targeting an undefined shape.
+    /// Relationship targeting an undefined shape.
     UnknownTarget(String),
+    /// Member targeting an operation or dedicated input/output.
+    InvalidMemberTarget(String),
+    /// An operation property targets an ineligible shape.
+    InvalidOperationTarget {
+        /// Property keyword.
+        property: &'static str,
+        /// Resolved target ID.
+        target: String,
+    },
+    /// Multiple operations share a dedicated input or output.
+    ReusedOperationIo(String),
     /// Member targeting a trait definition rather than a data shape.
     TraitTarget(String),
     /// A list or map lacks a required member.
@@ -149,6 +160,16 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
+            Self::InvalidMemberTarget(id) => write!(
+                f,
+                "operation or dedicated input/output {id} cannot be a member target"
+            ),
+            Self::InvalidOperationTarget { property, target } => {
+                write!(f, "invalid operation {property} target {target}")
+            }
+            Self::ReusedOperationIo(id) => {
+                write!(f, "dedicated operation input/output {id} cannot be shared")
+            }
             Self::TraitTarget(id) => write!(f, "trait definition {id} cannot be a member target"),
             Self::MissingMember(id) => write!(f, "missing member {id}"),
             Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),

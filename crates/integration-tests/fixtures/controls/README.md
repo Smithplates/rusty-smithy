@@ -19,7 +19,7 @@ second key.
 In separate Java probes, `operation Read { input := {}, output := {} }`
 after the fixture headers and namespace generated `ReadRequest` and
 `ReadResponse` with overrides, `ReadInput` and `ReadOutput` without.
-Rust tests the suffixes directly until inline operations are supported.
+The [operation fixtures](../operations) exercise both forms through assembly.
 
 Deliberate differences:
 

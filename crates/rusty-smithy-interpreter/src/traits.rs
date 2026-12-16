@@ -172,28 +172,42 @@ impl Applications {
         for statement in &document.statements {
             match &statement.kind {
                 StatementKind::Shape(shape) => {
-                    let id = format!("{namespace}#{}", shape.name.value);
-                    self.attach(
-                        &file,
-                        &id,
-                        shape.annotations.documentation.as_ref(),
-                        &shape.annotations.traits,
-                        None,
-                        emit,
-                    )?;
-                    for member in shape.kind.members() {
-                        if member.annotations.first_span().is_some()
-                            || member.index.is_some()
-                            || matches!(member.target, Target::EnumValue(Some(_)))
-                        {
-                            self.attach(
-                                &file,
-                                &format!("{id}${}", member.name.value),
-                                member.annotations.documentation.as_ref(),
-                                &member.annotations.traits,
-                                Some(member),
-                                emit,
-                            )?;
+                    for (shape, marker) in crate::operation::definitions(shape) {
+                        let id = format!("{namespace}#{}", shape.name.value);
+                        self.attach(
+                            &file,
+                            &id,
+                            shape.annotations.documentation.as_ref(),
+                            &shape.annotations.traits,
+                            None,
+                            emit,
+                        )?;
+                        if let Some(marker) = marker {
+                            let span = shape.name.span.clone();
+                            let annotation = Trait {
+                                id: SpannedText {
+                                    value: marker.into(),
+                                    span: span.clone(),
+                                },
+                                span,
+                                value: None,
+                            };
+                            self.attach(&file, &id, None, &[annotation], None, emit)?;
+                        }
+                        for member in shape.kind.members() {
+                            if member.annotations.first_span().is_some()
+                                || member.index.is_some()
+                                || matches!(member.target, Target::EnumValue(Some(_)))
+                            {
+                                self.attach(
+                                    &file,
+                                    &format!("{id}${}", member.name.value),
+                                    member.annotations.documentation.as_ref(),
+                                    &member.annotations.traits,
+                                    Some(member),
+                                    emit,
+                                )?;
+                            }
                         }
                     }
                 }

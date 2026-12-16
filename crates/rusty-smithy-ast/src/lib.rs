@@ -186,6 +186,8 @@ pub struct Shape {
 /// Shape forms supported by the Smithy 2.0 subset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
+    /// Operation properties in source order, without implicit defaults.
+    Operation(Vec<OperationProperty>),
     /// A scalar declaration.
     Simple(SimpleType),
     /// A structure with explicit member targets.
@@ -228,11 +230,11 @@ pub enum ShapeKind {
 }
 
 impl ShapeKind {
-    /// Explicit members in declaration order, empty for simple shapes.
+    /// Explicit members in declaration order, empty for simple shapes and operations.
     #[must_use]
     pub fn members(&self) -> &[Member] {
         match self {
-            Self::Simple(_) => &[],
+            Self::Simple(_) | Self::Operation(_) => &[],
             Self::Structure { members, .. }
             | Self::Enum { members, .. }
             | Self::List { members, .. }
@@ -246,6 +248,7 @@ impl ShapeKind {
     pub const fn keyword(&self) -> &'static str {
         match self {
             Self::Simple(kind) => kind.keyword(),
+            Self::Operation(_) => "operation",
             Self::Enum { kind, .. } => kind.keyword(),
             Self::Structure { .. } => "structure",
             Self::List { .. } => "list",
@@ -283,6 +286,36 @@ impl EnumKind {
             _ => None,
         }
     }
+}
+
+/// An operation relationship, including its keyword and value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationProperty {
+    /// From the keyword through the last token of the value.
+    pub span: Range<usize>,
+    /// Explicit relationship syntax.
+    pub kind: OperationPropertyKind,
+}
+
+/// The three supported operation properties.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationPropertyKind {
+    /// Request structure.
+    Input(OperationIo),
+    /// Response structure.
+    Output(OperationIo),
+    /// Error references in source order.
+    Errors(Vec<SpannedText>),
+}
+
+/// Explicit input or output syntax.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationIo {
+    /// Unresolved root ID following `:`.
+    Named(SpannedText),
+    /// Structure following `:=`. Its file-local generated name spans the
+    /// property keyword. Only written annotations appear here.
+    Inline(Box<Shape>),
 }
 
 /// Maximum number of enclosing containers supported by the IDL and JSON readers.

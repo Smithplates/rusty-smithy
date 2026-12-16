@@ -1,4 +1,5 @@
 mod node;
+mod operation;
 mod tagged;
 mod traits;
 
@@ -36,7 +37,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional controls and namespace
-/// statements, metadata, imports, scalar shapes, enums and named aggregates with explicit targets.
+/// statements, metadata, imports, scalar shapes, enums, named aggregates and operations.
 /// Imports, annotations, apply statements and member targets remain unresolved.
 ///
 /// # Errors
@@ -81,6 +82,11 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             parser.finish_statement(&mut statements)?;
         }
     }
+    let mut document = Document {
+        effective_version: parser.effective_version,
+        statements,
+        dangling_documentation: Vec::new(),
+    };
     while parser.current.kind != Kind::Eof {
         let statement = if parser.text() == "apply" {
             if !has_namespace {
@@ -88,18 +94,16 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             }
             parser.parse_apply()?
         } else {
-            let annotations = parser
-                .parse_annotations(|comment| statements.push(documentation_statement(comment)))?;
-            parser.parse_shape(has_namespace, annotations)?
+            let annotations = parser.parse_annotations(|comment| {
+                document.statements.push(documentation_statement(comment));
+            })?;
+            parser.parse_shape(has_namespace, annotations, &document)?
         };
-        statements.push(statement);
-        parser.finish_statement(&mut statements)?;
+        document.statements.push(statement);
+        parser.finish_statement(&mut document.statements)?;
     }
-    Ok(Document {
-        effective_version: parser.effective_version,
-        statements,
-        dangling_documentation: parser.dangling_documentation,
-    })
+    document.dangling_documentation = parser.dangling_documentation;
+    Ok(document)
 }
 
 fn documentation_statement(comment: SpannedText) -> Statement {
@@ -242,6 +246,7 @@ impl Parser<'_> {
         &mut self,
         has_namespace: bool,
         annotations: Annotations,
+        document: &Document,
     ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
             "apply" => return Err(self.error("cannot annotate an apply statement")),
@@ -250,7 +255,7 @@ impl Parser<'_> {
             "metadata" => return Err(self.error("expected metadata before namespace")),
             "use" if has_namespace => return Err(self.error("expected use before shapes")),
             "use" => return Err(self.error("expected namespace before use")),
-            "structure" | "list" | "map" | "union" | "enum" | "intEnum" => None,
+            "structure" | "list" | "map" | "union" | "enum" | "intEnum" | "operation" => None,
             keyword => Some(
                 SimpleType::from_keyword(keyword)
                     .ok_or_else(|| self.error("expected supported shape type"))?,
@@ -268,6 +273,8 @@ impl Parser<'_> {
         let name_span = self.expect(Kind::Identifier, "expected shape name")?;
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), name_span.end)
+        } else if &self.source[keyword.clone()] == "operation" {
+            self.parse_operation(&self.source[name_span.clone()], document)?
         } else {
             self.parse_member_shape(&self.source[keyword])?
         };
