@@ -60,8 +60,9 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
-    /// Concatenate arrays or retain equal values. Leave conflicts unchanged.
-    pub(super) fn merge(&mut self, other: Self) -> bool {
+    /// Concatenate arrays or retain equal values. Return `false` on conflict
+    /// and leave the original value unchanged.
+    pub fn merge(&mut self, other: Self) -> bool {
         match (self, other) {
             (Self::Array(previous), Self::Array(values)) => {
                 previous.extend(values);

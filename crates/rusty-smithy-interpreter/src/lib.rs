@@ -114,11 +114,21 @@ impl Model {
     #[must_use]
     pub fn is_trait(&self, id: &str) -> bool {
         prelude::lookup(id).is_some_and(|shape| shape.is_public && shape.is_trait)
-            || self.shapes.contains_key(id)
-                && self
-                    .traits
-                    .get(id)
-                    .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+            || self.shapes.contains_key(id) && self.has_trait_definition(id)
+    }
+
+    fn has_trait_definition(&self, id: &str) -> bool {
+        self.traits
+            .get(id)
+            .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+    }
+
+    /// Whether the effective traits mark this shape as a mixin.
+    #[must_use]
+    pub fn is_mixin(&self, id: &str) -> bool {
+        self.traits
+            .get(id)
+            .is_some_and(|traits| traits.contains_key(mixins::MIXIN))
     }
 
     /// Visit metadata by key, then user shapes by absolute ID.
@@ -140,15 +150,22 @@ impl Model {
             } else if let Some(entity) = shape.entity() {
                 visitor.visit_entity(id, entity)?;
             } else {
-                let members = MemberIter {
-                    id,
-                    members: shape.members().iter(),
-                    traits: &self.traits,
-                };
-                visitor.visit_aggregate(id, shape.keyword(), members)?;
+                visitor.visit_aggregate(id, shape.keyword(), self.member_iter(id, shape))?;
             }
         }
         Ok(())
+    }
+
+    fn member_iter<'model>(
+        &'model self,
+        id: &'model str,
+        shape: &'model ResolvedShape,
+    ) -> MemberIter<'model> {
+        MemberIter {
+            id,
+            members: shape.members().iter(),
+            traits: &self.traits,
+        }
     }
 }
 
@@ -369,11 +386,12 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         model: Model {
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
-            traits: applications.finish(&mut defaults, &mut enum_values, emit)?,
+            traits: applications.finish(&mut defaults, &mut enum_values),
         },
         ordered: Vec::new(),
     };
     resolver.model.inherit_shape_traits(&order, &mixins);
+    applications.check_definitions(&resolver.model, emit)?;
     let entities = resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;

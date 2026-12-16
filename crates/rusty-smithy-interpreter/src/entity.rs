@@ -4,7 +4,7 @@ use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, operation, prelude,
+    SourceRange, UNIT, mixins::is_private_from, operation, prelude,
 };
 
 mod closure;
@@ -263,11 +263,10 @@ impl Model {
         if shape.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
         }
-        if ShapeId::split(owner).namespace() != ShapeId::split(target).namespace()
-            && self
-                .traits
-                .get(target)
-                .is_some_and(|traits| traits.contains_key("smithy.api#private"))
+        if self
+            .traits
+            .get(target)
+            .is_some_and(|traits| is_private_from(traits, target, owner))
         {
             return Err(DiagnosticKind::PrivateTarget(target.into()));
         }
