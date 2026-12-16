@@ -56,6 +56,8 @@ fn preserves_order_spans_and_inline_syntax() {
 #[test_case("errors: [] errors: []", "errors", "duplicate operation property"; "duplicate errors")]
 #[test_case("error: []", "error", "unknown operation property"; "unknown property")]
 #[test_case("input := String", "String", "expected opening brace"; "inline scalar")]
+#[test_case("input := { 1. code: String }", "1", "member indexes require Smithy 2.1"; "inline index gate")]
+#[test_case(r#"output := { @pattern(#re "abc") code: String }"#, "#", "tagged string literals require Smithy 2.1"; "inline tag gate")]
 #[test_case("output : = {}", "=", "expected operation target"; "split walrus")]
 #[test_case("errors := {}", "=", "expected [ before operation errors"; "inline errors")]
 #[test_case("errors: [A$b]", "$", "expected a root shape ID"; "member error")]
@@ -71,6 +73,9 @@ fn rejects_property(body: &str, token: &str, message: &str) {
 }
 
 #[test_case("input: String", "", "input", "String"; "scalar input")]
+#[test_case("input: Values", "list Values { member: String }", "input", "Values"; "list input")]
+#[test_case("output: Choice", "enum Choice { A }", "output", "Choice"; "enum output")]
+#[test_case("errors: [Failure]", "union Failure { reason: String }", "errors", "Failure"; "union error")]
 #[test_case("output: O", "", "output", "O"; "operation output")]
 #[test_case("errors: [E]", "structure E {}", "errors", "E"; "missing error marker")]
 #[test_case("errors: [Unit]", "", "errors", "Unit"; "unit error")]
@@ -90,6 +95,19 @@ fn invalid_relationship(body: &str, extra: &str, role: &str, token: &str) {
         matches!(&finding.kind, DiagnosticKind::InvalidOperationTarget {property, ..} if *property == role)
     );
     assert_eq!(&source[finding.primary.span.clone()], token);
+}
+
+#[test_case("input"; "request")]
+#[test_case("output"; "response")]
+fn validates_generated_structure_members(role: &str) {
+    let source = format!("{HEADER}operation O {{ {role} := {{ bad: Unit }} }}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(matches!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::UnitTarget(_)
+    ));
+    assert_eq!(&source[report.diagnostics[0].primary.span.clone()], "Unit");
 }
 
 #[test_case("operation O {}", "smithy.api#Unit"; "omitted bypasses shadow")]

@@ -1,6 +1,8 @@
 //! Member index assembly before the public 2.1 version gate opens.
 
-use rusty_smithy_ast::{Document, ShapeKind, SpannedText, StatementKind};
+use rusty_smithy_ast::{
+    Document, OperationIo, OperationPropertyKind as Property, ShapeKind, SpannedText, StatementKind,
+};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, assemble, assemble_with_diagnostics,
 };
@@ -32,7 +34,15 @@ fn indexed(source: &str, digits: &str) -> Document {
     let StatementKind::Shape(shape) = &mut document.statements.last_mut().unwrap().kind else {
         panic!("expected shape")
     };
-    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+    let kind = match &mut shape.kind {
+        ShapeKind::Operation(properties) => match &mut properties[0].kind {
+            Property::Input(OperationIo::Inline(shape))
+            | Property::Output(OperationIo::Inline(shape)) => &mut shape.kind,
+            _ => panic!("expected inline structure"),
+        },
+        kind => kind,
+    };
+    let ShapeKind::Structure { members, .. } = kind else {
         panic!("expected structure")
     };
     members[0].index = Some(SpannedText {
@@ -40,6 +50,26 @@ fn indexed(source: &str, digits: &str) -> Document {
         span: start..start + digits.len(),
     });
     document
+}
+
+#[test_case("input", "ReadInput"; "generated request")]
+#[test_case("output", "ReadOutput"; "generated response")]
+fn lowers_inline_index(role: &str, name: &str) {
+    let source = format!(
+        "$version: \"2.1\"\nnamespace example\noperation Read {{ {role} := {{ 1. code: String }} }}"
+    );
+    let doc = indexed(&source, "1");
+    let idx = parse_document(IDX).unwrap();
+    let model = assemble(&[("idx", &idx), ("api", &doc)]).unwrap();
+    assert_eq!(
+        model.traits[&format!("example#{name}$code")]["smithy.protocols#idx"],
+        MetadataValue::Number("1".into())
+    );
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&json).unwrap(),
+        model
+    );
 }
 
 #[test]

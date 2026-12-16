@@ -4,9 +4,11 @@ namespace example.api
 
 use example.types#BadRequest
 use example.types#Failure
+use example.types#Filters
 use example.types#Message
 use example.types#NamedInput
 use example.types#NamedOutput
+use example.types#Results
 
 operation Empty {
     input: Unit
@@ -34,6 +36,7 @@ operation Read {
 structure ReadRequest {
     @required
     query: Message
+    filters: Filters
     limit: Integer
 }
 
@@ -41,4 +44,5 @@ structure ReadRequest {
 structure ReadResponse {
     @required
     result: Message
+    matches: Results
 }

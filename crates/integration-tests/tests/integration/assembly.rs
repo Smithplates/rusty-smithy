@@ -286,6 +286,8 @@ fn live_interchange() {
     Output::read(&work.join("traits")).verify(TRAITS);
     let annotated = Output::from_model(&from_json_ast(TRAITS).unwrap());
     Output::read(&java(&work.join("annotated"), &annotated.idl)).verify(TRAITS);
+    let operations = Output::from_model(&from_json_ast(OPERATIONS).unwrap());
+    Output::read(&java(&work.join("operations"), &operations.idl)).verify(OPERATIONS);
     let collision = colliding_namespace();
     let loaded = java(&work.join("collision"), &collision.idl);
     assert_eq!(Output::read(&loaded).json, collision.json);

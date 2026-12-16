@@ -6,6 +6,8 @@ namespace example.api
 use example.types#Failure
 use example.types#Message
 use example.types#NamedInput
+use example.types#Filters
+use example.types#Results
 
 operation Empty {}
 
@@ -17,9 +19,13 @@ operation Read {
         @sensitive {
             @required
             query: Message
+            filters: Filters
             limit: Integer
         }
-    output := { result: Message }
+    output := {
+        result: Message
+        matches: Results
+    }
 }
 
 operation Named {

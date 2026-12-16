@@ -10,7 +10,7 @@ cmp first/model.json second/model.json
 ```
 
 Both orders produced identical JSON. `Read` uses custom suffixes and an
-imported member target. The other file applies `@required` to a generated
+imported enum-keyed map and list of unions. The other file applies `@required` to a generated
 member and uses default suffixes for `Write`. Named I/O has no implicit
 traits. `Empty` has two Unit targets. Java sorts and deduplicates error IDs;
 Rust preserves source order in syntax and sorts the resolved set on output.
