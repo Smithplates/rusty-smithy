@@ -19,12 +19,12 @@ second key.
 In separate Java probes, `operation Read { input := {}, output := {} }`
 after the fixture headers and namespace generated `ReadRequest` and
 `ReadResponse` with overrides, `ReadInput` and `ReadOutput` without.
+Bare suffixes `String` and `Blob` generated `ReadString` and `ReadBlob`.
+Rust uses the same suffix text while retaining the shape ID nodes.
 Rust tests the suffixes directly until inline operations are supported.
 
 Deliberate differences:
 
-- Java accepts `$operationInputSuffix: String` and generates `ReadString`.
-  Rust distinguishes shape IDs from literal strings and rejects this value.
 - Java warns on unknown controls and reports `DANGER` for `Missing` in
   `$unknown: [Missing]`. Rust follows the [control rule](https://smithy.io/2.0/spec/idl.html#control-section):
   parse the node but ignore its contents during assembly.

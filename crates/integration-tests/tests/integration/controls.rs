@@ -86,7 +86,24 @@ fn rejects_numeric_suffix_at_java_2_0_location() {
     assert_eq!(error.message, "expected string for operation suffix");
 }
 
-#[test_case("$operationInputSuffix: String", "String"; "bare shape id")]
+#[test]
+fn reads_bare_suffixes_without_changing_shape_id_nodes() {
+    let source = "$version: \"2.0\"\n$operationInputSuffix: String\n$operationOutputSuffix: Blob";
+    let doc = parse_document(source).unwrap();
+    assert_eq!(doc.operation_input_suffix(), "String");
+    assert_eq!(doc.operation_output_suffix(), "Blob");
+    let [_, input, output] = doc.statements.as_slice() else {
+        panic!("expected version and both suffix controls");
+    };
+    for (control, suffix) in [(input, "String"), (output, "Blob")] {
+        let StatementKind::Control { value, .. } = &control.kind else {
+            panic!("expected suffix control");
+        };
+        assert_eq!(value.kind, NodeKind::ShapeId(suffix.into()));
+        assert_eq!(&source[value.span.clone()], suffix);
+    }
+}
+
 #[test_case("$operationInputSuffix: [1]", "[1]"; "array")]
 #[test_case("$operationOutputSuffix: null", "null"; "null")]
 #[test_case("$operationOutputSuffix: false", "false"; "boolean")]
@@ -141,6 +158,17 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
     assert_eq!(other.operation_output_suffix(), "Response");
     let error = parse_document(&format!("{source}\nmetadata a = #hex \"01\"")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
+}
+
+#[test_case("#", "expected node value"; "bare hash")]
+#[test_case("# hex \"01\"", "expected node value"; "separated tag identifier")]
+#[test_case("#1 \"01\"", "expected node value"; "adjacent number")]
+#[test_case("#hex \"01\"", "tagged string literals require Smithy 2.1"; "adjacent tag identifier")]
+fn distinguishes_tagged_string_prefixes(value: &str, message: &str) {
+    let prefix = "$version: \"2.0\"\nmetadata a = ";
+    let error = parse_document(&format!("{prefix}{value}")).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(error.span, prefix.len()..prefix.len() + 1);
 }
 
 #[test_case("2.1"; "gated minor")]

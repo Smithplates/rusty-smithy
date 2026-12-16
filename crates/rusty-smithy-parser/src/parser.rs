@@ -5,8 +5,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Member, NodeKind, Shape, ShapeKind, SimpleType, SpannedText, Statement,
-    StatementKind, Target, Version,
+    Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind, Target,
+    Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
@@ -318,7 +318,7 @@ impl Parser<'_> {
                 if matches!(
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
-                ) && !matches!(value.kind, NodeKind::String(_))
+                ) && value.string_value().is_none()
                 {
                     return Err(ParseError {
                         span: value.span,

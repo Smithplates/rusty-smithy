@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{Kind, ParseError, Parser};
+use super::{Kind, ParseError, Parser, next_token};
 use crate::literal::decode_string;
 
 impl Parser<'_> {
@@ -73,7 +73,10 @@ impl Parser<'_> {
                 NodeKind::Number(value)
             }
             Kind::Identifier => self.parse_node_identifier()?,
-            Kind::Hash if !self.supports_2_1_syntax() => {
+            Kind::Hash
+                if !self.supports_2_1_syntax()
+                    && next_token(self.source, self.current.span.end).kind == Kind::Identifier =>
+            {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
             _ => return Err(self.error("expected node value")),
