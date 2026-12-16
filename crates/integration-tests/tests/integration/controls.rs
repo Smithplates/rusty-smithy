@@ -152,10 +152,12 @@ fn rejects_unsupported_versions_after_other_controls(version: &str) {
     assert_eq!(&source[error.span], format!("\"{version}\""));
 }
 
-#[test_case("1. name: String", "member indexes require Smithy 2.1"; "member index")]
-#[test_case("names: [String]", "inline collections require Smithy 2.1"; "inline list")]
-#[test_case("names: {String: String}", "inline collections require Smithy 2.1"; "inline map")]
-fn gates_new_member_syntax(member: &str, message: &str) {
+#[test_case("names: [String]"; "inline list")]
+#[test_case("names: {String: String}"; "inline map")]
+fn gates_inline_collections(member: &str) {
     let source = format!("$version: \"2.0\"\nnamespace demo\nstructure S {{ {member} }}");
-    assert_eq!(parse_document(&source).unwrap_err().message, message);
+    assert_eq!(
+        parse_document(&source).unwrap_err().message,
+        "inline collections require Smithy 2.1"
+    );
 }

@@ -16,7 +16,19 @@ const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 #[test_case("2"; "bare 2")]
 fn rejects_public_shorthand(version: &str) {
     let source = SHORT.replace("2.1", version);
-    assert_eq!(&source[parse_document(&source).unwrap_err().span], "1");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "member indexes require Smithy 2.1");
+    assert_eq!(&source[error.span], "1");
+}
+
+#[test_case("1 name: String", "1"; "integer without dot")]
+#[test_case("1.5 name: String", "1.5"; "decimal")]
+#[test_case("1 . name: String", "1"; "space before dot")]
+fn rejects_malformed_numeric_members(member: &str, token: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace demo\nstructure S {{ {member} }}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "expected member name");
+    assert_eq!(&source[error.span], token);
 }
 
 // Supply the preview parser's AST at the public interpreter boundary. Keep

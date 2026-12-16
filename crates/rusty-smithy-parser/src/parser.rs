@@ -316,7 +316,10 @@ impl Parser<'_> {
             return Ok(None);
         }
         if !self.supports_2_1_syntax() {
-            return Err(self.error("member indexes require Smithy 2.1"));
+            if self.source[self.current.span.end..].starts_with('.') {
+                return Err(self.error("member indexes require Smithy 2.1"));
+            }
+            return Ok(None);
         }
         if self.text().starts_with('0') || !self.text().bytes().all(|b| b.is_ascii_digit()) {
             return Err(self.error("expected a positive decimal member index"));
