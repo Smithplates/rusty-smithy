@@ -25,13 +25,31 @@ Install [uv](https://docs.astral.sh/uv/) for local CPU inference. From the
 workspace root:
 
 ```sh
-cargo xtask find-existing "validate a Smithy identifier"
-cargo xtask duplicates --base origin/main --format json
-cargo xtask duplicates --limit 2
+cargo xtask semantic-search find "validate a Smithy identifier" --exclude-tests
+cargo xtask semantic-search similar --symbol Extractor::record --module xtask::extract
+cargo xtask semantic-search duplicate --base origin/main --threshold 0.75 --format json
 ```
 
-`find-existing` accepts a description or code snippet. `duplicates` compares
-each changed function with all functions. Omit `--base` for a full scan.
+`find` accepts a description or code snippet. `similar` looks up one function
+or method. `duplicate` scans all functions by default; `--base` restricts
+sources to changed functions and `--symbol` selects one source. Combine them
+to check a symbol only if it changed. Use a unique bare name, `Type::method`,
+or the qualified symbol printed in a result.
+
+All three commands accept:
+
+- `--module xtask::extract`: limit both sources and candidates to a module
+  and its descendants. Names follow `crates/<package>/src`, conventional
+  Rust file paths and inline modules. Package hyphens become underscores.
+  These are search labels; custom `#[path]` mappings are not resolved.
+- `--exclude-tests`: skip `#[test]`, simple `#[cfg(test)]` scopes, modules
+  named `tests` and `crates/integration-tests`. No full `cfg` evaluation.
+- `--threshold`: inclusive minimum cosine score from -1 to 1. Default: no cutoff.
+- `--limit`: neighbors per query before mirrored pairs are removed (default 5).
+- `--format text|json`: JSON returns `candidate`, `score` and, for pairs,
+  `source`. Locations include file, first line including attributes, module
+  and qualified symbol.
+
 The base is the merge base of `HEAD` and the supplied revision. Scans include staged,
 unstaged and nonignored untracked Rust files. The scanner reads UTF-8 Rust
 sources, including methods, nested functions and tests. It skips symlinks,
@@ -44,10 +62,7 @@ within a file is unchanged; extra copies count as changed. All functions in
 new, renamed or untracked files count as changed, as do those whose previous
 file was binary, non-UTF-8 or unparseable.
 
-Both commands rank up to `--limit` neighbors per query (default 5) before
-removing mirrored pairs. JSON results include `candidate`, cosine `score`
-and, for pairs, `source`. Locations identify the file, first line including
-attributes, and symbol. A high score can also mean opposite behavior with
+A high score can also mean opposite behavior with
 similar syntax. Check contracts before reusing code. Scores never fail CI.
 
 The first search downloads Python dependencies and about 164 MB of pinned,

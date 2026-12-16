@@ -1,57 +1,127 @@
 use proc_macro2::Span;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Ident, ImplItemFn, ItemFn, TraitItemFn};
+use syn::{
+    Attribute, Ident, ImplItemFn, ItemFn, ItemImpl, ItemMod, ItemTrait, Path, TraitItemFn, Type,
+};
 
 #[derive(Debug)]
 pub(super) struct Function {
     pub(super) name: String,
     pub(super) start: usize,
     pub(super) code: String,
+    pub(super) module: String,
+    pub(super) is_test: bool,
+    pub(super) owner: Option<String>,
 }
 
 pub(super) fn extract_functions(source: &str) -> syn::Result<Vec<Function>> {
     let file = syn::parse_file(source)?;
-    let mut extractor = Extractor::default();
+    let mut extractor = Extractor {
+        is_test: has_test_attr(&file.attrs),
+        ..Extractor::default()
+    };
     extractor.visit_file(&file);
     extractor.functions.into_iter().collect()
 }
 
 #[derive(Default)]
-struct Extractor {
+struct Extractor<'ast> {
     functions: Vec<syn::Result<Function>>,
+    modules: Vec<String>,
+    is_test: bool,
+    owner: Option<&'ast Ident>,
 }
 
-impl Extractor {
-    fn record(&mut self, name: &Ident, span: Span) {
+fn has_test_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("test")
+            || (attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<Path>()
+                    .is_ok_and(|path| path.is_ident("test")))
+    })
+}
+
+impl Extractor<'_> {
+    fn with_test_context(&mut self, is_test: bool, visit: impl FnOnce(&mut Self)) {
+        let previous = self.is_test;
+        self.is_test |= is_test;
+        visit(self);
+        self.is_test = previous;
+    }
+
+    fn record(&mut self, name: &Ident, span: Span, owner: Option<&Ident>) {
         self.functions.push(
             span.source_text()
                 .map(|code| Function {
                     name: name.to_string(),
                     start: span.start().line,
                     code,
+                    module: self.modules.join("::"),
+                    is_test: self.is_test,
+                    owner: owner.map(ToString::to_string),
                 })
                 .ok_or_else(|| syn::Error::new(span, "function source is unavailable")),
         );
     }
 }
 
-impl Visit<'_> for Extractor {
-    fn visit_item_fn(&mut self, item: &ItemFn) {
-        self.record(&item.sig.ident, item.span());
-        visit::visit_item_fn(self, item);
+impl<'ast> Visit<'ast> for Extractor<'ast> {
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        self.modules.push(item.ident.to_string());
+        self.with_test_context(
+            item.ident == "tests" || has_test_attr(&item.attrs),
+            |this| {
+                visit::visit_item_mod(this, item);
+            },
+        );
+        drop(self.modules.pop());
     }
 
-    fn visit_impl_item_fn(&mut self, item: &ImplItemFn) {
-        self.record(&item.sig.ident, item.span());
-        visit::visit_impl_item_fn(self, item);
+    fn visit_item_impl(&mut self, item: &'ast ItemImpl) {
+        let owner = match item.self_ty.as_ref() {
+            Type::Path(path) if path.qself.is_none() => {
+                path.path.segments.last().map(|segment| &segment.ident)
+            }
+            _ => None,
+        };
+        let previous = std::mem::replace(&mut self.owner, owner);
+        self.with_test_context(has_test_attr(&item.attrs), |this| {
+            visit::visit_item_impl(this, item);
+        });
+        self.owner = previous;
     }
 
-    fn visit_trait_item_fn(&mut self, item: &TraitItemFn) {
-        if item.default.is_some() {
-            self.record(&item.sig.ident, item.span());
-        }
-        visit::visit_trait_item_fn(self, item);
+    fn visit_item_trait(&mut self, item: &'ast ItemTrait) {
+        let previous = self.owner.replace(&item.ident);
+        self.with_test_context(has_test_attr(&item.attrs), |this| {
+            visit::visit_item_trait(this, item);
+        });
+        self.owner = previous;
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast ItemFn) {
+        self.with_test_context(has_test_attr(&item.attrs), |this| {
+            this.record(&item.sig.ident, item.span(), None);
+            visit::visit_item_fn(this, item);
+        });
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast ImplItemFn) {
+        self.with_test_context(has_test_attr(&item.attrs), |this| {
+            this.record(&item.sig.ident, item.span(), this.owner);
+            visit::visit_impl_item_fn(this, item);
+        });
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast TraitItemFn) {
+        self.with_test_context(has_test_attr(&item.attrs), |this| {
+            if item.default.is_some() {
+                this.record(&item.sig.ident, item.span(), this.owner);
+            }
+            visit::visit_trait_item_fn(this, item);
+        });
     }
 }
 
@@ -78,6 +148,63 @@ mod tests {
                 names,
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn records_module_paths_and_owners() {
+        for (source, expected) in [
+            (
+                "mod outer { mod inner { fn f() {} } } fn root() {}",
+                vec![("f", "outer::inner", None), ("root", "", None)],
+            ),
+            (
+                "mod m { impl<T> Trait for crate::S<T> { fn method() { fn nested() {} } } }",
+                vec![("method", "m", Some("S")), ("nested", "m", None)],
+            ),
+            (
+                "trait T { fn provided() {} } impl Trait for (A, B) { fn method() {} }",
+                vec![("provided", "", Some("T")), ("method", "", None)],
+            ),
+        ] {
+            let found = extract_functions(source).unwrap();
+            let actual: Vec<_> = found
+                .iter()
+                .map(|f| (f.name.as_str(), f.module.as_str(), f.owner.as_deref()))
+                .collect();
+            assert_eq!(actual, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn inherits_test_context_within_each_scope() {
+        for (source, expected) in [
+            ("#![cfg(test)] fn f() { fn nested() {} }", vec![true, true]),
+            (
+                "mod tests { mod inner { fn helper() {} } } fn sibling() {}",
+                vec![true, false],
+            ),
+            ("mod m { #![cfg(test)] fn f() {} }", vec![true]),
+            (
+                "#[cfg(test)] impl S { fn helper() { fn nested() {} } } fn sibling() {}",
+                vec![true, true, false],
+            ),
+            (
+                "impl S { #[cfg(test)] fn helper() { fn nested() {} } fn sibling() {} }",
+                vec![true, true, false],
+            ),
+            (
+                "#[cfg(test)] trait T { fn helper() {} } #[test] fn f() { fn nested() {} }",
+                vec![true, true, true],
+            ),
+            (
+                "#[cfg(test)] fn f() {} #[cfg(not(test))] fn sibling() {}",
+                vec![true, false],
+            ),
+        ] {
+            let found = extract_functions(source).unwrap();
+            let actual: Vec<_> = found.iter().map(|f| f.is_test).collect();
+            assert_eq!(actual, expected, "{source}");
         }
     }
 

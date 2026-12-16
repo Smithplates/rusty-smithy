@@ -1,33 +1,16 @@
 //! Discover candidates from the working tree and compare functions with their merge-base source.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 
 use crate::extract::extract_functions;
 
-#[derive(Serialize)]
-pub(super) struct Entry {
-    path: String,
-    line: usize,
-    symbol: String,
-    #[serde(skip)]
-    pub(super) code: String,
-    #[serde(skip)]
-    pub(super) changed: bool,
-}
-
-impl fmt::Display for Entry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{} {}", self.path, self.line, self.symbol)
-    }
-}
+use crate::symbol::Entry;
 
 fn git_bytes(args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git").args(args).output()?;
@@ -110,13 +93,7 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
         };
         for function in functions {
             let changed = should_compare && !take_match(&mut previous, &function.code);
-            entries.push(Entry {
-                path: path.to_owned(),
-                line: function.start,
-                symbol: function.name,
-                code: function.code,
-                changed,
-            });
+            entries.push(Entry::new(path, function, changed));
         }
     }
     Ok(entries)

@@ -6,7 +6,7 @@ description: Implement or change a Smithy rule in the Rust workspace with focuse
 1. Identify the grammar production or semantic rule, supported version and Java
    behavior. Write a minimal passing example and a near miss with a specific
    expected error or span.
-2. Search for reusable behavior with `cargo xtask find-existing "description"`
+2. Search for reusable behavior with `cargo xtask semantic-search find "description" --exclude-tests`
    and targeted repository searches. Check contracts before reusing a match.
    Select the owner: source data in `rusty-smithy-ast`, syntax in
    `rusty-smithy-parser`, resolution and validation in `rusty-smithy-interpreter`.

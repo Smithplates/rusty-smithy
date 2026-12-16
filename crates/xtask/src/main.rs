@@ -2,6 +2,7 @@
 
 mod extract;
 mod repository;
+mod symbol;
 
 use std::collections::HashSet;
 use std::io;
@@ -9,18 +10,30 @@ use std::num::NonZeroUsize;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
-use repository::Entry;
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use symbol::Entry;
 
 #[derive(Parser)]
-#[command(
-    name = "cargo xtask",
-    about = "Find Rust code to reuse in this Git working tree"
-)]
-struct Options {
+#[command(bin_name = "cargo xtask")]
+enum Task {
+    /// Search local Rust code for reusable behavior.
+    SemanticSearch(Search),
+}
+
+#[derive(Args)]
+struct Search {
     #[command(subcommand)]
-    task: Task,
+    mode: Mode,
+    /// Restrict both sides to this module and its descendants.
+    #[arg(long, global = true, value_name = "CRATE::MODULE")]
+    module: Option<String>,
+    /// Skip test functions, test modules and integration tests.
+    #[arg(long, global = true)]
+    exclude_tests: bool,
+    /// Minimum cosine similarity, inclusive (-1 to 1).
+    #[arg(long, global = true, allow_negative_numbers = true, value_parser = parse_threshold)]
+    threshold: Option<f32>,
     /// Maximum neighbors per query or changed function.
     #[arg(long, global = true, default_value = "5")]
     limit: NonZeroUsize,
@@ -35,15 +48,32 @@ enum Format {
 }
 
 #[derive(Subcommand)]
-enum Task {
-    /// Compare changed functions to all functions. Scores are advisory.
-    Duplicates {
+enum Mode {
+    /// Find neighbors of one function or method by bare or qualified name.
+    Similar {
+        #[arg(long)]
+        symbol: String,
+    },
+    /// Review duplicate candidates across functions, optionally scoped to changes.
+    Duplicate {
         /// Compare from the merge base with this revision. Omit for a full scan.
         #[arg(long)]
         base: Option<String>,
+        /// Restrict the sources to one symbol, intersecting with --base.
+        #[arg(long)]
+        symbol: Option<String>,
     },
     /// Find functions matching a natural-language description or snippet.
-    FindExisting { query: String },
+    Find { query: String },
+}
+
+fn parse_threshold(value: &str) -> Result<f32> {
+    let score: f32 = value.parse()?;
+    ensure!(
+        (-1.0..=1.0).contains(&score),
+        "expected a score between -1 and 1"
+    );
+    Ok(score)
 }
 
 #[derive(Serialize)]
@@ -55,17 +85,34 @@ struct Match<'a> {
 }
 
 fn main() -> Result<()> {
-    let options = Options::parse();
-    let (base, query) = match &options.task {
-        Task::Duplicates { base } => (base.as_deref(), None),
-        Task::FindExisting { query } => {
+    let Task::SemanticSearch(options) = Task::parse();
+    let (base, query, symbol) = match &options.mode {
+        Mode::Similar { symbol } => (None, None, Some(symbol.as_str())),
+        Mode::Duplicate { base, symbol } => (base.as_deref(), None, symbol.as_deref()),
+        Mode::Find { query } => {
             ensure!(!query.trim().is_empty(), "provide a non-empty search query");
-            (None, Some(query.as_str()))
+            (None, Some(query.as_str()), None)
         }
     };
-    let entries = repository::collect_functions(base)?;
+    let mut entries = repository::collect_functions(base)?;
+    entries.retain(|entry| !options.exclude_tests || !entry.is_test);
+    if let Some(module) = options.module {
+        let module = module.replace('-', "_");
+        ensure!(
+            module.split("::").all(|part| !part.trim().is_empty()),
+            "expected a module path"
+        );
+        entries.retain(|entry| entry.is_in_module(&module));
+    }
     let queries = if query.is_some() {
         vec![entries.len()]
+    } else if let Some(name) = symbol {
+        let index = symbol::resolve_symbol(&entries, name)?;
+        entries[index]
+            .changed
+            .then_some(index)
+            .into_iter()
+            .collect()
     } else {
         entries
             .iter()
@@ -81,9 +128,13 @@ fn main() -> Result<()> {
     let mut results = Vec::new();
     if !queries.is_empty() && inputs.len() > 1 {
         let vectors = embed_locally(&inputs)?;
-        for (source, candidate, score) in
-            rank_neighbors(&vectors, entries.len(), &queries, options.limit.get())
-        {
+        for (source, candidate, score) in rank_neighbors(
+            &vectors,
+            entries.len(),
+            &queries,
+            options.limit.get(),
+            options.threshold.unwrap_or(-1.0),
+        ) {
             results.push(Match {
                 source: entries.get(source),
                 candidate: &entries[candidate],
@@ -143,6 +194,7 @@ fn rank_neighbors(
     candidate_count: usize,
     queries: &[usize],
     limit: usize,
+    threshold: f32,
 ) -> Vec<(usize, usize, f32)> {
     let mut seen = HashSet::new();
     let mut results = Vec::new();
@@ -155,6 +207,7 @@ fn rank_neighbors(
                 let score: f32 = vector.iter().zip(&vectors[query]).map(|(a, b)| a * b).sum();
                 (index, score.clamp(-1.0, 1.0))
             })
+            .filter(|&(_, score)| score >= threshold)
             .collect();
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (index, score) in scores.into_iter().take(limit) {
@@ -168,7 +221,21 @@ fn rank_neighbors(
 
 #[cfg(test)]
 mod tests {
-    use super::{embed_locally, rank_neighbors};
+    use super::{embed_locally, parse_threshold, rank_neighbors};
+
+    #[test]
+    fn thresholds_are_inclusive_finite_cosine_scores() {
+        for value in ["NaN", "inf", "1.1", "-1.1"] {
+            assert!(parse_threshold(value).is_err(), "{value}");
+        }
+        let vectors = [vec![1.], vec![-1.]];
+        for (value, count) in [("-1", 1), ("0", 0), ("1", 0)] {
+            assert_eq!(
+                rank_neighbors(&vectors, 2, &[0], 1, parse_threshold(value).unwrap()).len(),
+                count
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires uv and downloads the pinned code model on first use"]
@@ -180,7 +247,7 @@ mod tests {
             "detect duplicate values in a slice",
         ]).unwrap();
         for query in [2, 3] {
-            assert_eq!(rank_neighbors(&vectors, 2, &[query], 1)[0].1, 0);
+            assert_eq!(rank_neighbors(&vectors, 2, &[query], 1, -1.)[0].1, 0);
         }
     }
 
@@ -192,7 +259,7 @@ mod tests {
             (vec![1], 3, vec![(1, 0, 0.)]),
             (vec![2], 2, vec![(2, 0, 1.)]),
         ] {
-            assert_eq!(rank_neighbors(&vectors, count, &queries, 1), expected);
+            assert_eq!(rank_neighbors(&vectors, count, &queries, 1, -1.), expected);
         }
     }
 }
