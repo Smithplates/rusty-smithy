@@ -10,7 +10,7 @@ use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, is_prelude_i
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
-pub use json::{from_json_ast, to_json_ast};
+pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
 
 fn validate_model(model: &Model) -> Result<(), String> {
     for (id, shape) in &model.shapes {
