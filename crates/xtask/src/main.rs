@@ -8,7 +8,8 @@ mod symbol;
 use std::collections::HashSet;
 use std::io;
 use std::num::NonZeroUsize;
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -53,7 +54,16 @@ enum Mode {
     /// Rank functions by local code embedding similarity.
     SemanticSimilarity(Comparison),
     /// Find normalized structural clones without an embedding model.
-    Duplicates(Comparison),
+    Duplicates {
+        #[command(flatten)]
+        scope: Comparison,
+        /// Skip fully qualified symbols listed one per line, on either side.
+        #[arg(long, value_name = "FILE")]
+        ignore_matches: Option<PathBuf>,
+        /// Exit with status 3 after printing any remaining matches.
+        #[arg(long)]
+        fail_on_match: bool,
+    },
     /// Find functions matching a natural-language description or snippet.
     Find { query: String },
 }
@@ -111,11 +121,25 @@ struct Match<'a> {
     score: f32,
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let Task::CodeSearch(options) = Task::parse();
-    let is_structural = matches!(options.mode, Mode::Duplicates(_));
+    let is_structural = matches!(options.mode, Mode::Duplicates { .. });
+    let mut ignored = String::new();
+    let mut fail_on_match = false;
     let (scope, query) = match options.mode {
-        Mode::SemanticSimilarity(scope) | Mode::Duplicates(scope) => (scope, None),
+        Mode::SemanticSimilarity(scope) => (scope, None),
+        Mode::Duplicates {
+            scope,
+            ignore_matches,
+            fail_on_match: fail,
+        } => {
+            fail_on_match = fail;
+            if let Some(path) = ignore_matches {
+                ignored = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading ignore file {}", path.display()))?;
+            }
+            (scope, None)
+        }
         Mode::Find { query } => {
             ensure!(!query.trim().is_empty(), "provide a non-empty search query");
             (Comparison::default(), Some(query))
@@ -129,6 +153,7 @@ fn main() -> Result<()> {
         "duplicates requires a threshold between 0 and 1"
     );
     let mut entries = repository::collect_functions(scope.base.as_deref(), scope.delta.as_ref())?;
+    symbol::exclude_ignored(&mut entries, &ignored);
     entries.retain(|entry| !options.exclude_tests || !entry.is_test);
     if let Some(module) = options.module {
         entries.retain(|entry| entry.is_in_module(&module));
@@ -181,7 +206,14 @@ fn main() -> Result<()> {
         }
     }
     results.sort_by(|a, b| b.score.total_cmp(&a.score));
-    print_results(options.format, &results)
+    print_results(options.format, &results)?;
+    if fail_on_match && !results.is_empty() {
+        eprintln!(
+            "Structural matches found. Reuse existing code or review intentional exceptions."
+        );
+        return Ok(ExitCode::from(3));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_results(format: Format, results: &[Match<'_>]) -> Result<()> {

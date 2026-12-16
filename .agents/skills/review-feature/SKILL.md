@@ -32,6 +32,8 @@ description: Run an independent review and fix loop for a rusty-smithy GitHub pu
 
    Inspect the strongest matches. If inference is unavailable, record that
    and continue with structural and manual searches.
+   Check each `ignore-matches.txt` change against the unfiltered results.
+   Verify the PR explains why the named symbol should be exempt.
 2. Compare inputs, outputs, errors, spans and side effects. Check callers and
    tests; try the same boundary cases against both paths when practical.
    Similarity scores and matching examples alone cannot prove equivalence.

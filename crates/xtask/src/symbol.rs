@@ -1,5 +1,6 @@
 //! Search names derived from conventional workspace paths and inline modules.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use anyhow::{Result, bail};
@@ -87,6 +88,15 @@ fn file_module(path: &str) -> String {
     }
 }
 
+pub(super) fn exclude_ignored(entries: &mut Vec<Entry>, contents: &str) {
+    let ignored: HashSet<_> = contents
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    entries.retain(|entry| !ignored.contains(entry.symbol.as_str()));
+}
+
 pub(super) fn resolve_symbol(entries: &[Entry], name: &str) -> Result<usize> {
     if let Some(index) = entries.iter().position(|entry| entry.location() == name) {
         return Ok(index);
@@ -116,6 +126,28 @@ pub(super) fn resolve_symbol(entries: &[Entry], name: &str) -> Result<usize> {
 mod tests {
     use super::{Entry, resolve_symbol};
     use crate::extract::extract_functions;
+
+    fn methods_with_same_name() -> Vec<Entry> {
+        extract_functions("impl A { fn get() {} } impl B { fn get() {} }")
+            .unwrap()
+            .into_iter()
+            .map(|f| Entry::new("src/lib.rs", f, true))
+            .collect()
+    }
+
+    #[test]
+    fn ignores_only_exact_qualified_symbols() {
+        for (contents, remaining) in [
+            ("", 2),
+            ("get\nA::get\ncrate::*", 2),
+            ("  crate::A::get\r\n\ncrate::A::get\n", 1),
+            ("crate::A::get\ncrate::B::get", 0),
+        ] {
+            let mut entries = methods_with_same_name();
+            super::exclude_ignored(&mut entries, contents);
+            assert_eq!(entries.len(), remaining, "{contents:?}");
+        }
+    }
 
     #[test]
     fn distinguishes_module_boundaries_and_test_files() {
@@ -157,11 +189,7 @@ mod tests {
 
     #[test]
     fn disambiguates_methods_by_owner() {
-        let entries: Vec<_> = extract_functions("impl A { fn get() {} } impl B { fn get() {} }")
-            .unwrap()
-            .into_iter()
-            .map(|f| Entry::new("src/lib.rs", f, true))
-            .collect();
+        let entries = methods_with_same_name();
         for (symbol, index) in [
             ("get", None),
             ("missing", None),

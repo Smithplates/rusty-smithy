@@ -33,6 +33,10 @@ Record discrepancies and the version under test.
   Use Testcontainers for any required Docker services.
 - Run `cargo fmt --all` before committing. Run the README checks locally
   and in CI. Fix warnings at the source.
+- CI rejects exact structural duplicates involving a new or changed function.
+  Compare the diff against the entire target revision. Prefer reuse. For intentional
+  exceptions add only the fully qualified symbol to `ignore-matches.txt`,
+  one per line. Explain the reason in the PR and remove obsolete entries.
 
 ## Releases
 
