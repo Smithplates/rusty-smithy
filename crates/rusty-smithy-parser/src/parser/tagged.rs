@@ -198,6 +198,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lowers_adjacent_regex_in_structured_trait_array() {
+        let source = r#"apply S @example#data(values:[String#re"\d"])"#;
+        let mut parser = preview(source);
+        let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
+            panic!("expected apply");
+        };
+        let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+            panic!("expected structured trait");
+        };
+        let NodeKind::Array(values) = &entries[0].1.kind else {
+            panic!("expected array");
+        };
+        let [shape, regex] = values.as_slice() else {
+            panic!("expected shape ID and regex");
+        };
+        assert_eq!(shape.kind, NodeKind::ShapeId("String".into()));
+        assert_eq!(&source[shape.span.clone()], "String");
+        assert_eq!(regex.kind, NodeKind::String(r"\d".into()));
+        assert_eq!(&source[regex.span.clone()], r#"#re"\d""#);
+    }
+
+    #[test]
+    fn preserves_qualified_id_before_quoted_trait_key() {
+        let source = r#"apply S @example#data(value:true#re"next":0)"#;
+        let mut parser = preview(source);
+        let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
+            panic!("expected apply");
+        };
+        let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+            panic!("expected structured trait");
+        };
+        let [(_, value), (next, _)] = entries.as_slice() else {
+            panic!("expected two entries");
+        };
+        assert_eq!(value.kind, NodeKind::ShapeId("true#re".into()));
+        assert_eq!(&source[value.span.clone()], "true#re");
+        assert_eq!(next.value, "next");
+        assert_eq!(&source[next.span.clone()], r#""next""#);
+    }
+
     fn preview_metadata(source: &str) -> Result<Node, ParseError> {
         let mut parser = preview(source);
         let StatementKind::Metadata { value, .. } = parser.parse_metadata()?.kind else {
@@ -211,6 +252,8 @@ mod tests {
     #[test_case("false", "#re \t\"x\"", r#""x""#, &["false#re", r#""x""#]; "false before spaced regex")]
     #[test_case("null", r#"#re"x""#, r#""x""#, &["null#re", r#""x""#]; "null before regex")]
     #[test_case("1e2", r#"#b"x""#, r#""eA==""#, &["1", "e2#b", r#""x""#]; "exponent before binary")]
+    #[test_case("String", r#"#re"\n""#, r#""\\n""#, &["String#re", r#""\n""#]; "bare shape ID before regex")]
+    #[test_case("String", r#"#b"x""#, r#""eA==""#, &["String#b", r#""x""#]; "bare shape ID before binary")]
     fn lowers_adjacent_tag(first: &str, tagged: &str, ordinary: &str, legacy_spans: &[&str]) {
         let source = format!("metadata x=[{first}{tagged}]");
         let NodeKind::Array(actual) = preview_metadata(&source).unwrap().kind else {
@@ -247,6 +290,8 @@ mod tests {
     #[test_case("1e2#b"; "exponent-like namespace without quote")]
     #[test_case(r#"true#regex"x""#; "tag name prefix in qualified ID")]
     #[test_case(r#"true.ns#re"x""#; "dotted namespace before quoted value")]
+    #[test_case("String#re"; "tag name without body in qualified ID")]
+    #[test_case(r#"{value:String#re "next":0}"#; "qualified ID before quoted object key")]
     fn preserves_qualified_ids(input: &str) {
         let source = format!("metadata x=[{input}]");
         let document = parse_document(&source).unwrap();

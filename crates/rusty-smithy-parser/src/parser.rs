@@ -370,7 +370,7 @@ impl Parser<'_> {
             if key.value == "version" && self.current.kind == Kind::Invalid {
                 return Err(self.error("expected quoted version string"));
             }
-            let value = self.parse_node(0)?;
+            let value = self.parse_node(0, false)?;
             let span = start..value.span.end;
             let kind = match key.value.as_str() {
                 "version" => StatementKind::Version(self.apply_version(value)?),

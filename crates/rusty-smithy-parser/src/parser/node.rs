@@ -13,7 +13,7 @@ impl Parser<'_> {
         self.skip_space();
         let _ = self.expect(Kind::Equals, "expected = after metadata key")?;
         self.skip_space();
-        let value = self.parse_node(0)?;
+        let value = self.parse_node(0, false)?;
         Ok(Statement {
             span: start..value.span.end,
             kind: StatementKind::Metadata { key, value },
@@ -33,7 +33,11 @@ impl Parser<'_> {
         })
     }
 
-    pub(super) fn parse_node(&mut self, depth: usize) -> Result<Node, ParseError> {
+    pub(super) fn parse_node(
+        &mut self,
+        depth: usize,
+        is_array_element: bool,
+    ) -> Result<Node, ParseError> {
         let start = self.current.span.start;
         let kind = match self.current.kind {
             Kind::LeftBrace | Kind::LeftBracket if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
@@ -44,7 +48,7 @@ impl Parser<'_> {
                 let mut values = Vec::new();
                 self.skip_whitespace(|_| {});
                 while self.current.kind != Kind::RightBracket {
-                    values.push(self.parse_node(depth + 1)?);
+                    values.push(self.parse_node(depth + 1, true)?);
                     self.skip_whitespace(|_| {});
                 }
                 let _ = self.advance();
@@ -68,7 +72,7 @@ impl Parser<'_> {
                 let _ = self.advance();
                 NodeKind::Number(value)
             }
-            Kind::Identifier => self.parse_node_identifier()?,
+            Kind::Identifier => self.parse_node_identifier(is_array_element)?,
             Kind::Hash if !self.supports_2_1_syntax() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
@@ -91,7 +95,7 @@ impl Parser<'_> {
                 return self.parse_object(1, Kind::RightParen);
             }
         }
-        self.parse_node(0)
+        self.parse_node(0, false)
     }
 
     fn parse_object(&mut self, depth: usize, closing: Kind) -> Result<Node, ParseError> {
@@ -110,7 +114,7 @@ impl Parser<'_> {
             self.skip_whitespace(|_| {});
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace(|_| {});
-            let value = self.parse_node(depth)?;
+            let value = self.parse_node(depth, false)?;
             end = value.span.end;
             entries.push((key, value));
             self.skip_whitespace(|_| {});
@@ -128,30 +132,24 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_node_identifier(&mut self) -> Result<NodeKind, ParseError> {
+    fn parse_node_identifier(&mut self, is_array_element: bool) -> Result<NodeKind, ParseError> {
         let first = self.advance();
-        let keyword = match &self.source[first.clone()] {
-            "true" => Some(NodeKind::Boolean(true)),
-            "false" => Some(NodeKind::Boolean(false)),
-            "null" => Some(NodeKind::Null),
-            _ => None,
-        };
-        let end = first.end;
-        let span = if keyword.is_some()
+        // Only arrays allow a second node here; a quote can start the next object key.
+        let span = if is_array_element
             && self.current.kind == Kind::Hash
             && self.supports_2_1_syntax()
-            && has_tagged_literal_prefix(&self.source[end..])
+            && has_tagged_literal_prefix(&self.source[first.end..])
         {
             first
         } else {
             self.parse_shape_id(first, IdContext::RootOrMember)?
         };
-        if span.end == end
-            && let Some(keyword) = keyword
-        {
-            return Ok(keyword);
-        }
-        Ok(NodeKind::ShapeId(self.source[span].to_owned()))
+        Ok(match &self.source[span] {
+            "true" => NodeKind::Boolean(true),
+            "false" => NodeKind::Boolean(false),
+            "null" => NodeKind::Null,
+            id => NodeKind::ShapeId(id.to_owned()),
+        })
     }
 }
 
