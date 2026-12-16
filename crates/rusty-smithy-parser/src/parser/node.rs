@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{Kind, ParseError, Parser, decode_string};
+use super::{Kind, ParseError, Parser, next_token};
+use crate::literal::decode_string;
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
@@ -19,13 +20,41 @@ impl Parser<'_> {
         })
     }
 
-    pub(super) fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
-        let value = if self.current.kind == Kind::Identifier {
-            self.text().to_owned()
-        } else {
-            self.quoted_text()
-                .ok_or_else(|| self.error("expected identifier or quoted key"))?
-        };
+    fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
+        const EXPECTED_KEY: &str = "expected identifier or quoted key";
+        match self.current.kind {
+            Kind::Identifier => {
+                let span = self.advance();
+                Ok(self.name(span))
+            }
+            Kind::Quoted => self.parse_string(EXPECTED_KEY),
+            _ => Err(self.error(EXPECTED_KEY)),
+        }
+    }
+
+    pub(super) fn parse_unique_key(
+        &mut self,
+        keys: &mut HashSet<String>,
+        duplicate_message: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        let key = self.parse_key()?;
+        if !keys.insert(key.value.clone()) {
+            return Err(ParseError {
+                span: key.span,
+                message: duplicate_message,
+            });
+        }
+        Ok(key)
+    }
+
+    pub(super) fn parse_string(
+        &mut self,
+        message: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
+            return Err(self.error(message));
+        }
+        let value = decode_string(self.text()).ok_or_else(|| self.error(message))?;
         Ok(SpannedText {
             value,
             span: self.advance(),
@@ -51,10 +80,7 @@ impl Parser<'_> {
             }
             Kind::LeftBrace => self.parse_object(depth + 1)?,
             Kind::Quoted | Kind::TextBlock => {
-                let value = decode_string(self.text())
-                    .ok_or_else(|| self.error("invalid string literal"))?;
-                let _ = self.advance();
-                NodeKind::String(value)
+                NodeKind::String(self.parse_string("invalid string literal")?.value)
             }
             Kind::Number => {
                 let value = self.text().to_owned();
@@ -62,7 +88,7 @@ impl Parser<'_> {
                 NodeKind::Number(value)
             }
             Kind::Identifier => self.parse_node_identifier()?,
-            Kind::Hash if !self.supports_2_1_syntax() => {
+            Kind::Hash if !self.supports_2_1_syntax() && self.is_tagged_string_prefix() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
             _ => return Err(self.error("expected node value")),
@@ -73,19 +99,21 @@ impl Parser<'_> {
         })
     }
 
+    fn is_tagged_string_prefix(&self) -> bool {
+        let tag = next_token(self.source, self.current.span.end);
+        tag.kind == Kind::Identifier
+            && self.source[tag.span.end..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with('"')
+    }
+
     fn parse_object(&mut self, depth: usize) -> Result<NodeKind, ParseError> {
         let _ = self.advance();
         let mut entries = Vec::new();
         let mut keys = HashSet::new();
         self.skip_whitespace(|_| {});
         while self.current.kind != Kind::RightBrace {
-            let key = self.parse_key()?;
-            if !keys.insert(key.value.clone()) {
-                return Err(ParseError {
-                    span: key.span,
-                    message: "duplicate object key",
-                });
-            }
+            let key = self.parse_unique_key(&mut keys, "duplicate object key")?;
             self.skip_whitespace(|_| {});
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace(|_| {});
