@@ -26,7 +26,7 @@ struct Search {
     #[command(subcommand)]
     mode: Mode,
     /// Restrict both sides to this module and its descendants.
-    #[arg(long, global = true, value_name = "CRATE::MODULE")]
+    #[arg(long, global = true, value_name = "CRATE::MODULE", value_parser = parse_module)]
     module: Option<String>,
     /// Skip test functions, test modules and integration tests.
     #[arg(long, global = true)]
@@ -76,6 +76,16 @@ fn parse_threshold(value: &str) -> Result<f32> {
     Ok(score)
 }
 
+fn parse_module(value: &str) -> Result<String> {
+    ensure!(
+        value.split("::").all(|part| !part.is_empty()
+            && !part.contains(':')
+            && !part.contains(char::is_whitespace)),
+        "expected a module path"
+    );
+    Ok(value.replace('-', "_"))
+}
+
 #[derive(Serialize)]
 struct Match<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,11 +107,6 @@ fn main() -> Result<()> {
     let mut entries = repository::collect_functions(base)?;
     entries.retain(|entry| !options.exclude_tests || !entry.is_test);
     if let Some(module) = options.module {
-        let module = module.replace('-', "_");
-        ensure!(
-            module.split("::").all(|part| !part.trim().is_empty()),
-            "expected a module path"
-        );
         entries.retain(|entry| entry.is_in_module(&module));
     }
     let queries = if query.is_some() {
@@ -188,7 +193,27 @@ fn embed_locally(inputs: &[&str]) -> Result<Vec<Vec<f32>>> {
     Ok(vectors)
 }
 
-// Jina vectors are normalized, so the dot product is cosine similarity.
+// Correct for rounding in the Jina vectors' normalization.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "scores are bounded to [-1, 1]"
+)]
+fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
+    let (mut dot, mut left_squared, mut right_squared) = (0.0, 0.0, 0.0);
+    for (&left, &right) in left.iter().zip(right) {
+        let (left, right) = (f64::from(left), f64::from(right));
+        dot += left * right;
+        left_squared += left * left;
+        right_squared += right * right;
+    }
+    let norm_product = (left_squared * right_squared).sqrt();
+    if norm_product > 0.0 {
+        (dot / norm_product).clamp(-1.0, 1.0) as f32
+    } else {
+        0.0
+    }
+}
+
 fn rank_neighbors(
     vectors: &[Vec<f32>],
     candidate_count: usize,
@@ -203,10 +228,7 @@ fn rank_neighbors(
             .iter()
             .enumerate()
             .filter(|&(index, _)| index != query)
-            .map(|(index, vector)| {
-                let score: f32 = vector.iter().zip(&vectors[query]).map(|(a, b)| a * b).sum();
-                (index, score.clamp(-1.0, 1.0))
-            })
+            .map(|(index, vector)| (index, cosine_similarity(vector, &vectors[query])))
             .filter(|&(_, score)| score >= threshold)
             .collect();
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -221,7 +243,51 @@ fn rank_neighbors(
 
 #[cfg(test)]
 mod tests {
-    use super::{embed_locally, parse_threshold, rank_neighbors};
+    use super::{embed_locally, parse_module, parse_threshold, rank_neighbors};
+
+    #[test]
+    fn validates_module_paths() {
+        for value in [
+            "",
+            "::xtask",
+            "xtask::",
+            "xtask::::extract",
+            "xtask:::extract",
+            "xtask:extract",
+            " xtask::extract",
+            "xtask::extract ",
+            "xtask::ex tract",
+            "xtask::\textract",
+        ] {
+            assert!(parse_module(value).is_err(), "{value:?}");
+        }
+        for (value, expected) in [
+            ("xtask", "xtask"),
+            ("xtask::missing", "xtask::missing"),
+            ("rusty-smithy::parser", "rusty_smithy::parser"),
+        ] {
+            assert_eq!(parse_module(value).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn ranks_non_axis_aligned_cosine_endpoints() {
+        let component = 0.577_350_26;
+        for (candidate, threshold, expected) in [
+            ([component; 3], 1.0, Some(1.0)),
+            ([-component; 3], -1.0, Some(-1.0)),
+            ([-component; 3], -0.999_999_94, None),
+            ([component, component, component + 0.001], 1.0, None),
+            ([0.0; 3], 0.0, Some(0.0)),
+        ] {
+            let vectors = [vec![component; 3], candidate.to_vec()];
+            assert_eq!(
+                rank_neighbors(&vectors, 2, &[0], 1, threshold),
+                expected.map(|score| (0, 1, score)).as_slice(),
+                "{candidate:?}, threshold {threshold}"
+            );
+        }
+    }
 
     #[test]
     fn thresholds_are_inclusive_finite_cosine_scores() {
