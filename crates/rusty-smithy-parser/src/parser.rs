@@ -46,7 +46,7 @@ impl std::error::Error for ParseError {}
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let mut parser = Parser {
         source,
-        current: next_token(source, 0),
+        current: next_token(source, 0, false),
         effective_version: Version::V2_0,
         dangling_documentation: Vec::new(),
         #[cfg(test)]
@@ -155,8 +155,12 @@ impl Parser<'_> {
     }
 
     fn advance(&mut self) -> Range<usize> {
-        let next = next_token(self.source, self.current.span.end);
+        let next = self.token_at(self.current.span.end);
         std::mem::replace(&mut self.current, next).span
+    }
+
+    fn token_at(&self, offset: usize) -> Token {
+        next_token(self.source, offset, self.supports_2_1_syntax())
     }
 
     fn expect(&mut self, kind: Kind, message: &'static str) -> Result<Range<usize>, ParseError> {
@@ -382,7 +386,7 @@ impl Parser<'_> {
             if key.value == "version" && self.current.kind == Kind::Invalid {
                 return Err(self.error("expected quoted version string"));
             }
-            let value = self.parse_node(0)?;
+            let value = self.parse_node(0, false)?;
             let span = start..value.span.end;
             let kind = match key.value.as_str() {
                 "version" => StatementKind::Version(self.apply_version(value)?),
@@ -447,7 +451,7 @@ fn select_version(value: &str) -> Result<Version, &'static str> {
 fn preview(source: &str) -> Parser<'_> {
     Parser {
         source,
-        current: next_token(source, 0),
+        current: next_token(source, 0, true),
         effective_version: Version::V2_0,
         dangling_documentation: Vec::new(),
         preview_2_1: true,
