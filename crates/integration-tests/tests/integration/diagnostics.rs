@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::fs;
 
-use rusty_smithy_ast::StatementKind;
+use rusty_smithy_ast::{ShapeKind, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, SourceRange, assemble, assemble_with_diagnostics,
 };
@@ -64,9 +64,27 @@ fn matches_java_severity_and_location(case: &str, usable: bool) {
                     );
                 }
                 // Java anchors these single-member fixtures at the member name.
-                let member = source.find("x: ").unwrap();
-                assert_eq!(span.start, member + "x: ".len());
-                ("Target.UnresolvedShape", member)
+                let members = document
+                    .statements
+                    .iter()
+                    .find_map(|statement| {
+                        let StatementKind::Shape(shape) = &statement.kind else {
+                            return None;
+                        };
+                        match &shape.kind {
+                            ShapeKind::Structure { members, .. } => Some(members.as_slice()),
+                            ShapeKind::Simple(_) => None,
+                        }
+                    })
+                    .unwrap();
+                let [member] = members else {
+                    panic!("expected one member");
+                };
+                let Target::Relative(target) = &member.target else {
+                    panic!("expected a relative target");
+                };
+                assert_eq!(*span, target.span);
+                ("Target.UnresolvedShape", member.name.span.start)
             }
             other => panic!("unexpected finding {other:?}"),
         };

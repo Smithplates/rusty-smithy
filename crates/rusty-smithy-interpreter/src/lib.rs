@@ -304,38 +304,38 @@ fn resolve_target<E>(
     target: &Target,
     emit: &mut Emit<'_, E>,
 ) -> Result<String, E> {
-    let (text, import, absolute_id) = match target {
-        Target::Absolute(text) => (text, None, Some(&text.value)),
+    let (id, text, import) = match target {
+        Target::Absolute(text) => {
+            let id = text.value.clone();
+            if declarations.contains_key(&id) || is_prelude_id(&id) {
+                return Ok(id);
+            }
+            (id, text, None)
+        }
         Target::Relative(text) => {
-            let import = imports.get(text.value.as_str());
-            (text, import, import.map(|binding| &binding.target.value))
+            let name = &text.value;
+            if let Some(binding) = imports.get(name.as_str()) {
+                let id = binding.target.value.clone();
+                if binding.is_resolved {
+                    return Ok(id);
+                }
+                (id, text, Some(binding.target))
+            } else {
+                let local_id = format!("{namespace}#{name}");
+                if declarations.contains_key(&local_id) {
+                    return Ok(local_id);
+                }
+                if is_prelude_name(name) {
+                    return Ok(format!("smithy.api#{name}"));
+                }
+                (local_id, text, None)
+            }
         }
-    };
-    let id = if let Some(id) = absolute_id {
-        let is_resolved = match import {
-            Some(binding) => binding.is_resolved,
-            None => declarations.contains_key(id) || is_prelude_id(id),
-        };
-        let id = id.clone();
-        if is_resolved {
-            return Ok(id);
-        }
-        id
-    } else {
-        let name = &text.value;
-        let local_id = format!("{namespace}#{name}");
-        if declarations.contains_key(&local_id) {
-            return Ok(local_id);
-        }
-        if is_prelude_name(name) {
-            return Ok(format!("smithy.api#{name}"));
-        }
-        local_id
     };
     emit(Diagnostic {
         kind: DiagnosticKind::UnknownTarget(id.clone()),
         primary: SourceRange::new(source, &text.span),
-        related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
+        related: import.map(|import| SourceRange::new(source, &import.span)),
     })?;
     Ok(id)
 }
