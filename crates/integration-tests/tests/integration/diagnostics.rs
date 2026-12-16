@@ -129,6 +129,52 @@ fn conflict_preserves_both_value_ranges_after_utf8() {
 }
 
 #[test]
+fn rejected_prelude_shape_cannot_define_a_metadata_target() {
+    let a = parse_document(
+        "$version: \"2.0\"\nmetadata ref = smithy.api#String$fake\nnamespace smithy.api\nstructure String { fake: Integer }",
+    )
+    .unwrap();
+    let b = parse_document("$version: \"2.0\"\nmetadata ref = true").unwrap();
+    let files = [("a", &a), ("b", &b)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [duplicate, unknown] = report.diagnostics.as_slice() else {
+        panic!("expected a duplicate shape and a missing metadata target");
+    };
+    assert_eq!(
+        duplicate.kind,
+        Kind::DuplicateShape("smithy.api#String".into())
+    );
+    assert_eq!(duplicate.severity(), Severity::Error);
+    assert_eq!(
+        duplicate.primary,
+        SourceRange {
+            source: "a".into(),
+            span: 85..91
+        }
+    );
+    assert!(duplicate.related.is_none());
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownMetadataTarget("smithy.api#String$fake".into())
+    );
+    assert_eq!(unknown.severity(), Severity::Danger);
+    assert_eq!(
+        unknown.primary,
+        SourceRange {
+            source: "a".into(),
+            span: 31..53
+        }
+    );
+    assert!(unknown.related.is_none());
+
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.source, duplicate.primary.source);
+    assert_eq!(strict.span, duplicate.primary.span);
+    assert_eq!(strict.message, "duplicate shape ID smithy.api#String");
+}
+
+#[test]
 fn reports_independent_failures_in_pass_and_input_order() {
     let a = parse_document("$version: \"2.0\"\nmetadata m = [Missing {a: demo#Other}]\nnamespace demo\nstructure S { z: Z a: A }").unwrap();
     let b = parse_document(

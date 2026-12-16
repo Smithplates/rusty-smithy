@@ -198,16 +198,14 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 ShapeKind::Structure { members, .. } => {
                     let mut fields = Vec::with_capacity(members.len());
                     for member in members {
-                        let (target, text, import) =
-                            resolve_target(namespace, &imports, &declarations, &member.target);
-                        if !declarations.contains_key(&target) && !is_prelude_id(&target) {
-                            emit(Diagnostic {
-                                kind: DiagnosticKind::UnknownTarget(target.clone()),
-                                primary: SourceRange::new(source, &text.span),
-                                related: import
-                                    .map(|binding| SourceRange::new(source, &binding.span)),
-                            })?;
-                        }
+                        let target = resolve_target(
+                            source,
+                            namespace,
+                            &imports,
+                            &declarations,
+                            &member.target,
+                            emit,
+                        )?;
                         fields.push(ResolvedMember {
                             name: member.name.value.clone(),
                             target,
@@ -216,8 +214,10 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                     ResolvedShape::Structure(fields)
                 }
             };
-            // Preserve the first definition and all its member names for metadata lookup.
-            let _ = resolved.entry(id).or_insert(shape);
+            // Metadata can reference members of the first accepted definition.
+            if !is_prelude_id(&id) {
+                let _ = resolved.entry(id).or_insert(shape);
+            }
         }
     }
     let metadata = metadata::assemble_metadata(files, &resolved, emit)?;
@@ -281,26 +281,44 @@ fn resolve_imports<'a, E>(
     Ok(imports)
 }
 
-fn resolve_target<'a>(
+fn resolve_target<E>(
+    source: &str,
     namespace: &str,
-    imports: &BTreeMap<&str, &'a SpannedText>,
+    imports: &BTreeMap<&str, &SpannedText>,
     declarations: &Declarations<'_>,
-    target: &'a Target,
-) -> (String, &'a SpannedText, Option<&'a SpannedText>) {
-    match target {
-        Target::Absolute(text) => (text.value.clone(), text, None),
+    target: &Target,
+    emit: &mut Emit<'_, E>,
+) -> Result<String, E> {
+    let (text, import, absolute_id) = match target {
+        Target::Absolute(text) => (text, None, Some(&text.value)),
         Target::Relative(text) => {
-            let name = text.value.as_str();
-            if let Some(&binding) = imports.get(name) {
-                return (binding.value.clone(), text, Some(binding));
-            }
-            let local_id = format!("{namespace}#{name}");
-            if !declarations.contains_key(&local_id) && is_prelude_name(name) {
-                return (format!("smithy.api#{name}"), text, None);
-            }
-            (local_id, text, None)
+            let import = imports.get(text.value.as_str()).copied();
+            (text, import, import.map(|binding| &binding.value))
         }
-    }
+    };
+    let id = if let Some(id) = absolute_id {
+        let id = id.clone();
+        if declarations.contains_key(&id) || is_prelude_id(&id) {
+            return Ok(id);
+        }
+        id
+    } else {
+        let name = &text.value;
+        let local_id = format!("{namespace}#{name}");
+        if declarations.contains_key(&local_id) {
+            return Ok(local_id);
+        }
+        if is_prelude_name(name) {
+            return Ok(format!("smithy.api#{name}"));
+        }
+        local_id
+    };
+    emit(Diagnostic {
+        kind: DiagnosticKind::UnknownTarget(id.clone()),
+        primary: SourceRange::new(source, &text.span),
+        related: import.map(|binding| SourceRange::new(source, &binding.span)),
+    })?;
+    Ok(id)
 }
 
 /// Whether an absolute ID names a built-in shape in the supported prelude.
