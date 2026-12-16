@@ -7,9 +7,9 @@ description: Run an independent review and fix loop for a rusty-smithy GitHub pu
    `gh pr view NUMBER --json baseRefOid,headRefOid,body`. Check the local SHA.
 2. Delegate a read-only review to a fresh agent. Verify the remote head before
    and after. Inspect every commit and the entire base-to-head diff. Check
-   correctness, safety, spec evidence, test boundaries and CI. Look for code
-   to delete: repeated logic, needless layers, redundant cases and fixtures
-   larger than the behavior they prove.
+   correctness, safety, spec evidence, test boundaries and CI. Run the
+   duplicate search below on every pass. Flag needless layers, redundant
+   cases and fixtures larger than the behavior they prove.
 3. Report actionable findings together on the reviewed commit with evidence.
    For fixes, use a separate agent to verify claims, simplify and run checks.
    Push to the existing branch, reply with evidence, and restart the full
@@ -17,3 +17,22 @@ description: Run an independent review and fix loop for a rusty-smithy GitHub pu
 4. Record the clean head and verify `gh pr checks NUMBER` for that revision.
    Merge only when authorized, using `--match-head-commit` with that SHA.
    Confirm the merge and issue state. Remove only clean, finished worktrees.
+
+## Duplicate search
+
+1. Describe each changed behavior without its new name. Search the entire
+   repository at the reviewed head, including unchanged crates, tests, scripts
+   and skills. Try domain synonyms, types, call patterns, distinctive operations
+   and diagnostic text. Trace callers to find features already provided by
+   composing existing functions. Semantic search can suggest candidates.
+2. Compare inputs, outputs, errors, spans and side effects. Check callers and
+   tests; try the same boundary cases against both paths when practical.
+   Similarity scores and matching examples alone cannot prove equivalence.
+3. Record searches and candidate dispositions in the review summary, even on
+   clean passes. For a finding, cite both locations, show the shared behavior
+   and propose a simpler reuse path that preserves visibility, crate dependency
+   direction and distinct invariants.
+
+Example: `git grep -nEi 'identifier|ascii_alphanumeric' HEAD` finds
+`is_valid_identifier`. Reuse it to validate a complete name. It cannot replace
+a scanner that must consume `Foo` from `Foo.bar` and leave the dot untouched.
