@@ -401,6 +401,8 @@ mod tests {
 
     #[test_case("2", "expected quoted version string"; "unquoted value")]
     #[test_case("\"2", "expected quoted version string"; "unterminated string")]
+    #[test_case("[", "expected quoted version string"; "unterminated array")]
+    #[test_case(r#""2\q""#, "expected quoted version string"; "invalid escape")]
     #[test_case("\"2.\"", "malformed Smithy version"; "missing minor")]
     #[test_case("\"\"", "malformed Smithy version"; "empty string")]
     #[test_case("\"1.0\"", "unsupported Smithy version"; "unsupported major")]
@@ -408,10 +410,11 @@ mod tests {
     #[test_case("\"\"\"\n2.1\"\"\"", "unsupported Smithy version"; "unsupported text block version")]
     #[test_case("\"\"\"\n2.0\n\"\"\"", "malformed Smithy version"; "trailing newline in text block")]
     fn rejects_invalid_versions_at_the_value(value: &str, message: &str) {
-        let input = format!("$version: {value}");
+        let prefix = "$version: ";
+        let input = format!("{prefix}{value}");
         let error = parse_document(&input).unwrap_err();
         assert_eq!(error.message, message, "{input}");
-        assert_eq!(&input[error.span], value);
+        assert_eq!(error.span, prefix.len()..input.len(), "{input}");
     }
 
     #[test_case("$\"\"\"\nversion\"\"\": \"2.0\"", "\"\"\"\nversion\"\"\""; "text block key")]

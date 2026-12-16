@@ -18,14 +18,18 @@ path of a checkout of `smithy-lang/smithy` at
 ```bash
 set -eo pipefail
 work=$(mktemp -d)
-find "$smithy"/smithy-{model,utils,jmespath}/src/main/java -name '*.java' \
-  ! -name module-info.java > "$work/sources.txt"
-javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
+work=$(cd "$work" >/dev/null && pwd -P)
+(
+  cd "$smithy"
+  find smithy-{model,utils,jmespath}/src/main/java -name '*.java' \
+    ! -name module-info.java > "$work/sources.txt"
+  javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
+)
 export CLASSPATH="$work/classes:$smithy/smithy-model/src/main/resources"
 catalog=crates/rusty-smithy-interpreter/prelude
 fixture=crates/integration-tests/fixtures/prelude
 java "$catalog/Catalog.java" > "$work/catalog.in"
-(cd "$fixture" && java CheckPrelude.java) > "$work/expected.txt"
+(cd "./$fixture" && java CheckPrelude.java) > "$work/expected.txt"
 diff -u "$catalog/catalog.in" "$work/catalog.in"
 diff -u "$fixture/expected.txt" "$work/expected.txt"
 cargo test --locked -p integration-tests prelude::
