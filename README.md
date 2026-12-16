@@ -1,9 +1,16 @@
 # rusty-smithy
 
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
-in early development. The parser currently recognizes individual identifiers.
-The AST and interpreter crates are scaffolds. See the [design](DESIGN.md)
+in early development. `rusty_smithy_parser::parse_document` parses `$version`,
+`namespace` and `use` statements into an owned, unresolved AST. Shapes and
+model assembly are still pending. See the [design](DESIGN.md)
 and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
+
+Headers accept `"2"`, `"2.0"` or no directive, selecting the supported 2.0
+subset. Other controls, metadata, text blocks and trailing shape declarations
+are rejected. Imports and `///` comments remain in source order. Statements,
+values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
+statements; the final line break is optional.
 
 ## Development
 

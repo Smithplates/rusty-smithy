@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[dev-dependencies]
+rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+rusty-smithy-parser = { path = "../rusty-smithy-parser" }
+
 [lints]
 workspace = true
