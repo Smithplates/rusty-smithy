@@ -39,8 +39,9 @@ the supported subset before accepting a model. Keep wire-specific dependencies
 out of the AST, parser and interpreter.
 
 The offline [prelude catalog](crates/rusty-smithy-interpreter/prelude/README.md)
-includes public data shapes, trait schemas and private dependencies. Only
-public data shapes can be member targets. Assembly rejects
+includes public data shapes, trait schemas and private dependencies. Private
+data shapes can be member targets only from `smithy.api`; trait definitions
+cannot be member targets. Assembly rejects
 duplicate shape IDs even for equivalent definitions; merging equivalent
 definitions and general model validation are deferred.
 
@@ -69,7 +70,8 @@ indexes and tagged literals. See the [delivery plan](PLAN.md).
 
 For 2.0 metadata, resolve IDs before comparing values. Check missing
 members as well as roots; Java can check only the root.
-Private prelude definitions are not visible as metadata targets.
+Metadata lookup uses the catalog for reserved roots, even during recovery from
+a redeclaration. Private prelude definitions are not visible as metadata targets.
 Ignore object key order but preserve array order. Compare integers and
 decimal/exponent literals as separate numeric categories (`1` differs from
 `1.0`), without Java floating-point rounding. Preserve the first spelling

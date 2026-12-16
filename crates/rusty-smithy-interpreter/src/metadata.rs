@@ -116,8 +116,8 @@ fn resolve_node<E>(
 }
 
 fn has_shape_id(shapes: &BTreeMap<String, ResolvedShape>, id: &str) -> bool {
-    if prelude::has_public_id(id) {
-        return true;
+    if let Some(exists) = prelude::public_id_status(id) {
+        return exists;
     }
     if let Some((root, member)) = id.split_once('$') {
         return matches!(
