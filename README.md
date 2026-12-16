@@ -22,7 +22,7 @@ Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
 See the [Java comparison](crates/integration-tests/fixtures/enums).
-Inline collections, mixins, resource bindings, defaults and member-qualified
+Inline collections, mixins, resource bindings and member-qualified
 aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
@@ -77,6 +77,12 @@ Lists require `member`; maps require `key` targeting a string and `value`.
 Unions require at least one alternative and may target `smithy.api#Unit`.
 Collection recursion must pass through a structure or union. A recursive
 union needs a terminating alternative. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
+
+Structure member assignments (`enabled: Boolean = true` followed by a line
+break) merge with explicit `@default` and `apply` traits. A structure member
+targeting a shape with a root default must repeat it or use `= null`. This
+includes prelude primitive aliases. Defaults support simple types and empty
+lists and maps. See the [default fixtures](crates/integration-tests/fixtures/defaults).
 
 ### Operations
 

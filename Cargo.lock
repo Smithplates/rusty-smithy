@@ -207,6 +207,7 @@ version = "0.1.0"
 name = "rusty-smithy-interpreter"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "rusty-smithy-ast",
 ]
 

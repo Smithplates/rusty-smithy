@@ -1,0 +1,3 @@
+ERROR DefaultTrait 8:5
+ERROR DefaultTrait 9:5
+ERROR DefaultTrait 10:24

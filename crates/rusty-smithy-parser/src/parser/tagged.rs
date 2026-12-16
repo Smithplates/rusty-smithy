@@ -142,6 +142,18 @@ mod tests {
     use rusty_smithy_ast::{Node, NodeKind, StatementKind};
     use test_case::test_case;
 
+    #[test_case(r#"#hex "ff""#, &NodeKind::String("/w==".into()); "hex blob")]
+    #[test_case(r#"#b "\x00""#, &NodeKind::String("AA==".into()); "binary blob")]
+    #[test_case(r#"#re "\d""#, &NodeKind::String(r"\d".into()); "raw string")]
+    #[test_case(r#"#timestamp "1970-01-01T00:00:01Z""#, &NodeKind::Number("1".into()); "epoch")]
+    fn lowers_tagged_assignment(input: &str, expected: &NodeKind) {
+        let source = format!("{{ 1. value: T = {input}\n}}");
+        let (shape, _) = preview(&source).parse_member_shape("structure").unwrap();
+        let value = shape.members()[0].default.as_ref().unwrap();
+        assert_eq!(&value.kind, expected);
+        assert_eq!(&source[value.span.clone()], input);
+    }
+
     #[test]
     fn lowers_tagged_trait_argument() {
         let mut parser = preview(r#"apply S @pattern(#re "^\d+$")"#);

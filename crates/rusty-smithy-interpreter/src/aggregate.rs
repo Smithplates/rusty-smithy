@@ -23,11 +23,17 @@ impl Model {
 
     pub(super) fn check_aggregates<E>(
         &self,
-        aggregates: &[(&str, &str, &Shape)],
+        ordered: &[(&str, &str, &Shape)],
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
-        for &(id, source, shape) in aggregates {
+        for &(id, source, shape) in ordered {
+            if matches!(
+                shape.kind,
+                rusty_smithy_ast::ShapeKind::Simple(_) | rusty_smithy_ast::ShapeKind::Operation(_)
+            ) {
+                continue;
+            }
             let name = &shape.name.span;
             for (index, kind) in self.aggregate_errors(id) {
                 let span = index

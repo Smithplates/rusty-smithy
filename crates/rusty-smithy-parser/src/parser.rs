@@ -314,7 +314,7 @@ impl Parser<'_> {
                     message: "duplicate member name",
                 });
             }
-            members.push(self.parse_member(name, annotations, index, enumeration.is_some())?);
+            members.push(self.parse_member(name, annotations, index, keyword)?);
         }
         if enumeration.is_some() && members.is_empty() {
             return Err(self.error("expected enum member"));
@@ -372,16 +372,23 @@ impl Parser<'_> {
         name: Range<usize>,
         annotations: Annotations,
         index: Option<SpannedText>,
-        is_enum: bool,
+        keyword: &str,
     ) -> Result<Member, ParseError> {
         self.skip_space();
-        let (target, end) = if is_enum {
-            let value = self.parse_enum_assignment()?;
+        let (target, end) = if EnumKind::from_keyword(keyword).is_some() {
+            let value = self.parse_assignment()?;
             let end = value.as_ref().map_or(name.end, |node| node.span.end);
             (Target::EnumValue(value), end)
         } else {
             self.parse_member_target()?
         };
+        let default = if keyword == "structure" {
+            self.skip_space();
+            self.parse_assignment()?
+        } else {
+            None
+        };
+        let end = default.as_ref().map_or(end, |node| node.span.end);
         let start = index
             .as_ref()
             .map_or(name.start, |digits| digits.span.start);
@@ -391,10 +398,11 @@ impl Parser<'_> {
             annotations,
             name: self.name(name),
             target,
+            default,
         })
     }
 
-    fn parse_enum_assignment(&mut self) -> Result<Option<Node>, ParseError> {
+    fn parse_assignment(&mut self) -> Result<Option<Node>, ParseError> {
         if self.current.kind != Kind::Equals {
             return Ok(None);
         }
@@ -669,7 +677,7 @@ mod tests {
             "a: b#T|.|U }",
             "a: T|$|other }",
             "a: b#T|$|other }",
-            "a: T |=| \"default\" }",
+            "a: T = \"default\" |}|",
             "a: T, /// café\n|a|: T }",
         ] {
             assert_error_span("namespace a\nstructure S { ", marked);

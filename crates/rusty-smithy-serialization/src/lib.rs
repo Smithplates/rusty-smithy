@@ -113,6 +113,9 @@ fn validate_model(model: &Model) -> Result<(), String> {
         }
     }
     model
+        .validate_defaults()
+        .map_err(|error| error.to_string())?;
+    model
         .metadata
         .values()
         .try_for_each(|value| validate_value(value, 0))

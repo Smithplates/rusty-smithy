@@ -10,6 +10,7 @@ use rusty_smithy_ast::{
 };
 
 mod aggregate;
+mod defaults;
 mod diagnostic;
 mod enums;
 mod metadata;
@@ -235,7 +236,7 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
 /// Findings follow declaration indexing, imports and traits, member targets,
-/// aggregate constraints, then metadata. Each pass follows input and syntax order.
+/// aggregate constraints, defaults, then metadata. Each pass follows input and syntax order.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -309,9 +310,10 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         bindings.push(imports);
     }
     applications.resolve_enums(files, emit)?;
-    let traits = applications.finish(emit)?;
+    let mut defaults = BTreeMap::new();
+    let traits = applications.finish(&mut defaults, emit)?;
     let mut resolved = BTreeMap::new();
-    let mut aggregates = Vec::new();
+    let mut ordered = Vec::new();
     let mut io_uses = operation::IoUses::default();
     for (&(source, document), imports) in files.iter().zip(bindings) {
         let namespace = namespace(document);
@@ -351,9 +353,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 continue;
             };
             if let Entry::Vacant(entry) = resolved.entry(id) {
-                if !matches!(shape.kind, ShapeKind::Simple(_) | ShapeKind::Operation(_)) {
-                    aggregates.push((declared_id.as_str(), source, shape));
-                }
+                ordered.push((declared_id.as_str(), source, shape));
                 let _ = entry.insert(definition);
             }
         }
@@ -363,7 +363,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         metadata: BTreeMap::new(),
         traits,
     };
-    model.check_aggregates(&aggregates, emit)?;
+    model.check_aggregates(&ordered, emit)?;
+    model.check_defaults(&ordered, &defaults, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }

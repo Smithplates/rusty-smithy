@@ -135,15 +135,14 @@ impl Applications {
             };
             insert(id, value, SourceRange::new(source, &annotation.span), emit)?;
         }
-        if let Some(Target::EnumValue(Some(node))) = member.map(|m| &m.target)
+        let assignment = member.and_then(|m| match &m.target {
+            Target::EnumValue(value) => value.as_ref().map(|node| (ENUM_VALUE, node)),
+            _ => m.default.as_ref().map(|node| (crate::defaults::ID, node)),
+        });
+        if let Some((id, node)) = assignment
             && let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
         {
-            insert(
-                ENUM_VALUE.into(),
-                value,
-                SourceRange::new(source, &node.span),
-                emit,
-            )?;
+            insert(id.into(), value, SourceRange::new(source, &node.span), emit)?;
         }
         Ok(())
     }
@@ -197,6 +196,7 @@ impl Applications {
                         for member in shape.kind.members() {
                             if member.annotations.first_span().is_some()
                                 || member.index.is_some()
+                                || member.default.is_some()
                                 || matches!(member.target, Target::EnumValue(Some(_)))
                             {
                                 self.attach(
@@ -275,7 +275,11 @@ impl Applications {
         Ok(())
     }
 
-    pub(super) fn finish<E>(self, emit: &mut Emit<'_, E>) -> Result<BTreeMap<String, Traits>, E> {
+    pub(super) fn finish<E>(
+        self,
+        defaults: &mut BTreeMap<String, SourceRange>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<BTreeMap<String, Traits>, E> {
         for (id, primary) in self.pending {
             if !self
                 .values
@@ -294,6 +298,9 @@ impl Applications {
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
+                if let Some((_, location)) = values.get(crate::defaults::ID) {
+                    drop(defaults.insert(target.clone(), location.clone()));
+                }
                 (
                     target,
                     values

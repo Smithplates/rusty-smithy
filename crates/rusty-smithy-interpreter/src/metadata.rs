@@ -124,7 +124,7 @@ fn lower_node<E>(
     })
 }
 
-fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
+pub(super) fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
     match (left, right) {
         (MetadataValue::Number(left), MetadataValue::Number(right)) => {
             are_numbers_equal(left, right)

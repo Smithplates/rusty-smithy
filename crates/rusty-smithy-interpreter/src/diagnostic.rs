@@ -121,6 +121,14 @@ pub enum DiagnosticKind {
     DuplicateEnumValue(String),
     /// Member index is outside the positive signed 32-bit range.
     InvalidMemberIndex,
+    /// Default applied outside a simple type, collection or eligible structure member.
+    InvalidDefaultTarget(String),
+    /// Default node incompatible with the target type.
+    InvalidDefaultValue(String),
+    /// A blob default string is not standard Base64.
+    InvalidBlobEncoding(String),
+    /// A structure member must repeat its target's default or explicitly use null.
+    DefaultMismatch(String),
     /// Incompatible applications to the same target.
     TraitConflict {
         /// Shape or member that received both applications.
@@ -137,9 +145,9 @@ impl Diagnostic {
     #[must_use]
     pub fn severity(&self) -> Severity {
         match self.kind {
-            DiagnosticKind::UnknownImport(_) | DiagnosticKind::DanglingDocumentation => {
-                Severity::Warning
-            }
+            DiagnosticKind::UnknownImport(_)
+            | DiagnosticKind::DanglingDocumentation
+            | DiagnosticKind::InvalidBlobEncoding(_) => Severity::Warning,
             DiagnosticKind::UnknownMetadataTarget(_)
             | DiagnosticKind::UnknownTraitValueTarget(_) => Severity::Danger,
             _ => Severity::Error,
@@ -194,6 +202,12 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::TraitConflict { target, trait_id } => {
                 write!(f, "conflicting trait {trait_id} on {target}")
+            }
+            Self::InvalidDefaultTarget(id) => write!(f, "default is not allowed on {id}"),
+            Self::InvalidDefaultValue(id) => write!(f, "invalid default value for {id}"),
+            Self::InvalidBlobEncoding(id) => write!(f, "blob default for {id} should use Base64"),
+            Self::DefaultMismatch(id) => {
+                write!(f, "{id} must repeat its target's default or use null")
             }
             Self::MetadataConflict(key) => write!(f, "metadata conflict for key `{key}`"),
         }

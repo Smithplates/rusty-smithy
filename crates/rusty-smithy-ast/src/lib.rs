@@ -409,6 +409,8 @@ pub struct Member {
     pub name: SpannedText,
     /// Target spelling or enum assignment as written.
     pub target: Target,
+    /// Structure member assignment. An explicit `null` is a node, not omission.
+    pub default: Option<Node>,
 }
 
 /// An explicit root reference or an implicit enum member target.

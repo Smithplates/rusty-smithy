@@ -91,28 +91,26 @@ fn resolves_imports_before_namespace_and_prelude() {
     ));
 }
 
-#[test]
-fn resolves_prelude_aliases() {
-    for target in [
-        "String",
-        "PrimitiveBoolean",
-        "PrimitiveByte",
-        "PrimitiveShort",
-        "PrimitiveInteger",
-        "PrimitiveLong",
-        "PrimitiveFloat",
-        "PrimitiveDouble",
-    ] {
-        let source = format!("namespace example\nstructure Record {{ value: {target} }}");
-        let document = parse_document(&source).unwrap();
-        let model = assemble(&[("test.smithy", &document)]).unwrap();
-        let ResolvedShape::Structure(members) = &model.shapes["example#Record"] else {
-            panic!("expected structure for {target}");
-        };
-        assert_eq!(members.len(), 1, "{target}");
-        assert_eq!(members[0].target, format!("smithy.api#{target}"));
-        assert_eq!(model.shapes.len(), 1, "{target}");
-    }
+#[test_case("String", "\"\""; "string")]
+#[test_case("PrimitiveBoolean", "false"; "boolean")]
+#[test_case("PrimitiveByte", "0"; "byte")]
+#[test_case("PrimitiveShort", "0"; "short")]
+#[test_case("PrimitiveInteger", "0"; "integer")]
+#[test_case("PrimitiveLong", "0"; "long")]
+#[test_case("PrimitiveFloat", "0"; "float")]
+#[test_case("PrimitiveDouble", "0"; "double")]
+fn resolves_prelude_aliases(target: &str, value: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace example\nstructure Record {{ value: {target} = {value}\n}}"
+    );
+    let document = parse_document(&source).unwrap();
+    let model = assemble(&[("test.smithy", &document)]).unwrap();
+    let ResolvedShape::Structure(members) = &model.shapes["example#Record"] else {
+        panic!("expected structure for {target}");
+    };
+    assert_eq!(members.len(), 1, "{target}");
+    assert_eq!(members[0].target, format!("smithy.api#{target}"));
+    assert_eq!(model.shapes.len(), 1, "{target}");
 }
 
 #[test]
