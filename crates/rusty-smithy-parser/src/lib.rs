@@ -1,0 +1,43 @@
+//! Smithy identifier validation.
+
+/// Returns whether `value` matches the Smithy identifier grammar.
+///
+/// Identifiers start with an ASCII letter or one or more underscores followed
+/// by an ASCII letter or digit. Remaining characters may also be underscores.
+#[must_use]
+pub fn is_valid_identifier(value: &str) -> bool {
+    !value.starts_with(|ch: char| ch.is_ascii_digit())
+        && !value.trim_start_matches('_').is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_identifier;
+
+    #[test]
+    fn identifier_grammar() {
+        let cases = [
+            ("", false),
+            ("_", false),
+            ("___", false),
+            ("a", true),
+            ("1", false),
+            ("_1", true),
+            ("__9_", true),
+            ("_a", true),
+            ("a_0_Z", true),
+            ("a-b", false),
+            ("a.b", false),
+            ("a\n", false),
+            ("é", false),
+            ("aé", false),
+        ];
+
+        for (value, expected) in cases {
+            assert_eq!(is_valid_identifier(value), expected, "{value:?}");
+        }
+    }
+}

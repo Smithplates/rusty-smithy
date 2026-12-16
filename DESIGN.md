@@ -1,0 +1,48 @@
+# Smithy IDL design
+
+Target a subset of Smithy 2.0 first. A useful first milestone loads two files
+in either order and resolves a structure member to a scalar in the other file.
+The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
+[shape ID rules](https://smithy.io/2.0/spec/model.html) define behavior.
+
+## Data flow
+
+1. `rusty-smithy-parser` reads one UTF-8 document by recursive descent. Distinguish
+   spaces, general whitespace and required line breaks. Preserve documentation
+   comments. Check section order, limit nesting and reject unsupported syntax
+   or trailing input with a located diagnostic.
+2. `rusty-smithy-ast` owns the unresolved syntax shared by parser and interpreter.
+   Keep statements, members and object entries in source order, including
+   duplicates. Pair each document with its source identity. Store half-open
+   byte ranges and derive display positions on demand. Preserve bare references
+   separately from quoted strings. No formatting tree or semantic lookup tables.
+3. `rusty-smithy-interpreter` indexes declarations across all documents before
+   resolving references. Imports belong to a file. Absolute IDs bypass lookup;
+   relative roots select import, same namespace, then prelude. Check existence
+   after selection, without falling back from a missing import. Resolve member
+   suffixes against the selected shape. Keep the resolved model separate.
+
+Add crate dependencies as their first consumers land. Both parser and
+interpreter will depend on the AST; neither needs to depend on the other.
+`integration-tests` will exercise the pipeline through public APIs.
+
+## Compatibility and verification
+
+Accept absent version for supported syntax. Initially interpret `"2"` as the
+highest supported minor, 2.0. Diagnose unsupported versions explicitly.
+The live reference also describes 2.1: defer inline collections, member
+indexes and tagged literals. Start with headers, scalar declarations and
+structures with explicit targets. Add node values and metadata next.
+
+Compare small fixtures against Java at `smithy-lang/smithy` commit
+`4a9450b5a32d46e16cec876c0c1c0ec0948d593a`. Use explicit `"2.0"` for parity:
+Java's [version selection](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Version.java#L63-L89)
+already knows 2.1.
+
+- [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
+  parses a file into deferred operations. An owned AST gives Rust callers
+  access to unresolved syntax without retaining parser callbacks.
+- [ModelAssembler](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelAssembler.java#L601-L645)
+  and [LoadOperationProcessor](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/LoadOperationProcessor.java#L129-L205)
+  separate loading from resolution. Test forward references, local shadowing,
+  file-local imports and unresolved targets following multibyte text.
