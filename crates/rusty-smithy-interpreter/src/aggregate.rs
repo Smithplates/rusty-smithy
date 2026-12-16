@@ -1,14 +1,16 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
 
-use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, prelude};
+use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, prelude};
+
+const DEFAULT: &str = "smithy.api#default";
 
 impl Model {
     /// Check aggregate constraints after checking unique names and resolving targets.
     ///
     /// # Errors
-    /// Returns the first invalid member set, target type or recursive definition.
+    /// Returns the first invalid member set, target type, default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
         for id in self.shapes.keys() {
             if let Some((_, kind)) = self.aggregate_errors(id).into_iter().next() {
@@ -33,9 +35,13 @@ impl Model {
                 let span = index
                     .and_then(|i| shape.kind.members().get(i))
                     .map_or(name, |member| match (&kind, &member.target) {
-                        (DiagnosticKind::UnexpectedMember(_), _) | (_, Target::EnumValue(_)) => {
-                            &member.name.span
-                        }
+                        (
+                            DiagnosticKind::UnexpectedMember(_)
+                            | DiagnosticKind::MemberCaseCollision(_)
+                            | DiagnosticKind::InvalidDefaultTarget(_),
+                            _,
+                        )
+                        | (_, Target::EnumValue(_)) => &member.name.span,
                         (_, Target::Absolute(text) | Target::Relative(text)) => &text.span,
                     });
                 emit(Diagnostic {
@@ -58,27 +64,47 @@ impl Model {
     fn aggregate_errors(&self, id: &str) -> Vec<(Option<usize>, DiagnosticKind)> {
         let shape = &self.shapes[id];
         let mut errors = Vec::new();
+        if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+            && self
+                .traits
+                .get(id)
+                .is_some_and(|traits| traits.contains_key(DEFAULT))
+        {
+            errors.push((None, DiagnosticKind::InvalidDefaultTarget(id.to_owned())));
+        }
         let required: &[&str] = match shape {
             ResolvedShape::List(_) => &["member"],
             ResolvedShape::Map(_) => &["key", "value"],
-            ResolvedShape::Enum(..) => return errors,
             ResolvedShape::Union(members) if members.is_empty() => {
-                return vec![(None, DiagnosticKind::EmptyUnion(id.to_owned()))];
+                errors.push((None, DiagnosticKind::EmptyUnion(id.to_owned())));
+                return errors;
             }
             _ => &[],
         };
-        for (i, member) in shape.members().iter().enumerate() {
+        let mut names = HashSet::new();
+        for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
             let kind = if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
-            } else if target == "smithy.api#Unit" && !matches!(shape, ResolvedShape::Union(_)) {
+            } else if matches!(shape, ResolvedShape::Union(_) | ResolvedShape::Enum(..))
+                && !names.insert(name.to_ascii_lowercase())
+            {
+                DiagnosticKind::MemberCaseCollision(format!("{id}${name}"))
+            } else if target == crate::UNIT
+                && !matches!(shape, ResolvedShape::Union(_) | ResolvedShape::Enum(..))
+            {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if matches!(shape, ResolvedShape::Map(_))
                 && name == "key"
-                && self.is_non_string_target(target)
+                && self.is_non_string_target(id, target)
             {
                 DiagnosticKind::InvalidMapKey(target.clone())
+            } else if traits.is_some_and(|traits| traits.contains_key(DEFAULT))
+                && (!matches!(shape, ResolvedShape::Structure(_))
+                    || self.is_invalid_structure_default_target(target))
+            {
+                DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
             } else {
                 continue;
             };
@@ -92,8 +118,21 @@ impl Model {
         errors
     }
 
+    // Unknown targets are already diagnosed during resolution.
+    fn is_invalid_structure_default_target(&self, target: &str) -> bool {
+        self.shapes.get(target).map_or_else(
+            || {
+                prelude::lookup(target).is_some_and(|shape| {
+                    !matches!(shape.kind, "list" | "map")
+                        && SimpleType::from_keyword(shape.kind).is_none()
+                })
+            },
+            |shape| matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_)),
+        )
+    }
+
     // Leave unresolved and forbidden targets to the resolution diagnostic.
-    fn is_non_string_target(&self, target: &str) -> bool {
+    fn is_non_string_target(&self, container: &str, target: &str) -> bool {
         match self.shapes.get(target) {
             Some(shape) => {
                 !self.is_trait(target)
@@ -104,58 +143,30 @@ impl Model {
                     )
             }
             None => prelude::lookup(target).is_some_and(|shape| {
-                shape.is_public && !shape.is_trait && !matches!(shape.kind, "string" | "enum")
+                let namespace = container.split_once('#').map_or("", |(ns, _)| ns);
+                shape.is_visible_from(namespace)
+                    && !shape.is_trait
+                    && !matches!(shape.kind, "string" | "enum")
             }),
         }
     }
 
     fn invalid_recursions(&self) -> BTreeSet<&str> {
         let mut collections = HashMap::new();
-        let mut unions = BTreeSet::new();
-        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut terminating = Vec::new();
         for (id, shape) in &self.shapes {
-            let id = id.as_str();
-            match shape {
-                ResolvedShape::List(fields) | ResolvedShape::Map(fields) => {
-                    let name = if matches!(shape, ResolvedShape::List(_)) {
-                        "member"
-                    } else {
-                        "value"
-                    };
-                    if let Some(field) = fields.iter().find(|m| m.name == name) {
-                        let _ = collections.insert(id, field.target.as_str());
-                    }
-                }
-                ResolvedShape::Union(fields) if !fields.is_empty() => {
-                    let _ = unions.insert(id);
-                    for field in fields {
-                        if matches!(
-                            self.shapes.get(&field.target),
-                            Some(ResolvedShape::Union(_))
-                        ) {
-                            parents.entry(&field.target).or_default().push(id);
-                        } else {
-                            // Structures have no required members in this subset.
-                            terminating.push(id);
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        while let Some(id) = terminating.pop() {
-            if unions.remove(id)
-                && let Some(containers) = parents.remove(id)
-            {
-                terminating.extend(containers);
+            let name = match shape {
+                ResolvedShape::List(_) => "member",
+                ResolvedShape::Map(_) => "value",
+                _ => continue,
+            };
+            if let Some(field) = shape.members().iter().find(|m| m.name == name) {
+                let _ = collections.insert(id.as_str(), field.target.as_str());
             }
         }
 
         // Each collection has one outgoing value edge. Remove each path once,
         // reporting only its cyclic suffix, never a chain leading into a cycle.
-        let mut invalid = unions;
+        let mut invalid = self.unterminated_aggregates();
         let mut path = Vec::new();
         for start in self.shapes.keys() {
             let mut id = start.as_str();
@@ -170,4 +181,57 @@ impl Model {
         }
         invalid
     }
+
+    fn unterminated_aggregates(&self) -> BTreeSet<&str> {
+        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut remaining = HashMap::new();
+        let mut terminating = Vec::new();
+        for (id, shape) in &self.shapes {
+            let id = id.as_str();
+            let is_union = match shape {
+                ResolvedShape::Union(members) if !members.is_empty() => true,
+                ResolvedShape::Structure(_) => false,
+                _ => continue,
+            };
+            let mut needed = usize::from(is_union);
+            for (member, traits) in self.members_with_traits(id, shape) {
+                if !is_union && !is_required(traits) {
+                    continue;
+                }
+                let target = member.target.as_str();
+                if matches!(
+                    self.shapes.get(target),
+                    Some(ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+                ) {
+                    parents.entry(target).or_default().push(id);
+                    needed += usize::from(!is_union);
+                } else if is_union {
+                    needed = 0;
+                    break;
+                }
+            }
+            if needed == 0 {
+                terminating.push(id);
+            } else {
+                let _ = remaining.insert(id, needed);
+            }
+        }
+        // A union needs one terminating alternative; a structure needs all required targets.
+        while let Some(target) = terminating.pop() {
+            for parent in parents.remove(target).into_iter().flatten() {
+                if let Some(needed) = remaining.get_mut(parent) {
+                    *needed -= 1;
+                    if *needed == 0 {
+                        let _ = remaining.remove(parent);
+                        terminating.push(parent);
+                    }
+                }
+            }
+        }
+        remaining.into_keys().collect()
+    }
+}
+
+fn is_required(traits: Option<&Traits>) -> bool {
+    traits.is_some_and(|traits| traits.contains_key("smithy.api#required"))
 }

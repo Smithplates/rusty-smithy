@@ -1,10 +1,14 @@
 //! Named Smithy 2.0 aggregates through the public parse, assemble and interchange APIs.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 
-use rusty_smithy_ast::{ShapeKind, StatementKind};
-use rusty_smithy_interpreter::{DiagnosticKind, Model, assemble, assemble_with_diagnostics};
+use rusty_smithy_ast::{ShapeKind, SimpleType, StatementKind};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, MetadataValue, Model, ModelVisitor, ResolvedMember, Traits, assemble,
+    assemble_with_diagnostics,
+};
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
@@ -112,12 +116,45 @@ fn matches_java_errors(name: &str, first: &str, event: &str) {
 #[test_case("list L { member: Missing }", "Missing", "unknown target"; "unknown list target")]
 #[test_case("list A { member: B }\nlist B { member: B }", "B", "invalid shape recursion in a#B"; "acyclic prefix excluded")]
 #[test_case("union A { next: B }\nunion B { next: A }", "A", "invalid shape recursion"; "no terminating union branch")]
+#[test_case("union U { next: S }\nstructure S { @required next: U }", "U", "invalid shape recursion in a#U"; "required union structure cycle")]
+#[test_case("union U { next: S }\nstructure S { next: U }\napply S$next @required", "U", "invalid shape recursion in a#U"; "required cycle via apply")]
+#[test_case("structure S { @required next: S }", "S", "invalid shape recursion in a#S"; "required structure cycle")]
+#[test_case("union U { next: S }\nstructure S { @required exit: String @required loop: U }", "U", "invalid shape recursion in a#U"; "structure requires every target")]
+#[test_case("union U { item: String Item: Integer }", "Item", "case-insensitive member ID collision: a#U$Item"; "case only union collision")]
+#[test_case("union U { next: String }\napply U$Next @documentation(\"text\")", "U$Next", "unknown apply target a#U$Next"; "apply keeps exact casing")]
+#[test_case("union U { @default(\"x\") next: String }", "next", "smithy.api#default cannot apply to a#U$next"; "union member default")]
+#[test_case("union U { next: String }\napply U$next @default(\"x\")", "next", "smithy.api#default cannot apply to a#U$next"; "union member default via apply")]
+#[test_case("union U { next: String }\napply U @default(null)", "U", "smithy.api#default cannot apply to a#U"; "union shape default via apply")]
+#[test_case("list L { @default(\"x\") member: String }", "member", "smithy.api#default cannot apply to a#L$member"; "list member default")]
+#[test_case("union U { next: String }\nstructure S { @default(null) alt: U }", "alt", "smithy.api#default cannot apply to a#S$alt"; "structure member default targeting union")]
 fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
     let error = assemble(&[("a", &doc)]).unwrap_err();
     assert_eq!(&source[error.span.clone()], token);
     assert!(error.message.contains(reason), "{error}");
+}
+
+#[test_case("union U { next: S }\nstructure S { next: U }"; "optional structure exit")]
+#[test_case("union U { next: S stop: Unit }\nstructure S { @required left: U @required right: U }"; "union exit satisfies both required members")]
+#[test_case("union U { next: S }\nstructure S { @required next: L }\nlist L { member: U }"; "empty collection exit")]
+#[test_case("@default([])\nlist L { member: String }\n@default({})\nmap M { key: String value: String }\nstructure S { @default([]) values: L }"; "legal collection defaults")]
+#[test_case("union U { Item: String }\napply U$Item @documentation(\"text\")"; "spelled union member and apply")]
+fn reloads_valid_aggregate(body: &str) {
+    let model = load([("a".into(), format!("namespace a\n{body}"))]);
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    assert_eq!(load(to_idl(&model).unwrap()), model);
+}
+
+#[test_case("smithy.api", &DiagnosticKind::InvalidMapKey("smithy.api#TraitDiffRule".into()); "visible private structure")]
+#[test_case("example", &DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into()); "invisible private structure")]
+fn checks_map_key_visibility_before_type(namespace: &str, expected: &DiagnosticKind) {
+    let source =
+        format!("namespace {namespace}\nmap M {{ key: smithy.api#TraitDiffRule value: String }}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("map", &doc)]);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(&report.diagnostics[0].kind, expected);
 }
 
 #[test_case("list L { member: String member: String }", "member"; "repeated member")]
@@ -138,10 +175,90 @@ fn rejects_aggregate_syntax(body: &str, token: &str) {
 #[test_case(r#""type":"map","key":{"target":"smithy.api#Integer"},"value":{"target":"smithy.api#String"}"#, "map key"; "non string key")]
 #[test_case(r#""type":"list","member":{"target":"a#S"}"#, "invalid shape recursion"; "list cycle")]
 #[test_case(r#""type":"list","member":{"target":"smithy.api#String"},"extra":{"target":"smithy.api#Integer"}"#, "unexpected member"; "unexpected direct field")]
+#[test_case(r#""type":"union","members":{"item":{"target":"smithy.api#String"},"Item":{"target":"smithy.api#Integer"}}"#, "case-insensitive member ID collision: a#S$Item"; "case only union collision")]
+#[test_case(r#""type":"union","members":{"next":{"target":"smithy.api#String","traits":{"smithy.api#default":"x"}}}"#, "smithy.api#default cannot apply to a#S$next"; "union member default")]
+#[test_case(r#""type":"map","key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#String","traits":{"smithy.api#default":null}}"#, "smithy.api#default cannot apply to a#S$value"; "map value default")]
 fn rejects_invalid_json(fields: &str, reason: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{"a#S":{{{fields}}}}}}}"#);
     let error = from_json_ast(&json).unwrap_err();
     assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn interchange_rejects_required_union_structure_cycle() {
+    let optional = r#"{"smithy":"2.0","shapes":{
+        "a#U":{"type":"union","members":{"next":{"target":"a#S"}}},
+        "a#S":{"type":"structure","members":{"next":{"target":"a#U"}}}
+    }}"#;
+    let required = optional.replace(
+        r#""target":"a#U""#,
+        r#""target":"a#U","traits":{"smithy.api#required":{}}"#,
+    );
+    assert!(
+        from_json_ast(&required)
+            .unwrap_err()
+            .contains("invalid shape recursion")
+    );
+
+    let mut model = from_json_ast(optional).unwrap();
+    drop(model.traits.insert(
+        "a#S$next".into(),
+        Traits::from([(
+            "smithy.api#required".into(),
+            MetadataValue::Object(BTreeMap::new()),
+        )]),
+    ));
+    assert!(
+        to_json_ast(&model)
+            .unwrap_err()
+            .contains("invalid shape recursion")
+    );
+    assert!(
+        to_idl(&model)
+            .unwrap_err()
+            .contains("invalid shape recursion")
+    );
+}
+
+#[test]
+fn legacy_visitor_receives_ordered_structures() {
+    #[derive(Default)]
+    struct LegacyVisitor<'a>(Vec<(&'a str, &'a [ResolvedMember])>);
+
+    impl<'a> ModelVisitor<'a> for LegacyVisitor<'a> {
+        type Error = std::convert::Infallible;
+
+        fn visit_metadata(&mut self, _: &'a str, _: &'a MetadataValue) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn visit_simple(&mut self, _: &'a str, _: SimpleType) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn visit_structure(
+            &mut self,
+            id: &'a str,
+            members: &'a [ResolvedMember],
+        ) -> Result<(), Self::Error> {
+            self.0.push((id, members));
+            Ok(())
+        }
+    }
+
+    let model = load([(
+        "a".into(),
+        "namespace a\nstructure S { z: String a: Integer }\nunion U { alt: S }".into(),
+    )]);
+    let mut visitor = LegacyVisitor::default();
+    model.visit(&mut visitor).unwrap();
+    let [(id, [first, second])] = visitor.0.as_slice() else {
+        panic!("expected one structure with two members")
+    };
+    assert_eq!(
+        (*id, first.name.as_str(), second.name.as_str()),
+        ("a#S", "z", "a")
+    );
 }
 
 #[test]
@@ -177,7 +294,7 @@ fn checks_metadata_member_existence(member: &str) {
 fn writers_reject_invalid_programmatic_map_key() {
     let mut model = from_json_ast(EXPECTED).unwrap();
     *model.shapes.get_mut("keys#Label").unwrap() =
-        rusty_smithy_interpreter::ResolvedShape::Simple(rusty_smithy_ast::SimpleType::Integer);
+        rusty_smithy_interpreter::ResolvedShape::Simple(SimpleType::Integer);
     assert!(to_idl(&model).unwrap_err().contains("map key"));
     assert!(to_json_ast(&model).unwrap_err().contains("map key"));
 }

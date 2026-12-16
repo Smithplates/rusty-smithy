@@ -58,7 +58,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
                 ));
             }
             if !model.shapes.contains_key(&member.target)
-                && !prelude::is_member_target(&member.target)
+                && !prelude::is_member_target_from(&member.target, namespace)
             {
                 return Err(format!(
                     "unknown target {} for {id}${}",
