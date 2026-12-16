@@ -24,7 +24,14 @@ description: Run an independent review and fix loop for a rusty-smithy GitHub pu
    repository at the reviewed head, including unchanged crates, tests, scripts
    and skills. Try domain synonyms, types, call patterns, distinctive operations
    and diagnostic text. Trace callers to find features already provided by
-   composing existing functions. Semantic search can suggest candidates.
+   composing existing functions. For Rust changes run both checks with
+   `RANGE="$(git merge-base <base-SHA> <head-SHA>)..<head-SHA>"` (replace
+   placeholders with verified SHAs):
+   - `cargo xtask code-search duplicates --delta "$RANGE" --format json`
+   - `cargo xtask code-search semantic-similarity --delta "$RANGE" --format json`
+
+   Inspect the strongest matches. If inference is unavailable, record that
+   and continue with structural and manual searches.
 2. Compare inputs, outputs, errors, spans and side effects. Check callers and
    tests; try the same boundary cases against both paths when practical.
    Similarity scores and matching examples alone cannot prove equivalence.

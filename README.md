@@ -19,6 +19,79 @@ cargo test --locked --workspace --all-features --doc
 
 See [AGENTS.md](AGENTS.md) for the contribution workflow.
 
+## Local code search
+
+From the workspace root:
+
+```sh
+cargo xtask code-search find "validate a Smithy identifier" --exclude-tests
+cargo xtask code-search semantic-similarity --symbol Extractor::record --module xtask::extract
+cargo xtask code-search duplicates --delta origin/main..HEAD --format json
+cargo xtask code-search semantic-similarity --delta HEAD~1..HEAD --threshold 0.75
+```
+
+`duplicates` compares Rust token structure without a model. It ignores
+formatting and comments, numbers identifiers in first-use order, and preserves
+keywords, delimiters, operators and literal spelling. A score of 1 means
+identical normalized tokens. Near matches use the Dice similarity of token
+triples. Renamed types and calls can look identical even when behavior differs.
+
+`semantic-similarity` compares functions using code embeddings. `find` embeds
+a description or snippet to search the working tree. The two embedding
+commands require [uv](https://docs.astral.sh/uv/) for local CPU inference.
+
+Both comparison modes scan all functions by default. Narrow the query sources:
+
+- `--delta A..B` compares the two commits directly, without checking them out.
+  Only functions added or changed in B are queries. Candidates include unchanged
+  functions in B, so a new copy of an old helper is discoverable. Deleted
+  functions, the working tree and the index are excluded.
+- `--base REV` instead compares the working tree to the merge base of `HEAD`
+  and `REV`. This includes staged, unstaged and nonignored untracked changes.
+- `--symbol NAME` selects one function. Combine with either revision option
+  to query it only if it changed. Use a unique bare name, `Type::method`,
+  a qualified symbol or the printed `path:line:column`.
+
+All three commands accept:
+
+- `--module xtask::extract`: limit both sources and candidates to a module
+  and its descendants. Names follow `crates/<package>/src`, conventional
+  Rust file paths and inline modules. Package hyphens become underscores.
+  These are search labels; custom `#[path]` mappings are not resolved.
+- `--exclude-tests`: skip modules named `tests`, `crates/integration-tests`
+  and functions under `#[test]` or simple `#[cfg(test)]` attributes in the
+  same file (file, inline module, trait, impl or function). No compound `cfg`
+  evaluation. `#[cfg(test)] mod support;` does not exclude `support.rs`.
+- `--threshold`: inclusive minimum score. Structural scores range from 0 to 1
+  (default cutoff 0.8). Cosine scores range from -1 to 1 (default no cutoff).
+- `--limit`: neighbors per query before mirrored pairs are removed (default 5).
+- `--format text|json`: JSON returns `candidate`, `score` and, for pairs,
+  `source`. Locations include file, one-based start line and column including attributes, module
+  and qualified symbol.
+
+The scanner reads UTF-8 Rust
+sources, including methods, nested functions and tests. It skips symlinks,
+reports and skips non-UTF-8 paths, and does not expand macros.
+
+For change detection, each function matches at most one identical function
+at the same file path in the earlier snapshot. The comparison includes attributes,
+comments and whitespace within the function span, inline module, simple
+owner name and test scope. Reordering functions is unchanged; extra copies
+count as changed. All functions in
+new, renamed or untracked files count as changed, as do those whose previous
+file was binary, non-UTF-8 or unparseable.
+
+A high score can also mean opposite behavior with
+similar syntax. Check contracts before reusing code. Scores never fail CI.
+
+The first embedding search downloads Python dependencies and about 164 MB of pinned,
+checksum-verified [Jina model assets](https://huggingface.co/jinaai/jina-embeddings-v2-base-code/tree/516f4baf13dec4ddddda8631e019b5737c8bc250).
+Source and queries stay local. Each input is capped at 32,768 characters
+then 512 tokens. Model files and vectors are cached by revision and content
+under `$XDG_CACHE_HOME/rusty-smithy` (default `~/.cache/rusty-smithy`).
+Ordinary workspace tests require neither uv nor model downloads.
+Run `cargo test -p xtask -- --ignored` for the real-model retrieval check.
+
 ## GitHub Releases
 
 Update `workspace.package.version` in `Cargo.toml` and regenerate `Cargo.lock`
