@@ -87,12 +87,23 @@ fn coalesces_matching_indexes(annotation: &str, digits: &str) {
 
 #[test_case("2147483648"; "first out of range")]
 #[test_case("99999999999999999999999999999"; "unbounded digits")]
-fn overflow_is_located_before_protocol_validation(digits: &str) {
+#[test_case("+1"; "leading plus")]
+#[test_case("01"; "leading zero")]
+fn invalid_index_is_located_before_protocol_validation(digits: &str) {
     let source = SHORT.replace("1. name", &format!("{digits}. name"));
     let doc = indexed(&source, digits);
-    let report = assemble_with_diagnostics(&[("doc", &doc)]);
+    let files = [("doc", &doc)];
+    let fail_fast = assemble(&files).unwrap_err();
+    assert_eq!(
+        fail_fast.message,
+        DiagnosticKind::InvalidMemberIndex.to_string()
+    );
+    assert_eq!(&source[fail_fast.span], digits);
+
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
     let [error] = report.diagnostics.as_slice() else {
-        panic!("expected overflow")
+        panic!("expected invalid member index")
     };
     assert_eq!(error.kind, DiagnosticKind::InvalidMemberIndex);
     assert_eq!(&source[error.primary.span.clone()], digits);

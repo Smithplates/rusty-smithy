@@ -82,7 +82,10 @@ impl Applications {
             )?;
         }
         let shorthand = index
-            .filter(|index| matches!(index.value.parse::<i32>(), Ok(1..)))
+            .filter(|index| {
+                matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
+                    && index.value.parse::<i32>().is_ok()
+            })
             .map(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);

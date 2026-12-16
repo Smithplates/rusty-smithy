@@ -92,7 +92,7 @@ pub enum DiagnosticKind {
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
     ImmutablePrelude(String),
-    /// Member index is outside the positive signed 32-bit range.
+    /// Member index is malformed or outside the positive signed 32-bit range.
     InvalidMemberIndex,
     /// Incompatible applications to the same target.
     TraitConflict {
@@ -140,9 +140,9 @@ impl fmt::Display for DiagnosticKind {
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
-            Self::InvalidMemberIndex => {
-                f.write_str("member index must be between 1 and 2147483647")
-            }
+            Self::InvalidMemberIndex => f.write_str(
+                "member index must use decimal digits without leading zeros and be between 1 and 2147483647",
+            ),
             Self::TraitConflict { target, trait_id } => {
                 write!(f, "conflicting trait {trait_id} on {target}")
             }
