@@ -2,15 +2,31 @@
 
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
 in early development. `rusty_smithy_parser::parse_document` parses `$version`,
-`namespace` and `use` statements into an owned, unresolved AST. Shapes and
-model assembly are still pending. See the [design](DESIGN.md)
+`namespace`, `use`, all 13 simple shape types and structures with explicit
+member targets into an owned, unresolved AST. See the [design](DESIGN.md)
 and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
 
 Headers accept `"2"`, `"2.0"` or no directive, selecting the supported 2.0
-subset. Other controls, metadata, text blocks and trailing shape declarations
-are rejected. Imports and `///` comments remain in source order. Statements,
+subset. Other controls, metadata, text blocks, traits, mixins, defaults and
+member-qualified targets are unsupported. Imports and `///` comments remain
+in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
 statements; the final line break is optional.
+
+```smithy
+$version: "2.0"
+namespace example.weather
+
+structure Forecast {
+    city: City
+    temperature: smithy.api#Double
+}
+string City
+```
+
+The parser preserves `City` as a relative target and `smithy.api#Double` as
+an absolute target. It accepts forward and unknown references. A repeated
+member name is a syntax error at the second name.
 
 ## Development
 
