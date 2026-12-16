@@ -40,10 +40,13 @@ the version check alone.
    required statement breaks, section order, EOF, nesting limits and progress.
 5. **Assemble.** After indexing shapes, resolve metadata IDs under `smithy.api`
    or their explicit namespace, independent of imports. Check member IDs.
-   Compare values without spans or object order. Append top-level arrays in
-   input order, retain equal non-arrays, report both locations on conflicts.
+   Compare values without spans or object order. For #5, append top-level
+   arrays in input order as a deterministic local choice; the [spec](https://smithy.io/2.0/spec/model.html#metadata-conflicts)
+   requires concatenation but leaves the resulting order unspecified. Retain
+   equal non-arrays and report both locations on conflicts.
 6. **Verify.** Parse and assemble through public APIs. Test missing targets,
-   local shadowing, lossless numbers, mixed files and diagnostics. Update
+   local shadowing, lossless numbers, mixed files, exact array order under
+   the local contract in both input orders, and diagnostics. Update
    coverage and limitations. Keep traits, defaults, general controls and
    tagged literals out of this increment.
 
@@ -84,10 +87,11 @@ Rust currently uses the supported 2.0 subset.
   multibyte text, CRLF, comments, multiple files and ordering permutations.
 - Keep the AST independent of resolution. Index before lookup, expand
   synthetic and inherited shapes before final validation, and retain source
-  locations for generated IDs. Avoid depending on input order except where
-  the spec requires it, notably metadata arrays.
+  locations for generated IDs. Avoid depending on input order except for
+  explicitly chosen behavior, such as the #5 metadata array contract.
 - Compare shape IDs, kinds, effective members, relationships, traits,
-  defaults and metadata. Normalize only incidental ordering. Record any
+  defaults and metadata. Normalize only incidental ordering; do not treat a
+  different spec-conforming metadata merge order as incompatible. Record any
   intentional difference instead of silently weakening expected outputs.
 - Exercise deep, malformed and adversarial inputs without panics or
   unbounded recursion. Include large numbers, Unicode, cycles and repeated
