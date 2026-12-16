@@ -11,6 +11,7 @@ use crate::{
 
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
+const ERROR: &str = "smithy.api#error";
 
 /// Absolute operation relationships, independent of inline or named syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +67,7 @@ pub(super) fn validate_target(
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
     let has = |id: &str| traits.is_some_and(|values| values.contains_key(id));
-    let error = has("smithy.api#error");
+    let error = has(ERROR);
     if is_structure
         && !has("smithy.api#trait")
         && !has("smithy.api#mixin")
@@ -139,7 +140,30 @@ impl ResolvedOperation {
     }
 }
 
-pub(super) type IoUses = BTreeMap<String, SourceRange>;
+#[derive(Default)]
+pub(super) struct IoUses {
+    first: BTreeMap<String, SourceRange>,
+    rejected_inline: BTreeMap<String, &'static str>,
+}
+
+impl IoUses {
+    pub(super) fn covers_conflict(&self, target: &str, left: &str, right: &str) -> bool {
+        let Some(&marker) = self.rejected_inline.get(target) else {
+            return false;
+        };
+        let other = if left == marker {
+            right
+        } else if right == marker {
+            left
+        } else {
+            return false;
+        };
+        matches!(
+            (marker, other),
+            (INPUT, OUTPUT | ERROR) | (OUTPUT, INPUT | ERROR)
+        )
+    }
+}
 
 pub(super) fn resolve<E>(
     properties: &[OperationProperty],
@@ -163,6 +187,10 @@ pub(super) fn resolve<E>(
         let values = traits.get(&id);
         let location = || SourceRange::new(source, &text.span);
         if let Err(kind) = validate_target(property, &id, structure, values) {
+            if inline {
+                let marker = if property == "input" { INPUT } else { OUTPUT };
+                let _ = used.rejected_inline.insert(id.clone(), marker);
+            }
             emit(Diagnostic {
                 kind,
                 primary: location(),
@@ -171,14 +199,14 @@ pub(super) fn resolve<E>(
                     .or_else(|| definition.map(|d| SourceRange::new(d.source, &d.shape.name.span))),
             })?;
         } else if is_io(values) {
-            if let Some(first) = used.get(&id) {
+            if let Some(first) = used.first.get(&id) {
                 emit(Diagnostic {
                     kind: DiagnosticKind::ReusedOperationIo(id.clone()),
                     primary: location(),
                     related: Some(first.clone()),
                 })?;
             } else {
-                drop(used.insert(id.clone(), location()));
+                drop(used.first.insert(id.clone(), location()));
             }
         }
         Ok::<_, E>(id)

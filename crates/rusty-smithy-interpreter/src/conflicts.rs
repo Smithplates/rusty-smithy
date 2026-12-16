@@ -1,10 +1,8 @@
 //! Check declared incompatibilities after merging applications and mixins.
 
-use std::collections::BTreeSet;
-
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, SourceRange,
-    traits::Origins,
+    mixins::TraitOrigins, operation::IoUses,
 };
 
 impl Model {
@@ -54,28 +52,19 @@ impl Model {
 
     pub(super) fn check_conflicts<E>(
         &self,
-        origins: &Origins,
+        origins: &TraitOrigins<'_>,
         declarations: &Declarations<'_>,
-        invalid_io: &BTreeSet<String>,
+        io_uses: &IoUses,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_conflicts(|target, mut pairs| {
-            // A contradictory input/output marker already invalidated its operation.
-            if invalid_io.contains(target) {
-                pairs.retain(|(left, right)| {
-                    !matches!(left.as_str(), "smithy.api#input" | "smithy.api#output")
-                        || !matches!(
-                            right.as_str(),
-                            "smithy.api#input" | "smithy.api#output" | "smithy.api#error"
-                        )
-                });
-            }
+            pairs.retain(|(left, right)| !io_uses.covers_conflict(target, left, right));
             let Some((left, right)) = pairs.first() else {
                 return Ok(());
             };
             let mut sites = [left, right]
                 .into_iter()
-                .filter_map(|id| origins.get(target)?.get(id))
+                .filter_map(|id| origins.get(target, id))
                 .collect::<Vec<_>>();
             sites.sort_unstable_by_key(|site| site.order);
             let primary = sites.pop().map(|site| site.first.clone()).or_else(|| {
