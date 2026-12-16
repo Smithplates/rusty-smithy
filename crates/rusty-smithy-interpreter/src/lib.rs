@@ -6,7 +6,7 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Member, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
+    Document, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
 };
 
 mod diagnostic;
@@ -158,7 +158,36 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
 type Declarations<'a> = BTreeMap<String, (&'a str, &'a Shape)>;
 
-fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+struct ImportBinding<'a> {
+    target: &'a SpannedText,
+    kind: Option<RootKind>,
+}
+
+#[derive(Clone, Copy)]
+enum RootKind {
+    Data,
+    Trait,
+}
+
+fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Option<RootKind> {
+    if declarations.contains_key(id) {
+        return Some(RootKind::Data);
+    }
+    prelude::lookup(id)
+        .filter(|shape| shape.is_visible_from(namespace))
+        .map(|shape| {
+            if shape.is_trait {
+                RootKind::Trait
+            } else {
+                RootKind::Data
+            }
+        })
+}
+
+fn collect_declarations<'a, E>(
+    files: &[(&'a str, &'a Document)],
+    emit: &mut Emit<'_, E>,
+) -> Result<Declarations<'a>, E> {
     let mut declarations = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
@@ -185,15 +214,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             })?;
         }
     }
+    Ok(declarations)
+}
 
+fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+    let declarations = collect_declarations(files, emit)?;
     let mut resolved = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
-        let imports = resolve_imports(source, document, &declarations, emit)?;
-        let scope = Scope::File {
-            namespace,
-            imports: &imports,
-        };
+        let imports = resolve_imports(source, document, namespace, &declarations, emit)?;
         let mut dangling = document.dangling_documentation.as_slice();
         let mut warn_before = |offset, emit: &mut Emit<'_, E>| {
             while let Some((span, rest)) = dangling.split_first()
@@ -226,9 +255,9 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
                 emit(Diagnostic {
-                    kind: DiagnosticKind::ImportCollision(id.clone(), import.value.clone()),
+                    kind: DiagnosticKind::ImportCollision(id.clone(), import.target.value.clone()),
                     primary: SourceRange::new(source, &shape.name.span),
-                    related: Some(SourceRange::new(source, &import.span)),
+                    related: Some(SourceRange::new(source, &import.target.span)),
                 })?;
             }
             let shape = match &shape.kind {
@@ -241,7 +270,18 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                             reject_traits(source, span, emit)?;
                         }
                         warn_before(member.name.span.start, emit)?;
-                        fields.push(resolve_member(source, member, scope, &declarations, emit)?);
+                        let target = resolve_target(
+                            source,
+                            namespace,
+                            &imports,
+                            &declarations,
+                            &member.target,
+                            emit,
+                        )?;
+                        fields.push(ResolvedMember {
+                            name: member.name.value.clone(),
+                            target,
+                        });
                     }
                     ResolvedShape::Structure(fields)
                 }
@@ -254,34 +294,6 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     Ok(Model {
         shapes: resolved,
         metadata,
-    })
-}
-
-fn resolve_member<E>(
-    source: &str,
-    member: &Member,
-    scope: Scope<'_>,
-    declarations: &Declarations<'_>,
-    emit: &mut Emit<'_, E>,
-) -> Result<ResolvedMember, E> {
-    let (Target::Absolute(text) | Target::Relative(text)) = &member.target;
-    let (target, import) = ShapeId::split(&text.value).resolve(scope, declarations);
-    if !declarations.contains_key(&target) && !prelude::is_member_target(&target) {
-        let kind =
-            if prelude::lookup(&target).is_some_and(|shape| shape.is_public && shape.is_trait) {
-                DiagnosticKind::TraitTarget(target.clone())
-            } else {
-                DiagnosticKind::UnknownTarget(target.clone())
-            };
-        emit(Diagnostic {
-            kind,
-            primary: SourceRange::new(source, &text.span),
-            related: import.map(|binding| SourceRange::new(source, &binding.span)),
-        })?;
-    }
-    Ok(ResolvedMember {
-        name: member.name.value.clone(),
-        target,
     })
 }
 
@@ -317,10 +329,11 @@ fn shapes(document: &Document) -> impl Iterator<Item = &Shape> {
 fn resolve_imports<'a, E>(
     source: &str,
     document: &'a Document,
+    namespace: &str,
     declarations: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
-) -> Result<BTreeMap<&'a str, &'a SpannedText>, E> {
-    let mut imports: BTreeMap<&str, &SpannedText> = BTreeMap::new();
+) -> Result<BTreeMap<&'a str, ImportBinding<'a>>, E> {
+    let mut imports: BTreeMap<&str, ImportBinding<'_>> = BTreeMap::new();
     for statement in &document.statements {
         let StatementKind::Use(import) = &statement.kind else {
             continue;
@@ -329,15 +342,24 @@ fn resolve_imports<'a, E>(
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         if let Some(previous) = imports.get(name) {
             emit(Diagnostic {
-                kind: DiagnosticKind::ConflictingImports(id.to_owned(), previous.value.clone()),
+                kind: DiagnosticKind::ConflictingImports(
+                    id.to_owned(),
+                    previous.target.value.clone(),
+                ),
                 primary: SourceRange::new(source, &import.span),
-                related: Some(SourceRange::new(source, &previous.span)),
+                related: Some(SourceRange::new(source, &previous.target.span)),
             })?;
             continue;
         }
-        let _ = imports.insert(name, import);
-        let imported = ShapeId::split(id);
-        if imported.member.is_some() || !imported.exists(declarations) {
+        let kind = lookup_root(id, namespace, declarations);
+        let _ = imports.insert(
+            name,
+            ImportBinding {
+                target: import,
+                kind,
+            },
+        );
+        if kind.is_none() {
             emit(Diagnostic {
                 kind: DiagnosticKind::UnknownImport(id.to_owned()),
                 primary: SourceRange::new(source, &import.span),
@@ -346,6 +368,34 @@ fn resolve_imports<'a, E>(
         }
     }
     Ok(imports)
+}
+
+fn resolve_target<E>(
+    source: &str,
+    namespace: &str,
+    imports: &BTreeMap<&str, ImportBinding<'_>>,
+    declarations: &Declarations<'_>,
+    target: &Target,
+    emit: &mut Emit<'_, E>,
+) -> Result<String, E> {
+    let (Target::Absolute(text) | Target::Relative(text)) = target;
+    let (id, import) =
+        ShapeId::split(&text.value).resolve(Scope::File { namespace, imports }, declarations);
+    let resolved = import.map_or_else(
+        || lookup_root(&id, namespace, declarations),
+        |binding| binding.kind,
+    );
+    let kind = match resolved {
+        Some(RootKind::Data) => return Ok(id),
+        Some(RootKind::Trait) => DiagnosticKind::TraitTarget(id.clone()),
+        None => DiagnosticKind::UnknownTarget(id.clone()),
+    };
+    emit(Diagnostic {
+        kind,
+        primary: SourceRange::new(source, &text.span),
+        related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
+    })?;
+    Ok(id)
 }
 
 /// Whether an absolute root ID is reserved by the prelude, including private shapes.
