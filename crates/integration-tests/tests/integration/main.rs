@@ -7,5 +7,6 @@ mod headers;
 mod lexical;
 mod metadata;
 mod nodes;
+mod prelude;
 mod resolution;
 mod shapes;

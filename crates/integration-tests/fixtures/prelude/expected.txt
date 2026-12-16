@@ -1,0 +1,6 @@
+smithy.api#String
+smithy.api#PrimitiveInteger
+smithy.api#required
+smithy.api#http$uri
+smithy.api#tags$member
+example#required

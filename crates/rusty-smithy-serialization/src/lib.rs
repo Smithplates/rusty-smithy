@@ -6,7 +6,7 @@ mod json;
 
 use std::collections::HashSet;
 
-use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, is_prelude_id};
+use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, is_prelude_id, prelude};
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
@@ -29,7 +29,9 @@ fn validate_model(model: &Model) -> Result<(), String> {
                 if !is_valid_identifier(&member.name) || !names.insert(&member.name) {
                     return Err(format!("invalid or repeated member {id}${}", member.name));
                 }
-                if !model.shapes.contains_key(&member.target) && !is_prelude_id(&member.target) {
+                if !model.shapes.contains_key(&member.target)
+                    && !prelude::is_member_target(&member.target)
+                {
                     return Err(format!(
                         "unknown target {} for {id}${}",
                         member.target, member.name

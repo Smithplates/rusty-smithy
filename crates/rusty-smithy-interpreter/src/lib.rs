@@ -11,6 +11,7 @@ use rusty_smithy_ast::{
 
 mod diagnostic;
 mod metadata;
+pub mod prelude;
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -200,9 +201,17 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                     for member in members {
                         let (target, text, import) =
                             resolve_target(namespace, &imports, &declarations, &member.target);
-                        if !declarations.contains_key(&target) && !is_prelude_id(&target) {
+                        if !declarations.contains_key(&target)
+                            && !prelude::is_member_target(&target)
+                        {
+                            let kind =
+                                if prelude::lookup(&target).is_some_and(|shape| shape.is_trait) {
+                                    DiagnosticKind::TraitTarget(target.clone())
+                                } else {
+                                    DiagnosticKind::UnknownTarget(target.clone())
+                                };
                             emit(Diagnostic {
-                                kind: DiagnosticKind::UnknownTarget(target.clone()),
+                                kind,
                                 primary: SourceRange::new(source, &text.span),
                                 related: import
                                     .map(|binding| SourceRange::new(source, &binding.span)),
@@ -270,7 +279,7 @@ fn resolve_imports<'a, E>(
             continue;
         }
         let _ = imports.insert(name, import);
-        if !declarations.contains_key(id) && !is_prelude_id(id) {
+        if !declarations.contains_key(id) && !prelude::has_public_id(id) {
             emit(Diagnostic {
                 kind: DiagnosticKind::UnknownImport(id.to_owned()),
                 primary: SourceRange::new(source, &import.span),
@@ -303,35 +312,12 @@ fn resolve_target<'a>(
     }
 }
 
-/// Whether an absolute ID names a built-in shape in the supported prelude.
+/// Whether an absolute root ID is reserved by the prelude, including private shapes.
 #[must_use]
 pub fn is_prelude_id(id: &str) -> bool {
-    id.strip_prefix("smithy.api#").is_some_and(is_prelude_name)
+    prelude::lookup(id).is_some()
 }
 
 fn is_prelude_name(name: &str) -> bool {
-    matches!(
-        name,
-        "BigDecimal"
-            | "BigInteger"
-            | "Blob"
-            | "Boolean"
-            | "Byte"
-            | "Document"
-            | "Double"
-            | "Float"
-            | "Integer"
-            | "Long"
-            | "Short"
-            | "String"
-            | "Timestamp"
-            | "PrimitiveBoolean"
-            | "PrimitiveByte"
-            | "PrimitiveDouble"
-            | "PrimitiveFloat"
-            | "PrimitiveInteger"
-            | "PrimitiveLong"
-            | "PrimitiveShort"
-            | "Unit"
-    )
+    prelude::by_name(name).is_some_and(|shape| shape.is_public)
 }

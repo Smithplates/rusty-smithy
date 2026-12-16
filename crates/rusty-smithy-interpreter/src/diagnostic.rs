@@ -76,6 +76,8 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Member targeting an undefined shape.
     UnknownTarget(String),
+    /// Member targeting a trait definition rather than a data shape.
+    TraitTarget(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
     /// Literal key with incompatible metadata values.
@@ -106,6 +108,7 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
+            Self::TraitTarget(id) => write!(f, "trait definition {id} cannot be a member target"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::MetadataConflict(key) => write!(f, "metadata conflict for key `{key}`"),
         }

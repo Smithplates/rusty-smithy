@@ -38,8 +38,9 @@ it does not invent source spans or file-local imports. Both directions check
 the supported subset before accepting a model. Keep wire-specific dependencies
 out of the AST, parser and interpreter.
 
-The supported [prelude](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/resources/software/amazon/smithy/model/loader/prelude.smithy#L9-L60)
-includes 13 simple types, seven `Primitive` types and `Unit`. Assembly rejects
+The offline [prelude catalog](crates/rusty-smithy-interpreter/prelude/README.md)
+includes public data shapes, trait schemas and private dependencies. Only
+public data shapes can be member targets. Assembly rejects
 duplicate shape IDs even for equivalent definitions; merging equivalent
 definitions and general model validation are deferred.
 
@@ -68,7 +69,7 @@ indexes and tagged literals. See the [delivery plan](PLAN.md).
 
 For 2.0 metadata, resolve IDs before comparing values. Check missing
 members as well as roots; Java can check only the root.
-Only the current prelude subset is indexed.
+Private prelude definitions are not visible as metadata targets.
 Ignore object key order but preserve array order. Compare integers and
 decimal/exponent literals as separate numeric categories (`1` differs from
 `1.0`), without Java floating-point rounding. Preserve the first spelling

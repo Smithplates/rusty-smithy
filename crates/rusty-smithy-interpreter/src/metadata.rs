@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
 
-use crate::{Diagnostic, DiagnosticKind, Emit, ResolvedShape, SourceRange, is_prelude_id};
+use crate::{Diagnostic, DiagnosticKind, Emit, ResolvedShape, SourceRange, prelude};
 
 /// A resolved metadata value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +116,9 @@ fn resolve_node<E>(
 }
 
 fn has_shape_id(shapes: &BTreeMap<String, ResolvedShape>, id: &str) -> bool {
+    if prelude::has_public_id(id) {
+        return true;
+    }
     if let Some((root, member)) = id.split_once('$') {
         return matches!(
             shapes.get(root),
@@ -123,7 +126,7 @@ fn has_shape_id(shapes: &BTreeMap<String, ResolvedShape>, id: &str) -> bool {
                 if members.iter().any(|candidate| candidate.name == member)
         );
     }
-    shapes.contains_key(id) || is_prelude_id(id)
+    shapes.contains_key(id)
 }
 
 fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
