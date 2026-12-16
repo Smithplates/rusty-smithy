@@ -117,6 +117,7 @@ dependencies = [
  "rusty-smithy-ast",
  "rusty-smithy-interpreter",
  "rusty-smithy-parser",
+ "rusty-smithy-serialization",
 ]
 
 [[package]]
@@ -177,6 +178,17 @@ name = "rusty-smithy-parser"
 version = "0.1.0"
 dependencies = [
  "rusty-smithy-ast",
+]
+
+[[package]]
+name = "rusty-smithy-serialization"
+version = "0.1.0"
+dependencies = [
+ "rusty-smithy-ast",
+ "rusty-smithy-interpreter",
+ "rusty-smithy-parser",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

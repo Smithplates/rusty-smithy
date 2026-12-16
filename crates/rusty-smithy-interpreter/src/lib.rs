@@ -21,6 +21,57 @@ pub struct Model {
     pub metadata: BTreeMap<String, MetadataValue>,
 }
 
+/// A fallible transformation over resolved definitions, without copying the model.
+pub trait ModelVisitor<'model> {
+    /// Failure reported by this transformation.
+    type Error;
+    /// Visit one model-wide metadata entry.
+    ///
+    /// # Errors
+    /// Returns the visitor's error when it cannot process the value.
+    fn visit_metadata(
+        &mut self,
+        key: &'model str,
+        value: &'model MetadataValue,
+    ) -> Result<(), Self::Error>;
+    /// Visit one simple shape by absolute ID.
+    ///
+    /// # Errors
+    /// Returns the visitor's error when it cannot process the shape.
+    fn visit_simple(&mut self, id: &'model str, kind: SimpleType) -> Result<(), Self::Error>;
+    /// Visit one structure with members in declaration order.
+    ///
+    /// # Errors
+    /// Returns the visitor's error when it cannot process the structure.
+    fn visit_structure(
+        &mut self,
+        id: &'model str,
+        members: &'model [ResolvedMember],
+    ) -> Result<(), Self::Error>;
+}
+
+impl Model {
+    /// Visit metadata by key, then user shapes by absolute ID.
+    ///
+    /// # Errors
+    /// Stops at and returns the first visitor error.
+    pub fn visit<'model, V: ModelVisitor<'model>>(
+        &'model self,
+        visitor: &mut V,
+    ) -> Result<(), V::Error> {
+        for (key, value) in &self.metadata {
+            visitor.visit_metadata(key, value)?;
+        }
+        for (id, shape) in &self.shapes {
+            match shape {
+                ResolvedShape::Simple(kind) => visitor.visit_simple(id, *kind)?,
+                ResolvedShape::Structure(members) => visitor.visit_structure(id, members)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A shape with its member targets resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedShape {
@@ -234,7 +285,9 @@ fn resolve_target(
     ))
 }
 
-fn is_prelude_id(id: &str) -> bool {
+/// Whether an absolute ID names a built-in shape in the supported prelude.
+#[must_use]
+pub fn is_prelude_id(id: &str) -> bool {
     id.strip_prefix("smithy.api#").is_some_and(is_prelude_name)
 }
 

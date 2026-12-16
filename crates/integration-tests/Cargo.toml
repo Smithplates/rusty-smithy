@@ -8,6 +8,7 @@ publish = false
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
 rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
 rusty-smithy-parser = { path = "../rusty-smithy-parser" }
+rusty-smithy-serialization = { path = "../rusty-smithy-serialization" }
 
 [lints]
 workspace = true

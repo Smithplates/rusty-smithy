@@ -112,6 +112,9 @@ pub enum ShapeKind {
     },
 }
 
+/// Maximum number of enclosing containers supported by the IDL and JSON readers.
+pub const MAX_NODE_DEPTH: usize = 64;
+
 /// Smithy simple shape keywords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimpleType {
@@ -141,6 +144,50 @@ pub enum SimpleType {
     BigDecimal,
     /// `timestamp`
     Timestamp,
+}
+
+impl SimpleType {
+    /// The Smithy IDL keyword and JSON AST type name.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Blob => "blob",
+            Self::Boolean => "boolean",
+            Self::Document => "document",
+            Self::String => "string",
+            Self::Byte => "byte",
+            Self::Short => "short",
+            Self::Integer => "integer",
+            Self::Long => "long",
+            Self::Float => "float",
+            Self::Double => "double",
+            Self::BigInteger => "bigInteger",
+            Self::BigDecimal => "bigDecimal",
+            Self::Timestamp => "timestamp",
+        }
+    }
+
+    /// Look up a case-sensitive simple shape keyword.
+    #[must_use]
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        [
+            Self::Blob,
+            Self::Boolean,
+            Self::Document,
+            Self::String,
+            Self::Byte,
+            Self::Short,
+            Self::Integer,
+            Self::Long,
+            Self::Float,
+            Self::Double,
+            Self::BigInteger,
+            Self::BigDecimal,
+            Self::Timestamp,
+        ]
+        .into_iter()
+        .find(|kind| kind.keyword() == keyword)
+    }
 }
 
 /// A structure member before target resolution.

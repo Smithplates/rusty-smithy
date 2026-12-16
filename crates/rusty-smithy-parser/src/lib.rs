@@ -6,6 +6,13 @@ mod parser;
 
 pub use parser::{ParseError, parse_document};
 
+/// Returns whether the complete input is one Smithy number without whitespace.
+#[must_use]
+pub fn is_valid_number(value: &str) -> bool {
+    let token = lexer::next_token(value, 0);
+    token.kind == lexer::Kind::Number && token.span.end == value.len()
+}
+
 /// Returns whether `value` matches the Smithy identifier grammar.
 ///
 /// Identifiers start with an ASCII letter or one or more underscores followed

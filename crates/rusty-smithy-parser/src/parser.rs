@@ -100,25 +100,6 @@ fn documentation_statement(comment: SpannedText) -> Statement {
     }
 }
 
-fn simple_type(keyword: &str) -> Option<SimpleType> {
-    Some(match keyword {
-        "blob" => SimpleType::Blob,
-        "boolean" => SimpleType::Boolean,
-        "document" => SimpleType::Document,
-        "string" => SimpleType::String,
-        "byte" => SimpleType::Byte,
-        "short" => SimpleType::Short,
-        "integer" => SimpleType::Integer,
-        "long" => SimpleType::Long,
-        "float" => SimpleType::Float,
-        "double" => SimpleType::Double,
-        "bigInteger" => SimpleType::BigInteger,
-        "bigDecimal" => SimpleType::BigDecimal,
-        "timestamp" => SimpleType::Timestamp,
-        _ => return None,
-    })
-}
-
 struct Parser<'a> {
     source: &'a str,
     current: Token,
@@ -223,7 +204,8 @@ impl Parser<'_> {
             "use" => return Err(self.error("expected namespace before use")),
             "structure" => None,
             keyword => Some(
-                simple_type(keyword).ok_or_else(|| self.error("expected supported shape type"))?,
+                SimpleType::from_keyword(keyword)
+                    .ok_or_else(|| self.error("expected supported shape type"))?,
             ),
         };
         if !has_namespace {

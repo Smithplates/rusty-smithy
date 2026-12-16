@@ -9,8 +9,37 @@ observed output and chosen behavior. Recheck the pin before claiming parity.
 **Goal:** parse a file into owned, ordered syntax, then assemble one or
 more files into a validated model equivalent to the Java loader's observable
 IDL output. Compare normalized models and diagnostics, not Java APIs.
-Code generation, build plugins, protocol implementations, formatting and
-JSON AST input are separate projects.
+Code generation, build plugins, protocol implementations and source-preserving
+formatting are separate projects. The [Smithy JSON AST](https://smithy.io/2.0/spec/json-ast.html)
+is the shared model interchange format.
+
+## Ordered interchange (#18)
+
+1. **Define the comparison boundary.** The syntax tree preserves source order,
+   documentation and spans. Java's assembled model cannot reconstruct those or the
+   original imports. Compare the complete *semantic* AST of the supported
+   subset, not source bytes or a sorted subset of names. Reuse a read-only
+   model visitor to transform one model into each output without mutating it.
+2. **Exchange native JSON ASTs.** Write version 2.0, metadata when present
+   and shapes by absolute ID. Read back all supported definitions, validating
+   IDs, targets and duplicates. Fail on unsupported fields rather than dropping
+   them. Keep model construction separate from the IDL syntax tree.
+3. **Exchange IDL.** Emit deterministic namespace files with absolute targets
+   and separate metadata. Configure Java for alphabetical shape order. Pinned
+   Java emits a 2.1 header even for 2.0 inputs. Keep any fixture-only header
+   adaptation explicit and isolated; do not silently enable 2.1 in Rust.
+4. **Exercise the matrix.** For both file orders and each format, run
+   Rust → Java → Rust → Java and Java → Rust → Java → Rust. Each hop must
+   consume the last output, compare against the baseline, then serialize.
+   Check repeated outputs from each writer for convergence. Compare JSON
+   definitions in emitted order, not unordered map equality. Preserve
+   nonalphabetical member order and array order; canonicalize top-level
+   shapes and metadata object keys like Java. Do not compare whitespace.
+5. **Make failures observable.** Include a metadata conflict with both
+   locations. Reject Java error events even if a partial model exists.
+   Mutate targets, member order, definitions and diagnostics to verify the
+   checks fail. Commit Java fixtures for offline tests and provide a live
+   cross-language command. Extend fixtures with each new shape or trait.
 
 ## Starting point
 

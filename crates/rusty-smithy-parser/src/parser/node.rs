@@ -35,7 +35,7 @@ impl Parser<'_> {
     fn parse_node(&mut self, depth: usize) -> Result<Node, ParseError> {
         let start = self.current.span.start;
         let kind = match self.current.kind {
-            Kind::LeftBrace | Kind::LeftBracket if depth >= 64 => {
+            Kind::LeftBrace | Kind::LeftBracket if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
                 return Err(self.error("node nesting exceeds 64 containers"));
             }
             Kind::LeftBracket => {
