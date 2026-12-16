@@ -1,3 +1,5 @@
+mod node;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
@@ -8,6 +10,7 @@ use rusty_smithy_ast::{
 };
 
 use crate::lexer::{Kind, Token, next_token};
+use crate::literal::decode_string;
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,13 +34,13 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional version and namespace
-/// statements, imports, scalar shapes, and structures with explicit targets.
+/// statements, metadata, imports, scalar shapes, and structures with explicit targets.
 /// Imports and member targets remain unresolved.
 ///
 /// # Errors
 ///
 /// Returns a located error for malformed or unsupported syntax, unsupported
-/// versions, or duplicate member names.
+/// versions, duplicate names or more than 64 nested node containers.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let mut parser = Parser {
         source,
@@ -52,6 +55,10 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             span: start..version.span.end,
             kind: StatementKind::Version(version),
         });
+        parser.finish_statement(&mut statements)?;
+    }
+    while parser.text() == "metadata" {
+        statements.push(parser.parse_metadata()?);
         parser.finish_statement(&mut statements)?;
     }
     let has_namespace = parser.text() == "namespace";
@@ -70,8 +77,8 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             let first = parser.expect(Kind::Identifier, "expected namespace identifier")?;
             let id = parser.parse_absolute_root_id(first, "expected imported shape name")?;
             statements.push(Statement {
-                span: start..id.span.end,
-                kind: StatementKind::Use(id),
+                span: start..id.end,
+                kind: StatementKind::Use(parser.name(id)),
             });
             parser.finish_statement(&mut statements)?;
         }
@@ -200,17 +207,18 @@ impl Parser<'_> {
         &mut self,
         first: Range<usize>,
         missing_name: &'static str,
-    ) -> Result<SpannedText, ParseError> {
+    ) -> Result<Range<usize>, ParseError> {
         let namespace = self.parse_namespace_tail(first)?;
         let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
         let shape = self.expect(Kind::Identifier, missing_name)?;
-        Ok(self.name(namespace.start..shape.end))
+        Ok(namespace.start..shape.end)
     }
 
     fn parse_shape(&mut self, has_namespace: bool) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
             "$" => return Err(self.error("expected a single $version before the namespace")),
             "namespace" => return Err(self.error("duplicate namespace")),
+            "metadata" => return Err(self.error("expected metadata before namespace")),
             "use" if has_namespace => return Err(self.error("expected use before shapes")),
             "use" => return Err(self.error("expected namespace before use")),
             "structure" => None,
@@ -278,8 +286,8 @@ impl Parser<'_> {
         let first = self.expect(Kind::Identifier, "expected member target")?;
         let (target, end) = if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
             let id = self.parse_absolute_root_id(first, "expected target shape name")?;
-            let end = id.span.end;
-            (Target::Absolute(id), end)
+            let end = id.end;
+            (Target::Absolute(self.name(id)), end)
         } else {
             let end = first.end;
             (Target::Relative(self.name(first)), end)
@@ -293,7 +301,7 @@ impl Parser<'_> {
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
         let _ = self.advance();
-        if self.text() != "version" && self.decoded_header_string().as_deref() != Some("version") {
+        if self.text() != "version" && self.quoted_text().as_deref() != Some("version") {
             return Err(self.error("expected version control key"));
         }
         let _ = self.advance();
@@ -301,7 +309,7 @@ impl Parser<'_> {
         let _ = self.expect(Kind::Colon, "expected colon after version")?;
         self.skip_space();
         let value = self
-            .decoded_header_string()
+            .quoted_text()
             .ok_or_else(|| self.error("expected quoted version string"))?;
         if !matches!(value.as_str(), "2" | "2.0") {
             let mut parts = value.split('.');
@@ -321,28 +329,11 @@ impl Parser<'_> {
         })
     }
 
-    // Only Unicode escapes can contribute to a valid version key or number.
-    fn decoded_header_string(&self) -> Option<String> {
+    fn quoted_text(&self) -> Option<String> {
         if self.current.kind != Kind::Quoted {
             return None;
         }
-        let mut chars = self.text().strip_prefix('"')?.strip_suffix('"')?.chars();
-        let mut value = String::new();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if chars.next()? != 'u' {
-                    return None;
-                }
-                let mut code = 0;
-                for _ in 0..4 {
-                    code = code * 16 + chars.next()?.to_digit(16)?;
-                }
-                value.push(char::from_u32(code)?);
-            } else {
-                value.push(ch);
-            }
-        }
-        Some(value)
+        decode_string(self.text())
     }
 }
 
@@ -400,7 +391,7 @@ mod tests {
             ("namespace a\rb", "\r"),
             ("namespace a..b", "."),
             ("namespace a.", ""),
-            ("namespace 9bad", "9bad"),
+            ("namespace 9bad", "9"),
             ("namespace a.💧", "💧"),
             ("use b#C", "use"),
             ("namespace a\nuse C", ""),

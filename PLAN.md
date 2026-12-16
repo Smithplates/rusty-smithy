@@ -63,11 +63,21 @@ Build tests with each feature. Independent rows can proceed in parallel.
 | Composition | Traits, aggregates, service graph | Expand mixins, resource `for` bindings and elided targets; check inherited traits, order, overrides, missing sources and cycles. |
 | Model reconciliation | Shape families, traits | Merge equivalent definitions, reject incompatible or case-colliding IDs, implement prelude visibility and reserved namespace checks. Revisit strict undefined imports. |
 | Inline collections (2.1) | Named aggregates | Lower `[T]` and `{K: V}` to shared, namespace-local `_Synthetic` shapes. Compare resolved structure, not implementation-specific suffixes. Check nesting at three and four levels and reject under 2.0. |
-| Member indexes (2.1) | Traits, aggregates | Lower index shorthand to `idx`; check range, allowed positions, duplicates and interaction with explicit traits. |
+| Member indexes (2.1) | Traits, aggregates | Preserve unbounded digit spelling, check integer overflow in assembly, lower to `smithy.protocols#idx`. Test explicit and shorthand conflicts. |
+| Index validation | Index syntax, composition | Load the matching [protocol traits model](https://smithy.io/2.0/spec/protocol-traits.html#idx-trait) separately from the prelude. Check range, contiguity, uniqueness, inherited and streaming members. |
 | Tagged literals (2.1) | Nodes | Decode raw quoted and block forms for `re`, `b`, `hex` and `timestamp`. Check malformed inputs, unknown tags and 2.0 rejection. |
 | Compatibility gate | All rows | Exercise the complete grammar and model corpus under explicit 2.0, explicit 2.1 and bare 2. Enable 2.1 and change bare 2 together only after review. |
 
 ## Verification and release gates
+
+First generalize the Java fixture to capture properties, traits, metadata
+and diagnostics with the file order and language version. Add stable
+diagnostic categories, severities and related locations before expanding
+validation. Replace the prelude whitelist with a versioned catalog. Keep
+ordinary recursive references distinct from acyclic mixin dependencies.
+Pin the operation suffix controls before testing generated I/O collisions.
+Do not assume omitted version means bare `2`: Java starts at 1.0, while
+Rust currently uses the supported 2.0 subset.
 
 - Track each missing production against a positive example, a near miss,
   its AST location and an assembled projection or diagnostic. Include

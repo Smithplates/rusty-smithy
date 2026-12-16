@@ -1,0 +1,256 @@
+use std::collections::{BTreeMap, btree_map::Entry};
+
+use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
+
+use crate::{AssemblyError, ResolvedShape, is_prelude_id};
+
+/// A resolved metadata value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataValue {
+    /// Decoded text or a resolved absolute shape ID.
+    String(String),
+    /// Original number lexeme. Metadata merging compares numbers separately.
+    Number(String),
+    /// `true` or `false`.
+    Boolean(bool),
+    /// `null`.
+    Null,
+    /// Elements in input order.
+    Array(Vec<Self>),
+    /// Values keyed by literal name.
+    Object(BTreeMap<String, Self>),
+}
+
+pub(super) fn assemble_metadata(
+    files: &[(&str, &Document)],
+    shapes: &BTreeMap<String, ResolvedShape>,
+) -> Result<BTreeMap<String, MetadataValue>, AssemblyError> {
+    let mut metadata = BTreeMap::new();
+    for &(source, document) in files {
+        for statement in &document.statements {
+            let StatementKind::Metadata { key, value } = &statement.kind else {
+                continue;
+            };
+            let resolved = resolve_node(source, value, shapes)?;
+            match metadata.entry(key.value.as_str()) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert((resolved, source, &value.span));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (previous, first_source, first_span) = entry.get_mut();
+                    match (previous, resolved) {
+                        (MetadataValue::Array(previous), MetadataValue::Array(values)) => {
+                            previous.extend(values);
+                        }
+                        (previous, resolved) if are_equal(previous, &resolved) => {}
+                        _ => {
+                            return Err(AssemblyError::at(
+                                source,
+                                &value.span,
+                                format!(
+                                    "metadata conflict for key `{}`; first defined in {} at bytes {}..{}",
+                                    key.value, first_source, first_span.start, first_span.end,
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(metadata
+        .into_iter()
+        .map(|(key, (value, _, _))| (key.to_owned(), value))
+        .collect())
+}
+
+fn resolve_node(
+    source: &str,
+    node: &Node,
+    shapes: &BTreeMap<String, ResolvedShape>,
+) -> Result<MetadataValue, AssemblyError> {
+    Ok(match &node.kind {
+        NodeKind::String(value) => MetadataValue::String(value.clone()),
+        NodeKind::Number(value) => MetadataValue::Number(value.clone()),
+        NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
+        NodeKind::Null => MetadataValue::Null,
+        NodeKind::ShapeId(value) => {
+            let id = if value.contains('#') {
+                value.clone()
+            } else {
+                format!("smithy.api#{value}")
+            };
+            if !has_shape_id(shapes, &id) {
+                return Err(AssemblyError::at(
+                    source,
+                    &node.span,
+                    format!("unknown metadata target {id}"),
+                ));
+            }
+            MetadataValue::String(id)
+        }
+        NodeKind::Array(values) => MetadataValue::Array(
+            values
+                .iter()
+                .map(|value| resolve_node(source, value, shapes))
+                .collect::<Result<_, _>>()?,
+        ),
+        NodeKind::Object(entries) => MetadataValue::Object(
+            entries
+                .iter()
+                .map(|(key, value)| Ok((key.value.clone(), resolve_node(source, value, shapes)?)))
+                .collect::<Result<_, AssemblyError>>()?,
+        ),
+    })
+}
+
+fn has_shape_id(shapes: &BTreeMap<String, ResolvedShape>, id: &str) -> bool {
+    if let Some((root, member)) = id.split_once('$') {
+        return matches!(
+            shapes.get(root),
+            Some(ResolvedShape::Structure(members))
+                if members.iter().any(|candidate| candidate.name == member)
+        );
+    }
+    shapes.contains_key(id) || is_prelude_id(id)
+}
+
+fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
+    match (left, right) {
+        (MetadataValue::Number(left), MetadataValue::Number(right)) => {
+            are_numbers_equal(left, right)
+        }
+        (MetadataValue::Array(left), MetadataValue::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| are_equal(left, right))
+        }
+        (MetadataValue::Object(left), MetadataValue::Object(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|((left_key, left), (right_key, right))| {
+                        left_key == right_key && are_equal(left, right)
+                    })
+        }
+        _ => left == right,
+    }
+}
+
+#[derive(Debug)]
+struct NumberParts<'a> {
+    is_decimal: bool,
+    is_negative: bool,
+    coefficient: String,
+    exponent: &'a str,
+    power_offset: i128,
+}
+
+impl<'a> NumberParts<'a> {
+    fn split(number: &'a str) -> Self {
+        let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, ""));
+        let is_decimal = !exponent.is_empty() || mantissa.contains('.');
+        let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
+        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let coefficient = [whole, fraction].concat();
+        let without_trailing_zeros = coefficient.trim_end_matches('0');
+        let trailing_zeros = coefficient.len() - without_trailing_zeros.len();
+        Self {
+            is_decimal,
+            is_negative: mantissa.starts_with('-'),
+            coefficient,
+            exponent,
+            power_offset: trailing_zeros as i128 - fraction.len() as i128,
+        }
+    }
+}
+
+fn are_numbers_equal(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let left = NumberParts::split(left);
+    let right = NumberParts::split(right);
+    let digits = left.coefficient.trim_matches('0');
+    if left.is_decimal != right.is_decimal || digits != right.coefficient.trim_matches('0') {
+        return false;
+    }
+    digits.is_empty()
+        || (left.is_negative == right.is_negative
+            && is_exponent_difference_zero(
+                left.exponent,
+                right.exponent,
+                left.power_offset - right.power_offset,
+            ))
+}
+
+fn is_exponent_difference_zero(left: &str, right: &str, offset: i128) -> bool {
+    // Compare powers digit by digit, without parsing or expanding the exponents.
+    let width = left.len().max(right.len());
+    let mut carry = offset;
+    for (left, right) in exponent_digits(left)
+        .zip(exponent_digits(right))
+        .take(width)
+    {
+        carry += left - right;
+        if carry % 10 != 0 {
+            return false;
+        }
+        carry /= 10;
+    }
+    carry == 0
+}
+
+fn exponent_digits(exponent: &str) -> impl Iterator<Item = i128> {
+    let sign = if exponent.starts_with('-') { -1 } else { 1 };
+    exponent
+        .trim_start_matches(['+', '-'])
+        .bytes()
+        .rev()
+        .map(move |digit| sign * (i128::from(digit) - i128::from(b'0')))
+        .chain(std::iter::repeat(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::are_numbers_equal;
+
+    #[test]
+    fn compares_numbers_exactly() {
+        for (left, right, equal) in [
+            ("1", "1.0", false),
+            ("1.0", "1.00", true),
+            ("1.00", "1e0", true),
+            ("10.0", "1E+01", true),
+            ("0.01", "10e-3", true),
+            ("-1.0", "1e0", false),
+            ("-0", "0", true),
+            ("0", "-0.00", false),
+            ("-0.0", "0e-10", true),
+            ("9007199254740992", "9007199254740993", false),
+            ("9007199254740992.0", "9007199254740993.0", false),
+            ("1.000000000000000001", "1.000000000000000002", false),
+            (
+                "10e999999999999999999999999999999999999999",
+                "1e1000000000000000000000000000000000000000",
+                true,
+            ),
+            (
+                "0.1e-999999999999999999999999999999999999999",
+                "1e-1000000000000000000000000000000000000000",
+                true,
+            ),
+            (
+                "1e999999999999999999999999999999999999999",
+                "1e1000000000000000000000000000000000000000",
+                false,
+            ),
+        ] {
+            assert_eq!(are_numbers_equal(left, right), equal, "{left} vs {right}");
+            assert_eq!(are_numbers_equal(right, left), equal, "{right} vs {left}");
+        }
+    }
+}

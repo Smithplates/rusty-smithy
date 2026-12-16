@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{ResolvedShape, assemble};
+use rusty_smithy_interpreter::{MetadataValue, ResolvedShape, assemble};
 use rusty_smithy_parser::parse_document;
 
 #[test]
@@ -15,6 +15,15 @@ fn matches_java_in_either_file_order() {
     for files in [[a, b], [b, a]] {
         let model = assemble(&files).unwrap();
         let mut projection = String::new();
+        let MetadataValue::Array(references) = &model.metadata["references"] else {
+            panic!("expected references array");
+        };
+        for reference in references {
+            let MetadataValue::String(value) = reference else {
+                panic!("expected string reference");
+            };
+            writeln!(projection, "reference {value}").unwrap();
+        }
         for (id, shape) in model.shapes {
             match shape {
                 ResolvedShape::Simple(kind) => {

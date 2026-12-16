@@ -1,4 +1,5 @@
 $version: "2.0"
+metadata references = [String, "String", example.types#City, example.weather#Forecast$city]
 namespace example.weather
 use example.types#City
 

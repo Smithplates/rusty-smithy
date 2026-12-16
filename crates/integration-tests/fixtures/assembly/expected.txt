@@ -1,3 +1,7 @@
+reference smithy.api#String
+reference String
+reference example.types#City
+reference example.weather#Forecast$city
 string example.types#City
 integer example.types#Station
 structure example.weather#Forecast

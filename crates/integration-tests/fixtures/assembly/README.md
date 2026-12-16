@@ -1,7 +1,8 @@
 # Smithy 2.0 assembly reference
 
 `weather.smithy` uses an import, an absolute ID, a forward reference and
-a prelude type. `expected.txt` records the Java assembler's user shapes in
+a prelude type. `expected.txt` records the Java assembler's resolved
+`references` metadata (including a quoted string and member ID) and user shapes in
 ID order, with members in declaration order. Rust tests read it without Java.
 
 To regenerate from this directory on Linux with JDK 25:

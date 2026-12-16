@@ -35,6 +35,13 @@ pub struct Statement {
 pub enum StatementKind {
     /// Explicit version requirement, preserving `2` versus `2.0`.
     Version(SpannedText),
+    /// A model-wide metadata assignment before merging or name resolution.
+    Metadata {
+        /// Literal key, decoded if quoted.
+        key: SpannedText,
+        /// Value as written in this file.
+        value: Node,
+    },
     /// Dotted namespace of shapes declared in this file.
     Namespace(SpannedText),
     /// Absolute root shape ID imported into this file.
@@ -52,6 +59,34 @@ pub struct SpannedText {
     pub value: String,
     /// Original spelling, including any enclosing quotes.
     pub span: Range<usize>,
+}
+
+/// A node value in the source document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    /// Entire value, including quotes or collection delimiters.
+    pub span: Range<usize>,
+    /// Unresolved value.
+    pub kind: NodeKind,
+}
+
+/// Node syntax, distinguishing quoted strings from syntactic shape IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    /// Decoded quoted text or text block.
+    String(String),
+    /// Original spelling, including any fraction or exponent.
+    Number(String),
+    /// `true` or `false`.
+    Boolean(bool),
+    /// `null`.
+    Null,
+    /// A relative or absolute shape ID, optionally naming a member.
+    ShapeId(String),
+    /// Elements in source order.
+    Array(Vec<Node>),
+    /// Literal keys and values in source order.
+    Object(Vec<(SpannedText, Node)>),
 }
 
 /// A declaration whose full span is stored on the enclosing statement.

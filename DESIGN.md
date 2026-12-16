@@ -38,8 +38,16 @@ definitions and general model validation are deferred.
 Accept absent version for supported syntax. Initially interpret `"2"` as the
 highest supported minor, 2.0. Diagnose unsupported versions explicitly.
 The live reference also describes 2.1: defer inline collections, member
-indexes and tagged literals. Start with headers, scalar declarations and
-structures with explicit targets. Add node values and metadata next.
+indexes and tagged literals. See the [delivery plan](PLAN.md).
+
+For 2.0 metadata, resolve IDs before comparing values. Treat missing
+references as assembly errors, including missing members; Java can report
+`DANGER` or check only the root. Only the current prelude subset is indexed.
+Ignore object key order but preserve array order. Compare integers and
+decimal/exponent literals as separate numeric categories (`1` differs from
+`1.0`), without Java floating-point rounding. Preserve the first spelling
+when values coalesce. Limit parsing to 64 containers. Follow the grammar
+for object separators and leading zeroes even where Java accepts more.
 
 Compare small fixtures against Java at `smithy-lang/smithy` commit
 `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`. Use explicit `"2.0"` for parity:

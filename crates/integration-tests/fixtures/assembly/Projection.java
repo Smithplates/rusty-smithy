@@ -11,6 +11,9 @@ class Projection {
         }
         var result = assembler.assemble();
         if (result.isBroken()) throw new IllegalArgumentException(result.getValidationEvents().toString());
+        for (var value : result.unwrap().getMetadata().get("references").expectArrayNode()) {
+            System.out.println("reference " + value.expectStringNode().getValue());
+        }
         result.unwrap().shapes()
             .filter(shape -> shape.getId().toString().startsWith("example.") && !shape.isMemberShape())
             .sorted(Comparator.comparing(shape -> shape.getId().toString()))

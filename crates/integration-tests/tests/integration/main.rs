@@ -2,5 +2,7 @@
 
 mod assembly;
 mod headers;
+mod metadata;
+mod nodes;
 mod resolution;
 mod shapes;
