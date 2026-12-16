@@ -61,16 +61,12 @@ pub(super) fn resolve_relative_root<'a>(
 }
 
 pub(super) fn resolve_metadata(value: &str, declarations: &Declarations<'_>) -> (String, bool) {
-    let ShapeId { root, member } = ShapeId::split(value);
-    let mut id = if root.contains('#') {
-        root.to_owned()
+    let first_separator = value.bytes().find(|byte| matches!(byte, b'#' | b'$'));
+    let id = if first_separator == Some(b'#') {
+        value.to_owned()
     } else {
-        format!("smithy.api#{root}")
+        ["smithy.api#", value].concat()
     };
-    let exists = ShapeId { root: &id, member }.exists(declarations);
-    if let Some(member) = member {
-        id.push('$');
-        id.push_str(member);
-    }
+    let exists = ShapeId::split(&id).exists(declarations);
     (id, exists)
 }
