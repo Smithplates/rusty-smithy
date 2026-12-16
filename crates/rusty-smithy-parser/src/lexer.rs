@@ -61,15 +61,19 @@ impl StringTag {
     }
 }
 
-pub(super) fn has_tagged_literal_prefix(rest: &str) -> bool {
-    let Some(body) = rest.strip_prefix('#') else {
-        return false;
-    };
-    let Some(end) = body.find(|ch| !is_identifier_char(ch)) else {
-        return false;
-    };
-    StringTag::from_name(&body[..end]).is_some()
-        && body[end..].trim_start_matches([' ', '\t']).starts_with('"')
+pub(super) fn tagged_literal_name(rest: &str) -> Option<&str> {
+    let body = rest.strip_prefix('#')?;
+    let end = identifier_len(body);
+    let name = &body[..end];
+    (crate::is_valid_identifier(name)
+        && body[end..].trim_start_matches([' ', '\t']).starts_with('"'))
+    .then_some(name)
+}
+
+pub(super) fn has_known_tagged_literal_prefix(rest: &str) -> bool {
+    tagged_literal_name(rest)
+        .and_then(StringTag::from_name)
+        .is_some()
 }
 
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
@@ -93,9 +97,7 @@ pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token
         }
         Some('-' | '0'..='9') => scan_number(rest, allow_tags),
         Some(ch) if is_identifier_char(ch) => {
-            let len = rest
-                .find(|ch| !is_identifier_char(ch))
-                .unwrap_or(rest.len());
+            let len = identifier_len(rest);
             let kind = if crate::is_valid_identifier(&rest[..len]) {
                 Kind::Identifier
             } else {
@@ -129,6 +131,11 @@ pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token
 
 fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn identifier_len(rest: &str) -> usize {
+    rest.find(|ch| !is_identifier_char(ch))
+        .unwrap_or(rest.len())
 }
 
 fn is_disallowed_control(ch: char) -> bool {
@@ -168,7 +175,7 @@ fn scan_number(rest: &str, allow_tags: bool) -> (Kind, usize) {
 // Prefer an exponent unless it strands ID punctuation or an underscore-only
 // identifier. Without digits, keep e/E with an identifier but reject a lone e/E.
 fn starts_adjacent_id(after: &str, has_digits: bool, allow_tags: bool) -> bool {
-    if allow_tags && has_tagged_literal_prefix(after) {
+    if allow_tags && has_known_tagged_literal_prefix(after) {
         return false;
     }
     if after.starts_with('_') {

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
 use super::{IdContext, Kind, ParseError, Parser};
-use crate::lexer::has_tagged_literal_prefix;
+use crate::lexer::{has_known_tagged_literal_prefix, tagged_literal_name};
 use crate::literal::decode_string;
 
 impl Parser<'_> {
@@ -102,14 +102,14 @@ impl Parser<'_> {
             Kind::Identifier
                 if is_array_element
                     && self.supports_2_1_syntax()
-                    && has_tagged_literal_prefix(&self.source[self.current.span.end..]) =>
+                    && has_known_tagged_literal_prefix(&self.source[self.current.span.end..]) =>
             {
                 let span = self.advance();
                 identifier_kind(&self.source[span])
             }
             Kind::Identifier => return self.parse_node_identifier(false),
             Kind::Hash if self.supports_2_1_syntax() => self.parse_tagged_literal()?,
-            Kind::Hash if self.is_tagged_string_prefix() => {
+            Kind::Hash if tagged_literal_name(&self.source[start..]).is_some() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
             _ => return Err(self.error("expected node value")),
@@ -118,14 +118,6 @@ impl Parser<'_> {
             span: start..self.current.span.start,
             kind,
         })
-    }
-
-    fn is_tagged_string_prefix(&self) -> bool {
-        let tag = self.token_at(self.current.span.end);
-        tag.kind == Kind::Identifier
-            && self.source[tag.span.end..]
-                .trim_start_matches([' ', '\t'])
-                .starts_with('"')
     }
 
     pub(super) fn parse_trait_value(&mut self) -> Result<Node, ParseError> {
