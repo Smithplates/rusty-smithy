@@ -189,7 +189,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
-                Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
+                Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
                     let _ = entry.insert((source, &shape.name.span));
                     continue;
                 }
@@ -242,7 +242,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 }
             };
             // Metadata can reference members of the first accepted definition.
-            if !is_prelude_id(&id) {
+            if !prelude::is_reserved_declaration(&id) {
                 let _ = resolved.entry(id).or_insert(shape);
             }
         }
@@ -378,7 +378,7 @@ fn resolve_target<E>(
     Ok(id)
 }
 
-/// Whether an absolute root ID is reserved by the prelude, including private shapes.
+/// Whether an absolute root ID exactly matches a prelude shape, including private shapes.
 #[must_use]
 pub fn is_prelude_id(id: &str) -> bool {
     prelude::lookup(id).is_some()
