@@ -14,6 +14,9 @@ java ../assembly/Diagnostics.java blob.smithy | diff -u blob.txt -
 cargo test --locked -p integration-tests --test defaults
 ```
 
+`Run` uses explicit enum values, a repeated root default and null overrides
+on inline I/O. Java rejects the name `"QUICK"` in place of `"fast"` and a
+decimal in place of an `intEnum` value (`DefaultTrait`).
 Compare compact JSON exactly. Adapt Java's 2.1 header only for the emitted
 IDL fixture. Rust emits explicit traits. Compare error severity and line;
 Java locates a mismatch at the member name, Rust at the conflicting value

@@ -24,3 +24,25 @@ structure Settings {
 }
 
 apply Settings$title @default("example")
+
+@default("fast")
+enum Mode {
+    QUICK = "fast"
+    SLOW
+}
+
+intEnum Status {
+    WAITING = 0
+    READY = 1
+}
+
+operation Run {
+    input := {
+        mode: Mode = "fast"
+        attempts: Attempts = null
+    }
+    output := {
+        mode: Mode = null
+        status: Status = 1
+    }
+}

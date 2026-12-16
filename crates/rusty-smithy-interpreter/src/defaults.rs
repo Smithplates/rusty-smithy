@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use rusty_smithy_ast::Shape;
 
 use crate::{
-    Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedShape,
-    SourceRange, metadata, prelude,
+    Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
+    ResolvedShape, SourceRange, metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -63,7 +63,7 @@ impl Model {
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         if let Some(value) = self.default_value(root)
-            && let Some(kind) = invalid_value(root, shape.keyword(), value, false)
+            && let Some(kind) = self.default_finding(root, root, value)
         {
             report(None, root, kind)?;
         }
@@ -88,13 +88,7 @@ impl Model {
     }
 
     fn member_default_error(&self, id: &str, target: &str, value: Option<&Value>) -> Option<Kind> {
-        let prelude = prelude::lookup(target);
-        let keyword = self
-            .shapes
-            .get(target)
-            .map(ResolvedShape::keyword)
-            .or_else(|| prelude.map(|shape| shape.kind))?;
-        let finding = value.and_then(|value| invalid_value(id, keyword, value, true));
+        let finding = value.and_then(|value| self.default_finding(id, target, value));
         if matches!(value, Some(Value::Null))
             || matches!(
                 finding,
@@ -104,10 +98,10 @@ impl Model {
             return finding;
         }
         // The pinned public primitive aliases have only zero and false defaults.
-        let primitive = prelude
+        let primitive = prelude::lookup(target)
             .filter(|shape| shape.name.starts_with("Primitive"))
-            .map(|_| {
-                if keyword == "boolean" {
+            .map(|shape| {
+                if shape.kind == "boolean" {
                     Value::Boolean(false)
                 } else {
                     Value::Number("0".into())
@@ -120,39 +114,51 @@ impl Model {
         }
         finding
     }
-}
 
-fn invalid_value(id: &str, keyword: &str, value: &Value, member: bool) -> Option<Kind> {
-    if matches!(keyword, "structure" | "union") {
-        return Some(Kind::InvalidDefaultTarget(id.to_owned()));
+    fn default_finding(&self, id: &str, target: &str, value: &Value) -> Option<Kind> {
+        let shape = self.shapes.get(target);
+        let keyword = shape
+            .map(ResolvedShape::keyword)
+            .or_else(|| prelude::lookup(target).map(|shape| shape.kind))?;
+        if matches!(keyword, "structure" | "union" | "operation") {
+            return Some(Kind::InvalidDefaultTarget(id.to_owned()));
+        }
+        let valid = match (value, shape) {
+            (Value::Null, _) => id != target,
+            (_, Some(ResolvedShape::Enum(_, members))) => members.iter().any(|member| {
+                self.traits
+                    .get(&format!("{target}${}", member.name))
+                    .and_then(|traits| traits.get(ENUM_VALUE))
+                    .is_some_and(|variant| metadata::are_equal(variant, value))
+            }),
+            (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
+            (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
+            (Value::Boolean(_), _) => matches!(keyword, "boolean" | "document"),
+            (Value::String(text), _) => match keyword {
+                "blob" if !is_base64(text) => {
+                    return Some(Kind::InvalidBlobEncoding(id.to_owned()));
+                }
+                "string" | "blob" | "document" => true,
+                "timestamp" => {
+                    text.ends_with('Z')
+                        && matches!(text.as_bytes().get(10), Some(b'T' | b't'))
+                        && chrono::DateTime::parse_from_rfc3339(text).is_ok()
+                }
+                "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
+                _ => false,
+            },
+            (Value::Number(text), _) => match keyword {
+                "byte" => text.parse::<i8>().is_ok(),
+                "short" => text.parse::<i16>().is_ok(),
+                "integer" => text.parse::<i32>().is_ok(),
+                "long" => text.parse::<i64>().is_ok(),
+                "bigInteger" => !text.contains(['.', 'e', 'E']),
+                "float" | "double" | "bigDecimal" | "timestamp" | "document" => true,
+                _ => false,
+            },
+        };
+        (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
     }
-    let valid = match value {
-        Value::Null => member,
-        Value::Array(items) => items.is_empty() && matches!(keyword, "list" | "document"),
-        Value::Object(items) => items.is_empty() && matches!(keyword, "map" | "document"),
-        Value::Boolean(_) => matches!(keyword, "boolean" | "document"),
-        Value::String(text) => match keyword {
-            "blob" if !is_base64(text) => return Some(Kind::InvalidBlobEncoding(id.to_owned())),
-            "string" | "blob" | "document" => true,
-            "timestamp" => {
-                text.ends_with('Z')
-                    && matches!(text.as_bytes().get(10), Some(b'T' | b't'))
-                    && chrono::DateTime::parse_from_rfc3339(text).is_ok()
-            }
-            "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
-            _ => false,
-        },
-        Value::Number(text) => match keyword {
-            "byte" => text.parse::<i8>().is_ok(),
-            "short" => text.parse::<i16>().is_ok(),
-            "integer" => text.parse::<i32>().is_ok(),
-            "long" => text.parse::<i64>().is_ok(),
-            "bigInteger" => !text.contains(['.', 'e', 'E']),
-            "float" | "double" | "bigDecimal" | "timestamp" | "document" => true,
-            _ => false,
-        },
-    };
-    (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
 }
 
 // The Java decoder allows omitted padding but rejects partial or extra padding.

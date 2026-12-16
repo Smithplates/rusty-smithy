@@ -142,6 +142,14 @@ fn equivalent_to_annotation(target: &str, value: &str) {
 #[test_case("list L { @default(null) member: String }"; "list member")]
 #[test_case("map M { key: String @default(1) value: Integer }"; "map member")]
 #[test_case("union U { a: String }\napply U$a @default(null)"; "union apply")]
+#[test_case("@default(\"A\") enum E { A = \"abc\"\n}"; "enum variant name is not its value")]
+#[test_case("@default(3) intEnum E { A = 2\n}"; "unknown root intEnum value")]
+#[test_case("enum E { @default(\"A\") A }"; "enum member")]
+#[test_case("@default(null) operation Read {}"; "operation root")]
+#[test_case("intEnum E { A = 2\n}\noperation Run { output := { value: E = 2.0\n} }"; "decimal intEnum response")]
+#[test_case("enum E { A }\noperation Run { input := { value: E = \"B\"\n} }"; "unknown enum request")]
+#[test_case("@default(\"A\") enum E { A }\noperation Run { input := { value: E } }"; "missing inline override")]
+#[test_case("operation Run { output := { value: Integer } }\napply RunOutput$value @default(false)"; "incompatible applied response")]
 fn rejects_invalid_defaults(body: &str) {
     let doc = parse_document(&format!("$version: \"2.0\"\nnamespace a\n{body}")).unwrap();
     let report = assemble_with_diagnostics(&[("invalid", &doc)]);
@@ -150,6 +158,26 @@ fn rejects_invalid_defaults(body: &str) {
         report.diagnostics[0].kind,
         Kind::InvalidDefaultTarget(_) | Kind::InvalidDefaultValue(_) | Kind::DefaultMismatch(_)
     ));
+}
+
+#[test_case("input", "Request"; "custom request suffix")]
+#[test_case("output", "Response"; "custom response suffix")]
+fn checks_effective_enum_values_after_apply(role: &str, suffix: &str) {
+    let source = format!(
+        "$version: \"2.0\"\n$operationInputSuffix: \"Request\"\n$operationOutputSuffix: \"Response\"\n\
+         namespace a\noperation Run {{ {role} := {{ state: State = \"ready\"\n code: Code = 0\n }} }}\n\
+         @default(\"ready\") enum State {{ READY }}\n@default(0) intEnum Code {{ ZERO = -0\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let apps =
+        parse_document("$version: \"2.0\"\nnamespace a\napply State$READY @enumValue(\"ready\")")
+            .unwrap();
+    let assembled = assemble(&[("io", &doc), ("apply", &apps)]).unwrap();
+    assert_eq!(
+        assembled.traits[&format!("a#Run{suffix}$state")]["smithy.api#default"],
+        MetadataValue::String("ready".into())
+    );
+    assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
 }
 
 #[test_case("list L { member: String = null\n}", "="; "list assignment")]
@@ -194,6 +222,8 @@ fn reports_both_conflicting_applications(body: &str) {
 
 #[test_case("3", "4"; "mismatched inherited value")]
 #[test_case("true", "\"true\""; "boolean type")]
+#[test_case("\"fast\"", "\"QUICK\""; "string enum root")]
+#[test_case("1", "2"; "intEnum response")]
 fn validates_json_defaults(original: &str, replacement: &str) {
     let invalid = JSON.replacen(
         &format!("\"smithy.api#default\":{original}"),

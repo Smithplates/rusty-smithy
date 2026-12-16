@@ -81,8 +81,9 @@ union needs a terminating alternative. See the [aggregate fixtures](crates/integ
 Structure member assignments (`enabled: Boolean = true` followed by a line
 break) merge with explicit `@default` and `apply` traits. A structure member
 targeting a shape with a root default must repeat it or use `= null`. This
-includes prelude primitive aliases. Defaults support simple types and empty
-lists and maps. See the [default fixtures](crates/integration-tests/fixtures/defaults).
+includes prelude primitive aliases and inline operation I/O. Defaults support
+simple types and empty lists and maps. Enum defaults must match an effective
+enum value. See the [default fixtures](crates/integration-tests/fixtures/defaults).
 
 ### Operations
 
