@@ -1,0 +1,130 @@
+//! Protocol indexes apply to effective members, after mixin expansion.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedMember,
+    ResolvedShape, SimpleType, SourceRange,
+};
+
+pub(super) const IDX: &str = "smithy.protocols#idx";
+
+impl Model {
+    /// Check effective protocol indexes in a constructed or deserialized model.
+    ///
+    /// # Errors
+    /// Returns the first invalid application or non-contiguous member set.
+    pub fn validate_indexes(&self) -> Result<(), Kind> {
+        self.visit_index_errors(&mut |_, kind| Err(kind))
+    }
+
+    pub(super) fn check_indexes<E>(
+        &self,
+        declarations: &Declarations<'_>,
+        locations: &BTreeMap<String, SourceRange>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        self.visit_index_errors(&mut |id, kind| {
+            let primary = locations.get(id).cloned().unwrap_or_else(|| {
+                let (root, name) = id.split_once('$').unwrap_or((id, ""));
+                let declaration = &declarations[root];
+                let shape = declaration.shape;
+                let (source, text) = shape
+                    .kind
+                    .members()
+                    .iter()
+                    .find(|m| m.name.value == name)
+                    .map(|m| (declaration.source, &m.name))
+                    .or_else(|| declaration.inherited.get(name).copied())
+                    .unwrap_or((declaration.source, &shape.name));
+                SourceRange::new(source, &text.span)
+            });
+            emit(Diagnostic {
+                kind,
+                primary,
+                related: None,
+            })
+        })
+    }
+
+    fn visit_index_errors<E>(
+        &self,
+        emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let candidates: BTreeSet<_> = self
+            .traits
+            .iter()
+            .filter(|(_, traits)| traits.contains_key(IDX))
+            .map(|(id, _)| id.split_once('$').map_or(id.as_str(), |(root, _)| root))
+            .collect();
+        for id in candidates {
+            let Some(shape) = self.shapes.get(id) else {
+                continue;
+            };
+            if self.has_marker(id, IDX) {
+                emit(id, Kind::IndexTarget(id.into()))?;
+            }
+            let eligible = matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+                && !self.has_marker(id, "smithy.api#mixin");
+            let mut indexes = Vec::new();
+            let mut missing = Vec::new();
+            let mut invalid = false;
+            for member in shape.members() {
+                let key = format!("{id}${}", member.name);
+                let Some(value) = self.traits.get(&key).and_then(|values| values.get(IDX)) else {
+                    if eligible && !self.index_exempt(&key, member) {
+                        missing.push(key);
+                    }
+                    continue;
+                };
+                if !eligible {
+                    emit(&key, Kind::IndexTarget(key.clone()))?;
+                    continue;
+                }
+                let index = match value {
+                    MetadataValue::Number(n) => n.parse::<u16>().ok().filter(|&n| n != 0),
+                    _ => None,
+                };
+                if let Some(index) = index {
+                    indexes.push((index, key));
+                } else {
+                    invalid = true;
+                    emit(&key, Kind::IndexRange(key.clone()))?;
+                }
+            }
+            if invalid || indexes.is_empty() {
+                continue;
+            }
+            missing.sort_unstable();
+            for key in missing {
+                emit(&key, Kind::MissingIndex(key.clone()))?;
+            }
+            indexes.sort_unstable();
+            let mut last = 0;
+            for (index, key) in indexes {
+                if index == last {
+                    emit(&key, Kind::DuplicateIndex(key.clone(), index))?;
+                } else if index > last + 1 {
+                    emit(&key, Kind::IndexGap(key.clone(), last + 1, index - 1))?;
+                }
+                last = index;
+            }
+        }
+        Ok(())
+    }
+
+    fn has_marker(&self, id: &str, marker: &str) -> bool {
+        self.traits
+            .get(id)
+            .is_some_and(|values| values.contains_key(marker))
+    }
+
+    fn index_exempt(&self, id: &str, member: &ResolvedMember) -> bool {
+        self.has_marker(id, "smithy.api#eventHeader")
+            || self.has_marker(id, "smithy.api#eventPayload")
+            || (matches!(
+                self.shapes.get(&member.target),
+                Some(ResolvedShape::Simple(SimpleType::Blob) | ResolvedShape::Union(_))
+            ) && self.has_marker(&member.target, "smithy.api#streaming"))
+    }
+}

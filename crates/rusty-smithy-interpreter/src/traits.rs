@@ -24,7 +24,7 @@ struct File<'a> {
 fn index_trait(index: &SpannedText) -> Trait {
     Trait {
         id: SpannedText {
-            value: "smithy.protocols#idx".into(),
+            value: crate::indexes::IDX.into(),
             span: index.span.clone(),
         },
         value: Some(Node {
@@ -33,6 +33,13 @@ fn index_trait(index: &SpannedText) -> Trait {
         }),
         span: index.span.clone(),
     }
+}
+
+#[derive(Default)]
+pub(super) struct Locations {
+    pub defaults: BTreeMap<String, SourceRange>,
+    pub enum_values: BTreeMap<String, SourceRange>,
+    pub indexes: BTreeMap<String, SourceRange>,
 }
 
 impl Applications {
@@ -233,8 +240,7 @@ impl Applications {
 
     pub(super) fn finish<E>(
         self,
-        defaults: &mut BTreeMap<String, SourceRange>,
-        enum_values: &mut BTreeMap<String, SourceRange>,
+        locations: &mut Locations,
         emit: &mut Emit<'_, E>,
     ) -> Result<BTreeMap<String, Traits>, E> {
         for (id, primary) in self.pending {
@@ -255,11 +261,14 @@ impl Applications {
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
-                if let Some((_, location)) = values.get(crate::defaults::ID) {
-                    drop(defaults.insert(target.clone(), location.clone()));
-                }
-                if let Some((_, location)) = values.get(ENUM_VALUE) {
-                    drop(enum_values.insert(target.clone(), location.clone()));
+                for (id, table) in [
+                    (crate::defaults::ID, &mut locations.defaults),
+                    (ENUM_VALUE, &mut locations.enum_values),
+                    (crate::indexes::IDX, &mut locations.indexes),
+                ] {
+                    if let Some((_, location)) = values.get(id) {
+                        drop(table.insert(target.clone(), location.clone()));
+                    }
                 }
                 (
                     target,

@@ -88,7 +88,7 @@ fn matches_java_and_explicit_trait() {
     );
 }
 
-#[test_case("", "2147483647"; "maximum signed value")]
+#[test_case("", "1"; "shorthand alone")]
 #[test_case("@smithy.protocols#idx(1)", "1"; "equal absolute application")]
 #[test_case("@idx(1)", "1"; "equal imported application")]
 fn coalesces_matching_indexes(annotation: &str, digits: &str) {
@@ -115,6 +115,92 @@ fn overflow_is_located_before_protocol_validation(digits: &str) {
     };
     assert_eq!(error.kind, DiagnosticKind::InvalidMemberIndex);
     assert_eq!(&source[error.primary.span.clone()], digits);
+}
+
+#[test_case("2147483647"; "signed maximum outside wire range")]
+#[test_case("65536"; "first index outside wire range")]
+fn checks_shorthand_wire_range_after_lowering(digits: &str) {
+    let source = SHORT.replace("1. name", &format!("{digits}. name"));
+    let doc = indexed(&source, digits);
+    let idx = parse_document(IDX).unwrap();
+    let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected range error")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::IndexRange("example#Record$name".into())
+    );
+    assert_eq!(&source[error.primary.span.clone()], digits);
+}
+
+#[test_case(include_str!("../../fixtures/protocol-index/duplicate.smithy"), &[DiagnosticKind::DuplicateIndex("example#Value$text".into(), 1)]; "duplicate by name")]
+#[test_case(include_str!("../../fixtures/protocol-index/gap.smithy"), &[DiagnosticKind::IndexGap("example#Record$first".into(), 1, 1), DiagnosticKind::IndexGap("example#Record$next".into(), 3, 4)]; "two gaps")]
+#[test_case(include_str!("../../fixtures/protocol-index/range.smithy"), &[DiagnosticKind::IndexRange("example#Record$name".into()), DiagnosticKind::IndexRange("example#Record$value".into())]; "range endpoints")]
+#[test_case(include_str!("../../fixtures/protocol-index/mixin-selector.smithy"), &[DiagnosticKind::IndexTarget("example#Named$name".into())]; "mixin selector")]
+#[test_case(include_str!("../../fixtures/protocol-index/mixin.smithy"), &[DiagnosticKind::MissingIndex("example#Record$name".into())]; "inherited member")]
+#[test_case(include_str!("../../fixtures/protocol-index/missing.smithy"), &[DiagnosticKind::MissingIndex("example#Record$value".into())]; "missing member")]
+#[test_case(include_str!("../../fixtures/protocol-index/success.smithy"), &[]; "out of order")]
+fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) {
+    // The public parser still gates 2.1. Use equivalent explicit applications.
+    let explicit = source
+        .replace("\"2.1\"", "\"2.0\"")
+        .replace("1. ", "@smithy.protocols#idx(1) ")
+        .replace("2. ", "@smithy.protocols#idx(2) ")
+        .replace("5. ", "@smithy.protocols#idx(5) ");
+    let doc = parse_document(&explicit).unwrap();
+    let idx = parse_document(IDX).unwrap();
+    let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
+    assert_eq!(
+        report.model.is_some(),
+        expected.is_empty(),
+        "{:?}",
+        report.diagnostics
+    );
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test_case("@eventHeader header: String"; "header")]
+#[test_case("@eventPayload body: String"; "payload")]
+#[test_case("data: Data"; "streaming blob")]
+#[test_case("stream: Events"; "streaming union")]
+fn missing_index_exemptions(member: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\n@streaming blob Data\n@streaming union Events {{ event: Record }}\nstructure Record {{ @idx(1) name: String {member} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let idx = parse_document(IDX).unwrap();
+    let model = assemble(&[("idx", &idx), ("doc", &doc)]).unwrap();
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&to_json_ast(&model).unwrap()).unwrap(),
+        model
+    );
+}
+
+#[test]
+fn missing_inherited_index_points_at_defining_file() {
+    let base = "namespace base\n@mixin structure Fields { name: String }";
+    let fields = parse_document(base).unwrap();
+    let record = parse_document("namespace example\nstructure Record with [base#Fields] { @smithy.protocols#idx(1) value: String }").unwrap();
+    let idx = parse_document(IDX).unwrap();
+    let report =
+        assemble_with_diagnostics(&[("idx", &idx), ("record", &record), ("fields", &fields)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected missing index")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::MissingIndex("example#Record$name".into())
+    );
+    assert_eq!(error.primary.source, "fields");
+    assert_eq!(&base[error.primary.span.clone()], "name");
 }
 
 #[test]

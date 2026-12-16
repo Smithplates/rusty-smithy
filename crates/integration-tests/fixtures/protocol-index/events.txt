@@ -1,0 +1,18 @@
+duplicate.smithy rejected
+  ERROR IndexedTrait example#Value$text 7:5 Duplicate idx value "1"
+events.smithy accepted
+gap.smithy rejected
+  ERROR IndexedTrait example#Record$first 5:5 idx must start at 1 and increase with no gaps, but no members were found for idx 1
+  ERROR IndexedTrait example#Record$next 6:5 idx must start at 1 and increase with no gaps, but no members were found for idxs between 3 and 4, inclusive
+missing.smithy rejected
+  ERROR IndexedTrait example#Record$value 6:5 Shape `example#Record` contains an idx trait, but its member `example#Record$value` is missing an idx trait
+mixin-selector.smithy rejected
+  ERROR TraitTarget example#Named$name 8:5 Trait `smithy.protocols#idx` cannot be applied to `example#Named$name`. This trait may only be applied to shapes that match the following selector: :is(structure, union) :not([trait|mixin]) > member
+mixin.smithy rejected
+  ERROR IndexedTrait example#Record$name 6:5 Shape `example#Record` contains an idx trait, but its member `example#Record$name` is missing an idx trait
+range.smithy rejected
+  ERROR TraitValue.Target.InvalidRange example#Record$name 7:5 Error validating trait `smithy.protocols#idx`: Value provided for `smithy.protocols#idx` must be greater than or equal to 1, but found 0
+  ERROR TraitValue.Target.InvalidRange example#Record$value 9:5 Error validating trait `smithy.protocols#idx`: Value provided for `smithy.protocols#idx` must be less than or equal to 65535, but found 65536
+service.smithy rejected
+  ERROR IndexedTrait example#Value$text 28:5 Structure `example#Value` is in the closure of an indexed service, but its member `example#Value$text` is missing an idx trait
+success.smithy accepted

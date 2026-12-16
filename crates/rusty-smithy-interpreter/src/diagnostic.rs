@@ -162,6 +162,16 @@ pub enum DiagnosticKind {
     InvalidBlobEncoding(String),
     /// A structure member must repeat its target's default or explicitly use null.
     DefaultMismatch(String),
+    /// The protocol index selector excludes this shape.
+    IndexTarget(String),
+    /// Wire indexes must fit a positive unsigned 16-bit integer.
+    IndexRange(String),
+    /// An indexable member has no wire index.
+    MissingIndex(String),
+    /// Two members share a wire index.
+    DuplicateIndex(String, u16),
+    /// Inclusive range of skipped wire indexes.
+    IndexGap(String, u16, u16),
     /// Incompatible applications to the same target.
     TraitConflict {
         /// Shape or member that received both applications.
@@ -250,6 +260,15 @@ impl fmt::Display for DiagnosticKind {
             Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
             Self::InvalidMemberIndex => {
                 f.write_str("member index must be between 1 and 2147483647")
+            }
+            Self::IndexTarget(id) => write!(f, "idx cannot target {id}"),
+            Self::IndexRange(id) => {
+                write!(f, "idx on {id} must be an integer from 1 through 65535")
+            }
+            Self::MissingIndex(id) => write!(f, "missing idx on {id}"),
+            Self::DuplicateIndex(id, value) => write!(f, "duplicate idx {value} on {id}"),
+            Self::IndexGap(id, first, last) => {
+                write!(f, "missing indexes {first} through {last} before {id}")
             }
             Self::TraitConflict { target, trait_id } => {
                 write!(f, "conflicting trait {trait_id} on {target}")

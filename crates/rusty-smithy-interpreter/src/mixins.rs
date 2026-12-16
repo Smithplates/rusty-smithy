@@ -63,16 +63,20 @@ pub(super) fn index<'a, E>(
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
     for &id in &ordered {
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         for parent in &parents[id] {
             if let Some(base) = declarations.get(parent) {
-                names.extend(base.inherited.iter().copied());
+                names.extend(
+                    base.inherited
+                        .iter()
+                        .map(|(&name, &location)| (name, location)),
+                );
                 names.extend(
                     base.shape
                         .kind
                         .members()
                         .iter()
-                        .map(|m| m.name.value.as_str()),
+                        .map(|m| (m.name.value.as_str(), (base.source, &m.name))),
                 );
             }
         }

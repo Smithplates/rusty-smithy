@@ -14,6 +14,7 @@ mod defaults;
 mod diagnostic;
 mod entity;
 mod enums;
+mod indexes;
 mod metadata;
 mod mixins;
 mod operation;
@@ -280,7 +281,7 @@ type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
 struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
-    inherited: std::collections::BTreeSet<&'a str>,
+    inherited: BTreeMap<&'a str, (&'a str, &'a SpannedText)>,
 }
 
 fn index_declarations<'a, E>(
@@ -297,7 +298,7 @@ fn index_declarations<'a, E>(
                     let _ = entry.insert(Declaration {
                         source,
                         shape,
-                        inherited: std::collections::BTreeSet::new(),
+                        inherited: BTreeMap::new(),
                     });
                     continue;
                 }
@@ -362,14 +363,13 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             emit,
         )?;
     }
-    let mut defaults = BTreeMap::new();
-    let mut enum_values = BTreeMap::new();
+    let mut locations = traits::Locations::default();
     let mut resolver = target::Resolver {
         declarations: &declarations,
         model: Model {
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
-            traits: applications.finish(&mut defaults, &mut enum_values, emit)?,
+            traits: applications.finish(&mut locations, emit)?,
         },
         ordered: Vec::new(),
     };
@@ -377,9 +377,10 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let entities = resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
-    model.check_enums(&resolver.ordered, &enum_values, emit)?;
+    model.check_enums(&resolver.ordered, &locations.enum_values, emit)?;
+    model.check_indexes(&declarations, &locations.indexes, emit)?;
     model.check_aggregates(&resolver.ordered, emit)?;
-    model.check_defaults(&resolver.ordered, &defaults, emit)?;
+    model.check_defaults(&resolver.ordered, &locations.defaults, emit)?;
     entities.check(&model, &declarations, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)

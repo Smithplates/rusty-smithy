@@ -1,0 +1,28 @@
+# Protocol indexes (#37)
+
+From the workspace root with JDK 25, Bash and curl, set `root` to the
+[pinned Java checkout](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
+with `smithy-{model,utils,jmespath}` compiled into `classes` as in
+`../assembly/check.sh`.
+
+```sh
+mkdir -p target/tmp
+export TMPDIR=$PWD/target/tmp
+export SMITHY_JAVA_CP="$root/classes:$root/smithy-model/src/main/resources"
+crates/integration-tests/fixtures/protocol-index/check.sh
+```
+
+The script fetches the pinned `smithy.protocols.indexed.smithy`, both trait
+providers and `IndexedTraitValidator`. It assembles each input separately
+with those definitions. `events.txt` records acceptance and all sorted
+events as `severity ID shape line:column message`. Pass `--regenerate` to
+refresh it.
+
+- Duplicate indexes break ties by member name. Gaps point at the next index.
+- An inherited missing index names the consumer but points at the mixin
+  declaration. An index on the mixin itself fails `TraitTarget`.
+- `events.smithy` omits indexes on streaming blob and union references,
+  an event header and an event payload. The streaming union's variant
+  still has an index.
+- `service.smithy` reaches an unindexed union through a list. Java calls
+  it "Structure" in the diagnostic and ignores `Unreachable`.

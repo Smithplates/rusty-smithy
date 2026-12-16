@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+pin=4a9450b5a32d46e16cec876c0c1c0ec0948d593a
+base=https://raw.githubusercontent.com/smithy-lang/smithy/$pin/smithy-protocol-traits/src/main
+export CLASSPATH="$work:${SMITHY_JAVA_CP:?Set the pinned model classpath}"
+for name in IdxTrait IndexedTrait IndexedTraitValidator; do
+  curl -fsSL "$base/java/software/amazon/smithy/protocol/traits/$name.java" -o "$work/$name.java"
+done
+curl -fsSL "$base/resources/META-INF/smithy/smithy.protocols.indexed.smithy" -o "$work/indexed.smithy"
+javac -encoding UTF-8 -d "$work" "$work"/*.java Events.java
+services=$work/META-INF/services
+mkdir -p "$services"
+printf '%s\n' 'software.amazon.smithy.protocol.traits.IdxTrait$Provider' \
+  'software.amazon.smithy.protocol.traits.IndexedTrait$Provider' \
+  > "$services/software.amazon.smithy.model.traits.TraitService"
+echo software.amazon.smithy.protocol.traits.IndexedTraitValidator \
+  > "$services/software.amazon.smithy.model.validation.Validator"
+LC_ALL=C
+java -Djava.io.tmpdir="$work" Events "$work/indexed.smithy" *.smithy > "$work/events.txt"
+if [[ ${1:-} == --regenerate ]]; then
+  cp "$work/events.txt" events.txt
+fi
+diff -u events.txt "$work/events.txt"

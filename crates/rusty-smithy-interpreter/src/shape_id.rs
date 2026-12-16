@@ -66,7 +66,7 @@ impl<'a> ShapeId<'a> {
     pub(super) fn exists(&self, declarations: &Declarations<'_>) -> bool {
         if let Some(declaration) = declarations.get(self.root) {
             return self.member.is_none_or(|name| {
-                declaration.inherited.contains(name)
+                declaration.inherited.contains_key(name)
                     || declaration
                         .shape
                         .kind
