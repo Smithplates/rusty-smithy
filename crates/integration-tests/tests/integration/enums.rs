@@ -25,6 +25,15 @@ fn matches_java_and_round_trips_member_order_and_traits() {
 }
 
 #[test]
+fn rejects_integer_enum_map_key() {
+    let source = SOURCE.replace("key: Color", "key: Offset");
+    let doc = parse_document(&source).unwrap();
+    let error = assemble(&[("map", &doc)]).unwrap_err();
+    assert!(error.message.contains("map key"));
+    assert_eq!(&source[error.span], "Offset");
+}
+
+#[test]
 fn distinguishes_assignment_from_annotations_and_preserves_spelling() {
     let source =
         format!("{HEADER}intEnum N {{ @deprecated NegZero = -0, // comment\n @enumValue(1) ONE }}");
@@ -74,6 +83,7 @@ fn applies_value_across_files(first: bool) {
 #[test_case("enum E { A A }", "duplicate member name"; "string name")]
 #[test_case("intEnum E { A = 1\nA = 2\n}", "duplicate member name"; "integer name")]
 #[test_case("enum E {}", "expected enum member"; "empty enum")]
+#[test_case("enum E { A = #hex \"aa\"\n}", "tagged string literals require Smithy 2.1"; "assignment respects tag gate")]
 #[test_case("intEnum E {}", "expected enum member"; "empty int enum")]
 #[test_case("enum E { A = \"x\" }", "expected a line break"; "assignment before brace")]
 #[test_case("intEnum E { A = 1, B = 2\n}", "expected a line break"; "comma without break")]
@@ -124,6 +134,7 @@ fn locates_both_duplicate_values(body: &str, first: &str, second: &str) {
 #[test_case("2147483647", "2147483648", "signed 32-bit"; "overflow")]
 #[test_case("2147483647", "-2147483648", "duplicate enum value"; "duplicate integer")]
 #[test_case("ocean", "RED", "duplicate enum value"; "duplicate string")]
+#[test_case("target\":\"example.enums#Color", "target\":\"example.enums#Offset", "map key"; "integer enum as map key")]
 #[test_case("\"smithy.api#enumValue\":0", "", "signed 32-bit"; "missing integer")]
 fn validates_json_enums(original: &str, replacement: &str, reason: &str) {
     let error = from_json_ast(&JAVA.replacen(original, replacement, 1)).unwrap_err();

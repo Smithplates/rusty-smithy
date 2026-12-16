@@ -1,6 +1,11 @@
 $version: "2.0"
 namespace example.enums
 
+map Palette {
+    key: Color
+    value: Offset
+}
+
 enum Color {
     /// Default spelling
     RED

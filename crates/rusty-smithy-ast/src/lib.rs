@@ -370,11 +370,11 @@ pub struct Member {
     pub annotations: Annotations,
     /// Smithy 2.1 index digits, without the dot or following whitespace.
     pub index: Option<SpannedText>,
-    /// From the first explicit annotation, index or name through the target.
+    /// From the first explicit annotation, index or name through the target or assignment.
     pub span: Range<usize>,
-    /// Name local to the aggregate.
+    /// Name local to the containing shape.
     pub name: SpannedText,
-    /// Target spelling as written.
+    /// Target spelling or enum assignment as written.
     pub target: Target,
 }
 

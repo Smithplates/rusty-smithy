@@ -36,7 +36,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional controls and namespace
-/// statements, metadata, imports, scalar shapes, and named aggregates with explicit targets.
+/// statements, metadata, imports, scalar shapes, enums and named aggregates with explicit targets.
 /// Imports, annotations, apply statements and member targets remain unresolved.
 ///
 /// # Errors
@@ -516,6 +516,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{ShapeKind, StatementKind, Version, parse_document, preview};
+
+    #[test_case("enum"; "string")]
+    #[test_case("intEnum"; "integer")]
+    fn rejects_index_on_enum_even_in_preview(keyword: &str) {
+        let error = preview("{ 1. A }").parse_member_shape(keyword).unwrap_err();
+        assert_eq!(error.message, "expected member name");
+    }
 
     #[test_case("1", " "; "one")]
     #[test_case("2147483648", "\t"; "signed overflow deferred")]
