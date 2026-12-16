@@ -12,6 +12,8 @@ use rusty_smithy_ast::{
 mod diagnostic;
 mod metadata;
 pub mod prelude;
+mod shape_id;
+use shape_id::{Scope, ShapeId};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -154,7 +156,7 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 }
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
-type Declarations<'a> = BTreeMap<String, (&'a str, &'a Range<usize>)>;
+type Declarations<'a> = BTreeMap<String, (&'a str, &'a Shape)>;
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
     let mut declarations = BTreeMap::new();
@@ -164,12 +166,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                    let _ = entry.insert((source, &shape.name.span));
+                    let _ = entry.insert((source, shape));
                     continue;
                 }
                 Entry::Occupied(entry) => {
-                    let &(first, span) = entry.get();
-                    (entry.key().clone(), Some(SourceRange::new(first, span)))
+                    let &(first, original) = entry.get();
+                    (
+                        entry.key().clone(),
+                        Some(SourceRange::new(first, &original.name.span)),
+                    )
                 }
                 Entry::Vacant(entry) => (entry.into_key(), None),
             };
@@ -199,17 +204,24 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 ShapeKind::Structure { members, .. } => {
                     let mut fields = Vec::with_capacity(members.len());
                     for member in members {
-                        let (target, text, import) =
-                            resolve_target(namespace, &imports, &declarations, &member.target);
+                        let (Target::Absolute(text) | Target::Relative(text)) = &member.target;
+                        let (target, import) = ShapeId::split(&text.value).resolve(
+                            Scope::File {
+                                namespace,
+                                imports: &imports,
+                            },
+                            &declarations,
+                        );
                         if !declarations.contains_key(&target)
                             && !prelude::is_member_target(&target)
                         {
-                            let kind =
-                                if prelude::lookup(&target).is_some_and(|shape| shape.is_trait) {
-                                    DiagnosticKind::TraitTarget(target.clone())
-                                } else {
-                                    DiagnosticKind::UnknownTarget(target.clone())
-                                };
+                            let kind = if prelude::lookup(&target)
+                                .is_some_and(|shape| shape.is_public && shape.is_trait)
+                            {
+                                DiagnosticKind::TraitTarget(target.clone())
+                            } else {
+                                DiagnosticKind::UnknownTarget(target.clone())
+                            };
                             emit(Diagnostic {
                                 kind,
                                 primary: SourceRange::new(source, &text.span),
@@ -225,11 +237,10 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                     ResolvedShape::Structure(fields)
                 }
             };
-            // Preserve the first definition and all its member names for metadata lookup.
             let _ = resolved.entry(id).or_insert(shape);
         }
     }
-    let metadata = metadata::assemble_metadata(files, &resolved, emit)?;
+    let metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(Model {
         shapes: resolved,
         metadata,
@@ -279,7 +290,8 @@ fn resolve_imports<'a, E>(
             continue;
         }
         let _ = imports.insert(name, import);
-        if !declarations.contains_key(id) && !prelude::has_public_id(id) {
+        let imported = ShapeId::split(id);
+        if imported.member.is_some() || !imported.exists(declarations) {
             emit(Diagnostic {
                 kind: DiagnosticKind::UnknownImport(id.to_owned()),
                 primary: SourceRange::new(source, &import.span),
@@ -290,34 +302,8 @@ fn resolve_imports<'a, E>(
     Ok(imports)
 }
 
-fn resolve_target<'a>(
-    namespace: &str,
-    imports: &BTreeMap<&str, &'a SpannedText>,
-    declarations: &Declarations<'_>,
-    target: &'a Target,
-) -> (String, &'a SpannedText, Option<&'a SpannedText>) {
-    match target {
-        Target::Absolute(text) => (text.value.clone(), text, None),
-        Target::Relative(text) => {
-            let name = text.value.as_str();
-            if let Some(&binding) = imports.get(name) {
-                return (binding.value.clone(), text, Some(binding));
-            }
-            let local_id = format!("{namespace}#{name}");
-            if !declarations.contains_key(&local_id) && is_prelude_name(name) {
-                return (format!("smithy.api#{name}"), text, None);
-            }
-            (local_id, text, None)
-        }
-    }
-}
-
 /// Whether an absolute root ID is reserved by the prelude, including private shapes.
 #[must_use]
 pub fn is_prelude_id(id: &str) -> bool {
     prelude::lookup(id).is_some()
-}
-
-fn is_prelude_name(name: &str) -> bool {
-    prelude::by_name(name).is_some_and(|shape| shape.is_public)
 }

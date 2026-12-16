@@ -68,7 +68,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             let start = parser.advance().start;
             let _ = parser.expect(Kind::Space, "expected space after use")?;
             let first = parser.expect(Kind::Identifier, "expected namespace identifier")?;
-            let id = parser.parse_absolute_root_id(first, "expected imported shape name")?;
+            let id = parser.parse_shape_id(first, IdContext::Import)?;
             statements.push(Statement {
                 span: start..id.end,
                 kind: StatementKind::Use(parser.name(id)),
@@ -91,6 +91,13 @@ fn documentation_statement(comment: SpannedText) -> Statement {
         span: comment.span,
         kind: StatementKind::Documentation(comment.value),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdContext {
+    Import,
+    Target,
+    Node,
 }
 
 struct Parser<'a> {
@@ -184,15 +191,27 @@ impl Parser<'_> {
         Ok(span)
     }
 
-    fn parse_absolute_root_id(
+    fn parse_shape_id(
         &mut self,
         first: Range<usize>,
-        missing_name: &'static str,
+        context: IdContext,
     ) -> Result<Range<usize>, ParseError> {
-        let namespace = self.parse_namespace_tail(first)?;
-        let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
-        let shape = self.expect(Kind::Identifier, missing_name)?;
-        Ok(namespace.start..shape.end)
+        let mut span = first;
+        if context == IdContext::Import || matches!(self.current.kind, Kind::Dot | Kind::Hash) {
+            span = self.parse_namespace_tail(span)?;
+            let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
+            span.end = self.expect(Kind::Identifier, "expected shape name")?.end;
+        }
+        if self.current.kind == Kind::Dollar {
+            if context != IdContext::Node {
+                return Err(self.error("expected a root shape ID"));
+            }
+            let _ = self.advance();
+            span.end = self
+                .expect(Kind::Identifier, "expected member name after $")?
+                .end;
+        }
+        Ok(span)
     }
 
     fn parse_shape(&mut self, has_namespace: bool) -> Result<Statement, ParseError> {
@@ -277,13 +296,13 @@ impl Parser<'_> {
             return Err(self.error("inline collections require Smithy 2.1"));
         }
         let first = self.expect(Kind::Identifier, "expected member target")?;
-        let (target, end) = if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
-            let id = self.parse_absolute_root_id(first, "expected target shape name")?;
-            let end = id.end;
-            (Target::Absolute(self.name(id)), end)
+        let id = self.parse_shape_id(first, IdContext::Target)?;
+        let end = id.end;
+        let text = self.name(id);
+        let target = if text.value.contains('#') {
+            Target::Absolute(text)
         } else {
-            let end = first.end;
-            (Target::Relative(self.name(first)), end)
+            Target::Relative(text)
         };
         Ok(Member {
             span: name.start..end,

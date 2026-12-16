@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{Kind, ParseError, Parser, decode_string};
+use super::{IdContext, Kind, ParseError, Parser, decode_string};
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
@@ -103,15 +103,8 @@ impl Parser<'_> {
 
     fn parse_node_identifier(&mut self) -> Result<NodeKind, ParseError> {
         let first = self.advance();
-        let start = first.start;
-        if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
-            let _ = self.parse_absolute_root_id(first, "expected shape name")?;
-        }
-        if self.current.kind == Kind::Dollar {
-            let _ = self.advance();
-            let _ = self.expect(Kind::Identifier, "expected member name after $")?;
-        }
-        Ok(match &self.source[start..self.current.span.start] {
+        let span = self.parse_shape_id(first, IdContext::Node)?;
+        Ok(match &self.source[span] {
             "true" => NodeKind::Boolean(true),
             "false" => NodeKind::Boolean(false),
             "null" => NodeKind::Null,

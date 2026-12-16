@@ -10,6 +10,9 @@ structure Forecast {
     city: City
     summary: Summary
     temperature: Double
+    label: String
 }
+
+string String
 
 string Summary

@@ -1,8 +1,58 @@
 //! Verify shape resolution and diagnostics through the public assembly API.
 
 use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{ResolvedShape, assemble};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, ResolvedShape, assemble, assemble_with_diagnostics,
+};
 use rusty_smithy_parser::parse_document;
+use test_case::test_case;
+
+#[test_case("namespace a\nuse b#T", "$", "x"; "import must be a root")]
+#[test_case("namespace a\nstructure S { v: T", "$", "x }"; "relative member target")]
+#[test_case("namespace a\nstructure S { v: b#T", "$", "x }"; "absolute member target")]
+#[test_case("metadata ref = b.T", "\n", ""; "dotted relative name")]
+#[test_case("metadata ref = b#T$", "\n", ""; "missing member name")]
+#[test_case("metadata ref = T$x", "$", "y"; "nested member")]
+#[test_case("metadata ref = b#T$x", ".", "y"; "dotted member")]
+fn rejects_ineligible_id_syntax(before: &str, token: &str, after: &str) {
+    let prefix = format!("$version: \"2.0\"\n// café\n{before}");
+    let error = parse_document(&format!("{prefix}{token}{after}")).unwrap_err();
+    assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+}
+
+#[test_case("demo#Record$absent"; "member belongs to another root")]
+#[test_case("demo#Text$field"; "scalar has no members")]
+#[test_case("demo#Missing$field"; "unknown root")]
+fn resolves_member_only_on_the_selected_root(id: &str) {
+    let source = format!("$version: \"2.0\"\nmetadata ref = {id}");
+    let references = parse_document(&source).unwrap();
+    let types = parse_document("$version: \"2.0\"\nnamespace demo\nstring Text\nstructure Record { field: Text }\nstructure Other { absent: Text }").unwrap();
+    let error = assemble(&[("refs", &references), ("types", &types)]).unwrap_err();
+    assert_eq!(error.source, "refs");
+    assert_eq!(&source[error.span], id);
+}
+
+#[test_case("TraitDiffRule", ""; "private root")]
+#[test_case("String", "$extra"; "invented member of public root")]
+fn rejected_declarations_cannot_expose_prelude_ids(root: &str, suffix: &str) {
+    let id = format!("smithy.api#{root}");
+    let source = format!(
+        "$version: \"2.0\"\nmetadata ref = {id}{suffix}\nnamespace smithy.api\nstructure {root} {{ extra: Integer }}"
+    );
+    let document = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("collision", &document)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [
+            DiagnosticKind::DuplicateShape(id.clone()),
+            DiagnosticKind::UnknownMetadataTarget(format!("{id}{suffix}")),
+        ]
+    );
+}
 
 #[test]
 fn resolves_imports_before_namespace_and_prelude() {

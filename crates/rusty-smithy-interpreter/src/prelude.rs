@@ -48,16 +48,3 @@ pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
 pub fn is_member_target(id: &str) -> bool {
     lookup(id).is_some_and(|shape| shape.is_public && !shape.is_trait)
 }
-
-pub(super) fn has_public_id(id: &str) -> bool {
-    let Some((root, member)) = id.split_once('$') else {
-        return lookup(id).is_some_and(|shape| shape.is_public);
-    };
-    lookup(root).is_some_and(|shape| {
-        shape.is_public
-            && shape
-                .members
-                .iter()
-                .any(|candidate| candidate.name == member)
-    })
-}
