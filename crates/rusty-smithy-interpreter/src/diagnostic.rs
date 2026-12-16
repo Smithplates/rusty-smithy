@@ -113,6 +113,10 @@ pub enum DiagnosticKind {
     MixinKind(String),
     /// An inherited member resolves to incompatible targets.
     MixinConflict(String),
+    /// Two effective member IDs differ only in case.
+    MemberCaseConflict(String, String),
+    /// A `with` clause references a private mixin in a different namespace.
+    PrivateMixin(String),
     /// A mixin cannot be an ordinary member target.
     MixinTarget(String),
     /// Operation mixins can contribute errors, but not input or output.
@@ -125,6 +129,8 @@ pub enum DiagnosticKind {
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
     NotATrait(String),
+    /// A mixin used as a trait.
+    MixinTrait(String),
     /// Missing shape or member in an apply statement.
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
@@ -206,12 +212,19 @@ impl fmt::Display for DiagnosticKind {
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
             Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
             Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
+            Self::MemberCaseConflict(id, earlier) => {
+                write!(f, "member {id} conflicts with {earlier} by case")
+            }
+            Self::PrivateMixin(id) => {
+                write!(f, "private mixin {id} cannot be used outside its namespace")
+            }
             Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a member target"),
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
+            Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
             Self::InvalidEnumValue(id, expected) => {

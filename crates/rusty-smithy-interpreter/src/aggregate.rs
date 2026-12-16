@@ -32,7 +32,11 @@ impl Origin<'_> {
             Self::Named(shape) => index.and_then(|i| self.local_member(resolved, i)).map_or(
                 &shape.name.span,
                 |member| {
-                    if matches!(kind, DiagnosticKind::UnexpectedMember(_)) {
+                    if matches!(
+                        kind,
+                        DiagnosticKind::UnexpectedMember(_)
+                            | DiagnosticKind::MemberCaseConflict(..)
+                    ) {
                         &member.name.span
                     } else {
                         member.target.span().unwrap_or(&member.name.span)
@@ -99,15 +103,28 @@ impl Model {
         let required: &[&str] = match shape {
             ResolvedShape::List(_) => &["member"],
             ResolvedShape::Map(_) => &["key", "value"],
-            ResolvedShape::Enum(..) => return errors,
             ResolvedShape::Union(members) if members.is_empty() => {
                 return vec![(None, DiagnosticKind::EmptyUnion(id.to_owned()))];
             }
             _ => &[],
         };
+        let mut names = HashMap::new();
         for (i, member) in shape.members().iter().enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
+            let earlier = *names.entry(name.to_ascii_lowercase()).or_insert(name);
+            if earlier != name {
+                errors.push((
+                    Some(i),
+                    DiagnosticKind::MemberCaseConflict(
+                        format!("{id}${name}"),
+                        format!("{id}${earlier}"),
+                    ),
+                ));
+            }
+            if matches!(shape, ResolvedShape::Enum(..)) {
+                continue;
+            }
             let kind = if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if target == "smithy.api#Unit" && !matches!(shape, ResolvedShape::Union(_)) {

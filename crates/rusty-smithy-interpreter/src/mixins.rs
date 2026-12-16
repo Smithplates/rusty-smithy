@@ -7,12 +7,16 @@ use crate::{
     ResolvedMember, ResolvedShape, SourceRange, Traits,
 };
 
-const MIXIN: &str = "smithy.api#mixin";
+pub(super) const MIXIN: &str = "smithy.api#mixin";
 type Parents = BTreeMap<String, Vec<String>>;
 
-fn order(parents: &Parents) -> Result<Vec<&str>, (&str, usize)> {
+fn order<E>(
+    parents: &Parents,
+    mut cycle: impl FnMut(&str, usize) -> Result<(), E>,
+) -> Result<Vec<&str>, E> {
     let mut complete = BTreeSet::new();
     let mut visiting = BTreeSet::new();
+    let mut blocked = BTreeSet::new();
     let mut ordered = Vec::new();
     for start in parents.keys() {
         if complete.contains(start.as_str()) {
@@ -24,15 +28,22 @@ fn order(parents: &Parents) -> Result<Vec<&str>, (&str, usize)> {
             if let Some(parent) = parents[*id].get(*next) {
                 *next += 1;
                 if parents.contains_key(parent) && !complete.contains(parent.as_str()) {
-                    if !visiting.insert(parent.as_str()) {
-                        return Err((*id, *next - 1));
+                    if visiting.insert(parent.as_str()) {
+                        stack.push((parent, 0));
+                    } else {
+                        cycle(id, *next - 1)?;
+                        let _ = blocked.insert(*id);
                     }
-                    stack.push((parent, 0));
                 }
             } else {
                 let _ = visiting.remove(*id);
                 let _ = complete.insert(*id);
-                ordered.push(*id);
+                if blocked.contains(id) || parents[*id].iter().any(|p| blocked.contains(p.as_str()))
+                {
+                    let _ = blocked.insert(*id);
+                } else {
+                    ordered.push(*id);
+                }
                 let _ = stack.pop();
             }
         }
@@ -45,21 +56,14 @@ pub(super) fn index<'a, E>(
     declarations: &mut Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<&'a str>, E> {
-    let ordered = match order(parents) {
-        Ok(ids) => ids,
-        Err((id, position)) => {
-            let declaration = &declarations[id];
-            emit(Diagnostic {
-                kind: Kind::MixinCycle(parents[id][position].clone()),
-                primary: SourceRange::new(
-                    declaration.source,
-                    &declaration.shape.mixins[position].span,
-                ),
-                related: None,
-            })?;
-            return Ok(Vec::new());
-        }
-    };
+    let ordered = order(parents, |id, position| {
+        let declaration = &declarations[id];
+        emit(Diagnostic {
+            kind: Kind::MixinCycle(parents[id][position].clone()),
+            primary: SourceRange::new(declaration.source, &declaration.shape.mixins[position].span),
+            related: None,
+        })
+    })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
     for &id in &ordered {
@@ -125,6 +129,12 @@ fn inherit_traits(into: &mut Traits, from: &Traits) {
     }
 }
 
+fn is_private_from(traits: &Traits, parent: &str, consumer: &str) -> bool {
+    traits.contains_key("smithy.api#private")
+        && parent.split_once('#').map(|(namespace, _)| namespace)
+            != consumer.split_once('#').map(|(namespace, _)| namespace)
+}
+
 impl Model {
     // Operation and data targets depend on effective input, output and error traits.
     pub(super) fn inherit_shape_traits(&mut self, ordered: &[&str], parents: &Parents) {
@@ -133,7 +143,9 @@ impl Model {
             let mut seen = BTreeSet::new();
             for parent in &parents[id] {
                 if seen.insert(parent)
-                    && let Some(values) = self.traits.get(parent).filter(|t| t.contains_key(MIXIN))
+                    && let Some(values) = self.traits.get(parent)
+                    && values.contains_key(MIXIN)
+                    && !is_private_from(values, parent, id)
                 {
                     inherit_traits(&mut inherited, values);
                 }
@@ -150,10 +162,11 @@ impl Model {
     /// Expand the ordered mixin relationships of a decoded JSON AST.
     ///
     /// # Errors
-    /// Returns the first cycle, missing definition or incompatible mixin.
+    /// Returns the first cycle, missing definition, private or incompatible mixin.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
-        let ordered =
-            order(parents).map_err(|(id, pos)| Kind::MixinCycle(parents[id][pos].clone()))?;
+        let ordered = order(parents, |id, pos| {
+            Err(Kind::MixinCycle(parents[id][pos].clone()))
+        })?;
         self.inherit_shape_traits(&ordered, parents);
         for id in ordered {
             self.inherit(id, &parents[id]).map_err(|(_, kind)| kind)?;
@@ -179,15 +192,18 @@ impl Model {
             let Some(base) = self.shapes.get(parent) else {
                 return Err((position, Kind::UnknownTarget(parent.clone())));
             };
-            if !self
+            let Some(traits) = self
                 .traits
                 .get(parent)
-                .is_some_and(|v| v.contains_key(MIXIN))
-            {
+                .filter(|values| values.contains_key(MIXIN))
+            else {
                 return Err((position, Kind::NotAMixin(parent.clone())));
-            }
+            };
             if base.keyword() != local.keyword() {
                 return Err((position, Kind::MixinKind(parent.clone())));
+            }
+            if is_private_from(traits, parent, id) {
+                return Err((position, Kind::PrivateMixin(parent.clone())));
             }
             if let ResolvedShape::Operation(operation) = base {
                 errors.extend(operation.errors.iter().cloned());

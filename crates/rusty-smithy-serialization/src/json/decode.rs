@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
-    MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
+    DiagnosticKind, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -48,11 +48,10 @@ fn read_entry(
         return Ok(());
     }
     if let Some(references) = shape.field::<Vec<InputObject<'_>>>("mixins")? {
-        let mut targets = Vec::with_capacity(references.len());
-        for reference in references {
-            reference.check_fields(&["target"])?;
-            targets.push(reference.require("target")?);
-        }
+        let targets = references
+            .iter()
+            .map(InputObject::reference)
+            .collect::<Result<_, _>>()?;
         drop(parents.insert(id.to_owned(), targets));
     }
     let resolved = read_shape(shape, &kind, id, &mut model.traits)?;
@@ -192,8 +191,19 @@ impl<'a> InputObject<'a> {
         }
         let existing = traits.entry(target.to_owned()).or_default();
         for (id, value) in values {
-            if existing.insert(id, value).is_some() {
-                return Err(format!("duplicate trait on {target}"));
+            match existing.entry(id) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert(value);
+                }
+                Entry::Occupied(mut entry) => {
+                    if !entry.get_mut().merge(value) {
+                        return Err(DiagnosticKind::TraitConflict {
+                            target: target.to_owned(),
+                            trait_id: entry.key().clone(),
+                        }
+                        .to_string());
+                    }
+                }
             }
         }
         Ok(true)

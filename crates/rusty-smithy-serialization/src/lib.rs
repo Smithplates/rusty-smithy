@@ -7,8 +7,8 @@ mod json;
 use std::collections::HashSet;
 
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape, UNIT,
-    is_prelude_id, prelude,
+    DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape,
+    UNIT, is_prelude_id, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -81,11 +81,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
                     member.target, member.name
                 ));
             }
-            if model
-                .traits
-                .get(&member.target)
-                .is_some_and(|traits| traits.contains_key("smithy.api#mixin"))
-            {
+            if model.is_mixin(&member.target) {
                 return Err(format!(
                     "mixin {} cannot be a data target for {id}${}",
                     member.target, member.name
@@ -118,6 +114,9 @@ fn validate_model(model: &Model) -> Result<(), String> {
         for (id, value) in traits {
             if !model.is_trait(id) {
                 return Err(format!("invalid trait ID {id} on {target}"));
+            }
+            if model.is_mixin(id) {
+                return Err(DiagnosticKind::MixinTrait(id.clone()).to_string());
             }
             validate_value(value, 0)?;
         }
