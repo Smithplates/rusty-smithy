@@ -166,7 +166,7 @@ fn rejects_private_import_outside_defining_namespace(body: &str) {
 
     assert_eq!(report.model.is_some(), body.is_empty());
     if body.is_empty() {
-        assert!(targets.is_empty());
+        assert_eq!(targets, []);
     } else {
         let [target] = targets else {
             panic!("expected one target diagnostic, got {targets:?}");
