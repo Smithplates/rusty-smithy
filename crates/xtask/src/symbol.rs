@@ -88,13 +88,24 @@ fn file_module(path: &str) -> String {
     }
 }
 
-pub(super) fn exclude_ignored(entries: &mut Vec<Entry>, contents: &str) {
+pub(super) fn exclude_ignored(entries: &mut Vec<Entry>, contents: &str) -> Result<()> {
     let ignored: HashSet<_> = contents
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let mut matched = HashSet::new();
+    for entry in &*entries {
+        let name = entry.symbol.as_str();
+        if ignored.contains(name) && !matched.insert(name) {
+            bail!("ambiguous ignore match: {name}");
+        }
+    }
     entries.retain(|entry| !ignored.contains(entry.symbol.as_str()));
+    Ok(())
 }
 
 pub(super) fn resolve_symbol(entries: &[Entry], name: &str) -> Result<usize> {
@@ -124,7 +135,7 @@ pub(super) fn resolve_symbol(entries: &[Entry], name: &str) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, resolve_symbol};
+    use super::{Entry, exclude_ignored, resolve_symbol};
     use crate::extract::extract_functions;
 
     fn methods_with_same_name() -> Vec<Entry> {
@@ -144,7 +155,7 @@ mod tests {
             ("crate::A::get\ncrate::B::get", 0),
         ] {
             let mut entries = methods_with_same_name();
-            super::exclude_ignored(&mut entries, contents);
+            exclude_ignored(&mut entries, contents).unwrap();
             assert_eq!(entries.len(), remaining, "{contents:?}");
         }
     }
@@ -171,14 +182,25 @@ mod tests {
         }
     }
 
+    fn same_line_methods_with_same_symbol() -> Vec<Entry> {
+        extract_functions("impl A { fn get() {} } impl Foo for A { fn get() {} }")
+            .unwrap()
+            .into_iter()
+            .map(|f| Entry::new("crates/my-lib/src/lib.rs", f, true))
+            .collect()
+    }
+
+    #[test]
+    fn rejects_ambiguous_ignore_matches() {
+        let mut entries = same_line_methods_with_same_symbol();
+        let error = exclude_ignored(&mut entries, "my_lib::A::get").unwrap_err();
+        assert_eq!(error.to_string(), "ambiguous ignore match: my_lib::A::get");
+        assert_eq!(entries.len(), 2);
+    }
+
     #[test]
     fn selects_same_line_methods_by_location() {
-        let entries: Vec<_> =
-            extract_functions("impl A { fn get() {} } impl Foo for A { fn get() {} }")
-                .unwrap()
-                .into_iter()
-                .map(|f| Entry::new("crates/my-lib/src/lib.rs", f, true))
-                .collect();
+        let entries = same_line_methods_with_same_symbol();
         let error = resolve_symbol(&entries, "my_lib::A::get").unwrap_err();
         for (index, column) in [10, 41].into_iter().enumerate() {
             let location = format!("crates/my-lib/src/lib.rs:1:{column}");

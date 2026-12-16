@@ -153,7 +153,7 @@ fn main() -> Result<ExitCode> {
         "duplicates requires a threshold between 0 and 1"
     );
     let mut entries = repository::collect_functions(scope.base.as_deref(), scope.delta.as_ref())?;
-    symbol::exclude_ignored(&mut entries, &ignored);
+    symbol::exclude_ignored(&mut entries, &ignored)?;
     entries.retain(|entry| !options.exclude_tests || !entry.is_test);
     if let Some(module) = options.module {
         entries.retain(|entry| entry.is_in_module(&module));

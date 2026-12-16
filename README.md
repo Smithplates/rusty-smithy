@@ -93,9 +93,10 @@ meet the selected threshold. Searches without this flag remain advisory.
 
 For an intentional exception, copy one fully qualified symbol from the output
 into [ignore-matches.txt](ignore-matches.txt), for example `xtask::extract::Extractor::record`.
-Use one name per line. `--ignore-matches FILE` excludes every function with
-that exact name from both sides before ranking. Blank lines, repeated names
-and stale entries have no effect. An unreadable file is an error.
+Use one name per line. `--ignore-matches FILE` excludes a function with
+that exact name from both sides before ranking. If a name matches multiple
+functions, the command reports the ambiguous name and fails. Blank lines,
+repeated names and stale entries have no effect. An unreadable file is an error.
 
 The first embedding search downloads Python dependencies and about 164 MB of pinned,
 checksum-verified [Jina model assets](https://huggingface.co/jinaai/jina-embeddings-v2-base-code/tree/516f4baf13dec4ddddda8631e019b5737c8bc250).
