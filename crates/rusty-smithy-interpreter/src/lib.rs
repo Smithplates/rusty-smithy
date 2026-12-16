@@ -6,7 +6,7 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
+    Document, Member, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
 };
 
 mod diagnostic;
@@ -137,8 +137,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, then each file's imports and member
-/// targets, then metadata. Each pass follows input and syntax order.
+/// Findings follow declaration indexing, then each file's imports and syntax
+/// traversal, then metadata. Each pass follows input and syntax order.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -190,8 +190,39 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     for &(source, document) in files {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, &declarations, emit)?;
-        check_traits(source, document, emit)?;
-        for shape in shapes(document) {
+        let scope = Scope::File {
+            namespace,
+            imports: &imports,
+        };
+        let mut dangling = document.dangling_documentation.as_slice();
+        let mut warn_before = |offset, emit: &mut Emit<'_, E>| {
+            while let Some((span, rest)) = dangling.split_first()
+                && span.start < offset
+            {
+                emit(Diagnostic {
+                    kind: DiagnosticKind::DanglingDocumentation,
+                    primary: SourceRange::new(source, span),
+                    related: None,
+                })?;
+                dangling = rest;
+            }
+            Ok(())
+        };
+        for statement in &document.statements {
+            let shape = match &statement.kind {
+                StatementKind::Apply { .. } => {
+                    warn_before(statement.span.start, emit)?;
+                    reject_traits(source, &statement.span, emit)?;
+                    continue;
+                }
+                StatementKind::Shape(shape) => shape,
+                _ => continue,
+            };
+            if let Some(span) = shape.annotations.first_span() {
+                warn_before(span.start, emit)?;
+                reject_traits(source, span, emit)?;
+            }
+            warn_before(shape.name.span.start, emit)?;
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
                 emit(Diagnostic {
@@ -205,41 +236,19 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 ShapeKind::Structure { members, .. } => {
                     let mut fields = Vec::with_capacity(members.len());
                     for member in members {
-                        let (Target::Absolute(text) | Target::Relative(text)) = &member.target;
-                        let (target, import) = ShapeId::split(&text.value).resolve(
-                            Scope::File {
-                                namespace,
-                                imports: &imports,
-                            },
-                            &declarations,
-                        );
-                        if !declarations.contains_key(&target)
-                            && !prelude::is_member_target(&target)
-                        {
-                            let kind = if prelude::lookup(&target)
-                                .is_some_and(|shape| shape.is_public && shape.is_trait)
-                            {
-                                DiagnosticKind::TraitTarget(target.clone())
-                            } else {
-                                DiagnosticKind::UnknownTarget(target.clone())
-                            };
-                            emit(Diagnostic {
-                                kind,
-                                primary: SourceRange::new(source, &text.span),
-                                related: import
-                                    .map(|binding| SourceRange::new(source, &binding.span)),
-                            })?;
+                        if let Some(span) = member.annotations.first_span() {
+                            warn_before(span.start, emit)?;
+                            reject_traits(source, span, emit)?;
                         }
-                        fields.push(ResolvedMember {
-                            name: member.name.value.clone(),
-                            target,
-                        });
+                        warn_before(member.name.span.start, emit)?;
+                        fields.push(resolve_member(source, member, scope, &declarations, emit)?);
                     }
                     ResolvedShape::Structure(fields)
                 }
             };
             let _ = resolved.entry(id).or_insert(shape);
         }
+        warn_before(usize::MAX, emit)?;
     }
     let metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(Model {
@@ -248,38 +257,40 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     })
 }
 
-fn check_traits<E>(source: &str, document: &Document, emit: &mut Emit<'_, E>) -> Result<(), E> {
-    for span in &document.dangling_documentation {
+fn resolve_member<E>(
+    source: &str,
+    member: &Member,
+    scope: Scope<'_>,
+    declarations: &Declarations<'_>,
+    emit: &mut Emit<'_, E>,
+) -> Result<ResolvedMember, E> {
+    let (Target::Absolute(text) | Target::Relative(text)) = &member.target;
+    let (target, import) = ShapeId::split(&text.value).resolve(scope, declarations);
+    if !declarations.contains_key(&target) && !prelude::is_member_target(&target) {
+        let kind =
+            if prelude::lookup(&target).is_some_and(|shape| shape.is_public && shape.is_trait) {
+                DiagnosticKind::TraitTarget(target.clone())
+            } else {
+                DiagnosticKind::UnknownTarget(target.clone())
+            };
         emit(Diagnostic {
-            kind: DiagnosticKind::DanglingDocumentation,
-            primary: SourceRange::new(source, span),
-            related: None,
+            kind,
+            primary: SourceRange::new(source, &text.span),
+            related: import.map(|binding| SourceRange::new(source, &binding.span)),
         })?;
     }
-    let mut unsupported = |span| {
-        emit(Diagnostic {
-            kind: DiagnosticKind::UnsupportedTraits,
-            primary: SourceRange::new(source, span),
-            related: None,
-        })
-    };
-    for statement in &document.statements {
-        match &statement.kind {
-            StatementKind::Apply { .. } => unsupported(&statement.span)?,
-            StatementKind::Shape(shape) => {
-                if let Some(span) = shape.annotations.first_span() {
-                    unsupported(span)?;
-                }
-                if let ShapeKind::Structure { members, .. } = &shape.kind {
-                    for span in members.iter().filter_map(|m| m.annotations.first_span()) {
-                        unsupported(span)?;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    Ok(ResolvedMember {
+        name: member.name.value.clone(),
+        target,
+    })
+}
+
+fn reject_traits<E>(source: &str, span: &Range<usize>, emit: &mut Emit<'_, E>) -> Result<(), E> {
+    emit(Diagnostic {
+        kind: DiagnosticKind::UnsupportedTraits,
+        primary: SourceRange::new(source, span),
+        related: None,
+    })
 }
 
 fn namespace(document: &Document) -> &str {

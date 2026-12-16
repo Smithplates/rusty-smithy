@@ -48,6 +48,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         current: next_token(source, 0),
         effective_version: Version::V2_0,
         dangling_documentation: Vec::new(),
+        adjacent_documentation: None,
     };
     let mut statements = Vec::new();
     parser.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
@@ -79,17 +80,19 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         }
     }
     while parser.current.kind != Kind::Eof {
+        let mut documentation = Vec::new();
+        let save_documentation = |comment| documentation.push(documentation_statement(comment));
         let statement = if parser.text() == "apply" {
             if !has_namespace {
                 return Err(parser.error("expected namespace before apply"));
             }
-            parser.parse_apply()?
+            parser.parse_apply(save_documentation)?
         } else {
-            let annotations = parser
-                .parse_annotations(|comment| statements.push(documentation_statement(comment)))?;
+            let annotations = parser.parse_annotations(save_documentation)?;
             parser.parse_shape(has_namespace, annotations)?
         };
         statements.push(statement);
+        statements.extend(documentation);
         parser.finish_statement(&mut statements)?;
     }
     Ok(Document {
@@ -118,6 +121,7 @@ struct Parser<'a> {
     current: Token,
     effective_version: Version,
     dangling_documentation: Vec<Range<usize>>,
+    adjacent_documentation: Option<usize>,
 }
 
 impl Parser<'_> {
