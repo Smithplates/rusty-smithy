@@ -12,8 +12,10 @@ The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
    comments. Check section order, limit nesting and reject unsupported syntax
    or trailing input with a located diagnostic.
 2. `rusty-smithy-ast` owns the unresolved syntax shared by parser and interpreter.
-   Keep statements, members and object entries in source order, including
-   duplicates. Pair each document with its source identity. Store half-open
+   Keep statements, members and object entries in source order. Preserve
+   duplicate declarations for assembly. Like Java's [member parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L746-L820),
+   reject repeated member names within a structure during parsing.
+   Pair each document with its source identity. Store half-open
    byte ranges and derive display positions on demand. Preserve bare references
    separately from quoted strings. No formatting tree or semantic lookup tables.
 3. `rusty-smithy-interpreter` indexes declarations across all documents before
@@ -38,6 +40,11 @@ Compare small fixtures against Java at `smithy-lang/smithy` commit
 `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`. Use explicit `"2.0"` for parity:
 Java's [version selection](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Version.java#L63-L89)
 already knows 2.1.
+
+For 2.0 structures, keep raw documentation lines and their byte ranges,
+including those before `{` and just before `}`. Java clears or warns about
+unattached comments and turns attached lines into traits. Trait attachment
+is deferred here.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers

@@ -24,7 +24,7 @@ pub enum Version {
 /// A top-level statement or documentation comment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
-    /// From the first token through the last value, excluding the line break.
+    /// From the first through the last token, excluding the line break.
     pub span: Range<usize>,
     /// Unresolved contents of this statement.
     pub kind: StatementKind,
@@ -39,6 +39,8 @@ pub enum StatementKind {
     Namespace(SpannedText),
     /// Absolute root shape ID imported into this file.
     Use(SpannedText),
+    /// A named shape declaration in this file's namespace.
+    Shape(Shape),
     /// Raw documentation line, including `///` but excluding the line break.
     Documentation(String),
 }
@@ -46,8 +48,82 @@ pub enum StatementKind {
 /// An owned value with its original source location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpannedText {
-    /// Decoded string or verbatim name.
+    /// Decoded string, verbatim name or raw documentation line.
     pub value: String,
     /// Original spelling, including any enclosing quotes.
     pub span: Range<usize>,
+}
+
+/// A declaration whose full span is stored on the enclosing statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// Local name without the namespace.
+    pub name: SpannedText,
+    /// Declared type and any explicit members.
+    pub kind: ShapeKind,
+}
+
+/// Shape forms supported by the Smithy 2.0 subset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShapeKind {
+    /// A scalar declaration.
+    Simple(SimpleType),
+    /// A structure with explicit member targets.
+    Structure {
+        /// Members in declaration order.
+        members: Vec<Member>,
+        /// Raw `///` lines between the name and closing brace, in source order.
+        documentation: Vec<SpannedText>,
+    },
+}
+
+/// Smithy simple shape keywords.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimpleType {
+    /// `blob`
+    Blob,
+    /// `boolean`
+    Boolean,
+    /// `document`
+    Document,
+    /// `string`
+    String,
+    /// `byte`
+    Byte,
+    /// `short`
+    Short,
+    /// `integer`
+    Integer,
+    /// `long`
+    Long,
+    /// `float`
+    Float,
+    /// `double`
+    Double,
+    /// `bigInteger`
+    BigInteger,
+    /// `bigDecimal`
+    BigDecimal,
+    /// `timestamp`
+    Timestamp,
+}
+
+/// A structure member before target resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// From the member name through the target, excluding trailing trivia.
+    pub span: Range<usize>,
+    /// Name local to the structure.
+    pub name: SpannedText,
+    /// Target spelling as written.
+    pub target: Target,
+}
+
+/// An unresolved root shape reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A name such as `City`, resolved in the declaring file's scope.
+    Relative(SpannedText),
+    /// A full shape ID such as `example.weather#City`.
+    Absolute(SpannedText),
 }

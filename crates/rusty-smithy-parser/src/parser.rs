@@ -1,7 +1,11 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
-use rusty_smithy_ast::{Document, SpannedText, Statement, StatementKind, Version};
+use rusty_smithy_ast::{
+    Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind, Target,
+    Version,
+};
 
 use crate::lexer::{Kind, Token, next_token};
 
@@ -27,19 +31,20 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional version and namespace
-/// statements followed by imports. No imports are resolved here.
+/// statements, imports, scalar shapes, and structures with explicit targets.
+/// Imports and member targets remain unresolved.
 ///
 /// # Errors
 ///
-/// Returns a located error for malformed headers, unsupported versions or
-/// any remaining input, including shape declarations.
+/// Returns a located error for malformed or unsupported syntax, unsupported
+/// versions, or duplicate member names.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let mut parser = Parser {
         source,
         current: next_token(source, 0),
     };
     let mut statements = Vec::new();
-    parser.skip_whitespace(&mut statements);
+    parser.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
     if parser.current.kind == Kind::Dollar {
         let start = parser.current.span.start;
         let version = parser.parse_version()?;
@@ -49,7 +54,8 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         });
         parser.finish_statement(&mut statements)?;
     }
-    if parser.text() == "namespace" {
+    let has_namespace = parser.text() == "namespace";
+    if has_namespace {
         let start = parser.advance().start;
         let _ = parser.expect(Kind::Space, "expected space after namespace")?;
         let span = parser.parse_namespace()?;
@@ -61,28 +67,48 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         while parser.text() == "use" {
             let start = parser.advance().start;
             let _ = parser.expect(Kind::Space, "expected space after use")?;
-            let namespace = parser.parse_namespace()?;
-            let _ = parser.expect(Kind::Hash, "expected # in absolute shape ID")?;
-            let shape = parser.expect(Kind::Identifier, "expected imported shape name")?;
-            let id = parser.name(namespace.start..shape.end);
+            let first = parser.expect(Kind::Identifier, "expected namespace identifier")?;
+            let id = parser.parse_absolute_root_id(first, "expected imported shape name")?;
             statements.push(Statement {
-                span: start..shape.end,
+                span: start..id.span.end,
                 kind: StatementKind::Use(id),
             });
             parser.finish_statement(&mut statements)?;
         }
     }
-    if parser.current.kind != Kind::Eof {
-        return Err(parser.error(match parser.text() {
-            "$" => "expected a single $version before the namespace",
-            "namespace" => "duplicate namespace",
-            "use" => "expected namespace before use",
-            _ => "unexpected input after supported header syntax",
-        }));
+    while parser.current.kind != Kind::Eof {
+        statements.push(parser.parse_shape(has_namespace)?);
+        parser.finish_statement(&mut statements)?;
     }
     Ok(Document {
         effective_version: Version::V2_0,
         statements,
+    })
+}
+
+fn documentation_statement(comment: SpannedText) -> Statement {
+    Statement {
+        span: comment.span,
+        kind: StatementKind::Documentation(comment.value),
+    }
+}
+
+fn simple_type(keyword: &str) -> Option<SimpleType> {
+    Some(match keyword {
+        "blob" => SimpleType::Blob,
+        "boolean" => SimpleType::Boolean,
+        "document" => SimpleType::Document,
+        "string" => SimpleType::String,
+        "byte" => SimpleType::Byte,
+        "short" => SimpleType::Short,
+        "integer" => SimpleType::Integer,
+        "long" => SimpleType::Long,
+        "float" => SimpleType::Float,
+        "double" => SimpleType::Double,
+        "bigInteger" => SimpleType::BigInteger,
+        "bigDecimal" => SimpleType::BigDecimal,
+        "timestamp" => SimpleType::Timestamp,
+        _ => return None,
     })
 }
 
@@ -128,7 +154,7 @@ impl Parser<'_> {
         }
     }
 
-    fn skip_whitespace(&mut self, statements: &mut Vec<Statement>) {
+    fn skip_whitespace(&mut self, mut save_documentation: impl FnMut(SpannedText)) {
         loop {
             match self.current.kind {
                 Kind::Space | Kind::Comma | Kind::Newline | Kind::Comment => {
@@ -136,10 +162,7 @@ impl Parser<'_> {
                 }
                 Kind::Documentation => {
                     let span = self.advance();
-                    statements.push(Statement {
-                        kind: StatementKind::Documentation(self.source[span.clone()].to_owned()),
-                        span,
-                    });
+                    save_documentation(self.name(span));
                 }
                 _ => break,
             }
@@ -154,12 +177,16 @@ impl Parser<'_> {
         ) {
             return Err(self.error("expected a line break"));
         }
-        self.skip_whitespace(statements);
+        self.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
         Ok(())
     }
 
     fn parse_namespace(&mut self) -> Result<Range<usize>, ParseError> {
-        let mut span = self.expect(Kind::Identifier, "expected namespace identifier")?;
+        let first = self.expect(Kind::Identifier, "expected namespace identifier")?;
+        self.parse_namespace_tail(first)
+    }
+
+    fn parse_namespace_tail(&mut self, mut span: Range<usize>) -> Result<Range<usize>, ParseError> {
         while self.current.kind == Kind::Dot {
             let _ = self.advance();
             span.end = self
@@ -167,6 +194,101 @@ impl Parser<'_> {
                 .end;
         }
         Ok(span)
+    }
+
+    fn parse_absolute_root_id(
+        &mut self,
+        first: Range<usize>,
+        missing_name: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        let namespace = self.parse_namespace_tail(first)?;
+        let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
+        let shape = self.expect(Kind::Identifier, missing_name)?;
+        Ok(self.name(namespace.start..shape.end))
+    }
+
+    fn parse_shape(&mut self, has_namespace: bool) -> Result<Statement, ParseError> {
+        let scalar = match self.text() {
+            "$" => return Err(self.error("expected a single $version before the namespace")),
+            "namespace" => return Err(self.error("duplicate namespace")),
+            "use" if has_namespace => return Err(self.error("expected use before shapes")),
+            "use" => return Err(self.error("expected namespace before use")),
+            "structure" => None,
+            keyword => Some(
+                simple_type(keyword).ok_or_else(|| self.error("expected supported shape type"))?,
+            ),
+        };
+        if !has_namespace {
+            return Err(self.error("expected namespace before shapes"));
+        }
+        let start = self.advance().start;
+        let _ = self.expect(Kind::Space, "expected space after shape type")?;
+        let name_span = self.expect(Kind::Identifier, "expected shape name")?;
+        let (kind, end) = if let Some(scalar) = scalar {
+            (ShapeKind::Simple(scalar), name_span.end)
+        } else {
+            self.parse_structure()?
+        };
+        Ok(Statement {
+            span: start..end,
+            kind: StatementKind::Shape(Shape {
+                name: self.name(name_span),
+                kind,
+            }),
+        })
+    }
+
+    fn parse_structure(&mut self) -> Result<(ShapeKind, usize), ParseError> {
+        let mut documentation = Vec::new();
+        let mut save_documentation = |comment| documentation.push(comment);
+        self.skip_whitespace(&mut save_documentation);
+        let _ = self.expect(Kind::LeftBrace, "expected opening brace for structure")?;
+        let mut members = Vec::new();
+        let mut member_names = HashSet::new();
+        loop {
+            self.skip_whitespace(&mut save_documentation);
+            if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
+                break;
+            }
+            let name = self.expect(Kind::Identifier, "expected member name")?;
+            if !member_names.insert(&self.source[name.clone()]) {
+                return Err(ParseError {
+                    span: name,
+                    message: "duplicate member name",
+                });
+            }
+            members.push(self.parse_member(name)?);
+        }
+        let end = self
+            .expect(Kind::RightBrace, "expected closing brace for structure")?
+            .end;
+        Ok((
+            ShapeKind::Structure {
+                members,
+                documentation,
+            },
+            end,
+        ))
+    }
+
+    fn parse_member(&mut self, name: Range<usize>) -> Result<Member, ParseError> {
+        self.skip_space();
+        let _ = self.expect(Kind::Colon, "expected colon after member name")?;
+        self.skip_space();
+        let first = self.expect(Kind::Identifier, "expected member target")?;
+        let (target, end) = if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
+            let id = self.parse_absolute_root_id(first, "expected target shape name")?;
+            let end = id.span.end;
+            (Target::Absolute(id), end)
+        } else {
+            let end = first.end;
+            (Target::Relative(self.name(first)), end)
+        };
+        Ok(Member {
+            span: name.start..end,
+            name: self.name(name),
+            target,
+        })
     }
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
@@ -285,7 +407,7 @@ mod tests {
             ("namespace a\nuse b#C$member", "$"),
             ("namespace a\nuse b #C", " "),
             ("namespace a\nuse b#", ""),
-            ("namespace a\nstring S", "string"),
+            ("namespace a\nlist S", "list"),
         ] {
             let source = format!("// café\n{input}");
             let error = parse_document(&source).unwrap_err();
@@ -294,6 +416,72 @@ mod tests {
                 assert_eq!(error.span.start, source.len());
             }
         }
+    }
+
+    #[test]
+    fn reports_malformed_shape_spans() {
+        for marked in ["|string| S", "|structure| S {}"] {
+            assert_error_span("", marked);
+        }
+        for marked in [
+            "|String| S",
+            "string|,|S",
+            "string ||",
+            "string S |boolean| T",
+            "structure S {}|,|\nstring T",
+            "string S\n|use| b#T",
+            "string S\n|namespace| b",
+            "string S\n|$|version:\"2\"",
+            "|@|required\nstring S",
+            "string S |with| [M]",
+            "structure S |with| [M] {}",
+            "structure S |for| R {}",
+            "structure S||",
+            "structure S { a: T||",
+        ] {
+            assert_error_span("namespace a\n", marked);
+        }
+    }
+
+    #[test]
+    fn reports_malformed_member_spans() {
+        for marked in [
+            "|$|field }",
+            "|@|required a: T }",
+            "|1|. a: T }",
+            "a |T| }",
+            "a|,|: T }",
+            "a:|,| T }",
+            "a|\r\n|: T }",
+            "a:|// comment|\nT }",
+            "a: |}|",
+            "a: |[|T] }",
+            "a: |{|T: U} }",
+            "a: |💧| }",
+            "a: b.|.|c#T }",
+            "a: b.c| |d: T }",
+            "a: b#|}|",
+            "a: b#T|.|U }",
+            "a: T|$|other }",
+            "a: b#T|$|other }",
+            "a: T |=| \"default\" }",
+            "a: T, /// café\n|a|: T }",
+        ] {
+            assert_error_span("namespace a\nstructure S { ", marked);
+        }
+    }
+
+    fn assert_error_span(context: &str, marked: &str) {
+        let (before, rest) = marked.split_once('|').unwrap();
+        let (token, suffix) = rest.split_once('|').unwrap();
+        let prefix = format!("// café\n{context}{before}");
+        let source = format!("{prefix}{token}{suffix}");
+        let error = parse_document(&source).unwrap_err();
+        assert_eq!(
+            error.span,
+            prefix.len()..prefix.len() + token.len(),
+            "{source}"
+        );
     }
 
     #[test]
