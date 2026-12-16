@@ -9,7 +9,8 @@ description: Run an independent review and fix loop for a rusty-smithy GitHub pu
    and after. Inspect every commit and the entire base-to-head diff. Check
    correctness, safety, spec evidence, test boundaries and CI. Run the
    duplicate search below on every pass. Flag needless layers, redundant
-   cases and fixtures larger than the behavior they prove.
+   cases and fixtures larger than the behavior they prove. Check that each
+   new parameterized example appears separately in `cargo test -- --list`.
 3. Report actionable findings together on the reviewed commit with evidence.
    For fixes, use a separate agent to verify claims, simplify and run checks.
    Push to the existing branch, reply with evidence, and restart the full

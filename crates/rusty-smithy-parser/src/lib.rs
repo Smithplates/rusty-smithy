@@ -29,18 +29,29 @@ pub fn is_valid_identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_valid_identifier, is_valid_number};
+    use test_case::test_case;
 
-    #[test]
-    fn numbers_must_consume_the_entire_input() {
-        for valid in ["0", "-0.0", "1E+3", "-12.3e-4", "1e99999999999999999999999"] {
-            assert!(is_valid_number(valid), "{valid:?}");
-        }
-        for invalid in [
-            "", "-", "+1", "01", "-00", ".1", "1.", "2e", "2e+", "2E-", "1e2#City", "1true", " 1",
-            "1\n",
-        ] {
-            assert!(!is_valid_number(invalid), "{invalid:?}");
-        }
+    #[test_case("0", true; "zero")]
+    #[test_case("-0.0", true; "negative zero")]
+    #[test_case("1E+3", true; "positive exponent")]
+    #[test_case("-12.3e-4", true; "negative exponent")]
+    #[test_case("1e99999999999999999999999", true; "unbounded magnitude")]
+    #[test_case("", false; "empty")]
+    #[test_case("-", false; "minus only")]
+    #[test_case("+1", false; "leading plus")]
+    #[test_case("01", false; "leading zero")]
+    #[test_case("-00", false; "negative leading zero")]
+    #[test_case(".1", false; "missing integer")]
+    #[test_case("1.", false; "missing fraction")]
+    #[test_case("2e", false; "missing exponent")]
+    #[test_case("2e+", false; "incomplete positive exponent")]
+    #[test_case("2E-", false; "incomplete negative exponent")]
+    #[test_case("1e2#City", false; "adjacent shape id")]
+    #[test_case("1true", false; "adjacent boolean")]
+    #[test_case(" 1", false; "leading space")]
+    #[test_case("1\n", false; "trailing newline")]
+    fn numbers_must_consume_the_entire_input(value: &str, expected: bool) {
+        assert_eq!(is_valid_number(value), expected);
     }
 
     #[test]

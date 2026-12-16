@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dev-dependencies]
+test-case.workspace = true
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
 rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
 rusty-smithy-parser = { path = "../rusty-smithy-parser" }

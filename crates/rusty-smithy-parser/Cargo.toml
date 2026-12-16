@@ -6,5 +6,8 @@ edition.workspace = true
 [dependencies]
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
 
+[dev-dependencies]
+test-case.workspace = true
+
 [lints]
 workspace = true

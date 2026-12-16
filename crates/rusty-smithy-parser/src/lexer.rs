@@ -159,6 +159,7 @@ fn scan_string(rest: &str, delimiter: &str, mut kind: Kind) -> (Kind, usize) {
 #[cfg(test)]
 mod tests {
     use super::{Kind, Token, next_token};
+    use test_case::test_case;
 
     fn assert_token_progress(source: &str) {
         let mut offset = 0;
@@ -174,30 +175,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_utf8_truncation_preserves_byte_spans() {
-        for value in [
-            r#""é\"\\\u0041🦀""#,
-            "__9_name",
-            "-123.004E+005",
-            "// α\r\n/// β\r\ntrue",
-            "\"\"\" \t\r\né \\\"\"\"\r\n\"\"\"",
-        ] {
-            let source = format!("metadata x=[{value}]");
-            for end in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
-                let prefix = &source[..end];
-                assert_token_progress(prefix);
-                let result = crate::parse_document(prefix);
-                if prefix.is_empty() || end == source.len() {
-                    assert!(result.is_ok(), "{prefix:?}: {result:?}");
-                } else {
-                    let span = result.unwrap_err().span;
-                    assert!(prefix.get(span.clone()).is_some(), "{prefix:?}: {span:?}");
-                    assert!(
-                        !span.is_empty() || span.start == end,
-                        "{prefix:?}: {span:?}"
-                    );
-                }
+    #[test_case(r#""é\"\\\u0041🦀""#; "escaped string")]
+    #[test_case("__9_name"; "identifier")]
+    #[test_case("-123.004E+005"; "signed exponent")]
+    #[test_case("// α\r\n/// β\r\ntrue"; "comments")]
+    #[test_case("\"\"\" \t\r\né \\\"\"\"\r\n\"\"\""; "text block")]
+    fn every_utf8_truncation_preserves_byte_spans(value: &str) {
+        let source = format!("metadata x=[{value}]");
+        for end in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+            let prefix = &source[..end];
+            assert_token_progress(prefix);
+            let result = crate::parse_document(prefix);
+            if prefix.is_empty() || end == source.len() {
+                assert!(result.is_ok(), "{prefix:?}: {result:?}");
+            } else {
+                let span = result.unwrap_err().span;
+                assert!(prefix.get(span.clone()).is_some(), "{prefix:?}: {span:?}");
+                assert!(
+                    !span.is_empty() || span.start == end,
+                    "{prefix:?}: {span:?}"
+                );
             }
         }
     }
