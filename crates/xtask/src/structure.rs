@@ -83,7 +83,7 @@ fn normalize(stream: TokenStream) -> Vec<Token> {
             }
             Some(TokenTree::Ident(ident)) => {
                 let word = ident.to_string();
-                if is_keyword(&word) {
+                if is_keyword(&word) || is_contextual_keyword(&word, tokens.last(), &mut trees) {
                     tokens.push(Token::Keyword(word.into_boxed_str()));
                 } else {
                     let next_id = identifiers.len();
@@ -164,15 +164,39 @@ fn is_keyword(word: &str) -> bool {
         "match", "mod", "move", "mut", "pub", "ref", "return", "Self", "self",
         "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
         "while", "abstract", "become", "box", "do", "final", "gen", "macro", "override",
-        "priv", "try", "typeof", "unsized", "virtual", "yield", "macro_rules", "raw",
-        "safe", "union", "_",
+        "priv", "try", "typeof", "unsized", "virtual", "yield", "_",
     ];
     KEYWORDS.contains(&word)
 }
 
+fn is_contextual_keyword(
+    word: &str,
+    previous: Option<&Token>,
+    trees: &mut Peekable<token_stream::IntoIter>,
+) -> bool {
+    match word {
+        "raw" => {
+            matches!(previous, Some(Token::Punctuation(['&', '\0' | '&', '\0'])))
+                && matches!(trees.peek(), Some(TokenTree::Ident(ident)) if ident == "const" || ident == "mut")
+        }
+        "safe" => {
+            matches!(trees.peek(), Some(TokenTree::Ident(ident)) if ident == "fn" || ident == "static")
+        }
+        "union" => {
+            matches!(trees.peek(), Some(TokenTree::Ident(ident)) if !is_keyword(&ident.to_string()))
+        }
+        "macro_rules" => {
+            // A definition has a name after `!`; an invocation has a group.
+            matches!(trees.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
+                && matches!(trees.clone().nth(1), Some(TokenTree::Ident(_)))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Fingerprint;
+    use super::{Fingerprint, Token};
 
     fn similarity(left: &str, right: &str) -> f32 {
         let left = Fingerprint::from_source(left).unwrap();
@@ -202,11 +226,44 @@ mod tests {
                 "pub fn second(value: Vec<Vec<u32> >) {}",
             ),
             ("fn f(){ m!(x=-y); }", "fn f(){ m!(x = -y); }"),
+            (
+                "pub fn first(raw: u8) -> u8 { raw }",
+                "pub fn second(value: u8) -> u8 { value }",
+            ),
+            (
+                "fn f(raw: u8) { let value = &raw; let ptr = &raw const raw; }",
+                "fn g(input: u8) { let value = &input; let ptr = &raw const input; }",
+            ),
+            (
+                "fn f(safe: u8, union: u8, macro_rules: u8) { safe + union as u8 + macro_rules; }",
+                "fn g(a: u8, b: u8, c: u8) { a + b as u8 + c; }",
+            ),
+            (
+                "fn f() { raw::safe::union::macro_rules!(); }",
+                "fn g() { a::b::c::d!(); }",
+            ),
         ] {
             assert_eq!(
                 similarity(left, right).to_bits(),
                 1.0_f32.to_bits(),
                 "{left:?} vs {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_contextual_keywords_in_syntax() {
+        for (source, keyword) in [
+            ("fn f(x: u8) { let _ = &raw const x; }", "raw"),
+            ("fn f(mut x: u8) { let _ = &raw mut x; }", "raw"),
+            ("fn f() { unsafe extern \"C\" { safe fn g(); } }", "safe"),
+            ("fn f() { union U { x: u8 } }", "union"),
+            ("fn f() { macro_rules! m { () => {} } }", "macro_rules"),
+        ] {
+            let fingerprint = Fingerprint::from_source(source).unwrap();
+            assert!(
+                fingerprint.tokens.contains(&Token::Keyword(keyword.into())),
+                "{source}"
             );
         }
     }

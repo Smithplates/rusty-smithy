@@ -1,8 +1,11 @@
 use proc_macro2::Span;
+use syn::ext::IdentExt;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Ident, ImplItemFn, ItemFn, ItemImpl, ItemMod, ItemTrait, Path, TraitItemFn, Type,
+    Attribute, Ident, ImplItemFn, ItemFn, ItemImpl, ItemMod, ItemTrait, Path, Token, TraitItemFn,
+    Type,
 };
 
 #[derive(Debug)]
@@ -35,12 +38,19 @@ struct Extractor<'ast> {
 
 fn has_test_attr(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("test")
-            || (attr.path().is_ident("cfg")
+        is_bare_name(attr.path(), "test")
+            || (is_bare_name(attr.path(), "cfg")
                 && attr
-                    .parse_args::<Path>()
-                    .is_ok_and(|path| path.is_ident("test")))
+                    .parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
+                    .is_ok_and(|args| {
+                        args.len() == 1
+                            && args.first().is_some_and(|path| is_bare_name(path, "test"))
+                    }))
     })
+}
+
+fn is_bare_name(path: &Path, name: &str) -> bool {
+    path.get_ident().is_some_and(|ident| ident.unraw() == name)
 }
 
 impl Extractor<'_> {
@@ -71,7 +81,7 @@ impl<'ast> Visit<'ast> for Extractor<'ast> {
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
         self.modules.push(item.ident.to_string());
         self.with_test_context(
-            item.ident == "tests" || has_test_attr(&item.attrs),
+            item.ident.unraw() == "tests" || has_test_attr(&item.attrs),
             |this| {
                 visit::visit_item_mod(this, item);
             },
@@ -200,6 +210,17 @@ mod tests {
             (
                 "#[cfg(test)] fn f() {} #[cfg(not(test))] fn sibling() {}",
                 vec![true, false],
+            ),
+            ("#[cfg(test,)] fn f() {} fn sibling() {}", vec![true, false]),
+            ("#[r#test] fn f() {} fn sibling() {}", vec![true, false]),
+            (
+                "mod r#tests { fn f() {} } fn sibling() {}",
+                vec![true, false],
+            ),
+            ("#[r#cfg(r#test,)] fn f() {}", vec![true]),
+            (
+                "#[other::test] fn f() {} #[cfg(all(test, unix))] fn sibling() {}",
+                vec![false, false],
             ),
         ] {
             let found = extract_functions(source).unwrap();
