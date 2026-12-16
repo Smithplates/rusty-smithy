@@ -87,6 +87,7 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
             let diff = git(&[
                 "--literal-pathspecs",
                 "diff",
+                "--text",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
