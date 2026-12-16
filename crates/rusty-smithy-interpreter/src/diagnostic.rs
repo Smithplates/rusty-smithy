@@ -78,7 +78,24 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
-    /// Member targeting an operation or dedicated input/output.
+    /// Invalid service or resource relationship.
+    InvalidRelationship {
+        /// Property keyword.
+        property: &'static str,
+        /// Resolved target ID.
+        target: String,
+    },
+    /// A contextual name is invalid or the shape cannot be renamed.
+    InvalidRename(String),
+    /// Two distinct shapes share a contextual name.
+    ClosureCollision(String, String),
+    /// A resource transitively contains itself.
+    ResourceCycle(String),
+    /// An operation or resource is bound more than once in a closure.
+    MultipleBindings(String),
+    /// A resource identifier or property is inconsistent with its bindings.
+    InvalidResourceField(String),
+    /// Member targeting a service, resource, operation or dedicated input/output.
     InvalidMemberTarget(String),
     /// An operation property targets an ineligible shape.
     InvalidOperationTarget {
@@ -113,8 +130,10 @@ pub enum DiagnosticKind {
     MixinKind(String),
     /// An inherited member resolves to incompatible targets.
     MixinConflict(String),
-    /// A mixin cannot be an ordinary member target.
+    /// A mixin cannot be an ordinary relationship target.
     MixinTarget(String),
+    /// Resource mixins may only contribute traits.
+    MixinResource(String),
     /// Operation mixins can contribute errors, but not input or output.
     MixinIo(String),
     /// Unquoted node reference to an undefined shape or member.
@@ -182,9 +201,19 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
+            Self::InvalidRelationship { property, target } => {
+                write!(f, "invalid {property} target {target}")
+            }
+            Self::InvalidRename(id) => write!(f, "invalid service rename for {id}"),
+            Self::ClosureCollision(a, b) => {
+                write!(f, "service closure collision between {a} and {b}")
+            }
+            Self::ResourceCycle(id) => write!(f, "resource containment cycle through {id}"),
+            Self::MultipleBindings(id) => write!(f, "multiple bindings for {id}"),
+            Self::InvalidResourceField(name) => write!(f, "invalid resource field {name}"),
             Self::InvalidMemberTarget(id) => write!(
                 f,
-                "operation or dedicated input/output {id} cannot be a member target"
+                "service, resource, operation or dedicated input/output {id} cannot be a member target"
             ),
             Self::InvalidOperationTarget { property, target } => {
                 write!(f, "invalid operation {property} target {target}")
@@ -206,7 +235,8 @@ impl fmt::Display for DiagnosticKind {
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
             Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
             Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
-            Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a member target"),
+            Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a relationship target"),
+            Self::MixinResource(id) => write!(f, "resource mixin {id} cannot define properties"),
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),

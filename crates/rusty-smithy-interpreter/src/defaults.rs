@@ -122,7 +122,10 @@ impl Model {
         let keyword = shape
             .map(ResolvedShape::keyword)
             .or_else(|| prelude::lookup(target).map(|shape| shape.kind))?;
-        if matches!(keyword, "structure" | "union" | "operation") {
+        if matches!(
+            keyword,
+            "structure" | "union" | "operation" | "service" | "resource"
+        ) {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
         let valid = match (value, shape) {

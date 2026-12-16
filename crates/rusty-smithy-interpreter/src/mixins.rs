@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ResolvedShape, SourceRange, Traits,
+    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
 };
 
 const MIXIN: &str = "smithy.api#mixin";
@@ -126,6 +126,14 @@ fn inherit_traits(into: &mut Traits, from: &Traits) {
 }
 
 impl Model {
+    /// Whether the definition is restricted to use as a mixin.
+    #[must_use]
+    pub fn is_mixin(&self, id: &str) -> bool {
+        self.traits
+            .get(id)
+            .is_some_and(|values| values.contains_key(MIXIN))
+    }
+
     // Operation and data targets depend on effective input, output and error traits.
     pub(super) fn inherit_shape_traits(&mut self, ordered: &[&str], parents: &Parents) {
         for &id in ordered {
@@ -170,6 +178,7 @@ impl Model {
         let mut member_traits = BTreeMap::<String, Traits>::new();
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = BTreeSet::new();
+        let mut service = ResolvedService::default();
         let mut slots = HashMap::<&str, (usize, usize)>::new();
         let mut seen = BTreeSet::new();
         for (position, parent) in parents.iter().enumerate() {
@@ -179,11 +188,7 @@ impl Model {
             let Some(base) = self.shapes.get(parent) else {
                 return Err((position, Kind::UnknownTarget(parent.clone())));
             };
-            if !self
-                .traits
-                .get(parent)
-                .is_some_and(|v| v.contains_key(MIXIN))
-            {
+            if !self.is_mixin(parent) {
                 return Err((position, Kind::NotAMixin(parent.clone())));
             }
             if base.keyword() != local.keyword() {
@@ -191,6 +196,8 @@ impl Model {
             }
             if let ResolvedShape::Operation(operation) = base {
                 errors.extend(operation.errors.iter().cloned());
+            } else if let ResolvedShape::Service(base) = base {
+                service.overlay(base);
             }
             for field in base.members() {
                 if let Some(&(slot, _)) = slots.get(field.name.as_str()) {
@@ -234,17 +241,20 @@ impl Model {
                 fields.push(field.clone());
             }
         }
-        if let Some(ResolvedShape::Operation(operation)) = self.shapes.get_mut(id) {
-            operation.errors.append(&mut errors);
-        } else if let Some(
-            ResolvedShape::Structure(members)
-            | ResolvedShape::Enum(_, members)
-            | ResolvedShape::List(members)
-            | ResolvedShape::Map(members)
-            | ResolvedShape::Union(members),
-        ) = self.shapes.get_mut(id)
-        {
-            *members = fields;
+        match self.shapes.get_mut(id) {
+            Some(ResolvedShape::Service(local)) => {
+                service.overlay(local);
+                *local = service;
+            }
+            Some(ResolvedShape::Operation(operation)) => operation.errors.append(&mut errors),
+            Some(
+                ResolvedShape::Structure(members)
+                | ResolvedShape::Enum(_, members)
+                | ResolvedShape::List(members)
+                | ResolvedShape::Map(members)
+                | ResolvedShape::Union(members),
+            ) => *members = fields,
+            _ => {}
         }
         for (target, inherited) in member_traits {
             let values = self.traits.entry(target).or_default();

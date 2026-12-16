@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rusty_smithy_ast::StatementKind;
-use rusty_smithy_interpreter::{DiagnosticKind, Model, assemble, assemble_with_diagnostics};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, Model, ResolvedShape, assemble, assemble_with_diagnostics,
+};
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
@@ -16,6 +18,8 @@ const EXPECTED: &str = include_str!("../../fixtures/assembly/expected/model.json
 const TRAITS: &str = include_str!("../../fixtures/assembly/traits/model.json");
 const OPERATIONS: &str = include_str!("../../fixtures/operations/model.json");
 const DEFAULTS: &str = include_str!("../../fixtures/defaults/expected/model.json");
+const ENTITIES: &str = include_str!("../../fixtures/entities/model.json");
+const ENTITY_MIXINS: &str = "fixtures/entities/mixins";
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
@@ -175,21 +179,61 @@ fn rejects_java_header_on_rust_output() {
     output.verify(EXPECTED);
 }
 
-#[test_case(["api.smithy", "types.smithy"]; "operations before definitions")]
-#[test_case(["types.smithy", "api.smithy"]; "definitions before operations")]
-fn operations_match_java(names: [&str; 2]) {
+#[test_case("operations", OPERATIONS, ["api.smithy", "types.smithy"]; "operations before definitions")]
+#[test_case("operations", OPERATIONS, ["types.smithy", "api.smithy"]; "definitions before operations")]
+#[test_case("entities", ENTITIES, ["api.smithy", "types.smithy"]; "service before resources")]
+#[test_case("entities", ENTITIES, ["types.smithy", "api.smithy"]; "resources before service")]
+fn relationships_match_java(directory: &str, expected: &str, names: [&str; 2]) {
     let files = names.map(|name| {
         (
             name.to_owned(),
-            fs::read_to_string(format!("fixtures/operations/{name}")).unwrap(),
+            fs::read_to_string(format!("fixtures/{directory}/{name}")).unwrap(),
         )
     });
-    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(OPERATIONS);
+    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(expected);
 }
 
-#[test]
-fn reloads_java_operations() {
-    Output::read(Path::new("fixtures/operations")).verify(OPERATIONS);
+#[test_case("fixtures/operations", OPERATIONS; "operations")]
+#[test_case("fixtures/entities", ENTITIES; "entities")]
+fn reloads_java_relationships(directory: &str, expected: &str) {
+    Output::read(Path::new(directory)).verify(expected);
+}
+
+#[test_case(["base.smithy", "store.smithy"]; "base before service")]
+#[test_case(["store.smithy", "base.smithy"]; "service before base")]
+fn effective_entities_match_java(names: [&str; 2]) {
+    let files = names.map(|name| {
+        (
+            name.to_owned(),
+            fs::read_to_string(format!("{ENTITY_MIXINS}/{name}")).unwrap(),
+        )
+    });
+    let model = load_idl(&files.into(), Origin::Input);
+    let java = Output::read(&Path::new(ENTITY_MIXINS).join("expected"));
+    assert_eq!(model, from_json_ast(&java.json).unwrap());
+    assert_eq!(model, load_idl(&java.idl, java.origin));
+    let ResolvedShape::Service(store) = &model.shapes["example.shop#Store"] else {
+        panic!()
+    };
+    assert_eq!(store.version.as_deref(), Some("regional"));
+    assert_eq!(store.rename["example.common#Reply"], "RegionalReply");
+    assert_eq!(
+        store.operations,
+        ["example.common#Ping".into(), "example.shop#Sell".into()].into()
+    );
+    assert_eq!(
+        store.resources,
+        ["example.common#Item".into(), "example.shop#Cart".into()].into()
+    );
+    assert_eq!(
+        store.errors,
+        ["example.common#Down".into(), "example.shop#Refused".into()].into()
+    );
+    assert!(model.traits["example.shop#Cart"].contains_key("smithy.api#tags"));
+    assert!(!model.is_mixin("example.shop#Cart"));
+    let flat = Output::from_model(&model);
+    assert_eq!(load_idl(&flat.idl, flat.origin), model);
+    assert_eq!(from_json_ast(&flat.json).unwrap(), model);
 }
 
 #[test]
@@ -291,6 +335,11 @@ fn live_interchange() {
     Output::read(&java(&work.join("operations"), &operations.idl)).verify(OPERATIONS);
     let defaults = Output::from_model(&from_json_ast(DEFAULTS).unwrap());
     Output::read(&java(&work.join("defaults"), &defaults.idl)).verify(DEFAULTS);
+    let entities = Output::from_model(&from_json_ast(ENTITIES).unwrap());
+    Output::read(&java(&work.join("entities"), &entities.idl)).verify(ENTITIES);
+    let native = Output::read(&Path::new(ENTITY_MIXINS).join("expected"));
+    let flat = Output::from_model(&from_json_ast(&native.json).unwrap());
+    Output::read(&java(&work.join("entity-mixins"), &flat.idl)).verify(&flat.json);
     let collision = colliding_namespace();
     let loaded = java(&work.join("collision"), &collision.idl);
     assert_eq!(Output::read(&loaded).json, collision.json);

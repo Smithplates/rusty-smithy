@@ -1,0 +1,239 @@
+use std::fmt::Write;
+
+use rusty_smithy_ast::{EntityPropertyKind as Property, Lifecycle, ShapeKind, StatementKind};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, ResolvedShape, assemble, assemble_with_diagnostics,
+};
+use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use test_case::test_case;
+
+const HEADER: &str = "$version: \"2.0\"\nnamespace ns\n";
+
+#[test_case("A B", "", "second", "Right"; "later service wins")]
+#[test_case("B A", "version: \"\"", "first", "Left"; "empty local version inherits")]
+#[test_case("A B", "version: \"local\" rename: {\"ns#E\": \"Local\"}", "local", "Local"; "consumer overrides")]
+fn service_mixin_precedence(parents: &str, local: &str, version: &str, alias: &str) {
+    let source = format!(
+        r#"{HEADER}@error("client") structure E {{}}
+@mixin service A {{ version: "first" errors: [E] rename: {{"ns#E": "Left"}} }}
+@mixin service B {{ version: "second" errors: [E] rename: {{"ns#E": "Right"}} }}
+service S with [{parents}] {{ {local} }}"#
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("service", &doc)]).unwrap();
+    let ResolvedShape::Service(service) = &model.shapes["ns#S"] else {
+        panic!()
+    };
+    assert_eq!(service.version.as_deref(), Some(version));
+    assert_eq!(service.rename["ns#E"], alias);
+    assert_eq!(service.errors, ["ns#E".into()].into());
+}
+
+#[test_case("operation M {}", "service S {operations: [M]}"; "service operation")]
+#[test_case("resource M {}", "service S {resources: [M]}"; "service resource")]
+#[test_case("@error(\"server\") structure M {}", "service S {errors: [M]}"; "service error")]
+#[test_case("operation M {}", "resource R {read: M}"; "lifecycle operation")]
+#[test_case("operation M {}", "resource R {operations: [M]}"; "instance operation")]
+#[test_case("operation M {}", "resource R {collectionOperations: [M]}"; "collection operation")]
+#[test_case("resource M {}", "resource R {resources: [M]}"; "nested resource")]
+#[test_case("string M", "resource R {identifiers: {id: M}}"; "identifier")]
+#[test_case("string M", "resource R {properties: {name: M}}"; "property")]
+fn rejects_ordinary_mixin_target(base: &str, consumer: &str) {
+    let source = format!("{HEADER}@mixin {base}\n{consumer}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let finding = &report.diagnostics[0];
+    assert_eq!(finding.kind, DiagnosticKind::MixinTarget("ns#M".into()));
+    assert_eq!(&source[finding.primary.span.clone()], "M");
+    assert!(finding.related.is_some());
+}
+
+#[test_case("identifiers: {key: String}"; "identifiers")]
+#[test_case("properties: {title: String}"; "properties")]
+#[test_case("read: Get"; "lifecycle")]
+#[test_case("operations: [Get]"; "operations")]
+#[test_case("collectionOperations: [Get]"; "collection operations")]
+#[test_case("resources: [Child]"; "children")]
+fn resource_mixins_only_contribute_traits(body: &str) {
+    let source = format!(
+        "{HEADER}@mixin resource Base {{ {body} }}\nresource R with [Base] {{}}\nresource Child {{}}\n@readonly operation Get {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::MixinResource("ns#Base".into())
+    );
+}
+
+#[test]
+fn preserves_decoded_keys_order_and_spans() {
+    let source = format!(
+        "{HEADER}resource R {{\r\n \"r\\u0065ad\": Read // café\r\n identifiers: {{z: String, a: other#Key}} operations: [O O] }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements.last().unwrap().kind else {
+        panic!()
+    };
+    let ShapeKind::Resource(properties) = &shape.kind else {
+        panic!()
+    };
+    let [read, identifiers, operations] = properties.as_slice() else {
+        panic!()
+    };
+    assert_eq!(&source[read.span.clone()], "\"r\\u0065ad\": Read");
+    assert!(matches!(&read.kind, Property::Lifecycle(Lifecycle::Read, id) if id.value == "Read"));
+    let Property::Identifiers(entries) = &identifiers.kind else {
+        panic!()
+    };
+    assert_eq!(entries[0].0.value, "z");
+    assert_eq!(&source[entries[1].1.span.clone()], "other#Key");
+    assert!(matches!(&operations.kind, Property::Operations(ids) if ids.len() == 2));
+}
+
+#[test_case("service S {version: 1}", "1"; "non string version")]
+#[test_case("service S {read: Get}", "read"; "resource only role")]
+#[test_case("resource R {errors: []}", "errors"; "service only role")]
+#[test_case("resource R {properties: []}", "[]"; "expected object")]
+#[test_case("resource R {read: [Get]}", "[Get]"; "expected one operation")]
+#[test_case("service S {operations: Get}", "Get"; "expected operation array")]
+#[test_case("service S {operations: [O$x]}", "O$x"; "member target")]
+#[test_case("resource R {resources: [false]}", "false"; "literal instead of reference")]
+#[test_case("service S {rename: {Key: \"K\"}}", "Key"; "relative rename key")]
+#[test_case("service S {rename: {\"ns#Key\": \"not-valid\"}}", "\"not-valid\""; "invalid alias")]
+#[test_case("resource R {identifiers: {\"!\": String}}", "\"!\""; "invalid name")]
+#[test_case("resource R {read: Get \"read\": Get}", "\"read\""; "duplicate decoded property")]
+fn rejects_entity_syntax(body: &str, token: &str) {
+    let source = format!("{HEADER}{body}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(&source[error.span], token);
+}
+
+#[test_case("service S {operations: [String]}", "String"; "invalid operation")]
+#[test_case("service S {resources: [S]}", "S"; "invalid child")]
+#[test_case("service S {errors: [E]}\nstructure E {}", "E"; "unmarked error")]
+#[test_case("resource R {read: String}", "String"; "lifecycle kind")]
+#[test_case("resource R {collectionOperations: [R]}", "R"; "collection kind")]
+#[test_case("resource R {identifiers: {k: Integer}}", "Integer"; "non string identifier")]
+#[test_case("resource R {properties: {k: R}}", "R"; "non data property")]
+#[test_case("resource R {read: Get}\noperation Get {}", "Get"; "missing readonly")]
+#[test_case("resource R {put: Set}\noperation Set {}", "Set"; "missing idempotent")]
+#[test_case("resource R {delete: Remove}\n@idempotent @readonly operation Remove {}", "Remove"; "readonly delete")]
+#[test_case("resource R {identifiers: {k: String} operations: [O]}\noperation O {input := {k: String}}", "O"; "optional identifier")]
+#[test_case("resource R {identifiers: {k: String} collectionOperations: [O]}\noperation O {input := {@required k: String}}", "O"; "collection binds all")]
+fn reports_relationship_at_target(body: &str, token: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let first = &report.diagnostics[0];
+    assert!(
+        matches!(first.kind, DiagnosticKind::InvalidRelationship { .. }),
+        "{report:?}"
+    );
+    assert_eq!(&source[first.primary.span.clone()], token);
+}
+
+#[test_case("@default(null) service S {}", "default is not allowed on ns#S"; "service root default")]
+#[test_case("@default(\"x\") resource R {}", "default is not allowed on ns#R"; "resource root default")]
+#[test_case("resource R {resources: [R]}", "resource containment cycle"; "self cycle")]
+#[test_case("@mixin service Base {operations: [O]}\nservice S with [Base] {resources:[R]}\nresource R {operations: [O]}\noperation O {}", "multiple bindings"; "inherited binding conflicts with resource")]
+#[test_case("@mixin service Base {errors:[E]}\n@error(\"server\") structure E {}\nservice S with [Base] {rename:{\"ns#E\":\"s\"}}", "closure collision"; "inherited error in closure")]
+#[test_case("resource A {resources: [B]}\nresource B {resources: [A]}", "resource containment cycle"; "indirect cycle")]
+#[test_case("resource A {resources: [B C]}\nresource B {resources: [C]}\nresource C {}", "multiple bindings"; "diamond")]
+#[test_case("service S {operations: [O] resources: [R]}\nresource R {operations: [O]}\noperation O {}", "multiple bindings"; "service and resource")]
+#[test_case("service S {operations: [Missing]}", "unknown target ns#Missing"; "unknown target")]
+#[test_case("resource R {}\nstructure Data {r: R}", "cannot be a member target"; "resource as data")]
+#[test_case("service S {}\nstructure Data {s: S}", "cannot be a member target"; "service as data")]
+#[test_case("resource R {identifiers: {key: String} resources: [Child]}\nresource Child {}", "resource field key"; "missing parent identifier")]
+#[test_case("resource R {properties: {key: String} identifiers: {Key: String}}", "resource field key"; "field overlap")]
+#[test_case("resource R {properties: {title: String}}", "resource field title"; "unused property")]
+#[test_case("resource R {identifiers: {k: String} properties: {title: String} list: All}\n@readonly operation All {input := {items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}", "resource field title"; "list input cannot infer property bindings")]
+#[test_case("resource Parent {identifiers: {x: String} resources: [Child]}\nresource Child {identifiers: {x: String y: String} collectionOperations: [All]}\noperation All {}", "invalid collectionOperations"; "collection omits parent identifier")]
+#[test_case("resource R {properties: {k: String} operations: [O]}\noperation O {output := {k: Integer}}", "resource field k"; "wrong property target")]
+#[test_case("service S {operations: [O] rename: {\"ns#O\": \"Other\"}}\noperation O {}", "invalid service rename"; "operation rename")]
+#[test_case("service S {resources: [R] rename: {\"ns#R\": \"Other\"}}\nresource R {}", "invalid service rename"; "resource rename")]
+#[test_case("service S {rename: {\"ns#Data\": \"Other\"}}\nstructure Data {}", "invalid service rename"; "unreachable rename")]
+#[test_case("service S {errors: [E] rename: {\"ns#E\": \"E\"}}\n@error(\"client\") structure E {}", "invalid service rename"; "no change")]
+#[test_case("service S {errors: [E] rename: {\"ns#E\": \"s\"}}\n@error(\"client\") structure E {}", "closure collision"; "rename to service")]
+fn rejects_invalid_graph(body: &str, reason: &str) {
+    let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
+    let error = assemble(&[("api", &doc)]).unwrap_err();
+    assert!(error.message.contains(reason), "{error}");
+}
+
+#[test_case("structure Name {}", "structure name {}", false; "case insensitive structure collision")]
+#[test_case("string Name", "string name", true; "compatible simple")]
+#[test_case("string Name", "@sensitive string name", false; "incompatible traits")]
+#[test_case("list Name { member: String }", "list name { member: String }", true; "compatible lists")]
+#[test_case("list Name { member: String }", "list name { member: Float }", false; "incompatible lists")]
+fn follows_recursive_data_in_service_closure(left: &str, right: &str, valid: bool) {
+    let api = parse_document(&format!("{HEADER}service S {{resources: [R]}}\nresource R {{operations: [O]}}\noperation O {{output: Data}}\nstructure Data {{next: Data a: Name b: other#name}}\n{left}")).unwrap();
+    let other = parse_document(&format!("$version: \"2.0\"\nnamespace other\n{right}")).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
+    assert_eq!(report.model.is_some(), valid, "{report:?}");
+    if !valid {
+        assert!(matches!(
+            report.diagnostics[0].kind,
+            DiagnosticKind::ClosureCollision(..)
+        ));
+    }
+}
+
+#[test_case("service S {version: \"a\\\"b\" operations: [\"O\" O]}\noperation O {}"; "escaped version and quoted target")]
+#[test_case("resource R {operations: [Get] read: Get}\n@readonly operation Get {}"; "same owner")]
+#[test_case("resource R {identifiers: {k: String} put: Put create: Create read: Get update: Update delete: Delete list: List}\nstructure Keys {@required @resourceIdentifier(\"k\") key: String}\n@idempotent operation Put {input: Keys}\noperation Create {}\n@readonly operation Get {input: Keys}\noperation Update {input: Keys}\n@idempotent operation Delete {input: Keys}\n@readonly operation List {}"; "all lifecycle roles")]
+#[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {@property(name: \"title\") label: String @notProperty other: Integer}}"; "explicit property name")]
+#[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {@nestedProperties item: Data}}\nstructure Data {title: String}"; "nested property")]
+#[test_case("resource R {identifiers: {k: String} properties: {title: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}"; "list element property")]
+#[test_case("service S {operations: [O]}\noperation O {output: Data}\nstructure Data {item: Unit}\nstring Unit"; "implicit unit omitted")]
+fn round_trips_entities(body: &str) {
+    let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
+    let model = assemble(&[("input", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    let reloaded = from_json_ast(&json).unwrap();
+    assert_eq!(reloaded, model);
+    let idl = to_idl(&reloaded).unwrap();
+    let doc = parse_document(&idl["ns.smithy"]).unwrap();
+    assert_eq!(assemble(&[("output", &doc)]).unwrap(), model);
+}
+
+#[test_case(r#""type":"resource","read":{"target":"ns#S"}"#; "lifecycle target")]
+#[test_case(r#""type":"service","operations":[{"target":"ns#S","traits":{}}]"#; "decorated reference")]
+#[test_case(r#""type":"resource","identifiers":{"x":{"target":"smithy.api#Integer"}}"#; "identifier kind")]
+#[test_case(r#""type":"service","rename":{"ns#S":"bad!"}"#; "invalid alias")]
+#[test_case(r#""type":"service","rename":{"ns#S":"X","ns#S":"Y"}"#; "duplicate rename")]
+#[test_case(r#""type":"resource","resources":[{"target":"ns#S"}]"#; "containment cycle")]
+#[test_case(r#""type":"service","operations":["ns#O"]"#; "string reference")]
+#[test_case(r#""type":"service","properties":{}"#; "unknown property")]
+#[test_case(r#""type":"resource","traits":{"smithy.api#mixin":{}},"identifiers":{"k":{"target":"smithy.api#String"}}"#; "resource mixin field")]
+#[test_case(r#""type":"service","mixins":[{"target":"ns#S"}],"traits":{"smithy.api#mixin":{}}"#; "service mixin cycle")]
+#[test_case(r#""type":"service","operations":[{"target":"ns#M"}]},"ns#M":{"type":"operation","traits":{"smithy.api#mixin":{}}"#; "operation mixin target")]
+fn rejects_invalid_json(fields: &str) {
+    let json = format!(r#"{{"smithy":"2.0","shapes":{{"ns#S":{{{fields}}}}}}}"#);
+    assert!(from_json_ast(&json).is_err());
+}
+
+#[test]
+fn validates_mutated_deep_graph_without_recursing() {
+    let mut source = format!("{HEADER}service S {{resources: [R0]}}\n");
+    for i in 0..3000 {
+        writeln!(source, "resource R{i} {{resources: [R{}]}}", i + 1).unwrap();
+    }
+    source.push_str("resource R3000 {}");
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("deep", &doc)]).unwrap();
+    let Some(ResolvedShape::Resource(last)) = model.shapes.get_mut("ns#R3000") else {
+        panic!()
+    };
+    assert!(last.resources.insert("ns#R0".into()));
+    assert!(to_idl(&model).unwrap_err().contains("containment cycle"));
+    assert!(
+        to_json_ast(&model)
+            .unwrap_err()
+            .contains("containment cycle")
+    );
+}

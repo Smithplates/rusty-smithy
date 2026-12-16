@@ -1,0 +1,63 @@
+# Smithy 2.0 service and resource relationships
+
+Generated `model.json` and `idl/` independently with
+[Java `4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model).
+From this directory with the compiled pin and model resources on `CP`:
+
+```sh
+java -cp "$CP" ../assembly/Interchange.java first api.smithy types.smithy
+java -cp "$CP" ../assembly/Interchange.java second types.smithy api.smithy
+diff -ru first second
+```
+
+Both orders produced identical output. `Store` reaches `GetItem` through
+`Catalog` and `Item`. `Ping` and `GetItem` return distinct `Result` shapes.
+The contextual rename disambiguates them. `Unavailable` is both a shared
+error and an explicit operation error. `Search` is collection-bound.
+
+Offline tests compare compact JSON byte for byte and reload Java and Rust
+IDL. Only the fixture reader changes Java's emitted 2.1 header to 2.0.
+`../assembly/check.sh` also sends Rust IDL through Java.
+
+Additional Java probes used `$version: "2.0"` and `namespace example.weather`
+on separate lines before each body:
+
+| Body | Java | Rust |
+| --- | --- | --- |
+| `service S { version: 1 }` | `Model` at 3:22 | Syntax error at `1` |
+| `resource R { read: String }` | `Target` at 3:1 | Invalid relationship at `String` |
+| `resource R { identifiers: { k: Integer } }` | `Target` | Invalid relationship at `Integer` |
+| `resource R { resources: [R] }` | `ResourceCycle` | Cycle at the reference |
+| `resource R { read: O }` then `operation O {}` | `ResourceLifecycle` | Missing `readonly` rejects `O` |
+| `service S { operations: [Missing] }` | `SyntacticShapeIdTarget` and `Target.UnresolvedShape` | One unknown-target error |
+| `service S { bogus: true }` | Model accepted | Reject unknown fields to avoid lossy interchange |
+
+Rust sorts resolved field maps by key, preserves explicit blank service
+versions and omits advisory diagnostics. Java omits blank versions.
+Resource state checks cover direct, renamed, nested and list-element
+properties. Custom lifecycle association traits and general trait selector
+validation are outside this increment.
+
+## Entity mixins
+
+From `mixins/`, with the same pinned `CP`:
+
+```sh
+java -cp "$CP" ../../assembly/Interchange.java first base.smithy store.smithy
+java -cp "$CP" ../../assembly/Interchange.java second store.smithy base.smithy
+diff -ru first second
+diff -ru expected first
+```
+
+Java preserves `with` and JSON `mixins`. Compare effective models after
+expansion. `Store` inherits `Base` through `Regional`, combines `Local`'s
+operations and errors, and uses `RegionalReply` to avoid a closure collision.
+`Item` and `Cart` inherit `Tagged`'s tags. The live check reloads flattened
+Rust IDL with Java.
+
+With the same 2.0 probe header, `@mixin resource R { identifiers: {k: String} }`
+fails Java's `Model` check. A `collectionOperations` binding alone fails
+`ResourceIdentifierBinding` because resource mixins cannot define identifiers.
+Rust rejects both directly as `MixinResource`. Java reports `Target` for
+`@mixin resource R {}` followed by `service S { resources: [R] }`; Rust
+reports `MixinTarget` at the reference.

@@ -4,11 +4,11 @@
 mod idl;
 mod json;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape, UNIT,
-    is_prelude_id, prelude,
+    ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape,
+    UNIT, is_prelude_id, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -23,27 +23,114 @@ fn compare_ids(left: &str, right: &str) -> std::cmp::Ordering {
         .then_with(|| left.cmp(right))
 }
 
-fn sorted_errors(operation: &ResolvedOperation) -> Vec<&str> {
-    let mut errors: Vec<_> = operation.errors.iter().map(String::as_str).collect();
-    errors.sort_unstable_by(|left, right| compare_ids(left, right));
-    errors
+enum Field<'a> {
+    Version(&'a str),
+    Rename(&'a BTreeMap<String, String>),
+    Named(&'a BTreeMap<String, String>),
+    Target(&'a str),
+    Targets(Vec<&'a str>),
+}
+
+type Fields<'a> = Vec<(&'static str, Field<'a>)>;
+
+fn add_targets<'a>(fields: &mut Fields<'a>, name: &'static str, ids: &'a BTreeSet<String>) {
+    if !ids.is_empty() {
+        let mut sorted: Vec<_> = ids.iter().map(String::as_str).collect();
+        sorted.sort_unstable_by(|left, right| compare_ids(left, right));
+        fields.push((name, Field::Targets(sorted)));
+    }
+}
+
+fn operation_fields(operation: &ResolvedOperation) -> Fields<'_> {
+    let mut fields = vec![
+        ("input", Field::Target(&operation.input)),
+        ("output", Field::Target(&operation.output)),
+    ];
+    add_targets(&mut fields, "errors", &operation.errors);
+    fields
+}
+
+fn entity_fields(entity: EntityRef<'_>) -> Fields<'_> {
+    let mut fields = Vec::new();
+    match entity {
+        EntityRef::Service(service) => {
+            if let Some(version) = &service.version {
+                fields.push(("version", Field::Version(version)));
+            }
+            add_targets(&mut fields, "operations", &service.operations);
+            add_targets(&mut fields, "resources", &service.resources);
+            add_targets(&mut fields, "errors", &service.errors);
+            if !service.rename.is_empty() {
+                fields.push(("rename", Field::Rename(&service.rename)));
+            }
+        }
+        EntityRef::Resource(resource) => {
+            for (key, map) in [
+                ("identifiers", &resource.identifiers),
+                ("properties", &resource.properties),
+            ] {
+                if !map.is_empty() {
+                    fields.push((key, Field::Named(map)));
+                }
+            }
+            fields.extend(
+                resource
+                    .lifecycle
+                    .iter()
+                    .map(|(role, id)| (role.keyword(), Field::Target(id))),
+            );
+            add_targets(&mut fields, "operations", &resource.operations);
+            add_targets(
+                &mut fields,
+                "collectionOperations",
+                &resource.collection_operations,
+            );
+            add_targets(&mut fields, "resources", &resource.resources);
+        }
+    }
+    fields
+}
+
+fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
+    let Some((namespace, name)) = id.split_once('#') else {
+        return Err(format!("expected absolute shape ID: {id}"));
+    };
+    if !namespace.split('.').all(is_valid_identifier)
+        || !is_valid_identifier(name)
+        || is_prelude_id(id)
+    {
+        return Err(format!("invalid user shape ID: {id}"));
+    }
+    if let ResolvedShape::Service(service) = shape
+        && service
+            .rename
+            .values()
+            .any(|name| !is_valid_identifier(name))
+    {
+        return Err(format!("invalid contextual name in {id}"));
+    }
+    if let ResolvedShape::Resource(resource) = shape
+        && resource
+            .identifiers
+            .keys()
+            .chain(resource.properties.keys())
+            .any(|name| !is_valid_identifier(name))
+    {
+        return Err(format!("invalid resource field name in {id}"));
+    }
+    Ok(())
 }
 
 fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_operation_targets()
         .map_err(|error| error.to_string())?;
+    model
+        .validate_entities()
+        .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
-        let Some((namespace, name)) = id.split_once('#') else {
-            return Err(format!("expected absolute shape ID: {id}"));
-        };
-        if !namespace.split('.').all(is_valid_identifier)
-            || !is_valid_identifier(name)
-            || is_prelude_id(id)
-        {
-            return Err(format!("invalid user shape ID: {id}"));
-        }
+        validate_names(id, shape)?;
         if let ResolvedShape::Enum(kind, members) = shape {
             if members.is_empty() {
                 return Err(format!("expected enum member in {id}"));
@@ -69,7 +156,12 @@ fn validate_model(model: &Model) -> Result<(), String> {
             {
                 return Err(format!("invalid or repeated member {id}${}", member.name));
             }
-            if model.is_operation_or_io(&member.target) {
+            if model.is_operation_or_io(&member.target)
+                || matches!(
+                    model.shapes.get(&member.target),
+                    Some(ResolvedShape::Service(_) | ResolvedShape::Resource(_))
+                )
+            {
                 return Err(format!(
                     "invalid member target {} for {id}${}",
                     member.target, member.name
@@ -81,11 +173,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
                     member.target, member.name
                 ));
             }
-            if model
-                .traits
-                .get(&member.target)
-                .is_some_and(|traits| traits.contains_key("smithy.api#mixin"))
-            {
+            if model.is_mixin(&member.target) {
                 return Err(format!(
                     "mixin {} cannot be a data target for {id}${}",
                     member.target, member.name

@@ -1,0 +1,235 @@
+use std::collections::BTreeSet;
+
+use rusty_smithy_ast::Lifecycle;
+
+use super::{Report, ResolvedResource};
+use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape};
+
+impl ResolvedResource {
+    pub(super) fn bindings(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.lifecycle
+            .iter()
+            .map(|(role, id)| (role.keyword(), id.as_str()))
+            .chain(self.operations.iter().map(|id| ("operations", id.as_str())))
+            .chain(
+                self.collection_operations
+                    .iter()
+                    .map(|id| ("collectionOperations", id.as_str())),
+            )
+    }
+}
+
+impl Model {
+    pub(super) fn check_resource<E>(
+        &self,
+        id: &str,
+        resource: &ResolvedResource,
+        report: &mut Report<'_, E>,
+    ) -> Result<(), E> {
+        let mut names = BTreeSet::new();
+        for (name, target) in resource.identifiers.iter().chain(&resource.properties) {
+            if !names.insert(name.to_ascii_lowercase()) {
+                report(
+                    id,
+                    "properties",
+                    target,
+                    DiagnosticKind::InvalidResourceField(name.clone()),
+                )?;
+            }
+        }
+        for child in &resource.resources {
+            if let Some(ResolvedShape::Resource(nested)) = self.shapes.get(child) {
+                for (name, target) in &resource.identifiers {
+                    if nested.identifiers.get(name) != Some(target) {
+                        report(
+                            id,
+                            "resources",
+                            child,
+                            DiagnosticKind::InvalidResourceField(name.clone()),
+                        )?;
+                    }
+                }
+                for (role, op) in nested.bindings() {
+                    if let Some(ResolvedShape::Operation(operation)) = self.shapes.get(op)
+                        && !self.binds_all(resource, &operation.input)
+                    {
+                        report(
+                            child,
+                            role,
+                            op,
+                            DiagnosticKind::InvalidRelationship {
+                                property: role,
+                                target: op.into(),
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+        let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
+        for (role, target) in resource.bindings() {
+            let Some(ResolvedShape::Operation(op)) = self.shapes.get(target) else {
+                continue;
+            };
+            let collection = matches!(role, "create" | "list" | "collectionOperations");
+            if self.binds_all(resource, &op.input) == collection
+                || !self.has_lifecycle_traits(role, target)
+            {
+                report(
+                    id,
+                    role,
+                    target,
+                    DiagnosticKind::InvalidRelationship {
+                        property: role,
+                        target: target.into(),
+                    },
+                )?;
+            }
+            if !resource.properties.is_empty() {
+                for (io, output) in [(&op.input, false), (&op.output, true)] {
+                    let list_output = output && role == "list";
+                    if let Err(name) =
+                        self.bind_properties(resource, io, role, list_output, &mut unused)
+                    {
+                        report(id, role, target, DiagnosticKind::InvalidResourceField(name))?;
+                    }
+                }
+            }
+        }
+        for name in unused {
+            report(
+                id,
+                "properties",
+                &resource.properties[name],
+                DiagnosticKind::InvalidResourceField(name.into()),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn has_lifecycle_traits(&self, role: &str, target: &str) -> bool {
+        let Some(role) = Lifecycle::from_keyword(role) else {
+            return true;
+        };
+        let has = |key: &str| self.traits.get(target).is_some_and(|t| t.contains_key(key));
+        has("smithy.api#readonly") == matches!(role, Lifecycle::Read | Lifecycle::List)
+            && (!matches!(role, Lifecycle::Put | Lifecycle::Delete) || has("smithy.api#idempotent"))
+    }
+
+    fn binds_all(&self, resource: &ResolvedResource, input: &str) -> bool {
+        let mut bound = BTreeSet::new();
+        if let Some(ResolvedShape::Structure(members)) = self.shapes.get(input) {
+            for member in members {
+                let Some(traits) = self.traits.get(&format!("{input}${}", member.name)) else {
+                    continue;
+                };
+                let name = match traits.get("smithy.api#resourceIdentifier") {
+                    Some(MetadataValue::String(name)) => name,
+                    _ => &member.name,
+                };
+                if traits.contains_key("smithy.api#required")
+                    && resource.identifiers.get(name) == Some(&member.target)
+                {
+                    let _ = bound.insert(name);
+                }
+            }
+        }
+        bound.len() == resource.identifiers.len()
+    }
+
+    fn bind_properties(
+        &self,
+        resource: &ResolvedResource,
+        io: &str,
+        role: &str,
+        list_output: bool,
+        unused: &mut BTreeSet<&str>,
+    ) -> Result<(), String> {
+        let Some(ResolvedShape::Structure(members)) = self.shapes.get(io) else {
+            return Ok(());
+        };
+        let collection = matches!(role, "list" | "collectionOperations");
+        let mut nested = Vec::new();
+        let mut candidates = Vec::new();
+        for member in members {
+            let target = if collection {
+                if let Some(ResolvedShape::List(items)) = self.shapes.get(&member.target)
+                    && let Some(item) = items.first()
+                    && matches!(
+                        self.shapes.get(&item.target),
+                        Some(ResolvedShape::Structure(_))
+                    )
+                {
+                    candidates.push(&item.target);
+                    Some(&item.target)
+                } else {
+                    None
+                }
+            } else {
+                Some(&member.target)
+            };
+            if self
+                .traits
+                .get(&format!("{io}${}", member.name))
+                .is_some_and(|t| t.contains_key("smithy.api#nestedProperties"))
+            {
+                nested.push(target.ok_or_else(|| member.name.clone())?);
+            }
+        }
+        let implicit = nested.is_empty() && collection;
+        if implicit && list_output && candidates.len() == 1 {
+            nested = candidates;
+        }
+        if nested.is_empty() && !collection {
+            return self.bind_fields(resource, io, unused, false);
+        }
+        for target in nested {
+            self.bind_fields(resource, target, unused, implicit)?;
+        }
+        Ok(())
+    }
+
+    fn bind_fields(
+        &self,
+        resource: &ResolvedResource,
+        id: &str,
+        unused: &mut BTreeSet<&str>,
+        implicit: bool,
+    ) -> Result<(), String> {
+        let Some(ResolvedShape::Structure(members)) = self.shapes.get(id) else {
+            return Err(id.into());
+        };
+        for member in members {
+            let traits = self.traits.get(&format!("{id}${}", member.name));
+            if traits.is_some_and(|values| {
+                values.keys().any(|key| {
+                    matches!(
+                        key.as_str(),
+                        "smithy.api#notProperty"
+                            | "smithy.api#resourceIdentifier"
+                            | "smithy.api#idempotencyToken"
+                            | "smithy.api#nestedProperties"
+                    ) || self
+                        .traits
+                        .get(key)
+                        .is_some_and(|t| t.contains_key("smithy.api#notProperty"))
+                })
+            }) {
+                continue;
+            }
+            let name = match traits.and_then(|values| values.get("smithy.api#property")) {
+                Some(MetadataValue::Object(args)) => match args.get("name") {
+                    Some(MetadataValue::String(name)) => name,
+                    _ => &member.name,
+                },
+                _ => &member.name,
+            };
+            if resource.properties.get(name) == Some(&member.target) {
+                let _ = unused.remove(name.as_str());
+            } else if !implicit && resource.identifiers.get(name) != Some(&member.target) {
+                return Err(name.clone());
+            }
+        }
+        Ok(())
+    }
+}

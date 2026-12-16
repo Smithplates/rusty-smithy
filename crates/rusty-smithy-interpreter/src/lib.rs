@@ -12,6 +12,7 @@ use rusty_smithy_ast::{
 mod aggregate;
 mod defaults;
 mod diagnostic;
+mod entity;
 mod enums;
 mod metadata;
 mod mixins;
@@ -23,6 +24,7 @@ mod traits;
 use shape_id::{Scope, ShapeId};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
+pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
@@ -78,6 +80,15 @@ pub trait ModelVisitor<'model> {
         id: &'model str,
         operation: &'model ResolvedOperation,
     ) -> Result<(), Self::Error>;
+    /// Visit a service or resource with resolved relationships.
+    ///
+    /// # Errors
+    /// Returns the visitor's error when it cannot process the entity.
+    fn visit_entity(
+        &mut self,
+        id: &'model str,
+        entity: EntityRef<'model>,
+    ) -> Result<(), Self::Error>;
 }
 
 /// Borrowed members paired with their effective applications, without cloning trait values.
@@ -126,6 +137,8 @@ impl Model {
                 visitor.visit_simple(id, *kind)?;
             } else if let ResolvedShape::Operation(operation) = shape {
                 visitor.visit_operation(id, operation)?;
+            } else if let Some(entity) = shape.entity() {
+                visitor.visit_entity(id, entity)?;
             } else {
                 let members = MemberIter {
                     id,
@@ -142,6 +155,10 @@ impl Model {
 /// A shape with its member targets resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedShape {
+    /// Service roots and contextual names.
+    Service(ResolvedService),
+    /// Resource state and bindings.
+    Resource(ResolvedResource),
     /// An operation with resolved input, output and error targets.
     Operation(ResolvedOperation),
     /// A scalar declaration.
@@ -165,6 +182,8 @@ impl ResolvedShape {
         match self {
             Self::Simple(kind) => kind.keyword(),
             Self::Operation(_) => "operation",
+            Self::Service(_) => "service",
+            Self::Resource(_) => "resource",
             Self::Enum(kind, _) => kind.keyword(),
             Self::Structure(_) => "structure",
             Self::List(_) => "list",
@@ -173,11 +192,11 @@ impl ResolvedShape {
         }
     }
 
-    /// Members in declaration order, empty for simple shapes and operations.
+    /// Members in declaration order, empty for simple and service types.
     #[must_use]
     pub fn members(&self) -> &[ResolvedMember] {
         match self {
-            Self::Simple(_) | Self::Operation(_) => &[],
+            Self::Simple(_) | Self::Operation(_) | Self::Service(_) | Self::Resource(_) => &[],
             Self::Structure(fields)
             | Self::Enum(_, fields)
             | Self::List(fields)
@@ -238,7 +257,7 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
 /// Findings follow declaration indexing, imports, mixin dependencies, traits, member
-/// targets, mixin expansion, enum values, aggregate constraints, defaults, then metadata.
+/// targets, mixin expansion, enum values, aggregates, defaults, entities, then metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -355,12 +374,13 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         ordered: Vec::new(),
     };
     resolver.model.inherit_shape_traits(&order, &mixins);
-    resolve_shapes(files, bindings, &mut resolver, emit)?;
+    let entities = resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
     model.check_enums(&resolver.ordered, &enum_values, emit)?;
     model.check_aggregates(&resolver.ordered, emit)?;
     model.check_defaults(&resolver.ordered, &defaults, emit)?;
+    entities.check(&model, &declarations, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }
@@ -370,9 +390,10 @@ fn resolve_shapes<'a, E>(
     bindings: Vec<BTreeMap<&'a str, &'a SpannedText>>,
     resolver: &mut target::Resolver<'a, '_>,
     emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
+) -> Result<entity::Locations, E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
+    let mut entities = entity::Locations::default();
     for (&(source, document), imports) in files.iter().zip(bindings) {
         let namespace = namespace(document);
         let scope = Scope::File {
@@ -388,18 +409,23 @@ fn resolve_shapes<'a, E>(
                     related: Some(SourceRange::new(source, &import.span)),
                 })?;
             }
-            let members = shape.kind.members();
-            let mut fields = Vec::with_capacity(members.len());
-            for member in members {
-                let target =
-                    resolver.resolve(source, namespace, &imports, &member.target, 0, emit)?;
-                fields.push(ResolvedMember {
-                    name: member.name.value.clone(),
-                    // Keep positions for later diagnostics when resolution failed.
-                    target: target.unwrap_or_default(),
-                });
-            }
+            let fields = resolver.resolve_members(
+                source,
+                namespace,
+                &imports,
+                shape.kind.members(),
+                emit,
+            )?;
             let definition = match &shape.kind {
+                ShapeKind::Service(properties) | ShapeKind::Resource(properties) => entities
+                    .resolve(
+                        &id,
+                        source,
+                        scope,
+                        declarations,
+                        properties,
+                        matches!(shape.kind, ShapeKind::Service(_)),
+                    ),
                 ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
                     properties,
                     source,
@@ -439,7 +465,7 @@ fn resolve_shapes<'a, E>(
             }
         }
     }
-    Ok(())
+    Ok(entities)
 }
 
 fn namespace(document: &Document) -> &str {

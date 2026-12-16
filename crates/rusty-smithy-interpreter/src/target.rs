@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{MAX_INLINE_DEPTH, ShapeKind, SpannedText, Target};
+use rusty_smithy_ast::{MAX_INLINE_DEPTH, Member, ShapeKind, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember,
@@ -30,20 +30,16 @@ impl<'a> Resolver<'a, '_> {
             || prelude::lookup(&id).is_some_and(|shape| shape.is_public && shape.is_trait)
         {
             DiagnosticKind::TraitTarget(id)
-        } else if self
-            .model
-            .traits
-            .get(&id)
-            .is_some_and(|t| t.contains_key("smithy.api#mixin"))
-        {
+        } else if self.model.is_mixin(&id) {
             DiagnosticKind::MixinTarget(id)
         } else if !self.declarations.contains_key(&id) && !prelude::is_member_target(&id) {
             DiagnosticKind::UnknownTarget(id)
-        } else if self
-            .declarations
-            .get(&id)
-            .is_some_and(|d| matches!(d.shape.kind, ShapeKind::Operation(_)))
-            || operation::is_io(self.model.traits.get(&id))
+        } else if self.declarations.get(&id).is_some_and(|d| {
+            matches!(
+                d.shape.kind,
+                ShapeKind::Operation(_) | ShapeKind::Service(_) | ShapeKind::Resource(_)
+            )
+        }) || operation::is_io(self.model.traits.get(&id))
         {
             DiagnosticKind::InvalidMemberTarget(id)
         } else {
@@ -57,7 +53,27 @@ impl<'a> Resolver<'a, '_> {
         Ok(None)
     }
 
-    pub(super) fn resolve<E>(
+    pub(super) fn resolve_members<E>(
+        &mut self,
+        source: &'a str,
+        namespace: &str,
+        imports: &BTreeMap<&str, &SpannedText>,
+        members: &'a [Member],
+        emit: &mut Emit<'_, E>,
+    ) -> Result<Vec<ResolvedMember>, E> {
+        let mut fields = Vec::with_capacity(members.len());
+        for member in members {
+            let target = self.resolve(source, namespace, imports, &member.target, 0, emit)?;
+            fields.push(ResolvedMember {
+                name: member.name.value.clone(),
+                // Keep positions for later diagnostics when resolution failed.
+                target: target.unwrap_or_default(),
+            });
+        }
+        Ok(fields)
+    }
+
+    fn resolve<E>(
         &mut self,
         source: &'a str,
         namespace: &str,

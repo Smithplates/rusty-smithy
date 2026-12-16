@@ -131,7 +131,7 @@ impl Model {
     }
 
     // Leave unresolved and forbidden targets to the resolution diagnostic.
-    fn is_non_string_target(&self, target: &str) -> bool {
+    pub(super) fn is_non_string_target(&self, target: &str) -> bool {
         match self.shapes.get(target) {
             Some(shape) => {
                 !self.is_trait(target)

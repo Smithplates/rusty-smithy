@@ -52,7 +52,7 @@ pub(super) fn is_io(traits: Option<&Traits>) -> bool {
     traits.is_some_and(|values| values.contains_key(INPUT) || values.contains_key(OUTPUT))
 }
 
-fn validate_target(
+pub(super) fn validate_target(
     property: &'static str,
     target: &str,
     structure: Option<bool>,
