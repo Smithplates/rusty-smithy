@@ -79,17 +79,29 @@ fn reports_invalid_separators_and_literals_at_utf8_boundaries() {
 }
 
 #[test]
-fn comments_end_statements_but_only_documentation_is_retained() {
-    for (comment, count) in [("// café", 0), ("/// café", 2)] {
-        let source =
-            format!("$version: \"2.0\"\r\nnamespace\tx\t{comment}\r\n,,string\t__9\t{comment}");
+fn retains_raw_triple_slash_tokens_without_attaching_traits() {
+    let retained: &[&str] = &["/// café", "/// EOF"];
+    for (case, gap, marker, expected) in [
+        ("IDL line start", "\r\n  ", "///", retained),
+        ("Java raw-token exception: inline", "\t", "///", retained),
+        ("ordinary inline", "\t", "//", &[]),
+        ("ordinary indented", "\r\n  ", "//", &[]),
+    ] {
+        let source = format!(
+            "$version: \"2.0\"\r\nnamespace\tx{gap}{marker} café\r\n,,string\t__9{gap}{marker} EOF"
+        );
         let document = parse_document(&source).unwrap();
         let docs: Vec<_> = document
             .statements
             .iter()
-            .filter(|s| matches!(s.kind, StatementKind::Documentation(_)))
-            .map(|s| &source[s.span.clone()])
+            .filter_map(|s| match &s.kind {
+                StatementKind::Documentation(raw) => {
+                    assert_eq!(raw, &source[s.span.clone()], "{case}");
+                    Some(raw.as_str())
+                }
+                _ => None,
+            })
             .collect();
-        assert_eq!(docs, vec![comment; count]);
+        assert_eq!(docs, expected, "{case}");
     }
 }

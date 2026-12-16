@@ -81,10 +81,13 @@ Without that newline, `["""hello"]` holds two quoted strings, `""` and
 `"hello"`. Pinned Java commits to a text block on three quotes and rejects
 this array; it also rejects a tab before the opening newline.
 
-For 2.0 structures, keep raw documentation lines and their byte ranges,
-including those before `{` and just before `}`. Java clears or warns about
-unattached comments and turns attached lines into traits. Trait attachment
-is deferred here.
+Like Java's [DefaultTokenizer](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/DefaultTokenizer.java#L305-L324),
+the raw AST retains `///` tokens and their byte ranges even inline, before
+`{` or just before `}`. This is a lexical compatibility exception. Under
+the [Smithy 2.0 rule](https://smithy.io/2.0/spec/idl.html#documentation-comment),
+only `///` at the first non-whitespace position on a line is eligible for
+attachment. Java clears or warns about unattached comments and turns attached
+lines into traits. Rust defers trait attachment to #24.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers
