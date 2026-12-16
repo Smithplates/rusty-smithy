@@ -126,9 +126,16 @@ concatenates list/set values in input order, coalesces equal values for other
 trait kinds, and links conflicts to the first application. Pinned Java
 concatenates arrays regardless of trait kind, including `document` arrays.
 Check user trait definitions after all applications, since `apply` can supply
-`@trait`. Trait selectors
-and value constraints are deferred to #38. Both serializers emit effective
-traits, not their source syntax.
+`@trait`. Rejected declarations do not contribute inline traits. Java can
+reconcile compatible duplicate declarations, which this subset rejects.
+Rust reports non-trait uses at each application without merging their values;
+Java can also report a value conflict for such uses.
+Trait selectors and value constraints are deferred to #38.
+
+[JSON AST `apply`](https://smithy.io/2.0/spec/json-ast.html#ast-apply-type)
+entries use the same conflict rules. The decoder merges inline member values
+before external applications. Java uses JSON entry order; the specification
+leaves concatenation order unspecified. Both serializers emit effective traits.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers

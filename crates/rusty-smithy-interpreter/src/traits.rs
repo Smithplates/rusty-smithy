@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
 use rusty_smithy_ast::{Document, ShapeKind, SpannedText, StatementKind, Trait};
@@ -13,6 +13,15 @@ pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
 }
 
+pub(super) struct Application {
+    pub(super) target: String,
+    pub(super) id: String,
+    value: Value,
+    location: SourceRange,
+    kind: &'static str,
+    is_user_trait_reference: bool,
+}
+
 struct File<'a> {
     source: &'a str,
     scope: Scope<'a>,
@@ -20,37 +29,33 @@ struct File<'a> {
 }
 
 impl Applications {
-    fn attach(
+    pub(super) fn merge(
         &mut self,
-        file: &File<'_>,
-        target: &str,
-        documentation: Option<&SpannedText>,
-        traits: &[Trait],
+        applications: Vec<Application>,
+        trait_definitions: &HashSet<String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let File {
-            source,
-            scope,
-            declarations,
-        } = *file;
-        if documentation.is_none() && traits.is_empty() {
-            return;
-        }
-        let values = self.values.entry(target.to_owned()).or_default();
-        let mut insert = |id: String,
-                          value: Value,
-                          location: SourceRange,
-                          concatenate_arrays: bool,
-                          diagnostics: &mut Vec<Diagnostic>| {
-            match values.entry(id) {
+        for Application {
+            target,
+            id,
+            value,
+            location,
+            kind,
+            is_user_trait_reference,
+        } in applications
+        {
+            if is_user_trait_reference && !trait_definitions.contains(&id) {
+                continue;
+            }
+            match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
                     let _ = entry.insert((value, location));
                 }
                 Entry::Occupied(mut entry) => {
-                    if !entry.get_mut().0.merge(value, concatenate_arrays) {
+                    if !entry.get_mut().0.merge_trait(value, kind) {
                         diagnostics.push(Diagnostic {
                             kind: Kind::TraitConflict {
-                                target: target.to_owned(),
+                                target,
                                 trait_id: entry.key().clone(),
                             },
                             primary: location,
@@ -59,34 +64,68 @@ impl Applications {
                     }
                 }
             }
-        };
+        }
+    }
+
+    pub(super) fn into_traits(self) -> BTreeMap<String, Traits> {
+        self.values
+            .into_iter()
+            .map(|(target, values)| {
+                (
+                    target,
+                    values
+                        .into_iter()
+                        .map(|(id, (value, _))| (id, value))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl File<'_> {
+    fn attach(
+        &self,
+        target: &str,
+        documentation: Option<&SpannedText>,
+        traits: &[Trait],
+        applications: &mut Vec<Application>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let Self {
+            source,
+            scope,
+            declarations,
+        } = *self;
         if let Some(doc) = documentation {
-            insert(
-                "smithy.api#documentation".into(),
-                Value::String(doc.value.clone()),
-                SourceRange::new(source, &doc.span),
-                false,
-                diagnostics,
-            );
+            applications.push(Application {
+                target: target.to_owned(),
+                id: "smithy.api#documentation".into(),
+                value: Value::String(doc.value.clone()),
+                location: SourceRange::new(source, &doc.span),
+                kind: "string",
+                is_user_trait_reference: false,
+            });
         }
         for annotation in traits {
             let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
             let related = binding.map(|import| SourceRange::new(source, &import.target.span));
-            let kind = if let Some((_, shape)) = declarations.get(&id) {
+            let (kind, is_user_trait_reference) = if let Some((_, shape)) = declarations.get(&id) {
                 // `apply` can provide `@trait` in any file. Verify after all applications.
                 diagnostics.push(Diagnostic {
                     kind: Kind::NotATrait(id.clone()),
                     primary: SourceRange::new(source, &annotation.id.span),
                     related,
                 });
-                match &shape.kind {
+                let kind = match &shape.kind {
                     ShapeKind::Structure { .. } => "structure",
                     ShapeKind::Simple(kind) => kind.keyword(),
-                }
+                };
+                (kind, true)
             } else if let Some(shape) =
                 prelude::lookup(&id).filter(|shape| shape.is_public && shape.is_trait)
             {
-                shape.kind
+                (shape.kind, false)
             } else {
                 let kind = if ShapeId::split(&id).exists(declarations, |shape| shape.is_public) {
                     Kind::NotATrait(id)
@@ -117,91 +156,81 @@ impl Applications {
                     _ => Value::Null,
                 }
             };
-            insert(
+            applications.push(Application {
+                target: target.to_owned(),
                 id,
                 value,
-                SourceRange::new(source, &annotation.span),
-                matches!(kind, "list" | "set"),
-                diagnostics,
-            );
+                location: SourceRange::new(source, &annotation.span),
+                kind,
+                is_user_trait_reference,
+            });
         }
     }
+}
 
-    pub(super) fn collect(
-        &mut self,
-        source: &str,
-        document: &Document,
-        scope: Scope<'_>,
-        declarations: &Declarations<'_>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        let file = File {
-            source,
-            scope,
-            declarations,
-        };
-        let namespace = namespace(document);
-        for statement in &document.statements {
-            match &statement.kind {
-                StatementKind::Shape(shape) => {
-                    let id = format!("{namespace}#{}", shape.name.value);
-                    self.attach(
-                        &file,
-                        &id,
-                        shape.annotations.documentation.as_ref(),
-                        &shape.annotations.traits,
-                        diagnostics,
-                    );
-                    if let ShapeKind::Structure { members, .. } = &shape.kind {
-                        for member in members {
-                            if member.annotations.first_span().is_some() {
-                                self.attach(
-                                    &file,
-                                    &format!("{id}${}", member.name.value),
-                                    member.annotations.documentation.as_ref(),
-                                    &member.annotations.traits,
-                                    diagnostics,
-                                );
-                            }
+pub(super) fn collect(
+    file_index: usize,
+    source: &str,
+    document: &Document,
+    scope: Scope<'_>,
+    declarations: &Declarations<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<Application> {
+    let mut applications = Vec::new();
+    let file = File {
+        source,
+        scope,
+        declarations,
+    };
+    let namespace = namespace(document);
+    for statement in &document.statements {
+        match &statement.kind {
+            StatementKind::Shape(shape) => {
+                let id = format!("{namespace}#{}", shape.name.value);
+                if !declarations.get(&id).is_some_and(|&(index, accepted)| {
+                    index == file_index && std::ptr::eq(accepted, shape)
+                }) {
+                    continue;
+                }
+                file.attach(
+                    &id,
+                    shape.annotations.documentation.as_ref(),
+                    &shape.annotations.traits,
+                    &mut applications,
+                    diagnostics,
+                );
+                if let ShapeKind::Structure { members, .. } = &shape.kind {
+                    for member in members {
+                        if member.annotations.first_span().is_some() {
+                            file.attach(
+                                &format!("{id}${}", member.name.value),
+                                member.annotations.documentation.as_ref(),
+                                &member.annotations.traits,
+                                &mut applications,
+                                diagnostics,
+                            );
                         }
                     }
                 }
-                StatementKind::Apply { target, traits, .. } => {
-                    let (id, binding) = ShapeId::split(&target.value).resolve(scope, declarations);
-                    let kind = if !ShapeId::split(&id).exists(declarations, |shape| shape.is_public)
-                    {
-                        Kind::UnknownApplyTarget(id)
-                    } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
-                        Kind::ImmutablePrelude(id)
-                    } else {
-                        self.attach(&file, &id, None, traits, diagnostics);
-                        continue;
-                    };
-                    diagnostics.push(Diagnostic {
-                        kind,
-                        primary: SourceRange::new(source, &target.span),
-                        related: binding
-                            .map(|import| SourceRange::new(source, &import.target.span)),
-                    });
-                }
-                _ => {}
             }
+            StatementKind::Apply { target, traits, .. } => {
+                let (id, binding) = ShapeId::split(&target.value).resolve(scope, declarations);
+                let kind = if !ShapeId::split(&id).exists(declarations, |shape| shape.is_public) {
+                    Kind::UnknownApplyTarget(id)
+                } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
+                    Kind::ImmutablePrelude(id)
+                } else {
+                    file.attach(&id, None, traits, &mut applications, diagnostics);
+                    continue;
+                };
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, &target.span),
+                    related: binding.map(|import| SourceRange::new(source, &import.target.span)),
+                });
+            }
+            _ => {}
         }
     }
-
-    pub(super) fn into_traits(self) -> BTreeMap<String, Traits> {
-        self.values
-            .into_iter()
-            .filter(|(_, values)| !values.is_empty())
-            .map(|(target, values)| {
-                (
-                    target,
-                    values
-                        .into_iter()
-                        .map(|(id, (value, _))| (id, value))
-                        .collect(),
-                )
-            })
-            .collect()
-    }
+    applications
 }
