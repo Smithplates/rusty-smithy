@@ -8,6 +8,7 @@ cp="$root/classes:$root/smithy-model/src/main/resources"
 java -cp "$cp" Projection.java data.smithy other.smithy types.smithy
 java -cp "$cp" Projection.java types.smithy other.smithy data.smithy
 java -cp "$cp" Projection.java operation.smithy
+java -cp "$cp" Projection.java mixins.smithy
 java -cp "$cp" Projection.java depth.smithy
 java -cp "$cp" Projection.java key.smithy
 ```
@@ -26,6 +27,14 @@ member edges instead of hard-coding generated suffixes:
 `operation.smithy` adds a string enum key and inline I/O. Java accepts the
 empty collection defaults and explicit enum default. `ReadInput.names` and
 the value of `ReadOutput.groups` share one synthetic string list.
+
+`mixins.smithy` exercises an inherited enum value and transitive collection
+defaults. Java and `mixed_io_matches_java` agree on effective order and defaults:
+
+- `FetchInput`: `names = []`, `key = "first"`, `groups = {}`, `limit = 5`.
+- `FetchOutput`: `names = null`, `key = "first"`, `count = 0`.
+
+The local `names` override keeps its slot and shares the list used by `groups`.
 
 Java reports `Model` at `depth.smithy:3:38` (fourth opener) and `Target`
 at `key.smithy:3:27` (map opener). Rust's preview parser rejects the fourth

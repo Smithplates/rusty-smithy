@@ -17,6 +17,32 @@ const TYPES: &str = include_str!("../../fixtures/inline/types.smithy");
 const KEY: &str = include_str!("../../fixtures/inline/key.smithy");
 const DEPTH: &str = include_str!("../../fixtures/inline/depth.smithy");
 const OPERATION: &str = include_str!("../../fixtures/inline/operation.smithy");
+const MIXINS: &str = include_str!("../../fixtures/inline/mixins.smithy");
+
+#[test_case("FetchInput", &["names", "key", "groups", "limit"], &MetadataValue::Array(vec![]), "5"; "transitive input defaults")]
+#[test_case("FetchOutput", &["names", "key", "count"], &MetadataValue::Null, "0"; "output override retains inherited slot")]
+fn mixed_io_matches_java(role: &str, order: &[&str], names: &MetadataValue, number: &str) {
+    let doc = fixture(MIXINS, &["[String]", "{Key: [String]}", "[String]"]);
+    let model = assemble(&[("io", &doc)]).unwrap();
+    let root = format!("example.io#{role}");
+    let fields = model.shapes[&root].members();
+    assert_eq!(
+        fields.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        order
+    );
+    let default = |name: &str| &model.traits[&format!("{root}${name}")]["smithy.api#default"];
+    assert_eq!(default("names"), names);
+    assert_eq!(default("key"), &MetadataValue::String("first".into()));
+    assert_eq!(
+        default(order.last().unwrap()),
+        &MetadataValue::Number(number.into())
+    );
+    let map = &model.shapes["example.io#More"].members()[2].target;
+    assert_eq!(model.shapes[map].members()[1].target, fields[0].target);
+    if role == "FetchInput" {
+        assert_eq!(default("groups"), &MetadataValue::Object(BTreeMap::new()));
+    }
+}
 
 #[test_case(DATA, "2.0", "["; "explicit 2.0 list")]
 #[test_case(KEY, "2.0", "{"; "explicit 2.0 map")]

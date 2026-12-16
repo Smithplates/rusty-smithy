@@ -105,6 +105,18 @@ pub enum DiagnosticKind {
     UnitTarget(String),
     /// Collection cycle or union with no terminating alternative.
     InvalidRecursion(String),
+    /// Cyclic mixin dependency.
+    MixinCycle(String),
+    /// The referenced shape is not marked with `@mixin`.
+    NotAMixin(String),
+    /// Mixin and consuming shape have different types.
+    MixinKind(String),
+    /// An inherited member resolves to incompatible targets.
+    MixinConflict(String),
+    /// A mixin cannot be an ordinary member target.
+    MixinTarget(String),
+    /// Operation mixins can contribute errors, but not input or output.
+    MixinIo(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
@@ -190,6 +202,12 @@ impl fmt::Display for DiagnosticKind {
                 write!(f, "only union members can target smithy.api#Unit: {id}")
             }
             Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
+            Self::MixinCycle(id) => write!(f, "cyclic mixin dependency on {id}"),
+            Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
+            Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
+            Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
+            Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a member target"),
+            Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),

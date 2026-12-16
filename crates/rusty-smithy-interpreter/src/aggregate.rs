@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
+use rusty_smithy_ast::{EnumKind, Member, Shape, SimpleType, Target};
 
 use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, prelude};
 
@@ -10,19 +10,35 @@ pub(super) enum Origin<'a> {
 }
 
 impl Origin<'_> {
-    fn span(&self, index: Option<usize>, kind: &DiagnosticKind) -> &std::ops::Range<usize> {
+    pub(super) fn local_member(&self, shape: &ResolvedShape, index: usize) -> Option<&Member> {
+        let Self::Named(source) = self else {
+            return None;
+        };
+        let members = source.kind.members();
+        if source.mixins.is_empty() {
+            return members.get(index);
+        }
+        let name = &shape.members().get(index)?.name;
+        members.iter().find(|m| m.name.value == *name)
+    }
+
+    fn span(
+        &self,
+        resolved: &ResolvedShape,
+        index: Option<usize>,
+        kind: &DiagnosticKind,
+    ) -> &std::ops::Range<usize> {
         match self {
-            Self::Named(shape) => {
-                index
-                    .and_then(|i| shape.kind.members().get(i))
-                    .map_or(&shape.name.span, |member| {
-                        if matches!(kind, DiagnosticKind::UnexpectedMember(_)) {
-                            &member.name.span
-                        } else {
-                            member.target.span().unwrap_or(&member.name.span)
-                        }
-                    })
-            }
+            Self::Named(shape) => index.and_then(|i| self.local_member(resolved, i)).map_or(
+                &shape.name.span,
+                |member| {
+                    if matches!(kind, DiagnosticKind::UnexpectedMember(_)) {
+                        &member.name.span
+                    } else {
+                        member.target.span().unwrap_or(&member.name.span)
+                    }
+                },
+            ),
             Self::Inline(target, span) => match (target, index) {
                 (Target::List { member, .. }, Some(0)) => member.span(),
                 (Target::Map { key, .. }, Some(0)) => key.span(),
@@ -60,7 +76,7 @@ impl Model {
         for (id, source, origin) in aggregates {
             for (index, kind) in self.aggregate_errors(id) {
                 emit(Diagnostic {
-                    primary: SourceRange::new(source, origin.span(index, &kind)),
+                    primary: SourceRange::new(source, origin.span(&self.shapes[id], index, &kind)),
                     kind,
                     related: None,
                 })?;
@@ -68,7 +84,7 @@ impl Model {
             if recursive.contains(id.as_str()) {
                 let kind = DiagnosticKind::InvalidRecursion(id.clone());
                 emit(Diagnostic {
-                    primary: SourceRange::new(source, origin.span(None, &kind)),
+                    primary: SourceRange::new(source, origin.span(&self.shapes[id], None, &kind)),
                     kind,
                     related: None,
                 })?;

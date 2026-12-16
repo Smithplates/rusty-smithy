@@ -44,14 +44,32 @@ public data shapes can be member targets. Assembly rejects
 duplicate shape IDs even for equivalent definitions; merging equivalent
 definitions and general model validation are deferred.
 
+## Mixins
+
+Index `with` dependencies separately from ordinary data references.
+Inherited names are available to `apply` and node references. Expand parents
+before consumers. The first occurrence fixes member order; overlapping
+members must agree on their absolute target. Later parents override earlier
+traits and local traits override both. Never inherit `mixin` or the listed
+`localTraits` on the consuming shape.
+
+Resolve shape traits before checking operation relationships. Check enum
+values and defaults against expanded members. A redeclaration without an
+explicit enum value keeps its inherited value.
+
+The AST retains the original `with` list. The resolved model and both
+writers use effective members and traits and retain the source mixin shapes.
+Java retains the relationships in serialized models. Compare after expansion.
+
 ## Assembly diagnostics
 
 Both entry points run the same passes. `assemble` stops at the first
 finding, including warnings, and preserves `AssemblyError` formatting.
-`assemble_with_diagnostics` visits declarations globally, then imports
-and traits per file, then member targets, aggregate constraints and
-metadata globally. Each pass follows input file
-and syntax order, with depth-first node traversal. First declarations and
+`assemble_with_diagnostics` visits declarations globally, then imports,
+mixin dependencies, traits, member targets, mixin expansion, enum values,
+aggregate constraints, defaults and metadata. Mixin expansion follows
+dependency order. Other passes follow input file and syntax order, with
+depth-first node traversal. First declarations and
 imports remain bound on collisions. Invalid metadata values do not
 participate in merges. Related ranges identify the original binding or value.
 

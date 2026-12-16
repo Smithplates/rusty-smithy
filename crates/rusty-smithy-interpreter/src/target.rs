@@ -30,12 +30,19 @@ impl<'a> Resolver<'a, '_> {
             || prelude::lookup(&id).is_some_and(|shape| shape.is_public && shape.is_trait)
         {
             DiagnosticKind::TraitTarget(id)
+        } else if self
+            .model
+            .traits
+            .get(&id)
+            .is_some_and(|t| t.contains_key("smithy.api#mixin"))
+        {
+            DiagnosticKind::MixinTarget(id)
         } else if !self.declarations.contains_key(&id) && !prelude::is_member_target(&id) {
             DiagnosticKind::UnknownTarget(id)
         } else if self
             .declarations
             .get(&id)
-            .is_some_and(|(_, s)| matches!(s.kind, ShapeKind::Operation(_)))
+            .is_some_and(|d| matches!(d.shape.kind, ShapeKind::Operation(_)))
             || operation::is_io(self.model.traits.get(&id))
         {
             DiagnosticKind::InvalidMemberTarget(id)
@@ -109,11 +116,14 @@ impl<'a> Resolver<'a, '_> {
             }
         };
         let id = synthetic_id(namespace, &shape);
-        if let Some((file, declaration)) = self.declarations.get(&id) {
+        if let Some(declaration) = self.declarations.get(&id) {
             emit(Diagnostic {
                 kind: DiagnosticKind::DuplicateShape(id),
                 primary: SourceRange::new(source, span),
-                related: Some(SourceRange::new(file, &declaration.name.span)),
+                related: Some(SourceRange::new(
+                    declaration.source,
+                    &declaration.shape.name.span,
+                )),
             })?;
             return Ok(None);
         }

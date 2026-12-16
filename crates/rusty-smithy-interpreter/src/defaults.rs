@@ -34,8 +34,9 @@ impl Model {
             };
             self.visit_defaults(root, |index, id, kind| {
                 let primary = locations.get(id).cloned().unwrap_or_else(|| {
-                    let span =
-                        index.map_or(&shape.name.span, |i| &shape.kind.members()[i].name.span);
+                    let span = index
+                        .and_then(|i| origin.local_member(&self.shapes[root], i))
+                        .map_or(&shape.name.span, |m| &m.name.span);
                     SourceRange::new(source, span)
                 });
                 let related = if matches!(kind, Kind::DefaultMismatch(_)) {

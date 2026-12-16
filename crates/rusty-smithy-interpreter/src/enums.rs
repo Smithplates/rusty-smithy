@@ -2,12 +2,69 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::EnumKind;
 
-use crate::{DiagnosticKind, MetadataValue};
+use crate::{
+    Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
+    aggregate::Origin,
+};
 
 /// Absolute trait ID used by both enum kinds.
 pub const ENUM_VALUE: &str = "smithy.api#enumValue";
 /// Implicit target of enum members.
 pub const UNIT: &str = "smithy.api#Unit";
+
+impl Model {
+    pub(super) fn infer_enum_values(&mut self) {
+        for (root, shape) in &self.shapes {
+            if let ResolvedShape::Enum(EnumKind::String, members) = shape {
+                for member in members {
+                    let _ = self
+                        .traits
+                        .entry(format!("{root}${}", member.name))
+                        .or_default()
+                        .entry(ENUM_VALUE.into())
+                        .or_insert_with(|| MetadataValue::String(member.name.clone()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn check_enums<E>(
+        &self,
+        ordered: &[(String, &str, Origin<'_>)],
+        locations: &BTreeMap<String, SourceRange>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        for (root, source, origin) in ordered {
+            let (Origin::Named(shape), ResolvedShape::Enum(kind, members)) =
+                (origin, &self.shapes[root])
+            else {
+                continue;
+            };
+            let mut values = EnumValues::new(*kind);
+            for (i, member) in members.iter().enumerate() {
+                let id = format!("{root}${}", member.name);
+                let value = self
+                    .traits
+                    .get(&id)
+                    .and_then(|traits| traits.get(ENUM_VALUE));
+                let primary = locations.get(&id).cloned().unwrap_or_else(|| {
+                    let span = origin
+                        .local_member(&self.shapes[root], i)
+                        .map_or(&shape.name.span, |m| &m.name.span);
+                    SourceRange::new(source, span)
+                });
+                if let Err((kind, related)) = values.check(&id, value, primary.clone()) {
+                    emit(Diagnostic {
+                        kind,
+                        primary,
+                        related: related.cloned(),
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Checks effective values within one enum, retaining the first occurrence.
 #[derive(Debug)]

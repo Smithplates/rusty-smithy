@@ -175,6 +175,8 @@ pub struct Trait {
 /// A declaration whose full span is stored on the enclosing statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
+    /// Unresolved mixin IDs in `with` order.
+    pub mixins: Vec<SpannedText>,
     /// Documentation and traits preceding the shape keyword.
     pub annotations: Annotations,
     /// Local name without the namespace.

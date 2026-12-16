@@ -64,13 +64,15 @@ impl<'a> ShapeId<'a> {
     }
 
     pub(super) fn exists(&self, declarations: &Declarations<'_>) -> bool {
-        if let Some((_, shape)) = declarations.get(self.root) {
+        if let Some(declaration) = declarations.get(self.root) {
             return self.member.is_none_or(|name| {
-                shape
-                    .kind
-                    .members()
-                    .iter()
-                    .any(|member| member.name.value == name)
+                declaration.inherited.contains(name)
+                    || declaration
+                        .shape
+                        .kind
+                        .members()
+                        .iter()
+                        .any(|member| member.name.value == name)
             });
         }
         prelude::lookup(self.root).is_some_and(|shape| {

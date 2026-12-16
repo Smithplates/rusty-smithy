@@ -1,14 +1,12 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{
-    Document, EnumKind, Member, Node, NodeKind, ShapeKind, SpannedText, StatementKind, Target,
-    Trait,
+    Document, Member, Node, NodeKind, SpannedText, StatementKind, Target, Trait,
 };
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
-    shapes,
+    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
+    Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
 };
 
 #[derive(Default)]
@@ -99,10 +97,10 @@ impl Applications {
         };
         for annotation in traits.iter().chain(&shorthand) {
             let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
-            let kind = if let Some((_, shape)) = declarations.get(&id) {
+            let kind = if let Some(declaration) = declarations.get(&id) {
                 self.pending
                     .push((id.clone(), SourceRange::new(source, &annotation.id.span)));
-                shape.kind.keyword()
+                declaration.shape.kind.keyword()
             } else if let Some(shape) =
                 prelude::lookup(&id).filter(|shape| shape.is_public && shape.is_trait)
             {
@@ -233,51 +231,10 @@ impl Applications {
         Ok(())
     }
 
-    pub(super) fn resolve_enums<E>(
-        &mut self,
-        files: &[(&str, &Document)],
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
-        // Infer only after collecting `apply` statements from every file.
-        for &(source, document) in files {
-            let namespace = namespace(document);
-            for shape in shapes(document) {
-                let ShapeKind::Enum { kind, members, .. } = &shape.kind else {
-                    continue;
-                };
-                let mut values = EnumValues::new(*kind);
-                let root = format!("{namespace}#{}", shape.name.value);
-                for member in members {
-                    let name = &member.name;
-                    let id = format!("{root}${}", name.value);
-                    let traits = self.values.entry(id.clone()).or_default();
-                    let name_location = || SourceRange::new(source, &name.span);
-                    if *kind == EnumKind::String {
-                        let _ = traits.entry(ENUM_VALUE.into()).or_insert_with(|| {
-                            (Value::String(name.value.clone()), name_location())
-                        });
-                    }
-                    let application = traits.get(ENUM_VALUE);
-                    let location =
-                        || application.map_or_else(name_location, |(_, span)| span.clone());
-                    if let Err((kind, related)) =
-                        values.check(&id, application.map(|(value, _)| value), location())
-                    {
-                        emit(Diagnostic {
-                            kind,
-                            primary: location(),
-                            related: related.cloned(),
-                        })?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn finish<E>(
         self,
         defaults: &mut BTreeMap<String, SourceRange>,
+        enum_values: &mut BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<BTreeMap<String, Traits>, E> {
         for (id, primary) in self.pending {
@@ -300,6 +257,9 @@ impl Applications {
             .map(|(target, values)| {
                 if let Some((_, location)) = values.get(crate::defaults::ID) {
                     drop(defaults.insert(target.clone(), location.clone()));
+                }
+                if let Some((_, location)) = values.get(ENUM_VALUE) {
+                    drop(enum_values.insert(target.clone(), location.clone()));
                 }
                 (
                     target,

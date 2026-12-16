@@ -14,6 +14,7 @@ mod defaults;
 mod diagnostic;
 mod enums;
 mod metadata;
+mod mixins;
 mod operation;
 pub mod prelude;
 mod shape_id;
@@ -236,8 +237,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, imports and traits, member targets,
-/// aggregate constraints, defaults, then metadata. Each pass follows input and syntax order.
+/// Findings follow declaration indexing, imports, mixin dependencies, traits, member
+/// targets, mixin expansion, enum values, aggregate constraints, defaults, then metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -255,7 +256,13 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 }
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
-type Declarations<'a> = BTreeMap<String, (&'a str, &'a Shape)>;
+type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
+
+struct Declaration<'a> {
+    source: &'a str,
+    shape: &'a Shape,
+    inherited: std::collections::BTreeSet<&'a str>,
+}
 
 fn index_declarations<'a, E>(
     files: &[(&'a str, &'a Document)],
@@ -268,14 +275,18 @@ fn index_declarations<'a, E>(
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                    let _ = entry.insert((source, shape));
+                    let _ = entry.insert(Declaration {
+                        source,
+                        shape,
+                        inherited: std::collections::BTreeSet::new(),
+                    });
                     continue;
                 }
                 Entry::Occupied(entry) => {
-                    let &(first, original) = entry.get();
+                    let original = entry.get();
                     (
                         entry.key().clone(),
-                        Some(SourceRange::new(first, &original.name.span)),
+                        Some(SourceRange::new(original.source, &original.shape.name.span)),
                     )
                 }
                 Entry::Vacant(entry) => (entry.into_key(), None),
@@ -292,35 +303,75 @@ fn index_declarations<'a, E>(
 }
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
-    let declarations = index_declarations(files, emit)?;
+    let mut declarations = index_declarations(files, emit)?;
     let mut applications = traits::Applications::default();
     let mut bindings = Vec::with_capacity(files.len());
+    let mut mixins = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, &declarations, emit)?;
+        let scope = Scope::File {
+            namespace,
+            imports: &imports,
+        };
+        for shape in shapes(document).filter(|s| !s.mixins.is_empty()) {
+            let id = format!("{namespace}#{}", shape.name.value);
+            if declarations
+                .get(&id)
+                .is_some_and(|d| std::ptr::eq(d.shape, shape))
+            {
+                let parents = shape
+                    .mixins
+                    .iter()
+                    .map(|m| ShapeId::split(&m.value).resolve(scope, &declarations).0)
+                    .collect();
+                drop(mixins.insert(id, parents));
+            }
+        }
+        bindings.push(imports);
+    }
+    let order = mixins::index(&mixins, &mut declarations, emit)?;
+    for (&(source, document), imports) in files.iter().zip(&bindings) {
         applications.collect(
             source,
             document,
             Scope::File {
-                namespace,
-                imports: &imports,
+                namespace: namespace(document),
+                imports,
             },
             &declarations,
             emit,
         )?;
-        bindings.push(imports);
     }
-    applications.resolve_enums(files, emit)?;
     let mut defaults = BTreeMap::new();
+    let mut enum_values = BTreeMap::new();
     let mut resolver = target::Resolver {
         declarations: &declarations,
         model: Model {
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
-            traits: applications.finish(&mut defaults, emit)?,
+            traits: applications.finish(&mut defaults, &mut enum_values, emit)?,
         },
         ordered: Vec::new(),
     };
+    resolver.model.inherit_shape_traits(&order, &mixins);
+    resolve_shapes(files, bindings, &mut resolver, emit)?;
+    let mut model = resolver.model;
+    mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
+    model.check_enums(&resolver.ordered, &enum_values, emit)?;
+    model.check_aggregates(&resolver.ordered, emit)?;
+    model.check_defaults(&resolver.ordered, &defaults, emit)?;
+    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
+    Ok(model)
+}
+
+fn resolve_shapes<'a, E>(
+    files: &[(&'a str, &'a Document)],
+    bindings: Vec<BTreeMap<&'a str, &'a SpannedText>>,
+    resolver: &mut target::Resolver<'a, '_>,
+    emit: &mut Emit<'_, E>,
+) -> Result<(), E> {
+    let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
     for (&(source, document), imports) in files.iter().zip(bindings) {
         let namespace = namespace(document);
@@ -353,7 +404,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                     properties,
                     source,
                     scope,
-                    &declarations,
+                    declarations,
                     &resolver.model.traits,
                     &mut io_uses,
                     emit,
@@ -365,6 +416,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 ShapeKind::Map { .. } => ResolvedShape::Map(fields),
                 ShapeKind::Union { .. } => ResolvedShape::Union(fields),
             };
+            if let ResolvedShape::Operation(op) = &definition
+                && let Err(kind) = op.validate_mixin_io(&id, resolver.model.traits.get(&id))
+            {
+                emit(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, &shape.name.span),
+                    related: None,
+                })?;
+            }
             // Rejected prelude collisions have no declaration to validate.
             if !declarations.contains_key(&id) {
                 continue;
@@ -379,11 +439,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             }
         }
     }
-    let mut model = resolver.model;
-    model.check_aggregates(&resolver.ordered, emit)?;
-    model.check_defaults(&resolver.ordered, &defaults, emit)?;
-    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
-    Ok(model)
+    Ok(())
 }
 
 fn namespace(document: &Document) -> &str {

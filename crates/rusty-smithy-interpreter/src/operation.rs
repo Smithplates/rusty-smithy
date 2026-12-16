@@ -69,6 +69,7 @@ fn validate_target(
     let error = has("smithy.api#error");
     if is_structure
         && !has("smithy.api#trait")
+        && !has("smithy.api#mixin")
         && match property {
             "input" => !error && !has(OUTPUT),
             "output" => !error && !has(INPUT),
@@ -91,10 +92,11 @@ impl Model {
     /// Returns the first missing, ineligible or shared dedicated target.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
-        for shape in self.shapes.values() {
+        for (id, shape) in &self.shapes {
             let ResolvedShape::Operation(operation) = shape else {
                 continue;
             };
+            operation.validate_mixin_io(id, self.traits.get(id))?;
             let io = [("input", &operation.input), ("output", &operation.output)];
             for (property, target) in io
                 .into_iter()
@@ -122,6 +124,21 @@ impl Model {
     }
 }
 
+impl ResolvedOperation {
+    pub(super) fn validate_mixin_io(
+        &self,
+        id: &str,
+        traits: Option<&Traits>,
+    ) -> Result<(), DiagnosticKind> {
+        if (self.input != UNIT || self.output != UNIT)
+            && traits.is_some_and(|t| t.contains_key("smithy.api#mixin"))
+        {
+            return Err(DiagnosticKind::MixinIo(id.into()));
+        }
+        Ok(())
+    }
+}
+
 pub(super) type IoUses = BTreeMap<String, SourceRange>;
 
 pub(super) fn resolve<E>(
@@ -142,7 +159,7 @@ pub(super) fn resolve<E>(
             _ => ShapeId::split(&text.value).resolve(scope, declarations),
         };
         let definition = declarations.get(&id);
-        let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
+        let structure = definition.map(|d| matches!(d.shape.kind, ShapeKind::Structure { .. }));
         let values = traits.get(&id);
         let location = || SourceRange::new(source, &text.span);
         if let Err(kind) = validate_target(property, &id, structure, values) {
@@ -151,9 +168,7 @@ pub(super) fn resolve<E>(
                 primary: location(),
                 related: import
                     .map(|binding| SourceRange::new(source, &binding.span))
-                    .or_else(|| {
-                        definition.map(|(file, shape)| SourceRange::new(file, &shape.name.span))
-                    }),
+                    .or_else(|| definition.map(|d| SourceRange::new(d.source, &d.shape.name.span))),
             })?;
         } else if is_io(values) {
             if let Some(first) = used.get(&id) {

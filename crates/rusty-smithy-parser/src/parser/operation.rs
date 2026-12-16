@@ -78,8 +78,10 @@ impl Parser<'_> {
         }
         self.skip_whitespace(|_| {});
         let annotations = self.parse_annotations(|_| {})?;
+        let (mixins, _) = self.parse_mixins(key.end)?;
         let (kind, _) = self.parse_member_shape("structure")?;
         Ok(OperationIo::Inline(Box::new(Shape {
+            mixins,
             name: SpannedText { value, span: key },
             annotations,
             kind,

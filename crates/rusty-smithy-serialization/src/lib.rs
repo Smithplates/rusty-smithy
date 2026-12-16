@@ -81,6 +81,16 @@ fn validate_model(model: &Model) -> Result<(), String> {
                     member.target, member.name
                 ));
             }
+            if model
+                .traits
+                .get(&member.target)
+                .is_some_and(|traits| traits.contains_key("smithy.api#mixin"))
+            {
+                return Err(format!(
+                    "mixin {} cannot be a data target for {id}${}",
+                    member.target, member.name
+                ));
+            }
             if !model.shapes.contains_key(&member.target)
                 && !prelude::is_member_target(&member.target)
             {

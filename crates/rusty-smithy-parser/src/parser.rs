@@ -271,21 +271,53 @@ impl Parser<'_> {
             .map_or(keyword.start, |t| t.span.start);
         let _ = self.expect(Kind::Space, "expected space after shape type")?;
         let name_span = self.expect(Kind::Identifier, "expected shape name")?;
+        let (mixins, header_end) = self.parse_mixins(name_span.end)?;
         let (kind, end) = if let Some(scalar) = scalar {
-            (ShapeKind::Simple(scalar), name_span.end)
+            (ShapeKind::Simple(scalar), header_end)
         } else if &self.source[keyword.clone()] == "operation" {
             self.parse_operation(&self.source[name_span.clone()], document)?
         } else {
-            self.parse_member_shape(&self.source[keyword])?
+            let (kind, end) = self.parse_member_shape(&self.source[keyword])?;
+            if mixins.is_empty()
+                && matches!(&kind, ShapeKind::Enum { members, .. } if members.is_empty())
+            {
+                return Err(ParseError {
+                    span: end - 1..end,
+                    message: "expected enum member",
+                });
+            }
+            (kind, end)
         };
         Ok(Statement {
             span: start..end,
             kind: StatementKind::Shape(Shape {
+                mixins,
                 annotations,
                 name: self.name(name_span),
                 kind,
             }),
         })
+    }
+
+    fn parse_mixins(&mut self, end: usize) -> Result<(Vec<SpannedText>, usize), ParseError> {
+        self.skip_space();
+        let mut mixins = Vec::new();
+        if self.text() != "with" {
+            return Ok((mixins, end));
+        }
+        let _ = self.advance();
+        self.skip_whitespace(|_| {});
+        let _ = self.expect(Kind::LeftBracket, "expected [ after with")?;
+        self.skip_whitespace(|_| {});
+        loop {
+            let first = self.expect(Kind::Identifier, "expected mixin ID")?;
+            let span = self.parse_shape_id(first, IdContext::Target)?;
+            mixins.push(self.name(span));
+            self.skip_whitespace(|_| {});
+            if self.current.kind == Kind::RightBracket {
+                return Ok((mixins, self.advance().end));
+            }
+        }
     }
 
     fn parse_member_shape(&mut self, keyword: &str) -> Result<(ShapeKind, usize), ParseError> {
@@ -315,9 +347,6 @@ impl Parser<'_> {
                 });
             }
             members.push(self.parse_member(name, annotations, index, keyword)?);
-        }
-        if enumeration.is_some() && members.is_empty() {
-            return Err(self.error("expected enum member"));
         }
         let end = self.expect(Kind::RightBrace, "expected closing brace")?.end;
         if let Some(kind) = enumeration {
@@ -719,8 +748,6 @@ mod tests {
             "string S\n|use| b#T",
             "string S\n|namespace| b",
             "string S\n|$|version:\"2\"",
-            "string S |with| [M]",
-            "structure S |with| [M] {}",
             "structure S |for| R {}",
             "structure S||",
             "structure S { a: T||",

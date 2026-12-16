@@ -22,7 +22,9 @@ Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
 See the [Java comparison](crates/integration-tests/fixtures/enums).
-Inline collections, mixins, resource bindings and member-qualified
+`with` clauses preserve mixin order. Assembly expands inherited members and
+traits before aggregate and default validation. In 2.0, inline collections,
+resource bindings and member-qualified
 aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between

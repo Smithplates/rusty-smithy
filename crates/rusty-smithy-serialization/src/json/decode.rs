@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
+    MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -17,37 +17,58 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
         return Err(format!("unsupported Smithy version {version:?}"));
     }
 
-    let metadata = root.read_nodes("metadata")?;
-    let mut traits = BTreeMap::new();
-    let shapes = root
-        .object_or_empty("shapes")?
-        .0
-        .into_iter()
-        .map(|(id, raw)| {
-            let shape = read_shape(raw.get(), &id, &mut traits)
-                .map_err(|error| format!("shape {id:?}: {error}"))?;
-            Ok((id, shape))
-        })
-        .collect::<Result<_, String>>()?;
+    let mut model = Model {
+        shapes: BTreeMap::new(),
+        metadata: root.read_nodes("metadata")?,
+        traits: BTreeMap::new(),
+    };
+    let mut parents = BTreeMap::new();
+    for (id, raw) in root.object_or_empty("shapes")?.0 {
+        read_entry(raw.get(), &id, &mut model, &mut parents)
+            .map_err(|error| format!("shape {id:?}: {error}"))?;
+    }
+    model.expand_mixins(&parents).map_err(|e| e.to_string())?;
+    Ok(model)
+}
 
-    Ok(Model {
-        shapes,
-        metadata,
-        traits,
-    })
+fn read_entry(
+    json: &str,
+    id: &str,
+    model: &mut Model,
+    parents: &mut BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let shape: InputObject<'_> = parse(json)?;
+    let kind: String = shape.require("type")?;
+    let has_traits = shape.read_traits(id, &mut model.traits)?;
+    if kind == "apply" {
+        shape.check_fields(&["type", "traits"])?;
+        if !id.contains('$') || !has_traits {
+            return Err("apply requires a member ID and nonempty traits".into());
+        }
+        return Ok(());
+    }
+    if let Some(references) = shape.field::<Vec<InputObject<'_>>>("mixins")? {
+        let mut targets = Vec::with_capacity(references.len());
+        for reference in references {
+            reference.check_fields(&["target"])?;
+            targets.push(reference.require("target")?);
+        }
+        drop(parents.insert(id.to_owned(), targets));
+    }
+    let resolved = read_shape(shape, &kind, id, &mut model.traits)?;
+    drop(model.shapes.insert(id.to_owned(), resolved));
+    Ok(())
 }
 
 fn read_shape(
-    json: &str,
+    shape: InputObject<'_>,
+    kind: &str,
     id: &str,
     traits: &mut BTreeMap<String, Traits>,
 ) -> Result<ResolvedShape, String> {
-    let shape: InputObject<'_> = parse(json)?;
-    let kind: String = shape.require("type")?;
-    shape.read_traits(id, traits)?;
-    let fields = match kind.as_str() {
+    let fields = match kind {
         "operation" => {
-            shape.check_fields(&["type", "input", "output", "errors", "traits"])?;
+            shape.check_fields(&["type", "input", "output", "errors", "traits", "mixins"])?;
             let mut operation = ResolvedOperation::default();
             if let Some(input) = shape.field::<InputObject<'_>>("input")? {
                 operation.input = input.reference()?;
@@ -64,18 +85,18 @@ fn read_shape(
             return Ok(ResolvedShape::Operation(operation));
         }
         "structure" | "union" | "enum" | "intEnum" => {
-            shape.check_fields(&["type", "members", "traits"])?;
+            shape.check_fields(&["type", "members", "traits", "mixins"])?;
             shape.object_or_empty("members")?.0
         }
         "list" | "map" => {
             let mut fields = shape.0;
-            fields.retain(|(name, _)| !matches!(name.as_str(), "type" | "traits"));
+            fields.retain(|(name, _)| !matches!(name.as_str(), "type" | "traits" | "mixins"));
             fields
         }
         _ => {
-            let kind = SimpleType::from_keyword(&kind)
+            let kind = SimpleType::from_keyword(kind)
                 .ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
-            shape.check_fields(&["type", "traits"])?;
+            shape.check_fields(&["type", "traits", "mixins"])?;
             return Ok(ResolvedShape::Simple(kind));
         }
     };
@@ -85,17 +106,10 @@ fn read_shape(
             let member_id = format!("{id}${name}");
             let target = read_target(raw.get(), &member_id, traits)
                 .map_err(|error| format!("member {name:?}: {error}"))?;
-            if kind == "enum" {
-                let _ = traits
-                    .entry(member_id)
-                    .or_default()
-                    .entry(ENUM_VALUE.into())
-                    .or_insert_with(|| MetadataValue::String(name.clone()));
-            }
             Ok(ResolvedMember { name, target })
         })
         .collect::<Result<_, String>>()?;
-    Ok(match kind.as_str() {
+    Ok(match kind {
         "list" => ResolvedShape::List(members),
         "map" => ResolvedShape::Map(members),
         "union" => ResolvedShape::Union(members),
@@ -112,7 +126,7 @@ fn read_target(
 ) -> Result<String, String> {
     let member: InputObject<'_> = parse(json)?;
     member.check_fields(&["target", "traits"])?;
-    member.read_traits(id, traits)?;
+    let _ = member.read_traits(id, traits)?;
     member.require("target")
 }
 
@@ -171,12 +185,18 @@ impl<'a> InputObject<'a> {
         &self,
         target: &str,
         traits: &mut BTreeMap<String, Traits>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let values = self.read_nodes("traits")?;
-        if !values.is_empty() {
-            drop(traits.insert(target.to_owned(), values));
+        if values.is_empty() {
+            return Ok(false);
         }
-        Ok(())
+        let existing = traits.entry(target.to_owned()).or_default();
+        for (id, value) in values {
+            if existing.insert(id, value).is_some() {
+                return Err(format!("duplicate trait on {target}"));
+            }
+        }
+        Ok(true)
     }
 
     fn check_fields(&self, allowed: &[&str]) -> Result<(), String> {
