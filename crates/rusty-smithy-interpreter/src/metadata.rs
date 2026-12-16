@@ -33,7 +33,10 @@ pub(super) fn assemble_metadata<E>(
                 continue;
             };
             let mut valid = true;
-            let resolved = resolve_node(source, value, shapes, emit, &mut valid)?;
+            let resolved = resolve_node(source, value, shapes, &mut |diagnostic| {
+                valid = false;
+                emit(diagnostic)
+            })?;
             if !valid {
                 // An invalid value cannot establish a definition or cause a conflict.
                 continue;
@@ -72,7 +75,6 @@ fn resolve_node<E>(
     node: &Node,
     shapes: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
-    valid: &mut bool,
 ) -> Result<MetadataValue, E> {
     Ok(match &node.kind {
         NodeKind::String(value) => MetadataValue::String(value.clone()),
@@ -82,7 +84,6 @@ fn resolve_node<E>(
         NodeKind::ShapeId(value) => {
             let (id, _) = ShapeId::split(value).resolve(Scope::Metadata, shapes);
             if !ShapeId::split(&id).exists(shapes) {
-                *valid = false;
                 emit(Diagnostic {
                     kind: DiagnosticKind::UnknownMetadataTarget(id.clone()),
                     primary: SourceRange::new(source, &node.span),
@@ -94,7 +95,7 @@ fn resolve_node<E>(
         NodeKind::Array(values) => MetadataValue::Array(
             values
                 .iter()
-                .map(|value| resolve_node(source, value, shapes, emit, valid))
+                .map(|value| resolve_node(source, value, shapes, emit))
                 .collect::<Result<_, _>>()?,
         ),
         NodeKind::Object(entries) => MetadataValue::Object(
@@ -103,7 +104,7 @@ fn resolve_node<E>(
                 .map(|(key, value)| {
                     Ok((
                         key.value.clone(),
-                        resolve_node(source, value, shapes, emit, valid)?,
+                        resolve_node(source, value, shapes, emit)?,
                     ))
                 })
                 .collect::<Result<_, E>>()?,

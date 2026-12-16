@@ -2,16 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::{ShapeKind, SpannedText};
+use rusty_smithy_ast::ShapeKind;
 
-use crate::{Declarations, prelude};
+use crate::{Declarations, ImportBinding, prelude};
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
     Metadata,
     File {
         namespace: &'a str,
-        imports: &'a BTreeMap<&'a str, &'a SpannedText>,
+        imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
     },
 }
 
@@ -32,7 +32,7 @@ impl<'a> ShapeId<'a> {
         &self,
         scope: Scope<'s>,
         declarations: &Declarations<'_>,
-    ) -> (String, Option<&'s SpannedText>) {
+    ) -> (String, Option<&'s ImportBinding<'s>>) {
         let (mut id, binding) = self.resolve_root(scope, declarations);
         if let Some(member) = self.member {
             id.push('$');
@@ -45,13 +45,13 @@ impl<'a> ShapeId<'a> {
         &self,
         scope: Scope<'s>,
         declarations: &Declarations<'_>,
-    ) -> (String, Option<&'s SpannedText>) {
+    ) -> (String, Option<&'s ImportBinding<'s>>) {
         if self.root.contains('#') {
             return (self.root.to_owned(), None);
         }
         if let Scope::File { namespace, imports } = scope {
-            if let Some(&import) = imports.get(self.root) {
-                return (import.value.clone(), Some(import));
+            if let Some(import) = imports.get(self.root) {
+                return (import.target.value.clone(), Some(import));
             }
             let local = format!("{namespace}#{}", self.root);
             if declarations.contains_key(&local)

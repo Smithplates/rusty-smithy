@@ -42,8 +42,11 @@ It checks same-namespace private targets and Java's `PrivateAccess` and
 `Target` errors. Rust excludes private shapes from implicit prelude lookup
 outside `smithy.api`; Java resolves them before checking access.
 Java accepts `metadata ref = TraitDiffRule` and `metadata ref = http$missing`;
-Rust requires public roots and existing members. Unknown metadata IDs are
-errors rather than Java's `DANGER`.
+Rust requires public prelude roots and checks that referenced members exist.
+For `metadata ref = Missing`, both report `DANGER`: Rust emits
+`UnknownMetadataTarget` and returns `report.model = None` from
+`assemble_with_diagnostics`. Pinned Java emits `SyntacticShapeIdTarget` and
+marks the result broken, but `getResult()` still contains a partial model.
 
 Rust preserves primitive IDs and `Unit` as before. Java additionally checks
 matching defaults on primitive targets and restricts `Unit` targets by
