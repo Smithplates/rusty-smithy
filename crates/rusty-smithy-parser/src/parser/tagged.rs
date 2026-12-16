@@ -3,13 +3,14 @@ use chrono::{DateTime, Datelike};
 use rusty_smithy_ast::NodeKind;
 
 use super::{Kind, ParseError, Parser};
+use crate::lexer::StringTag;
 use crate::literal::raw_content;
 
 impl Parser<'_> {
     pub(super) fn parse_tagged_literal(&mut self) -> Result<NodeKind, ParseError> {
         let _ = self.advance();
         let name = self.expect(Kind::Identifier, "expected tag name after #")?;
-        let tag = &self.source[name.clone()];
+        let tag = StringTag::from_name(&self.source[name.clone()]);
         self.skip_space();
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));
@@ -19,17 +20,17 @@ impl Parser<'_> {
             .filter(|_| is_valid_raw_text(text))
             .ok_or_else(|| self.error("invalid raw string literal"))?;
         let value = match tag {
-            "re" => NodeKind::String(content.replace('\n', "")),
-            "b" => NodeKind::String(BASE64_STANDARD.encode(
+            Some(StringTag::Regex) => NodeKind::String(content.replace('\n', "")),
+            Some(StringTag::Binary) => NodeKind::String(BASE64_STANDARD.encode(
                 binary_bytes(&content).ok_or_else(|| self.error("invalid binary escape"))?,
             )),
-            "hex" => NodeKind::String(BASE64_STANDARD.encode(
+            Some(StringTag::Hex) => NodeKind::String(BASE64_STANDARD.encode(
                 hex_bytes(&content).ok_or_else(|| self.error("expected hexadecimal byte pairs"))?,
             )),
-            "timestamp" => NodeKind::Number(
+            Some(StringTag::Timestamp) => NodeKind::Number(
                 epoch_seconds(&content).ok_or_else(|| self.error("invalid RFC 3339 timestamp"))?,
             ),
-            _ => {
+            None => {
                 return Err(ParseError {
                     span: name,
                     message: "unknown string tag",
@@ -66,7 +67,7 @@ fn hex_bytes(content: &str) -> Option<Vec<u8>> {
         while let Some(high) = bytes.next() {
             match high {
                 b'#' => break,
-                b' ' | b'\t' => {}
+                b' ' | b'\t' | b',' => {}
                 _ => result.push(hex_pair(high, bytes.next()?)?),
             }
         }
@@ -108,6 +109,38 @@ fn binary_bytes(content: &str) -> Option<Vec<u8>> {
     Some(result)
 }
 
+// UTC insertion dates from IERS Bulletin C 72:
+// https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat
+const POSITIVE_LEAP_SECONDS: [(i32, u32, u32); 27] = [
+    (1972, 6, 30),
+    (1972, 12, 31),
+    (1973, 12, 31),
+    (1974, 12, 31),
+    (1975, 12, 31),
+    (1976, 12, 31),
+    (1977, 12, 31),
+    (1978, 12, 31),
+    (1979, 12, 31),
+    (1981, 6, 30),
+    (1982, 6, 30),
+    (1983, 6, 30),
+    (1985, 6, 30),
+    (1987, 12, 31),
+    (1989, 12, 31),
+    (1990, 12, 31),
+    (1992, 6, 30),
+    (1993, 6, 30),
+    (1994, 6, 30),
+    (1995, 12, 31),
+    (1997, 6, 30),
+    (1998, 12, 31),
+    (2005, 12, 31),
+    (2008, 12, 31),
+    (2012, 6, 30),
+    (2015, 6, 30),
+    (2016, 12, 31),
+];
+
 fn epoch_seconds(content: &str) -> Option<String> {
     if !content.is_ascii() || !matches!(content.as_bytes().get(10), Some(b'T' | b't')) {
         return None;
@@ -118,7 +151,7 @@ fn epoch_seconds(content: &str) -> Option<String> {
     // Chrono represents :60 as :59 plus an extra second. Fold it onto :59 like Java.
     if fraction >= 1000
         && (seconds.rem_euclid(86400) != 86399
-            || !matches!((instant.month(), instant.day()), (6, 30) | (12, 31)))
+            || !POSITIVE_LEAP_SECONDS.contains(&(instant.year(), instant.month(), instant.day())))
     {
         return None;
     }
@@ -139,13 +172,14 @@ fn epoch_seconds(content: &str) -> Option<String> {
 mod tests {
     use super::{Kind, ParseError, Parser};
     use crate::lexer::next_token;
+    use crate::parse_document;
     use rusty_smithy_ast::{Node, NodeKind, StatementKind, Version};
     use test_case::test_case;
 
     fn preview(source: &str) -> Parser<'_> {
         Parser {
             source,
-            current: next_token(source, 0),
+            current: next_token(source, 0, true),
             effective_version: Version::V2_0,
             dangling_documentation: Vec::new(),
             preview_2_1: true,
@@ -173,6 +207,55 @@ mod tests {
         Ok(value)
     }
 
+    #[test_case("true", r#"#re"x""#, r#""x""#, &["true#re", r#""x""#]; "true before regex")]
+    #[test_case("false", "#re \t\"x\"", r#""x""#, &["false#re", r#""x""#]; "false before spaced regex")]
+    #[test_case("null", r#"#re"x""#, r#""x""#, &["null#re", r#""x""#]; "null before regex")]
+    #[test_case("1e2", r#"#b"x""#, r#""eA==""#, &["1", "e2#b", r#""x""#]; "exponent before binary")]
+    fn lowers_adjacent_tag(first: &str, tagged: &str, ordinary: &str, legacy_spans: &[&str]) {
+        let source = format!("metadata x=[{first}{tagged}]");
+        let NodeKind::Array(actual) = preview_metadata(&source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let NodeKind::Array(expected) =
+            preview_metadata(&format!("metadata x=[{first} {ordinary}]"))
+                .unwrap()
+                .kind
+        else {
+            panic!("expected array");
+        };
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual[0].kind, expected[0].kind);
+        assert_eq!(actual[1].kind, expected[1].kind);
+        assert_eq!(&source[actual[0].span.clone()], first);
+        assert_eq!(&source[actual[1].span.clone()], tagged);
+
+        let document = parse_document(&source).unwrap();
+        let StatementKind::Metadata { value, .. } = &document.statements[0].kind else {
+            panic!("expected metadata");
+        };
+        let NodeKind::Array(legacy) = &value.kind else {
+            panic!("expected array");
+        };
+        let spans: Vec<_> = legacy
+            .iter()
+            .map(|node| &source[node.span.clone()])
+            .collect();
+        assert_eq!(spans, legacy_spans);
+    }
+
+    #[test_case("true#re$member"; "keyword namespace with qualified member")]
+    #[test_case("1e2#b"; "exponent-like namespace without quote")]
+    #[test_case(r#"true#regex"x""#; "tag name prefix in qualified ID")]
+    #[test_case(r#"true.ns#re"x""#; "dotted namespace before quoted value")]
+    fn preserves_qualified_ids(input: &str) {
+        let source = format!("metadata x=[{input}]");
+        let document = parse_document(&source).unwrap();
+        let StatementKind::Metadata { value, .. } = &document.statements[0].kind else {
+            panic!("expected metadata");
+        };
+        assert_eq!(preview_metadata(&source).unwrap(), *value);
+    }
+
     #[test_case(r#"#re"^\d+\"$""#, r#""^\\d+\\\"$""#; "raw regex retains escaped quote")]
     #[test_case("#re \t\"\"\" \r\n  ^\\d  \r\n  +$\r\n  \"\"\"", r#""^\\d+$""#; "regex block strips indentation and joins lines")]
     #[test_case("#re \"x\ny\\n\"", r#""xy\\n""#; "quoted regex only strips actual newlines")]
@@ -181,6 +264,7 @@ mod tests {
     #[test_case(r#"#b "\7\77\3770""#, r#""Bz//MA==""#; "octal lengths")]
     #[test_case("#b \"\"\"\r\n  é😀\r\n  \"\"\"", r#""w6nwn5iACg==""#; "binary block preserves utf8 and newline")]
     #[test_case(r#"#hex "89 50 4e 47 0d 0A 1a 0a # png""#, r#""iVBORw0KGgo=""#; "hex png")]
+    #[test_case(r#"#hex "ff,00""#, r#""/wA=""#; "comma between hex pairs")]
     #[test_case("#hex \"\"\"\n  81 # array\n  c1\tfb\n  \"\"\"", r#""gcH7""#; "hex block resumes after comment")]
     #[test_case("#hex \"# nothing\"", "\"\""; "empty hex")]
     #[test_case(r#"#timestamp "2024-01-01T05:30:00.123999+05:30""#, "1704067200.123"; "offset truncated to millis")]
@@ -188,6 +272,7 @@ mod tests {
     #[test_case(r#"#timestamp "1969-12-31T23:59:58.2009Z""#, "-1.800"; "negative epoch preserves scale")]
     #[test_case(r#"#timestamp "1969-12-31t19:00:00.0009-05:00""#, "0"; "negative offset truncates to epoch")]
     #[test_case(r#"#timestamp "2016-12-31T23:59:60Z""#, "1483228799"; "leap second")]
+    #[test_case(r#"#timestamp "2017-01-01T00:59:60.123456+01:00""#, "1483228799.123"; "leap second with UTC date change")]
     #[test_case(r#"#timestamp "2024-01-01T00:00:00.1234567891Z""#, "1704067200.123"; "unbounded fractional precision")]
     fn lowers_to_ordinary_value(tagged: &str, ordinary: &str) {
         let source = format!("metadata x=[{tagged} {ordinary}]");
@@ -212,6 +297,7 @@ mod tests {
     #[test_case(r#"#b "\q""#, r#""\q""#, "invalid binary escape"; "unknown escape")]
     #[test_case("#hex \"abc\"", "\"abc\"", "expected hexadecimal byte pairs"; "odd hex digits")]
     #[test_case("#hex \"a b\"", "\"a b\"", "expected hexadecimal byte pairs"; "split pair")]
+    #[test_case("#hex \"f,f\"", "\"f,f\"", "expected hexadecimal byte pairs"; "comma within hex pair")]
     #[test_case("#hex \"é\"", "\"é\"", "expected hexadecimal byte pairs"; "nonhex utf8")]
     #[test_case("{#re \"key\":0}", "#", "expected identifier or quoted key"; "object key")]
     fn rejects_invalid_tagged_nodes(input: &str, token: &str, message: &str) {
@@ -227,6 +313,7 @@ mod tests {
     #[test_case("2024-01-01T00:00:00+24:00"; "offset overflow")]
     #[test_case("2024-01-01 00:00:00Z"; "space separator")]
     #[test_case("2024-01-01T00:00:60Z"; "misplaced leap second")]
+    #[test_case("1970-06-30T23:59:60Z"; "nonexistent leap second")]
     #[test_case("2024-01-01T00:00:00Z\n"; "trailing newline")]
     fn rejects_malformed_timestamp(text: &str) {
         let source = format!("metadata x=#timestamp \"{text}\"");

@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{IdContext, Kind, ParseError, Parser, decode_string, next_token};
+use super::{IdContext, Kind, ParseError, Parser, decode_string};
+use crate::lexer::has_tagged_literal_prefix;
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
@@ -82,9 +83,9 @@ impl Parser<'_> {
 
     pub(super) fn parse_trait_value(&mut self) -> Result<Node, ParseError> {
         if matches!(self.current.kind, Kind::Identifier | Kind::Quoted) {
-            let mut next = next_token(self.source, self.current.span.end);
+            let mut next = self.token_at(self.current.span.end);
             while next.kind.is_whitespace() {
-                next = next_token(self.source, next.span.end);
+                next = self.token_at(next.span.end);
             }
             if next.kind == Kind::Colon {
                 return self.parse_object(1, Kind::RightParen);
@@ -129,13 +130,28 @@ impl Parser<'_> {
 
     fn parse_node_identifier(&mut self) -> Result<NodeKind, ParseError> {
         let first = self.advance();
-        let span = self.parse_shape_id(first, IdContext::RootOrMember)?;
-        Ok(match &self.source[span] {
-            "true" => NodeKind::Boolean(true),
-            "false" => NodeKind::Boolean(false),
-            "null" => NodeKind::Null,
-            id => NodeKind::ShapeId(id.to_owned()),
-        })
+        let keyword = match &self.source[first.clone()] {
+            "true" => Some(NodeKind::Boolean(true)),
+            "false" => Some(NodeKind::Boolean(false)),
+            "null" => Some(NodeKind::Null),
+            _ => None,
+        };
+        let end = first.end;
+        let span = if keyword.is_some()
+            && self.current.kind == Kind::Hash
+            && self.supports_2_1_syntax()
+            && has_tagged_literal_prefix(&self.source[end..])
+        {
+            first
+        } else {
+            self.parse_shape_id(first, IdContext::RootOrMember)?
+        };
+        if span.end == end
+            && let Some(keyword) = keyword
+        {
+            return Ok(keyword);
+        }
+        Ok(NodeKind::ShapeId(self.source[span].to_owned()))
     }
 }
 
