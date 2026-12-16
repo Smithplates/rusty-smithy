@@ -100,7 +100,14 @@ impl Parser<'_> {
     }
 
     fn is_tagged_string_prefix(&self) -> bool {
-        let tag = next_token(self.source, self.current.span.end);
+        let offset = self.current.span.end;
+        if !matches!(
+            self.source.as_bytes().get(offset),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
+        ) {
+            return false;
+        }
+        let tag = next_token(self.source, offset);
         tag.kind == Kind::Identifier
             && self.source[tag.span.end..]
                 .trim_start_matches([' ', '\t'])
