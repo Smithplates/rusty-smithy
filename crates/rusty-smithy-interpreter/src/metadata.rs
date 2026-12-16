@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
 
-use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, SourceRange, shape_id};
 
 /// A resolved node in metadata or a trait application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,11 +90,11 @@ pub(super) fn resolve_node<E>(
 ) -> Result<Option<MetadataValue>, E> {
     let mut valid = true;
     let value = lower_node(node, &mut |value, span| {
-        let (id, import) = ShapeId::split(value).resolve(scope, shapes);
-        if !ShapeId::split(&id).exists(shapes, |shape| match scope {
+        let (id, exists, import) = shape_id::resolve(value, scope, shapes, |shape| match scope {
             Scope::Metadata => shape.is_public,
-            Scope::File { namespace, .. } => shape.is_visible_from(namespace),
-        }) {
+            Scope::File { namespace, .. } => shape.root_kind_from(namespace).is_some(),
+        });
+        if !exists {
             valid = false;
             let kind = match scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
@@ -103,7 +103,7 @@ pub(super) fn resolve_node<E>(
             emit(Diagnostic {
                 kind,
                 primary: SourceRange::new(source, span),
-                related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
+                related: import.map(|target| SourceRange::new(source, &target.span)),
             })?;
         }
         Ok::<_, E>(id)

@@ -42,14 +42,7 @@ impl std::error::Error for ParseError {}
 /// Returns a located error for malformed or unsupported syntax, unsupported
 /// versions, duplicate names or more than 64 nested node containers.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
-    let mut parser = Parser {
-        source,
-        current: next_token(source, 0),
-        effective_version: Version::V2_0,
-        documentation: Vec::new(),
-        dangling_documentation: Vec::new(),
-        adjacent_documentation: None,
-    };
+    let mut parser = Parser::new(source);
     parser.skip_whitespace();
     let mut statements = parser
         .documentation
@@ -126,7 +119,18 @@ struct Parser<'a> {
     adjacent_documentation: Option<usize>,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            current: next_token(source, 0),
+            effective_version: Version::V2_0,
+            documentation: Vec::new(),
+            dangling_documentation: Vec::new(),
+            adjacent_documentation: None,
+        }
+    }
+
     fn supports_2_1_syntax(&self) -> bool {
         match self.effective_version {
             Version::V2_0 => false,
@@ -384,12 +388,12 @@ impl Parser<'_> {
     }
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
-        let value = self.parse_string("expected quoted version string")?;
-        self.effective_version = select_version(&value.value).map_err(|message| ParseError {
-            span: value.span.clone(),
-            message,
-        })?;
-        Ok(value)
+        let value = self.decode_current_string("expected quoted version string")?;
+        self.effective_version = select_version(&value).map_err(|message| self.error(message))?;
+        Ok(SpannedText {
+            value,
+            span: self.advance(),
+        })
     }
 }
 
@@ -413,7 +417,7 @@ fn select_version(value: &str) -> Result<Version, &'static str> {
 mod tests {
     use test_case::test_case;
 
-    use super::{StatementKind, Version, parse_document};
+    use super::{Parser, StatementKind, Version, parse_document};
 
     #[test_case("", None; "empty document")]
     #[test_case("\t, // café", None; "trivia only")]
@@ -437,6 +441,8 @@ mod tests {
 
     #[test_case("2", "expected quoted version string"; "unquoted value")]
     #[test_case("\"2", "expected quoted version string"; "unterminated string")]
+    #[test_case("[", "expected quoted version string"; "unterminated array")]
+    #[test_case(r#""2\q""#, "expected quoted version string"; "invalid escape")]
     #[test_case("\"2.\"", "malformed Smithy version"; "missing minor")]
     #[test_case("\"\"", "malformed Smithy version"; "empty string")]
     #[test_case("\"1.0\"", "unsupported Smithy version"; "unsupported major")]
@@ -444,10 +450,21 @@ mod tests {
     #[test_case("\"\"\"\n2.1\"\"\"", "unsupported Smithy version"; "unsupported text block version")]
     #[test_case("\"\"\"\n2.0\n\"\"\"", "malformed Smithy version"; "trailing newline in text block")]
     fn rejects_invalid_versions_at_the_value(value: &str, message: &str) {
-        let input = format!("$version: {value}");
+        let prefix = "$version: ";
+        let input = format!("{prefix}{value}");
         let error = parse_document(&input).unwrap_err();
         assert_eq!(error.message, message, "{input}");
-        assert_eq!(&input[error.span], value);
+        assert_eq!(error.span, prefix.len()..input.len(), "{input}");
+    }
+
+    #[test]
+    fn rejects_unsupported_version_without_lexing_the_next_token() {
+        let source = "$version: \"3\"\"unterminated";
+        let mut parser = Parser::new(source);
+        let error = parser.parse_controls(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.message, "unsupported Smithy version");
+        assert_eq!(error.span, 10..13);
+        assert_eq!(parser.current.span, error.span);
     }
 
     #[test_case("$\"\"\"\nversion\"\"\": \"2.0\"", "\"\"\"\nversion\"\"\""; "text block key")]

@@ -1,5 +1,7 @@
 //! Offline Smithy 2.0 prelude. See `prelude/README.md` for provenance.
 
+use super::RootKind;
+
 /// A root definition, including private schema dependencies.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape {
@@ -18,8 +20,15 @@ pub struct Shape {
 }
 
 impl Shape {
-    pub(super) fn is_visible_from(&self, namespace: &str) -> bool {
-        self.is_public || namespace == "smithy.api"
+    pub(super) fn root_kind_from(&self, namespace: &str) -> Option<RootKind> {
+        if !self.is_public && namespace != "smithy.api" {
+            return None;
+        }
+        Some(if self.is_trait {
+            RootKind::Trait
+        } else {
+            RootKind::Data
+        })
     }
 }
 
@@ -42,6 +51,20 @@ pub fn lookup(id: &str) -> Option<&'static Shape> {
     by_name(id.strip_prefix("smithy.api#")?)
 }
 
+/// Whether a declaration's absolute root ID conflicts with any prelude shape.
+///
+/// Declaration conflicts compare both namespace and name case-insensitively,
+/// including for private prelude shapes.
+#[must_use]
+pub fn is_reserved_declaration(id: &str) -> bool {
+    id.split_once('#').is_some_and(|(namespace, name)| {
+        namespace.eq_ignore_ascii_case("smithy.api")
+            && SHAPES
+                .iter()
+                .any(|shape| shape.name.eq_ignore_ascii_case(name))
+    })
+}
+
 pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
     let index = SHAPES
         .binary_search_by_key(&name, |shape| shape.name)
@@ -52,5 +75,8 @@ pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
 /// Whether a prelude root can be used as a data target from the given namespace.
 #[must_use]
 pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
-    lookup(id).is_some_and(|shape| shape.is_visible_from(namespace) && !shape.is_trait)
+    matches!(
+        lookup(id).and_then(|shape| shape.root_kind_from(namespace)),
+        Some(RootKind::Data)
+    )
 }
