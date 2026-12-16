@@ -37,8 +37,10 @@ fn matches_java_across_line_endings_and_adjacent_nodes() {
         let start = source.find("1\"two\"").unwrap();
         assert_eq!(items[0].span, start..start + 1);
         assert_eq!(items[1].span, start + 1..start + 6);
-        let block = &source[entries[1].1.span.clone()];
-        assert!(block.ends_with(&format!("{newline}      \"\"\"")));
+        let block =
+            format!("\"\"\"{newline}        first{newline}          second{newline}      \"\"\"");
+        let start = source.find(&block).unwrap();
+        assert_eq!(entries[1].1.span, start..start + block.len());
     }
 }
 
