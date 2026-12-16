@@ -7,12 +7,13 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace ns\n";
 
-#[test_case("structure S", ""; "named structure")]
-#[test_case("operation O {input := @sensitive", "}"; "annotated inline input")]
-#[test_case("operation O {output :=", "}"; "inline output")]
+#[test_case("structure S ", ""; "named structure")]
+#[test_case("operation O {input := @sensitive ", "}"; "annotated inline input")]
+#[test_case("operation O {output :=\t", "}"; "inline output with tab")]
+#[test_case("operation O {input := @sensitive()\n\t", "}"; "annotated inline input with indentation")]
 fn preserves_binding_and_elision(prefix: &str, suffix: &str) {
     let source =
-        format!("{HEADER}// café\r\n{prefix} for\tother#R {{ @required $id, $code }}{suffix}");
+        format!("{HEADER}// café\r\n{prefix}for\tother#R {{ @required $id, $code }}{suffix}");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements.last().unwrap().kind else {
         panic!()
@@ -52,6 +53,12 @@ fn preserves_binding_and_elision(prefix: &str, suffix: &str) {
 #[test_case("operation O for R {}", "for"; "operation binding")]
 #[test_case("structure S with [M] for R {}", "for"; "resource must precede mixins")]
 #[test_case("operation O {output := with [M] for R {}}", "for"; "inline binding order")]
+#[test_case("operation O {input :=for R {$id } }", "for"; "inline binding without space")]
+#[test_case("operation O {input := @sensitive()for R {$id } }", "for"; "inline binding without space after trait")]
+#[test_case("operation O {input := @sensitive()\nfor R {$id } }", "for"; "newline alone before inline binding")]
+#[test_case("operation O {input :=,for R {$id } }", "for"; "comma alone before inline binding")]
+#[test_case("structure S for R {x: String$id}", "$"; "dollar adjacent to explicit target")]
+#[test_case("structure S for R {@required$id}", "}"; "dollar adjacent to bare trait")]
 fn rejects_invalid_syntax(body: &str, token: &str) {
     let source = format!("{HEADER}{body}");
     let error = parse_document(&source).unwrap_err();
@@ -61,6 +68,8 @@ fn rejects_invalid_syntax(body: &str, token: &str) {
 
 #[test_case("structure S", "$id other: Integer", "id: Key other: Integer"; "subset and order")]
 #[test_case("structure S", "id: Integer", "id: Integer"; "explicit target wins")]
+#[test_case("structure S", "x: String $id", "x: String id: Key"; "dollar separated from explicit target")]
+#[test_case("structure S", "@required()$id", "@required id: Key"; "dollar adjacent to parenthesized trait")]
 #[test_case("list S", "$member", "member: Key"; "list member")]
 #[test_case("map S", "$key value: String", "key: Key value: String"; "map key")]
 #[test_case("union S", "$id", "id: Key"; "union variant")]
@@ -215,6 +224,64 @@ fn conflicting_sources_point_to_elision(header: &str, parent: &str) {
         &source[finding.related.as_ref().unwrap().span.clone()],
         parent
     );
+}
+
+#[test_case("structure S for R with [A] {$id}", None; "unresolved resource target")]
+#[test_case("structure S with [U A] {$id}", None; "unresolved first parent")]
+#[test_case("structure S with [A U] {$id}", None; "unresolved later parent")]
+#[test_case("structure S with [U A A2] {$id}", None; "resolved parents agree")]
+#[test_case("structure S with [U A B] {$id}", Some(("smithy.api#Integer", "B")); "resolved parents conflict")]
+#[test_case("structure S for V with [U A] {$id}", Some(("ns#Key", "A")); "resolved parent conflicts with resource")]
+#[test_case("@mixin structure L with [U] {id: String}\nstructure S with [L B] {$id}", Some(("smithy.api#Integer", "B")); "local resolved target inherited through failed parent")]
+fn compares_only_resolved_targets(body: &str, conflict: Option<(&str, &str)>) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: Unknown}}}}
+resource V {{identifiers: {{id: Key}}}}
+string Key
+@mixin structure U {{id: Unknown}}
+@mixin structure A {{id: String}}
+@mixin structure A2 {{id: String}}
+@mixin structure B {{id: Integer}}
+{body}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    assert!(report.diagnostics.iter().any(|d| matches!(
+        &d.kind, Kind::UnknownTarget(target) if target == "ns#Unknown"
+    )));
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, Kind::MixinConflict(_))),
+        "{report:?}"
+    );
+    let conflicts: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, Kind::ConflictingElision { .. }))
+        .collect();
+    if let Some((target, parent)) = conflict {
+        let [finding] = conflicts.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            finding.kind,
+            Kind::ConflictingElision {
+                member: "id".into(),
+                first: "smithy.api#String".into(),
+                second: target.into(),
+            }
+        );
+        assert_eq!(&source[finding.primary.span.clone()], "$id");
+        assert_eq!(
+            &source[finding.related.as_ref().unwrap().span.clone()],
+            parent
+        );
+    } else {
+        assert!(conflicts.is_empty(), "{report:?}");
+    }
 }
 
 #[test_case("with [M]"; "single mixin")]

@@ -151,6 +151,11 @@ fn inherit_traits(into: &mut Traits, from: &Traits) {
     }
 }
 
+// Failed IDL resolution keeps an empty target to preserve member positions.
+fn has_target_conflict(first: &str, second: &str) -> bool {
+    !first.is_empty() && !second.is_empty() && first != second
+}
+
 impl Model {
     /// Whether the definition is restricted to use as a mixin.
     #[must_use]
@@ -234,8 +239,12 @@ impl Model {
                 service.overlay(base);
             }
             for field in base.members() {
-                if let Some(&(slot, _)) = slots.get(field.name.as_str()) {
-                    if fields[slot].target != field.target {
+                if let Some((slot, first_parent)) = slots.get_mut(field.name.as_str()) {
+                    let slot = *slot;
+                    if fields[slot].target.is_empty() && !field.target.is_empty() {
+                        fields[slot].target.clone_from(&field.target);
+                        *first_parent = position;
+                    } else if has_target_conflict(&fields[slot].target, &field.target) {
                         return Err((position, conflict(&fields[slot], field)));
                     }
                 } else {
@@ -262,8 +271,11 @@ impl Model {
         }
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
-                if fields[slot].target != field.target {
+                if has_target_conflict(&fields[slot].target, &field.target) {
                     return Err((position, conflict(&fields[slot], field)));
+                }
+                if fields[slot].target.is_empty() {
+                    fields[slot].target.clone_from(&field.target);
                 }
             } else {
                 fields.push(field.clone());
