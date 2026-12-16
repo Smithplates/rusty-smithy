@@ -52,7 +52,20 @@ pub trait ModelVisitor<'model> {
     /// # Errors
     /// Returns the visitor's error when it cannot process the shape.
     fn visit_simple(&mut self, id: &'model str, kind: SimpleType) -> Result<(), Self::Error>;
+    /// Visit one structure with members in declaration order.
+    ///
+    /// # Errors
+    /// Returns the visitor's error when it cannot process the structure.
+    fn visit_structure(
+        &mut self,
+        _id: &'model str,
+        _members: &'model [ResolvedMember],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Visit an aggregate with its members and their effective traits in declaration order.
+    /// By default, forwards structures to [`Self::visit_structure`] and skips other kinds.
     ///
     /// # Errors
     /// Returns the visitor's error when it cannot process the aggregate.
@@ -61,7 +74,12 @@ pub trait ModelVisitor<'model> {
         id: &'model str,
         keyword: &'static str,
         members: MemberIter<'model>,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), Self::Error> {
+        if keyword == "structure" {
+            self.visit_structure(id, members.members.as_slice())?;
+        }
+        Ok(())
+    }
 }
 
 /// Borrowed members paired with their effective applications, without cloning trait values.
@@ -109,15 +127,26 @@ impl Model {
             if let ResolvedShape::Simple(kind) = shape {
                 visitor.visit_simple(id, *kind)?;
             } else {
-                let members = MemberIter {
+                visitor.visit_aggregate(
                     id,
-                    members: shape.members().iter(),
-                    traits: &self.traits,
-                };
-                visitor.visit_aggregate(id, shape.keyword(), members)?;
+                    shape.keyword(),
+                    self.members_with_traits(id, shape),
+                )?;
             }
         }
         Ok(())
+    }
+
+    fn members_with_traits<'model>(
+        &'model self,
+        id: &'model str,
+        shape: &'model ResolvedShape,
+    ) -> MemberIter<'model> {
+        MemberIter {
+            id,
+            members: shape.members().iter(),
+            traits: &self.traits,
+        }
     }
 }
 

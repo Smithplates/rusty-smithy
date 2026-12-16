@@ -18,8 +18,8 @@ The parser retains shape and member annotations, leading documentation and
 single or block `apply` statements. Assembly merges them into `Model::traits`,
 keyed by absolute shape or member ID, then by trait ID. Unattached
 documentation groups produce warnings.
-Inline operations and collections, mixins, defaults and member-qualified
-aggregate targets are unsupported. Statements, imports and aggregate
+Inline operations and collections, mixins, default assignment syntax and
+member-qualified aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
 statements; the final line break is optional.
@@ -74,9 +74,10 @@ The model contains user declarations with absolute member targets. Errors
 identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
 
 Lists require `member`; maps require `key` targeting a string and `value`.
-Unions require at least one alternative and may target `smithy.api#Unit`.
-Collection recursion must pass through a structure or union. A recursive
-union needs a terminating alternative. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
+Unions require at least one alternative, reject case-only member name collisions,
+and may target `smithy.api#Unit`. Collection recursion must pass through a
+structure or union. A union needs a terminating alternative; a structure needs
+all of its required targets to terminate. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
 
 ### Collect diagnostics
 
