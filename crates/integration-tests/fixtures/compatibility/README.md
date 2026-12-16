@@ -17,3 +17,22 @@ JSON retains generated IDs. Compare independently assembled inline targets
 by structure, not generated suffix. Java flattens dots to underscores in
 namespace tokens and rejects collisions. Rust escapes dots and underscores
 separately, so `a.b#Name` and `a_b#Name` remain distinct.
+
+## File version selection
+
+`../assembly/check.sh` also runs the twelve named
+[version probes](../../tests/integration/versions.rs). Each uses CRLF after
+a Unicode comment. For each feature, compare the Rust byte range with the
+Java diagnostic location or check the Java JSON projection.
+
+| Header | Pinned Java | Public Rust parser |
+| --- | --- | --- |
+| omitted | rejects each feature | selects 2.0; rejects each feature |
+| `2.0` | rejects each feature | rejects each feature |
+| `2.1` | accepts all three | rejects the version value |
+| `2` | accepts all three | selects 2.0; rejects each feature |
+
+The probes check tagged bytes (`61` → `YQ==`), the synthetic list's
+resolved element target, and the effective `smithy.protocols#idx` value.
+Only the index probe loads the external protocol definitions. The last
+two rows track the outstanding [version gate](https://github.com/Jacoby6000/rusty-smithy/issues/39).

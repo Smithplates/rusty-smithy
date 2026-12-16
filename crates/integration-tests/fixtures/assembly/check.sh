@@ -44,4 +44,5 @@ diff -u traits/model.json "$work/traits/model.json"
 diff -ru expected "$work/expected"
 diff -ru rejected "$work/rejected"
 export SMITHY_ROUNDTRIP_DIR="$work"
+cargo test --locked -p integration-tests --test integration versions:: -- --ignored --test-threads=2
 cargo test --locked -p integration-tests --test integration assembly::live_interchange -- --ignored --exact

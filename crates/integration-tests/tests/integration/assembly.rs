@@ -338,7 +338,7 @@ fn matches_java_conflict_and_detects_location_changes() {
     assert_ne!(conflict(&format!("\n{source}")), DIAGNOSTIC);
 }
 
-fn java(directory: &Path, inputs: &[(String, String)]) -> PathBuf {
+pub(super) fn java(directory: &Path, inputs: &[(String, String)]) -> PathBuf {
     fs::create_dir(directory).unwrap();
     let mut command = Command::new("java");
     let _ = command.arg("Interchange").arg(directory.join("out"));
