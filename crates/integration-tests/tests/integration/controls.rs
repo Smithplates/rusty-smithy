@@ -152,6 +152,20 @@ fn rejects_unsupported_versions_after_other_controls(version: &str) {
     assert_eq!(&source[error.span], format!("\"{version}\""));
 }
 
+#[test_case("["; "unterminated array")]
+#[test_case(r#""2\q""#; "invalid escape")]
+fn rejects_invalid_version_string_at_the_value(value: &str) {
+    let prefix = "$version: ";
+    let error = parse_document(&format!("{prefix}{value}")).unwrap_err();
+    assert_eq!(
+        (error.message, error.span),
+        (
+            "expected quoted version string",
+            prefix.len()..prefix.len() + value.len()
+        )
+    );
+}
+
 #[test_case("1. name: String", "member indexes require Smithy 2.1"; "member index")]
 #[test_case("names: [String]", "inline collections require Smithy 2.1"; "inline list")]
 #[test_case("names: {String: String}", "inline collections require Smithy 2.1"; "inline map")]

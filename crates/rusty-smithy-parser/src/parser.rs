@@ -5,7 +5,7 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Member, Node, NodeKind, Shape, ShapeKind, SimpleType, SpannedText, Statement,
+    Document, Member, NodeKind, Shape, ShapeKind, SimpleType, SpannedText, Statement,
     StatementKind, Target, Version,
 };
 
@@ -306,44 +306,36 @@ impl Parser<'_> {
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
-            if key.value == "version" && self.current.kind == Kind::Invalid {
-                return Err(self.error("expected quoted version string"));
-            }
-            let value = self.parse_node(0)?;
-            let span = start..value.span.end;
-            let kind = match key.value.as_str() {
-                "version" => StatementKind::Version(self.apply_version(value)?),
-                "operationInputSuffix" | "operationOutputSuffix"
-                    if !matches!(value.kind, NodeKind::String(_)) =>
+            let kind = if key.value == "version" {
+                StatementKind::Version(self.parse_version()?)
+            } else {
+                let value = self.parse_node(0)?;
+                if matches!(
+                    key.value.as_str(),
+                    "operationInputSuffix" | "operationOutputSuffix"
+                ) && !matches!(value.kind, NodeKind::String(_))
                 {
                     return Err(ParseError {
                         span: value.span,
                         message: "expected string for operation suffix",
                     });
                 }
-                _ => StatementKind::Control { key, value },
+                StatementKind::Control { key, value }
             };
+            let span = start..self.current.span.start;
             statements.push(Statement { span, kind });
             self.finish_statement(statements)?;
         }
         Ok(())
     }
 
-    fn apply_version(&mut self, value: Node) -> Result<SpannedText, ParseError> {
-        let NodeKind::String(text) = value.kind else {
-            return Err(ParseError {
-                span: value.span,
-                message: "expected quoted version string",
-            });
-        };
-        self.effective_version = select_version(&text).map_err(|message| ParseError {
+    fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
+        let value = self.parse_string("expected quoted version string")?;
+        self.effective_version = select_version(&value.value).map_err(|message| ParseError {
             span: value.span.clone(),
             message,
         })?;
-        Ok(SpannedText {
-            value: text,
-            span: value.span,
-        })
+        Ok(value)
     }
 
     fn quoted_text(&self) -> Option<String> {
