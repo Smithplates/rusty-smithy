@@ -301,13 +301,7 @@ impl Parser<'_> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.parse_key()?;
-            if !keys.insert(key.value.clone()) {
-                return Err(ParseError {
-                    span: key.span,
-                    message: "duplicate control key",
-                });
-            }
+            let key = self.parse_unique_key(&mut keys, "duplicate control key")?;
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();

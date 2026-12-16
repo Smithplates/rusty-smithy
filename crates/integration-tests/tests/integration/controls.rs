@@ -125,6 +125,15 @@ fn rejects_duplicate_decoded_key(body: &str, duplicate: &str) {
     assert_eq!(&source[error.span], duplicate);
 }
 
+#[test]
+fn rejects_duplicate_decoded_object_key_at_the_second_key() {
+    let prefix = "$x: { x: true ";
+    let duplicate = r#""\u0078""#;
+    let error = parse_document(&format!("{prefix}{duplicate}: 1 }}")).unwrap_err();
+    assert_eq!(error.message, "duplicate object key");
+    assert_eq!(error.span, prefix.len()..prefix.len() + duplicate.len());
+}
+
 #[test_case("metadata a = 1"; "after metadata")]
 #[test_case("namespace demo"; "after namespace")]
 #[test_case("namespace demo\nstring Name"; "after shape")]
@@ -163,7 +172,12 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
 #[test_case("#", "expected node value"; "bare hash")]
 #[test_case("# hex \"01\"", "expected node value"; "separated tag identifier")]
 #[test_case("#1 \"01\"", "expected node value"; "adjacent number")]
-#[test_case("#hex \"01\"", "tagged string literals require Smithy 2.1"; "adjacent tag identifier")]
+#[test_case("#hex", "expected node value"; "missing opening quote")]
+#[test_case("#hex true", "expected node value"; "unquoted payload")]
+#[test_case("#hex\n\"01\"", "expected node value"; "newline before opening quote")]
+#[test_case("#hex\"01\"", "tagged string literals require Smithy 2.1"; "adjacent opening quote")]
+#[test_case("#hex \"01\"", "tagged string literals require Smithy 2.1"; "space before opening quote")]
+#[test_case("#hex\t\"", "tagged string literals require Smithy 2.1"; "tab before unterminated quote")]
 fn distinguishes_tagged_string_prefixes(value: &str, message: &str) {
     let prefix = "$version: \"2.0\"\nmetadata a = ";
     let error = parse_document(&format!("{prefix}{value}")).unwrap_err();

@@ -20,7 +20,7 @@ impl Parser<'_> {
         })
     }
 
-    pub(super) fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
+    fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
         const EXPECTED_KEY: &str = "expected identifier or quoted key";
         match self.current.kind {
             Kind::Identifier => {
@@ -30,6 +30,21 @@ impl Parser<'_> {
             Kind::Quoted => self.parse_string(EXPECTED_KEY),
             _ => Err(self.error(EXPECTED_KEY)),
         }
+    }
+
+    pub(super) fn parse_unique_key(
+        &mut self,
+        keys: &mut HashSet<String>,
+        duplicate_message: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        let key = self.parse_key()?;
+        if !keys.insert(key.value.clone()) {
+            return Err(ParseError {
+                span: key.span,
+                message: duplicate_message,
+            });
+        }
+        Ok(key)
     }
 
     pub(super) fn parse_string(
@@ -73,10 +88,7 @@ impl Parser<'_> {
                 NodeKind::Number(value)
             }
             Kind::Identifier => self.parse_node_identifier()?,
-            Kind::Hash
-                if !self.supports_2_1_syntax()
-                    && next_token(self.source, self.current.span.end).kind == Kind::Identifier =>
-            {
+            Kind::Hash if !self.supports_2_1_syntax() && self.is_tagged_string_prefix() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
             _ => return Err(self.error("expected node value")),
@@ -87,19 +99,21 @@ impl Parser<'_> {
         })
     }
 
+    fn is_tagged_string_prefix(&self) -> bool {
+        let tag = next_token(self.source, self.current.span.end);
+        tag.kind == Kind::Identifier
+            && self.source[tag.span.end..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with('"')
+    }
+
     fn parse_object(&mut self, depth: usize) -> Result<NodeKind, ParseError> {
         let _ = self.advance();
         let mut entries = Vec::new();
         let mut keys = HashSet::new();
         self.skip_whitespace(|_| {});
         while self.current.kind != Kind::RightBrace {
-            let key = self.parse_key()?;
-            if !keys.insert(key.value.clone()) {
-                return Err(ParseError {
-                    span: key.span,
-                    message: "duplicate object key",
-                });
-            }
+            let key = self.parse_unique_key(&mut keys, "duplicate object key")?;
             self.skip_whitespace(|_| {});
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace(|_| {});
