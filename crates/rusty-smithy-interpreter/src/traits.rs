@@ -39,7 +39,8 @@ fn index_trait(index: &SpannedText) -> Trait {
 pub(super) struct Locations {
     pub defaults: BTreeMap<String, SourceRange>,
     pub enum_values: BTreeMap<String, SourceRange>,
-    pub indexes: BTreeMap<String, SourceRange>,
+    pub idx: BTreeMap<String, SourceRange>,
+    pub indexed: BTreeMap<String, SourceRange>,
 }
 
 impl Applications {
@@ -265,7 +266,8 @@ impl Applications {
                     let table = match id.as_str() {
                         crate::defaults::ID => &mut locations.defaults,
                         ENUM_VALUE => &mut locations.enum_values,
-                        crate::indexes::IDX | crate::indexes::INDEXED => &mut locations.indexes,
+                        crate::indexes::IDX => &mut locations.idx,
+                        crate::indexes::INDEXED => &mut locations.indexed,
                         _ => continue,
                     };
                     drop(table.insert(target.clone(), location.clone()));

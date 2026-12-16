@@ -192,6 +192,68 @@ fn rejects_indexed_outside_service() {
 }
 
 #[test]
+fn rejects_numeric_indexed_in_idl_before_checking_closure() {
+    let source = include_str!("../../fixtures/protocol-index/service.smithy")
+        .replace("@indexed", "@indexed(7)");
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::InvalidIndexedValue("example#Catalog".into())
+    );
+    assert_eq!(error.primary.source, "doc");
+    assert_eq!(&source[error.primary.span.clone()], "@indexed(7)");
+}
+
+#[test]
+fn rejects_numeric_indexed_in_json() {
+    let json = r#"{
+        "smithy": "2.0",
+        "shapes": {
+            "smithy.protocols#indexed": {
+                "type": "structure",
+                "traits": {"smithy.api#trait": {"selector": "service"}}
+            },
+            "example#Api": {
+                "type": "service",
+                "version": "1",
+                "traits": {"smithy.protocols#indexed": 7}
+            }
+        }
+    }"#;
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(json).unwrap_err(),
+        "indexed on example#Api must be an object"
+    );
+}
+
+#[test]
+fn locates_overlapping_index_traits_independently() {
+    let source = "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\nuse smithy.protocols#indexed\nstructure S { @idx(0) @indexed name: String }";
+    let doc = parse_document(source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let [selector, range] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        selector.kind,
+        DiagnosticKind::IndexedTarget("example#S$name".into())
+    );
+    assert_eq!(&source[selector.primary.span.clone()], "@indexed");
+    assert_eq!(
+        range.kind,
+        DiagnosticKind::IndexRange("example#S$name".into())
+    );
+    assert_eq!(&source[range.primary.span.clone()], "@idx(0)");
+}
+
+#[test]
 fn shorthand_requires_external_protocol_definition() {
     let doc = indexed(SHORT, "1");
     let report = assemble_with_diagnostics(&[("short", &doc)]);

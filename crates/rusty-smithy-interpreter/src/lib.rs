@@ -378,7 +378,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut model = resolver.model;
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
     model.check_enums(&resolver.ordered, &locations.enum_values, emit)?;
-    model.check_indexes(&declarations, &locations.indexes, emit)?;
+    model.check_indexes(&declarations, &locations, emit)?;
     model.check_aggregates(&resolver.ordered, emit)?;
     model.check_defaults(&resolver.ordered, &locations.defaults, emit)?;
     entities.check(&model, &declarations, emit)?;

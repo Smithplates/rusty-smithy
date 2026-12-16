@@ -166,6 +166,8 @@ pub enum DiagnosticKind {
     IndexTarget(String),
     /// Only services can require indexes across their closure.
     IndexedTarget(String),
+    /// The indexed trait requires an object value.
+    InvalidIndexedValue(String),
     /// Wire indexes must fit a positive unsigned 16-bit integer.
     IndexRange(String),
     /// An indexable member has no wire index.
@@ -265,6 +267,7 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::IndexTarget(id) => write!(f, "idx cannot target {id}"),
             Self::IndexedTarget(id) => write!(f, "indexed cannot target {id}"),
+            Self::InvalidIndexedValue(id) => write!(f, "indexed on {id} must be an object"),
             Self::IndexRange(id) => {
                 write!(f, "idx on {id} must be an integer from 1 through 65535")
             }
