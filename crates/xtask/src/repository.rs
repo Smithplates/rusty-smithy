@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
@@ -28,14 +28,18 @@ impl fmt::Display for Entry {
     }
 }
 
-fn git(args: &[&str]) -> Result<String> {
+fn git_bytes(args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git").args(args).output()?;
     ensure!(
         output.status.success(),
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).context("expected UTF-8 Git output")
+    Ok(output.stdout)
+}
+
+fn git(args: &[&str]) -> Result<String> {
+    String::from_utf8(git_bytes(args)?).context("expected UTF-8 Git output")
 }
 
 pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
@@ -74,8 +78,13 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
     paths.extend(tracked.split_terminator('\0'));
     let mut entries = Vec::new();
     for path in paths {
-        if Path::new(path).is_symlink() || !Path::new(path).try_exists()? {
-            continue;
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                continue;
+            }
+            Err(err) => return Err(err).with_context(|| format!("checking {path}")),
         }
         let source = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
         let functions =
@@ -84,7 +93,7 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
         let ranges = if let Some(rev) = &ancestor
             && modified.contains(path)
         {
-            let diff = git(&[
+            let diff = git_bytes(&[
                 "--literal-pathspecs",
                 "diff",
                 "--text",
@@ -97,7 +106,8 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
                 "--",
                 path,
             ])?;
-            changed_ranges(&diff)?
+            // The patch can include non-UTF-8 historical content; hunk ranges are ASCII.
+            changed_ranges(&String::from_utf8_lossy(&diff))?
         } else {
             Vec::new()
         };
