@@ -3,8 +3,8 @@
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
 in early development. `rusty_smithy_parser::parse_document` parses controls,
 `metadata`, `namespace`, `use`, all 13 simple shape types, `enum`, `intEnum`,
-services, resources, operations, structures, lists, maps and unions with explicit
-member targets into an owned, unresolved AST. See the [design](DESIGN.md),
+services, resources, operations, structures, lists, maps and unions into an
+owned, unresolved AST. See the [design](DESIGN.md),
 [2.1 delivery plan](PLAN.md)
 and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
 
@@ -29,8 +29,8 @@ from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
 See the [Java comparison](crates/integration-tests/fixtures/enums).
 `with` clauses preserve mixin order. Assembly expands inherited members,
-traits and service relationships before validation. In 2.0, inline collections,
-structure `for` bindings and member-qualified
+traits and service relationships before validation. In 2.0, inline collections
+and member-qualified
 aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
@@ -110,6 +110,13 @@ with `@error`. IDL output uses named structures and explicit I/O. See the
 [Java comparison](crates/integration-tests/fixtures/operations).
 
 ### Services and resources
+
+Aggregates and inline operation I/O can bind a resource with `for Item`.
+Each `$id` takes the target of a resource identifier, property or inherited
+member with the same case-sensitive name. All candidates must agree.
+Explicit targets are independent of the resource. `Shape::resource`
+retains the clause and ID spans; `Target::Elided` covers `$` and the name.
+Both serializers write explicit targets. See the [Java comparison](crates/integration-tests/fixtures/bindings).
 
 `ShapeKind::Service` and `ShapeKind::Resource` retain ordered, typed
 properties and reference spans. Assembly resolves direct bindings, shared

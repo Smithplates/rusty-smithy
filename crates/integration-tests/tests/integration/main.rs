@@ -1,6 +1,7 @@
 //! Cross-crate tests for Smithy parsing and assembly.
 
 mod assembly;
+mod bindings;
 mod controls;
 mod diagnostics;
 mod entities;

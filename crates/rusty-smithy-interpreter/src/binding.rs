@@ -1,0 +1,100 @@
+use std::ops::Range;
+
+use rusty_smithy_ast::Shape;
+
+use crate::{
+    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedShape, Scope, ShapeId,
+    SourceRange,
+};
+
+pub(super) enum Binding<'a> {
+    Unbound,
+    Invalid,
+    Resource(String, &'a Range<usize>),
+}
+
+impl<'a> Binding<'a> {
+    pub(super) fn resolve<E>(
+        shape: &'a Shape,
+        source: &str,
+        scope: Scope<'_>,
+        declarations: &Declarations<'_>,
+        model: &Model,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<Self, E> {
+        let Some(binding) = &shape.resource else {
+            return Ok(Self::Unbound);
+        };
+        let text = &binding.target;
+        let (target, import) = ShapeId::split(&text.value).resolve(scope, declarations);
+        let definition = declarations.get(&target);
+        let kind = if model.is_mixin(&target) {
+            Kind::MixinTarget(target)
+        } else if matches!(model.shapes.get(&target), Some(ResolvedShape::Resource(_))) {
+            let private = model
+                .traits
+                .get(&target)
+                .is_some_and(|t| t.contains_key("smithy.api#private"));
+            if !private
+                || matches!(scope, Scope::File { namespace, .. } if target.split_once('#').is_some_and(|(ns, _)| ns == namespace))
+            {
+                return Ok(Self::Resource(target, &text.span));
+            }
+            Kind::PrivateResource(target)
+        } else if ShapeId::split(&target).exists(declarations) {
+            Kind::InvalidRelationship {
+                property: "for",
+                target,
+            }
+        } else {
+            Kind::UnknownTarget(target)
+        };
+        emit(Diagnostic {
+            kind,
+            primary: SourceRange::new(source, &text.span),
+            related: definition
+                .map(|d| SourceRange::new(d.source, &d.shape.name.span))
+                .or_else(|| import.map(|i| SourceRange::new(source, &i.span))),
+        })?;
+        Ok(Self::Invalid)
+    }
+
+    pub(super) fn target<E>(
+        &self,
+        model: &Model,
+        name: &str,
+        inherited: bool,
+        source: &str,
+        span: &Range<usize>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<Option<String>, E> {
+        let (resource, related) = match self {
+            Self::Invalid => return Ok(None),
+            Self::Unbound => (None, None),
+            Self::Resource(id, binding) => {
+                let Some(ResolvedShape::Resource(resource)) = model.shapes.get(id) else {
+                    return Ok(None);
+                };
+                (Some(resource), Some(binding))
+            }
+        };
+        let identifier = resource.and_then(|r| r.identifiers.get(name));
+        let property = resource.and_then(|r| r.properties.get(name));
+        let kind = match (identifier, property) {
+            (Some(a), Some(b)) if a != b => Kind::ConflictingElision {
+                member: name.into(),
+                first: a.clone(),
+                second: b.clone(),
+            },
+            (Some(target), _) | (_, Some(target)) => return Ok(Some(target.clone())),
+            (None, None) if inherited => return Ok(None),
+            (None, None) => Kind::MissingElision(name.into()),
+        };
+        emit(Diagnostic {
+            kind,
+            primary: SourceRange::new(source, span),
+            related: related.map(|binding| SourceRange::new(source, binding)),
+        })?;
+        Ok(None)
+    }
+}

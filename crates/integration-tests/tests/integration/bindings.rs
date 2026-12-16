@@ -1,0 +1,182 @@
+use rusty_smithy_ast::{OperationIo, OperationPropertyKind, ShapeKind, StatementKind, Target};
+use rusty_smithy_interpreter::{
+    DiagnosticKind as Kind, Severity, assemble, assemble_with_diagnostics,
+};
+use rusty_smithy_parser::parse_document;
+use test_case::test_case;
+
+const HEADER: &str = "$version: \"2.0\"\nnamespace ns\n";
+
+#[test_case("structure S", ""; "named structure")]
+#[test_case("operation O {input := @sensitive", "}"; "annotated inline input")]
+#[test_case("operation O {output :=", "}"; "inline output")]
+fn preserves_binding_and_elision(prefix: &str, suffix: &str) {
+    let source =
+        format!("{HEADER}// café\r\n{prefix} for\tother#R {{ @required $id, $code }}{suffix}");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements.last().unwrap().kind else {
+        panic!()
+    };
+    let shape = match &shape.kind {
+        ShapeKind::Operation(properties) => {
+            let (OperationPropertyKind::Input(OperationIo::Inline(io))
+            | OperationPropertyKind::Output(OperationIo::Inline(io))) = &properties[0].kind
+            else {
+                panic!()
+            };
+            io.as_ref()
+        }
+        _ => shape,
+    };
+    let binding = shape.resource.as_ref().unwrap();
+    assert_eq!(&source[binding.span.clone()], "for\tother#R");
+    assert_eq!(&source[binding.target.span.clone()], "other#R");
+    assert_eq!(binding.target.value, "other#R");
+    let [id, code] = shape.kind.members() else {
+        panic!()
+    };
+    assert_eq!(&source[id.span.clone()], "@required $id");
+    assert_eq!(&source[id.name.span.clone()], "id");
+    assert!(matches!(&id.target, Target::Elided(span) if &source[span.clone()] == "$id"));
+    assert_eq!(&source[code.span.clone()], "$code");
+}
+
+#[test_case("structure S for R$x {}", "$"; "member qualified resource")]
+#[test_case("structure S for R for T {}", "for"; "second binding")]
+#[test_case("structure S for\nR {}", "\n"; "binding requires space")]
+#[test_case("structure S {$ id}", " "; "detached dollar")]
+#[test_case("structure S {$id: String}", ":"; "explicit and elided")]
+#[test_case("structure S {id: String $id}", "id"; "duplicate elided")]
+#[test_case("structure S {$id id: String}", "id"; "duplicate explicit")]
+#[test_case("enum E {$id}", "$"; "enum member")]
+#[test_case("operation O for R {}", "for"; "operation binding")]
+fn rejects_invalid_syntax(body: &str, token: &str) {
+    let source = format!("{HEADER}{body}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(&source[error.span.clone()], token);
+    assert_eq!(error.span.start, source.rfind(token).unwrap());
+}
+
+#[test_case("structure S", "$id other: Integer", "id: Key other: Integer"; "subset and order")]
+#[test_case("structure S", "id: Integer", "id: Integer"; "explicit target wins")]
+#[test_case("list S", "$member", "member: Key"; "list member")]
+#[test_case("map S", "$key value: String", "key: Key value: String"; "map key")]
+#[test_case("union S", "$id", "id: Key"; "union variant")]
+fn matches_explicit_aggregate(shape: &str, fields: &str, explicit: &str) {
+    let common = "resource R {identifiers: {id: Key key: Key member: Key}}\nstring Key";
+    let load = |binding: &str, members: &str| {
+        let doc = parse_document(&format!(
+            "{HEADER}{shape}{binding} {{ {members} }}\n{common}"
+        ))
+        .unwrap();
+        assemble(&[("input", &doc)]).unwrap()
+    };
+    assert_eq!(load(" for R", fields), load("", explicit));
+}
+
+#[test_case("use types#Key\n", "types#Key"; "resource file import")]
+#[test_case("", "ns#Key"; "same namespace declaration")]
+fn resolves_in_resource_scope(import: &str, target: &str) {
+    let api = parse_document(&format!("{HEADER}structure S for R {{$id}}")).unwrap();
+    let resource = parse_document(&format!(
+        "{HEADER}{import}@private resource R {{identifiers: {{id: Key}}}}"
+    ))
+    .unwrap();
+    let local = parse_document(&format!("{HEADER}string Key")).unwrap();
+    let types = parse_document("$version: \"2.0\"\nnamespace types\nstring Key").unwrap();
+    let model = assemble(&[
+        ("api", &api),
+        ("resource", &resource),
+        ("local", &local),
+        ("types", &types),
+    ])
+    .unwrap();
+    assert_eq!(model.shapes["ns#S"].members()[0].target, target);
+}
+
+#[test_case("structure S for Missing {}", "Missing", &Kind::UnknownTarget("ns#Missing".into()); "missing without elisions")]
+#[test_case("structure S for String {$id}", "String", &Kind::InvalidRelationship { property: "for", target: "smithy.api#String".into() }; "prelude is not a resource")]
+#[test_case("structure S {$id}", "$id", &Kind::MissingElision("id".into()); "unbound")]
+#[test_case("list S {$member}", "$member", &Kind::MissingElision("member".into()); "unresolved is not absent")]
+#[test_case("union S {$id}", "$id", &Kind::MissingElision("id".into()); "unresolved is not empty")]
+#[test_case("operation O {input := for R {$Id}}\nresource R {identifiers: {id: String}}", "$Id", &Kind::MissingElision("Id".into()); "case sensitive inline lookup")]
+#[test_case("operation O {output := for R {$missing}}\nresource R {}", "$missing", &Kind::MissingElision("missing".into()); "missing output property")]
+fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
+    let source = format!("{HEADER}// café\r\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(&finding.kind, kind);
+    assert_eq!(finding.severity(), Severity::Error);
+    assert_eq!(finding.primary.source, "api");
+    assert_eq!(&source[finding.primary.span.clone()], token);
+    assert_eq!(
+        assemble(&[("api", &doc)]).unwrap_err().span,
+        finding.primary.span
+    );
+}
+
+#[test_case("structure S for R {$id}\nresource R {identifiers: {id: Unit}}", "$id"; "inferred unit")]
+#[test_case("structure S for R {$missing, x: Unit}\nresource R {}", "Unit"; "explicit after failed elision")]
+fn locates_invalid_unit(body: &str, token: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let finding = report
+        .diagnostics
+        .iter()
+        .find(|d| matches!(d.kind, Kind::UnitTarget(_)))
+        .unwrap();
+    assert_eq!(&source[finding.primary.span.clone()], token);
+}
+
+#[test_case("Integer", true; "contradictory candidates")]
+#[test_case("smithy.api#String", false; "same absolute target")]
+fn distinguishes_elision_conflicts_from_invalid_resource_fields(property: &str, conflict: bool) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} properties: {{id: {property}}}}}\nstructure S for R {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, Kind::InvalidResourceField(_)))
+    );
+    let ambiguity = report
+        .diagnostics
+        .iter()
+        .find(|d| matches!(d.kind, Kind::ConflictingElision { .. }));
+    assert_eq!(ambiguity.is_some(), conflict);
+    if let Some(d) = ambiguity {
+        assert_eq!(&source[d.primary.span.clone()], "$id");
+        assert_eq!(&source[d.related.as_ref().unwrap().span.clone()], "R");
+        assert!(
+            matches!(&d.kind, Kind::ConflictingElision { first, second, .. }
+            if first == "smithy.api#String" && second == "smithy.api#Integer")
+        );
+    }
+}
+
+#[test_case("string R", Severity::Error; "wrong kind")]
+#[test_case("@private resource R {}", Severity::Danger; "private across namespaces")]
+fn links_invalid_resource_declaration(body: &str, severity: Severity) {
+    let source = format!("{HEADER}use other#R\nstructure S for R {{$id}}");
+    let other = format!("$version: \"2.0\"\nnamespace other\n{body}");
+    let api = parse_document(&source).unwrap();
+    let data = parse_document(&other).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &api), ("data", &data)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.severity(), severity);
+    assert_eq!(&source[finding.primary.span.clone()], "R");
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(related.source, "data");
+    assert_eq!(&other[related.span.clone()], "R");
+}

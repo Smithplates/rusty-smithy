@@ -95,6 +95,19 @@ pub enum DiagnosticKind {
     MultipleBindings(String),
     /// A resource identifier or property is inconsistent with its bindings.
     InvalidResourceField(String),
+    /// An aggregate binds a private resource in another namespace.
+    PrivateResource(String),
+    /// No source supplies a target for this member.
+    MissingElision(String),
+    /// Sources disagree about an elided target.
+    ConflictingElision {
+        /// Case-sensitive member name.
+        member: String,
+        /// First absolute target ID.
+        first: String,
+        /// Incompatible absolute target ID.
+        second: String,
+    },
     /// Member targeting a service, resource, operation or dedicated input/output.
     InvalidMemberTarget(String),
     /// An operation property targets an ineligible shape.
@@ -213,6 +226,7 @@ impl Diagnostic {
             | DiagnosticKind::DanglingDocumentation
             | DiagnosticKind::InvalidBlobEncoding(_) => Severity::Warning,
             DiagnosticKind::UnknownMetadataTarget(_)
+            | DiagnosticKind::PrivateResource(_)
             | DiagnosticKind::UnknownTraitValueTarget(_) => Severity::Danger,
             _ => Severity::Error,
         }
@@ -253,6 +267,16 @@ impl fmt::Display for DiagnosticKind {
             Self::ResourceCycle(id) => write!(f, "resource containment cycle through {id}"),
             Self::MultipleBindings(id) => write!(f, "multiple bindings for {id}"),
             Self::InvalidResourceField(name) => write!(f, "invalid resource field {name}"),
+            Self::PrivateResource(id) => write!(
+                f,
+                "cannot bind private resource {id} from another namespace"
+            ),
+            Self::MissingElision(name) => write!(f, "no target for elided member ${name}"),
+            Self::ConflictingElision {
+                member,
+                first,
+                second,
+            } => write!(f, "conflicting targets for ${member}: {first} and {second}"),
             Self::InvalidMemberTarget(id) => write!(
                 f,
                 "service, resource, operation or dedicated input/output {id} cannot be a member target"

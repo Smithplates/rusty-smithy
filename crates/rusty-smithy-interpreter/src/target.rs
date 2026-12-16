@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{MAX_INLINE_DEPTH, Member, ShapeKind, SpannedText, Target};
+use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember,
@@ -58,12 +58,49 @@ impl<'a> Resolver<'a, '_> {
         source: &'a str,
         namespace: &str,
         imports: &BTreeMap<&str, &SpannedText>,
-        members: &'a [Member],
+        shape: &'a Shape,
+        id: &str,
         emit: &mut Emit<'_, E>,
     ) -> Result<Vec<ResolvedMember>, E> {
+        let scope = Scope::File { namespace, imports };
+        let binding = crate::binding::Binding::resolve(
+            shape,
+            source,
+            scope,
+            self.declarations,
+            &self.model,
+            emit,
+        )?;
+        let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         for member in members {
-            let target = self.resolve(source, namespace, imports, &member.target, 0, emit)?;
+            let target = if let Target::Elided(span) = &member.target {
+                let name = &member.name.value;
+                let inherited = self
+                    .declarations
+                    .get(id)
+                    .is_some_and(|d| d.inherited.contains_key(name.as_str()));
+                if let Some(value) =
+                    binding.target(&self.model, name, inherited, source, span, emit)?
+                {
+                    self.resolve_leaf(
+                        source,
+                        scope,
+                        &SpannedText {
+                            value,
+                            span: span.clone(),
+                        },
+                        emit,
+                    )?
+                } else if inherited {
+                    // The mixin pass supplies the effective slot, target and inherited traits.
+                    continue;
+                } else {
+                    None
+                }
+            } else {
+                self.resolve(source, namespace, imports, &member.target, 0, emit)?
+            };
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
                 // Keep positions for later diagnostics when resolution failed.
@@ -83,6 +120,14 @@ impl<'a> Resolver<'a, '_> {
         emit: &mut Emit<'_, E>,
     ) -> Result<Option<String>, E> {
         let (shape, span) = match target {
+            Target::Elided(span) => {
+                emit(Diagnostic {
+                    kind: DiagnosticKind::MissingElision("inline collection element".into()),
+                    primary: SourceRange::new(source, span),
+                    related: None,
+                })?;
+                return Ok(None);
+            }
             Target::EnumValue(_) => return Ok(Some(UNIT.into())),
             Target::Absolute(text) | Target::Relative(text) => {
                 let scope = Scope::File { namespace, imports };

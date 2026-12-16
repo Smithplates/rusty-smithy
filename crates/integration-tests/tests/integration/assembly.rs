@@ -21,6 +21,7 @@ const DEFAULTS: &str = include_str!("../../fixtures/defaults/expected/model.json
 const ENTITIES: &str = include_str!("../../fixtures/entities/model.json");
 const ENTITY_MIXINS: &str = "fixtures/entities/mixins";
 const MIXED: &str = include_str!("../../fixtures/compatibility/model.json");
+const BINDINGS: &str = include_str!("../../fixtures/bindings/expected/model.json");
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
@@ -184,6 +185,8 @@ fn rejects_java_header_on_rust_output() {
 #[test_case("operations", OPERATIONS, ["types.smithy", "api.smithy"]; "definitions before operations")]
 #[test_case("entities", ENTITIES, ["api.smithy", "types.smithy"]; "service before resources")]
 #[test_case("entities", ENTITIES, ["types.smithy", "api.smithy"]; "resources before service")]
+#[test_case("bindings", BINDINGS, ["api.smithy", "data.smithy"]; "elisions before resource")]
+#[test_case("bindings", BINDINGS, ["data.smithy", "api.smithy"]; "resource before elisions")]
 fn relationships_match_java(directory: &str, expected: &str, names: [&str; 2]) {
     let files = names.map(|name| {
         (
@@ -196,6 +199,7 @@ fn relationships_match_java(directory: &str, expected: &str, names: [&str; 2]) {
 
 #[test_case("fixtures/operations", OPERATIONS; "operations")]
 #[test_case("fixtures/entities", ENTITIES; "entities")]
+#[test_case("fixtures/bindings/expected", BINDINGS; "explicit Java targets after elision")]
 fn reloads_java_relationships(directory: &str, expected: &str) {
     Output::read(Path::new(directory)).verify(expected);
 }
@@ -379,6 +383,8 @@ fn live_interchange() {
     let native = Output::read(&Path::new(ENTITY_MIXINS).join("expected"));
     let flat = Output::from_model(&from_json_ast(&native.json).unwrap());
     Output::read(&java(&work.join("entity-mixins"), &flat.idl)).verify(&flat.json);
+    let bindings = Output::from_model(&from_json_ast(BINDINGS).unwrap());
+    Output::read(&java(&work.join("bindings"), &bindings.idl)).verify(BINDINGS);
     let collision = colliding_namespace();
     let loaded = java(&work.join("collision"), &collision.idl);
     assert_eq!(Output::read(&loaded).json, collision.json);

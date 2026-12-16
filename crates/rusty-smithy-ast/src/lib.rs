@@ -177,12 +177,23 @@ pub struct Trait {
 pub struct Shape {
     /// Unresolved mixin IDs in `with` order.
     pub mixins: Vec<SpannedText>,
+    /// Resource supplying elided aggregate member targets, if present.
+    pub resource: Option<ResourceBinding>,
     /// Documentation and traits preceding the shape keyword.
     pub annotations: Annotations,
     /// Local name without the namespace.
     pub name: SpannedText,
     /// Declared type and any explicit members.
     pub kind: ShapeKind,
+}
+
+/// An aggregate's `for` clause before target resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceBinding {
+    /// From `for` through the last byte of the ID.
+    pub span: Range<usize>,
+    /// Relative or absolute resource root.
+    pub target: SpannedText,
 }
 
 /// Shape forms supported by the Smithy 2.0 subset.
@@ -196,7 +207,7 @@ pub enum ShapeKind {
     Operation(Vec<OperationProperty>),
     /// A scalar declaration.
     Simple(SimpleType),
-    /// A structure with explicit member targets.
+    /// A named or inline structure.
     Structure {
         /// Members in declaration order.
         members: Vec<Member>,
@@ -506,6 +517,8 @@ pub const MAX_INLINE_DEPTH: usize = 3;
 /// An unresolved member target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// Target supplied by composition. The span covers `$` and the identifier.
+    Elided(Range<usize>),
     /// Implicit `smithy.api#Unit` with an optional `=` assignment.
     EnumValue(Option<Node>),
     /// A name such as `City`, resolved in the declaring file's scope.
@@ -531,13 +544,13 @@ pub enum Target {
 }
 
 impl Target {
-    /// Byte range of an explicit target. Enum members have implicit targets.
+    /// Byte range of an explicit target or `$name`. Enum targets are implicit.
     #[must_use]
     pub fn span(&self) -> Option<&Range<usize>> {
         match self {
             Self::EnumValue(_) => None,
             Self::Relative(text) | Self::Absolute(text) => Some(&text.span),
-            Self::List { span, .. } | Self::Map { span, .. } => Some(span),
+            Self::Elided(span) | Self::List { span, .. } | Self::Map { span, .. } => Some(span),
         }
     }
 }

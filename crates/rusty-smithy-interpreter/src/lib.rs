@@ -10,6 +10,7 @@ use rusty_smithy_ast::{
 };
 
 mod aggregate;
+mod binding;
 mod conflicts;
 mod defaults;
 mod diagnostic;
@@ -330,6 +331,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut applications = traits::Applications::default();
     let mut bindings = Vec::with_capacity(files.len());
     let mut mixins = BTreeMap::new();
+    let mut resources = BTreeMap::new();
+    let mut entities = entity::Locations::default();
     for &(source, document) in files {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, &declarations, emit)?;
@@ -337,12 +340,23 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             namespace,
             imports: &imports,
         };
-        for shape in shapes(document).filter(|s| !s.mixins.is_empty()) {
+        // Resource fields use the resource file's imports, even for forward bindings.
+        for shape in shapes(document)
+            .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
+        {
             let id = format!("{namespace}#{}", shape.name.value);
             if declarations
                 .get(&id)
                 .is_some_and(|d| std::ptr::eq(d.shape, shape))
             {
+                if let ShapeKind::Resource(properties) = &shape.kind {
+                    let resource =
+                        entities.resolve(&id, source, scope, &declarations, properties, false);
+                    drop(resources.insert(id.clone(), resource));
+                }
+                if shape.mixins.is_empty() {
+                    continue;
+                }
                 let parents = shape
                     .mixins
                     .iter()
@@ -370,7 +384,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut resolver = target::Resolver {
         declarations: &declarations,
         model: Model {
-            shapes: BTreeMap::new(),
+            shapes: resources,
             metadata: BTreeMap::new(),
             traits: applications.take_values(&mut origins),
         },
@@ -379,7 +393,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     resolver.model.inherit_shape_traits(&order, &mixins);
     applications.check_definitions(&resolver.model, emit)?;
     let mut invalid_io = std::collections::BTreeSet::new();
-    let entities = resolve_shapes(files, bindings, &mut resolver, &mut |diagnostic| {
+    resolve_shapes(files, bindings, &mut resolver, &mut entities, &mut |diagnostic| {
         if let DiagnosticKind::InvalidOperationTarget { target, .. } = &diagnostic.kind {
             let _ = invalid_io.insert(target.clone());
         }
@@ -402,11 +416,11 @@ fn resolve_shapes<'a, E>(
     files: &[(&'a str, &'a Document)],
     bindings: Vec<BTreeMap<&'a str, &'a SpannedText>>,
     resolver: &mut target::Resolver<'a, '_>,
+    entities: &mut entity::Locations,
     emit: &mut Emit<'_, E>,
-) -> Result<entity::Locations, E> {
+) -> Result<(), E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
-    let mut entities = entity::Locations::default();
     for (&(source, document), imports) in files.iter().zip(bindings) {
         let namespace = namespace(document);
         let scope = Scope::File {
@@ -422,23 +436,22 @@ fn resolve_shapes<'a, E>(
                     related: Some(SourceRange::new(source, &import.span)),
                 })?;
             }
-            let fields = resolver.resolve_members(
-                source,
-                namespace,
-                &imports,
-                shape.kind.members(),
-                emit,
-            )?;
+            let fields = resolver.resolve_members(source, namespace, &imports, shape, &id, emit)?;
             let definition = match &shape.kind {
-                ShapeKind::Service(properties) | ShapeKind::Resource(properties) => entities
-                    .resolve(
-                        &id,
-                        source,
-                        scope,
-                        declarations,
-                        properties,
-                        matches!(shape.kind, ShapeKind::Service(_)),
-                    ),
+                ShapeKind::Resource(_) => {
+                    if declarations
+                        .get(&id)
+                        .is_some_and(|d| std::ptr::eq(d.shape, shape))
+                    {
+                        resolver
+                            .ordered
+                            .push((id, source, aggregate::Origin::Named(shape)));
+                    }
+                    continue;
+                }
+                ShapeKind::Service(properties) => {
+                    entities.resolve(&id, source, scope, declarations, properties, true)
+                }
                 ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
                     properties,
                     source,
@@ -478,7 +491,7 @@ fn resolve_shapes<'a, E>(
             }
         }
     }
-    Ok(entities)
+    Ok(())
 }
 
 fn namespace(document: &Document) -> &str {

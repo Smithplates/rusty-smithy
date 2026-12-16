@@ -9,8 +9,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Annotations, Document, EnumKind, Member, Node, NodeKind, Shape, ShapeKind, SimpleType,
-    SpannedText, Statement, StatementKind, Target, Version,
+    Annotations, Document, EnumKind, Member, Node, NodeKind, ResourceBinding, Shape, ShapeKind,
+    SimpleType, SpannedText, Statement, StatementKind, Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
@@ -273,6 +273,10 @@ impl Parser<'_> {
             .map_or(keyword.start, |t| t.span.start);
         let _ = self.expect(Kind::Space, "expected space after shape type")?;
         let name_span = self.expect(Kind::Identifier, "expected shape name")?;
+        let resource = match &self.source[keyword.clone()] {
+            "structure" | "list" | "map" | "union" => self.parse_resource_binding()?,
+            _ => None,
+        };
         let (mixins, header_end) = self.parse_mixins(name_span.end)?;
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), header_end)
@@ -296,6 +300,7 @@ impl Parser<'_> {
             span: start..end,
             kind: StatementKind::Shape(Shape {
                 mixins,
+                resource,
                 annotations,
                 name: self.name(name_span),
                 kind,
@@ -324,6 +329,21 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_resource_binding(&mut self) -> Result<Option<ResourceBinding>, ParseError> {
+        self.skip_space();
+        if self.text() != "for" {
+            return Ok(None);
+        }
+        let start = self.advance().start;
+        let _ = self.expect(Kind::Space, "expected space after for")?;
+        let first = self.expect(Kind::Identifier, "expected resource shape ID")?;
+        let id = self.parse_shape_id(first, IdContext::Target)?;
+        Ok(Some(ResourceBinding {
+            span: start..id.end,
+            target: self.name(id),
+        }))
+    }
+
     fn parse_member_shape(&mut self, keyword: &str) -> Result<(ShapeKind, usize), ParseError> {
         let enumeration = EnumKind::from_keyword(keyword);
         let mut documentation = Vec::new();
@@ -343,6 +363,8 @@ impl Parser<'_> {
             } else {
                 self.parse_member_index()?
             };
+            let elision = (enumeration.is_none() && self.current.kind == Kind::Dollar)
+                .then(|| self.advance().start);
             let name = self.expect(Kind::Identifier, "expected member name")?;
             if !member_names.insert(&self.source[name.clone()]) {
                 return Err(ParseError {
@@ -350,7 +372,7 @@ impl Parser<'_> {
                     message: "duplicate member name",
                 });
             }
-            members.push(self.parse_member(name, annotations, index, keyword)?);
+            members.push(self.parse_member(name, annotations, index, keyword, elision)?);
         }
         let end = self.expect(Kind::RightBrace, "expected closing brace")?.end;
         if let Some(kind) = enumeration {
@@ -406,12 +428,15 @@ impl Parser<'_> {
         annotations: Annotations,
         index: Option<SpannedText>,
         keyword: &str,
+        elision: Option<usize>,
     ) -> Result<Member, ParseError> {
         self.skip_space();
         let (target, end) = if EnumKind::from_keyword(keyword).is_some() {
             let value = self.parse_assignment()?;
             let end = value.as_ref().map_or(name.end, |node| node.span.end);
             (Target::EnumValue(value), end)
+        } else if let Some(start) = elision {
+            (Target::Elided(start..name.end), name.end)
         } else {
             self.parse_member_target()?
         };
@@ -424,7 +449,7 @@ impl Parser<'_> {
         let end = default.as_ref().map_or(end, |node| node.span.end);
         let start = index
             .as_ref()
-            .map_or(name.start, |digits| digits.span.start);
+            .map_or(elision.unwrap_or(name.start), |digits| digits.span.start);
         Ok(Member {
             span: annotations.traits.first().map_or(start, |t| t.span.start)..end,
             index,
@@ -752,7 +777,7 @@ mod tests {
             "string S\n|use| b#T",
             "string S\n|namespace| b",
             "string S\n|$|version:\"2\"",
-            "structure S |for| R {}",
+            "structure S for |{|}",
             "structure S||",
             "structure S { a: T||",
         ] {
@@ -763,7 +788,7 @@ mod tests {
     #[test]
     fn reports_malformed_member_spans() {
         for marked in [
-            "|$|field }",
+            "$| |field }",
             "|1|. a: T }",
             "a |T| }",
             "a|,|: T }",
