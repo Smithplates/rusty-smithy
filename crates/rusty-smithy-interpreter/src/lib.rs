@@ -13,7 +13,7 @@ mod diagnostic;
 mod metadata;
 pub mod prelude;
 mod shape_id;
-use shape_id::{Scope, resolve_root};
+use shape_id::resolve_relative_root;
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -173,15 +173,18 @@ fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Op
     if declarations.contains_key(id) {
         return Some(RootKind::Data);
     }
-    prelude::lookup(id)
-        .filter(|shape| shape.is_visible_from(namespace))
-        .map(|shape| {
-            if shape.is_trait {
-                RootKind::Trait
-            } else {
-                RootKind::Data
-            }
-        })
+    prelude::lookup(id).and_then(|shape| classify_prelude_root(shape, namespace))
+}
+
+fn classify_prelude_root(shape: &prelude::Shape, namespace: &str) -> Option<RootKind> {
+    if !shape.is_visible_from(namespace) {
+        return None;
+    }
+    Some(if shape.is_trait {
+        RootKind::Trait
+    } else {
+        RootKind::Data
+    })
 }
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
@@ -330,24 +333,23 @@ fn resolve_target<E>(
     target: &Target,
     emit: &mut Emit<'_, E>,
 ) -> Result<String, E> {
-    let (text, id, import) = match target {
-        Target::Absolute(text) => (text, text.value.clone(), None),
+    let (text, id, classification, import) = match target {
+        Target::Absolute(text) => (
+            text,
+            text.value.clone(),
+            lookup_root(&text.value, namespace, declarations),
+            None,
+        ),
         Target::Relative(text) => {
-            let (id, import) = resolve_root(
-                &text.value,
-                Scope::File { namespace, imports },
-                declarations,
-            );
-            (text, id, import)
+            let (id, classification, import) =
+                resolve_relative_root(&text.value, namespace, imports, declarations);
+            (text, id, classification, import)
         }
     };
     let resolved = if id.contains('$') {
         None
     } else {
-        import.map_or_else(
-            || lookup_root(&id, namespace, declarations),
-            |binding| binding.kind,
-        )
+        classification
     };
     let kind = match resolved {
         Some(RootKind::Data) => return Ok(id),
@@ -357,7 +359,7 @@ fn resolve_target<E>(
     emit(Diagnostic {
         kind,
         primary: SourceRange::new(source, &text.span),
-        related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
+        related: import.map(|text| SourceRange::new(source, &text.span)),
     })?;
     Ok(id)
 }

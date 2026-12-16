@@ -2,18 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::ShapeKind;
+use rusty_smithy_ast::{ShapeKind, SpannedText};
 
-use crate::{Declarations, ImportBinding, prelude};
-
-#[derive(Clone, Copy)]
-pub(super) enum Scope<'a> {
-    Metadata,
-    File {
-        namespace: &'a str,
-        imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
-    },
-}
+use crate::{Declarations, ImportBinding, RootKind, classify_prelude_root, prelude};
 
 struct ShapeId<'a> {
     root: &'a str,
@@ -46,32 +37,38 @@ impl<'a> ShapeId<'a> {
     }
 }
 
-pub(super) fn resolve_root<'s>(
+pub(super) fn resolve_relative_root<'a>(
     root: &str,
-    scope: Scope<'s>,
+    namespace: &str,
+    imports: &BTreeMap<&str, ImportBinding<'a>>,
     declarations: &Declarations<'_>,
-) -> (String, Option<&'s ImportBinding<'s>>) {
-    match scope {
-        Scope::Metadata if root.contains('#') => return (root.to_owned(), None),
-        Scope::File { namespace, imports } => {
-            if let Some(import) = imports.get(root) {
-                return (import.target.value.clone(), Some(import));
-            }
-            let local = format!("{namespace}#{root}");
-            if declarations.contains_key(&local)
-                || !prelude::by_name(root).is_some_and(|shape| shape.is_public)
-            {
-                return (local, None);
-            }
-        }
-        Scope::Metadata => {}
+) -> (String, Option<RootKind>, Option<&'a SpannedText>) {
+    if let Some(import) = imports.get(root) {
+        return (
+            import.target.value.clone(),
+            import.kind,
+            Some(import.target),
+        );
     }
-    (format!("smithy.api#{root}"), None)
+    let local = format!("{namespace}#{root}");
+    if declarations.contains_key(&local) {
+        return (local, Some(RootKind::Data), None);
+    }
+    if let Some(kind) =
+        prelude::by_name(root).and_then(|shape| classify_prelude_root(shape, namespace))
+    {
+        return (format!("smithy.api#{root}"), Some(kind), None);
+    }
+    (local, None, None)
 }
 
 pub(super) fn resolve_metadata(value: &str, declarations: &Declarations<'_>) -> (String, bool) {
     let ShapeId { root, member } = ShapeId::split(value);
-    let (mut id, _) = resolve_root(root, Scope::Metadata, declarations);
+    let mut id = if root.contains('#') {
+        root.to_owned()
+    } else {
+        format!("smithy.api#{root}")
+    };
     let exists = ShapeId { root: &id, member }.exists(declarations);
     if let Some(member) = member {
         id.push('$');

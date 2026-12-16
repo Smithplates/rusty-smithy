@@ -7,16 +7,6 @@ use rusty_smithy_interpreter::{
 use rusty_smithy_parser::parse_document;
 use test_case::test_case;
 
-#[test_case("metadata ref = b.T", "\n", ""; "dotted relative name")]
-#[test_case("metadata ref = b#T$", "\n", ""; "missing member name")]
-#[test_case("metadata ref = T$x", "$", "y"; "nested member")]
-#[test_case("metadata ref = b#T$x", ".", "y"; "dotted member")]
-fn rejects_ineligible_id_syntax(before: &str, token: &str, after: &str) {
-    let prefix = format!("$version: \"2.0\"\n// café\n{before}");
-    let error = parse_document(&format!("{prefix}{token}{after}")).unwrap_err();
-    assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
-}
-
 #[test]
 fn rejects_member_target_in_public_ast_with_root_import() {
     let source = "$version: \"2.0\"\n// café\nnamespace demo\nuse smithy.api#String\n\
@@ -45,6 +35,26 @@ fn rejects_member_target_in_public_ast_with_root_import() {
     assert_eq!(error.primary.source, "test.smithy");
     assert_eq!(error.primary.span, start..start + "String".len());
     assert_eq!(error.related, None);
+    assert!(report.model.is_none());
+}
+
+#[test]
+fn rejects_imported_trait_as_data_target() {
+    let source = "$version: \"2.0\"\n// café\nnamespace demo\nuse smithy.api#required\n\
+                  structure Record { value: required }";
+    let document = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("trait.smithy", &document)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::TraitTarget("smithy.api#required".into())
+    );
+    assert_eq!(&source[error.primary.span.clone()], "required");
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "trait.smithy");
+    assert_eq!(&source[related.span.clone()], "smithy.api#required");
     assert!(report.model.is_none());
 }
 

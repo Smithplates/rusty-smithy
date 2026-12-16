@@ -144,6 +144,19 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use crate::parse_document;
+    use test_case::test_case;
+
+    #[test_case("b.T", "", ""; "dotted relative name at EOF")]
+    #[test_case("b.T", "\n", ""; "dotted relative name at newline")]
+    #[test_case("b#T$", "", ""; "missing member name at EOF")]
+    #[test_case("b#T$", "\n", ""; "missing member name at newline")]
+    #[test_case("T$x", "$", "y"; "second dollar")]
+    #[test_case("b#T$x", ".", "y"; "dotted member")]
+    fn rejects_malformed_metadata_shape_id(before: &str, token: &str, after: &str) {
+        let prefix = format!("$version: \"2.0\"\n// café\nmetadata ref = {before}");
+        let error = parse_document(&format!("{prefix}{token}{after}")).unwrap_err();
+        assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+    }
 
     #[test]
     fn rejects_malformed_metadata_at_the_first_bad_token() {
@@ -161,8 +174,6 @@ mod tests {
             ("metadata x=", r#""\q""#, ""),
             ("metadata x=\"\"", "\"hello\"", ""),
             ("metadata x=", "#", "hex \"01\""),
-            ("metadata x=foo.bar", "", ""),
-            ("metadata x=a#B$", "", ""),
             ("metadata x=[1", "", ""),
             ("metadata x={a:", "}", ""),
             ("metadata x={a:1 ", r#""\u0061""#, ":2}"),
