@@ -49,11 +49,10 @@ definitions and general model validation are deferred.
 
 Both entry points run the same passes. `assemble` stops at the first
 finding, including warnings, and preserves `AssemblyError` formatting.
-`assemble_with_diagnostics` visits declarations globally, then imports
-and traits per file, then member targets, aggregate constraints and
-metadata globally. Each pass follows input file
-and syntax order, with depth-first node traversal. First declarations and
-imports remain bound on collisions. Invalid metadata values do not
+`assemble_with_diagnostics` reports declaration findings globally, then each
+file's imports followed by its syntax findings in source order, then aggregate
+constraints in declaration order and finally metadata.
+First declarations and imports remain bound on collisions. Invalid metadata values do not
 participate in merges. Related ranges identify the original binding or value.
 
 As in pinned Java, missing imports warn even when used. An unresolved
@@ -115,14 +114,17 @@ Keep `apply` in statement order, including its unresolved member suffix
 and block form. `@t` and `@t()` both omit the value; their spans preserve
 the spelling. `@t(null)` supplies a null node. Shorthand uses the object
 parser and counts as one container. Shorthand pairs may touch; a colon
-after an adjacent `e`, `E`, or unsigned exponent suffix makes that
-suffix a key (`@t(x:1E2:true)`), which pinned Java rejects.
+after a valid key suffix separates it from a keyword or number
+(`@t(x:truey:false)`, `@t(x:1E2:true)`). Pinned Java rejects both.
 
-Assembly resolves arguments in the applying
-file. Omission gives `{}` for structure/map traits, `[]` for list traits and
-`null` otherwise. Merge arrays in input order like Java, coalesce equal values,
-and link conflicts to the first application. Check user trait definitions
-after all applications, since `apply` can supply `@trait`. Trait selectors
+Assembly resolves arguments using the applying file's imports and namespace.
+Omission gives `{}` for structure/map traits, `[]` for list traits and
+`null` otherwise. [Trait conflict resolution](https://smithy.io/2.0/spec/model.html#trait-conflict-resolution)
+concatenates list/set values in input order, coalesces equal values for other
+trait kinds, and links conflicts to the first application. Pinned Java
+concatenates arrays regardless of trait kind, including `document` arrays.
+Check user trait definitions after all applications, since `apply` can supply
+`@trait`. Trait selectors
 and value constraints are deferred to #38. Both serializers emit effective
 traits, not their source syntax.
 

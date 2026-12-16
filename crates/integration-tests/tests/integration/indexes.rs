@@ -33,8 +33,12 @@ fn indexed(source: &str, digits: &str) -> Document {
     let StatementKind::Shape(shape) = &mut document.statements.last_mut().unwrap().kind else {
         panic!("expected shape")
     };
-    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
-        panic!("expected structure")
+    let (ShapeKind::Structure { members, .. }
+    | ShapeKind::List { members, .. }
+    | ShapeKind::Map { members, .. }
+    | ShapeKind::Union { members, .. }) = &mut shape.kind
+    else {
+        panic!("expected aggregate")
     };
     members[0].index = Some(SpannedText {
         value: digits.into(),
@@ -99,10 +103,13 @@ fn invalid_index_is_located_before_protocol_validation(digits: &str) {
     assert_eq!(&source[error.primary.span.clone()], digits);
 }
 
-#[test]
-fn reports_unknown_trait_before_index_overflow() {
+#[test_case("structure Record { @missing 2147483648. name: String }"; "structure")]
+#[test_case("list L { @missing 2147483648. member: String }"; "list")]
+#[test_case("map M { @missing 2147483648. key: String value: String }"; "map")]
+#[test_case("union U { @missing 2147483648. name: String }"; "union")]
+fn reports_unknown_trait_before_index_overflow(body: &str) {
     let digits = "2147483648";
-    let source = SHORT.replace("@required\n    1.", &format!("@missing {digits}."));
+    let source = format!("$version: \"2.1\"\nnamespace example\n{body}");
     let doc = indexed(&source, digits);
     let files = [("doc", &doc)];
 

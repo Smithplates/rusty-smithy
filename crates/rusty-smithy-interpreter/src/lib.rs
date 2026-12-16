@@ -105,11 +105,7 @@ impl Model {
     #[must_use]
     pub fn is_trait(&self, id: &str) -> bool {
         prelude::lookup(id).is_some_and(|shape| shape.is_public && shape.is_trait)
-            || self.shapes.contains_key(id)
-                && self
-                    .traits
-                    .get(id)
-                    .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+            || self.shapes.contains_key(id) && has_trait_definition(&self.traits, id)
     }
 
     /// Visit metadata by key, then user shapes by absolute ID.
@@ -241,8 +237,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, imports and traits, member targets,
-/// aggregate constraints, then metadata. Each pass follows input and syntax order.
+/// Findings follow declaration indexing, then each file's imports and
+/// source-ordered syntax diagnostics, then aggregate constraints and metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -334,10 +330,12 @@ fn index_declarations<'a, E>(
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
     let declarations = index_declarations(files, emit)?;
     let mut applications = traits::Applications::default();
-    let mut bindings = Vec::with_capacity(files.len());
+    let mut file_state = Vec::with_capacity(files.len());
     for &(source, document) in files {
         let namespace = namespace(document);
-        let imports = resolve_imports(source, document, namespace, &declarations, emit)?;
+        let mut diagnostics = Vec::new();
+        let imports = resolve_imports(source, document, namespace, &declarations, &mut diagnostics);
+        let import_count = diagnostics.len();
         applications.collect(
             source,
             document,
@@ -346,88 +344,123 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 imports: &imports,
             },
             &declarations,
-            emit,
-        )?;
-        bindings.push(imports);
+            &mut diagnostics,
+        );
+        file_state.push((imports, import_count, diagnostics));
     }
-    let traits = applications.finish(emit)?;
-    let mut resolved = BTreeMap::new();
+    let mut model = Model {
+        shapes: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+        traits: applications.into_traits(),
+    };
     let mut aggregates = Vec::new();
-    for (&(source, document), imports) in files.iter().zip(bindings) {
-        let namespace = namespace(document);
-        for shape in shapes(document) {
-            let id = format!("{namespace}#{}", shape.name.value);
-            if let Some(import) = imports.get(shape.name.value.as_str()) {
-                emit(Diagnostic {
-                    kind: DiagnosticKind::ImportCollision(id.clone(), import.target.value.clone()),
-                    primary: SourceRange::new(source, &shape.name.span),
-                    related: Some(SourceRange::new(source, &import.target.span)),
-                })?;
-            }
-            let members = shape.kind.members();
-            let mut fields = Vec::with_capacity(members.len());
-            for member in members {
-                let (Target::Absolute(text) | Target::Relative(text)) = &member.target;
-                let (target, import) = ShapeId::split(&text.value).resolve(
-                    Scope::File {
-                        namespace,
-                        imports: &imports,
-                    },
-                    &declarations,
-                );
-                let root = import.map_or_else(
-                    || lookup_root(&target, namespace, &declarations),
-                    |binding| binding.kind,
-                );
-                let is_trait = matches!(root, Some(RootKind::Trait))
-                    || traits
-                        .get(&target)
-                        .is_some_and(|values| values.contains_key("smithy.api#trait"));
-                if is_trait || root.is_none() {
-                    let kind = if is_trait {
-                        DiagnosticKind::TraitTarget(target.clone())
-                    } else {
-                        DiagnosticKind::UnknownTarget(target.clone())
-                    };
-                    emit(Diagnostic {
-                        kind,
-                        primary: SourceRange::new(source, &text.span),
-                        related: import
-                            .map(|binding| SourceRange::new(source, &binding.target.span)),
-                    })?;
-                }
-                fields.push(ResolvedMember {
-                    name: member.name.value.clone(),
-                    target,
+    for (&(source, document), (imports, import_count, mut syntax)) in files.iter().zip(file_state) {
+        for diagnostic in syntax.drain(..import_count) {
+            emit(diagnostic)?;
+        }
+        // Discard provisional findings for shapes marked by `@trait` in any file.
+        syntax.retain(|diagnostic| {
+            !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if has_trait_definition(&model.traits, id))
+        });
+        resolve_shapes(
+            source,
+            document,
+            &imports,
+            &declarations,
+            &mut model,
+            &mut aggregates,
+            &mut syntax,
+        );
+        syntax.extend(
+            document
+                .dangling_documentation
+                .iter()
+                .map(|span| Diagnostic {
+                    kind: DiagnosticKind::DanglingDocumentation,
+                    primary: SourceRange::new(source, span),
+                    related: None,
+                }),
+        );
+        syntax.sort_by_key(|diagnostic| diagnostic.primary.span.start);
+        for diagnostic in syntax {
+            emit(diagnostic)?;
+        }
+    }
+    model.check_aggregates(&aggregates, emit)?;
+    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
+    Ok(model)
+}
+
+fn has_trait_definition(traits: &BTreeMap<String, Traits>, id: &str) -> bool {
+    traits
+        .get(id)
+        .is_some_and(|values| values.contains_key("smithy.api#trait"))
+}
+
+fn resolve_shapes<'a>(
+    source: &'a str,
+    document: &'a Document,
+    imports: &BTreeMap<&str, ImportBinding<'_>>,
+    declarations: &'a Declarations<'_>,
+    model: &mut Model,
+    aggregates: &mut Vec<(&'a str, &'a str, &'a Shape)>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let namespace = namespace(document);
+    let scope = Scope::File { namespace, imports };
+    for shape in shapes(document) {
+        let id = format!("{namespace}#{}", shape.name.value);
+        if let Some(import) = imports.get(shape.name.value.as_str()) {
+            diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::ImportCollision(id.clone(), import.target.value.clone()),
+                primary: SourceRange::new(source, &shape.name.span),
+                related: Some(SourceRange::new(source, &import.target.span)),
+            });
+        }
+        let members = shape.kind.members();
+        let mut fields = Vec::with_capacity(members.len());
+        for member in members {
+            let (Target::Absolute(text) | Target::Relative(text)) = &member.target;
+            let (target, import) = ShapeId::split(&text.value).resolve(scope, declarations);
+            let root = import.map_or_else(
+                || lookup_root(&target, namespace, declarations),
+                |binding| binding.kind,
+            );
+            let is_trait = matches!(root, Some(RootKind::Trait))
+                || has_trait_definition(&model.traits, &target);
+            if is_trait || root.is_none() {
+                let kind = if is_trait {
+                    DiagnosticKind::TraitTarget(target.clone())
+                } else {
+                    DiagnosticKind::UnknownTarget(target.clone())
+                };
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, &text.span),
+                    related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
                 });
             }
-            // Rejected prelude collisions have no declaration to validate.
-            let Some((declared_id, _)) = declarations.get_key_value(&id) else {
-                continue;
-            };
-            let resolved_shape = match &shape.kind {
+            fields.push(ResolvedMember {
+                name: member.name.value.clone(),
+                target,
+            });
+        }
+        let Some((declared_id, _)) = declarations.get_key_value(&id) else {
+            continue;
+        };
+        if let Entry::Vacant(entry) = model.shapes.entry(id) {
+            if !matches!(shape.kind, ShapeKind::Simple(_)) {
+                aggregates.push((declared_id.as_str(), source, shape));
+            }
+            let _ = entry.insert(match &shape.kind {
                 ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
                 ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
                 ShapeKind::List { .. } => ResolvedShape::List(fields),
                 ShapeKind::Map { .. } => ResolvedShape::Map(fields),
                 ShapeKind::Union { .. } => ResolvedShape::Union(fields),
-            };
-            if let Entry::Vacant(entry) = resolved.entry(id) {
-                if !matches!(shape.kind, ShapeKind::Simple(_)) {
-                    aggregates.push((declared_id.as_str(), source, shape));
-                }
-                let _ = entry.insert(resolved_shape);
-            }
+            });
         }
     }
-    let mut model = Model {
-        shapes: resolved,
-        metadata: BTreeMap::new(),
-        traits,
-    };
-    model.check_aggregates(&aggregates, emit)?;
-    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
-    Ok(model)
 }
 
 fn namespace(document: &Document) -> &str {
@@ -451,13 +484,13 @@ fn shapes(document: &Document) -> impl Iterator<Item = &Shape> {
         })
 }
 
-fn resolve_imports<'a, E>(
+fn resolve_imports<'a>(
     source: &str,
     document: &'a Document,
     namespace: &str,
     declarations: &Declarations<'_>,
-    emit: &mut Emit<'_, E>,
-) -> Result<BTreeMap<&'a str, ImportBinding<'a>>, E> {
+    diagnostics: &mut Vec<Diagnostic>,
+) -> BTreeMap<&'a str, ImportBinding<'a>> {
     let mut imports: BTreeMap<&str, ImportBinding<'_>> = BTreeMap::new();
     for statement in &document.statements {
         let StatementKind::Use(import) = &statement.kind else {
@@ -466,14 +499,14 @@ fn resolve_imports<'a, E>(
         let id = import.value.as_str();
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         if let Some(previous) = imports.get(name) {
-            emit(Diagnostic {
+            diagnostics.push(Diagnostic {
                 kind: DiagnosticKind::ConflictingImports(
                     id.to_owned(),
                     previous.target.value.clone(),
                 ),
                 primary: SourceRange::new(source, &import.span),
                 related: Some(SourceRange::new(source, &previous.target.span)),
-            })?;
+            });
             continue;
         }
         let kind = lookup_root(id, namespace, declarations);
@@ -485,14 +518,14 @@ fn resolve_imports<'a, E>(
             },
         );
         if kind.is_none() {
-            emit(Diagnostic {
+            diagnostics.push(Diagnostic {
                 kind: DiagnosticKind::UnknownImport(id.to_owned()),
                 primary: SourceRange::new(source, &import.span),
                 related: None,
-            })?;
+            });
         }
     }
-    Ok(imports)
+    imports
 }
 
 /// Whether an absolute root ID is reserved by the prelude, including private shapes.
