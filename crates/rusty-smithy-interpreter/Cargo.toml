@@ -3,5 +3,8 @@ name = "rusty-smithy-interpreter"
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+
 [lints]
 workspace = true
