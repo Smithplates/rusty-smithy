@@ -63,7 +63,11 @@ impl<'a> ShapeId<'a> {
         (format!("smithy.api#{}", self.root), None)
     }
 
-    pub(super) fn exists(&self, declarations: &Declarations<'_>) -> bool {
+    pub(super) fn exists(
+        &self,
+        declarations: &Declarations<'_>,
+        is_visible: impl FnOnce(&prelude::Shape) -> bool,
+    ) -> bool {
         if let Some((_, shape)) = declarations.get(self.root) {
             return self.member.is_none_or(|name| {
                 matches!(
@@ -73,7 +77,7 @@ impl<'a> ShapeId<'a> {
             });
         }
         prelude::lookup(self.root).is_some_and(|shape| {
-            shape.is_public
+            is_visible(shape)
                 && self
                     .member
                     .is_none_or(|name| shape.members.iter().any(|member| member.name == name))
