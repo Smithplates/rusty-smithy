@@ -266,31 +266,32 @@ fn resolve_imports<'a, E>(
         };
         let id = import.value.as_str();
         let name = id.split_once('#').map_or(id, |(_, name)| name);
-        if let Some(previous) = imports.get(name) {
-            emit(Diagnostic {
-                kind: DiagnosticKind::ConflictingImports(
-                    id.to_owned(),
-                    previous.target.value.clone(),
-                ),
-                primary: SourceRange::new(source, &import.span),
-                related: Some(SourceRange::new(source, &previous.target.span)),
-            })?;
-            continue;
-        }
-        let is_resolved = declarations.contains_key(id) || is_prelude_id(id);
-        let _ = imports.insert(
-            name,
-            ImportBinding {
-                target: import,
-                is_resolved,
-            },
-        );
-        if !is_resolved {
-            emit(Diagnostic {
-                kind: DiagnosticKind::UnknownImport(id.to_owned()),
-                primary: SourceRange::new(source, &import.span),
-                related: None,
-            })?;
+        match imports.entry(name) {
+            Entry::Occupied(entry) => {
+                let previous = entry.get();
+                emit(Diagnostic {
+                    kind: DiagnosticKind::ConflictingImports(
+                        id.to_owned(),
+                        previous.target.value.clone(),
+                    ),
+                    primary: SourceRange::new(source, &import.span),
+                    related: Some(SourceRange::new(source, &previous.target.span)),
+                })?;
+            }
+            Entry::Vacant(entry) => {
+                let is_resolved = declarations.contains_key(id) || is_prelude_id(id);
+                let _ = entry.insert(ImportBinding {
+                    target: import,
+                    is_resolved,
+                });
+                if !is_resolved {
+                    emit(Diagnostic {
+                        kind: DiagnosticKind::UnknownImport(id.to_owned()),
+                        primary: SourceRange::new(source, &import.span),
+                        related: None,
+                    })?;
+                }
+            }
         }
     }
     Ok(imports)
