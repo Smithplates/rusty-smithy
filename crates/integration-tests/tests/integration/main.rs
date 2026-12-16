@@ -14,6 +14,7 @@ mod metadata;
 mod nodes;
 mod operations;
 mod prelude;
+mod reconcile;
 mod resolution;
 mod shapes;
 mod traits;

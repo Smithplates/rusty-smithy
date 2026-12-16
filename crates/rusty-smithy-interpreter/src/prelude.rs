@@ -30,6 +30,13 @@ pub struct Member {
 
 pub(super) static SHAPES: &[Shape] = include!("../prelude/catalog.in");
 
+pub(super) fn matching_name(name: &str) -> Option<&'static str> {
+    SHAPES
+        .iter()
+        .find(|shape| shape.name.eq_ignore_ascii_case(name))
+        .map(|shape| shape.name)
+}
+
 /// Look up an absolute root ID without applying visibility rules.
 #[must_use]
 pub fn lookup(id: &str) -> Option<&'static Shape> {

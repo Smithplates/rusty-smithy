@@ -173,7 +173,7 @@ fn reports_unknown_targets_and_unused_imports_at_byte_spans() {
 #[test]
 fn reports_duplicate_declarations_and_import_collisions_at_names() {
     let cases = [
-        ("// café\nnamespace other\nstring Same", "Same"),
+        ("// café\nnamespace other\ninteger Same", "Same"),
         (
             "// café\nnamespace example\nuse other#Same\nuse other#Same",
             "other#Same",

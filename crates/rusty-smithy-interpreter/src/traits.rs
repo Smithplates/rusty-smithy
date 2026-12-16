@@ -227,6 +227,9 @@ impl Applications {
                 StatementKind::Shape(shape) => {
                     for (shape, marker) in crate::operation::definitions(shape) {
                         let id = format!("{namespace}#{}", shape.name.value);
+                        if !declarations.contains_key(&id) {
+                            continue;
+                        }
                         self.attach(
                             &file,
                             &id,

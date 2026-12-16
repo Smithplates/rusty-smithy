@@ -147,7 +147,7 @@ pub(super) fn resolve<E>(
     scope: Scope<'_>,
     declarations: &Declarations<'_>,
     traits: &BTreeMap<String, Traits>,
-    used: &mut IoUses,
+    mut used: Option<&mut IoUses>,
     emit: &mut Emit<'_, E>,
 ) -> Result<ResolvedOperation, E> {
     let mut operation = ResolvedOperation::default();
@@ -170,7 +170,9 @@ pub(super) fn resolve<E>(
                     .map(|binding| SourceRange::new(source, &binding.span))
                     .or_else(|| definition.map(|d| SourceRange::new(d.source, &d.shape.name.span))),
             })?;
-        } else if is_io(values) {
+        } else if is_io(values)
+            && let Some(used) = used.as_deref_mut()
+        {
             if let Some(first) = used.get(&id) {
                 emit(Diagnostic {
                     kind: DiagnosticKind::ReusedOperationIo(id.clone()),

@@ -1,0 +1,1 @@
+{"smithy":"2.0","shapes":{"example#Record":{"type":"structure","members":{"value":{"target":"types#Text","traits":{"smithy.api#required":{}}},"count":{"target":"smithy.api#Integer","traits":{"smithy.api#documentation":"Count"}}},"traits":{"smithy.api#documentation":"A record","smithy.api#sensitive":{}}},"types#Text":{"type":"string"}}}

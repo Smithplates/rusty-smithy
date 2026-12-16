@@ -29,7 +29,7 @@ separate lines, then the indicated body:
 | `operation O {input: String }` | `Target` error at operation | Invalid target at `String` |
 | `operation O {errors: [E] }` then `structure E {}` | `Target` error: missing `@error` | Invalid target at `E` |
 | `operation O { output := {} }` then `string OOutput` | Conflicting definitions | Duplicate ID with both locations |
-| `operation O {input := {} }` then `structure OInput {}` | Equivalent duplicate accepted | Strict duplicate policy until model reconciliation |
+| `operation O {input := {} }` then `structure OInput {}` | Equivalent duplicate accepted | Generated names must be unique |
 | `operation O {input: String}` | Expected whitespace before `}` | [OperationBody](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-OperationBody) permits optional whitespace; assembly rejects the scalar |
 
 Rust checks dedicated I/O reuse and direction, but does not emit Java's

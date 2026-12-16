@@ -68,8 +68,14 @@ pub struct Diagnostic {
 pub enum DiagnosticKind {
     /// Standalone documentation without an eligible declaration.
     DanglingDocumentation,
-    /// Repeated absolute declaration or collision with a built-in shape.
+    /// Same-file duplicate or collision with a generated or built-in shape.
     DuplicateShape(String),
+    /// Cross-file declarations differ after resolving their relationships.
+    IncompatibleShape(String),
+    /// Later and earlier shape or member IDs differing only in case.
+    ShapeIdConflict(String, String),
+    /// User declaration in the prelude namespace.
+    ReservedNamespace(String),
     /// Later import and earlier import with the same local name.
     ConflictingImports(String, String),
     /// Declaration and import with the same local name.
@@ -263,6 +269,11 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
             Self::DuplicateShape(id) => write!(f, "duplicate shape ID {id}"),
+            Self::IncompatibleShape(id) => write!(f, "incompatible definitions of {id}"),
+            Self::ShapeIdConflict(id, first) => {
+                write!(f, "shape ID {id} differs only in case from {first}")
+            }
+            Self::ReservedNamespace(id) => write!(f, "cannot define {id} in a reserved namespace"),
             Self::ConflictingImports(id, previous) => {
                 write!(f, "import {id} conflicts with earlier import {previous}")
             }

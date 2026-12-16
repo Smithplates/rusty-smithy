@@ -21,6 +21,7 @@ mod metadata;
 mod mixins;
 mod operation;
 pub mod prelude;
+mod reconcile;
 mod schema;
 mod shape_id;
 mod target;
@@ -246,14 +247,15 @@ impl std::error::Error for AssemblyError {}
 ///
 /// Relative member targets resolve through file-local imports, the current
 /// namespace, and the supported prelude, in that order.
+/// Equivalent cross-file declarations share traits and retain the first member order.
 /// Bare metadata references resolve in `smithy.api`.
 /// Stops on the first finding, even an unused missing import. For warning
 /// recovery and structured locations use [`assemble_with_diagnostics`].
 ///
 /// # Errors
 ///
-/// Returns a located error for duplicate shape IDs, conflicting imports or
-/// declarations, unknown references, and conflicting metadata values.
+/// Returns a located error for identity collisions, incompatible definitions,
+/// conflicting imports, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
     assemble_model(files, &mut |diagnostic| Err(diagnostic.into()))
 }
@@ -288,52 +290,17 @@ struct Declaration<'a> {
     inherited: BTreeMap<&'a str, (&'a str, &'a rusty_smithy_ast::Member)>,
 }
 
-fn index_declarations<'a, E>(
-    files: &[(&'a str, &'a Document)],
-    emit: &mut Emit<'_, E>,
-) -> Result<Declarations<'a>, E> {
-    let mut declarations = BTreeMap::new();
-    for &(source, document) in files {
-        let namespace = namespace(document);
-        for shape in shapes(document) {
-            let id = format!("{namespace}#{}", shape.name.value);
-            let (id, related) = match declarations.entry(id) {
-                Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                    let _ = entry.insert(Declaration {
-                        source,
-                        shape,
-                        inherited: BTreeMap::new(),
-                    });
-                    continue;
-                }
-                Entry::Occupied(entry) => {
-                    let original = entry.get();
-                    (
-                        entry.key().clone(),
-                        Some(SourceRange::new(original.source, &original.shape.name.span)),
-                    )
-                }
-                Entry::Vacant(entry) => (entry.into_key(), None),
-            };
-            emit(Diagnostic {
-                kind: DiagnosticKind::DuplicateShape(id),
-                primary: SourceRange::new(source, &shape.name.span),
-                related,
-            })?;
-        }
-    }
-
-    Ok(declarations)
-}
-
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
-    let mut declarations = index_declarations(files, emit)?;
+    let reconcile::Index {
+        mut declarations,
+        candidates,
+    } = reconcile::index(files, emit)?;
     let mut applications = traits::Applications::default();
     let mut bindings = Vec::with_capacity(files.len());
     let mut mixins = BTreeMap::new();
     let mut resources = BTreeMap::new();
     let mut entities = entity::Locations::default();
-    for &(source, document) in files {
+    for (&(source, document), shapes) in files.iter().zip(&candidates) {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, &declarations, emit)?;
         let scope = Scope::File {
@@ -341,7 +308,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             imports: &imports,
         };
         // Resource fields use the resource file's imports, even for forward bindings.
-        for shape in shapes(document)
+        for &shape in shapes.iter()
             .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
         {
             let id = format!("{namespace}#{}", shape.name.value);
@@ -396,6 +363,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     resolve_shapes(
         files,
         bindings,
+        candidates,
         &mut resolver,
         &mut entities,
         &mut |diagnostic| {
@@ -421,19 +389,20 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
 fn resolve_shapes<'a, E>(
     files: &[(&'a str, &'a Document)],
     bindings: Vec<BTreeMap<&'a str, &'a SpannedText>>,
+    candidates: Vec<Vec<&'a Shape>>,
     resolver: &mut target::Resolver<'a, '_>,
     entities: &mut entity::Locations,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
-    for (&(source, document), imports) in files.iter().zip(bindings) {
+    for ((&(source, document), imports), shapes) in files.iter().zip(bindings).zip(candidates) {
         let namespace = namespace(document);
         let scope = Scope::File {
             namespace,
             imports: &imports,
         };
-        for shape in shapes(document) {
+        for shape in shapes {
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
                 emit(Diagnostic {
@@ -444,7 +413,7 @@ fn resolve_shapes<'a, E>(
             }
             let fields = resolver.resolve_members(source, namespace, &imports, shape, &id, emit)?;
             let definition = match &shape.kind {
-                ShapeKind::Resource(_) => {
+                ShapeKind::Resource(properties) => {
                     if declarations
                         .get(&id)
                         .is_some_and(|d| std::ptr::eq(d.shape, shape))
@@ -452,8 +421,9 @@ fn resolve_shapes<'a, E>(
                         resolver
                             .ordered
                             .push((id, source, aggregate::Origin::Named(shape)));
+                        continue;
                     }
-                    continue;
+                    entities.resolve(&id, source, scope, declarations, properties, false)
                 }
                 ShapeKind::Service(properties) => {
                     entities.resolve(&id, source, scope, declarations, properties, true)
@@ -464,7 +434,7 @@ fn resolve_shapes<'a, E>(
                     scope,
                     declarations,
                     &resolver.model.traits,
-                    &mut io_uses,
+                    (!resolver.model.shapes.contains_key(&id)).then_some(&mut io_uses),
                     emit,
                 )?),
                 ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
@@ -483,17 +453,24 @@ fn resolve_shapes<'a, E>(
                     related: None,
                 })?;
             }
-            // Rejected prelude collisions have no declaration to validate.
-            if !declarations.contains_key(&id) {
-                continue;
-            }
-            if let Entry::Vacant(entry) = resolver.model.shapes.entry(id) {
-                resolver.ordered.push((
-                    entry.key().clone(),
-                    source,
-                    aggregate::Origin::Named(shape),
-                ));
-                let _ = entry.insert(definition);
+            match resolver.model.shapes.entry(id) {
+                Entry::Vacant(entry) => {
+                    resolver.ordered.push((
+                        entry.key().clone(),
+                        source,
+                        aggregate::Origin::Named(shape),
+                    ));
+                    let _ = entry.insert(definition);
+                }
+                Entry::Occupied(entry) if !entry.get().is_equivalent(&definition) => {
+                    let original = &declarations[entry.key()];
+                    emit(Diagnostic {
+                        kind: DiagnosticKind::IncompatibleShape(entry.key().clone()),
+                        primary: SourceRange::new(source, &shape.name.span),
+                        related: Some(SourceRange::new(original.source, &original.shape.name.span)),
+                    })?;
+                }
+                Entry::Occupied(_) => {}
             }
         }
     }
@@ -511,7 +488,7 @@ fn namespace(document: &Document) -> &str {
         .unwrap_or_default()
 }
 
-fn shapes(document: &Document) -> impl Iterator<Item = &Shape> {
+fn shapes(document: &Document) -> impl Iterator<Item = (&Shape, Option<&'static str>)> {
     document
         .statements
         .iter()
@@ -519,7 +496,7 @@ fn shapes(document: &Document) -> impl Iterator<Item = &Shape> {
             StatementKind::Shape(shape) => Some(shape),
             _ => None,
         })
-        .flat_map(|shape| operation::definitions(shape).map(|(definition, _)| definition))
+        .flat_map(operation::definitions)
 }
 
 fn resolve_imports<'a, E>(
