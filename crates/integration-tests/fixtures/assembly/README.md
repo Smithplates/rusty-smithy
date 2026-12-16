@@ -1,21 +1,29 @@
 # Smithy 2.0 assembly reference
 
-`weather.smithy` uses an import, an absolute ID, a forward reference and
-a prelude type. `expected.txt` records the Java assembler's resolved
-`references` metadata (including a quoted string and member ID) and user shapes in
-ID order, with members in declaration order. Rust tests read it without Java.
+`weather.smithy` and `types.smithy` cover all simple types, empty and populated
+structures, imports, absolute and forward targets, prelude lookup and metadata.
+`expected/` contains Java's native JSON AST and IDL. `rejected/` records the
+metadata conflict and both value positions. Ordinary Rust tests use these
+files offline. A partial Java model with errors is not a successful load.
 
-To regenerate from this directory on Linux with JDK 25:
+From this directory on Linux with JDK 25, Bash, curl and Cargo:
 
 ```sh
-work=$(mktemp -d)
-pin=4a9450b5a32d46e16cec876c0c1c0ec0948d593a
-curl -fsSL "https://codeload.github.com/smithy-lang/smithy/tar.gz/$pin" |
-  tar xz -C "$work" --strip-components=1
-find "$work"/smithy-{model,utils,jmespath}/src/main/java -name '*.java' \
-  ! -name module-info.java > "$work/sources.txt"
-javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
-cp="$work/classes:$work/smithy-model/src/main/resources"
-java -cp "$cp" Projection.java weather.smithy types.smithy > expected.txt
-java -cp "$cp" Projection.java types.smithy weather.smithy | diff -u expected.txt -
+bash check.sh              # compare fixtures and run live exchanges
+bash check.sh --regenerate # update fixtures first; review the diff
 ```
+
+The script builds [pinned Java](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a).
+To reuse that build, set `SMITHY_JAVA_CP` to the absolute classpath including
+the model resources. Both original file orders run through Rust → Java →
+Rust → Java and the reverse, separately for JSON AST and IDL. Each hop reads
+the previous output. Compare every compact JSON AST to the reference, reparse
+the IDL and require each writer's second output to match its first. Shape
+order in IDL ignores case first, unlike JSON. `active` tests this difference.
+The emoji and private-use keys distinguish UTF-16 from UTF-8 ordering.
+Members are deliberately not alphabetical. The collision fixture checks Java can load both
+Rust files when the namespace is `metadata`.
+
+Pinned Java emits a 2.1 IDL header even for this 2.0 subset. Only the test
+reader substitutes 2.0 for that header; it never rewrites the body. JSON ASTs
+pass unchanged. Do not use this adaptation to infer general 2.1 support.
