@@ -158,9 +158,12 @@ fn main() -> Result<()> {
     if !queries.is_empty() && inputs.len() > 1 {
         let limit = options.limit.get();
         let pairs = if is_structural {
-            let fingerprints = inputs
+            let fingerprints = entries
                 .iter()
-                .map(|code| structure::Fingerprint::from_source(code))
+                .map(|entry| {
+                    structure::Fingerprint::from_source(&entry.code)
+                        .with_context(|| format!("fingerprinting {entry}"))
+                })
                 .collect::<Result<Vec<_>>>()?;
             rank_neighbors(entries.len(), &queries, limit, threshold, |a, b| {
                 fingerprints[a].similarity(&fingerprints[b])

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter::Peekable;
 
-use anyhow::{Result, anyhow};
 use proc_macro2::{Delimiter, Punct, Spacing, TokenStream, TokenTree, token_stream};
+use quote::ToTokens;
 
 #[derive(Debug)]
 pub(super) struct Fingerprint {
@@ -23,12 +23,13 @@ enum Token {
 }
 
 impl Fingerprint {
-    /// Normalize a Rust token stream, assigning identifiers in first-use order.
-    pub(super) fn from_source(code: &str) -> Result<Self> {
-        let stream: TokenStream = code
-            .parse()
-            .map_err(|error| anyhow!("cannot tokenize Rust source: {error}"))?;
-        let tokens = normalize(stream);
+    /// Normalize a Rust function, assigning identifiers in first-use order.
+    pub(super) fn from_source(code: &str) -> syn::Result<Self> {
+        // This parser accepts free functions and methods, including `default fn`.
+        // Printing the parsed tokens separates adjacent borrows and generic closers
+        // while keeping compound operators joint.
+        let function = syn::parse_str::<syn::ImplItemFn>(code)?;
+        let tokens = normalize(function.to_token_stream());
         let mut trigrams = HashMap::new();
         for window in tokens.windows(3) {
             let mut hasher = DefaultHasher::new();
@@ -124,7 +125,8 @@ fn normalize(stream: TokenStream) -> Vec<Token> {
 fn read_punctuation(first: &Punct, trees: &mut Peekable<token_stream::IntoIter>) -> Token {
     let first_char = first.as_char();
     let mut chars = [first_char, '\0', '\0'];
-    // Joint punctuation only matters within a compound operator, e.g. `-=` but not `=-`.
+    // Opaque tokens (e.g. macro inputs) can still join independent punctuators.
+    // Group compound operators, e.g. `-=` but not `=-`.
     if first.spacing() == Spacing::Joint
         && let Some(TokenTree::Punct(second)) = trees.next_if(|tree| {
             matches!(tree, TokenTree::Punct(punct) if matches!(
@@ -186,23 +188,40 @@ mod tests {
         for (left, right) in [
             ("fn f(x:i32)->i32{x+x}", "fn g(y: i32) -> i32 { y + y }"),
             ("/// docs\nfn f(){//! docs\nx=-x;}", "fn f() { x = -x; }"),
-            ("x /* nested /* comment */ */ + x", "r#other + other"),
-            ("/* comment only */", ""),
+            (
+                "fn f() { x /* nested /* comment */ */ + x }",
+                "fn g() { r#other + other }",
+            ),
+            ("fn f(){/* comment only */}", "fn f(){}"),
+            (
+                "pub fn first() { let value = &&0; }",
+                "pub fn second() { let value = & &0; }",
+            ),
+            (
+                "pub fn first(value: Vec<Vec<u32>>) {}",
+                "pub fn second(value: Vec<Vec<u32> >) {}",
+            ),
+            ("fn f(){ m!(x=-y); }", "fn f(){ m!(x = -y); }"),
         ] {
-            assert_eq!(similarity(left, right).to_bits(), 1.0_f32.to_bits());
+            assert_eq!(
+                similarity(left, right).to_bits(),
+                1.0_f32.to_bits(),
+                "{left:?} vs {right:?}"
+            );
         }
     }
 
     #[test]
     fn preserves_token_differences() {
         for (left, right) in [
-            ("x + x", "x + y"),
-            ("x += y", "x + = y"),
-            ("x >>= y", "x >> = y"),
-            ("x = 1", "x = 2"),
-            ("x = true", "x = false"),
-            ("(x)", "[x]"),
-            ("return x", "break x"),
+            ("fn f(){ x + x }", "fn f(){ x + y }"),
+            ("fn f(){ m!(x += y); }", "fn f(){ m!(x + = y); }"),
+            ("fn f(){ m!(x >>= y); }", "fn f(){ m!(x >> = y); }"),
+            ("fn f(){ a && b }", "fn f(){ a & &b }"),
+            ("fn f(){ x = 1 }", "fn f(){ x = 2 }"),
+            ("fn f(){ x = true }", "fn f(){ x = false }"),
+            ("fn f(){ (x) }", "fn f(){ [x] }"),
+            ("fn f(){ return x }", "fn f(){ break x }"),
             ("#[doc = \"visible\"] fn f() {}", "fn f() {}"),
         ] {
             assert!(similarity(left, right) < 1.0, "{left:?} vs {right:?}");
@@ -213,7 +232,7 @@ mod tests {
     fn scores_small_edits_above_unrelated_code() {
         let source = "fn sum(a: i32, b: i32) -> i32 { let total = a + b; total }";
         let edited = "fn add(x: i32, y: i32) -> i32 { let result = x + y; result + 1 }";
-        let unrelated = "match animal { Bird => fly(), _ => walk() }";
+        let unrelated = "fn f() { match animal { Bird => fly(), _ => walk() } }";
         assert!(similarity(source, edited) > 0.7);
         assert!(similarity(source, edited) > similarity(source, unrelated));
     }
