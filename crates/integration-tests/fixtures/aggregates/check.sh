@@ -8,7 +8,7 @@ javac -d "$work" ../assembly/{Interchange,Diagnostics}.java
 java Interchange "$work/expected" data.smithy keys.smithy
 java Interchange "$work/reversed" keys.smithy data.smithy
 diff -ru "$work/expected" "$work/reversed"
-for name in key empty cycle unit; do
+for name in key empty cycle unit required blocked; do
     java Diagnostics "$name.smithy" > "$work/expected/$name.txt"
     grep -q '^ERROR ' "$work/expected/$name.txt"
 done

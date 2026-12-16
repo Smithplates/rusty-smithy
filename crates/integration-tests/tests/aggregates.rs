@@ -75,6 +75,8 @@ fn preserves_value_first_map_order_and_trivia() {
 #[test_case("key", "Integer", "Target"; "non string map key")]
 #[test_case("unit", "Unit", "UnitType"; "unit outside union")]
 #[test_case("cycle", "Rows", "ShapeRecursion"; "mutual collection recursion")]
+#[test_case("required", "Root", "ShapeRecursion"; "required structure cycle without prefix")]
+#[test_case("blocked", "Choice", "ShapeRecursion"; "union requires itself through structure")]
 #[test_case("empty", "Choice", "Union"; "no alternatives")]
 fn matches_java_errors(name: &str, first: &str, event: &str) {
     let path = format!("fixtures/aggregates/{name}.smithy");
@@ -137,6 +139,7 @@ fn rejects_aggregate_syntax(body: &str, token: &str) {
 #[test_case(r#""type":"union","members":{}"#, "requires at least one"; "empty union")]
 #[test_case(r#""type":"map","key":{"target":"smithy.api#Integer"},"value":{"target":"smithy.api#String"}"#, "map key"; "non string key")]
 #[test_case(r#""type":"list","member":{"target":"a#S"}"#, "invalid shape recursion"; "list cycle")]
+#[test_case(r#""type":"structure","members":{"next":{"target":"a#S","traits":{"smithy.api#required":{}}}}"#, "invalid shape recursion"; "required structure cycle")]
 #[test_case(r#""type":"list","member":{"target":"smithy.api#String"},"extra":{"target":"smithy.api#Integer"}"#, "unexpected member"; "unexpected direct field")]
 fn rejects_invalid_json(fields: &str, reason: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{"a#S":{{{fields}}}}}}}"#);
@@ -154,6 +157,38 @@ fn propagates_termination_through_deep_recursive_unions() {
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("deep", &doc)]).unwrap();
     assert_eq!(model.shapes.len(), 4097);
+}
+
+#[test_case("structure S { child: S }"; "optional edge")]
+#[test_case("structure S { @required next: U }\nunion U { loop: S stop: Unit }"; "terminating alternative")]
+#[test_case("structure S { @required items: L }\nlist L { member: S }"; "empty list")]
+#[test_case("structure S { @required x: T @required y: T }\nstructure T { back: S }\nunion U { only: S }"; "shared required target")]
+fn accepts_finite_instances(body: &str) {
+    let doc = parse_document(&format!("$version: \"2.0\"\nnamespace a\n{body}")).unwrap();
+    let model = assemble(&[("finite", &doc)]).unwrap();
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+}
+
+#[test]
+fn required_cycles_use_effective_traits_and_exclude_incoming_paths() {
+    let mut source = String::from("$version: \"2.0\"\nnamespace a\n");
+    for i in 0..4096 {
+        writeln!(source, "structure S{i} {{ @required next: S{} }}", i + 1).unwrap();
+    }
+    source.push_str("structure S4096 { back: S4095 }\napply S4096$back @required");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("deep", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [
+            DiagnosticKind::InvalidRecursion("a#S4095".into()),
+            DiagnosticKind::InvalidRecursion("a#S4096".into()),
+        ]
+    );
 }
 
 #[test_case("L$value"; "missing list member")]

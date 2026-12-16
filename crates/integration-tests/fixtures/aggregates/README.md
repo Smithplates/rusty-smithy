@@ -19,6 +19,10 @@ only, replace Java's emitted 2.1 IDL header with 2.0 before parsing.
 Rust preserves a `value`-first map through both writers; Java's map model
 orders `key` first. The shared fixture declares `key` first.
 
+`required.smithy` rejects both structures in the required cycle, not the
+incoming `Prefix`. `blocked.smithy` rejects only the union: it has no
+finite alternative, but the structure has no structure-only cycle.
+
 Compare error severity, category, line and count. Java points to the shape
 keyword for `Target`, `Union` and `ShapeRecursion`, and to the member name
 for `UnitType`. Rust marks the offending target or the shape name.

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
 
@@ -132,7 +132,8 @@ impl Model {
     }
 
     fn invalid_recursions(&self) -> BTreeSet<&str> {
-        let mut collections = HashMap::new();
+        let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut remaining = HashMap::new();
         let mut unions = BTreeSet::new();
         let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut terminating = Vec::new();
@@ -145,8 +146,39 @@ impl Model {
                     } else {
                         "value"
                     };
-                    if let Some(field) = fields.iter().find(|m| m.name == name) {
-                        let _ = collections.insert(id, field.target.as_str());
+                    if let Some(field) = fields.iter().find(|m| m.name == name)
+                        && matches!(
+                            self.shapes.get(&field.target),
+                            Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
+                        )
+                    {
+                        edges.entry(id).or_default().push(&field.target);
+                    }
+                }
+                ResolvedShape::Structure(fields) => {
+                    let mut count = 0;
+                    for field in fields {
+                        if !self
+                            .traits
+                            .get(&format!("{id}${}", field.name))
+                            .is_some_and(|values| values.contains_key("smithy.api#required"))
+                        {
+                            continue;
+                        }
+                        match self.shapes.get(&field.target) {
+                            Some(ResolvedShape::Structure(_)) => {
+                                edges.entry(id).or_default().push(&field.target);
+                            }
+                            Some(ResolvedShape::Union(_)) => {}
+                            _ => continue,
+                        }
+                        count += 1;
+                        parents.entry(&field.target).or_default().push(id);
+                    }
+                    if count == 0 {
+                        terminating.push(id);
+                    } else {
+                        let _ = remaining.insert(id, count);
                     }
                 }
                 ResolvedShape::Union(fields) if !fields.is_empty() => {
@@ -154,11 +186,10 @@ impl Model {
                     for field in fields {
                         if matches!(
                             self.shapes.get(&field.target),
-                            Some(ResolvedShape::Union(_))
+                            Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
                         ) {
                             parents.entry(&field.target).or_default().push(id);
                         } else {
-                            // Structures have no required members in this subset.
                             terminating.push(id);
                             break;
                         }
@@ -168,28 +199,67 @@ impl Model {
             }
         }
         while let Some(id) = terminating.pop() {
-            if unions.remove(id)
-                && let Some(containers) = parents.remove(id)
-            {
-                terminating.extend(containers);
+            let _ = unions.remove(id);
+            if let Some(containers) = parents.remove(id) {
+                for parent in containers {
+                    // A union needs one terminating alternative, a structure
+                    // needs every required member (including repeated targets).
+                    if let Some(count) = remaining.get_mut(parent) {
+                        *count -= 1;
+                        if *count != 0 {
+                            continue;
+                        }
+                    }
+                    terminating.push(parent);
+                }
             }
         }
+        add_cycles(&edges, &mut unions);
+        unions
+    }
+}
 
-        // Each collection has one outgoing value edge. Remove each path once,
-        // reporting only its cyclic suffix, never a chain leading into a cycle.
-        let mut invalid = unions;
-        let mut path = Vec::new();
-        for start in self.shapes.keys() {
-            let mut id = start.as_str();
-            path.clear();
-            while let Some(next) = collections.remove(id) {
-                path.push(id);
-                id = next;
-            }
-            if let Some(first) = path.iter().position(|&step| step == id) {
-                invalid.extend(&path[first..]);
+// Iterative Kosaraju traversal. Only cyclic components are errors; a
+// required path leading into one does not make the prefix a cycle.
+fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet<&'a str>) {
+    let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut finished = Vec::new();
+    let mut stack = Vec::new();
+    for &root in edges.keys() {
+        stack.push((root, false));
+        while let Some((id, leaving)) = stack.pop() {
+            if leaving {
+                finished.push(id);
+            } else if visited.insert(id) {
+                stack.push((id, true));
+                if let Some(children) = edges.get(id) {
+                    for &child in children {
+                        reverse.entry(child).or_default().push(id);
+                        stack.push((child, false));
+                    }
+                }
             }
         }
-        invalid
+    }
+    let mut component = Vec::new();
+    let mut pending = Vec::new();
+    for root in finished.into_iter().rev() {
+        if !visited.contains(root) {
+            continue;
+        }
+        component.clear();
+        pending.push(root);
+        while let Some(id) = pending.pop() {
+            if visited.remove(id) {
+                component.push(id);
+                if let Some(parents) = reverse.get(id) {
+                    pending.extend(parents);
+                }
+            }
+        }
+        if component.len() > 1 || edges.get(root).is_some_and(|next| next.contains(&root)) {
+            invalid.extend(component.iter().copied());
+        }
     }
 }
