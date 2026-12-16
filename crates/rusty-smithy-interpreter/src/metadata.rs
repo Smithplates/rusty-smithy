@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
 
-use crate::{AssemblyError, ResolvedShape, is_prelude_id};
+use crate::{Diagnostic, DiagnosticKind, Emit, ResolvedShape, SourceRange, is_prelude_id};
 
 /// A resolved metadata value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,17 +21,26 @@ pub enum MetadataValue {
     Object(BTreeMap<String, Self>),
 }
 
-pub(super) fn assemble_metadata(
+pub(super) fn assemble_metadata<E>(
     files: &[(&str, &Document)],
     shapes: &BTreeMap<String, ResolvedShape>,
-) -> Result<BTreeMap<String, MetadataValue>, AssemblyError> {
+    emit: &mut Emit<'_, E>,
+) -> Result<BTreeMap<String, MetadataValue>, E> {
     let mut metadata = BTreeMap::new();
     for &(source, document) in files {
         for statement in &document.statements {
             let StatementKind::Metadata { key, value } = &statement.kind else {
                 continue;
             };
-            let resolved = resolve_node(source, value, shapes)?;
+            let mut valid = true;
+            let resolved = resolve_node(source, value, shapes, &mut |diagnostic| {
+                valid = false;
+                emit(diagnostic)
+            })?;
+            if !valid {
+                // An invalid value cannot establish a definition or cause a conflict.
+                continue;
+            }
             match metadata.entry(key.value.as_str()) {
                 Entry::Vacant(entry) => {
                     let _ = entry.insert((resolved, source, &value.span));
@@ -44,14 +53,11 @@ pub(super) fn assemble_metadata(
                         }
                         (previous, resolved) if are_equal(previous, &resolved) => {}
                         _ => {
-                            return Err(AssemblyError::at(
-                                source,
-                                &value.span,
-                                format!(
-                                    "metadata conflict for key `{}`; first defined in {} at bytes {}..{}",
-                                    key.value, first_source, first_span.start, first_span.end,
-                                ),
-                            ));
+                            emit(Diagnostic {
+                                kind: DiagnosticKind::MetadataConflict(key.value.clone()),
+                                primary: SourceRange::new(source, &value.span),
+                                related: Some(SourceRange::new(first_source, first_span)),
+                            })?;
                         }
                     }
                 }
@@ -64,11 +70,12 @@ pub(super) fn assemble_metadata(
         .collect())
 }
 
-fn resolve_node(
+fn resolve_node<E>(
     source: &str,
     node: &Node,
     shapes: &BTreeMap<String, ResolvedShape>,
-) -> Result<MetadataValue, AssemblyError> {
+    emit: &mut Emit<'_, E>,
+) -> Result<MetadataValue, E> {
     Ok(match &node.kind {
         NodeKind::String(value) => MetadataValue::String(value.clone()),
         NodeKind::Number(value) => MetadataValue::Number(value.clone()),
@@ -81,25 +88,30 @@ fn resolve_node(
                 format!("smithy.api#{value}")
             };
             if !has_shape_id(shapes, &id) {
-                return Err(AssemblyError::at(
-                    source,
-                    &node.span,
-                    format!("unknown metadata target {id}"),
-                ));
+                emit(Diagnostic {
+                    kind: DiagnosticKind::UnknownMetadataTarget(id.clone()),
+                    primary: SourceRange::new(source, &node.span),
+                    related: None,
+                })?;
             }
             MetadataValue::String(id)
         }
         NodeKind::Array(values) => MetadataValue::Array(
             values
                 .iter()
-                .map(|value| resolve_node(source, value, shapes))
+                .map(|value| resolve_node(source, value, shapes, emit))
                 .collect::<Result<_, _>>()?,
         ),
         NodeKind::Object(entries) => MetadataValue::Object(
             entries
                 .iter()
-                .map(|(key, value)| Ok((key.value.clone(), resolve_node(source, value, shapes)?)))
-                .collect::<Result<_, AssemblyError>>()?,
+                .map(|(key, value)| {
+                    Ok((
+                        key.value.clone(),
+                        resolve_node(source, value, shapes, emit)?,
+                    ))
+                })
+                .collect::<Result<_, E>>()?,
         ),
     })
 }

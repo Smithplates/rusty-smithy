@@ -1,6 +1,7 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
 
@@ -8,8 +9,10 @@ use rusty_smithy_ast::{
     Document, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
 };
 
+mod diagnostic;
 mod metadata;
 
+pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
 
 /// A model assembled from one or more Smithy documents.
@@ -101,20 +104,6 @@ pub struct AssemblyError {
     pub message: String,
 }
 
-impl AssemblyError {
-    fn new(source: &str, text: &SpannedText, message: String) -> Self {
-        Self::at(source, &text.span, message)
-    }
-
-    fn at(source: &str, span: &Range<usize>, message: String) -> Self {
-        Self {
-            source: source.to_owned(),
-            span: span.clone(),
-            message,
-        }
-    }
-}
-
 impl fmt::Display for AssemblyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -132,66 +121,111 @@ impl std::error::Error for AssemblyError {}
 /// Relative member targets resolve through file-local imports, the current
 /// namespace, and the supported prelude, in that order.
 /// Bare metadata references resolve in `smithy.api`.
+/// Stops on the first finding, even an unused missing import. For warning
+/// recovery and structured locations use [`assemble_with_diagnostics`].
 ///
 /// # Errors
 ///
 /// Returns a located error for duplicate shape IDs, conflicting imports or
 /// declarations, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
-    let mut declarations = BTreeSet::new();
+    assemble_model(files, &mut |diagnostic| Err(diagnostic.into()))
+}
+
+/// Validate all files, retaining a model only for success or warnings alone.
+///
+/// Findings follow declaration indexing, then each file's imports and member
+/// targets, then metadata. Each pass follows input and syntax order.
+#[must_use]
+pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
+    let mut diagnostics = Vec::new();
+    let Ok(model) = assemble_model(files, &mut |diagnostic| {
+        diagnostics.push(diagnostic);
+        Ok::<_, Infallible>(())
+    });
+    let publish = diagnostics
+        .iter()
+        .all(|d| d.severity() == Severity::Warning);
+    AssemblyReport {
+        model: publish.then_some(model),
+        diagnostics,
+    }
+}
+
+type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
+type Declarations<'a> = BTreeMap<String, (&'a str, &'a Range<usize>)>;
+
+struct ImportBinding<'a> {
+    target: &'a SpannedText,
+    is_resolved: bool,
+}
+
+fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+    let mut declarations = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
-            if is_prelude_id(&id) || !declarations.insert(id) {
-                return Err(AssemblyError::new(
-                    source,
-                    &shape.name,
-                    format!("duplicate shape ID {namespace}#{}", shape.name.value),
-                ));
-            }
+            let (id, related) = match declarations.entry(id) {
+                Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
+                    let _ = entry.insert((source, &shape.name.span));
+                    continue;
+                }
+                Entry::Occupied(entry) => {
+                    let &(first, span) = entry.get();
+                    (entry.key().clone(), Some(SourceRange::new(first, span)))
+                }
+                Entry::Vacant(entry) => (entry.into_key(), None),
+            };
+            emit(Diagnostic {
+                kind: DiagnosticKind::DuplicateShape(id),
+                primary: SourceRange::new(source, &shape.name.span),
+                related,
+            })?;
         }
     }
 
     let mut resolved = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
-        let imports = resolve_imports(source, document, &declarations)?;
+        let imports = resolve_imports(source, document, &declarations, emit)?;
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
-                return Err(AssemblyError::new(
-                    source,
-                    &shape.name,
-                    format!("declaration {id} conflicts with import {import}"),
-                ));
+                emit(Diagnostic {
+                    kind: DiagnosticKind::ImportCollision(id.clone(), import.target.value.clone()),
+                    primary: SourceRange::new(source, &shape.name.span),
+                    related: Some(SourceRange::new(source, &import.target.span)),
+                })?;
             }
             let shape = match &shape.kind {
                 ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
                 ShapeKind::Structure { members, .. } => {
-                    let members = members
-                        .iter()
-                        .map(|member| {
-                            let target = resolve_target(
-                                source,
-                                namespace,
-                                &imports,
-                                &declarations,
-                                &member.target,
-                            )?;
-                            Ok(ResolvedMember {
-                                name: member.name.value.clone(),
-                                target,
-                            })
-                        })
-                        .collect::<Result<_, AssemblyError>>()?;
-                    ResolvedShape::Structure(members)
+                    let mut fields = Vec::with_capacity(members.len());
+                    for member in members {
+                        let target = resolve_target(
+                            source,
+                            namespace,
+                            &imports,
+                            &declarations,
+                            &member.target,
+                            emit,
+                        )?;
+                        fields.push(ResolvedMember {
+                            name: member.name.value.clone(),
+                            target,
+                        });
+                    }
+                    ResolvedShape::Structure(fields)
                 }
             };
-            drop(resolved.insert(id, shape));
+            // Metadata can reference members of the first accepted definition.
+            if !is_prelude_id(&id) {
+                let _ = resolved.entry(id).or_insert(shape);
+            }
         }
     }
-    let metadata = metadata::assemble_metadata(files, &resolved)?;
+    let metadata = metadata::assemble_metadata(files, &resolved, emit)?;
     Ok(Model {
         shapes: resolved,
         metadata,
@@ -219,70 +253,92 @@ fn shapes(document: &Document) -> impl Iterator<Item = &Shape> {
         })
 }
 
-fn resolve_imports<'a>(
+fn resolve_imports<'a, E>(
     source: &str,
     document: &'a Document,
-    declarations: &BTreeSet<String>,
-) -> Result<BTreeMap<&'a str, &'a str>, AssemblyError> {
-    let mut imports = BTreeMap::new();
+    declarations: &Declarations<'_>,
+    emit: &mut Emit<'_, E>,
+) -> Result<BTreeMap<&'a str, ImportBinding<'a>>, E> {
+    let mut imports: BTreeMap<&str, ImportBinding<'_>> = BTreeMap::new();
     for statement in &document.statements {
         let StatementKind::Use(import) = &statement.kind else {
             continue;
         };
         let id = import.value.as_str();
         let name = id.split_once('#').map_or(id, |(_, name)| name);
-        if let Some(previous) = imports.insert(name, id) {
-            return Err(AssemblyError::new(
-                source,
-                import,
-                format!("import {id} conflicts with earlier import {previous}"),
-            ));
-        }
-        if !declarations.contains(id) && !is_prelude_id(id) {
-            return Err(AssemblyError::new(
-                source,
-                import,
-                format!("unknown import {id}"),
-            ));
+        match imports.entry(name) {
+            Entry::Occupied(entry) => {
+                let previous = entry.get();
+                emit(Diagnostic {
+                    kind: DiagnosticKind::ConflictingImports(
+                        id.to_owned(),
+                        previous.target.value.clone(),
+                    ),
+                    primary: SourceRange::new(source, &import.span),
+                    related: Some(SourceRange::new(source, &previous.target.span)),
+                })?;
+            }
+            Entry::Vacant(entry) => {
+                let is_resolved = declarations.contains_key(id) || is_prelude_id(id);
+                let _ = entry.insert(ImportBinding {
+                    target: import,
+                    is_resolved,
+                });
+                if !is_resolved {
+                    emit(Diagnostic {
+                        kind: DiagnosticKind::UnknownImport(id.to_owned()),
+                        primary: SourceRange::new(source, &import.span),
+                        related: None,
+                    })?;
+                }
+            }
         }
     }
     Ok(imports)
 }
 
-fn resolve_target(
+fn resolve_target<E>(
     source: &str,
     namespace: &str,
-    imports: &BTreeMap<&str, &str>,
-    declarations: &BTreeSet<String>,
+    imports: &BTreeMap<&str, ImportBinding<'_>>,
+    declarations: &Declarations<'_>,
     target: &Target,
-) -> Result<String, AssemblyError> {
-    let (id, text) = match target {
+    emit: &mut Emit<'_, E>,
+) -> Result<String, E> {
+    let (id, text, import) = match target {
         Target::Absolute(text) => {
-            if declarations.contains(&text.value) || is_prelude_id(&text.value) {
-                return Ok(text.value.clone());
+            let id = text.value.clone();
+            if declarations.contains_key(&id) || is_prelude_id(&id) {
+                return Ok(id);
             }
-            (text.value.clone(), text)
+            (id, text, None)
         }
         Target::Relative(text) => {
-            let name = text.value.as_str();
-            if let Some(&id) = imports.get(name) {
-                return Ok(id.to_owned());
+            let name = &text.value;
+            if let Some(binding) = imports.get(name.as_str()) {
+                let id = binding.target.value.clone();
+                if binding.is_resolved {
+                    return Ok(id);
+                }
+                (id, text, Some(binding.target))
+            } else {
+                let local_id = format!("{namespace}#{name}");
+                if declarations.contains_key(&local_id) {
+                    return Ok(local_id);
+                }
+                if is_prelude_name(name) {
+                    return Ok(format!("smithy.api#{name}"));
+                }
+                (local_id, text, None)
             }
-            let local_id = format!("{namespace}#{name}");
-            if declarations.contains(&local_id) {
-                return Ok(local_id);
-            }
-            if is_prelude_name(name) {
-                return Ok(format!("smithy.api#{name}"));
-            }
-            (local_id, text)
         }
     };
-    Err(AssemblyError::new(
-        source,
-        text,
-        format!("unknown target {id}"),
-    ))
+    emit(Diagnostic {
+        kind: DiagnosticKind::UnknownTarget(id.clone()),
+        primary: SourceRange::new(source, &text.span),
+        related: import.map(|import| SourceRange::new(source, &import.span)),
+    })?;
+    Ok(id)
 }
 
 /// Whether an absolute ID names a built-in shape in the supported prelude.
