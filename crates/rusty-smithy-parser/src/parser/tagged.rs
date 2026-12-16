@@ -63,17 +63,32 @@ fn hex_pair(high: u8, low: u8) -> Option<u8> {
 fn hex_bytes(content: &str) -> Option<Vec<u8>> {
     let mut result = Vec::new();
     for line in content.split_inclusive('\n') {
-        let mut bytes = line.bytes().peekable();
-        while let Some(high) = bytes.next() {
+        let mut bytes = line.bytes().enumerate();
+        while let Some((index, high)) = bytes.next() {
             match high {
                 b'#' => break,
-                b'/' if bytes.peek() == Some(&b'/') && line.ends_with('\n') => break,
+                b'/' if is_hex_slash_comment(&line[index..]) => break,
                 b' ' | b'\t' | b',' | b'\n' => {}
-                _ => result.push(hex_pair(high, bytes.next()?)?),
+                _ => result.push(hex_pair(high, bytes.next()?.1)?),
             }
         }
     }
     Some(result)
+}
+
+fn is_hex_slash_comment(text: &str) -> bool {
+    let Some(body) = text
+        .strip_prefix("//")
+        .and_then(|body| body.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    // Only LineComment restricts the first scalar; DocumentationComment starts with ///.
+    body.starts_with('/')
+        || body
+            .chars()
+            .next()
+            .is_none_or(|ch| matches!(ch, '\t' | ' '..='.' | '0'..='\u{10fff}'))
 }
 
 fn binary_bytes(content: &str) -> Option<Vec<u8>> {
@@ -304,6 +319,20 @@ mod tests {
         assert_eq!(preview_metadata(&source).unwrap(), *value);
     }
 
+    #[test]
+    fn lowers_tag_after_separated_exponent_marker() {
+        let source = r#"metadata x=[1 e#re"x"]"#;
+        let NodeKind::Array(values) = preview_metadata(source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let [number, id, regex] = values.as_slice() else {
+            panic!("expected number, shape ID, and regex");
+        };
+        assert_eq!(number.kind, NodeKind::Number("1".into()));
+        assert_eq!(id.kind, NodeKind::ShapeId("e".into()));
+        assert_eq!(regex.kind, NodeKind::String("x".into()));
+    }
+
     #[test_case(r#"#re"^\d+\"$""#, r#""^\\d+\\\"$""#; "raw regex retains escaped quote")]
     #[test_case("#re \t\"\"\" \r\n  ^\\d  \r\n  +$\r\n  \"\"\"", r#""^\\d+$""#; "regex block strips indentation and joins lines")]
     #[test_case("#re \"x\ny\\n\"", r#""xy\\n""#; "quoted regex only strips actual newlines")]
@@ -315,6 +344,10 @@ mod tests {
     #[test_case(r#"#hex "ff,00""#, r#""/wA=""#; "comma between hex pairs")]
     #[test_case("#hex \"ff // note\n00\"", r#""/wA=""#; "line comment between hex pairs")]
     #[test_case("#hex \"\"\"\r\n  ff /// note\r\n  00\r\n  \"\"\"", r#""/wA=""#; "documentation comment between hex pairs")]
+    #[test_case("#hex \"ff //\u{10fff}\n00\"", r#""/wA=""#; "line comment at first scalar limit")]
+    #[test_case("#hex \"ff // \u{11000}\n00\"", r#""/wA=""#; "line comment above limit after space")]
+    #[test_case("#hex \"ff ///\u{11000}\n00\"", r#""/wA=""#; "documentation comment above line comment limit")]
+    #[test_case("#hex \"ff //\n00\"", r#""/wA=""#; "empty line comment between hex pairs")]
     #[test_case("#hex \"\"\"\n  81 # array\n  c1\tfb\n  \"\"\"", r#""gcH7""#; "hex block resumes after comment")]
     #[test_case("#hex \"# nothing\"", "\"\""; "empty hex")]
     #[test_case(r#"#timestamp "2024-01-01T05:30:00.123999+05:30""#, "1704067200.123"; "offset truncated to millis")]
@@ -350,8 +383,11 @@ mod tests {
     #[test_case("#hex \"f,f\"", "\"f,f\"", "expected hexadecimal byte pairs"; "comma within hex pair")]
     #[test_case("#hex \"f// note\nf\"", "\"f// note\nf\"", "expected hexadecimal byte pairs"; "line comment within hex pair")]
     #[test_case("#hex \"ff // note\"", "\"ff // note\"", "expected hexadecimal byte pairs"; "unterminated hex line comment")]
+    #[test_case("#hex \"ff //\u{11000}\n00\"", "\"ff //\u{11000}\n00\"", "expected hexadecimal byte pairs"; "line comment first scalar above limit")]
     #[test_case("#hex \"ff / note\n00\"", "\"ff / note\n00\"", "expected hexadecimal byte pairs"; "single slash between hex pairs")]
     #[test_case("#hex \"é\"", "\"é\"", "expected hexadecimal byte pairs"; "nonhex utf8")]
+    #[test_case(r#"[1e#re"x"]"#, "1e", "expected node value"; "incomplete lowercase exponent before tag")]
+    #[test_case(r#"[1E#re"x"]"#, "1E", "expected node value"; "incomplete uppercase exponent before tag")]
     #[test_case("{#re \"key\":0}", "#", "expected identifier or quoted key"; "object key")]
     fn rejects_invalid_tagged_nodes(input: &str, token: &str, message: &str) {
         let source = format!("metadata x={input}");

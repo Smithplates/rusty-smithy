@@ -168,7 +168,7 @@ fn scan_number(rest: &str, allow_tags: bool) -> (Kind, usize) {
 // Prefer an exponent unless it strands ID punctuation or an underscore-only
 // identifier. Without digits, keep e/E with an identifier but reject a lone e/E.
 fn starts_adjacent_id(after: &str, has_digits: bool, allow_tags: bool) -> bool {
-    if allow_tags && has_digits && has_tagged_literal_prefix(after) {
+    if allow_tags && has_tagged_literal_prefix(after) {
         return false;
     }
     if after.starts_with('_') {
