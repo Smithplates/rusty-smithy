@@ -154,6 +154,32 @@ fn links_each_use_of_a_missing_import_to_one_warning() {
 }
 
 #[test]
+fn conflicting_import_keeps_the_first_unresolved_binding() {
+    let source = "$version: \"2.0\"\nnamespace test\nuse missing#String\nuse smithy.api#String\nstructure S { a: String }";
+    let document = parse_document(source).unwrap();
+    let files = [("test", &document)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [warning, collision, target] = report.diagnostics.as_slice() else {
+        panic!("expected one warning, one collision, and one target error");
+    };
+    assert_eq!(warning.kind, Kind::UnknownImport("missing#String".into()));
+    assert_eq!(warning.severity(), Severity::Warning);
+    assert_eq!(
+        collision.kind,
+        Kind::ConflictingImports("smithy.api#String".into(), "missing#String".into())
+    );
+    assert_eq!(collision.severity(), Severity::Error);
+    assert_eq!(collision.related.as_ref(), Some(&warning.primary));
+    assert_eq!(target.kind, Kind::UnknownTarget("missing#String".into()));
+    assert_eq!(target.severity(), Severity::Error);
+    assert_eq!(target.related.as_ref(), Some(&warning.primary));
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, warning.primary.span);
+    assert_eq!(strict.message, "unknown import missing#String");
+}
+
+#[test]
 fn conflict_preserves_both_value_ranges_after_utf8() {
     let first = "$version: \"2.0\"\n// café\nmetadata \"α\" = \"💧\"";
     let second = "$version: \"2.0\"\r\nmetadata \"α\" = false";
