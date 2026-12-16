@@ -1,11 +1,10 @@
 //! Smithy JSON AST interchange for the supported model subset.
 
 use std::collections::HashSet;
-use std::fmt;
+use std::{fmt, io};
 
 use rusty_smithy_interpreter::Model;
 use serde::de::{self, MapAccess, Visitor};
-use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
@@ -31,8 +30,21 @@ fn check_key(key: &str) -> Result<(), String> {
 /// Returns an error if the model is invalid or cannot be serialized.
 /// The raw JSON codec reserves the key `$serde_json::private::RawValue`.
 pub fn to_json_ast(model: &Model) -> Result<String, String> {
-    crate::validate_model(model)?;
-    encode::write(model)
+    serde_json::to_string(&encode::prepare(model)?).map_err(|error| error.to_string())
+}
+
+/// Write the compact JSON AST from [`to_json_ast`] directly to a writer.
+///
+/// # Errors
+///
+/// Preserves write errors and reports invalid models as [`io::ErrorKind::InvalidData`].
+pub fn to_json_writer(writer: impl io::Write, model: &Model) -> io::Result<()> {
+    serde_json::to_writer(writer, &encode::prepare(model).map_err(invalid_data)?)
+        .map_err(Into::into)
+}
+
+fn invalid_data(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// Read a Smithy 2.0 JSON AST into the resolved model.
@@ -50,15 +62,20 @@ pub fn from_json_ast(json: &str) -> Result<Model, String> {
     Ok(model)
 }
 
+/// Read a complete UTF-8 JSON AST into memory and decode it with [`from_json_ast`].
+///
+/// # Errors
+///
+/// Preserves read errors and reports invalid input as [`io::ErrorKind::InvalidData`].
+pub fn from_json_reader(reader: impl io::Read) -> io::Result<Model> {
+    from_json_ast(&io::read_to_string(reader)?).map_err(invalid_data)
+}
+
 struct Object<K, V>(Vec<(K, V)>);
 
 impl<K: Serialize, V: Serialize> Serialize for Object<K, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (key, value) in &self.0 {
-            map.serialize_entry(key, value)?;
-        }
-        map.end()
+        serializer.collect_map(self.0.iter().map(|(key, value)| (key, value)))
     }
 }
 
@@ -97,7 +114,9 @@ impl<'de> Deserialize<'de> for InputObject<'de> {
 
 #[cfg(test)]
 mod tests {
-    use super::{from_json_ast, to_json_ast};
+    use std::io::{self, ErrorKind};
+
+    use super::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
     use rusty_smithy_interpreter::MetadataValue;
 
     #[test]
@@ -172,6 +191,10 @@ mod tests {
     fn rejects_invalid_model_in_both_directions() {
         let json = r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"structure","members":{"a":{"target":"ns#Missing"}}}}}"#;
         assert!(from_json_ast(json).unwrap_err().contains("ns#Missing"));
+        assert_eq!(
+            from_json_reader(json.as_bytes()).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
 
         let mut model = from_json_ast(r#"{"smithy":"2.0"}"#).unwrap();
         drop(
@@ -180,6 +203,39 @@ mod tests {
                 .insert("bad number".into(), MetadataValue::Number("null".into())),
         );
         assert!(to_json_ast(&model).is_err());
+        assert_eq!(
+            to_json_writer(io::sink(), &model).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn preserves_io_errors() {
+        struct Broken;
+
+        impl io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(ErrorKind::PermissionDenied, "read denied"))
+            }
+        }
+
+        impl io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(ErrorKind::BrokenPipe, "pipe closed"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let error = from_json_reader(Broken).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "read denied");
+        let model = from_json_ast(r#"{"smithy":"2"}"#).unwrap();
+        let error = to_json_writer(Broken, &model).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "pipe closed");
     }
 
     #[test]
@@ -209,6 +265,10 @@ mod tests {
         }"#;
         let model = from_json_ast(json).unwrap();
         let output = to_json_ast(&model).unwrap();
+        let mut bytes = Vec::new();
+        to_json_writer(&mut bytes, &model).unwrap();
+        assert_eq!(bytes, output.as_bytes());
+        assert_eq!(from_json_reader(bytes.as_slice()).unwrap(), model);
         assert_eq!(
             output,
             concat!(

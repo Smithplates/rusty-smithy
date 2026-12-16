@@ -5,7 +5,8 @@ use serde_json::value::RawValue;
 
 use super::{Object, VERSION};
 
-pub(super) fn write(model: &Model) -> Result<String, String> {
+pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
+    crate::validate_model(model)?;
     let mut output = JsonModel {
         smithy: VERSION,
         metadata: Object(Vec::new()),
@@ -13,7 +14,7 @@ pub(super) fn write(model: &Model) -> Result<String, String> {
     };
     model.visit(&mut output)?;
     sort_metadata_keys(&mut output.metadata.0);
-    serde_json::to_string(&output).map_err(|error| error.to_string())
+    Ok(output)
 }
 
 #[derive(Serialize)]
@@ -33,7 +34,19 @@ struct JsonShape<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    members: Option<Object<&'a str, JsonMember<'a>>>,
+    members: Option<Members<'a>>,
+}
+
+struct Members<'a>(&'a [ResolvedMember]);
+
+impl Serialize for Members<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0
+                .iter()
+                .map(|ResolvedMember { name, target }| (name, JsonMember { target })),
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -70,22 +83,11 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
         id: &'a str,
         members: &'a [ResolvedMember],
     ) -> Result<(), Self::Error> {
-        let members = members
-            .iter()
-            .map(|member| {
-                (
-                    member.name.as_str(),
-                    JsonMember {
-                        target: &member.target,
-                    },
-                )
-            })
-            .collect();
         self.shapes.0.push((
             id,
             JsonShape {
                 kind: "structure",
-                members: Some(Object(members)),
+                members: Some(Members(members)),
             },
         ));
         Ok(())
