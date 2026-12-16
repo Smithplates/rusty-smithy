@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{Shape, SimpleType, Target};
 
+use crate::shape_id::root_case_collision;
 use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, prelude};
 
 const DEFAULT: &str = "smithy.api#default";
@@ -10,9 +11,14 @@ impl Model {
     /// Check aggregate constraints after checking unique names and resolving targets.
     ///
     /// # Errors
-    /// Returns the first invalid member set, target type, default target or recursive definition.
+    /// Returns the first case-only ID collision, invalid member set, target type,
+    /// default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
+        let mut folded_ids = HashMap::new();
         for id in self.shapes.keys() {
+            if let Some(previous) = root_case_collision(id, &mut folded_ids) {
+                return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
+            }
             if let Some((_, kind)) = self.aggregate_errors(id).into_iter().next() {
                 return Err(kind);
             }
@@ -84,12 +90,10 @@ impl Model {
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
-            let kind = if !required.is_empty() && !required.contains(&name) {
-                DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
-            } else if matches!(shape, ResolvedShape::Union(_))
-                && !names.insert(name.to_ascii_lowercase())
-            {
+            let kind = if !names.insert(name.to_ascii_lowercase()) {
                 DiagnosticKind::MemberCaseCollision(format!("{id}${name}"))
+            } else if !required.is_empty() && !required.contains(&name) {
+                DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if target == "smithy.api#Unit" && !matches!(shape, ResolvedShape::Union(_)) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if matches!(shape, ResolvedShape::Map(_))
@@ -120,7 +124,7 @@ impl Model {
         self.shapes.get(target).map_or_else(
             || {
                 prelude::lookup(target).is_some_and(|shape| {
-                    !matches!(shape.kind, "list" | "map")
+                    !matches!(shape.kind, "list" | "map" | "enum" | "intEnum")
                         && SimpleType::from_keyword(shape.kind).is_none()
                 })
             },
@@ -137,7 +141,9 @@ impl Model {
             }
             None => prelude::lookup(target).is_some_and(|shape| {
                 let namespace = container.split_once('#').map_or("", |(ns, _)| ns);
-                shape.is_visible_from(namespace) && !shape.is_trait && shape.kind != "string"
+                shape.is_visible_from(namespace)
+                    && !shape.is_trait
+                    && !matches!(shape.kind, "string" | "enum")
             }),
         }
     }
@@ -180,7 +186,12 @@ impl Model {
         for (id, shape) in &self.shapes {
             let id = id.as_str();
             let is_union = match shape {
-                ResolvedShape::Union(members) if !members.is_empty() => true,
+                ResolvedShape::Union(members) if members.is_empty() => {
+                    // Already invalid on its own; it cannot introduce a recursion edge.
+                    terminating.push(id);
+                    continue;
+                }
+                ResolvedShape::Union(_) => true,
                 ResolvedShape::Structure(_) => false,
                 _ => continue,
             };
