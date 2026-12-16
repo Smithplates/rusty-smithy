@@ -1,0 +1,8 @@
+string example.types#City
+integer example.types#Station
+structure example.weather#Forecast
+  city: example.types#City
+  station: example.types#Station
+  summary: example.weather#Summary
+  temperature: smithy.api#Double
+string example.weather#Summary

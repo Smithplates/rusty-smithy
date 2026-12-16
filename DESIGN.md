@@ -1,7 +1,7 @@
 # Smithy IDL design
 
-Target a subset of Smithy 2.0 first. A useful first milestone loads two files
-in either order and resolves a structure member to a scalar in the other file.
+The first Smithy 2.0 subset loads two files in either order and resolves
+a structure member to a scalar in the other file.
 The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
 [shape ID rules](https://smithy.io/2.0/spec/model.html) define behavior.
 
@@ -21,12 +21,17 @@ The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
 3. `rusty-smithy-interpreter` indexes declarations across all documents before
    resolving references. Imports belong to a file. Absolute IDs bypass lookup;
    relative roots select import, same namespace, then prelude. Check existence
-   after selection, without falling back from a missing import. Resolve member
-   suffixes against the selected shape. Keep the resolved model separate.
+   after selection, without falling back from a missing import. Keep the
+   resolved model separate. Member suffixes are deferred.
 
-Add crate dependencies as their first consumers land. Both parser and
-interpreter will depend on the AST; neither needs to depend on the other.
-`integration-tests` will exercise the pipeline through public APIs.
+Both parser and interpreter depend on the AST. `integration-tests` exercises
+the pipeline through public APIs.
+
+The supported [prelude](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/resources/software/amazon/smithy/model/loader/prelude.smithy#L9-L60)
+includes 13 simple types, seven `Primitive` types and `Unit`. Assembly
+rejects undefined imports even when unused, where Java can warn. It rejects
+duplicate shape IDs even for equivalent definitions; merging equivalent
+definitions and general model validation are deferred.
 
 ## Compatibility and verification
 

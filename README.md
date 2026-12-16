@@ -28,6 +28,27 @@ The parser preserves `City` as a relative target and `smithy.api#Double` as
 an absolute target. It accepts forward and unknown references. A repeated
 member name is a syntax error at the second name.
 
+## Assemble a model
+
+Pass each parsed document and its source name to `rusty_smithy_interpreter::assemble`.
+The interpreter indexes all declarations before resolving members, so file
+order does not affect a successful model.
+
+```rust
+use rusty_smithy_interpreter::assemble;
+use rusty_smithy_parser::parse_document;
+
+let weather = parse_document("namespace weather\nuse places#City\nstructure Forecast { city: City }")?;
+let places = parse_document("namespace places\nstring City")?;
+let model = assemble(&[("weather.smithy", &weather), ("places.smithy", &places)])?;
+assert!(model.shapes.contains_key("weather#Forecast"));
+```
+
+Relative targets use file-local imports, then the current namespace across
+all files, then the supported prelude. Absolute targets bypass lookup.
+The model contains user declarations with absolute member targets. Errors
+identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
+
 ## Development
 
 Use stable Rust with rustfmt and Clippy. From the workspace root:

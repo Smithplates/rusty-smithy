@@ -115,6 +115,7 @@ name = "integration-tests"
 version = "0.1.0"
 dependencies = [
  "rusty-smithy-ast",
+ "rusty-smithy-interpreter",
  "rusty-smithy-parser",
 ]
 
@@ -167,6 +168,9 @@ version = "0.1.0"
 [[package]]
 name = "rusty-smithy-interpreter"
 version = "0.1.0"
+dependencies = [
+ "rusty-smithy-ast",
+]
 
 [[package]]
 name = "rusty-smithy-parser"
