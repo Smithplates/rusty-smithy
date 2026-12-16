@@ -18,6 +18,9 @@ java Interchange "$work/expected" weather.smithy types.smithy
 java Interchange "$work/rejected" conflict.smithy
 java Interchange "$work/lexical" lexical.smithy
 java Interchange "$work/traits" traits/definitions.smithy traits/applications.smithy
+java Interchange "$work/mixed" ../compatibility/{api,types}.smithy ../protocol-index/indexed.smithy
+java Interchange "$work/reverse" ../protocol-index/indexed.smithy ../compatibility/{types,api}.smithy
+diff -ru "$work/mixed" "$work/reverse"
 if java Interchange "$work/invalid" incomplete-decimal.smithy 2>"$work/decimal.log"; then
   echo "Java accepted an incomplete decimal" >&2
   exit 1
@@ -28,11 +31,13 @@ for input in diagnostics/*.smithy; do
   java Diagnostics "$input" > "$work/${input%.smithy}.txt"
 done
 if [[ ${1:-} == --regenerate ]]; then
+  cp "$work/mixed/model.json" ../compatibility/model.json
   cp -R "$work/expected" "$work/rejected" .
   cp "$work/lexical/model.json" lexical.json
   cp "$work/traits/model.json" traits/model.json
   cp "$work"/diagnostics/*.txt diagnostics/
 fi
+diff -u ../compatibility/model.json "$work/mixed/model.json"
 diff -ru --exclude='*.smithy' diagnostics "$work/diagnostics"
 diff -u lexical.json "$work/lexical/model.json"
 diff -u traits/model.json "$work/traits/model.json"

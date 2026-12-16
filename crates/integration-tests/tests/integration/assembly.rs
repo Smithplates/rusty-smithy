@@ -20,6 +20,7 @@ const OPERATIONS: &str = include_str!("../../fixtures/operations/model.json");
 const DEFAULTS: &str = include_str!("../../fixtures/defaults/expected/model.json");
 const ENTITIES: &str = include_str!("../../fixtures/entities/model.json");
 const ENTITY_MIXINS: &str = "fixtures/entities/mixins";
+const MIXED: &str = include_str!("../../fixtures/compatibility/model.json");
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
@@ -311,7 +312,7 @@ fn matches_java_conflict_and_detects_location_changes() {
     assert_ne!(conflict(&format!("\n{source}")), DIAGNOSTIC);
 }
 
-fn java(directory: &Path, inputs: &Files) -> PathBuf {
+fn java(directory: &Path, inputs: &[(String, String)]) -> PathBuf {
     fs::create_dir(directory).unwrap();
     let mut command = Command::new("java");
     let _ = command.arg("Interchange").arg(directory.join("out"));
@@ -325,9 +326,47 @@ fn java(directory: &Path, inputs: &Files) -> PathBuf {
 }
 
 #[test]
+fn reloads_mixed_version_java_projection_without_rewriting_headers() {
+    let model = from_json_ast(MIXED).unwrap();
+    let output = Output::from_model(&model);
+    assert_eq!(from_json_ast(&output.json).unwrap(), model);
+    assert_eq!(load_idl(&output.idl, Origin::Rust), model);
+    let input = &model.shapes["example.api#SearchInput"];
+    assert_eq!(
+        input
+            .members()
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        ["filters", "query"]
+    );
+    let map = &model.shapes[&input.members()[0].target];
+    assert_eq!(
+        map.members()[1].target,
+        model.shapes["example.api#SearchOutput"].members()[0].target
+    );
+}
+
+fn mixed_interchange(work: &Path) {
+    let expected = from_json_ast(MIXED).unwrap();
+    let rust = Output::from_model(&expected);
+    let java_idl = Output::read(&java(&work.join("mixed-idl"), &rust.idl));
+    let java_json = Output::read(&java(
+        &work.join("mixed-json"),
+        &[("model.json".into(), rust.json)],
+    ));
+    assert_eq!(java_idl, java_json);
+    assert_eq!(from_json_ast(&java_idl.json).unwrap(), expected);
+    // Until #39 opens the version gate, only Java consumes the 2.1 spelling.
+    let reloaded = Output::read(&java(&work.join("mixed-reload"), &java_idl.idl));
+    assert_eq!(reloaded, java_idl);
+}
+
+#[test]
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
 fn live_interchange() {
     let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    mixed_interchange(&work);
     Output::read(&work.join("traits")).verify(TRAITS);
     let annotated = Output::from_model(&from_json_ast(TRAITS).unwrap());
     Output::read(&java(&work.join("annotated"), &annotated.idl)).verify(TRAITS);
