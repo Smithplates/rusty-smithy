@@ -97,11 +97,15 @@ pub enum DiagnosticKind {
     UnexpectedMember(String),
     /// A union has no alternatives.
     EmptyUnion(String),
+    /// A union or enum member ID differs from another only in ASCII case.
+    MemberCaseCollision(String),
+    /// The default trait cannot apply to this shape or member.
+    InvalidDefaultTarget(String),
     /// Map key targeting a non-string shape.
     InvalidMapKey(String),
     /// Non-union member targeting the prelude unit type.
     UnitTarget(String),
-    /// Collection cycle or union with no terminating alternative.
+    /// Collection cycle or structure or union with no finite value.
     InvalidRecursion(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
@@ -119,7 +123,7 @@ pub enum DiagnosticKind {
     InvalidEnumValue(String, &'static str),
     /// Another member already has this value.
     DuplicateEnumValue(String),
-    /// Member index is outside the positive signed 32-bit range.
+    /// Member index is malformed or outside the positive signed 32-bit range.
     InvalidMemberIndex,
     /// Incompatible applications to the same target.
     TraitConflict {
@@ -174,6 +178,8 @@ impl fmt::Display for DiagnosticKind {
             Self::MissingMember(id) => write!(f, "missing member {id}"),
             Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),
             Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
+            Self::MemberCaseCollision(id) => write!(f, "case-insensitive member ID collision: {id}"),
+            Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
             Self::UnitTarget(id) => {
                 write!(f, "only union members can target smithy.api#Unit: {id}")
@@ -189,9 +195,9 @@ impl fmt::Display for DiagnosticKind {
                 write!(f, "expected {expected} enum value for {id}")
             }
             Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
-            Self::InvalidMemberIndex => {
-                f.write_str("member index must be between 1 and 2147483647")
-            }
+            Self::InvalidMemberIndex => f.write_str(
+                "member index must use decimal digits without leading zeros and be between 1 and 2147483647",
+            ),
             Self::TraitConflict { target, trait_id } => {
                 write!(f, "conflicting trait {trait_id} on {target}")
             }

@@ -22,8 +22,8 @@ Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
 See the [Java comparison](crates/integration-tests/fixtures/enums).
-Inline collections, mixins, resource bindings, defaults and member-qualified
-aggregate targets are unsupported. Statements, imports and aggregate
+Inline collections, mixins, resource bindings, default assignment syntax and
+member-qualified aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
 statements; the final line break is optional.
@@ -70,13 +70,18 @@ assert!(model.shapes.contains_key("weather#Forecast"));
 
 Relative targets use file-local imports, then the current namespace across
 all files, then the supported prelude. Absolute targets bypass lookup.
+Private prelude shapes can be imported or targeted only within `smithy.api`.
+Metadata cannot reference private prelude IDs. Absolute metadata IDs can
+reference user-defined shapes and members. Trait definitions cannot be
+member targets.
 The model contains user declarations with absolute member targets. Errors
 identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
 
 Lists require `member`; maps require `key` targeting a string and `value`.
-Unions require at least one alternative and may target `smithy.api#Unit`.
-Collection recursion must pass through a structure or union. A recursive
-union needs a terminating alternative. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
+Unions require at least one alternative, reject case-only member name collisions,
+and may target `smithy.api#Unit`. Collection recursion must pass through a
+structure or union. A union needs a terminating alternative; a structure needs
+all of its required targets to terminate. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
 
 ### Operations
 
