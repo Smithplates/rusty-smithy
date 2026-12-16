@@ -290,9 +290,12 @@ impl Parser<'_> {
         self.skip_space();
         let _ = self.expect(Kind::Colon, "expected colon after version")?;
         self.skip_space();
-        let value = self
-            .quoted_text()
-            .ok_or_else(|| self.error("expected quoted version string"))?;
+        // A control value is a node; only the key excludes text blocks.
+        let value = match self.current.kind {
+            Kind::Quoted | Kind::TextBlock => decode_string(self.text()),
+            _ => None,
+        }
+        .ok_or_else(|| self.error("expected quoted version string"))?;
         if !matches!(value.as_str(), "2" | "2.0") {
             let mut parts = value.split('.');
             let is_number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
@@ -353,6 +356,8 @@ mod tests {
             ("\"\"", "malformed Smithy version"),
             ("\"1.0\"", "unsupported Smithy version"),
             ("\"2.1\"", "unsupported Smithy version"),
+            ("\"\"\"\n2.1\"\"\"", "unsupported Smithy version"),
+            ("\"\"\"\n2.0\n\"\"\"", "malformed Smithy version"),
         ] {
             let input = format!("$version: {value}");
             let error = parse_document(&input).unwrap_err();
@@ -364,6 +369,7 @@ mod tests {
     #[test]
     fn reports_first_unexpected_token() {
         for (input, token) in [
+            ("$\"\"\"\nversion\"\"\": \"2.0\"", "\"\"\"\nversion\"\"\""),
             ("$version:\"2\"\n$version:\"2\"", "$"),
             ("namespace a\n$version:\"2\"", "$"),
             ("namespace a\nnamespace b", "namespace"),

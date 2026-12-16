@@ -2,6 +2,7 @@
 
 mod assembly;
 mod headers;
+mod lexical;
 mod metadata;
 mod nodes;
 mod resolution;

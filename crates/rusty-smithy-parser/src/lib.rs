@@ -28,7 +28,20 @@ pub fn is_valid_identifier(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_identifier;
+    use super::{is_valid_identifier, is_valid_number};
+
+    #[test]
+    fn numbers_must_consume_the_entire_input() {
+        for valid in ["0", "-0.0", "1E+3", "-12.3e-4", "1e99999999999999999999999"] {
+            assert!(is_valid_number(valid), "{valid:?}");
+        }
+        for invalid in [
+            "", "-", "+1", "01", "-00", ".1", "1.", "2e", "2e+", "2E-", "1e2#City", "1true", " 1",
+            "1\n",
+        ] {
+            assert!(!is_valid_number(invalid), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn identifier_grammar() {
