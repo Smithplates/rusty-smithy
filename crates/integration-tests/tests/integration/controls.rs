@@ -168,6 +168,7 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
 }
 
 #[test_case("#", "expected node value"; "bare hash")]
+#[test_case("#\"unterminated", "expected node value"; "unterminated quote without tag")]
 #[test_case("# hex \"01\"", "expected node value"; "separated tag identifier")]
 #[test_case("#1 \"01\"", "expected node value"; "adjacent number")]
 #[test_case("#hex", "expected node value"; "missing opening quote")]
