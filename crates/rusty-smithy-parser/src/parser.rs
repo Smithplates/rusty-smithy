@@ -1,4 +1,5 @@
 mod node;
+mod tagged;
 mod traits;
 
 use std::collections::HashSet;
@@ -48,6 +49,8 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         current: next_token(source, 0),
         effective_version: Version::V2_0,
         dangling_documentation: Vec::new(),
+        #[cfg(test)]
+        preview_2_1: false,
     };
     let mut statements = Vec::new();
     parser.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
@@ -118,10 +121,16 @@ struct Parser<'a> {
     current: Token,
     effective_version: Version,
     dangling_documentation: Vec<Range<usize>>,
+    #[cfg(test)]
+    preview_2_1: bool,
 }
 
 impl Parser<'_> {
     fn supports_2_1_syntax(&self) -> bool {
+        #[cfg(test)]
+        if self.preview_2_1 {
+            return true;
+        }
         match self.effective_version {
             Version::V2_0 => false,
         }

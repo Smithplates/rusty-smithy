@@ -71,6 +71,7 @@ impl Parser<'_> {
             Kind::Hash if !self.supports_2_1_syntax() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
+            Kind::Hash => self.parse_tagged_literal()?,
             _ => return Err(self.error("expected node value")),
         };
         Ok(Node {

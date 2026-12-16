@@ -2,6 +2,26 @@
 
 use rusty_smithy_ast::{NodeKind, StatementKind};
 use rusty_smithy_parser::parse_document;
+use test_case::test_case;
+
+#[test_case(r#"#re "x""#; "regex")]
+#[test_case(r#"#b "x""#; "binary")]
+#[test_case(r#"#hex "ff""#; "hex")]
+#[test_case(r#"#timestamp "1970-01-01T00:00:00Z""#; "timestamp")]
+fn rejects_tagged_values_in_smithy_2_0(literal: &str) {
+    let prefix = "$version: \"2.0\"\nmetadata x=";
+    let error = parse_document(&format!("{prefix}{literal}")).unwrap_err();
+    assert_eq!(error.span, prefix.len()..prefix.len() + 1);
+    assert_eq!(error.message, "tagged string literals require Smithy 2.1");
+}
+
+#[test]
+fn tagged_metadata_does_not_enable_smithy_2_1() {
+    let source = include_str!("../../fixtures/tagged/values.smithy");
+    let error = parse_document(source).unwrap_err();
+    assert_eq!(&source[error.span], "\"2.1\"");
+    assert_eq!(error.message, "unsupported Smithy version");
+}
 
 #[test]
 fn distinguishes_exponents_from_adjacent_shape_ids() {
