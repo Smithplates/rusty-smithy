@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue as Value, Severity, assemble, assemble_with_diagnostics,
@@ -7,11 +9,12 @@ use test_case::test_case;
 
 const SOURCE: &str = include_str!("../../fixtures/traits/annotations.smithy");
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.traits\n";
+const NO_DOCUMENTATION: [Range<usize>; 0] = [];
 
 #[test]
 fn attaches_documentation_before_explicit_traits() {
     let doc = parse_document(SOURCE).unwrap();
-    assert!(doc.dangling_documentation.is_empty());
+    assert_eq!(doc.dangling_documentation, NO_DOCUMENTATION);
     let [_, _, _, _, _, declaration, _, _] = doc.statements.as_slice() else {
         panic!("expected three raw documentation lines");
     };
@@ -103,6 +106,77 @@ fn preserves_singular_and_block_apply_in_order() {
     assert_eq!(&SOURCE[twenty.span.clone()], "20");
 }
 
+#[test_case("apply S /// café\r\n@deprecated", &["/// café"]; "single")]
+#[test_case("apply S /// café\r\n{ @deprecated /// after trait\r\n}", &["/// café", "/// after trait"]; "block")]
+#[test_case("apply S @deprecated(/// before key\r\nmessage /// before colon\r\n: \"test\" /// after value\r\n)", &[
+    "/// before key", "/// before colon", "/// after value"
+]; "shorthand argument")]
+fn preserves_inline_apply_documentation(body: &str, expected: &[&str]) {
+    let source = format!("{HEADER}string S\n{body}\nstring T");
+    let doc = parse_document(&source).unwrap();
+    let [_, _, _, apply, comments @ .., next] = doc.statements.as_slice() else {
+        panic!("expected apply, raw documentation and following shape");
+    };
+    assert!(matches!(apply.kind, StatementKind::Apply { .. }));
+    assert_eq!(&source[apply.span.clone()], body);
+    let raw: Vec<_> = comments
+        .iter()
+        .map(|comment| {
+            let StatementKind::Documentation(text) = &comment.kind else {
+                panic!("expected raw documentation");
+            };
+            let start = source.find(text).unwrap();
+            assert_eq!(comment.span, start..start + text.len());
+            text.as_str()
+        })
+        .collect();
+    assert_eq!(raw, expected);
+    assert_eq!(doc.dangling_documentation, NO_DOCUMENTATION);
+    let StatementKind::Shape(shape) = &next.kind else {
+        panic!("expected T");
+    };
+    assert_eq!(shape.annotations.documentation, None);
+}
+
+#[test]
+fn preserves_nested_documentation_in_member_traits() {
+    let source = format!(
+        "{HEADER}structure S {{\n @t([{{/// before entry\n x: [\n /// café\n 1]}}])\n a: String\n b: String\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let [_, _, declaration] = doc.statements.as_slice() else {
+        panic!("expected S");
+    };
+    let StatementKind::Shape(shape) = &declaration.kind else {
+        panic!("expected structure");
+    };
+    let ShapeKind::Structure {
+        members,
+        documentation,
+    } = &shape.kind
+    else {
+        panic!("expected structure");
+    };
+    let [entry, value] = documentation.as_slice() else {
+        panic!("expected both raw comments");
+    };
+    assert_eq!(entry.value, "/// before entry");
+    assert_eq!(value.value, "/// café");
+    for comment in documentation {
+        let start = source.find(&comment.value).unwrap();
+        assert_eq!(comment.span, start..start + comment.value.len());
+    }
+    assert_eq!(
+        doc.dangling_documentation.as_slice(),
+        std::slice::from_ref(&value.span)
+    );
+    assert!(
+        members
+            .iter()
+            .all(|member| member.annotations.documentation.is_none())
+    );
+}
+
 #[test_case("@t", None; "omitted")]
 #[test_case("@t( , )", None; "empty")]
 #[test_case("@t(null)", Some(&NodeKind::Null); "explicit null")]
@@ -138,6 +212,43 @@ fn permits_adjacent_shorthand_pairs_and_comments_before_colon() {
     assert_eq!(entries.len(), 2);
 }
 
+#[test_case("1e:", "1", "e"; "bare exponent marker as key")]
+#[test_case("1E2:", "1", "E2"; "unsigned exponent as key")]
+#[test_case("-1.5E2, // key\n:", "-1.5", "E2"; "trivia before key colon")]
+#[test_case("1E2next:", "1E2", "next"; "prefer viable exponent")]
+#[test_case("1e+2 next:", "1e+2", "next"; "signed exponent")]
+fn parses_exponents_at_shorthand_key_boundaries(pair: &str, number: &str, key: &str) {
+    let source = format!("{HEADER}@t(x:{pair}true) string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S");
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand");
+    };
+    let [(first, value), (second, flag)] = entries.as_slice() else {
+        panic!("expected two pairs");
+    };
+    assert_eq!(first.value, "x");
+    assert_eq!(value.kind, NodeKind::Number(number.into()));
+    assert_eq!(&source[value.span.clone()], number);
+    assert_eq!(second.value, key);
+    assert_eq!(&source[second.span.clone()], key);
+    assert_eq!(flag.kind, NodeKind::Boolean(true));
+}
+
+#[test_case("@t(x:", "1e", ")"; "incomplete shorthand exponent")]
+#[test_case("@t(x:", "1e+", ":true)"; "incomplete signed exponent")]
+#[test_case("@t(x:", "01E2", ":true)"; "leading zero")]
+#[test_case("@t(x:[", "1e", ":true])"; "nested array exponent")]
+#[test_case("@t({x:1E2", ":", "true})"; "explicit object requires separator")]
+fn rejects_malformed_numbers_and_non_shorthand_boundaries(before: &str, bad: &str, after: &str) {
+    let prefix = format!("{HEADER}{before}");
+    let error = parse_document(&format!("{prefix}{bad}{after} string S")).unwrap_err();
+    assert_eq!(error.span, prefix.len()..prefix.len() + bad.len());
+}
+
 #[test]
 fn counts_shorthand_toward_node_depth() {
     let prefix = format!("{HEADER}@t(x: {}", "[".repeat(63));
@@ -153,9 +264,24 @@ fn ignores_inline_and_separates_non_adjacent_groups() {
         "{HEADER}string S /// inline\r\n/// old\r\n\r\n  /// current\r\n\t///\tmore\r\n@t\r\n/// late\r\nstructure T {{ /// inline\r\n a: S }}"
     );
     let doc = parse_document(&source).unwrap();
-    let StatementKind::Shape(shape) = &doc.statements.last().unwrap().kind else {
+    let [.., declaration, late_comment] = doc.statements.as_slice() else {
+        panic!("expected T and its prefix trivia");
+    };
+    let StatementKind::Shape(shape) = &declaration.kind else {
         panic!("expected T")
     };
+    assert_eq!(
+        &source[declaration.span.clone()],
+        "@t\r\n/// late\r\nstructure T { /// inline\r\n a: S }"
+    );
+    assert_eq!(
+        late_comment.kind,
+        StatementKind::Documentation("/// late".into())
+    );
+    assert!(
+        doc.statements
+            .is_sorted_by_key(|statement| statement.span.start)
+    );
     assert_eq!(
         shape.annotations.documentation.as_ref().unwrap().value,
         "current\n\tmore"
@@ -169,6 +295,53 @@ fn ignores_inline_and_separates_non_adjacent_groups() {
     };
     assert_eq!(&source[old.clone()], "/// old");
     assert_eq!(&source[late.clone()], "/// late");
+    assert_eq!(late_comment.span, *late);
+}
+
+#[test_case(",/// docs,\nstring S", "/// docs,", "docs,"; "comma before comment")]
+#[test_case("/// docs\n,string S", "/// docs", "docs"; "comma before shape")]
+#[test_case("/// first\r\n \t,/// ,second\r\n,string S", "/// first\r\n \t,/// ,second", "first\n,second"; "comma before continuation")]
+fn attaches_documentation_across_comma_whitespace(body: &str, raw: &str, expected: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(doc.dangling_documentation, NO_DOCUMENTATION);
+    let StatementKind::Shape(shape) = &doc.statements.last().unwrap().kind else {
+        panic!("expected S");
+    };
+    let docs = shape.annotations.documentation.as_ref().unwrap();
+    assert_eq!(docs.value, expected);
+    assert_eq!(&source[docs.span.clone()], raw);
+}
+
+#[test_case("\n"; "LF")]
+#[test_case("\r\n"; "CRLF")]
+fn retains_one_dangling_group_before_members(newline: &str) {
+    let orphan = format!("/// café{newline}\t/// orphan");
+    let source = format!(
+        "{HEADER}structure S {{{newline}\t{orphan}{newline} \t{newline} a: String{newline} b: String{newline}}}"
+    );
+
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S");
+    };
+    let ShapeKind::Structure { members, .. } = &shape.kind else {
+        panic!("expected structure");
+    };
+    assert_eq!(members.len(), 2);
+    assert!(
+        members
+            .iter()
+            .all(|member| member.annotations.documentation.is_none())
+    );
+    let report = assemble_with_diagnostics(&[("test", &doc)]);
+    assert!(report.model.is_some());
+    let [warning] = report.diagnostics.as_slice() else {
+        panic!("expected a single dangling group");
+    };
+    assert_eq!(warning.kind, DiagnosticKind::DanglingDocumentation);
+    let start = source.find(&orphan).unwrap();
+    assert_eq!(warning.primary.span, start..start + orphan.len());
 }
 
 #[test]
@@ -276,6 +449,50 @@ fn conflicting_documentation_reports_both_sources() {
     assert_eq!(
         &second[error.primary.span.clone()],
         "@documentation(\"other\")"
+    );
+}
+
+#[test_case("@t string S\n/// trailing", &[
+    (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
+    (DiagnosticKind::DanglingDocumentation, "/// trailing"),
+]; "annotation before trailing warning")]
+#[test_case("structure S {\n a: Missing\n /// orphan\n\n @t b: String\n}\napply S @t", &[
+    (DiagnosticKind::DanglingDocumentation, "/// orphan"),
+    (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
+    (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
+    (DiagnosticKind::UnknownTarget("example.traits#Missing".into()), "Missing"),
+]; "member and apply before target validation")]
+#[test_case("structure S {\n @t\n /// late\n a: Missing\n}", &[
+    (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
+    (DiagnosticKind::DanglingDocumentation, "/// late"),
+    (DiagnosticKind::UnknownTarget("example.traits#Missing".into()), "Missing"),
+]; "member prefix warning before target")]
+#[test_case("/// orphan\n\nuse other#Missing\n@t string S\nstring S", &[
+    (DiagnosticKind::DuplicateShape("example.traits#S".into()), "S"),
+    (DiagnosticKind::UnknownImport("other#Missing".into()), "other#Missing"),
+    (DiagnosticKind::DanglingDocumentation, "/// orphan"),
+    (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
+]; "declaration and import precedence")]
+fn reports_trait_diagnostics_in_syntax_order(body: &str, expected: &[(DiagnosticKind, &str)]) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("test", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let actual: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.kind.clone(),
+                &source[diagnostic.primary.span.clone()],
+            )
+        })
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        assemble(&files).unwrap_err().span,
+        report.diagnostics[0].primary.span
     );
 }
 
