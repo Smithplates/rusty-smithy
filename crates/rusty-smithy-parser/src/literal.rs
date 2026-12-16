@@ -24,7 +24,7 @@ fn strip_incidental_spaces(content: &str) -> String {
     let leading_spaces = |line: &str| line.len() - line.trim_start_matches(' ').len();
     let indent = preceding
         .split('\n')
-        .filter(|line| !line.trim_start_matches(' ').is_empty())
+        .filter(|line| !line.trim_start_matches([' ', '\t']).is_empty())
         .map(leading_spaces)
         .fold(leading_spaces(last), usize::min);
 
@@ -116,6 +116,12 @@ mod tests {
             ),
             ("\"\"\"\n    a\n  \"\"\"", "  a\n"),
             ("\"\"\"\n    a\n  \n\"\"\"", "    a\n\n"),
+            ("\"\"\"\n    foo\n\t\n    bar\n    \"\"\"", "foo\n\t\nbar\n"),
+            (
+                "\"\"\"\n    foo\n \t \n    bar\n    \"\"\"",
+                "foo\n\t\nbar\n",
+            ),
+            ("\"\"\"\n    foo\n  \t\"\"\"", "  foo\n\t"),
             ("\"\"\"\n    a\n      b\"\"\"", "a\n  b"),
             ("\"\"\"\n  \ta\t \n  \"\"\"", "\ta\t\n"),
             ("\"\"\"\r\n  a \\\r\n  b\\u0020 \r\n  \"\"\"", "a b \n"),

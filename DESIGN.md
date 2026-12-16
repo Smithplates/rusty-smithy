@@ -54,6 +54,15 @@ Compare small fixtures against Java at `smithy-lang/smithy` commit
 Java's [version selection](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Version.java#L63-L89)
 already knows 2.1.
 
+For text blocks, follow the [IDL indentation rules](https://smithy.io/2.0/spec/idl.html#incidental-white-space-removal):
+interior lines containing only spaces and tabs do not set the common indent,
+but the final line still counts. Pinned Java lets interior blank lines
+containing tabs reduce the indent. Follow the [opening grammar](https://smithy.io/2.0/spec/idl.html#smithy-idl-abnf)
+and require LF or CRLF after three quotes and optional spaces or tabs.
+Without that newline, `["""hello"]` holds two quoted strings, `""` and
+`"hello"`. Pinned Java commits to a text block on three quotes and rejects
+this array; it also rejects a tab before the opening newline.
+
 For 2.0 structures, keep raw documentation lines and their byte ranges,
 including those before `{` and just before `}`. Java clears or warns about
 unattached comments and turns attached lines into traits. Trait attachment

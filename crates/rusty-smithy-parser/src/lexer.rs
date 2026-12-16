@@ -71,7 +71,7 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
         Some('[') => (Kind::LeftBracket, 1),
         Some(']') => (Kind::RightBracket, 1),
         Some('=') => (Kind::Equals, 1),
-        Some('"') if rest.starts_with("\"\"\"") => scan_string(rest, "\"\"\"", Kind::TextBlock),
+        Some('"') if has_text_block_opening(rest) => scan_string(rest, "\"\"\"", Kind::TextBlock),
         Some('"') => scan_string(rest, "\"", Kind::Quoted),
         Some(ch) => (Kind::Invalid, ch.len_utf8()),
         None => (Kind::Eof, 0),
@@ -115,15 +115,15 @@ fn scan_number(rest: &str) -> (Kind, usize) {
     (kind, rest.len() - tail.len())
 }
 
+fn has_text_block_opening(rest: &str) -> bool {
+    rest.strip_prefix("\"\"\"").is_some_and(|body| {
+        let opening = body.trim_start_matches([' ', '\t']);
+        opening.starts_with('\n') || opening.starts_with("\r\n")
+    })
+}
+
 fn scan_string(rest: &str, delimiter: &str, mut kind: Kind) -> (Kind, usize) {
     let body = &rest[delimiter.len()..];
-    if kind == Kind::TextBlock {
-        let opening = body.trim_start_matches([' ', '\t']);
-        if !opening.starts_with('\n') && !opening.starts_with("\r\n") {
-            kind = Kind::Invalid;
-        }
-    }
-
     let mut escaped = false;
     for (index, ch) in body.char_indices() {
         match ch {
@@ -246,8 +246,10 @@ mod tests {
                 Kind::TextBlock,
                 "\"\"\" \t\r\né \\\"\"\" \"\n\"\"\"",
             ),
-            ("\"\"\"é\"\"\":", Kind::Invalid, "\"\"\"é\"\"\""),
-            ("\"\"\"\r\"\"\":", Kind::Invalid, "\"\"\"\r\"\"\""),
+            ("\"\"\"é\"\"\":", Kind::Quoted, "\"\""),
+            ("\"\"\"\r\"\"\":", Kind::Quoted, "\"\""),
+            ("\"\"\" \t\r\"\"\":", Kind::Quoted, "\"\""),
+            ("\"\"\" \t\n\"\"\":", Kind::TextBlock, "\"\"\" \t\n\"\"\""),
             ("\"\"\"\n\0\"\"\":", Kind::Invalid, "\"\"\"\n\0\"\"\""),
             ("\"\"\"\n\"\"", Kind::Invalid, "\"\"\"\n\"\""),
         ]);

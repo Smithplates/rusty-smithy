@@ -133,6 +133,7 @@ mod tests {
             ("metadata x=[", "01", "]"),
             ("metadata x=", "1e+", ""),
             ("metadata x=", r#""\q""#, ""),
+            ("metadata x=\"\"", "\"hello\"", ""),
             ("metadata x=", "#", "hex \"01\""),
             ("metadata x=foo.bar", "", ""),
             ("metadata x=a#B$", "", ""),
@@ -157,7 +158,8 @@ mod tests {
 
     #[test]
     fn accepts_adjacent_array_values_and_text_blocks() {
-        let source = "metadata x=[1true-2 // comment\n\"\"\"\n  hello\n  \"\"\"]";
+        let source =
+            "metadata x=[1true-2\"\"\"hello\" // comment\n\"\"\" \t\r\n  hello\r\n  \"\"\"]";
         let document = parse_document(source).unwrap();
         let super::StatementKind::Metadata { value, .. } = &document.statements[0].kind else {
             panic!("expected metadata");
@@ -165,8 +167,10 @@ mod tests {
         let super::NodeKind::Array(values) = &value.kind else {
             panic!("expected array");
         };
-        assert_eq!(values.len(), 4);
-        assert_eq!(values[3].kind, super::NodeKind::String("hello\n".into()));
+        assert_eq!(values.len(), 6);
+        assert_eq!(values[3].kind, super::NodeKind::String(String::new()));
+        assert_eq!(values[4].kind, super::NodeKind::String("hello".into()));
+        assert_eq!(values[5].kind, super::NodeKind::String("hello\n".into()));
     }
 
     #[test]
