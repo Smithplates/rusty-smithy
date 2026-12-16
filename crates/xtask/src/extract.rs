@@ -7,7 +7,6 @@ use syn::{Ident, ImplItemFn, ItemFn, TraitItemFn};
 pub(super) struct Function {
     pub(super) name: String,
     pub(super) start: usize,
-    pub(super) end: usize,
     pub(super) code: String,
 }
 
@@ -30,7 +29,6 @@ impl Extractor {
                 .map(|code| Function {
                     name: name.to_string(),
                     start: span.start().line,
-                    end: span.end().line,
                     code,
                 })
                 .ok_or_else(|| syn::Error::new(span, "function source is unavailable")),
@@ -84,11 +82,11 @@ mod tests {
     }
 
     #[test]
-    fn preserves_utf8_source_and_inclusive_line_numbers() {
+    fn preserves_utf8_source_and_start_line() {
         let code = "#[test]\r\nfn café() {\r\n    // λ\r\n}";
         let found = extract_functions(&format!("\n/* 🦀 */ {code} fn next() {{}}")).unwrap();
         assert_eq!(found[0].code, code);
-        assert_eq!((found[0].start, found[0].end), (2, 5));
+        assert_eq!(found[0].start, 2);
     }
 
     #[test]

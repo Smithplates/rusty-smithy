@@ -33,9 +33,16 @@ cargo xtask duplicates --limit 2
 `find-existing` accepts a description or code snippet. `duplicates` compares
 each changed function with all functions. Omit `--base` for a full scan.
 The base is the merge base of `HEAD` and the supplied revision. Scans include staged,
-unstaged and nonignored untracked Rust files. Renames count as new files.
-The scanner reads UTF-8 Rust sources, including methods, nested functions
-and tests. It skips symlinks and does not expand macros.
+unstaged and nonignored untracked Rust files. The scanner reads UTF-8 Rust
+sources, including methods, nested functions and tests. It skips symlinks,
+reports and skips non-UTF-8 paths, and does not expand macros.
+
+With `--base`, each current function matches at most one identical function
+at the same file path in the merge base. The comparison includes attributes,
+comments and whitespace within the function span. Moving identical source
+within a file is unchanged; extra copies count as changed. All functions in
+new, renamed or untracked files count as changed, as do those whose previous
+file was binary, non-UTF-8 or unparseable.
 
 Both commands rank up to `--limit` neighbors per query (default 5) before
 removing mirrored pairs. JSON results include `candidate`, cosine `score`
