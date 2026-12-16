@@ -181,6 +181,7 @@ fn preserves_nested_documentation_in_member_traits() {
 #[test_case("@t( , )", None; "empty")]
 #[test_case("@t(null)", Some(&NodeKind::Null); "explicit null")]
 #[test_case("@t(false)", Some(&NodeKind::Boolean(false)); "boolean")]
+#[test_case("@t(truey)", Some(&NodeKind::ShapeId("truey".into())); "keyword prefix in positional ID")]
 #[test_case("@t(a.b#C$d)", Some(&NodeKind::ShapeId("a.b#C$d".into())); "member ID")]
 #[test_case("@t(\"C$d\")", Some(&NodeKind::String("C$d".into())); "quoted member")]
 #[test_case("@t({})", Some(&NodeKind::Object(vec![])); "explicit object")]
@@ -212,13 +213,27 @@ fn permits_adjacent_shorthand_pairs_and_comments_before_colon() {
     assert_eq!(entries.len(), 2);
 }
 
-#[test_case("1e:", "1", "e"; "bare exponent marker as key")]
-#[test_case("1E2:", "1", "E2"; "unsigned exponent as key")]
-#[test_case("-1.5E2, // key\n:", "-1.5", "E2"; "trivia before key colon")]
-#[test_case("1E2next:", "1E2", "next"; "prefer viable exponent")]
-#[test_case("1e+2 next:", "1e+2", "next"; "signed exponent")]
-fn parses_exponents_at_shorthand_key_boundaries(pair: &str, number: &str, key: &str) {
-    let source = format!("{HEADER}@t(x:{pair}true) string S");
+#[test_case("1e:", &NodeKind::Number("1".into()), "1", "e"; "bare exponent marker as key")]
+#[test_case("1E2:", &NodeKind::Number("1".into()), "1", "E2"; "unsigned exponent as key")]
+#[test_case("-1.5E2, // key\n:", &NodeKind::Number("-1.5".into()), "-1.5", "E2"; "trivia before exponent key colon")]
+#[test_case("1E2next:", &NodeKind::Number("1E2".into()), "1E2", "next"; "prefer viable exponent")]
+#[test_case("1e+2 next:", &NodeKind::Number("1e+2".into()), "1e+2", "next"; "signed exponent")]
+#[test_case("truey:", &NodeKind::Boolean(true), "true", "y"; "true before adjacent key")]
+#[test_case("false_y, // key\n:", &NodeKind::Boolean(false), "false", "_y"; "false before adjacent key and trivia")]
+#[test_case("nully:", &NodeKind::Null, "null", "y"; "null before adjacent key")]
+#[test_case("Ab:", &NodeKind::ShapeId("A".into()), "A", "b"; "relative ID before adjacent key")]
+#[test_case("p.q#Ab:", &NodeKind::ShapeId("p.q#A".into()), "p.q#A", "b"; "absolute ID before adjacent key")]
+#[test_case("A$mb:", &NodeKind::ShapeId("A$m".into()), "A$m", "b"; "relative member before adjacent key")]
+#[test_case("p#A$mb:", &NodeKind::ShapeId("p#A$m".into()), "p#A$m", "b"; "absolute member before adjacent key")]
+#[test_case("__1b:", &NodeKind::ShapeId("__1".into()), "__1", "b"; "underscore ID prefix needs a digit or letter")]
+#[test_case("A_1, // key\n:", &NodeKind::ShapeId("A".into()), "A", "_1"; "underscore key before digit and trivia")]
+#[test_case("Ab__:", &NodeKind::ShapeId("A".into()), "A", "b__"; "underscore only key suffixes are invalid")]
+#[test_case("false$mb:", &NodeKind::ShapeId("false$m".into()), "false$m", "b"; "keyword root of member ID")]
+#[test_case("Ab b:", &NodeKind::ShapeId("Ab".into()), "Ab", "b"; "whole ID before separate key")]
+#[test_case("truey y:", &NodeKind::ShapeId("truey".into()), "truey", "y"; "whole ID without colon")]
+#[test_case("truey#S y:", &NodeKind::ShapeId("truey#S".into()), "truey#S", "y"; "whole qualified ID")]
+fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key: &str) {
+    let source = format!("{HEADER}@t(x:{pair}false) string S");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements[2].kind else {
         panic!("expected S");
@@ -231,11 +246,11 @@ fn parses_exponents_at_shorthand_key_boundaries(pair: &str, number: &str, key: &
         panic!("expected two pairs");
     };
     assert_eq!(first.value, "x");
-    assert_eq!(value.kind, NodeKind::Number(number.into()));
-    assert_eq!(&source[value.span.clone()], number);
+    assert_eq!(&value.kind, kind);
+    assert_eq!(&source[value.span.clone()], text);
     assert_eq!(second.value, key);
     assert_eq!(&source[second.span.clone()], key);
-    assert_eq!(flag.kind, NodeKind::Boolean(true));
+    assert_eq!(flag.kind, NodeKind::Boolean(false));
 }
 
 #[test_case("@t(x:", "1e", ")"; "incomplete shorthand exponent")]
@@ -243,7 +258,14 @@ fn parses_exponents_at_shorthand_key_boundaries(pair: &str, number: &str, key: &
 #[test_case("@t(x:", "01E2", ":true)"; "leading zero")]
 #[test_case("@t(x:[", "1e", ":true])"; "nested array exponent")]
 #[test_case("@t({x:1E2", ":", "true})"; "explicit object requires separator")]
-fn rejects_malformed_numbers_and_non_shorthand_boundaries(before: &str, bad: &str, after: &str) {
+#[test_case("@t(x:true1", ":", "false)"; "invalid keyword suffix")]
+#[test_case("@t({x:truey", ":", "false})"; "explicit object does not split keyword")]
+#[test_case("@t({x:Ab", ":", "false})"; "explicit object does not split ID")]
+#[test_case("@t(x:Abc", ":", "false)"; "ambiguous ID split")]
+#[test_case("@t(x:A__1", ":", "false)"; "ambiguous underscore key splits")]
+#[test_case("@t(x:p#A$trueb", ":", "false)"; "member name has no keyword precedence")]
+#[test_case("@t(x:A1", ":", "false)"; "ID has no valid key split")]
+fn rejects_invalid_value_boundaries(before: &str, bad: &str, after: &str) {
     let prefix = format!("{HEADER}{before}");
     let error = parse_document(&format!("{prefix}{bad}{after} string S")).unwrap_err();
     assert_eq!(error.span, prefix.len()..prefix.len() + bad.len());
@@ -446,16 +468,121 @@ fn conflicting_documentation_reports_both_sources() {
     );
 }
 
+#[test_case("example.traits#marker", "[1.0]", "[1e0]", &Value::Array(vec![Value::Number("1.0".into())]); "equal document arrays coalesce")]
+#[test_case("smithy.api#tags", "[\"a\"]", "[\"b\", \"a\"]", &Value::Array(vec![Value::String("a".into()), Value::String("b".into()), Value::String("a".into())]); "list arrays concatenate in input order")]
+fn merges_repeated_trait_values(id: &str, first: &str, second: &str, expected: &Value) {
+    let declaration = parse_document(&format!(
+        "{HEADER}@trait document marker\n@{id}({first}) string S"
+    ))
+    .unwrap();
+    let application = parse_document(&format!("{HEADER}apply S @{id}({second})")).unwrap();
+    let model = assemble(&[("declaration", &declaration), ("application", &application)]).unwrap();
+    assert_eq!(&model.traits["example.traits#S"][id], expected);
+}
+
+#[test]
+fn unequal_document_arrays_conflict_across_files() {
+    let first = format!("{HEADER}@trait document marker\n@marker([1]) string S");
+    let second = format!("{HEADER}apply S @marker([2])");
+    let declaration = parse_document(&first).unwrap();
+    let application = parse_document(&second).unwrap();
+    let report = assemble_with_diagnostics(&[("first", &declaration), ("second", &application)]);
+    assert!(report.model.is_none());
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("expected one trait conflict");
+    };
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: "example.traits#S".into(),
+            trait_id: "example.traits#marker".into(),
+        }
+    );
+    assert_eq!(conflict.primary.source, "second");
+    assert_eq!(&second[conflict.primary.span.clone()], "@marker([2])");
+    let original = conflict.related.as_ref().unwrap();
+    assert_eq!(original.source, "first");
+    assert_eq!(&first[original.span.clone()], "@marker([1])");
+}
+
+#[test_case("", "TraitDiffRule", "smithy.api#TraitDiffRule"; "relative")]
+#[test_case("", "smithy.api#TraitDiffRule$change", "smithy.api#TraitDiffRule$change"; "absolute member")]
+#[test_case("use smithy.api#TraitDiffRule\n", "TraitDiffRule", "smithy.api#TraitDiffRule"; "imported root")]
+#[test_case("use smithy.api#TraitDiffRule\n", "TraitDiffRule$change", "smithy.api#TraitDiffRule$change"; "imported member")]
+fn resolves_private_prelude_trait_arguments_in_defining_namespace(
+    import: &str,
+    reference: &str,
+    expected: &str,
+) {
+    let source =
+        format!("namespace smithy.api\n{import}@trait document note\n@note({reference}) string S");
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("test", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["smithy.api#S"]["smithy.api#note"],
+        Value::String(expected.into())
+    );
+}
+
+#[test_case(
+    "defs#Data", "@Data", "Data", &[DiagnosticKind::NotATrait("defs#Data".into())];
+    "imported user data is not a trait"
+)]
+#[test_case(
+    "defs#Missing", "@note(Missing)", "Missing", &[
+        DiagnosticKind::UnknownImport("defs#Missing".into()),
+        DiagnosticKind::UnknownTraitValueTarget("defs#Missing".into()),
+    ];
+    "unresolved imported argument"
+)]
+#[test_case(
+    "smithy.api#TraitDiffRule", "@note(TraitDiffRule)", "TraitDiffRule", &[
+        DiagnosticKind::UnknownImport("smithy.api#TraitDiffRule".into()),
+        DiagnosticKind::UnknownTraitValueTarget("smithy.api#TraitDiffRule".into()),
+    ];
+    "private prelude argument outside defining namespace"
+)]
+fn preserves_trait_reference_import_spans(
+    import: &str,
+    annotation: &str,
+    reference: &str,
+    expected: &[DiagnosticKind],
+) {
+    let source = format!("{HEADER}use {import}\n@trait document note\n{annotation} string S");
+    let caller = parse_document(&source).unwrap();
+    let defs = parse_document("namespace defs\nstring Data").unwrap();
+    let report = assemble_with_diagnostics(&[("caller", &caller), ("defs", &defs)]);
+    assert!(report.model.is_none());
+    assert!(report.diagnostics.iter().map(|d| &d.kind).eq(expected));
+    let error = report.diagnostics.last().unwrap();
+    assert_eq!(error.primary.source, "caller");
+    assert_eq!(&source[error.primary.span.clone()], reference);
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "caller");
+    assert_eq!(&source[related.span.clone()], import);
+    if let [missing_import, _] = report.diagnostics.as_slice() {
+        assert_eq!(&missing_import.primary, related);
+    }
+}
+
 #[test_case("@t string S\n/// trailing", &[
     (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
     (DiagnosticKind::DanglingDocumentation, "/// trailing"),
 ]; "annotation before trailing warning")]
 #[test_case("structure S {\n a: Missing\n /// orphan\n\n @t b: String\n}\napply S @t", &[
+    (DiagnosticKind::UnknownTarget("example.traits#Missing".into()), "Missing"),
     (DiagnosticKind::DanglingDocumentation, "/// orphan"),
     (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
     (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
+]; "target before later member and apply")]
+#[test_case("structure S { x: Missing }\n/// trailing", &[
     (DiagnosticKind::UnknownTarget("example.traits#Missing".into()), "Missing"),
-]; "member and apply before target validation")]
+    (DiagnosticKind::DanglingDocumentation, "/// trailing"),
+]; "target before trailing documentation")]
+#[test_case("string Data\n@Data @Missing string S", &[
+    (DiagnosticKind::NotATrait("example.traits#Data".into()), "Data"),
+    (DiagnosticKind::UnknownTrait("example.traits#Missing".into()), "Missing"),
+]; "deferred user trait before unknown trait")]
 #[test_case("structure S {\n @t\n /// late\n a: Missing\n}", &[
     (DiagnosticKind::UnknownTrait("example.traits#t".into()), "t"),
     (DiagnosticKind::DanglingDocumentation, "/// late"),
@@ -491,11 +618,45 @@ fn reports_trait_diagnostics_in_syntax_order(body: &str, expected: &[(Diagnostic
 }
 
 #[test]
+fn reports_first_file_target_before_second_file_import() {
+    let first = format!("{HEADER}structure S {{ x: Missing }}");
+    let a = parse_document(&first).unwrap();
+    let b = parse_document("namespace other\nuse other#Missing").unwrap();
+    let files = [("a", &a), ("b", &b)];
+    let report = assemble_with_diagnostics(&files);
+    let [target, import] = report.diagnostics.as_slice() else {
+        panic!("expected target then import");
+    };
+    assert_eq!(target.primary.source, "a");
+    assert_eq!(
+        target.kind,
+        DiagnosticKind::UnknownTarget("example.traits#Missing".into())
+    );
+    assert_eq!(import.primary.source, "b");
+    assert_eq!(
+        import.kind,
+        DiagnosticKind::UnknownImport("other#Missing".into())
+    );
+    assert_eq!(assemble(&files).unwrap_err().span, target.primary.span);
+}
+
+#[test]
 fn rejects_duplicate_decoded_argument() {
     let source = include_str!("../../fixtures/traits/duplicate.smithy");
     let error = parse_document(source).unwrap_err();
     assert_eq!(error.message, "duplicate object key");
     assert_eq!(&source[error.span], r#""m\u0069n""#);
+}
+
+#[test_case(r#"@t("\q" // key
+:0)"#, r#""\q""#, "expected identifier or quoted key"; "shorthand key")]
+#[test_case(r#"@t("\q")"#, r#""\q""#, "invalid string literal"; "positional string")]
+#[test_case("@t(a#B:0)", ":", "expected ) after trait value"; "qualified ID is not a key")]
+fn preserves_trait_argument_errors(annotation: &str, bad: &str, message: &str) {
+    let source = format!("{HEADER}{annotation} string S");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], bad);
 }
 
 #[test_case("@t(1, ", "2", ") string S"; "two positional")]

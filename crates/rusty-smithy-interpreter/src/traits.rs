@@ -1,16 +1,16 @@
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::convert::Infallible;
 
 use rusty_smithy_ast::{Document, Node, NodeKind, ShapeKind, SpannedText, StatementKind, Trait};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Scope, ShapeId,
+    Declarations, Diagnostic, DiagnosticKind as Kind, MetadataValue as Value, Scope, ShapeId,
     SourceRange, Traits, metadata, namespace, prelude,
 };
 
 #[derive(Default)]
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
-    pending: Vec<(String, SourceRange)>,
 }
 
 struct File<'a> {
@@ -33,53 +33,79 @@ fn index_trait(index: &SpannedText) -> Trait {
     }
 }
 
+impl File<'_> {
+    fn trait_value(
+        &self,
+        node: Option<&Node>,
+        kind: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Value> {
+        let Some(node) = node else {
+            return Some(match kind {
+                "structure" | "map" => Value::Object(BTreeMap::new()),
+                "list" => Value::Array(Vec::new()),
+                _ => Value::Null,
+            });
+        };
+        let Ok(value) =
+            metadata::resolve_node(self.source, node, self.scope, self.declarations, &mut |d| {
+                diagnostics.push(d);
+                Ok::<_, Infallible>(())
+            });
+        value
+    }
+}
+
 impl Applications {
-    fn attach<E>(
+    fn attach(
         &mut self,
         file: &File<'_>,
         target: &str,
         documentation: Option<&SpannedText>,
         traits: &[Trait],
         index: Option<&SpannedText>,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         let File {
             source,
             scope,
             declarations,
         } = *file;
         if documentation.is_none() && traits.is_empty() && index.is_none() {
-            return Ok(());
+            return;
         }
         let values = self.values.entry(target.to_owned()).or_default();
-        let mut insert =
-            |id: String, value: Value, location: SourceRange, emit: &mut Emit<'_, E>| {
-                match values.entry(id) {
-                    Entry::Vacant(entry) => {
-                        let _ = entry.insert((value, location));
-                    }
-                    Entry::Occupied(mut entry) => {
-                        if !entry.get_mut().0.merge(value) {
-                            emit(Diagnostic {
-                                kind: Kind::TraitConflict {
-                                    target: target.to_owned(),
-                                    trait_id: entry.key().clone(),
-                                },
-                                primary: location,
-                                related: Some(entry.get().1.clone()),
-                            })?;
-                        }
+        let mut insert = |id: String,
+                          value: Value,
+                          location: SourceRange,
+                          concatenate_arrays: bool,
+                          diagnostics: &mut Vec<Diagnostic>| {
+            match values.entry(id) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert((value, location));
+                }
+                Entry::Occupied(mut entry) => {
+                    if !entry.get_mut().0.merge(value, concatenate_arrays) {
+                        diagnostics.push(Diagnostic {
+                            kind: Kind::TraitConflict {
+                                target: target.to_owned(),
+                                trait_id: entry.key().clone(),
+                            },
+                            primary: location,
+                            related: Some(entry.get().1.clone()),
+                        });
                     }
                 }
-                Ok::<_, E>(())
-            };
+            }
+        };
         if let Some(doc) = documentation {
             insert(
                 "smithy.api#documentation".into(),
                 Value::String(doc.value.clone()),
                 SourceRange::new(source, &doc.span),
-                emit,
-            )?;
+                false,
+                diagnostics,
+            );
         }
         let shorthand = index
             .filter(|index| {
@@ -89,9 +115,14 @@ impl Applications {
             .map(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
+            let related = binding.map(|import| SourceRange::new(source, &import.target.span));
             let kind = if let Some((_, shape)) = declarations.get(&id) {
-                self.pending
-                    .push((id.clone(), SourceRange::new(source, &annotation.id.span)));
+                // `apply` can provide `@trait` in any file. Verify after all applications.
+                diagnostics.push(Diagnostic {
+                    kind: Kind::NotATrait(id.clone()),
+                    primary: SourceRange::new(source, &annotation.id.span),
+                    related,
+                });
                 match &shape.kind {
                     ShapeKind::Structure { .. } => "structure",
                     ShapeKind::Simple(kind) => kind.keyword(),
@@ -101,66 +132,46 @@ impl Applications {
             {
                 shape.kind
             } else {
-                let kind = if ShapeId::split(&id).exists(declarations) {
+                let kind = if ShapeId::split(&id).exists(declarations, |shape| shape.is_public) {
                     Kind::NotATrait(id)
                 } else {
                     Kind::UnknownTrait(id)
                 };
-                emit(Diagnostic {
+                diagnostics.push(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, &annotation.id.span),
-                    related: binding.map(|import| SourceRange::new(source, &import.target.span)),
-                })?;
+                    related,
+                });
                 continue;
             };
-            let value = if let Some(node) = &annotation.value {
-                let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
-                else {
-                    continue;
-                };
-                value
-            } else {
-                match kind {
-                    "structure" | "map" => Value::Object(BTreeMap::new()),
-                    "list" => Value::Array(Vec::new()),
-                    _ => Value::Null,
-                }
+            let Some(value) = file.trait_value(annotation.value.as_ref(), kind, diagnostics) else {
+                continue;
             };
-            insert(id, value, SourceRange::new(source, &annotation.span), emit)?;
+            insert(
+                id,
+                value,
+                SourceRange::new(source, &annotation.span),
+                matches!(kind, "list" | "set"),
+                diagnostics,
+            );
         }
         if let (Some(index), None) = (index, shorthand) {
-            emit(Diagnostic {
+            diagnostics.push(Diagnostic {
                 kind: Kind::InvalidMemberIndex,
                 primary: SourceRange::new(source, &index.span),
                 related: None,
-            })?;
+            });
         }
-        Ok(())
     }
 
-    pub(super) fn collect<E>(
+    pub(super) fn collect(
         &mut self,
         source: &str,
         document: &Document,
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
-        let mut dangling = document.dangling_documentation.iter().peekable();
-        let mut warn_before = |offset, emit: &mut Emit<'_, E>| {
-            while let Some(span) = dangling.next_if(|span| span.start < offset) {
-                emit(Diagnostic {
-                    kind: Kind::DanglingDocumentation,
-                    primary: SourceRange::new(source, span),
-                    related: None,
-                })?;
-            }
-            Ok::<_, E>(())
-        };
-        let ordered = &mut |diagnostic: Diagnostic| {
-            warn_before(diagnostic.primary.span.start, emit)?;
-            emit(diagnostic)
-        };
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         let file = File {
             source,
             scope,
@@ -177,8 +188,8 @@ impl Applications {
                         shape.annotations.documentation.as_ref(),
                         &shape.annotations.traits,
                         None,
-                        ordered,
-                    )?;
+                        diagnostics,
+                    );
                     if let ShapeKind::Structure { members, .. } = &shape.kind {
                         for member in members {
                             if member.annotations.first_span().is_some() || member.index.is_some() {
@@ -188,51 +199,37 @@ impl Applications {
                                     member.annotations.documentation.as_ref(),
                                     &member.annotations.traits,
                                     member.index.as_ref(),
-                                    ordered,
-                                )?;
+                                    diagnostics,
+                                );
                             }
                         }
                     }
                 }
                 StatementKind::Apply { target, traits, .. } => {
                     let (id, binding) = ShapeId::split(&target.value).resolve(scope, declarations);
-                    let kind = if !ShapeId::split(&id).exists(declarations) {
+                    let kind = if !ShapeId::split(&id).exists(declarations, |shape| shape.is_public)
+                    {
                         Kind::UnknownApplyTarget(id)
                     } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                         Kind::ImmutablePrelude(id)
                     } else {
-                        self.attach(&file, &id, None, traits, None, ordered)?;
+                        self.attach(&file, &id, None, traits, None, diagnostics);
                         continue;
                     };
-                    ordered(Diagnostic {
+                    diagnostics.push(Diagnostic {
                         kind,
                         primary: SourceRange::new(source, &target.span),
                         related: binding
                             .map(|import| SourceRange::new(source, &import.target.span)),
-                    })?;
+                    });
                 }
                 _ => {}
             }
         }
-        warn_before(usize::MAX, emit)
     }
 
-    pub(super) fn finish<E>(self, emit: &mut Emit<'_, E>) -> Result<BTreeMap<String, Traits>, E> {
-        for (id, primary) in self.pending {
-            if !self
-                .values
-                .get(&id)
-                .is_some_and(|values| values.contains_key("smithy.api#trait"))
-            {
-                emit(Diagnostic {
-                    kind: Kind::NotATrait(id),
-                    primary,
-                    related: None,
-                })?;
-            }
-        }
-        Ok(self
-            .values
+    pub(super) fn into_traits(self) -> BTreeMap<String, Traits> {
+        self.values
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
@@ -244,6 +241,6 @@ impl Applications {
                         .collect(),
                 )
             })
-            .collect())
+            .collect()
     }
 }
