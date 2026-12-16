@@ -80,6 +80,7 @@ fn preserves_spelling_and_resolves_in_consumer_scope() {
 }
 
 #[test_case("structure S with [Absent] {}", Kind::UnknownTarget("example#Absent".into()); "missing mixin")]
+#[test_case("@mixin structure M { @required next: S }\nstructure S with [M] {}", Kind::InvalidRecursion("example#S".into()); "inherited required cycle")]
 #[test_case("@mixin structure M {}\noperation Get { output: M }", Kind::InvalidOperationTarget { property: "output", target: "example#M".into() }; "mixin as output")]
 #[test_case("@mixin @input structure M {}\nstructure Request with [M] {}\noperation Get { output: Request }", Kind::InvalidOperationTarget { property: "output", target: "example#Request".into() }; "inherited input as output")]
 #[test_case("@mixin enum M { A = \"v\"\n}\nenum S with [M] { B = \"v\"\n}", Kind::DuplicateEnumValue("example#S$B".into()); "duplicate inherited string value")]
