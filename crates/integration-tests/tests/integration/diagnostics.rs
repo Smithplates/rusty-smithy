@@ -26,7 +26,12 @@ fn matches_java_severity_and_location(case: &str, usable: bool) {
     let document = parse_document(&source).unwrap();
     let files = [(case, &document)];
     let report = assemble_with_diagnostics(&files);
-    assert_eq!(report.model.is_some(), usable);
+    let expected_model = usable.then(|| {
+        let without_import = source.replace("use missing#String\n", "");
+        let document = parse_document(&without_import).unwrap();
+        assemble(&[(case, &document)]).unwrap()
+    });
+    assert_eq!(report.model, expected_model);
     let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.span, report.diagnostics[0].primary.span);
     let mut projection = String::new();
