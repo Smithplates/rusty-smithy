@@ -104,6 +104,10 @@ pub enum DiagnosticKind {
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
     ImmutablePrelude(String),
+    /// Missing or incorrectly typed enumeration value.
+    InvalidEnumValue(String, &'static str),
+    /// Another member already has this value.
+    DuplicateEnumValue(String),
     /// Member index is outside the positive signed 32-bit range.
     InvalidMemberIndex,
     /// Incompatible applications to the same target.
@@ -160,6 +164,10 @@ impl fmt::Display for DiagnosticKind {
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
+            Self::InvalidEnumValue(id, expected) => {
+                write!(f, "expected {expected} enum value for {id}")
+            }
+            Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
             Self::InvalidMemberIndex => {
                 f.write_str("member index must be between 1 and 2147483647")
             }

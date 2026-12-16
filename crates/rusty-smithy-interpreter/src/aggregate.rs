@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use rusty_smithy_ast::{Shape, SimpleType, Target};
+use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
 
 use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, prelude};
 
@@ -33,7 +33,9 @@ impl Model {
                 let span = index
                     .and_then(|i| shape.kind.members().get(i))
                     .map_or(name, |member| match (&kind, &member.target) {
-                        (DiagnosticKind::UnexpectedMember(_), _) => &member.name.span,
+                        (DiagnosticKind::UnexpectedMember(_), _) | (_, Target::EnumValue(_)) => {
+                            &member.name.span
+                        }
                         (_, Target::Absolute(text) | Target::Relative(text)) => &text.span,
                     });
                 emit(Diagnostic {
@@ -59,6 +61,7 @@ impl Model {
         let required: &[&str] = match shape {
             ResolvedShape::List(_) => &["member"],
             ResolvedShape::Map(_) => &["key", "value"],
+            ResolvedShape::Enum(..) => return errors,
             ResolvedShape::Union(members) if members.is_empty() => {
                 return vec![(None, DiagnosticKind::EmptyUnion(id.to_owned()))];
             }
@@ -94,10 +97,15 @@ impl Model {
         match self.shapes.get(target) {
             Some(shape) => {
                 !self.is_trait(target)
-                    && !matches!(shape, ResolvedShape::Simple(SimpleType::String))
+                    && !matches!(
+                        shape,
+                        ResolvedShape::Simple(SimpleType::String)
+                            | ResolvedShape::Enum(EnumKind::String, _)
+                    )
             }
-            None => prelude::lookup(target)
-                .is_some_and(|shape| shape.is_public && !shape.is_trait && shape.kind != "string"),
+            None => prelude::lookup(target).is_some_and(|shape| {
+                shape.is_public && !shape.is_trait && !matches!(shape.kind, "string" | "enum")
+            }),
         }
     }
 

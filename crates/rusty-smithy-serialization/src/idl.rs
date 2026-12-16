@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MemberIter, MetadataValue, Model, ModelVisitor, Traits};
+use rusty_smithy_ast::{EnumKind, SimpleType};
+use rusty_smithy_interpreter::{
+    ENUM_VALUE, MemberIter, MetadataValue, Model, ModelVisitor, Traits,
+};
 
 use crate::validate_model;
 
@@ -68,9 +70,17 @@ fn node_text(value: &MetadataValue) -> Result<String, String> {
     serde_json::to_string(&crate::json::JsonNode::<false>(value)).map_err(|error| error.to_string())
 }
 
-fn write_traits(output: &mut String, indent: &str, traits: Option<&Traits>) -> Result<(), String> {
+fn write_traits(
+    output: &mut String,
+    indent: &str,
+    traits: Option<&Traits>,
+    omit: Option<&str>,
+) -> Result<(), String> {
     if let Some(traits) = traits {
         for (id, value) in traits {
+            if Some(id.as_str()) == omit {
+                continue;
+            }
             writeln!(output, "{indent}@{id}({})", node_text(value)?)
                 .expect("writing to a String cannot fail");
         }
@@ -85,7 +95,7 @@ impl<'a> IdlWriter<'a> {
             .ok_or_else(|| format!("expected absolute shape ID: {id}"))?;
         let shapes = self.namespaces.entry(namespace).or_default();
         let mut declaration = String::from("\n");
-        write_traits(&mut declaration, "", self.traits.get(id))?;
+        write_traits(&mut declaration, "", self.traits.get(id), None)?;
         write!(declaration, "{keyword} {name}").expect("writing to a String cannot fail");
         shapes.push((name, declaration));
         Ok(&mut shapes.last_mut().expect("just pushed a declaration").1)
@@ -115,11 +125,24 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         members: MemberIter<'a>,
     ) -> Result<(), Self::Error> {
         let declaration = self.start_shape(id, keyword)?;
+        let assignment = EnumKind::from_keyword(keyword).map(|_| ENUM_VALUE);
         declaration.push_str(" {\n");
         for (member, traits) in members {
-            write_traits(declaration, "    ", traits)?;
-            writeln!(declaration, "    {}: {}", member.name, member.target)
-                .expect("writing to a String cannot fail");
+            write_traits(declaration, "    ", traits, assignment)?;
+            write!(declaration, "    {}", member.name).expect("writing to a String cannot fail");
+            if let Some(key) = assignment {
+                let value = traits
+                    .and_then(|t| t.get(key))
+                    .ok_or_else(|| format!("missing enum value for {id}${}", member.name))?;
+                if !matches!(value, MetadataValue::String(text) if text == &member.name) {
+                    write!(declaration, " = {}", node_text(value)?)
+                        .expect("writing to a String cannot fail");
+                }
+            } else {
+                write!(declaration, ": {}", member.target)
+                    .expect("writing to a String cannot fail");
+            }
+            declaration.push('\n');
         }
         declaration.push_str("}\n");
         Ok(())

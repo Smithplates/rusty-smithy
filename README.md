@@ -2,7 +2,7 @@
 
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
 in early development. `rusty_smithy_parser::parse_document` parses controls,
-`metadata`, `namespace`, `use`, all 13 simple shape types, structures, lists,
+`metadata`, `namespace`, `use`, all 13 simple shape types, `enum`, `intEnum`, structures, lists,
 maps and unions with explicit
 member targets into an owned, unresolved AST. See the [design](DESIGN.md),
 [2.1 delivery plan](PLAN.md)
@@ -18,6 +18,10 @@ The parser retains shape and member annotations, leading documentation and
 single or block `apply` statements. Assembly merges them into `Model::traits`,
 keyed by absolute shape or member ID, then by trait ID. Unattached
 documentation groups produce warnings.
+Enum members target `smithy.api#Unit`. Assembly infers missing string values
+from member names after merging applications. Integer values must be explicit
+signed 32-bit integers. String enums can be map keys.
+See the [Java comparison](crates/integration-tests/fixtures/enums).
 Inline operations and collections, mixins, defaults and member-qualified
 aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,

@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedMember, ResolvedShape, Traits};
+use rusty_smithy_ast::{EnumKind, SimpleType};
+use rusty_smithy_interpreter::{
+    ENUM_VALUE, MetadataValue, Model, ResolvedMember, ResolvedShape, Traits,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -44,7 +46,7 @@ fn read_shape(
     let kind: String = shape.require("type")?;
     shape.read_traits(id, traits)?;
     let fields = match kind.as_str() {
-        "structure" | "union" => {
+        "structure" | "union" | "enum" | "intEnum" => {
             shape.check_fields(&["type", "members", "traits"])?;
             shape.object_or_empty("members")?.0
         }
@@ -63,8 +65,16 @@ fn read_shape(
     let members = fields
         .into_iter()
         .map(|(name, raw)| {
-            let target = read_target(raw.get(), &format!("{id}${name}"), traits)
+            let member_id = format!("{id}${name}");
+            let target = read_target(raw.get(), &member_id, traits)
                 .map_err(|error| format!("member {name:?}: {error}"))?;
+            if kind == "enum" {
+                let _ = traits
+                    .entry(member_id)
+                    .or_default()
+                    .entry(ENUM_VALUE.into())
+                    .or_insert_with(|| MetadataValue::String(name.clone()));
+            }
             Ok(ResolvedMember { name, target })
         })
         .collect::<Result<_, String>>()?;
@@ -72,6 +82,8 @@ fn read_shape(
         "list" => ResolvedShape::List(members),
         "map" => ResolvedShape::Map(members),
         "union" => ResolvedShape::Union(members),
+        "enum" => ResolvedShape::Enum(EnumKind::String, members),
+        "intEnum" => ResolvedShape::Enum(EnumKind::Integer, members),
         _ => ResolvedShape::Structure(members),
     })
 }

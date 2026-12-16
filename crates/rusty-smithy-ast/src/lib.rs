@@ -195,6 +195,15 @@ pub enum ShapeKind {
         /// Raw `///` lines between the name and closing brace, in source order.
         documentation: Vec<SpannedText>,
     },
+    /// A string or signed integer enumeration.
+    Enum {
+        /// Value domain.
+        kind: EnumKind,
+        /// Members in declaration order.
+        members: Vec<Member>,
+        /// Raw documentation lines in source order.
+        documentation: Vec<SpannedText>,
+    },
     /// A list before checking its `member` field.
     List {
         /// Members in declaration order.
@@ -225,6 +234,7 @@ impl ShapeKind {
         match self {
             Self::Simple(_) => &[],
             Self::Structure { members, .. }
+            | Self::Enum { members, .. }
             | Self::List { members, .. }
             | Self::Map { members, .. }
             | Self::Union { members, .. } => members,
@@ -236,10 +246,41 @@ impl ShapeKind {
     pub const fn keyword(&self) -> &'static str {
         match self {
             Self::Simple(kind) => kind.keyword(),
+            Self::Enum { kind, .. } => kind.keyword(),
             Self::Structure { .. } => "structure",
             Self::List { .. } => "list",
             Self::Map { .. } => "map",
             Self::Union { .. } => "union",
+        }
+    }
+}
+
+/// Value domain of an enumeration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnumKind {
+    /// String values default to the member name.
+    String,
+    /// Signed 32-bit values require an explicit application.
+    Integer,
+}
+
+impl EnumKind {
+    /// Smithy IDL and JSON spelling.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::String => "enum",
+            Self::Integer => "intEnum",
+        }
+    }
+
+    /// Recognize an enumeration keyword.
+    #[must_use]
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        match keyword {
+            "enum" => Some(Self::String),
+            "intEnum" => Some(Self::Integer),
+            _ => None,
         }
     }
 }
@@ -322,7 +363,7 @@ impl SimpleType {
     }
 }
 
-/// An aggregate member before target resolution.
+/// A member before target resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     /// Documentation and traits preceding the member name.
@@ -337,9 +378,11 @@ pub struct Member {
     pub target: Target,
 }
 
-/// An unresolved root shape reference.
+/// An explicit root reference or an implicit enum member target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// Implicit `smithy.api#Unit` with an optional `=` assignment.
+    EnumValue(Option<Node>),
     /// A name such as `City`, resolved in the declaring file's scope.
     Relative(SpannedText),
     /// A full shape ID such as `example.weather#City`.

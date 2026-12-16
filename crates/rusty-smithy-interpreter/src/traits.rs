@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{Document, Node, NodeKind, SpannedText, StatementKind, Trait};
+use rusty_smithy_ast::{
+    Document, EnumKind, Member, Node, NodeKind, ShapeKind, SpannedText, StatementKind, Target,
+    Trait,
+};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Scope, ShapeId,
-    SourceRange, Traits, metadata, namespace, prelude,
+    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
+    MetadataValue as Value, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    shapes,
 };
 
 #[derive(Default)]
@@ -40,7 +44,7 @@ impl Applications {
         target: &str,
         documentation: Option<&SpannedText>,
         traits: &[Trait],
-        index: Option<&SpannedText>,
+        member: Option<&Member>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let File {
@@ -48,7 +52,7 @@ impl Applications {
             scope,
             declarations,
         } = *file;
-        if documentation.is_none() && traits.is_empty() && index.is_none() {
+        if documentation.is_none() && traits.is_empty() && member.is_none() {
             return Ok(());
         }
         let values = self.values.entry(target.to_owned()).or_default();
@@ -81,6 +85,7 @@ impl Applications {
                 emit,
             )?;
         }
+        let index = member.and_then(|m| m.index.as_ref());
         let shorthand = match index {
             Some(index) if !matches!(index.value.parse::<i32>(), Ok(1..)) => {
                 emit(Diagnostic {
@@ -130,6 +135,16 @@ impl Applications {
             };
             insert(id, value, SourceRange::new(source, &annotation.span), emit)?;
         }
+        if let Some(Target::EnumValue(Some(node))) = member.map(|m| &m.target)
+            && let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
+        {
+            insert(
+                ENUM_VALUE.into(),
+                value,
+                SourceRange::new(source, &node.span),
+                emit,
+            )?;
+        }
         Ok(())
     }
 
@@ -167,13 +182,16 @@ impl Applications {
                         emit,
                     )?;
                     for member in shape.kind.members() {
-                        if member.annotations.first_span().is_some() || member.index.is_some() {
+                        if member.annotations.first_span().is_some()
+                            || member.index.is_some()
+                            || matches!(member.target, Target::EnumValue(Some(_)))
+                        {
                             self.attach(
                                 &file,
                                 &format!("{id}${}", member.name.value),
                                 member.annotations.documentation.as_ref(),
                                 &member.annotations.traits,
-                                member.index.as_ref(),
+                                Some(member),
                                 emit,
                             )?;
                         }
@@ -196,6 +214,48 @@ impl Applications {
                     })?;
                 }
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_enums<E>(
+        &mut self,
+        files: &[(&str, &Document)],
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        // Infer only after collecting `apply` statements from every file.
+        for &(source, document) in files {
+            let namespace = namespace(document);
+            for shape in shapes(document) {
+                let ShapeKind::Enum { kind, members, .. } = &shape.kind else {
+                    continue;
+                };
+                let mut values = EnumValues::new(*kind);
+                let root = format!("{namespace}#{}", shape.name.value);
+                for member in members {
+                    let name = &member.name;
+                    let id = format!("{root}${}", name.value);
+                    let traits = self.values.entry(id.clone()).or_default();
+                    let name_location = || SourceRange::new(source, &name.span);
+                    if *kind == EnumKind::String {
+                        let _ = traits.entry(ENUM_VALUE.into()).or_insert_with(|| {
+                            (Value::String(name.value.clone()), name_location())
+                        });
+                    }
+                    let application = traits.get(ENUM_VALUE);
+                    let location =
+                        || application.map_or_else(name_location, |(_, span)| span.clone());
+                    if let Err((kind, related)) =
+                        values.check(&id, application.map(|(value, _)| value), location())
+                    {
+                        emit(Diagnostic {
+                            kind,
+                            primary: location(),
+                            related: related.cloned(),
+                        })?;
+                    }
+                }
             }
         }
         Ok(())

@@ -3,6 +3,7 @@
 mod assembly;
 mod controls;
 mod diagnostics;
+mod enums;
 mod headers;
 mod indexes;
 mod lexical;

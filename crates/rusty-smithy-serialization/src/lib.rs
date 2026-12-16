@@ -6,7 +6,9 @@ mod json;
 
 use std::collections::HashSet;
 
-use rusty_smithy_interpreter::{MetadataValue, Model, is_prelude_id, prelude};
+use rusty_smithy_interpreter::{
+    ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedShape, UNIT, is_prelude_id, prelude,
+};
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
@@ -23,6 +25,25 @@ fn validate_model(model: &Model) -> Result<(), String> {
             || is_prelude_id(id)
         {
             return Err(format!("invalid user shape ID: {id}"));
+        }
+        if let ResolvedShape::Enum(kind, members) = shape {
+            if members.is_empty() {
+                return Err(format!("expected enum member in {id}"));
+            }
+            let mut values = EnumValues::new(*kind);
+            for member in members {
+                let member_id = format!("{id}${}", member.name);
+                if member.target != UNIT {
+                    return Err(format!("expected {UNIT} target for {member_id}"));
+                }
+                let value = model
+                    .traits
+                    .get(&member_id)
+                    .and_then(|traits| traits.get(ENUM_VALUE));
+                values
+                    .check(&member_id, value, ())
+                    .map_err(|(kind, _)| kind.to_string())?;
+            }
         }
         for member in shape.members() {
             if !is_valid_identifier(&member.name)
