@@ -19,6 +19,38 @@ cargo test --locked --workspace --all-features --doc
 
 See [AGENTS.md](AGENTS.md) for the contribution workflow.
 
+## Local code similarity
+
+Install [uv](https://docs.astral.sh/uv/) for local CPU inference. From the
+workspace root:
+
+```sh
+cargo xtask find-existing "validate a Smithy identifier"
+cargo xtask duplicates --base origin/main --format json
+cargo xtask duplicates --limit 2
+```
+
+`find-existing` accepts a description or code snippet. `duplicates` compares
+each changed function with all functions. Omit `--base` for a full scan.
+The base is the merge base of `HEAD` and the supplied revision. Scans include staged,
+unstaged and nonignored untracked Rust files. Renames count as new files.
+The scanner reads UTF-8 Rust sources, including methods, nested functions
+and tests. It skips symlinks and does not expand macros.
+
+Both commands rank up to `--limit` neighbors per query (default 5) before
+removing mirrored pairs. JSON results include `candidate`, cosine `score`
+and, for pairs, `source`. Locations identify the file, first line including
+attributes, and symbol. A high score can also mean opposite behavior with
+similar syntax. Check contracts before reusing code. Scores never fail CI.
+
+The first search downloads Python dependencies and about 164 MB of pinned,
+checksum-verified [Jina model assets](https://huggingface.co/jinaai/jina-embeddings-v2-base-code/tree/516f4baf13dec4ddddda8631e019b5737c8bc250).
+Source and queries stay local. Each input is capped at 32,768 characters
+then 512 tokens. Model files and vectors are cached by revision and content
+under `$XDG_CACHE_HOME/rusty-smithy` (default `~/.cache/rusty-smithy`).
+Ordinary workspace tests require neither uv nor model downloads.
+Run `cargo test -p xtask -- --ignored` for the real-model retrieval check.
+
 ## GitHub Releases
 
 Update `workspace.package.version` in `Cargo.toml` and regenerate `Cargo.lock`
