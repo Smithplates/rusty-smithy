@@ -120,6 +120,17 @@ fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
     assert!(error.message.contains(reason), "{error}");
 }
 
+#[test_case("smithy.api", &DiagnosticKind::InvalidMapKey("smithy.api#TraitDiffRule".into()); "visible private structure")]
+#[test_case("example", &DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into()); "invisible private structure")]
+fn checks_map_key_visibility_before_type(namespace: &str, expected: &DiagnosticKind) {
+    let source =
+        format!("namespace {namespace}\nmap M {{ key: smithy.api#TraitDiffRule value: String }}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("map", &doc)]);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(&report.diagnostics[0].kind, expected);
+}
+
 #[test_case("list L { member: String member: String }", "member"; "repeated member")]
 #[test_case("map M { key: String key: String }", "key"; "repeated key")]
 #[test_case("union U { alt: String alt: Integer }", "alt"; "repeated alternative")]

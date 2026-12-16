@@ -39,8 +39,9 @@ the supported subset before accepting a model. Keep wire-specific dependencies
 out of the AST, parser and interpreter.
 
 The offline [prelude catalog](crates/rusty-smithy-interpreter/prelude/README.md)
-includes public data shapes, trait schemas and private dependencies. Only
-public data shapes can be member targets. Assembly rejects
+includes public data shapes, trait schemas and private dependencies. Private
+data shapes can be member targets only from `smithy.api`; trait definitions
+cannot be member targets. Assembly rejects
 duplicate shape IDs even for equivalent definitions; merging equivalent
 definitions and general model validation are deferred.
 
@@ -70,7 +71,8 @@ indexes and tagged literals. See the [delivery plan](PLAN.md).
 
 For 2.0 metadata, resolve IDs before comparing values. Check missing
 members as well as roots; Java can check only the root.
-Private prelude definitions are not visible as metadata targets.
+Metadata lookup uses the catalog for reserved roots, even during recovery from
+a redeclaration. Private prelude definitions are not visible as metadata targets.
 Ignore object key order but preserve array order. Compare integers and
 decimal/exponent literals as separate numeric categories (`1` differs from
 `1.0`), without Java floating-point rounding. Preserve the first spelling
@@ -112,7 +114,11 @@ See the [Java comparison](crates/integration-tests/fixtures/traits).
 Keep `apply` in statement order, including its unresolved member suffix
 and block form. `@t` and `@t()` both omit the value; their spans preserve
 the spelling. `@t(null)` supplies a null node. Shorthand uses the object
-parser and counts as one container. Assembly resolves arguments in the applying
+parser and counts as one container. Shorthand pairs may touch; a colon
+after an adjacent `e`, `E`, or unsigned exponent suffix makes that
+suffix a key (`@t(x:1E2:true)`), which pinned Java rejects.
+
+Assembly resolves arguments in the applying
 file. Omission gives `{}` for structure/map traits, `[]` for list traits and
 `null` otherwise. Merge arrays in input order like Java, coalesce equal values,
 and link conflicts to the first application. Check user trait definitions

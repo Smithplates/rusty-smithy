@@ -81,17 +81,12 @@ impl Applications {
                 emit,
             )?;
         }
-        let shorthand = match index {
-            Some(index) if !matches!(index.value.parse::<i32>(), Ok(1..)) => {
-                emit(Diagnostic {
-                    kind: Kind::InvalidMemberIndex,
-                    primary: SourceRange::new(source, &index.span),
-                    related: None,
-                })?;
-                None
-            }
-            _ => index.map(index_trait),
-        };
+        let shorthand = index
+            .filter(|index| {
+                matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
+                    && index.value.parse::<i32>().is_ok()
+            })
+            .map(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
             let kind = if let Some((_, shape)) = declarations.get(&id) {
@@ -111,7 +106,7 @@ impl Applications {
                 emit(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, &annotation.id.span),
-                    related: binding.map(|import| SourceRange::new(source, &import.span)),
+                    related: binding.map(|import| SourceRange::new(source, &import.target.span)),
                 })?;
                 continue;
             };
@@ -130,6 +125,13 @@ impl Applications {
             };
             insert(id, value, SourceRange::new(source, &annotation.span), emit)?;
         }
+        if let (Some(index), None) = (index, shorthand) {
+            emit(Diagnostic {
+                kind: Kind::InvalidMemberIndex,
+                primary: SourceRange::new(source, &index.span),
+                related: None,
+            })?;
+        }
         Ok(())
     }
 
@@ -141,13 +143,21 @@ impl Applications {
         declarations: &Declarations<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for span in &document.dangling_documentation {
-            emit(Diagnostic {
-                kind: Kind::DanglingDocumentation,
-                primary: SourceRange::new(source, span),
-                related: None,
-            })?;
-        }
+        let mut dangling = document.dangling_documentation.iter().peekable();
+        let mut warn_before = |offset, emit: &mut Emit<'_, E>| {
+            while let Some(span) = dangling.next_if(|span| span.start < offset) {
+                emit(Diagnostic {
+                    kind: Kind::DanglingDocumentation,
+                    primary: SourceRange::new(source, span),
+                    related: None,
+                })?;
+            }
+            Ok::<_, E>(())
+        };
+        let ordered = &mut |diagnostic: Diagnostic| {
+            warn_before(diagnostic.primary.span.start, emit)?;
+            emit(diagnostic)
+        };
         let file = File {
             source,
             scope,
@@ -164,7 +174,7 @@ impl Applications {
                         shape.annotations.documentation.as_ref(),
                         &shape.annotations.traits,
                         None,
-                        emit,
+                        ordered,
                     )?;
                     for member in shape.kind.members() {
                         if member.annotations.first_span().is_some() || member.index.is_some() {
@@ -174,7 +184,7 @@ impl Applications {
                                 member.annotations.documentation.as_ref(),
                                 &member.annotations.traits,
                                 member.index.as_ref(),
-                                emit,
+                                ordered,
                             )?;
                         }
                     }
@@ -186,19 +196,20 @@ impl Applications {
                     } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                         Kind::ImmutablePrelude(id)
                     } else {
-                        self.attach(&file, &id, None, traits, None, emit)?;
+                        self.attach(&file, &id, None, traits, None, ordered)?;
                         continue;
                     };
-                    emit(Diagnostic {
+                    ordered(Diagnostic {
                         kind,
                         primary: SourceRange::new(source, &target.span),
-                        related: binding.map(|import| SourceRange::new(source, &import.span)),
+                        related: binding
+                            .map(|import| SourceRange::new(source, &import.target.span)),
                     })?;
                 }
                 _ => {}
             }
         }
-        Ok(())
+        warn_before(usize::MAX, emit)
     }
 
     pub(super) fn finish<E>(self, emit: &mut Emit<'_, E>) -> Result<BTreeMap<String, Traits>, E> {

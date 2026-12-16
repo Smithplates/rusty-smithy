@@ -73,7 +73,7 @@ impl Model {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if matches!(shape, ResolvedShape::Map(_))
                 && name == "key"
-                && self.is_non_string_target(target)
+                && self.is_non_string_target(id, target)
             {
                 DiagnosticKind::InvalidMapKey(target.clone())
             } else {
@@ -90,14 +90,16 @@ impl Model {
     }
 
     // Leave unresolved and forbidden targets to the resolution diagnostic.
-    fn is_non_string_target(&self, target: &str) -> bool {
+    fn is_non_string_target(&self, container: &str, target: &str) -> bool {
         match self.shapes.get(target) {
             Some(shape) => {
                 !self.is_trait(target)
                     && !matches!(shape, ResolvedShape::Simple(SimpleType::String))
             }
-            None => prelude::lookup(target)
-                .is_some_and(|shape| shape.is_public && !shape.is_trait && shape.kind != "string"),
+            None => prelude::lookup(target).is_some_and(|shape| {
+                let namespace = container.split_once('#').map_or("", |(ns, _)| ns);
+                shape.is_visible_from(namespace) && !shape.is_trait && shape.kind != "string"
+            }),
         }
     }
 
