@@ -29,7 +29,7 @@ export CLASSPATH="$work/classes:$smithy/smithy-model/src/main/resources"
 catalog=crates/rusty-smithy-interpreter/prelude
 fixture=crates/integration-tests/fixtures/prelude
 java "$catalog/Catalog.java" > "$work/catalog.in"
-(cd "$fixture" && java CheckPrelude.java) > "$work/expected.txt"
+(cd "./$fixture" && java CheckPrelude.java) > "$work/expected.txt"
 diff -u "$catalog/catalog.in" "$work/catalog.in"
 diff -u "$fixture/expected.txt" "$work/expected.txt"
 cargo test --locked -p integration-tests prelude::
