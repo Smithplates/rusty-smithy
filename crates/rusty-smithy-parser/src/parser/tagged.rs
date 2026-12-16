@@ -137,20 +137,10 @@ fn epoch_seconds(content: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, ParseError, Parser};
-    use crate::lexer::next_token;
-    use rusty_smithy_ast::{Node, NodeKind, StatementKind, Version};
+    use super::{Kind, ParseError};
+    use crate::parser::preview;
+    use rusty_smithy_ast::{Node, NodeKind, StatementKind};
     use test_case::test_case;
-
-    fn preview(source: &str) -> Parser<'_> {
-        Parser {
-            source,
-            current: next_token(source, 0),
-            effective_version: Version::V2_0,
-            dangling_documentation: Vec::new(),
-            preview_2_1: true,
-        }
-    }
 
     #[test]
     fn lowers_tagged_trait_argument() {

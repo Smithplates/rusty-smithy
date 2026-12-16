@@ -289,12 +289,7 @@ impl Parser<'_> {
                 break;
             }
             let annotations = self.parse_annotations(&mut save_documentation)?;
-            if self.current.kind == Kind::Number
-                && self.source[self.current.span.end..].starts_with('.')
-                && !self.supports_2_1_syntax()
-            {
-                return Err(self.error("member indexes require Smithy 2.1"));
-            }
+            let index = self.parse_member_index()?;
             let name = self.expect(Kind::Identifier, "expected member name")?;
             if !member_names.insert(&self.source[name.clone()]) {
                 return Err(ParseError {
@@ -302,7 +297,7 @@ impl Parser<'_> {
                     message: "duplicate member name",
                 });
             }
-            members.push(self.parse_member(name, annotations)?);
+            members.push(self.parse_member(name, annotations, index)?);
         }
         let end = self
             .expect(Kind::RightBrace, "expected closing brace for structure")?
@@ -316,10 +311,27 @@ impl Parser<'_> {
         ))
     }
 
+    fn parse_member_index(&mut self) -> Result<Option<SpannedText>, ParseError> {
+        if self.current.kind != Kind::Number {
+            return Ok(None);
+        }
+        if !self.supports_2_1_syntax() {
+            return Err(self.error("member indexes require Smithy 2.1"));
+        }
+        if self.text().starts_with('0') || !self.text().bytes().all(|b| b.is_ascii_digit()) {
+            return Err(self.error("expected a positive decimal member index"));
+        }
+        let digits = self.advance();
+        let _ = self.expect(Kind::Dot, "expected dot after member index")?;
+        let _ = self.expect(Kind::Space, "expected space after member index dot")?;
+        Ok(Some(self.name(digits)))
+    }
+
     fn parse_member(
         &mut self,
         name: Range<usize>,
         annotations: Annotations,
+        index: Option<SpannedText>,
     ) -> Result<Member, ParseError> {
         self.skip_space();
         let _ = self.expect(Kind::Colon, "expected colon after member name")?;
@@ -338,11 +350,12 @@ impl Parser<'_> {
         } else {
             Target::Relative(text)
         };
+        let start = index
+            .as_ref()
+            .map_or(name.start, |digits| digits.span.start);
         Ok(Member {
-            span: annotations
-                .traits
-                .first()
-                .map_or(name.start, |t| t.span.start)..end,
+            span: annotations.traits.first().map_or(start, |t| t.span.start)..end,
+            index,
             annotations,
             name: self.name(name),
             target,
@@ -428,10 +441,52 @@ fn select_version(value: &str) -> Result<Version, &'static str> {
 }
 
 #[cfg(test)]
+fn preview(source: &str) -> Parser<'_> {
+    Parser {
+        source,
+        current: next_token(source, 0),
+        effective_version: Version::V2_0,
+        dangling_documentation: Vec::new(),
+        preview_2_1: true,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use test_case::test_case;
 
-    use super::{StatementKind, Version, parse_document};
+    use super::{ShapeKind, StatementKind, Version, parse_document, preview};
+
+    #[test_case("1", " "; "one")]
+    #[test_case("2147483648", "\t"; "signed overflow deferred")]
+    #[test_case("123456789012345678901234567890", "  "; "unbounded syntax")]
+    fn preserves_member_index(digits: &str, gap: &str) {
+        let input = format!("{{ @required {digits}.{gap}name: String }}");
+        let (ShapeKind::Structure { members, .. }, _) = preview(&input).parse_structure().unwrap()
+        else {
+            panic!("expected structure");
+        };
+        let index = members[0].index.as_ref().unwrap();
+        assert_eq!(index.value, digits);
+        assert_eq!(&input[index.span.clone()], digits);
+        assert_eq!(members[0].annotations.traits[0].id.value, "required");
+    }
+
+    #[test_case("0. ", "0"; "zero")]
+    #[test_case("01. ", "01"; "leading zero")]
+    #[test_case("-1. ", "-1"; "negative")]
+    #[test_case("2e1. ", "e1"; "exponent")]
+    #[test_case("1 . ", " "; "gap before dot")]
+    #[test_case("1., ", ","; "comma after dot")]
+    #[test_case("1.5. ", "1.5"; "decimal")]
+    #[test_case("1.", "name"; "missing space")]
+    #[test_case("1.\n", "\n"; "newline")]
+    #[test_case("1. @required ", "@"; "trait after index")]
+    fn rejects_invalid_member_index(prefix: &str, token: &str) {
+        let input = format!("{{ {prefix}name: String }}");
+        let error = preview(&input).parse_structure().unwrap_err();
+        assert_eq!(&input[error.span], token);
+    }
 
     #[test_case("", None; "empty document")]
     #[test_case("\t, // café", None; "trivia only")]

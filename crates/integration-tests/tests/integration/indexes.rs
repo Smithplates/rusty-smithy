@@ -1,0 +1,105 @@
+//! Member index assembly before the public 2.1 version gate opens.
+
+use rusty_smithy_ast::{Document, ShapeKind, SpannedText, StatementKind};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, MetadataValue, assemble, assemble_with_diagnostics,
+};
+use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::to_json_ast;
+use test_case::test_case;
+
+const IDX: &str = include_str!("../../fixtures/indexes/idx.smithy");
+const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
+const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
+
+#[test_case("2.0", "1"; "explicit 2.0")]
+#[test_case("2", "1"; "bare 2")]
+#[test_case("2.1", "\"2.1\""; "public 2.1 gate")]
+fn rejects_public_shorthand(version: &str, expected: &str) {
+    let source = SHORT.replace("2.1", version);
+    assert_eq!(&source[parse_document(&source).unwrap_err().span], expected);
+}
+
+// Supply the preview parser's AST at the public interpreter boundary. Keep
+// every byte offset identical by masking the index with spaces.
+fn indexed(source: &str, digits: &str) -> Document {
+    let marker = format!("{digits}. ");
+    let start = source.find(&marker).unwrap();
+    let masked = source
+        .replace("2.1\"", "2.0\"")
+        .replacen(&marker, &" ".repeat(marker.len()), 1);
+    let mut document = parse_document(&masked).unwrap();
+    let StatementKind::Shape(shape) = &mut document.statements.last_mut().unwrap().kind else {
+        panic!("expected shape")
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure")
+    };
+    members[0].index = Some(SpannedText {
+        value: digits.into(),
+        span: start..start + digits.len(),
+    });
+    document
+}
+
+#[test]
+fn matches_java_and_explicit_trait() {
+    let idx = parse_document(IDX).unwrap();
+    let explicit = parse_document(EXPLICIT).unwrap();
+    let short = indexed(SHORT, "1");
+    let model = assemble(&[("idx", &idx), ("short", &short)]).unwrap();
+    assert_eq!(
+        model,
+        assemble(&[("idx", &idx), ("explicit", &explicit)]).unwrap()
+    );
+    assert_eq!(
+        to_json_ast(&model).unwrap(),
+        include_str!("../../fixtures/indexes/model.json")
+    );
+}
+
+#[test_case("", "2147483647"; "maximum signed value")]
+#[test_case("@smithy.protocols#idx(1)", "1"; "equal absolute application")]
+#[test_case("@idx(1)", "1"; "equal imported application")]
+fn coalesces_matching_indexes(annotation: &str, digits: &str) {
+    let source = EXPLICIT
+        .replace("@required", annotation)
+        .replace("@idx(1)\n    name", &format!("{digits}. name"));
+    let doc = indexed(&source, digits);
+    let idx = parse_document(IDX).unwrap();
+    let model = assemble(&[("idx", &idx), ("doc", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["example#Record$name"]["smithy.protocols#idx"],
+        MetadataValue::Number(digits.into())
+    );
+}
+
+#[test_case("2147483648"; "first out of range")]
+#[test_case("99999999999999999999999999999"; "unbounded digits")]
+fn overflow_is_located_before_protocol_validation(digits: &str) {
+    let source = SHORT.replace("1. name", &format!("{digits}. name"));
+    let doc = indexed(&source, digits);
+    let report = assemble_with_diagnostics(&[("doc", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected overflow")
+    };
+    assert_eq!(error.kind, DiagnosticKind::InvalidMemberIndex);
+    assert_eq!(&source[error.primary.span.clone()], digits);
+}
+
+#[test]
+fn conflicting_explicit_index_has_both_spans() {
+    let source = EXPLICIT.replace("name:", "2. name:");
+    let doc = indexed(&source, "2");
+    let idx = parse_document(IDX).unwrap();
+    let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected conflict")
+    };
+    assert!(matches!(error.kind, DiagnosticKind::TraitConflict { .. }));
+    assert_eq!(&source[error.primary.span.clone()], "2");
+    assert_eq!(
+        &source[error.related.as_ref().unwrap().span.clone()],
+        "@idx(1)"
+    );
+}

@@ -4,6 +4,7 @@ mod assembly;
 mod controls;
 mod diagnostics;
 mod headers;
+mod indexes;
 mod lexical;
 mod metadata;
 mod nodes;

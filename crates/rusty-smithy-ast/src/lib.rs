@@ -280,7 +280,9 @@ impl SimpleType {
 pub struct Member {
     /// Documentation and traits preceding the member name.
     pub annotations: Annotations,
-    /// From the first explicit annotation or name through the target.
+    /// Smithy 2.1 index digits, without the dot or following whitespace.
+    pub index: Option<SpannedText>,
+    /// From the first explicit annotation, index or name through the target.
     pub span: Range<usize>,
     /// Name local to the structure.
     pub name: SpannedText,

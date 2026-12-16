@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{Document, ShapeKind, SpannedText, StatementKind, Trait};
+use rusty_smithy_ast::{Document, Node, NodeKind, ShapeKind, SpannedText, StatementKind, Trait};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Scope, ShapeId,
@@ -19,6 +19,20 @@ struct File<'a> {
     declarations: &'a Declarations<'a>,
 }
 
+fn index_trait(index: &SpannedText) -> Trait {
+    Trait {
+        id: SpannedText {
+            value: "smithy.protocols#idx".into(),
+            span: index.span.clone(),
+        },
+        value: Some(Node {
+            kind: NodeKind::Number(index.value.clone()),
+            span: index.span.clone(),
+        }),
+        span: index.span.clone(),
+    }
+}
+
 impl Applications {
     fn attach<E>(
         &mut self,
@@ -26,6 +40,7 @@ impl Applications {
         target: &str,
         documentation: Option<&SpannedText>,
         traits: &[Trait],
+        index: Option<&SpannedText>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let File {
@@ -33,7 +48,7 @@ impl Applications {
             scope,
             declarations,
         } = *file;
-        if documentation.is_none() && traits.is_empty() {
+        if documentation.is_none() && traits.is_empty() && index.is_none() {
             return Ok(());
         }
         let values = self.values.entry(target.to_owned()).or_default();
@@ -66,7 +81,18 @@ impl Applications {
                 emit,
             )?;
         }
-        for annotation in traits {
+        let shorthand = match index {
+            Some(index) if !matches!(index.value.parse::<i32>(), Ok(1..)) => {
+                emit(Diagnostic {
+                    kind: Kind::InvalidMemberIndex,
+                    primary: SourceRange::new(source, &index.span),
+                    related: None,
+                })?;
+                None
+            }
+            _ => index.map(index_trait),
+        };
+        for annotation in traits.iter().chain(&shorthand) {
             let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
             let kind = if let Some((_, shape)) = declarations.get(&id) {
                 self.pending
@@ -140,16 +166,18 @@ impl Applications {
                         &id,
                         shape.annotations.documentation.as_ref(),
                         &shape.annotations.traits,
+                        None,
                         emit,
                     )?;
                     if let ShapeKind::Structure { members, .. } = &shape.kind {
                         for member in members {
-                            if member.annotations.first_span().is_some() {
+                            if member.annotations.first_span().is_some() || member.index.is_some() {
                                 self.attach(
                                     &file,
                                     &format!("{id}${}", member.name.value),
                                     member.annotations.documentation.as_ref(),
                                     &member.annotations.traits,
+                                    member.index.as_ref(),
                                     emit,
                                 )?;
                             }
@@ -163,7 +191,7 @@ impl Applications {
                     } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                         Kind::ImmutablePrelude(id)
                     } else {
-                        self.attach(&file, &id, None, traits, emit)?;
+                        self.attach(&file, &id, None, traits, None, emit)?;
                         continue;
                     };
                     emit(Diagnostic {
