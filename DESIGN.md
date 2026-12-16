@@ -38,13 +38,37 @@ definitions and general model validation are deferred.
 Accept absent version for supported syntax. Initially interpret `"2"` as the
 highest supported minor, 2.0. Diagnose unsupported versions explicitly.
 The live reference also describes 2.1: defer inline collections, member
-indexes and tagged literals. Start with headers, scalar declarations and
-structures with explicit targets. Add node values and metadata next.
+indexes and tagged literals. See the [delivery plan](PLAN.md).
+
+For 2.0 metadata, resolve IDs before comparing values. Treat missing
+references as assembly errors, including missing members; Java can report
+`DANGER` or check only the root. Only the current prelude subset is indexed.
+Ignore object key order but preserve array order. Compare integers and
+decimal/exponent literals as separate numeric categories (`1` differs from
+`1.0`), without Java floating-point rounding. Preserve the first spelling
+when values coalesce. Limit parsing to 64 containers. Follow the grammar
+for object separators and leading zeroes even where Java accepts more.
+
+Array values may touch. Prefer a numeric exponent when the remaining
+input can start another value: `[1e2example#City]` starts with `1e2`.
+Keep an unsigned exponent with the ID when it would strand `.`, `#`,
+`$` or an underscore-only identifier. Thus `[1e2#City]` means `1` and
+`e2#City`; pinned Java rejects it. A lone `e` or `E` after a number
+still denotes an incomplete exponent.
 
 Compare small fixtures against Java at `smithy-lang/smithy` commit
 `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`. Use explicit `"2.0"` for parity:
 Java's [version selection](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Version.java#L63-L89)
 already knows 2.1.
+
+For text blocks, follow the [IDL indentation rules](https://smithy.io/2.0/spec/idl.html#incidental-white-space-removal):
+interior lines containing only spaces and tabs do not set the common indent,
+but the final line still counts. Pinned Java lets interior blank lines
+containing tabs reduce the indent. Follow the [opening grammar](https://smithy.io/2.0/spec/idl.html#smithy-idl-abnf)
+and require LF or CRLF after three quotes and optional spaces or tabs.
+Without that newline, `["""hello"]` holds two quoted strings, `""` and
+`"hello"`. Pinned Java commits to a text block on three quotes and rejects
+this array; it also rejects a tab before the opening newline.
 
 For 2.0 structures, keep raw documentation lines and their byte ranges,
 including those before `{` and just before `}`. Java clears or warns about

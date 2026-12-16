@@ -2,19 +2,21 @@
 
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
 in early development. `rusty_smithy_parser::parse_document` parses `$version`,
-`namespace`, `use`, all 13 simple shape types and structures with explicit
-member targets into an owned, unresolved AST. See the [design](DESIGN.md)
+`metadata`, `namespace`, `use`, all 13 simple shape types and structures with explicit
+member targets into an owned, unresolved AST. See the [design](DESIGN.md),
+[2.1 delivery plan](PLAN.md)
 and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
 
 Headers accept `"2"`, `"2.0"` or no directive, selecting the supported 2.0
-subset. Other controls, metadata, text blocks, traits, mixins, defaults and
-member-qualified targets are unsupported. Imports and `///` comments remain
-in source order. Statements,
+subset. Other controls, traits, mixins, defaults and member-qualified
+structure targets are unsupported. Statements, imports and structure
+documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
 statements; the final line break is optional.
 
 ```smithy
 $version: "2.0"
+metadata examples = [example.weather#Forecast, "Forecast"]
 namespace example.weather
 
 structure Forecast {
@@ -32,7 +34,15 @@ member name is a syntax error at the second name.
 
 Pass each parsed document and its source name to `rusty_smithy_interpreter::assemble`.
 The interpreter indexes all declarations before resolving members, so file
-order does not affect a successful model.
+order does not affect target lookup.
+
+Metadata may stand alone or precede the namespace. Keys are literal.
+Unquoted IDs resolve in `smithy.api` unless explicitly qualified, while
+quoted strings and text blocks stay literal. The example above produces
+`["example.weather#Forecast", "Forecast"]`. Values also support numbers
+without rounding, booleans, null, arrays and objects (64 nested containers).
+Repeated top-level arrays concatenate in input order. Equal non-array
+values coalesce; conflicts identify both definitions.
 
 ```rust
 use rusty_smithy_interpreter::assemble;

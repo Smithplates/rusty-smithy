@@ -8,11 +8,17 @@ use rusty_smithy_ast::{
     Document, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
 };
 
+mod metadata;
+
+pub use metadata::MetadataValue;
+
 /// A model assembled from one or more Smithy documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     /// User declarations keyed by absolute shape ID.
     pub shapes: BTreeMap<String, ResolvedShape>,
+    /// Model-wide metadata keyed by literal name.
+    pub metadata: BTreeMap<String, MetadataValue>,
 }
 
 /// A shape with its member targets resolved.
@@ -46,9 +52,13 @@ pub struct AssemblyError {
 
 impl AssemblyError {
     fn new(source: &str, text: &SpannedText, message: String) -> Self {
+        Self::at(source, &text.span, message)
+    }
+
+    fn at(source: &str, span: &Range<usize>, message: String) -> Self {
         Self {
             source: source.to_owned(),
-            span: text.span.clone(),
+            span: span.clone(),
             message,
         }
     }
@@ -70,11 +80,12 @@ impl std::error::Error for AssemblyError {}
 ///
 /// Relative member targets resolve through file-local imports, the current
 /// namespace, and the supported prelude, in that order.
+/// Bare metadata references resolve in `smithy.api`.
 ///
 /// # Errors
 ///
 /// Returns a located error for duplicate shape IDs, conflicting imports or
-/// declarations, and unknown imports or member targets.
+/// declarations, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
     let mut declarations = BTreeSet::new();
     for &(source, document) in files {
@@ -129,7 +140,11 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
             drop(resolved.insert(id, shape));
         }
     }
-    Ok(Model { shapes: resolved })
+    let metadata = metadata::assemble_metadata(files, &resolved)?;
+    Ok(Model {
+        shapes: resolved,
+        metadata,
+    })
 }
 
 fn namespace(document: &Document) -> &str {

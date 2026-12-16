@@ -1,6 +1,7 @@
-//! Parse Smithy 2.0 headers, simple shapes and structures into an owned document.
+//! Parse Smithy 2.0 headers, metadata, simple shapes and structures into an owned document.
 
 mod lexer;
+mod literal;
 mod parser;
 
 pub use parser::{ParseError, parse_document};

@@ -20,7 +20,12 @@ pub(super) enum Kind {
     Colon,
     LeftBrace,
     RightBrace,
+    LeftBracket,
+    RightBracket,
+    Equals,
     Quoted,
+    TextBlock,
+    Number,
     Invalid,
     Eof,
 }
@@ -44,6 +49,7 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
             };
             (kind, rest.find(is_disallowed_control).unwrap_or(rest.len()))
         }
+        Some('-' | '0'..='9') => scan_number(rest),
         Some(ch) if is_identifier_char(ch) => {
             let len = rest
                 .find(|ch| !is_identifier_char(ch))
@@ -62,7 +68,11 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
         Some(':') => (Kind::Colon, 1),
         Some('{') => (Kind::LeftBrace, 1),
         Some('}') => (Kind::RightBrace, 1),
-        Some('"') => scan_quoted(rest),
+        Some('[') => (Kind::LeftBracket, 1),
+        Some(']') => (Kind::RightBracket, 1),
+        Some('=') => (Kind::Equals, 1),
+        Some('"') if has_text_block_opening(rest) => scan_string(rest, "\"\"\"", Kind::TextBlock),
+        Some('"') => scan_string(rest, "\"", Kind::Quoted),
         Some(ch) => (Kind::Invalid, ch.len_utf8()),
         None => (Kind::Eof, 0),
     };
@@ -80,14 +90,64 @@ fn is_disallowed_control(ch: char) -> bool {
     ch < ' ' && ch != '\t'
 }
 
-fn scan_quoted(rest: &str) -> (Kind, usize) {
-    let mut kind = Kind::Quoted;
+fn scan_number(rest: &str) -> (Kind, usize) {
+    let is_digit = |ch: char| ch.is_ascii_digit();
+    let magnitude = rest.strip_prefix('-').unwrap_or(rest);
+    let mut tail = magnitude.trim_start_matches(is_digit);
+    let int_len = magnitude.len() - tail.len();
+    let mut valid = int_len != 0 && !(int_len > 1 && magnitude.starts_with('0'));
+
+    // A dot without a following digit stays separate for member indexes.
+    if let Some(fraction) = tail.strip_prefix('.') {
+        let after_fraction = fraction.trim_start_matches(is_digit);
+        if after_fraction.len() != fraction.len() {
+            tail = after_fraction;
+        }
+    }
+    if let Some(exponent) = tail.strip_prefix(['e', 'E']) {
+        let signed_digits = exponent.strip_prefix(['+', '-']);
+        let digits = signed_digits.unwrap_or(exponent);
+        let after = digits.trim_start_matches(is_digit);
+        let has_digits = digits.len() != after.len();
+        if signed_digits.is_some() || !starts_adjacent_id(after, has_digits) {
+            tail = after;
+            valid &= has_digits;
+        }
+    }
+
+    // Array values need not be separated by whitespace, e.g. [1true].
+    let kind = if valid { Kind::Number } else { Kind::Invalid };
+    (kind, rest.len() - tail.len())
+}
+
+// Prefer an exponent unless it strands ID punctuation or an underscore-only
+// identifier. Without digits, keep e/E with an identifier but reject a lone e/E.
+fn starts_adjacent_id(after: &str, has_digits: bool) -> bool {
+    if after.starts_with('_') {
+        return !has_digits
+            || !after
+                .trim_start_matches('_')
+                .starts_with(is_identifier_char);
+    }
+    after.starts_with(['.', '#', '$']) || (!has_digits && after.starts_with(is_identifier_char))
+}
+
+fn has_text_block_opening(rest: &str) -> bool {
+    rest.strip_prefix("\"\"\"").is_some_and(|body| {
+        let opening = body.trim_start_matches([' ', '\t']);
+        opening.starts_with('\n') || opening.starts_with("\r\n")
+    })
+}
+
+fn scan_string(rest: &str, delimiter: &str, mut kind: Kind) -> (Kind, usize) {
+    let body = &rest[delimiter.len()..];
     let mut escaped = false;
-    for (index, ch) in rest.char_indices().skip(1) {
+    for (index, ch) in body.char_indices() {
         match ch {
-            '"' if !escaped => return (kind, index + 1),
-            '\n' => {}
-            '\r' if rest[index..].starts_with("\r\n") => {}
+            '"' if !escaped && body[index..].starts_with(delimiter) => {
+                return (kind, index + 2 * delimiter.len());
+            }
+            '\n' | '\r' => {}
             ch if is_disallowed_control(ch) => kind = Kind::Invalid,
             _ => {}
         }
@@ -132,7 +192,7 @@ mod tests {
             ("_9_a.x", Kind::Identifier, "_9_a"),
             ("aé", Kind::Identifier, "a"),
             ("__.", Kind::Invalid, "__"),
-            ("9_a.", Kind::Invalid, "9_a"),
+            ("9_a.", Kind::Number, "9"),
             ("éa", Kind::Invalid, "é"),
             ("/a", Kind::Invalid, "/"),
             ("", Kind::Eof, ""),
@@ -159,10 +219,57 @@ mod tests {
             (r#""a\\":"#, Kind::Quoted, r#""a\\""#),
             (r#""\q":"#, Kind::Quoted, r#""\q""#),
             ("\"a\r\nb\nc\":", Kind::Quoted, "\"a\r\nb\nc\""),
-            ("\"a\rb\":", Kind::Invalid, "\"a\rb\""),
+            ("\"a\rb\":", Kind::Quoted, "\"a\rb\""),
             ("\"a", Kind::Invalid, "\"a"),
             ("\"a\\", Kind::Invalid, "\"a\\"),
             (r#""a\""#, Kind::Invalid, r#""a\""#),
+        ]);
+    }
+
+    #[test]
+    fn metadata_token_spans() {
+        assert_tokens(&[
+            ("[x", Kind::LeftBracket, "["),
+            ("]]", Kind::RightBracket, "]"),
+            ("=x", Kind::Equals, "="),
+            ("0]", Kind::Number, "0"),
+            ("-0//", Kind::Number, "-0"),
+            ("-123.004E+005]", Kind::Number, "-123.004E+005"),
+            (
+                "9e-999999999999999999999999]",
+                Kind::Number,
+                "9e-999999999999999999999999",
+            ),
+            ("2147483647. member", Kind::Number, "2147483647"),
+            ("1.foo", Kind::Number, "1"),
+            ("1é", Kind::Number, "1"),
+            ("-]", Kind::Invalid, "-"),
+            ("01]", Kind::Invalid, "01"),
+            ("-01.2e3]", Kind::Invalid, "-01.2e3"),
+            ("9true]", Kind::Number, "9"),
+            ("1e2]", Kind::Number, "1e2"),
+            ("9.2E-3null]", Kind::Number, "9.2E-3"),
+            ("2e]", Kind::Invalid, "2e"),
+            ("3E+]", Kind::Invalid, "3E+"),
+            ("4e-x]", Kind::Invalid, "4e-"),
+        ]);
+    }
+
+    #[test]
+    fn text_block_boundaries() {
+        assert_tokens(&[
+            ("\"\"\"\n\"\"\":", Kind::TextBlock, "\"\"\"\n\"\"\""),
+            (
+                "\"\"\" \t\r\né \\\"\"\" \"\n\"\"\":",
+                Kind::TextBlock,
+                "\"\"\" \t\r\né \\\"\"\" \"\n\"\"\"",
+            ),
+            ("\"\"\"é\"\"\":", Kind::Quoted, "\"\""),
+            ("\"\"\"\r\"\"\":", Kind::Quoted, "\"\""),
+            ("\"\"\" \t\r\"\"\":", Kind::Quoted, "\"\""),
+            ("\"\"\" \t\n\"\"\":", Kind::TextBlock, "\"\"\" \t\n\"\"\""),
+            ("\"\"\"\n\0\"\"\":", Kind::Invalid, "\"\"\"\n\0\"\"\""),
+            ("\"\"\"\n\"\"", Kind::Invalid, "\"\"\"\n\"\""),
         ]);
     }
 }

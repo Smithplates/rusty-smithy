@@ -1,0 +1,137 @@
+//! Verify metadata nodes through the public parser API.
+
+use rusty_smithy_ast::{NodeKind, StatementKind};
+use rusty_smithy_parser::parse_document;
+
+#[test]
+fn distinguishes_exponents_from_adjacent_shape_ids() {
+    for (number, id) in [
+        ("1", "example#City"),
+        ("1", "E_ns#City"),
+        ("1", "e.ns#City"),
+        ("1", "E#City"),
+        ("1", "e$member"),
+        ("1", "e2#City"),
+        ("-1.5", "E23.ns#City"),
+        ("1", "e2$member"),
+        ("1", "e2__#City"),
+        ("1e2", "_ns#City"),
+        ("1e2", "example#City"),
+        ("-1.2E+3", "E#City$member"),
+    ] {
+        let source = format!("metadata x=[{number}{id}]");
+        let document = parse_document(&source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let StatementKind::Metadata { value, .. } = &document.statements[0].kind else {
+            panic!("expected metadata");
+        };
+        let NodeKind::Array(items) = &value.kind else {
+            panic!("expected array");
+        };
+        let [number_node, id_node] = items.as_slice() else {
+            panic!("expected two values in {source}");
+        };
+        assert_eq!(
+            number_node.kind,
+            NodeKind::Number(number.into()),
+            "{source}"
+        );
+        assert_eq!(id_node.kind, NodeKind::ShapeId(id.into()), "{source}");
+    }
+}
+
+#[test]
+fn parses_nested_metadata_with_byte_spans_and_literal_keys() {
+    let source =
+        "// café\nmetadata \"a.b#c\" = { plain: [\"雪\", true, false, null], \"quoted key\": {} }";
+    let document = parse_document(source).unwrap();
+    let [statement] = document.statements.as_slice() else {
+        panic!("expected one metadata statement");
+    };
+    assert_eq!(
+        &source[statement.span.clone()],
+        &source["// café\n".len()..]
+    );
+    let StatementKind::Metadata { key, value } = &statement.kind else {
+        panic!("expected metadata");
+    };
+    assert_eq!(key.value, "a.b#c");
+    assert_eq!(&source[key.span.clone()], "\"a.b#c\"");
+    assert_eq!(
+        &source[value.span.clone()],
+        "{ plain: [\"雪\", true, false, null], \"quoted key\": {} }"
+    );
+    let NodeKind::Object(entries) = &value.kind else {
+        panic!("expected object");
+    };
+    let [(first_key, array), (second_key, empty)] = entries.as_slice() else {
+        panic!("expected two entries");
+    };
+    assert_eq!(first_key.value, "plain");
+    assert_eq!(&source[first_key.span.clone()], "plain");
+    assert_eq!(second_key.value, "quoted key");
+    assert_eq!(&source[second_key.span.clone()], "\"quoted key\"");
+    assert_eq!(&source[empty.span.clone()], "{}");
+    assert_eq!(empty.kind, NodeKind::Object(vec![]));
+    assert_eq!(&source[array.span.clone()], "[\"雪\", true, false, null]");
+    let NodeKind::Array(items) = &array.kind else {
+        panic!("expected array");
+    };
+    let expected = [
+        ("\"雪\"", NodeKind::String("雪".into())),
+        ("true", NodeKind::Boolean(true)),
+        ("false", NodeKind::Boolean(false)),
+        ("null", NodeKind::Null),
+    ];
+    assert_eq!(items.len(), expected.len());
+    for (item, (spelling, kind)) in items.iter().zip(expected) {
+        assert_eq!(&source[item.span.clone()], spelling);
+        assert_eq!(item.kind, kind);
+    }
+    assert_eq!(items[0].span.start, source.find("\"雪\"").unwrap());
+}
+
+#[test]
+fn preserves_metadata_order_and_unresolved_node_spellings() {
+    let source = concat!(
+        "$version: \"2.0\"\n",
+        "metadata first = [Foo, Foo$member, example.ns#Foo$member, \"Foo\"]\n",
+        "metadata second = -123456789012345678901234567890.123456789e+999\n",
+        "namespace example.ns\n",
+        "string Name\n",
+    );
+    let document = parse_document(source).unwrap();
+    let [version, first, second, namespace, shape] = document.statements.as_slice() else {
+        panic!("expected statements in source order");
+    };
+    assert!(matches!(version.kind, StatementKind::Version(_)));
+    assert!(matches!(namespace.kind, StatementKind::Namespace(_)));
+    assert!(matches!(shape.kind, StatementKind::Shape(_)));
+    let StatementKind::Metadata { key, value } = &first.kind else {
+        panic!("expected first metadata");
+    };
+    assert_eq!(key.value, "first");
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    let expected = [
+        ("Foo", NodeKind::ShapeId("Foo".into())),
+        ("Foo$member", NodeKind::ShapeId("Foo$member".into())),
+        (
+            "example.ns#Foo$member",
+            NodeKind::ShapeId("example.ns#Foo$member".into()),
+        ),
+        ("\"Foo\"", NodeKind::String("Foo".into())),
+    ];
+    assert_eq!(items.len(), expected.len());
+    for (item, (spelling, kind)) in items.iter().zip(expected) {
+        assert_eq!(&source[item.span.clone()], spelling);
+        assert_eq!(item.kind, kind);
+    }
+    let StatementKind::Metadata { key, value } = &second.kind else {
+        panic!("expected second metadata");
+    };
+    assert_eq!(key.value, "second");
+    let number = "-123456789012345678901234567890.123456789e+999";
+    assert_eq!(&source[value.span.clone()], number);
+    assert_eq!(value.kind, NodeKind::Number(number.into()));
+}
