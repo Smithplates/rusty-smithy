@@ -253,6 +253,51 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
     assert_eq!(flag.kind, NodeKind::Boolean(false));
 }
 
+#[test_case("\n", ""; "LF")]
+#[test_case("\r\n", " \t"; "CRLF with opening whitespace")]
+fn parses_adjacent_empty_string_and_multiline_key(line_break: &str, space: &str) {
+    let key = format!("{space}{line_break}y");
+    let quoted_key = format!("\"{key}\"");
+    let source = format!("{HEADER}@t(x:\"\"{quoted_key}:false) string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S");
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand");
+    };
+    let [(first, value), (second, flag)] = entries.as_slice() else {
+        panic!("expected two pairs");
+    };
+    assert_eq!(first.value, "x");
+    assert_eq!(value.kind, NodeKind::String(String::new()));
+    assert_eq!(&source[value.span.clone()], "\"\"");
+    assert_eq!(second.value, key.replace("\r\n", "\n"));
+    assert_eq!(&source[second.span.clone()], quoted_key);
+    assert_eq!(flag.kind, NodeKind::Boolean(false));
+}
+
+#[test]
+fn prefers_complete_shorthand_text_block() {
+    let block = "\"\"\"\ny\":false\n\"\"\"";
+    let source = format!("{HEADER}@t(x:{block}) string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S");
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand");
+    };
+    let [(key, value)] = entries.as_slice() else {
+        panic!("expected one pair");
+    };
+    assert_eq!(key.value, "x");
+    assert_eq!(value.kind, NodeKind::String("y\":false\n".into()));
+    assert_eq!(&source[value.span.clone()], block);
+}
+
 #[test_case("@t(x:", "1e", ")"; "incomplete shorthand exponent")]
 #[test_case("@t(x:", "1e+", ":true)"; "incomplete signed exponent")]
 #[test_case("@t(x:", "01E2", ":true)"; "leading zero")]
@@ -265,9 +310,12 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
 #[test_case("@t(x:A__1", ":", "false)"; "ambiguous underscore key splits")]
 #[test_case("@t(x:p#A$trueb", ":", "false)"; "member name has no keyword precedence")]
 #[test_case("@t(x:A1", ":", "false)"; "ID has no valid key split")]
+#[test_case("@t(x:", "\"\"\"\ny\" false)", ""; "multiline key requires colon")]
+#[test_case("@t({x:", "\"\"\"\ny\":false})", ""; "explicit object does not split quotes")]
+#[test_case("@t(x:", "\"\"\"\ny\":false\u{0}\"\"\"", ")"; "closed invalid text block does not split")]
 fn rejects_invalid_value_boundaries(before: &str, bad: &str, after: &str) {
     let prefix = format!("{HEADER}{before}");
-    let error = parse_document(&format!("{prefix}{bad}{after} string S")).unwrap_err();
+    let error = parse_document(&format!("{prefix}{bad}{after}")).unwrap_err();
     assert_eq!(error.span, prefix.len()..prefix.len() + bad.len());
 }
 

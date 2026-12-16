@@ -28,6 +28,7 @@ pub(super) enum Kind {
     Equals,
     Quoted,
     TextBlock,
+    UnterminatedTextBlock,
     Number,
     Invalid,
     Eof,
@@ -154,21 +155,27 @@ fn has_text_block_opening(rest: &str) -> bool {
     })
 }
 
-fn scan_string(rest: &str, delimiter: &str, mut kind: Kind) -> (Kind, usize) {
+fn scan_string(rest: &str, delimiter: &str, kind: Kind) -> (Kind, usize) {
     let body = &rest[delimiter.len()..];
+    let mut token_kind = kind;
     let mut escaped = false;
     for (index, ch) in body.char_indices() {
         match ch {
             '"' if !escaped && body[index..].starts_with(delimiter) => {
-                return (kind, index + 2 * delimiter.len());
+                return (token_kind, index + 2 * delimiter.len());
             }
             '\n' | '\r' => {}
-            ch if is_disallowed_control(ch) => kind = Kind::Invalid,
+            ch if is_disallowed_control(ch) => token_kind = Kind::Invalid,
             _ => {}
         }
         escaped = ch == '\\' && !escaped;
     }
-    (Kind::Invalid, rest.len())
+    let unterminated = if kind == Kind::TextBlock {
+        Kind::UnterminatedTextBlock
+    } else {
+        Kind::Invalid
+    };
+    (unterminated, rest.len())
 }
 
 #[cfg(test)]
@@ -333,7 +340,7 @@ mod tests {
             ("\"\"\" \t\r\"\"\":", Kind::Quoted, "\"\""),
             ("\"\"\" \t\n\"\"\":", Kind::TextBlock, "\"\"\" \t\n\"\"\""),
             ("\"\"\"\n\0\"\"\":", Kind::Invalid, "\"\"\"\n\0\"\"\""),
-            ("\"\"\"\n\"\"", Kind::Invalid, "\"\"\"\n\"\""),
+            ("\"\"\"\n\"\"", Kind::UnterminatedTextBlock, "\"\"\"\n\"\""),
         ]);
     }
 }
