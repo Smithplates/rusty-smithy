@@ -7,6 +7,54 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case(false; "elided schema first")]
+#[test_case(true; "explicit schema first")]
+fn validates_merged_schema_once(reverse: bool) {
+    let elided = parse_document(&format!(
+        "{HEADER}resource R {{identifiers: {{id: String}}}}\n@trait structure note for R {{@required $id}}"
+    )).unwrap();
+    let source = format!("{HEADER}structure note {{id: String}}\n@note string Name");
+    let explicit = parse_document(&source).unwrap();
+    let mut files = [("elided", &elided), ("explicit", &explicit)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&error.kind, Kind::InvalidTraitValue { target, trait_id, reason }
+        if target == "example#Name" && trait_id == "example#note" && reason.contains("missing required member id"))
+    );
+    assert_eq!(error.primary.source, "explicit");
+    assert_eq!(&source[error.primary.span.clone()], "@note");
+}
+
+#[test_case(false; "required elision first")]
+#[test_case(true; "recommended explicit first")]
+fn conflicts_link_both_member_declarations(reverse: bool) {
+    let elided = parse_document(&format!(
+        "{HEADER}resource R {{identifiers: {{id: String}}}}\nstructure S for R {{@required $id}}"
+    ))
+    .unwrap();
+    let explicit =
+        parse_document(&format!("{HEADER}structure S {{@recommended id: String}}")).unwrap();
+    let mut files = [("elided", &elided), ("explicit", &explicit)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&error.kind, Kind::ConflictingTraits { target, .. } if target == "example#S$id")
+    );
+    assert_eq!(error.primary.source, files[1].0);
+    assert_eq!(error.related.as_ref().unwrap().source, files[0].0);
+}
+
 #[test_case(false, include_str!("../../fixtures/reconcile/extended.json"); "inherited first")]
 #[test_case(true, include_str!("../../fixtures/reconcile/reversed.json"); "restated first")]
 fn matches_java_effective_service_and_data(reverse: bool, java: &str) {
@@ -81,6 +129,10 @@ fn preserves_first_member_order(left: &str, right: &str) {
 #[test_case("@mixin structure M { x: String }\nstructure S with [M] {}", "structure S with [M example#M] {}"; "repeated parent")]
 #[test_case("structure S { x: Integer = 1\n}", "structure S { x: Integer }"; "assignment merges like a trait")]
 #[test_case("structure S { x: Integer = 1\n}", "structure S { @default(1) x: Integer }"; "assignment and annotation")]
+#[test_case("resource R {identifiers: {id: String}}\nstructure S for R {$id}", "structure S {id: smithy.api#String}"; "resource elision and explicit target")]
+#[test_case("resource R {identifiers: {id: String}}\nresource Q {identifiers: {id: String}}\nstructure S for R {$id}", "structure S for Q {$id}"; "distinct bindings with equal targets")]
+#[test_case("@mixin structure M {id: String}\nstructure S with [M] {$id}", "structure S with [example#M] {id: String}"; "mixin elision and explicit target")]
+#[test_case("resource R {identifiers: {id: String}}\n@mixin structure M for R {$id}\nstructure S with [M] {$id}", "structure S with [M] {id: String}"; "transitive resource elision")]
 fn keeps_effective_definition_in_both_orders(original: &str, equivalent: &str) {
     let first = parse_document(&format!("{HEADER}{original}")).unwrap();
     let second = parse_document(&format!("{HEADER}{equivalent}")).unwrap();
@@ -114,13 +166,18 @@ fn keeps_effective_definition_in_both_orders(original: &str, equivalent: &str) {
 #[test_case("structure S { x: String }", "structure S with [a#M] {}"; "added parent")]
 #[test_case("structure S with [a#M b#M] {}", "structure S with [b#M a#M] {}"; "parent precedence")]
 #[test_case("structure S with [a#M] {}", "structure S with [a#M] { x: Integer }"; "incompatible inherited override")]
+#[test_case("use a#R\nstructure S for R {$id}", "use b#R\nstructure S for R {$id}"; "different resources from file imports")]
+#[test_case("use b#R\nstructure S for R {$id}", "use a#R\nstructure S for R {$id}"; "different resources reversed")]
+#[test_case("structure S for a#R {$id}", "structure S {id: b#T}"; "wrong explicit target")]
+#[test_case("structure S {id: b#T}", "structure S for a#R {$id}"; "wrong elided target")]
+#[test_case("structure S with [a#M] {$x}", "structure S with [a#M] {x: Integer}"; "wrong restated mixin target")]
 fn reports_both_incompatible_names(left: &str, right: &str) {
     let first = format!("{HEADER}{left}");
     let second = format!("{HEADER}{right}");
     let a = parse_document(&first).unwrap();
     let b = parse_document(&second).unwrap();
     let definitions = |namespace| {
-        parse_document(&format!("$version: \"2.0\"\nnamespace {namespace}\nstring T\n@readonly operation O {{}}\n@mixin structure M {{ x: String }}")).unwrap()
+        parse_document(&format!("$version: \"2.0\"\nnamespace {namespace}\nstring T\nresource R {{identifiers: {{id: T}}}}\n@readonly operation O {{}}\n@mixin structure M {{ x: String }}")).unwrap()
     };
     let one = definitions("a");
     let two = definitions("b");

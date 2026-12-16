@@ -73,3 +73,23 @@ Further probes on the same Java pin:
 
 The 2.1 cases reuse the [inline](../inline) and [index](../indexes) AST
 fixtures behind the public version gate.
+
+## Bound member targets
+
+Run [the protocol check](../protocol-index/README.md) to regenerate and
+compare `bound.json` using the same Java pin. `bindings.smithy` defines the
+indexed service, resource and mixin. `elided.smithy` (2.1) and `explicit.smithy`
+(2.0) repeat `example#Request`. Both orders yield identical JSON:
+`Request$id` targets `example.bound#Key` with `required` and index `1`.
+Rust restores the shorthand index in the AST and compares the expanded model.
+
+Additional 2.0 probes used `structure S for R {$id}` with an identifier `id`:
+
+- Explicit `id: String` and elision agree for `R.id: String`. Two resources
+  with that target also agree. Importing different `R` definitions with
+  `id: String` versus `id: Key` gives Java `Model` and Rust `IncompatibleShape`.
+- `@required $id` and `@recommended id: String` produce Java `TraitConflict`
+  and Rust `ConflictingTraits`, with both Rust application locations.
+- Repeating `@trait structure note for R {@required $id}` as
+  `structure note {id: String}` still requires `id`. Applying `@note` without
+  that field gives Java `TraitValue` and Rust `InvalidTraitValue`.

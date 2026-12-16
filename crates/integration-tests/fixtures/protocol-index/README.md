@@ -20,8 +20,10 @@ The script fetches the pinned `smithy.protocols.indexed.smithy`, both trait
 providers and `IndexedTraitValidator`. It assembles each input separately
 with those definitions. `events.txt` records acceptance and all sorted
 events as `severity ID shape line:column message`. `elided.json` is Java's
-native JSON AST for `elided.smithy` plus `indexed.smithy`. Pass
-`--regenerate` to refresh both.
+native JSON AST for `elided.smithy` plus `indexed.smithy`. The check also
+assembles the [repeated bound request](../reconcile#bound-member-targets) in
+both file orders and compares `../reconcile/bound.json`. Pass `--regenerate`
+to refresh all three outputs.
 
 - Duplicate indexes break ties by member name. Gaps point at the next index.
 - An inherited missing index names the consumer but points at the mixin

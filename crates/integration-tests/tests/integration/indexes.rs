@@ -17,14 +17,50 @@ const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.jso
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
-#[test_case("1", false; "matching index shorthand first")]
-#[test_case("1", true; "matching index explicit first")]
-#[test_case("2", false; "conflict shorthand first")]
-#[test_case("2", true; "conflict explicit first")]
-fn reconciles_indexes_on_repeated_shapes(explicit: &str, reverse: bool) {
+#[test_case(false; "indexed elision first")]
+#[test_case(true; "explicit member first")]
+fn reconciles_indexed_bindings_like_java(reverse: bool) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let bindings =
+        parse_document(include_str!("../../fixtures/reconcile/bindings.smithy")).unwrap();
+    let elided = indexed(include_str!("../../fixtures/reconcile/elided.smithy"), "1");
+    let explicit =
+        parse_document(include_str!("../../fixtures/reconcile/explicit.smithy")).unwrap();
+    let mut files = [
+        ("protocol", &protocol),
+        ("bindings", &bindings),
+        ("elided", &elided),
+        ("explicit", &explicit),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let model = assemble(&files).unwrap();
+    let java = rusty_smithy_serialization::from_json_ast(include_str!(
+        "../../fixtures/reconcile/bound.json"
+    ))
+    .unwrap();
+    assert_eq!(model, java);
+    assert_eq!(
+        model.shapes["example#Request"].members()[0].target,
+        "example.bound#Key"
+    );
+    assert_eq!(
+        model.traits["example#Request$id"]["smithy.protocols#idx"],
+        MetadataValue::Number("1".into())
+    );
+}
+
+#[test_case("structure S { 1. x: String }", "1", false; "matching index shorthand first")]
+#[test_case("structure S { 1. x: String }", "1", true; "matching index explicit first")]
+#[test_case("structure S { 1. x: String }", "2", false; "conflict shorthand first")]
+#[test_case("structure S { 1. x: String }", "2", true; "conflict explicit first")]
+#[test_case("resource R {identifiers: {x: String}}\nstructure S for R { 1. $x }", "2", false; "conflict elision first")]
+#[test_case("resource R {identifiers: {x: String}}\nstructure S for R { 1. $x }", "2", true; "conflict elision last")]
+fn reconciles_indexes_on_repeated_shapes(body: &str, explicit: &str, reverse: bool) {
     let protocol = parse_document(PROTOCOL).unwrap();
     let short = indexed(
-        "$version: \"2.1\"\nnamespace example\nstructure S { 1. x: String }",
+        &format!("$version: \"2.1\"\nnamespace example\n{body}"),
         "1",
     );
     let long = parse_document(&format!("$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\nstructure S {{ @idx({explicit}) x: String }}")).unwrap();

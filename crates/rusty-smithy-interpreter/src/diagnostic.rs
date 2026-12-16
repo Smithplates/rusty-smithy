@@ -258,28 +258,21 @@ impl fmt::Display for DiagnosticKind {
         match self {
             Self::InvalidTraitValue {
                 target,
-                trait_id,
+                trait_id: id,
                 reason,
-            } => write!(
-                f,
-                "invalid trait value for {trait_id} on {target}: {reason}"
-            ),
+            } => write!(f, "invalid trait value for {id} on {target}: {reason}"),
             Self::UnknownTraitField(target, id, path) => {
                 write!(f, "unknown structure field {path} in {id} on {target}")
             }
             Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
             Self::DuplicateShape(id) => write!(f, "duplicate shape ID {id}"),
             Self::IncompatibleShape(id) => write!(f, "incompatible definitions of {id}"),
-            Self::ShapeIdConflict(id, first) => {
-                write!(f, "shape ID {id} differs only in case from {first}")
-            }
+            Self::ShapeIdConflict(a, b) => write!(f, "shape ID {a} differs only in case from {b}"),
             Self::ReservedNamespace(id) => write!(f, "cannot define {id} in a reserved namespace"),
             Self::ConflictingImports(id, previous) => {
                 write!(f, "import {id} conflicts with earlier import {previous}")
             }
-            Self::ImportCollision(id, import) => {
-                write!(f, "declaration {id} conflicts with import {import}")
-            }
+            Self::ImportCollision(a, b) => write!(f, "declaration {a} conflicts with import {b}"),
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
             Self::InvalidRelationship { property, target } => {

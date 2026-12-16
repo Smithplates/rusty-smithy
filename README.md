@@ -21,8 +21,8 @@ documentation groups produce warnings.
 Assembly and interchange check merged trait values against user definitions
 and the generated prelude, including required fields, enum values, unions,
 sparse collections, length and range. Unknown structure fields warn;
-unknown union members fail. Selectors, trait conflicts between different
-traits and specialized validators are separate work.
+unknown union members fail. Declared trait conflicts are checked on the merged
+target. General selectors and specialized validators are separate work.
 See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values).
 Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
@@ -71,6 +71,8 @@ order does not affect target lookup.
 
 Across files, matching IDs must have the same kind, ordered mixin parents and
 effective relationships. Aggregate members match by name and resolved target.
+An elided `$id` matches an explicit `id: Key` when both resolve to the same
+shape. A `for` binding alone does not change identity.
 Assembly keeps the first declaration's member order and merges traits, including
 defaults and protocol indexes, from all files. Same-file duplicates, generated
 name collisions, case-only ID conflicts and user definitions in `smithy.api`

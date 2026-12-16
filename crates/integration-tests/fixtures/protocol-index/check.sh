@@ -23,9 +23,14 @@ LC_ALL=C
 GLOBIGNORE=indexed.smithy
 java -Djava.io.tmpdir="$work" Events "$work/indexed.smithy" *.smithy > "$work/events.txt"
 java -Djava.io.tmpdir="$work" Interchange "$work/elided" indexed.smithy elided.smithy
+java -Djava.io.tmpdir="$work" Interchange "$work/reconciled" indexed.smithy ../reconcile/{bindings,elided,explicit}.smithy
+java -Djava.io.tmpdir="$work" Interchange "$work/reverse" ../reconcile/{explicit,elided,bindings}.smithy indexed.smithy
+diff -u "$work/reconciled/model.json" "$work/reverse/model.json"
 if [[ ${1:-} == --regenerate ]]; then
   cp "$work/events.txt" events.txt
   cp "$work/elided/model.json" elided.json
+  cp "$work/reconciled/model.json" ../reconcile/bound.json
 fi
 diff -u events.txt "$work/events.txt"
 diff -u elided.json "$work/elided/model.json"
+diff -u ../reconcile/bound.json "$work/reconciled/model.json"
