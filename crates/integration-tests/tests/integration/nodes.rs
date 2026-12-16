@@ -4,6 +4,37 @@ use rusty_smithy_ast::{NodeKind, StatementKind};
 use rusty_smithy_parser::parse_document;
 
 #[test]
+fn distinguishes_exponents_from_adjacent_shape_ids() {
+    for (number, id) in [
+        ("1", "example#City"),
+        ("1", "E_ns#City"),
+        ("1", "e.ns#City"),
+        ("1", "E#City"),
+        ("1", "e$member"),
+        ("1e2", "example#City"),
+        ("-1.2E+3", "E#City$member"),
+    ] {
+        let source = format!("metadata x=[{number}{id}]");
+        let document = parse_document(&source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let StatementKind::Metadata { value, .. } = &document.statements[0].kind else {
+            panic!("expected metadata");
+        };
+        let NodeKind::Array(items) = &value.kind else {
+            panic!("expected array");
+        };
+        let [number_node, id_node] = items.as_slice() else {
+            panic!("expected two values in {source}");
+        };
+        assert_eq!(
+            number_node.kind,
+            NodeKind::Number(number.into()),
+            "{source}"
+        );
+        assert_eq!(id_node.kind, NodeKind::ShapeId(id.into()), "{source}");
+    }
+}
+
+#[test]
 fn parses_nested_metadata_with_byte_spans_and_literal_keys() {
     let source =
         "// café\nmetadata \"a.b#c\" = { plain: [\"雪\", true, false, null], \"quoted key\": {} }";

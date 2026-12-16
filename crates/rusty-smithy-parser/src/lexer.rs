@@ -104,7 +104,11 @@ fn scan_number(rest: &str) -> (Kind, usize) {
             tail = after_fraction;
         }
     }
-    if let Some(exponent) = tail.strip_prefix(['e', 'E']) {
+    // Adjacent array values can start with a shape ID such as e.ns#City.
+    if let Some(exponent) = tail.strip_prefix(['e', 'E'])
+        && !exponent
+            .starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '_' | '.' | '#' | '$'))
+    {
         let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
         tail = digits.trim_start_matches(is_digit);
         valid &= tail.len() != digits.len();
