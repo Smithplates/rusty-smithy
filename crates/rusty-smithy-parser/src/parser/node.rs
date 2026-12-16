@@ -93,7 +93,7 @@ impl Parser<'_> {
                 let _ = self.advance();
                 NodeKind::Number(value)
             }
-            Kind::Identifier => self.parse_node_identifier()?,
+            Kind::Identifier => return self.parse_node_identifier(false),
             Kind::Hash if !self.supports_2_1_syntax() && self.is_tagged_string_prefix() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
@@ -133,10 +133,11 @@ impl Parser<'_> {
             self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace();
-            if closing == Kind::RightParen {
-                self.split_shorthand_value();
-            }
-            let value = self.parse_node(depth)?;
+            let value = if closing == Kind::RightParen {
+                self.parse_shorthand_value(depth)?
+            } else {
+                self.parse_node(depth)?
+            };
             end = value.span.end;
             entries.push((key, value));
             self.skip_whitespace();
@@ -162,43 +163,71 @@ impl Parser<'_> {
         next.kind == Kind::Colon
     }
 
-    fn split_shorthand_value(&mut self) {
-        let text = self.text();
-        let (value, kind) = match self.current.kind {
-            Kind::Identifier => {
-                let Some(keyword) = ["true", "false", "null"].into_iter().find(|keyword| {
-                    text.strip_prefix(keyword)
-                        .is_some_and(crate::is_valid_identifier)
-                }) else {
-                    return;
-                };
-                (keyword, Kind::Identifier)
-            }
-            Kind::Number | Kind::Invalid => {
-                let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else {
-                    return;
-                };
-                if !exponent.bytes().all(|byte| byte.is_ascii_digit())
-                    || !crate::is_valid_number(mantissa)
-                {
-                    return;
-                }
-                (mantissa, Kind::Number)
-            }
-            _ => return,
+    fn parse_shorthand_value(&mut self, depth: usize) -> Result<Node, ParseError> {
+        if self.current.kind == Kind::Identifier {
+            return self.parse_node_identifier(true);
+        }
+        if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
+            self.split_shorthand_exponent();
+        }
+        self.parse_node(depth)
+    }
+
+    fn split_shorthand_exponent(&mut self) {
+        let Some((mantissa, exponent)) = self.text().split_once(['e', 'E']) else {
+            return;
         };
         // Only a following colon makes the suffix the next key.
-        if self.is_followed_by_colon() {
-            self.current.span.end = self.current.span.start + value.len();
-            self.current.kind = kind;
+        if exponent.bytes().all(|byte| byte.is_ascii_digit())
+            && crate::is_valid_number(mantissa)
+            && self.is_followed_by_colon()
+        {
+            self.current.span.end = self.current.span.start + mantissa.len();
+            self.current.kind = Kind::Number;
         }
     }
 
-    fn parse_node_identifier(&mut self) -> Result<NodeKind, ParseError> {
+    fn parse_node_identifier(&mut self, shorthand: bool) -> Result<Node, ParseError> {
         let first = self.advance();
-        let span = self.parse_shape_id(first, IdContext::RootOrMember)?;
-        Ok(identifier_kind(&self.source[span]))
+        let mut span = self.parse_shape_id(first, IdContext::RootOrMember)?;
+        if shorthand
+            && (self.current.kind == Kind::Colon
+                || (self.current.kind.is_whitespace() && self.is_followed_by_colon()))
+            && let Some(boundary) = shorthand_id_boundary(&self.source[span.clone()])
+        {
+            span.end = span.start + boundary;
+            self.current = next_token(self.source, span.end);
+        }
+        Ok(Node {
+            span: span.start..self.current.span.start,
+            kind: identifier_kind(&self.source[span]),
+        })
     }
+}
+
+fn shorthand_id_boundary(id: &str) -> Option<usize> {
+    let component = id.rsplit(['#', '$']).next()?;
+    if component.len() == id.len()
+        && let Some(keyword) = ["true", "false", "null"].into_iter().find(|keyword| {
+            id.strip_prefix(keyword)
+                .is_some_and(crate::is_valid_identifier)
+        })
+    {
+        return Some(keyword.len());
+    }
+
+    // The final component is a validated ASCII identifier. Each side needs
+    // a non-underscore character, and the key cannot start with a digit.
+    let first = component.len() - component.trim_start_matches('_').len() + 1;
+    let end = component.trim_end_matches('_').len();
+    let mut boundaries =
+        (first..end).filter(|&offset| !component.as_bytes()[offset].is_ascii_digit());
+    let boundary = boundaries.next()?;
+    // A separator is required when more than one split is possible.
+    boundaries
+        .next()
+        .is_none()
+        .then_some(id.len() - component.len() + boundary)
 }
 
 fn identifier_kind(text: &str) -> NodeKind {

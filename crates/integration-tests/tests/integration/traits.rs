@@ -219,6 +219,15 @@ fn permits_adjacent_shorthand_pairs_and_comments_before_colon() {
 #[test_case("truey:", &NodeKind::Boolean(true), "true", "y"; "true before adjacent key")]
 #[test_case("false_y, // key\n:", &NodeKind::Boolean(false), "false", "_y"; "false before adjacent key and trivia")]
 #[test_case("nully:", &NodeKind::Null, "null", "y"; "null before adjacent key")]
+#[test_case("Ab:", &NodeKind::ShapeId("A".into()), "A", "b"; "relative ID before adjacent key")]
+#[test_case("p.q#Ab:", &NodeKind::ShapeId("p.q#A".into()), "p.q#A", "b"; "absolute ID before adjacent key")]
+#[test_case("A$mb:", &NodeKind::ShapeId("A$m".into()), "A$m", "b"; "relative member before adjacent key")]
+#[test_case("p#A$mb:", &NodeKind::ShapeId("p#A$m".into()), "p#A$m", "b"; "absolute member before adjacent key")]
+#[test_case("__1b:", &NodeKind::ShapeId("__1".into()), "__1", "b"; "underscore ID prefix needs a digit or letter")]
+#[test_case("A_1, // key\n:", &NodeKind::ShapeId("A".into()), "A", "_1"; "underscore key before digit and trivia")]
+#[test_case("Ab__:", &NodeKind::ShapeId("A".into()), "A", "b__"; "underscore only key suffixes are invalid")]
+#[test_case("false$mb:", &NodeKind::ShapeId("false$m".into()), "false$m", "b"; "keyword root of member ID")]
+#[test_case("Ab b:", &NodeKind::ShapeId("Ab".into()), "Ab", "b"; "whole ID before separate key")]
 #[test_case("truey y:", &NodeKind::ShapeId("truey".into()), "truey", "y"; "whole ID without colon")]
 #[test_case("truey#S y:", &NodeKind::ShapeId("truey#S".into()), "truey#S", "y"; "whole qualified ID")]
 fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key: &str) {
@@ -249,6 +258,11 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
 #[test_case("@t({x:1E2", ":", "true})"; "explicit object requires separator")]
 #[test_case("@t(x:true1", ":", "false)"; "invalid keyword suffix")]
 #[test_case("@t({x:truey", ":", "false})"; "explicit object does not split keyword")]
+#[test_case("@t({x:Ab", ":", "false})"; "explicit object does not split ID")]
+#[test_case("@t(x:Abc", ":", "false)"; "ambiguous ID split")]
+#[test_case("@t(x:A__1", ":", "false)"; "ambiguous underscore key splits")]
+#[test_case("@t(x:p#A$trueb", ":", "false)"; "member name has no keyword precedence")]
+#[test_case("@t(x:A1", ":", "false)"; "ID has no valid key split")]
 fn rejects_invalid_value_boundaries(before: &str, bad: &str, after: &str) {
     let prefix = format!("{HEADER}{before}");
     let error = parse_document(&format!("{prefix}{bad}{after} string S")).unwrap_err();
