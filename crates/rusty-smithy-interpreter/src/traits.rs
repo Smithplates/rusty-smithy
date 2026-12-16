@@ -85,6 +85,14 @@ fn index_trait(index: &SpannedText) -> Trait {
     }
 }
 
+fn omitted_value(kind: &str) -> Value {
+    match kind {
+        "structure" | "map" => Value::Object(BTreeMap::new()),
+        "list" => Value::Array(Vec::new()),
+        _ => Value::Null,
+    }
+}
+
 pub(super) fn location(origins: &Origins, target: &str, id: &str) -> Option<SourceRange> {
     Some(origins.get(target)?.get(id)?.first.clone())
 }
@@ -181,12 +189,9 @@ impl Applications {
                 };
                 value
             } else {
-                match kind {
-                    "structure" | "map" => Value::Object(BTreeMap::new()),
-                    "list" => Value::Array(Vec::new()),
-                    _ => Value::Null,
-                }
+                omitted_value(kind)
             };
+            let value = crate::normalize_trait_value(&id, value);
             insert(id, value, SourceRange::new(source, &annotation.span), emit)?;
         }
         let assignment = member.and_then(|m| match &m.target {

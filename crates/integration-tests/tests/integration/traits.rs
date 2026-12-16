@@ -11,7 +11,8 @@ const HEADER: &str = "$version: \"2.0\"\nnamespace example.traits\n";
 #[test]
 fn attaches_documentation_before_explicit_traits() {
     let doc = parse_document(SOURCE).unwrap();
-    assert!(doc.dangling_documentation.is_empty());
+    let empty: &[std::ops::Range<usize>] = &[];
+    assert_eq!(doc.dangling_documentation, empty);
     let [_, _, _, _, _, declaration, _, _] = doc.statements.as_slice() else {
         panic!("expected three raw documentation lines");
     };
