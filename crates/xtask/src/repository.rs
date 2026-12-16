@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
@@ -78,13 +79,10 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
     paths.extend(tracked.split_terminator('\0'));
     let mut entries = Vec::new();
     for path in paths {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => continue,
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                continue;
-            }
-            Err(err) => return Err(err).with_context(|| format!("checking {path}")),
+        if !is_regular_file(Path::new("."), Path::new(path))
+            .with_context(|| format!("checking {path}"))?
+        {
+            continue;
         }
         let source = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
         let functions =
@@ -128,6 +126,24 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+fn is_regular_file(root: &Path, path: &Path) -> std::io::Result<bool> {
+    let mut prefix = root.to_path_buf();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) if components.peek().is_none() => return Ok(metadata.is_file()),
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
 fn changed_ranges(diff: &str) -> Result<Vec<(usize, usize)>> {
     let mut ranges = Vec::new();
     for header in diff.lines().filter(|line| line.starts_with("@@ ")) {
@@ -152,6 +168,40 @@ fn changed_ranges(diff: &str) -> Result<Vec<(usize, usize)>> {
 #[cfg(test)]
 mod tests {
     use super::changed_ranges;
+
+    #[cfg(unix)]
+    #[test]
+    fn requires_regular_file_and_real_parent_directories() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "xtask-{}-{}",
+            std::process::id(),
+            timestamp.as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(root.join("real/nested")).unwrap();
+        fs::write(root.join("real/nested/file.rs"), "").unwrap();
+        symlink("real", root.join("linked")).unwrap();
+
+        let cases = [
+            ("real/nested/file.rs", true),
+            ("linked/nested/file.rs", false),
+            ("linked", false),
+            ("real/nested", false),
+            ("real/missing.rs", false),
+            ("real/nested/file.rs/child.rs", false),
+        ];
+        let actual = cases.map(|(path, _)| super::is_regular_file(&root, Path::new(path)));
+        fs::remove_dir_all(root).unwrap();
+        for ((path, expected), actual) in cases.into_iter().zip(actual) {
+            assert_eq!(actual.unwrap(), expected, "{path}");
+        }
+    }
 
     #[test]
     fn maps_new_side_of_zero_context_hunks() {
