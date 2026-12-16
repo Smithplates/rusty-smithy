@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 
 mod decode;
 mod encode;
+pub(crate) use encode::{JsonMetadata, sort_metadata_keys};
 
 const VERSION: &str = "2.0";
 

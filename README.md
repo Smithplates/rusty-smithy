@@ -59,6 +59,26 @@ all files, then the supported prelude. Absolute targets bypass lookup.
 The model contains user declarations with absolute member targets. Errors
 identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
 
+## Exchange assembled models
+
+`Model::visit` lends metadata and shapes to a fallible visitor. The two
+writers in `rusty_smithy_serialization` use this traversal:
+
+```rust
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+
+let json = to_json_ast(&model)?;
+let restored = from_json_ast(&json)?;
+assert_eq!(model, restored);
+let files = to_idl(&restored)?; // filename -> Smithy 2.0 source
+```
+
+The interchange contract covers the supported semantic model, not original
+file layout, comments or imports. Shapes are ordered by absolute ID. Members
+and arrays retain their order. JSON input rejects unsupported fields and
+duplicates. The raw JSON decoder reserves `$serde_json::private::RawValue`
+as an object key; both JSON directions reject it. IDL has no such restriction.
+
 ## Development
 
 Use stable Rust with rustfmt and Clippy. From the workspace root:
