@@ -155,13 +155,10 @@ impl Model {
                         edges.entry(id).or_default().push(&field.target);
                     }
                 }
-                ResolvedShape::Structure(fields) => {
+                ResolvedShape::Structure(_) => {
                     let mut count = 0;
-                    for field in fields {
-                        if !self
-                            .traits
-                            .get(&format!("{id}${}", field.name))
-                            .is_some_and(|values| values.contains_key("smithy.api#required"))
+                    for (field, traits) in self.member_iter(id, shape) {
+                        if !traits.is_some_and(|values| values.contains_key("smithy.api#required"))
                         {
                             continue;
                         }

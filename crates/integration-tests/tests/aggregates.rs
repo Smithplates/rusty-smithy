@@ -169,6 +169,36 @@ fn accepts_finite_instances(body: &str) {
     assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
 }
 
+#[test_case("@required ", "", Some("a#S"); "local required annotation")]
+#[test_case("", "apply a#S$next @required", Some("a#S"); "cross file required apply")]
+#[test_case("", "", None; "absent member traits")]
+fn recursion_uses_effective_member_traits(
+    annotation: &str,
+    application: &str,
+    cycle: Option<&str>,
+) {
+    let definition =
+        format!("$version: \"2.0\"\nnamespace a\nstructure S {{ {annotation}next: S }}");
+    let applications = format!("$version: \"2.0\"\nnamespace b\n{application}");
+    let definition = parse_document(&definition).unwrap();
+    let applications = parse_document(&applications).unwrap();
+    let report = assemble_with_diagnostics(&[
+        ("applications.smithy", &applications),
+        ("definition.smithy", &definition),
+    ]);
+    assert_eq!(report.model.is_some(), cycle.is_none());
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        cycle
+            .map(|id| DiagnosticKind::InvalidRecursion(id.into()))
+            .as_slice()
+    );
+}
+
 #[test]
 fn required_cycles_use_effective_traits_and_exclude_incoming_paths() {
     let mut source = String::from("$version: \"2.0\"\nnamespace a\n");

@@ -126,15 +126,22 @@ impl Model {
             } else if let ResolvedShape::Operation(operation) = shape {
                 visitor.visit_operation(id, operation)?;
             } else {
-                let members = MemberIter {
-                    id,
-                    members: shape.members().iter(),
-                    traits: &self.traits,
-                };
-                visitor.visit_aggregate(id, shape.keyword(), members)?;
+                visitor.visit_aggregate(id, shape.keyword(), self.member_iter(id, shape))?;
             }
         }
         Ok(())
+    }
+
+    fn member_iter<'model>(
+        &'model self,
+        id: &'model str,
+        shape: &'model ResolvedShape,
+    ) -> MemberIter<'model> {
+        MemberIter {
+            id,
+            members: shape.members().iter(),
+            traits: &self.traits,
+        }
     }
 }
 
