@@ -204,8 +204,8 @@ mod tests {
                 "unknown field \"members\"",
             ),
             (
-                r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"list"}}}"#,
-                "unsupported shape type \"list\"",
+                r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"set"}}}"#,
+                "unsupported shape type \"set\"",
             ),
             (r#"{"smithy":"2.0","metadata":null}"#, "a JSON object"),
             (

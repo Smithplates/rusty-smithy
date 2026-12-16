@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{Document, Node, NodeKind, ShapeKind, SpannedText, StatementKind, Trait};
+use rusty_smithy_ast::{Document, Node, NodeKind, SpannedText, StatementKind, Trait};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Scope, ShapeId,
@@ -97,10 +97,7 @@ impl Applications {
             let kind = if let Some((_, shape)) = declarations.get(&id) {
                 self.pending
                     .push((id.clone(), SourceRange::new(source, &annotation.id.span)));
-                match &shape.kind {
-                    ShapeKind::Structure { .. } => "structure",
-                    ShapeKind::Simple(kind) => kind.keyword(),
-                }
+                shape.kind.keyword()
             } else if let Some(shape) =
                 prelude::lookup(&id).filter(|shape| shape.is_public && shape.is_trait)
             {
@@ -169,18 +166,16 @@ impl Applications {
                         None,
                         emit,
                     )?;
-                    if let ShapeKind::Structure { members, .. } = &shape.kind {
-                        for member in members {
-                            if member.annotations.first_span().is_some() || member.index.is_some() {
-                                self.attach(
-                                    &file,
-                                    &format!("{id}${}", member.name.value),
-                                    member.annotations.documentation.as_ref(),
-                                    &member.annotations.traits,
-                                    member.index.as_ref(),
-                                    emit,
-                                )?;
-                            }
+                    for member in shape.kind.members() {
+                        if member.annotations.first_span().is_some() || member.index.is_some() {
+                            self.attach(
+                                &file,
+                                &format!("{id}${}", member.name.value),
+                                member.annotations.documentation.as_ref(),
+                                &member.annotations.traits,
+                                member.index.as_ref(),
+                                emit,
+                            )?;
                         }
                     }
                 }

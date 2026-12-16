@@ -92,7 +92,7 @@ fn resolves_imports_before_namespace_and_prelude() {
 }
 
 #[test]
-fn resolves_prelude_aliases_and_unit() {
+fn resolves_prelude_aliases() {
     for target in [
         "String",
         "PrimitiveBoolean",
@@ -102,7 +102,6 @@ fn resolves_prelude_aliases_and_unit() {
         "PrimitiveLong",
         "PrimitiveFloat",
         "PrimitiveDouble",
-        "Unit",
     ] {
         let source = format!("namespace example\nstructure Record {{ value: {target} }}");
         let document = parse_document(&source).unwrap();

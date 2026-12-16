@@ -1,0 +1,183 @@
+//! Named Smithy 2.0 aggregates through the public parse, assemble and interchange APIs.
+
+use std::fmt::Write;
+use std::fs;
+
+use rusty_smithy_ast::{ShapeKind, StatementKind};
+use rusty_smithy_interpreter::{DiagnosticKind, Model, assemble, assemble_with_diagnostics};
+use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use test_case::test_case;
+
+const EXPECTED: &str = include_str!("../fixtures/aggregates/expected/model.json");
+
+fn load(files: impl IntoIterator<Item = (String, String)>) -> Model {
+    let documents: Vec<_> = files
+        .into_iter()
+        .map(|(name, text)| (name, parse_document(&text).unwrap()))
+        .collect();
+    let inputs: Vec<_> = documents
+        .iter()
+        .map(|(name, doc)| (name.as_str(), doc))
+        .collect();
+    assemble(&inputs).unwrap()
+}
+
+#[test_case(["data", "keys"]; "import before declaration")]
+#[test_case(["keys", "data"]; "declaration before import")]
+fn matches_java_and_reloads(names: [&str; 2]) {
+    let model = load(names.map(|name| {
+        let path = format!("fixtures/aggregates/{name}.smithy");
+        let source = fs::read_to_string(&path).unwrap();
+        (path, source)
+    }));
+    assert_eq!(to_json_ast(&model).unwrap(), EXPECTED);
+    assert_eq!(from_json_ast(EXPECTED).unwrap(), model);
+    assert_eq!(load(to_idl(&model).unwrap()), model);
+}
+
+#[test]
+fn reloads_java_idl_with_fixture_only_header_change() {
+    let model = load(["example", "keys", "metadata"].map(|name| {
+        let path = format!("fixtures/aggregates/expected/idl/{name}.smithy");
+        let source = fs::read_to_string(&path).unwrap();
+        assert!(parse_document(&source).is_err());
+        let body = source.strip_prefix("$version: \"2.1\"\n").unwrap();
+        (path, format!("$version: \"2.0\"\n{body}"))
+    }));
+    assert_eq!(to_json_ast(&model).unwrap(), EXPECTED);
+}
+
+#[test]
+fn preserves_value_first_map_order_and_trivia() {
+    let source =
+        "$version: \"2.0\"\r\nnamespace a\r\nmap M {\r\n/// café\r\nvalue: String, key: String }";
+    let doc = parse_document(source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected shape")
+    };
+    let ShapeKind::Map {
+        members,
+        documentation,
+    } = &shape.kind
+    else {
+        panic!("expected map")
+    };
+    assert_eq!(&source[documentation[0].span.clone()], "/// café");
+    assert_eq!(&source[members[0].span.clone()], "value: String");
+    assert_eq!(members[1].name.value, "key");
+    let model = assemble(&[("a", &doc)]).unwrap();
+    assert_eq!(model.shapes["a#M"].members()[0].name, "value");
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    assert_eq!(load(to_idl(&model).unwrap()), model);
+}
+
+#[test_case("key", "Integer", "Target"; "non string map key")]
+#[test_case("unit", "Unit", "UnitType"; "unit outside union")]
+#[test_case("cycle", "Rows", "ShapeRecursion"; "mutual collection recursion")]
+#[test_case("empty", "Choice", "Union"; "no alternatives")]
+fn matches_java_errors(name: &str, first: &str, event: &str) {
+    let path = format!("fixtures/aggregates/{name}.smithy");
+    let input = fs::read_to_string(&path).unwrap();
+    let expected = fs::read_to_string(format!("fixtures/aggregates/expected/{name}.txt")).unwrap();
+    let doc = parse_document(&input).unwrap();
+    let report = assemble_with_diagnostics(&[(&path, &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(&input[report.diagnostics[0].primary.span.clone()], first);
+    assert_eq!(report.diagnostics.len(), expected.lines().count());
+    for (diagnostic, line) in report.diagnostics.iter().zip(expected.lines()) {
+        assert_eq!(diagnostic.primary.source, path);
+        let category = match diagnostic.kind {
+            DiagnosticKind::InvalidMapKey(_) => "Target",
+            DiagnosticKind::UnitTarget(_) => "UnitType",
+            DiagnosticKind::InvalidRecursion(_) => "ShapeRecursion",
+            DiagnosticKind::EmptyUnion(_) => "Union",
+            _ => panic!("{diagnostic:?}"),
+        };
+        assert_eq!(category, event);
+        let row = input[..diagnostic.primary.span.start].matches('\n').count() + 1;
+        assert!(line.starts_with(&format!("{} {category} {row}:", diagnostic.severity())));
+    }
+}
+
+#[test_case("list L {}", "L", "missing member a#L$member"; "missing list member")]
+#[test_case("list L { member: String, extra: Integer }", "extra", "unexpected member"; "extra list member")]
+#[test_case("map M { value: Integer }", "M", "missing member a#M$key"; "missing key")]
+#[test_case("map M { key: String }", "M", "missing member a#M$value"; "missing value")]
+#[test_case("map M { key: String value: Integer extra: String }", "extra", "unexpected member"; "extra map member")]
+#[test_case("map M { key: String value: Integer }\ninteger String", "String", "map key"; "shadowed string")]
+#[test_case("map M { key: String value: Unit }", "Unit", "only union"; "unit map value")]
+#[test_case("structure S { x: Unit }", "Unit", "only union"; "unit structure target")]
+#[test_case("union U { a: required }", "required", "trait definition"; "trait target")]
+#[test_case("list L { member: Missing }", "Missing", "unknown target"; "unknown list target")]
+#[test_case("list A { member: B }\nlist B { member: B }", "B", "invalid shape recursion in a#B"; "acyclic prefix excluded")]
+#[test_case("union A { next: B }\nunion B { next: A }", "A", "invalid shape recursion"; "no terminating union branch")]
+fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let error = assemble(&[("a", &doc)]).unwrap_err();
+    assert_eq!(&source[error.span.clone()], token);
+    assert!(error.message.contains(reason), "{error}");
+}
+
+#[test_case("list L { member: String member: String }", "member"; "repeated member")]
+#[test_case("map M { key: String key: String }", "key"; "repeated key")]
+#[test_case("union U { alt: String alt: Integer }", "alt"; "repeated alternative")]
+#[test_case("union U { alt: String = \"x\" }", "="; "union default")]
+#[test_case("list L { member: [String] }", "["; "inline list remains gated")]
+#[test_case("union U { alt: U$alt }", "$"; "member as target")]
+fn rejects_aggregate_syntax(body: &str, token: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.span.start, source.rfind(token).unwrap());
+    assert_eq!(&source[error.span], token);
+}
+
+#[test_case(r#""type":"list""#, "missing member"; "missing direct member")]
+#[test_case(r#""type":"union","members":{}"#, "requires at least one"; "empty union")]
+#[test_case(r#""type":"map","key":{"target":"smithy.api#Integer"},"value":{"target":"smithy.api#String"}"#, "map key"; "non string key")]
+#[test_case(r#""type":"list","member":{"target":"a#S"}"#, "invalid shape recursion"; "list cycle")]
+#[test_case(r#""type":"list","member":{"target":"smithy.api#String"},"extra":{"target":"smithy.api#Integer"}"#, "unexpected member"; "unexpected direct field")]
+fn rejects_invalid_json(fields: &str, reason: &str) {
+    let json = format!(r#"{{"smithy":"2.0","shapes":{{"a#S":{{{fields}}}}}}}"#);
+    let error = from_json_ast(&json).unwrap_err();
+    assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn propagates_termination_through_deep_recursive_unions() {
+    let mut source = String::from("$version: \"2.0\"\nnamespace a\n");
+    for i in 0..4096 {
+        writeln!(source, "union U{i} {{ next: U{} }}", i + 1).unwrap();
+    }
+    source.push_str("union U4096 { back: U0 stop: Unit }");
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("deep", &doc)]).unwrap();
+    assert_eq!(model.shapes.len(), 4097);
+}
+
+#[test_case("L$value"; "missing list member")]
+#[test_case("M$member"; "missing map member")]
+#[test_case("U$other"; "missing alternative")]
+fn checks_metadata_member_existence(member: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nmetadata ref = a#{member}\nnamespace a\n\
+         list L {{ member: String }}\nmap M {{ key: String value: L }}\nunion U {{ some: M }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("a", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::UnknownMetadataTarget(format!("a#{member}"))
+    );
+}
+
+#[test]
+fn writers_reject_invalid_programmatic_map_key() {
+    let mut model = from_json_ast(EXPECTED).unwrap();
+    *model.shapes.get_mut("keys#Label").unwrap() =
+        rusty_smithy_interpreter::ResolvedShape::Simple(rusty_smithy_ast::SimpleType::Integer);
+    assert!(to_idl(&model).unwrap_err().contains("map key"));
+    assert!(to_json_ast(&model).unwrap_err().contains("map key"));
+}

@@ -6,7 +6,7 @@ mod json;
 
 use std::collections::HashSet;
 
-use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, is_prelude_id, prelude};
+use rusty_smithy_interpreter::{MetadataValue, Model, is_prelude_id, prelude};
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
@@ -24,30 +24,31 @@ fn validate_model(model: &Model) -> Result<(), String> {
         {
             return Err(format!("invalid user shape ID: {id}"));
         }
-        if let ResolvedShape::Structure(members) = shape {
-            for member in members {
-                if !is_valid_identifier(&member.name)
-                    || !member_ids.insert((id.as_str(), member.name.as_str()))
-                {
-                    return Err(format!("invalid or repeated member {id}${}", member.name));
-                }
-                if model.is_trait(&member.target) {
-                    return Err(format!(
-                        "trait {} cannot be a data target for {id}${}",
-                        member.target, member.name
-                    ));
-                }
-                if !model.shapes.contains_key(&member.target)
-                    && !prelude::is_member_target(&member.target)
-                {
-                    return Err(format!(
-                        "unknown target {} for {id}${}",
-                        member.target, member.name
-                    ));
-                }
+        for member in shape.members() {
+            if !is_valid_identifier(&member.name)
+                || !member_ids.insert((id.as_str(), member.name.as_str()))
+            {
+                return Err(format!("invalid or repeated member {id}${}", member.name));
+            }
+            if model.is_trait(&member.target) {
+                return Err(format!(
+                    "trait {} cannot be a data target for {id}${}",
+                    member.target, member.name
+                ));
+            }
+            if !model.shapes.contains_key(&member.target)
+                && !prelude::is_member_target(&member.target)
+            {
+                return Err(format!(
+                    "unknown target {} for {id}${}",
+                    member.target, member.name
+                ));
             }
         }
     }
+    model
+        .validate_aggregates()
+        .map_err(|error| error.to_string())?;
     for (target, traits) in &model.traits {
         let exists = match target.split_once('$') {
             Some(member) => member_ids.contains(&member),

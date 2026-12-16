@@ -80,6 +80,18 @@ pub enum DiagnosticKind {
     UnknownTarget(String),
     /// Member targeting a trait definition rather than a data shape.
     TraitTarget(String),
+    /// A list or map lacks a required member.
+    MissingMember(String),
+    /// A list or map declares an unsupported member.
+    UnexpectedMember(String),
+    /// A union has no alternatives.
+    EmptyUnion(String),
+    /// Map key targeting a non-string shape.
+    InvalidMapKey(String),
+    /// Non-union member targeting the prelude unit type.
+    UnitTarget(String),
+    /// Collection cycle or union with no terminating alternative.
+    InvalidRecursion(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
@@ -134,6 +146,14 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
             Self::TraitTarget(id) => write!(f, "trait definition {id} cannot be a member target"),
+            Self::MissingMember(id) => write!(f, "missing member {id}"),
+            Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),
+            Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
+            Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
+            Self::UnitTarget(id) => {
+                write!(f, "only union members can target smithy.api#Unit: {id}")
+            }
+            Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),

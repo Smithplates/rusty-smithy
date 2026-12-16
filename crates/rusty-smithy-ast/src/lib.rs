@@ -195,6 +195,53 @@ pub enum ShapeKind {
         /// Raw `///` lines between the name and closing brace, in source order.
         documentation: Vec<SpannedText>,
     },
+    /// A list before checking its `member` field.
+    List {
+        /// Members in declaration order.
+        members: Vec<Member>,
+        /// Raw documentation lines in source order.
+        documentation: Vec<SpannedText>,
+    },
+    /// A map before checking its `key` and `value` fields.
+    Map {
+        /// Members in declaration order.
+        members: Vec<Member>,
+        /// Raw documentation lines in source order.
+        documentation: Vec<SpannedText>,
+    },
+    /// A union of named alternatives.
+    Union {
+        /// Members in declaration order.
+        members: Vec<Member>,
+        /// Raw documentation lines in source order.
+        documentation: Vec<SpannedText>,
+    },
+}
+
+impl ShapeKind {
+    /// Explicit members in declaration order, empty for simple shapes.
+    #[must_use]
+    pub fn members(&self) -> &[Member] {
+        match self {
+            Self::Simple(_) => &[],
+            Self::Structure { members, .. }
+            | Self::List { members, .. }
+            | Self::Map { members, .. }
+            | Self::Union { members, .. } => members,
+        }
+    }
+
+    /// Smithy declaration keyword.
+    #[must_use]
+    pub const fn keyword(&self) -> &'static str {
+        match self {
+            Self::Simple(kind) => kind.keyword(),
+            Self::Structure { .. } => "structure",
+            Self::List { .. } => "list",
+            Self::Map { .. } => "map",
+            Self::Union { .. } => "union",
+        }
+    }
 }
 
 /// Maximum number of enclosing containers supported by the IDL and JSON readers.
@@ -275,7 +322,7 @@ impl SimpleType {
     }
 }
 
-/// A structure member before target resolution.
+/// An aggregate member before target resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     /// Documentation and traits preceding the member name.
@@ -284,7 +331,7 @@ pub struct Member {
     pub index: Option<SpannedText>,
     /// From the first explicit annotation, index or name through the target.
     pub span: Range<usize>,
-    /// Name local to the structure.
+    /// Name local to the aggregate.
     pub name: SpannedText,
     /// Target spelling as written.
     pub target: Target,

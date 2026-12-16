@@ -194,6 +194,8 @@ fn reports_unattached_member_and_shape_documentation() {
 #[test_case("@String string S", "String", DiagnosticKind::NotATrait("smithy.api#String".into()); "prelude data")]
 #[test_case("@S string S", "S", DiagnosticKind::NotATrait("example.traits#S".into()); "user data")]
 #[test_case("@trait structure T {}\nstructure S { x: T }", "T", DiagnosticKind::TraitTarget("example.traits#T".into()); "trait as data")]
+#[test_case("@trait list T { member: String }\nmap M { key: T value: String }", "T", DiagnosticKind::TraitTarget("example.traits#T".into()); "list trait as map key")]
+#[test_case("union U { a: String }\napply U$b @deprecated", "U$b", DiagnosticKind::UnknownApplyTarget("example.traits#U$b".into()); "missing union alternative")]
 #[test_case("@tags([Ghost]) string S", "Ghost", DiagnosticKind::UnknownTraitValueTarget("example.traits#Ghost".into()); "unknown trait argument")]
 fn rejects_invalid_applications(body: &str, expected: &str, kind: DiagnosticKind) {
     let source = format!("{HEADER}{body}");
@@ -214,11 +216,15 @@ fn rejects_invalid_applications(body: &str, expected: &str, kind: DiagnosticKind
 
 #[test_case("tags", "[]"; "list")]
 #[test_case("externalDocumentation", "{}"; "map")]
+#[test_case("notes", "[]"; "custom list")]
+#[test_case("attrs", "{}"; "custom map")]
 #[test_case("note", "{}"; "structure")]
 #[test_case("marker", "null"; "document")]
 fn omitted_trait_matches_explicit_value(id: &str, value: &str) {
     let source = format!(
-        "{HEADER}@{id}\nstring A\n@{id}()\nstring B\n@{id}({value})\nstring C\nstructure note {{}}\napply note @trait\n@trait document marker"
+        "{HEADER}@{id}\nstring A\n@{id}()\nstring B\n@{id}({value})\nstring C\n\
+         structure note {{}}\napply note @trait\n@trait document marker\n\
+         @trait list notes {{ member: String }}\n@trait map attrs {{ key: String value: String }}"
     );
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();

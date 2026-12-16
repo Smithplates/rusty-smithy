@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MetadataValue, Model, ModelVisitor, ResolvedMember, Traits};
+use rusty_smithy_interpreter::{MemberIter, MetadataValue, Model, ModelVisitor, Traits};
 
 use crate::validate_model;
 
@@ -108,20 +108,16 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         Ok(())
     }
 
-    fn visit_structure(
+    fn visit_aggregate(
         &mut self,
         id: &'a str,
-        members: &[ResolvedMember],
+        keyword: &'static str,
+        members: MemberIter<'a>,
     ) -> Result<(), Self::Error> {
-        let traits = self.traits;
-        let declaration = self.start_shape(id, "structure")?;
+        let declaration = self.start_shape(id, keyword)?;
         declaration.push_str(" {\n");
-        for member in members {
-            write_traits(
-                declaration,
-                "    ",
-                traits.get(&format!("{id}${}", member.name)),
-            )?;
+        for (member, traits) in members {
+            write_traits(declaration, "    ", traits)?;
             writeln!(declaration, "    {}: {}", member.name, member.target)
                 .expect("writing to a String cannot fail");
         }

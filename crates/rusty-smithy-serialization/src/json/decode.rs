@@ -43,25 +43,37 @@ fn read_shape(
     let shape: InputObject<'_> = parse(json)?;
     let kind: String = shape.require("type")?;
     shape.read_traits(id, traits)?;
-    if kind == "structure" {
-        shape.check_fields(&["type", "members", "traits"])?;
-        let members = shape
-            .object_or_empty("members")?
-            .0
-            .into_iter()
-            .map(|(name, raw)| {
-                let target = read_target(raw.get(), &format!("{id}${name}"), traits)
-                    .map_err(|error| format!("member {name:?}: {error}"))?;
-                Ok(ResolvedMember { name, target })
-            })
-            .collect::<Result<_, String>>()?;
-        return Ok(ResolvedShape::Structure(members));
-    }
-
-    let kind = SimpleType::from_keyword(&kind)
-        .ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
-    shape.check_fields(&["type", "traits"])?;
-    Ok(ResolvedShape::Simple(kind))
+    let fields = match kind.as_str() {
+        "structure" | "union" => {
+            shape.check_fields(&["type", "members", "traits"])?;
+            shape.object_or_empty("members")?.0
+        }
+        "list" | "map" => {
+            let mut fields = shape.0;
+            fields.retain(|(name, _)| !matches!(name.as_str(), "type" | "traits"));
+            fields
+        }
+        _ => {
+            let kind = SimpleType::from_keyword(&kind)
+                .ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
+            shape.check_fields(&["type", "traits"])?;
+            return Ok(ResolvedShape::Simple(kind));
+        }
+    };
+    let members = fields
+        .into_iter()
+        .map(|(name, raw)| {
+            let target = read_target(raw.get(), &format!("{id}${name}"), traits)
+                .map_err(|error| format!("member {name:?}: {error}"))?;
+            Ok(ResolvedMember { name, target })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(match kind.as_str() {
+        "list" => ResolvedShape::List(members),
+        "map" => ResolvedShape::Map(members),
+        "union" => ResolvedShape::Union(members),
+        _ => ResolvedShape::Structure(members),
+    })
 }
 
 fn read_target(

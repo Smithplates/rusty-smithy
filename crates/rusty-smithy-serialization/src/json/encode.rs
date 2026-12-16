@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MetadataValue, Model, ModelVisitor, ResolvedMember, Traits};
-use serde::{Serialize, Serializer, ser};
+use rusty_smithy_interpreter::{MemberIter, MetadataValue, Model, ModelVisitor, Traits};
+use serde::{Serialize, Serializer, ser, ser::SerializeMap};
 use serde_json::value::RawValue;
 
 use super::{Object, VERSION};
@@ -34,14 +34,30 @@ fn is_empty<K, V>(object: &Object<K, V>) -> bool {
     object.0.is_empty()
 }
 
-#[derive(Serialize)]
 struct JsonShape<'a> {
-    #[serde(rename = "type")]
     kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     members: Option<Members<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     traits: Option<JsonTraits<'a>>,
+}
+
+impl Serialize for JsonShape<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut shape = serializer.serialize_map(None)?;
+        shape.serialize_entry("type", self.kind)?;
+        if let Some(members) = &self.members {
+            if matches!(self.kind, "list" | "map") {
+                for (name, member) in members.iter() {
+                    shape.serialize_entry(name, &member)?;
+                }
+            } else {
+                shape.serialize_entry("members", members)?;
+            }
+        }
+        if let Some(traits) = &self.traits {
+            shape.serialize_entry("traits", traits)?;
+        }
+        shape.end()
+    }
 }
 
 struct JsonTraits<'a>(&'a Traits);
@@ -56,21 +72,25 @@ impl Serialize for JsonTraits<'_> {
     }
 }
 
-struct Members<'a> {
-    id: &'a str,
-    entries: &'a [ResolvedMember],
-    traits: &'a BTreeMap<String, Traits>,
+struct Members<'a>(MemberIter<'a>);
+
+impl Members<'_> {
+    fn iter(&self) -> impl Iterator<Item = (&str, JsonMember<'_>)> {
+        self.0.clone().map(|(member, traits)| {
+            (
+                member.name.as_str(),
+                JsonMember {
+                    target: &member.target,
+                    traits: traits.map(JsonTraits),
+                },
+            )
+        })
+    }
 }
 
 impl Serialize for Members<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(self.entries.iter().map(|ResolvedMember { name, target }| {
-            let traits = self
-                .traits
-                .get(&format!("{}${name}", self.id))
-                .map(JsonTraits);
-            (name, JsonMember { target, traits })
-        }))
+        serializer.collect_map(self.iter())
     }
 }
 
@@ -106,20 +126,17 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
         Ok(())
     }
 
-    fn visit_structure(
+    fn visit_aggregate(
         &mut self,
         id: &'a str,
-        members: &'a [ResolvedMember],
+        keyword: &'static str,
+        members: MemberIter<'a>,
     ) -> Result<(), Self::Error> {
         self.shapes.0.push((
             id,
             JsonShape {
-                kind: "structure",
-                members: Some(Members {
-                    id,
-                    entries: members,
-                    traits: self.traits,
-                }),
+                kind: keyword,
+                members: Some(Members(members)),
                 traits: self.traits.get(id).map(JsonTraits),
             },
         ));

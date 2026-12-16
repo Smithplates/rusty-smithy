@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::{ShapeKind, SpannedText};
+use rusty_smithy_ast::SpannedText;
 
 use crate::{Declarations, prelude};
 
@@ -66,10 +66,11 @@ impl<'a> ShapeId<'a> {
     pub(super) fn exists(&self, declarations: &Declarations<'_>) -> bool {
         if let Some((_, shape)) = declarations.get(self.root) {
             return self.member.is_none_or(|name| {
-                matches!(
-                    &shape.kind, ShapeKind::Structure { members, .. }
-                        if members.iter().any(|member| member.name.value == name)
-                )
+                shape
+                    .kind
+                    .members()
+                    .iter()
+                    .any(|member| member.name.value == name)
             });
         }
         prelude::lookup(self.root).is_some_and(|shape| {
