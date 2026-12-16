@@ -47,10 +47,16 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         source,
         current: next_token(source, 0),
         effective_version: Version::V2_0,
+        documentation: Vec::new(),
         dangling_documentation: Vec::new(),
+        adjacent_documentation: None,
     };
-    let mut statements = Vec::new();
-    parser.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
+    parser.skip_whitespace();
+    let mut statements = parser
+        .documentation
+        .drain(..)
+        .map(documentation_statement)
+        .collect();
     parser.parse_controls(&mut statements)?;
     while parser.text() == "metadata" {
         statements.push(parser.parse_metadata()?);
@@ -85,8 +91,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             }
             parser.parse_apply()?
         } else {
-            let annotations = parser
-                .parse_annotations(|comment| statements.push(documentation_statement(comment)))?;
+            let annotations = parser.parse_annotations()?;
             parser.parse_shape(has_namespace, annotations)?
         };
         statements.push(statement);
@@ -117,7 +122,9 @@ struct Parser<'a> {
     source: &'a str,
     current: Token,
     effective_version: Version,
+    documentation: Vec<SpannedText>,
     dangling_documentation: Vec<Range<usize>>,
+    adjacent_documentation: Option<usize>,
 }
 
 impl Parser<'_> {
@@ -163,13 +170,13 @@ impl Parser<'_> {
         }
     }
 
-    fn skip_whitespace(&mut self, mut save_documentation: impl FnMut(SpannedText)) {
+    fn skip_whitespace(&mut self) {
         while self.current.kind.is_whitespace() {
             let is_documentation = self.current.kind == Kind::Documentation;
             let span = self.advance();
             if is_documentation {
                 self.record_documentation(&span);
-                save_documentation(self.name(span));
+                self.documentation.push(self.name(span));
             }
         }
     }
@@ -182,7 +189,8 @@ impl Parser<'_> {
         ) {
             return Err(self.error("expected a line break"));
         }
-        self.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
+        self.skip_whitespace();
+        statements.extend(self.documentation.drain(..).map(documentation_statement));
         Ok(())
     }
 
@@ -268,18 +276,17 @@ impl Parser<'_> {
     }
 
     fn parse_structure(&mut self) -> Result<(ShapeKind, usize), ParseError> {
-        let mut documentation = Vec::new();
-        let mut save_documentation = |comment| documentation.push(comment);
-        self.skip_whitespace(&mut save_documentation);
+        let documentation_start = self.documentation.len();
+        self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for structure")?;
         let mut members = Vec::new();
         let mut member_names = HashSet::new();
         loop {
-            self.skip_whitespace(&mut save_documentation);
+            self.skip_whitespace();
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
-            let annotations = self.parse_annotations(&mut save_documentation)?;
+            let annotations = self.parse_annotations()?;
             if self.current.kind == Kind::Number
                 && self.source[self.current.span.end..].starts_with('.')
                 && !self.supports_2_1_syntax()
@@ -301,7 +308,7 @@ impl Parser<'_> {
         Ok((
             ShapeKind::Structure {
                 members,
-                documentation,
+                documentation: self.documentation.split_off(documentation_start),
             },
             end,
         ))
