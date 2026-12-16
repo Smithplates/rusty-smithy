@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.release_tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Run Clippy
+        run: cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo +stable test --locked --workspace --all-features --all-targets
+      - name: Run doc tests
+        run: cargo +stable test --locked --workspace --all-features --doc
+      - name: Check release tag
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        id: release_tag
+        run: |
+          tag=$(python3 scripts/release-tag.py "$GITHUB_REF_NAME")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: checks
+    if: ${{ needs.checks.outputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.checks.outputs.release_tag }}
+        run: gh release create "$RELEASE_TAG" --verify-tag --generate-notes
