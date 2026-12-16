@@ -2,6 +2,7 @@
 
 mod extract;
 mod repository;
+mod structure;
 mod symbol;
 
 use std::collections::HashSet;
@@ -18,7 +19,7 @@ use symbol::Entry;
 #[command(bin_name = "cargo xtask")]
 enum Task {
     /// Search local Rust code for reusable behavior.
-    SemanticSearch(Search),
+    CodeSearch(Search),
 }
 
 #[derive(Args)]
@@ -31,7 +32,7 @@ struct Search {
     /// Skip test functions, test modules and integration tests.
     #[arg(long, global = true)]
     exclude_tests: bool,
-    /// Minimum cosine similarity, inclusive (-1 to 1).
+    /// Inclusive minimum score. Defaults: duplicates 0.8, semantic modes -1.
     #[arg(long, global = true, allow_negative_numbers = true, value_parser = parse_threshold)]
     threshold: Option<f32>,
     /// Maximum neighbors per query or changed function.
@@ -49,22 +50,38 @@ enum Format {
 
 #[derive(Subcommand)]
 enum Mode {
-    /// Find neighbors of one function or method by bare or qualified name.
-    Similar {
-        #[arg(long)]
-        symbol: String,
-    },
-    /// Review duplicate candidates across functions, optionally scoped to changes.
-    Duplicate {
-        /// Compare from the merge base with this revision. Omit for a full scan.
-        #[arg(long)]
-        base: Option<String>,
-        /// Restrict the sources to one symbol, intersecting with --base.
-        #[arg(long)]
-        symbol: Option<String>,
-    },
+    /// Rank functions by local code embedding similarity.
+    SemanticSimilarity(Comparison),
+    /// Find normalized structural clones without an embedding model.
+    Duplicates(Comparison),
     /// Find functions matching a natural-language description or snippet.
     Find { query: String },
+}
+
+#[derive(Args, Default)]
+struct Comparison {
+    /// Compare working-tree changes since the merge base with this revision.
+    #[arg(long, conflicts_with = "delta")]
+    base: Option<String>,
+    /// Search the right snapshot for functions added or changed since the left.
+    #[arg(long, value_name = "FROM..TO", value_parser = parse_delta)]
+    delta: Option<(String, String)>,
+    /// Select a bare or qualified source symbol within the requested changes.
+    #[arg(long)]
+    symbol: Option<String>,
+}
+
+fn parse_delta(value: &str) -> Result<(String, String)> {
+    let (left, right) = value.split_once("..").context("expected FROM..TO")?;
+    for endpoint in [left, right] {
+        ensure!(
+            !endpoint.trim().is_empty()
+                && !endpoint.starts_with(['.', '-'])
+                && !endpoint.contains(".."),
+            "expected two explicit revisions separated by .."
+        );
+    }
+    Ok((left.to_owned(), right.to_owned()))
 }
 
 fn parse_threshold(value: &str) -> Result<f32> {
@@ -95,23 +112,30 @@ struct Match<'a> {
 }
 
 fn main() -> Result<()> {
-    let Task::SemanticSearch(options) = Task::parse();
-    let (base, query, symbol) = match &options.mode {
-        Mode::Similar { symbol } => (None, None, Some(symbol.as_str())),
-        Mode::Duplicate { base, symbol } => (base.as_deref(), None, symbol.as_deref()),
+    let Task::CodeSearch(options) = Task::parse();
+    let is_structural = matches!(options.mode, Mode::Duplicates(_));
+    let (scope, query) = match options.mode {
+        Mode::SemanticSimilarity(scope) | Mode::Duplicates(scope) => (scope, None),
         Mode::Find { query } => {
             ensure!(!query.trim().is_empty(), "provide a non-empty search query");
-            (None, Some(query.as_str()), None)
+            (Comparison::default(), Some(query))
         }
     };
-    let mut entries = repository::collect_functions(base)?;
+    let threshold = options
+        .threshold
+        .unwrap_or(if is_structural { 0.8 } else { -1.0 });
+    ensure!(
+        !is_structural || threshold >= 0.0,
+        "duplicates requires a threshold between 0 and 1"
+    );
+    let mut entries = repository::collect_functions(scope.base.as_deref(), scope.delta.as_ref())?;
     entries.retain(|entry| !options.exclude_tests || !entry.is_test);
     if let Some(module) = options.module {
         entries.retain(|entry| entry.is_in_module(&module));
     }
     let queries = if query.is_some() {
         vec![entries.len()]
-    } else if let Some(name) = symbol {
+    } else if let Some(name) = scope.symbol.as_deref() {
         let index = symbol::resolve_symbol(&entries, name)?;
         entries[index]
             .changed
@@ -128,18 +152,24 @@ fn main() -> Result<()> {
     let inputs: Vec<_> = entries
         .iter()
         .map(|entry| entry.code.as_str())
-        .chain(query)
+        .chain(query.as_deref())
         .collect();
     let mut results = Vec::new();
     if !queries.is_empty() && inputs.len() > 1 {
-        let vectors = embed_locally(&inputs)?;
-        for (source, candidate, score) in rank_neighbors(
-            &vectors,
-            entries.len(),
-            &queries,
-            options.limit.get(),
-            options.threshold.unwrap_or(-1.0),
-        ) {
+        let limit = options.limit.get();
+        let pairs = if is_structural {
+            let fingerprints = inputs
+                .iter()
+                .map(|code| structure::Fingerprint::from_source(code))
+                .collect::<Result<Vec<_>>>()?;
+            rank_neighbors(entries.len(), &queries, limit, threshold, |a, b| {
+                fingerprints[a].similarity(&fingerprints[b])
+            })
+        } else {
+            let vectors = embed_locally(&inputs)?;
+            rank_semantic_neighbors(&vectors, entries.len(), &queries, limit, threshold)
+        };
+        for (source, candidate, score) in pairs {
             results.push(Match {
                 source: entries.get(source),
                 candidate: &entries[candidate],
@@ -148,8 +178,12 @@ fn main() -> Result<()> {
         }
     }
     results.sort_by(|a, b| b.score.total_cmp(&a.score));
-    match options.format {
-        Format::Json => serde_json::to_writer(io::stdout().lock(), &results)?,
+    print_results(options.format, &results)
+}
+
+fn print_results(format: Format, results: &[Match<'_>]) -> Result<()> {
+    match format {
+        Format::Json => serde_json::to_writer(io::stdout().lock(), results)?,
         Format::Text => {
             if results.is_empty() {
                 println!("No candidates.");
@@ -214,21 +248,31 @@ fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
     }
 }
 
-fn rank_neighbors(
+fn rank_semantic_neighbors(
     vectors: &[Vec<f32>],
     candidate_count: usize,
     queries: &[usize],
     limit: usize,
     threshold: f32,
 ) -> Vec<(usize, usize, f32)> {
+    rank_neighbors(candidate_count, queries, limit, threshold, |a, b| {
+        cosine_similarity(&vectors[a], &vectors[b])
+    })
+}
+
+fn rank_neighbors(
+    candidate_count: usize,
+    queries: &[usize],
+    limit: usize,
+    threshold: f32,
+    similarity: impl Fn(usize, usize) -> f32,
+) -> Vec<(usize, usize, f32)> {
     let mut seen = HashSet::new();
     let mut results = Vec::new();
     for &query in queries {
-        let mut scores: Vec<_> = vectors[..candidate_count]
-            .iter()
-            .enumerate()
-            .filter(|&(index, _)| index != query)
-            .map(|(index, vector)| (index, cosine_similarity(vector, &vectors[query])))
+        let mut scores: Vec<_> = (0..candidate_count)
+            .filter(|&index| index != query)
+            .map(|index| (index, similarity(query, index)))
             .filter(|&(_, score)| score >= threshold)
             .collect();
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -243,7 +287,27 @@ fn rank_neighbors(
 
 #[cfg(test)]
 mod tests {
-    use super::{embed_locally, parse_module, parse_threshold, rank_neighbors};
+    use super::{
+        Task, embed_locally, parse_module, parse_threshold,
+        rank_semantic_neighbors as rank_neighbors,
+    };
+    use clap::Parser;
+
+    #[test]
+    fn comparisons_accept_only_explicit_two_endpoint_deltas() {
+        for mode in ["semantic-similarity", "duplicates"] {
+            let args = ["xtask", "code-search", mode, "--delta"];
+            for delta in ["main..HEAD", "v0.1.0..topic/next"] {
+                assert!(Task::try_parse_from(args.into_iter().chain([delta])).is_ok());
+            }
+            for delta in ["main", "main..", "..HEAD", "main...HEAD", "a..b..c"] {
+                assert!(Task::try_parse_from(args.into_iter().chain([delta])).is_err());
+            }
+            assert!(
+                Task::try_parse_from(args.into_iter().chain(["a..b", "--base", "HEAD"])).is_err()
+            );
+        }
+    }
 
     #[test]
     fn validates_module_paths() {

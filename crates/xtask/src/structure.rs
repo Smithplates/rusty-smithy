@@ -1,0 +1,227 @@
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::iter::Peekable;
+
+use anyhow::{Result, anyhow};
+use proc_macro2::{Delimiter, Punct, Spacing, TokenStream, TokenTree, token_stream};
+
+#[derive(Debug)]
+pub(super) struct Fingerprint {
+    tokens: Vec<Token>,
+    trigrams: HashMap<u64, usize>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Token {
+    Start,
+    End,
+    Identifier(usize),
+    Keyword(Box<str>),
+    Literal(Box<str>),
+    Delimiter(char),
+    Punctuation([char; 3]),
+}
+
+impl Fingerprint {
+    /// Normalize a Rust token stream, assigning identifiers in first-use order.
+    pub(super) fn from_source(code: &str) -> Result<Self> {
+        let stream: TokenStream = code
+            .parse()
+            .map_err(|error| anyhow!("cannot tokenize Rust source: {error}"))?;
+        let tokens = normalize(stream);
+        let mut trigrams = HashMap::new();
+        for window in tokens.windows(3) {
+            let mut hasher = DefaultHasher::new();
+            window.hash(&mut hasher);
+            *trigrams.entry(hasher.finish()).or_default() += 1;
+        }
+        Ok(Self { tokens, trigrams })
+    }
+
+    /// Score exact token matches and otherwise compare trigram counts with Dice similarity.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "approximate scores; exact matches are checked first"
+    )]
+    pub(super) fn similarity(&self, other: &Self) -> f32 {
+        if self.tokens == other.tokens {
+            return 1.0;
+        }
+        let (smaller, larger) = if self.trigrams.len() <= other.trigrams.len() {
+            (&self.trigrams, &other.trigrams)
+        } else {
+            (&other.trigrams, &self.trigrams)
+        };
+        let shared: usize = smaller
+            .iter()
+            .map(|(gram, &count)| count.min(larger.get(gram).copied().unwrap_or_default()))
+            .sum();
+        // One trigram per source token after adding the two boundary markers.
+        let total = (self.tokens.len() - 2) + (other.tokens.len() - 2);
+        (2.0 * shared as f32 / total as f32).min(1.0 - f32::EPSILON)
+    }
+}
+
+fn normalize(stream: TokenStream) -> Vec<Token> {
+    let mut identifiers = HashMap::new();
+    let mut tokens = vec![Token::Start];
+    let mut parents = Vec::new();
+    let mut trees = stream.into_iter().peekable();
+    loop {
+        match trees.next() {
+            Some(TokenTree::Group(group)) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ('(', ')'),
+                    Delimiter::Brace => ('{', '}'),
+                    Delimiter::Bracket => ('[', ']'),
+                    Delimiter::None => ('\0', '\0'),
+                };
+                tokens.push(Token::Delimiter(open));
+                parents.push((trees, close));
+                trees = group.stream().into_iter().peekable();
+            }
+            Some(TokenTree::Ident(ident)) => {
+                let word = ident.to_string();
+                if is_keyword(&word) {
+                    tokens.push(Token::Keyword(word.into_boxed_str()));
+                } else {
+                    let next_id = identifiers.len();
+                    let name = word.strip_prefix("r#").unwrap_or(&word);
+                    let id = *identifiers.entry(name.to_owned()).or_insert(next_id);
+                    tokens.push(Token::Identifier(id));
+                }
+            }
+            Some(TokenTree::Literal(literal)) => {
+                tokens.push(Token::Literal(literal.to_string().into_boxed_str()));
+            }
+            Some(TokenTree::Punct(punct)) => {
+                // Doc comments arrive as synthesized attributes. Explicit attributes stay.
+                if punct.as_char() == '#'
+                    && let Some(text) = punct.span().source_text()
+                    && (text.starts_with("//") || text.starts_with("/*"))
+                {
+                    if text.starts_with("//!") || text.starts_with("/*!") {
+                        drop(trees.next());
+                    }
+                    drop(trees.next());
+                } else {
+                    tokens.push(read_punctuation(&punct, &mut trees));
+                }
+            }
+            None => {
+                let Some((parent, close)) = parents.pop() else {
+                    break;
+                };
+                tokens.push(Token::Delimiter(close));
+                trees = parent;
+            }
+        }
+    }
+    tokens.push(Token::End);
+    tokens
+}
+
+fn read_punctuation(first: &Punct, trees: &mut Peekable<token_stream::IntoIter>) -> Token {
+    let first_char = first.as_char();
+    let mut chars = [first_char, '\0', '\0'];
+    // Joint punctuation only matters within a compound operator, e.g. `-=` but not `=-`.
+    if first.spacing() == Spacing::Joint
+        && let Some(TokenTree::Punct(second)) = trees.next_if(|tree| {
+            matches!(tree, TokenTree::Punct(punct) if matches!(
+                (first_char, punct.as_char()),
+                ('+' | '-' | '*' | '/' | '%' | '^' | '!' | '&' | '|' | '=' | '<' | '>', '=')
+                    | ('-' | '=' | '>', '>')
+                    | ('<', '<')
+                    | ('&', '&')
+                    | ('|', '|')
+                    | (':', ':')
+                    | ('.', '.')
+            ))
+        })
+    {
+        chars[1] = second.as_char();
+        if second.spacing() == Spacing::Joint
+            && let Some(TokenTree::Punct(third)) = trees.next_if(|tree| {
+                matches!(tree, TokenTree::Punct(punct) if matches!(
+                    (first_char, chars[1], punct.as_char()),
+                    ('.', '.', '.' | '=') | ('<', '<', '=') | ('>', '>', '=')
+                ))
+            })
+        {
+            chars[2] = third.as_char();
+        }
+    }
+    Token::Punctuation(chars)
+}
+
+fn is_keyword(word: &str) -> bool {
+    #[rustfmt::skip]
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
+        "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop",
+        "match", "mod", "move", "mut", "pub", "ref", "return", "Self", "self",
+        "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
+        "while", "abstract", "become", "box", "do", "final", "gen", "macro", "override",
+        "priv", "try", "typeof", "unsized", "virtual", "yield", "macro_rules", "raw",
+        "safe", "union", "_",
+    ];
+    KEYWORDS.contains(&word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Fingerprint;
+
+    fn similarity(left: &str, right: &str) -> f32 {
+        let left = Fingerprint::from_source(left).unwrap();
+        let right = Fingerprint::from_source(right).unwrap();
+        let score = left.similarity(&right);
+        assert!((0.0..=1.0).contains(&score));
+        assert_eq!(score.to_bits(), right.similarity(&left).to_bits());
+        score
+    }
+
+    #[test]
+    fn normalizes_formatting_comments_and_renames() {
+        for (left, right) in [
+            ("fn f(x:i32)->i32{x+x}", "fn g(y: i32) -> i32 { y + y }"),
+            ("/// docs\nfn f(){//! docs\nx=-x;}", "fn f() { x = -x; }"),
+            ("x /* nested /* comment */ */ + x", "r#other + other"),
+            ("/* comment only */", ""),
+        ] {
+            assert_eq!(similarity(left, right).to_bits(), 1.0_f32.to_bits());
+        }
+    }
+
+    #[test]
+    fn preserves_token_differences() {
+        for (left, right) in [
+            ("x + x", "x + y"),
+            ("x += y", "x + = y"),
+            ("x >>= y", "x >> = y"),
+            ("x = 1", "x = 2"),
+            ("x = true", "x = false"),
+            ("(x)", "[x]"),
+            ("return x", "break x"),
+            ("#[doc = \"visible\"] fn f() {}", "fn f() {}"),
+        ] {
+            assert!(similarity(left, right) < 1.0, "{left:?} vs {right:?}");
+        }
+    }
+
+    #[test]
+    fn scores_small_edits_above_unrelated_code() {
+        let source = "fn sum(a: i32, b: i32) -> i32 { let total = a + b; total }";
+        let edited = "fn add(x: i32, y: i32) -> i32 { let result = x + y; result + 1 }";
+        let unrelated = "match animal { Bird => fly(), _ => walk() }";
+        assert!(similarity(source, edited) > 0.7);
+        assert!(similarity(source, edited) > similarity(source, unrelated));
+    }
+
+    #[test]
+    fn rejects_malformed_token_streams() {
+        for source in ["fn broken(", "/*", "\"unterminated"] {
+            assert!(Fingerprint::from_source(source).is_err(), "{source:?}");
+        }
+    }
+}

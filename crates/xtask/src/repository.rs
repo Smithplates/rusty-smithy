@@ -1,4 +1,4 @@
-//! Discover candidates from the working tree and compare functions with their merge-base source.
+//! Read Rust functions from a Git snapshot or the working tree.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -8,8 +8,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::extract::extract_functions;
-
+use crate::extract::{Function, extract_functions};
 use crate::symbol::Entry;
 
 fn git_bytes(args: &[&str]) -> Result<Vec<u8>> {
@@ -26,7 +25,25 @@ fn git(args: &[&str]) -> Result<String> {
     String::from_utf8(git_bytes(args)?).context("expected UTF-8 Git output")
 }
 
-pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
+pub(super) fn collect_functions(
+    base: Option<&str>,
+    delta: Option<&(String, String)>,
+) -> Result<Vec<Entry>> {
+    if let Some((left, right)) = delta {
+        let before = rust_blobs(&resolve_commit(left)?)?;
+        let after = rust_blobs(&resolve_commit(right)?)?;
+        let mut entries = Vec::new();
+        for (raw, oid) in after {
+            let Some(path) = utf8_path(&raw) else {
+                continue;
+            };
+            let source = git_bytes(&["cat-file", "blob", &oid])?;
+            let source =
+                str::from_utf8(&source).with_context(|| format!("reading {right}:{path}"))?;
+            append_functions(&mut entries, path, source, before.get(&raw), Some(&oid))?;
+        }
+        return Ok(entries);
+    }
     let root = git(&["rev-parse", "--show-toplevel"])?;
     std::env::set_current_dir(root.strip_suffix('\n').unwrap_or(&root))?;
     let ancestor = base
@@ -52,41 +69,69 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
         .unwrap_or_default();
     let mut entries = Vec::new();
     for raw in paths {
-        let Ok(path) = str::from_utf8(raw) else {
-            eprintln!("Skipping non-UTF-8 Git path: {}", raw.escape_ascii());
-            continue;
-        };
+        let Some(path) = utf8_path(raw) else { continue };
         if !is_regular_file(Path::new("."), Path::new(path))
             .with_context(|| format!("checking {path}"))?
         {
             continue;
         }
         let source = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-        let functions =
-            extract_functions(&source).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
-        let blob = if !new_files.contains(raw)
-            && let Some(oid) = historical.get(raw)
-        {
-            git_bytes(&["cat-file", "blob", oid])?
-        } else {
-            Vec::new()
-        };
-        let identical = blob == source.as_bytes();
-        let mut previous = if identical || blob.is_empty() {
-            BTreeMap::new()
-        } else {
-            source_counts(&blob)
-        };
-        for function in functions {
-            let changed = !identical && !take_match(&mut previous, &function.code);
-            entries.push(Entry::new(path, function, changed));
-        }
+        let previous = historical.get(raw).filter(|_| !new_files.contains(raw));
+        append_functions(&mut entries, path, &source, previous, None)?;
     }
     Ok(entries)
 }
 
+fn utf8_path(raw: &[u8]) -> Option<&str> {
+    str::from_utf8(raw)
+        .map_err(|_| {
+            eprintln!("Skipping non-UTF-8 Git path: {}", raw.escape_ascii());
+        })
+        .ok()
+}
+
+fn resolve_commit(rev: &str) -> Result<String> {
+    let oid = git(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{rev}^{{commit}}"),
+    ])?;
+    Ok(oid.trim().to_owned())
+}
+
+fn append_functions(
+    entries: &mut Vec<Entry>,
+    path: &str,
+    source: &str,
+    previous: Option<&String>,
+    current: Option<&String>,
+) -> Result<()> {
+    let functions = extract_functions(source).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
+    let mut identical = previous.is_some() && previous == current;
+    let mut old_functions = Vec::new();
+    if let Some(oid) = previous
+        && !identical
+    {
+        let blob = git_bytes(&["cat-file", "blob", oid])?;
+        identical = blob == source.as_bytes();
+        if !identical {
+            old_functions = historical_functions(&blob);
+        }
+    }
+    let changes = if identical {
+        vec![false; functions.len()]
+    } else {
+        changed_functions(&old_functions, &functions)
+    };
+    for (function, changed) in functions.into_iter().zip(changes) {
+        entries.push(Entry::new(path, function, changed));
+    }
+    Ok(())
+}
+
 fn rust_blobs(rev: &str) -> Result<BTreeMap<Vec<u8>, String>> {
-    let tree = git_bytes(&["ls-tree", "-r", "-z", rev])?;
+    let tree = git_bytes(&["ls-tree", "--full-tree", "-r", "-z", rev])?;
     regular_rust_blobs(&tree)
 }
 
@@ -131,33 +176,51 @@ fn fields(output: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|field| !field.is_empty())
 }
 
-fn source_counts(blob: &[u8]) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
+fn historical_functions(blob: &[u8]) -> Vec<Function> {
     // Unreadable historical source cannot establish any unchanged functions.
     if !blob.contains(&0)
         && let Ok(source) = str::from_utf8(blob)
         && let Ok(functions) = extract_functions(source)
     {
-        for function in functions {
-            *counts.entry(function.code).or_default() += 1;
-        }
+        return functions;
     }
-    counts
+    Vec::new()
 }
 
-fn take_match(counts: &mut BTreeMap<String, usize>, code: &str) -> bool {
-    if let Some(count) = counts.get_mut(code)
-        && *count > 0
-    {
-        *count -= 1;
-        return true;
+type FunctionKey<'a> = (&'a str, Option<&'a str>, bool, &'a str);
+
+fn function_key(function: &Function) -> FunctionKey<'_> {
+    (
+        &function.module,
+        function.owner.as_deref(),
+        function.is_test,
+        &function.code,
+    )
+}
+
+fn changed_functions(before: &[Function], after: &[Function]) -> Vec<bool> {
+    let mut counts = BTreeMap::new();
+    for function in before {
+        *counts.entry(function_key(function)).or_insert(0_usize) += 1;
     }
-    false
+    after
+        .iter()
+        .map(|function| {
+            if let Some(count) = counts.get_mut(&function_key(function))
+                && *count > 0
+            {
+                *count -= 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_functions, fields, source_counts, take_match};
+    use super::{changed_functions, extract_functions, fields, historical_functions};
 
     #[cfg(unix)]
     #[test]
@@ -234,14 +297,16 @@ mod tests {
                 vec!["a", "c"],
             ),
             ("fn a() {} fn b() {}", "fn b() {} fn a() {}", vec![]),
+            ("impl A { fn a() {} }", "impl B { fn a() {} }", vec!["a"]),
+            ("fn a() {}", "mod m { fn a() {} }", vec!["a"]),
             ("fn a() {}", "fn a() {} mod m { fn a() {} }", vec!["a"]),
         ] {
-            let mut counts = source_counts(before.as_bytes());
-            let actual: Vec<_> = extract_functions(after)
-                .unwrap()
+            let old = historical_functions(before.as_bytes());
+            let current = extract_functions(after).unwrap();
+            let actual: Vec<_> = changed_functions(&old, &current)
                 .into_iter()
-                .filter(|f| !take_match(&mut counts, &f.code))
-                .map(|f| f.name)
+                .zip(&current)
+                .filter_map(|(changed, f)| changed.then_some(&f.name))
                 .collect();
             assert_eq!(actual, changed, "{before} -> {after}");
         }
@@ -254,7 +319,7 @@ mod tests {
             b"fn a() {} // \xff",
             b"fn a() {} fn (",
         ] {
-            assert!(source_counts(blob).is_empty(), "{blob:?}");
+            assert!(historical_functions(blob).is_empty(), "{blob:?}");
         }
     }
 }
