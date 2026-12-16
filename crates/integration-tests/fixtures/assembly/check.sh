@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+pin=4a9450b5a32d46e16cec876c0c1c0ec0948d593a
+if [[ -z ${SMITHY_JAVA_CP:-} ]]; then
+  curl -fsSL "https://codeload.github.com/smithy-lang/smithy/tar.gz/$pin" |
+    tar xz -C "$work" --strip-components=1
+  find "$work"/smithy-{model,utils,jmespath}/src/main/java -name '*.java' \
+    ! -name module-info.java > "$work/sources.txt"
+  javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
+  SMITHY_JAVA_CP="$work/classes:$work/smithy-model/src/main/resources"
+fi
+export CLASSPATH="$work:$SMITHY_JAVA_CP"
+javac -d "$work" Interchange.java
+java Interchange "$work/expected" weather.smithy types.smithy
+java Interchange "$work/rejected" conflict.smithy
+if [[ ${1:-} == --regenerate ]]; then
+  cp -R "$work/expected" "$work/rejected" .
+fi
+diff -ru expected "$work/expected"
+diff -ru rejected "$work/rejected"
+export SMITHY_ROUNDTRIP_DIR="$work"
+cargo test --locked -p integration-tests --test integration assembly::live_interchange -- --ignored --exact

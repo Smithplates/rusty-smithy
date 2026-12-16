@@ -1,50 +1,297 @@
-//! Compare the public parse and assembly pipeline with the pinned Java model.
+//! Compare actual serialized definitions, not an unordered subset of names.
 
-use std::fmt::Write;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MetadataValue, ResolvedShape, assemble};
+use rusty_smithy_ast::StatementKind;
+use rusty_smithy_interpreter::{Model, assemble};
 use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+
+const FIXTURES: &str = "fixtures/assembly";
+const EXPECTED: &str = include_str!("../../fixtures/assembly/expected/model.json");
+const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
+type Files = Vec<(String, String)>;
+
+fn inputs() -> [Files; 2] {
+    let files: Files = ["weather.smithy", "types.smithy"]
+        .map(|name| {
+            (
+                name.to_owned(),
+                fs::read_to_string(Path::new(FIXTURES).join(name)).unwrap(),
+            )
+        })
+        .into();
+    [files.clone(), files.into_iter().rev().collect()]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Input,
+    Rust,
+    Java,
+}
+
+const RUST_HEADER: &str = "$version: \"2.0\"\n";
+const JAVA_HEADER: &str = "$version: \"2.1\"\n";
+
+fn load_idl(files: &Files, origin: Origin) -> Model {
+    let documents: Vec<_> =
+        files
+            .iter()
+            .map(|(name, source)| {
+                // Pinned Java always writes 2.1. Only this known 2.0 fixture is adapted.
+                let compatible;
+                let source = match origin {
+                    Origin::Input => source,
+                    Origin::Rust => {
+                        assert!(
+                            source.starts_with(RUST_HEADER),
+                            "expected Rust 2.0 header in {name}"
+                        );
+                        source
+                    }
+                    Origin::Java => {
+                        let body = source
+                            .strip_prefix(JAVA_HEADER)
+                            .expect("expected Java 2.1 header");
+                        compatible = format!("{RUST_HEADER}{body}");
+                        &compatible
+                    }
+                };
+                let document = parse_document(source).unwrap();
+                if origin != Origin::Input {
+                    let names = document
+                        .statements
+                        .iter()
+                        .filter_map(|statement| match &statement.kind {
+                            StatementKind::Shape(shape) => {
+                                Some((shape.name.value.to_ascii_lowercase(), &shape.name.value))
+                            }
+                            _ => None,
+                        });
+                    assert!(names.is_sorted(), "out-of-order definitions in {name}");
+                    let keys = document
+                        .statements
+                        .iter()
+                        .filter_map(|statement| match &statement.kind {
+                            StatementKind::Metadata { key, .. } => {
+                                Some(key.value.encode_utf16().collect::<Vec<_>>())
+                            }
+                            _ => None,
+                        });
+                    assert!(keys.is_sorted(), "out-of-order metadata in {name}");
+                }
+                (name.as_str(), document)
+            })
+            .collect();
+    let sources: Vec<_> = documents
+        .iter()
+        .map(|(name, document)| (*name, document))
+        .collect();
+    assemble(&sources).unwrap()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Output {
+    origin: Origin,
+    json: String,
+    idl: Files,
+}
+
+impl Output {
+    fn from_model(model: &Model) -> Self {
+        Self {
+            origin: Origin::Rust,
+            json: to_json_ast(model).unwrap(),
+            idl: to_idl(model).unwrap().into_iter().collect(),
+        }
+    }
+
+    fn read(directory: &Path) -> Self {
+        let mut idl: Files = fs::read_dir(directory.join("idl"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    fs::read_to_string(path).unwrap(),
+                )
+            })
+            .collect();
+        idl.sort_by(|a, b| a.0.cmp(&b.0));
+        Self {
+            origin: Origin::Java,
+            json: fs::read_to_string(directory.join("model.json")).unwrap(),
+            idl,
+        }
+    }
+
+    fn verify(&self) {
+        // Compact native JSON is order-sensitive even for object properties.
+        assert_eq!(self.json, EXPECTED);
+        let model = from_json_ast(&self.json).unwrap();
+        assert_eq!(to_json_ast(&model).unwrap(), EXPECTED);
+        assert_eq!(load_idl(&self.idl, self.origin), model);
+    }
+}
 
 #[test]
 fn matches_java_in_either_file_order() {
-    let weather = parse_document(include_str!("../../fixtures/assembly/weather.smithy")).unwrap();
-    let types = parse_document(include_str!("../../fixtures/assembly/types.smithy")).unwrap();
-    let a = ("weather.smithy", &weather);
-    let b = ("types.smithy", &types);
-    for files in [[a, b], [b, a]] {
-        let model = assemble(&files).unwrap();
-        let mut projection = String::new();
-        let MetadataValue::Array(references) = &model.metadata["references"] else {
-            panic!("expected references array");
-        };
-        for reference in references {
-            let MetadataValue::String(value) = reference else {
-                panic!("expected string reference");
-            };
-            writeln!(projection, "reference {value}").unwrap();
-        }
-        for (id, shape) in model.shapes {
-            match shape {
-                ResolvedShape::Simple(kind) => {
-                    let keyword = match kind {
-                        SimpleType::String => "string",
-                        SimpleType::Integer => "integer",
-                        _ => panic!("unexpected type for {id}: {kind:?}"),
+    Output::read(&Path::new(FIXTURES).join("expected")).verify();
+    for files in inputs() {
+        let first = Output::from_model(&load_idl(&files, Origin::Input));
+        first.verify();
+        assert_eq!(
+            Output::from_model(&load_idl(&first.idl, first.origin)),
+            first
+        );
+        assert_eq!(
+            Output::from_model(&from_json_ast(&first.json).unwrap()),
+            first
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "expected Rust 2.0 header")]
+fn rejects_java_header_on_rust_output() {
+    let mut output = Output::from_model(&from_json_ast(EXPECTED).unwrap());
+    let source = &mut output.idl[0].1;
+    *source = source.replacen(RUST_HEADER, JAVA_HEADER, 1);
+    output.verify();
+}
+
+fn colliding_namespace() -> Output {
+    let source = include_str!("../../fixtures/assembly/metadata-namespace.smithy");
+    let model = load_idl(&vec![("input.smithy".into(), source.into())], Origin::Input);
+    Output::from_model(&model)
+}
+
+#[test]
+fn namespace_does_not_overwrite_metadata() {
+    let output = colliding_namespace();
+    assert_eq!(output.idl.len(), 2);
+    assert_eq!(
+        Output::from_model(&load_idl(&output.idl, output.origin)),
+        output
+    );
+}
+
+#[test]
+fn detects_changed_definitions_targets_and_order() {
+    let original = from_json_ast(EXPECTED).unwrap();
+    for (before, after) in [
+        (
+            r#""target":"example.types#City""#,
+            r#""target":"example.types#Station""#,
+        ),
+        ("\"type\":\"integer\"", "\"type\":\"string\""),
+        ("[false,null,42]", "[42,null,false]"),
+        (
+            r#""station":{"target":"example.types#Station"},"city":{"target":"example.types#City"}"#,
+            r#""city":{"target":"example.types#City"},"station":{"target":"example.types#Station"}"#,
+        ),
+    ] {
+        let changed = from_json_ast(&EXPECTED.replace(before, after)).unwrap();
+        assert_ne!(original, changed, "{before}");
+        assert_ne!(to_json_ast(&changed).unwrap(), EXPECTED);
+    }
+}
+
+fn conflict(source: &str) -> String {
+    let document = parse_document(source).unwrap();
+    let error = assemble(&[("conflict.smithy", &document)]).unwrap_err();
+    let (key, first) = error
+        .message
+        .strip_prefix("metadata conflict for key `")
+        .unwrap()
+        .split_once("`; first defined in conflict.smithy at bytes ")
+        .unwrap();
+    let offset = first.split_once("..").unwrap().0.parse::<usize>().unwrap();
+    let position = |offset| {
+        let prefix: &str = &source[..offset];
+        let line = prefix.matches('\n').count() + 1;
+        let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+        format!("{line}:{column}")
+    };
+    format!(
+        "ERROR metadata-conflict {key} {} {} {}\n",
+        error.source,
+        position(offset),
+        position(error.span.start)
+    )
+}
+
+#[test]
+fn matches_java_conflict_and_detects_location_changes() {
+    let source = include_str!("../../fixtures/assembly/conflict.smithy");
+    assert_eq!(conflict(source), DIAGNOSTIC);
+    assert_ne!(conflict(&format!("\n{source}")), DIAGNOSTIC);
+}
+
+fn java(directory: &Path, inputs: &Files) -> PathBuf {
+    fs::create_dir(directory).unwrap();
+    let mut command = Command::new("java");
+    let _ = command.arg("Interchange").arg(directory.join("out"));
+    for (name, text) in inputs {
+        let path = directory.join(name);
+        fs::write(&path, text).unwrap();
+        let _ = command.arg(path);
+    }
+    assert!(command.status().unwrap().success());
+    directory.join("out")
+}
+
+#[test]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_interchange() {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let collision = colliding_namespace();
+    let loaded = java(&work.join("collision"), &collision.idl);
+    assert_eq!(Output::read(&loaded).json, collision.json);
+    let conflict = vec![(
+        "conflict.smithy".into(),
+        include_str!("../../fixtures/assembly/conflict.smithy").into(),
+    )];
+    let rejected = java(&work.join("invalid"), &conflict);
+    assert_eq!(
+        fs::read_to_string(rejected.join("diagnostic.txt")).unwrap(),
+        DIAGNOSTIC
+    );
+    for (order, original) in inputs().into_iter().enumerate() {
+        for start_java in [true, false] {
+            for json in [true, false] {
+                let mut files = original.clone();
+                let mut origin = Origin::Input;
+                let mut previous = BTreeMap::new();
+                for hop in 0..4 {
+                    let use_java = (hop % 2 == 0) == start_java;
+                    let output = if use_java {
+                        let path = work.join(format!("{order}-{start_java}-{json}-{hop}"));
+                        Output::read(&java(&path, &files))
+                    } else {
+                        let model = if hop > 0 && json {
+                            from_json_ast(&files[0].1).unwrap()
+                        } else {
+                            load_idl(&files, origin)
+                        };
+                        Output::from_model(&model)
                     };
-                    writeln!(projection, "{keyword} {id}").unwrap();
-                }
-                ResolvedShape::Structure(members) => {
-                    writeln!(projection, "structure {id}").unwrap();
-                    for member in members {
-                        writeln!(projection, "  {}: {}", member.name, member.target).unwrap();
+                    output.verify();
+                    origin = output.origin;
+                    files = if json {
+                        vec![("model.json".into(), output.json.clone())]
+                    } else {
+                        output.idl.clone()
+                    };
+                    if let Some(first) = previous.insert(use_java, output) {
+                        assert_eq!(previous[&use_java], first);
                     }
                 }
             }
         }
-        assert_eq!(
-            projection,
-            include_str!("../../fixtures/assembly/expected.txt")
-        );
     }
 }
