@@ -132,6 +132,7 @@ mod tests {
             ("metadata x=1", ".", ""),
             ("metadata x=[", "01", "]"),
             ("metadata x=", "1e+", ""),
+            ("metadata x=[1e+2", "#", "City]"),
             ("metadata x=[", "1E-", "example#City]"),
             ("metadata x=", r#""\q""#, ""),
             ("metadata x=\"\"", "\"hello\"", ""),

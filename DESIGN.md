@@ -49,6 +49,13 @@ decimal/exponent literals as separate numeric categories (`1` differs from
 when values coalesce. Limit parsing to 64 containers. Follow the grammar
 for object separators and leading zeroes even where Java accepts more.
 
+Array values may touch. Prefer a numeric exponent when the remaining
+input can start another value: `[1e2example#City]` starts with `1e2`.
+Keep an unsigned exponent with the ID when it would strand `.`, `#`,
+`$` or an underscore-only identifier. Thus `[1e2#City]` means `1` and
+`e2#City`; pinned Java rejects it. A lone `e` or `E` after a number
+still denotes an incomplete exponent.
+
 Compare small fixtures against Java at `smithy-lang/smithy` commit
 `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`. Use explicit `"2.0"` for parity:
 Java's [version selection](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Version.java#L63-L89)

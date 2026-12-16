@@ -104,19 +104,32 @@ fn scan_number(rest: &str) -> (Kind, usize) {
             tail = after_fraction;
         }
     }
-    // Adjacent array values can start with a shape ID such as e.ns#City.
-    if let Some(exponent) = tail.strip_prefix(['e', 'E'])
-        && !exponent
-            .starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '_' | '.' | '#' | '$'))
-    {
-        let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
-        tail = digits.trim_start_matches(is_digit);
-        valid &= tail.len() != digits.len();
+    if let Some(exponent) = tail.strip_prefix(['e', 'E']) {
+        let signed_digits = exponent.strip_prefix(['+', '-']);
+        let digits = signed_digits.unwrap_or(exponent);
+        let after = digits.trim_start_matches(is_digit);
+        let has_digits = digits.len() != after.len();
+        if signed_digits.is_some() || !starts_adjacent_id(after, has_digits) {
+            tail = after;
+            valid &= has_digits;
+        }
     }
 
     // Array values need not be separated by whitespace, e.g. [1true].
     let kind = if valid { Kind::Number } else { Kind::Invalid };
     (kind, rest.len() - tail.len())
+}
+
+// Prefer an exponent unless it strands ID punctuation or an underscore-only
+// identifier. Without digits, keep e/E with an identifier but reject a lone e/E.
+fn starts_adjacent_id(after: &str, has_digits: bool) -> bool {
+    if after.starts_with('_') {
+        return !has_digits
+            || !after
+                .trim_start_matches('_')
+                .starts_with(is_identifier_char);
+    }
+    after.starts_with(['.', '#', '$']) || (!has_digits && after.starts_with(is_identifier_char))
 }
 
 fn has_text_block_opening(rest: &str) -> bool {
@@ -234,6 +247,7 @@ mod tests {
             ("01]", Kind::Invalid, "01"),
             ("-01.2e3]", Kind::Invalid, "-01.2e3"),
             ("9true]", Kind::Number, "9"),
+            ("1e2]", Kind::Number, "1e2"),
             ("9.2E-3null]", Kind::Number, "9.2E-3"),
             ("2e]", Kind::Invalid, "2e"),
             ("3E+]", Kind::Invalid, "3E+"),

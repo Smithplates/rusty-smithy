@@ -11,6 +11,11 @@ fn distinguishes_exponents_from_adjacent_shape_ids() {
         ("1", "e.ns#City"),
         ("1", "E#City"),
         ("1", "e$member"),
+        ("1", "e2#City"),
+        ("-1.5", "E23.ns#City"),
+        ("1", "e2$member"),
+        ("1", "e2__#City"),
+        ("1e2", "_ns#City"),
         ("1e2", "example#City"),
         ("-1.2E+3", "E#City$member"),
     ] {
