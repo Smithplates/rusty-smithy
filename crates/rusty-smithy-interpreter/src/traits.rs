@@ -88,7 +88,7 @@ impl Applications {
                 emit(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, &annotation.id.span),
-                    related: binding.map(|import| SourceRange::new(source, &import.span)),
+                    related: binding.map(|import| SourceRange::new(source, &import.target.span)),
                 })?;
                 continue;
             };
@@ -177,7 +177,8 @@ impl Applications {
                     ordered(Diagnostic {
                         kind,
                         primary: SourceRange::new(source, &target.span),
-                        related: binding.map(|import| SourceRange::new(source, &import.span)),
+                        related: binding
+                            .map(|import| SourceRange::new(source, &import.target.span)),
                     })?;
                 }
                 _ => {}

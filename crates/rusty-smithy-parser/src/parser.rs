@@ -6,12 +6,11 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Annotations, Document, Member, Node, NodeKind, Shape, ShapeKind, SimpleType, SpannedText,
-    Statement, StatementKind, Target, Version,
+    Annotations, Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement,
+    StatementKind, Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
-use crate::literal::decode_string;
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -287,10 +286,7 @@ impl Parser<'_> {
                 break;
             }
             let annotations = self.parse_annotations()?;
-            if self.current.kind == Kind::Number
-                && self.source[self.current.span.end..].starts_with('.')
-                && !self.supports_2_1_syntax()
-            {
+            if !self.supports_2_1_syntax() && self.is_member_index_prefix() {
                 return Err(self.error("member indexes require Smithy 2.1"));
             }
             let name = self.expect(Kind::Identifier, "expected member name")?;
@@ -312,6 +308,15 @@ impl Parser<'_> {
             },
             end,
         ))
+    }
+
+    fn is_member_index_prefix(&self) -> bool {
+        self.current.kind == Kind::Number
+            && self.text().starts_with(|ch| matches!(ch, '1'..='9'))
+            && self.text().bytes().all(|byte| byte.is_ascii_digit())
+            && self.source[self.current.span.end..]
+                .strip_prefix('.')
+                .is_some_and(|tail| tail.starts_with([' ', '\t']))
     }
 
     fn parse_member(
@@ -351,61 +356,40 @@ impl Parser<'_> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.parse_key()?;
-            if !keys.insert(key.value.clone()) {
-                return Err(ParseError {
-                    span: key.span,
-                    message: "duplicate control key",
-                });
-            }
+            let key = self.parse_unique_key(&mut keys, "duplicate control key")?;
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
-            if key.value == "version" && self.current.kind == Kind::Invalid {
-                return Err(self.error("expected quoted version string"));
-            }
-            let value = self.parse_node(0)?;
-            let span = start..value.span.end;
-            let kind = match key.value.as_str() {
-                "version" => StatementKind::Version(self.apply_version(value)?),
-                "operationInputSuffix" | "operationOutputSuffix"
-                    if !matches!(value.kind, NodeKind::String(_)) =>
+            let kind = if key.value == "version" {
+                StatementKind::Version(self.parse_version()?)
+            } else {
+                let value = self.parse_node(0)?;
+                if matches!(
+                    key.value.as_str(),
+                    "operationInputSuffix" | "operationOutputSuffix"
+                ) && value.string_value().is_none()
                 {
                     return Err(ParseError {
                         span: value.span,
                         message: "expected string for operation suffix",
                     });
                 }
-                _ => StatementKind::Control { key, value },
+                StatementKind::Control { key, value }
             };
+            let span = start..self.current.span.start;
             statements.push(Statement { span, kind });
             self.finish_statement(statements)?;
         }
         Ok(())
     }
 
-    fn apply_version(&mut self, value: Node) -> Result<SpannedText, ParseError> {
-        let NodeKind::String(text) = value.kind else {
-            return Err(ParseError {
-                span: value.span,
-                message: "expected quoted version string",
-            });
-        };
-        self.effective_version = select_version(&text).map_err(|message| ParseError {
+    fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
+        let value = self.parse_string("expected quoted version string")?;
+        self.effective_version = select_version(&value.value).map_err(|message| ParseError {
             span: value.span.clone(),
             message,
         })?;
-        Ok(SpannedText {
-            value: text,
-            span: value.span,
-        })
-    }
-
-    fn quoted_text(&self) -> Option<String> {
-        if self.current.kind != Kind::Quoted {
-            return None;
-        }
-        decode_string(self.text())
+        Ok(value)
     }
 }
 

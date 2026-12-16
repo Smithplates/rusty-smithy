@@ -4,9 +4,11 @@ use rusty_smithy_ast::{Annotations, SpannedText, Statement, StatementKind, Trait
 
 use super::{IdContext, Kind, ParseError, Parser};
 
+const DOCUMENTATION_INDENT: [char; 3] = [' ', '\t', ','];
+
 impl Parser<'_> {
     pub(super) fn record_documentation(&mut self, span: &Range<usize>) {
-        let prefix = self.source[..span.start].trim_end_matches([' ', '\t']);
+        let prefix = self.source[..span.start].trim_end_matches(DOCUMENTATION_INDENT);
         if !prefix.is_empty() && !prefix.ends_with('\n') {
             return;
         }
@@ -19,7 +21,7 @@ impl Parser<'_> {
         }
         self.adjacent_documentation = (self.current.kind == Kind::Newline).then(|| {
             let next_line = &self.source[self.current.span.end..];
-            self.source.len() - next_line.trim_start_matches([' ', '\t']).len()
+            self.source.len() - next_line.trim_start_matches(DOCUMENTATION_INDENT).len()
         });
     }
 
@@ -30,7 +32,7 @@ impl Parser<'_> {
                     .lines()
                     .map(|line| {
                         let text = line
-                            .trim_start_matches([' ', '\t'])
+                            .trim_start_matches(DOCUMENTATION_INDENT)
                             .strip_prefix("///")
                             .unwrap_or(line);
                         text.strip_prefix(' ').unwrap_or(text)
