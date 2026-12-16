@@ -47,14 +47,18 @@ impl Parser<'_> {
         Ok(key)
     }
 
-    pub(super) fn parse_string(
-        &mut self,
+    pub(super) fn decode_current_string(
+        &self,
         message: &'static str,
-    ) -> Result<SpannedText, ParseError> {
+    ) -> Result<String, ParseError> {
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error(message));
         }
-        let value = decode_string(self.text()).ok_or_else(|| self.error(message))?;
+        decode_string(self.text()).ok_or_else(|| self.error(message))
+    }
+
+    fn parse_string(&mut self, message: &'static str) -> Result<SpannedText, ParseError> {
+        let value = self.decode_current_string(message)?;
         Ok(SpannedText {
             value,
             span: self.advance(),
