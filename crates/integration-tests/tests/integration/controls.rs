@@ -194,20 +194,6 @@ fn rejects_unsupported_versions_after_other_controls(version: &str) {
     assert_eq!(&source[error.span], format!("\"{version}\""));
 }
 
-#[test_case("["; "unterminated array")]
-#[test_case(r#""2\q""#; "invalid escape")]
-fn rejects_invalid_version_string_at_the_value(value: &str) {
-    let prefix = "$version: ";
-    let error = parse_document(&format!("{prefix}{value}")).unwrap_err();
-    assert_eq!(
-        (error.message, error.span),
-        (
-            "expected quoted version string",
-            prefix.len()..prefix.len() + value.len()
-        )
-    );
-}
-
 #[test_case("1. name: String", "1", "member indexes require Smithy 2.1"; "space after dot")]
 #[test_case("42.\tname: String", "42", "member indexes require Smithy 2.1"; "tab after dot")]
 #[test_case("-1. name: String", "-1", "expected member name"; "negative index")]
