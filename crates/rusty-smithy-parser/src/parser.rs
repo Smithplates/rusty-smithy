@@ -474,7 +474,8 @@ mod tests {
     #[test_case("123456789012345678901234567890", "  "; "unbounded syntax")]
     fn preserves_member_index(digits: &str, gap: &str) {
         let input = format!("{{ @required {digits}.{gap}name: String }}");
-        let (ShapeKind::Structure { members, .. }, _) = preview(&input).parse_structure().unwrap()
+        let (ShapeKind::Structure { members, .. }, _) =
+            preview(&input).parse_aggregate("structure").unwrap()
         else {
             panic!("expected structure");
         };
@@ -496,7 +497,7 @@ mod tests {
     #[test_case("1. @required ", "@"; "trait after index")]
     fn rejects_invalid_member_index(prefix: &str, token: &str) {
         let input = format!("{{ {prefix}name: String }}");
-        let error = preview(&input).parse_structure().unwrap_err();
+        let error = preview(&input).parse_aggregate("structure").unwrap_err();
         assert_eq!(&input[error.span], token);
     }
 
