@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
 
-use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, SourceRange, shape_id};
 
 /// A resolved metadata value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,8 +82,8 @@ fn resolve_node<E>(
         NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
         NodeKind::Null => MetadataValue::Null,
         NodeKind::ShapeId(value) => {
-            let (id, _) = ShapeId::split(value).resolve(Scope::Metadata, shapes);
-            if !ShapeId::split(&id).exists(shapes) {
+            let (id, exists) = shape_id::resolve_metadata(value, shapes);
+            if !exists {
                 emit(Diagnostic {
                     kind: DiagnosticKind::UnknownMetadataTarget(id.clone()),
                     primary: SourceRange::new(source, &node.span),

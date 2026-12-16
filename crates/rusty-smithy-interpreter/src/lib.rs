@@ -13,7 +13,7 @@ mod diagnostic;
 mod metadata;
 pub mod prelude;
 mod shape_id;
-use shape_id::{Scope, ShapeId};
+use shape_id::{Scope, resolve_root};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -329,13 +329,25 @@ fn resolve_target<E>(
     target: &Target,
     emit: &mut Emit<'_, E>,
 ) -> Result<String, E> {
-    let (Target::Absolute(text) | Target::Relative(text)) = target;
-    let (id, import) =
-        ShapeId::split(&text.value).resolve(Scope::File { namespace, imports }, declarations);
-    let resolved = import.map_or_else(
-        || lookup_root(&id, namespace, declarations),
-        |binding| binding.kind,
-    );
+    let (text, id, import) = match target {
+        Target::Absolute(text) => (text, text.value.clone(), None),
+        Target::Relative(text) => {
+            let (id, import) = resolve_root(
+                &text.value,
+                Scope::File { namespace, imports },
+                declarations,
+            );
+            (text, id, import)
+        }
+    };
+    let resolved = if id.contains('$') {
+        None
+    } else {
+        import.map_or_else(
+            || lookup_root(&id, namespace, declarations),
+            |binding| binding.kind,
+        )
+    };
     let kind = match resolved {
         Some(RootKind::Data) => return Ok(id),
         Some(RootKind::Trait) => DiagnosticKind::TraitTarget(id.clone()),
