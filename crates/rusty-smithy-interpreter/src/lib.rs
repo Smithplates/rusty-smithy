@@ -189,7 +189,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut resolved = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
-        let imports = resolve_imports(source, document, &declarations, emit)?;
+        let imports = resolve_imports(source, document, namespace, &declarations, emit)?;
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
@@ -213,11 +213,11 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                             &declarations,
                         );
                         if !declarations.contains_key(&target)
-                            && !prelude::is_member_target(&target)
+                            && !prelude::is_member_target_from(&target, namespace)
                         {
-                            let kind = if prelude::lookup(&target)
-                                .is_some_and(|shape| shape.is_public && shape.is_trait)
-                            {
+                            let kind = if prelude::lookup(&target).is_some_and(|shape| {
+                                shape.is_visible_from(namespace) && shape.is_trait
+                            }) {
                                 DiagnosticKind::TraitTarget(target.clone())
                             } else {
                                 DiagnosticKind::UnknownTarget(target.clone())
@@ -271,6 +271,7 @@ fn shapes(document: &Document) -> impl Iterator<Item = &Shape> {
 fn resolve_imports<'a, E>(
     source: &str,
     document: &'a Document,
+    namespace: &str,
     declarations: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<BTreeMap<&'a str, &'a SpannedText>, E> {
@@ -290,8 +291,9 @@ fn resolve_imports<'a, E>(
             continue;
         }
         let _ = imports.insert(name, import);
-        let imported = ShapeId::split(id);
-        if imported.member.is_some() || !imported.exists(declarations) {
+        if !declarations.contains_key(id)
+            && !prelude::lookup(id).is_some_and(|shape| shape.is_visible_from(namespace))
+        {
             emit(Diagnostic {
                 kind: DiagnosticKind::UnknownImport(id.to_owned()),
                 primary: SourceRange::new(source, &import.span),

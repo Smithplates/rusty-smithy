@@ -38,8 +38,9 @@ update the resource SHA-256 and provenance in `Catalog.java` and this file.
 ## Resolution differences
 
 `CheckPrelude.java` projects metadata IDs and the shadowed member target.
-It also checks Java's `PrivateAccess` and `Target` errors. Rust excludes
-private shapes during lookup rather than resolving them then validating.
+It checks same-namespace private targets and Java's `PrivateAccess` and
+`Target` errors. Rust excludes private shapes from implicit prelude lookup
+outside `smithy.api`; Java resolves them before checking access.
 Java accepts `metadata ref = TraitDiffRule` and `metadata ref = http$missing`;
 Rust requires public roots and existing members. Unknown metadata IDs are
 errors rather than Java's `DANGER`.

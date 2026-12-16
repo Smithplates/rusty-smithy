@@ -17,6 +17,12 @@ pub struct Shape {
     pub members: &'static [Member],
 }
 
+impl Shape {
+    pub(super) fn is_visible_from(&self, namespace: &str) -> bool {
+        self.is_public || namespace == "smithy.api"
+    }
+}
+
 /// A member of a prelude definition.
 #[derive(Clone, Copy, Debug)]
 pub struct Member {
@@ -43,8 +49,14 @@ pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
     SHAPES.get(index)
 }
 
-/// Whether a prelude root can be used as a data target in this subset.
+/// Whether a prelude root can be used as a data target outside `smithy.api`.
 #[must_use]
 pub fn is_member_target(id: &str) -> bool {
-    lookup(id).is_some_and(|shape| shape.is_public && !shape.is_trait)
+    is_member_target_from(id, "")
+}
+
+/// Whether a prelude root can be used as a data target from the given namespace.
+#[must_use]
+pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
+    lookup(id).is_some_and(|shape| shape.is_visible_from(namespace) && !shape.is_trait)
 }

@@ -17,7 +17,7 @@ pub(super) enum Scope<'a> {
 
 pub(super) struct ShapeId<'a> {
     root: &'a str,
-    pub member: Option<&'a str>,
+    member: Option<&'a str>,
 }
 
 impl<'a> ShapeId<'a> {
