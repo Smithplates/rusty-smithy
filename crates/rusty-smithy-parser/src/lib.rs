@@ -1,4 +1,9 @@
-//! Smithy identifier validation.
+//! Parse the supported Smithy 2.0 header syntax into an owned document.
+
+mod lexer;
+mod parser;
+
+pub use parser::{ParseError, parse_document};
 
 /// Returns whether `value` matches the Smithy identifier grammar.
 ///
