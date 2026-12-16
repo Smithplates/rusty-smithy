@@ -179,6 +179,7 @@ fn preserves_nested_documentation_in_member_traits() {
 #[test_case("@t( , )", None; "empty")]
 #[test_case("@t(null)", Some(&NodeKind::Null); "explicit null")]
 #[test_case("@t(false)", Some(&NodeKind::Boolean(false)); "boolean")]
+#[test_case("@t(truey)", Some(&NodeKind::ShapeId("truey".into())); "keyword prefix in positional ID")]
 #[test_case("@t(a.b#C$d)", Some(&NodeKind::ShapeId("a.b#C$d".into())); "member ID")]
 #[test_case("@t(\"C$d\")", Some(&NodeKind::String("C$d".into())); "quoted member")]
 #[test_case("@t({})", Some(&NodeKind::Object(vec![])); "explicit object")]
@@ -210,13 +211,18 @@ fn permits_adjacent_shorthand_pairs_and_comments_before_colon() {
     assert_eq!(entries.len(), 2);
 }
 
-#[test_case("1e:", "1", "e"; "bare exponent marker as key")]
-#[test_case("1E2:", "1", "E2"; "unsigned exponent as key")]
-#[test_case("-1.5E2, // key\n:", "-1.5", "E2"; "trivia before key colon")]
-#[test_case("1E2next:", "1E2", "next"; "prefer viable exponent")]
-#[test_case("1e+2 next:", "1e+2", "next"; "signed exponent")]
-fn parses_exponents_at_shorthand_key_boundaries(pair: &str, number: &str, key: &str) {
-    let source = format!("{HEADER}@t(x:{pair}true) string S");
+#[test_case("1e:", &NodeKind::Number("1".into()), "1", "e"; "bare exponent marker as key")]
+#[test_case("1E2:", &NodeKind::Number("1".into()), "1", "E2"; "unsigned exponent as key")]
+#[test_case("-1.5E2, // key\n:", &NodeKind::Number("-1.5".into()), "-1.5", "E2"; "trivia before exponent key colon")]
+#[test_case("1E2next:", &NodeKind::Number("1E2".into()), "1E2", "next"; "prefer viable exponent")]
+#[test_case("1e+2 next:", &NodeKind::Number("1e+2".into()), "1e+2", "next"; "signed exponent")]
+#[test_case("truey:", &NodeKind::Boolean(true), "true", "y"; "true before adjacent key")]
+#[test_case("false_y, // key\n:", &NodeKind::Boolean(false), "false", "_y"; "false before adjacent key and trivia")]
+#[test_case("nully:", &NodeKind::Null, "null", "y"; "null before adjacent key")]
+#[test_case("truey y:", &NodeKind::ShapeId("truey".into()), "truey", "y"; "whole ID without colon")]
+#[test_case("truey#S y:", &NodeKind::ShapeId("truey#S".into()), "truey#S", "y"; "whole qualified ID")]
+fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key: &str) {
+    let source = format!("{HEADER}@t(x:{pair}false) string S");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements[2].kind else {
         panic!("expected S");
@@ -229,11 +235,11 @@ fn parses_exponents_at_shorthand_key_boundaries(pair: &str, number: &str, key: &
         panic!("expected two pairs");
     };
     assert_eq!(first.value, "x");
-    assert_eq!(value.kind, NodeKind::Number(number.into()));
-    assert_eq!(&source[value.span.clone()], number);
+    assert_eq!(&value.kind, kind);
+    assert_eq!(&source[value.span.clone()], text);
     assert_eq!(second.value, key);
     assert_eq!(&source[second.span.clone()], key);
-    assert_eq!(flag.kind, NodeKind::Boolean(true));
+    assert_eq!(flag.kind, NodeKind::Boolean(false));
 }
 
 #[test_case("@t(x:", "1e", ")"; "incomplete shorthand exponent")]
@@ -241,7 +247,9 @@ fn parses_exponents_at_shorthand_key_boundaries(pair: &str, number: &str, key: &
 #[test_case("@t(x:", "01E2", ":true)"; "leading zero")]
 #[test_case("@t(x:[", "1e", ":true])"; "nested array exponent")]
 #[test_case("@t({x:1E2", ":", "true})"; "explicit object requires separator")]
-fn rejects_malformed_numbers_and_non_shorthand_boundaries(before: &str, bad: &str, after: &str) {
+#[test_case("@t(x:true1", ":", "false)"; "invalid keyword suffix")]
+#[test_case("@t({x:truey", ":", "false})"; "explicit object does not split keyword")]
+fn rejects_invalid_value_boundaries(before: &str, bad: &str, after: &str) {
     let prefix = format!("{HEADER}{before}");
     let error = parse_document(&format!("{prefix}{bad}{after} string S")).unwrap_err();
     assert_eq!(error.span, prefix.len()..prefix.len() + bad.len());
@@ -425,6 +433,17 @@ fn rejects_duplicate_decoded_argument() {
     let error = parse_document(source).unwrap_err();
     assert_eq!(error.message, "duplicate object key");
     assert_eq!(&source[error.span], r#""m\u0069n""#);
+}
+
+#[test_case(r#"@t("\q" // key
+:0)"#, r#""\q""#, "expected identifier or quoted key"; "shorthand key")]
+#[test_case(r#"@t("\q")"#, r#""\q""#, "invalid string literal"; "positional string")]
+#[test_case("@t(a#B:0)", ":", "expected ) after trait value"; "qualified ID is not a key")]
+fn preserves_trait_argument_errors(annotation: &str, bad: &str, message: &str) {
+    let source = format!("{HEADER}{annotation} string S");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], bad);
 }
 
 #[test_case("@t(1, ", "2", ") string S"; "two positional")]
