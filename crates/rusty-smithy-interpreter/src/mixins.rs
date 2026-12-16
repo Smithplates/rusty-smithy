@@ -4,11 +4,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
+    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, indexes::IDX,
 };
 
 const MIXIN: &str = "smithy.api#mixin";
 type Parents = BTreeMap<String, Vec<String>>;
+
+fn distinct_parents(parents: &[String]) -> impl Iterator<Item = (usize, &String)> {
+    let mut seen = BTreeSet::new();
+    parents
+        .iter()
+        .enumerate()
+        .filter(move |&(_, parent)| seen.insert(parent))
+}
 
 fn order(parents: &Parents) -> Result<Vec<&str>, (&str, usize)> {
     let mut complete = BTreeSet::new();
@@ -64,7 +72,7 @@ pub(super) fn index<'a, E>(
     // its traits and target have been resolved.
     for &id in &ordered {
         let mut names = BTreeMap::new();
-        for parent in &parents[id] {
+        for (_, parent) in distinct_parents(&parents[id]) {
             if let Some(base) = declarations.get(parent) {
                 names.extend(
                     base.inherited
@@ -142,11 +150,8 @@ impl Model {
     pub(super) fn inherit_shape_traits(&mut self, ordered: &[&str], parents: &Parents) {
         for &id in ordered {
             let mut inherited = Traits::new();
-            let mut seen = BTreeSet::new();
-            for parent in &parents[id] {
-                if seen.insert(parent)
-                    && let Some(values) = self.traits.get(parent).filter(|t| t.contains_key(MIXIN))
-                {
+            for (_, parent) in distinct_parents(&parents[id]) {
+                if let Some(values) = self.traits.get(parent).filter(|t| t.contains_key(MIXIN)) {
                     inherit_traits(&mut inherited, values);
                 }
             }
@@ -184,11 +189,7 @@ impl Model {
         let mut errors = BTreeSet::new();
         let mut service = ResolvedService::default();
         let mut slots = HashMap::<&str, (usize, usize)>::new();
-        let mut seen = BTreeSet::new();
-        for (position, parent) in parents.iter().enumerate() {
-            if !seen.insert(parent) {
-                continue;
-            }
+        for (position, parent) in distinct_parents(parents) {
             let Some(base) = self.shapes.get(parent) else {
                 return Err((position, Kind::UnknownTarget(parent.clone())));
             };
@@ -226,10 +227,15 @@ impl Model {
                     drop(previous.remove(crate::ENUM_VALUE));
                 }
                 if let Some(values) = values {
+                    // A mixin member's index is invalid and stays on its declaration.
+                    let inherited = values
+                        .iter()
+                        .filter(|(id, _)| id.as_str() != IDX)
+                        .map(|(id, value)| (id.clone(), value.clone()));
                     member_traits
                         .entry(format!("{id}${}", field.name))
                         .or_default()
-                        .extend(values.clone());
+                        .extend(inherited);
                 }
             }
         }
@@ -261,6 +267,9 @@ impl Model {
             _ => {}
         }
         for (target, inherited) in member_traits {
+            if inherited.is_empty() {
+                continue;
+            }
             let values = self.traits.entry(target).or_default();
             for (name, value) in inherited {
                 let _ = values.entry(name).or_insert(value);
