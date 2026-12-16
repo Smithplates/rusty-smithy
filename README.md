@@ -21,8 +21,9 @@ documentation groups produce warnings.
 Assembly and interchange check merged trait values against user definitions
 and the generated prelude, including required fields, enum values, unions,
 sparse collections, length and range. Unknown structure fields warn;
-unknown union members fail. Declared trait conflicts are checked on the merged
-target. General selectors and specialized validators are separate work.
+unknown union members fail. Assembly and interchange also check declared
+trait conflicts and [trait selectors](crates/integration-tests/fixtures/selectors)
+against effective shapes and members after mixin expansion and reconciliation.
 See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values).
 Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit

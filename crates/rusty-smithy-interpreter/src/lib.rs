@@ -23,6 +23,7 @@ mod operation;
 pub mod prelude;
 mod reconcile;
 mod schema;
+mod selector;
 mod shape_id;
 mod target;
 mod traits;
@@ -264,7 +265,7 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 ///
 /// Findings follow declaration indexing, imports, mixin dependencies, traits, member
 /// targets, mixin expansion, enum values, indexes, aggregates, defaults, trait values,
-/// entities, then metadata.
+/// entities, trait conflicts, selectors, then metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -376,12 +377,18 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
     reconcile::check_definitions(repeated, &model, &mixins, &declarations, emit)?;
     model.check_enums(&resolver.ordered, &origins, emit)?;
-    model.check_indexes(&declarations, &origins, emit)?;
-    model.check_aggregates(&resolver.ordered, emit)?;
-    model.check_defaults(&resolver.ordered, &origins, emit)?;
-    model.check_trait_values(&origins, emit)?;
+    let mut rejected = selector::Rejected::default();
+    let mut record = |diagnostic: Diagnostic| {
+        rejected.record(&diagnostic.kind);
+        emit(diagnostic)
+    };
+    model.check_indexes(&declarations, &origins, &mut record)?;
+    model.check_aggregates(&resolver.ordered, &mut record)?;
+    model.check_defaults(&resolver.ordered, &origins, &mut record)?;
+    model.check_trait_values(&origins, &mut record)?;
     entities.check(&model, &declarations, emit)?;
     model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
+    model.check_selectors(&origins, &declarations, &invalid_io, &rejected, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }

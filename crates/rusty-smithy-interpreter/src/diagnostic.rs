@@ -165,6 +165,22 @@ pub enum DiagnosticKind {
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
     NotATrait(String),
+    /// Malformed or unsupported selector on a trait definition.
+    InvalidTraitSelector {
+        /// Absolute ID of the definition.
+        trait_id: String,
+        /// Byte offset in the decoded selector.
+        offset: usize,
+    },
+    /// The application is absent from its trait selector's result.
+    InvalidTraitTarget {
+        /// Absolute shape or member ID.
+        target: String,
+        /// Absolute ID of the applied trait.
+        trait_id: String,
+        /// Selector from the trait definition.
+        selector: String,
+    },
     /// Missing shape or member in an apply statement.
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
@@ -253,6 +269,32 @@ fn write_conflicts(
     Ok(())
 }
 
+fn write_member_target(f: &mut fmt::Formatter<'_>, id: &str) -> fmt::Result {
+    write!(
+        f,
+        "service, resource, operation or dedicated input/output {id} cannot be a member target"
+    )
+}
+
+fn write_selector(f: &mut fmt::Formatter<'_>, id: &str, offset: usize) -> fmt::Result {
+    write!(
+        f,
+        "invalid or unsupported selector for {id} at byte {offset}"
+    )
+}
+
+fn write_trait_target(
+    f: &mut fmt::Formatter<'_>,
+    target: &str,
+    id: &str,
+    selector: &str,
+) -> fmt::Result {
+    write!(
+        f,
+        "trait {id} cannot be applied to {target}; expected selector {selector}"
+    )
+}
+
 impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -293,10 +335,7 @@ impl fmt::Display for DiagnosticKind {
                 first,
                 second,
             } => write!(f, "conflicting targets for ${member}: {first} and {second}"),
-            Self::InvalidMemberTarget(id) => write!(
-                f,
-                "service, resource, operation or dedicated input/output {id} cannot be a member target"
-            ),
+            Self::InvalidMemberTarget(id) => write_member_target(f, id),
             Self::InvalidOperationTarget { property, target } => {
                 write!(f, "invalid operation {property} target {target}")
             }
@@ -324,11 +363,15 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
+            Self::InvalidTraitSelector { trait_id, offset } => write_selector(f, trait_id, *offset),
+            Self::InvalidTraitTarget {
+                target,
+                trait_id,
+                selector,
+            } => write_trait_target(f, target, trait_id, selector),
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
-            Self::InvalidEnumValue(id, expected) => {
-                write!(f, "expected {expected} enum value for {id}")
-            }
+            Self::InvalidEnumValue(id, ty) => write!(f, "expected {ty} enum value for {id}"),
             Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
             Self::InvalidMemberIndex => {
                 f.write_str("member index must be between 1 and 2147483647")

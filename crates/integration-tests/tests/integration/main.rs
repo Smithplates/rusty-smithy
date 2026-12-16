@@ -16,6 +16,7 @@ mod operations;
 mod prelude;
 mod reconcile;
 mod resolution;
+mod selectors;
 mod shapes;
 mod traits;
 mod versions;

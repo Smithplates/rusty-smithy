@@ -1,0 +1,36 @@
+# Trait selectors (Smithy 2.0)
+
+Compared with [Java 4a9450b](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model)
+using its compiled classes and model resources on `CP`. From this directory:
+
+```sh
+java -cp "$CP" ../assembly/Interchange.java valid valid.smithy
+cmp valid/model.json model.json
+java -cp "$CP" ../assembly/Interchange.java bound bound.smithy restated.smithy
+java -cp "$CP" ../assembly/Interchange.java reverse restated.smithy bound.smithy
+cmp bound/model.json bound.json
+cmp reverse/model.json bound.json
+java -cp "$CP" ../assembly/Interchange.java invalid invalid.smithy
+```
+
+Java accepted `valid.smithy` and generated `model.json`. The final command
+fails with one `TraitTarget` error at `invalid.smithy:12:18`
+for `example.selectors#key` on `example.selectors#Reply$name`. Rust reports
+the full `@key` span. Changing the operation edge from input to output
+removes the member from the selector result.
+
+Both orders of `bound.smithy` and `restated.smithy` produced `bound.json`.
+The resource and mixin supply the same target for `$id`; the explicit
+declaration contributes `@required`. Java serializes the merged applications
+as an `apply` on `Request$id`. Rust compares the expanded models.
+
+The [selector subset](https://smithy.io/2.0/spec/selectors.html) covers the
+generated prelude constraints, shape categories, all selector functions,
+forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
+paths including `(keys)`, `(values)` and `(length)`. Unknown functions
+yield no shapes as specified. Variables, scoped assertions, other attribute
+functions and unsupported relationship labels are errors. Java accepts
+unknown labels with a warning. Nesting is capped at 64 levels including
+the outer expression (Java: 100). Traversal uses visited sets, not recursion
+over the model. The prelude catalog excludes documentation and synthetic
+traits, so they are unavailable on prelude shapes.
