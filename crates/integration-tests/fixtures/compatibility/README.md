@@ -1,5 +1,8 @@
 # Mixed Smithy 2.0 and 2.1 service
 
+See the [grammar coverage matrix](grammar.md) for positive examples,
+near misses and limits.
+
 Run `bash ../assembly/check.sh` here. [Pinned Java](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
 assembles `api.smithy`, `types.smithy` and `../protocol-index/indexed.smithy`
 in both orders. `model.json` is its unmodified JSON AST. The service uses
