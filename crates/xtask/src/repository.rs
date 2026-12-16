@@ -47,7 +47,7 @@ pub(super) fn collect_functions(
     let root = git(&["rev-parse", "--show-toplevel"])?;
     std::env::set_current_dir(root.strip_suffix('\n').unwrap_or(&root))?;
     let ancestor = base
-        .map(|rev| git(&["merge-base", "HEAD", rev]))
+        .map(|rev| git(&["merge-base", "HEAD", &resolve_commit(rev)?]))
         .transpose()?;
     let tracked = git_bytes(&["ls-files", "-z", "--", "*.rs"])?;
     let untracked = git_bytes(&[
