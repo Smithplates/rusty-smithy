@@ -8,7 +8,7 @@ use syn::{
 #[derive(Debug)]
 pub(super) struct Function {
     pub(super) name: String,
-    pub(super) start: usize,
+    pub(super) start: proc_macro2::LineColumn,
     pub(super) code: String,
     pub(super) module: String,
     pub(super) is_test: bool,
@@ -56,7 +56,7 @@ impl Extractor<'_> {
             span.source_text()
                 .map(|code| Function {
                     name: name.to_string(),
-                    start: span.start().line,
+                    start: span.start(),
                     code,
                     module: self.modules.join("::"),
                     is_test: self.is_test,
@@ -213,7 +213,7 @@ mod tests {
         let code = "#[test]\r\nfn café() {\r\n    // λ\r\n}";
         let found = extract_functions(&format!("\n/* 🦀 */ {code} fn next() {{}}")).unwrap();
         assert_eq!(found[0].code, code);
-        assert_eq!(found[0].start, 2);
+        assert_eq!(found[0].start.line, 2);
     }
 
     #[test]

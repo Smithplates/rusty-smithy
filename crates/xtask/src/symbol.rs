@@ -11,6 +11,7 @@ use crate::extract::Function;
 pub(super) struct Entry {
     path: String,
     line: usize,
+    column: usize,
     module: String,
     symbol: String,
     #[serde(skip)]
@@ -35,7 +36,8 @@ impl Entry {
         };
         Self {
             path: path.to_owned(),
-            line: function.start,
+            line: function.start.line,
+            column: function.start.column + 1,
             symbol,
             is_test: function.is_test
                 || path.starts_with("crates/integration-tests/")
@@ -44,6 +46,10 @@ impl Entry {
             code: function.code,
             changed,
         }
+    }
+
+    fn location(&self) -> String {
+        format!("{}:{}:{}", self.path, self.line, self.column)
     }
 
     pub(super) fn is_in_module(&self, module: &str) -> bool {
@@ -57,7 +63,7 @@ impl Entry {
 
 impl fmt::Display for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{} {}", self.path, self.line, self.symbol)
+        write!(f, "{} {}", self.location(), self.symbol)
     }
 }
 
@@ -82,6 +88,9 @@ fn file_module(path: &str) -> String {
 }
 
 pub(super) fn resolve_symbol(entries: &[Entry], name: &str) -> Result<usize> {
+    if let Some(index) = entries.iter().position(|entry| entry.location() == name) {
+        return Ok(index);
+    }
     let name = name.replace('-', "_");
     let suffix = format!("::{name}");
     let exact = entries.iter().any(|entry| entry.symbol == name);
@@ -127,6 +136,22 @@ mod tests {
             assert!(entry.is_in_module(module), "{path}");
             assert!(!entry.is_in_module(&format!("{module}::nest")));
             assert_eq!(entry.is_test, test, "{path}");
+        }
+    }
+
+    #[test]
+    fn selects_same_line_methods_by_location() {
+        let entries: Vec<_> =
+            extract_functions("impl A { fn get() {} } impl Foo for A { fn get() {} }")
+                .unwrap()
+                .into_iter()
+                .map(|f| Entry::new("crates/my-lib/src/lib.rs", f, true))
+                .collect();
+        let error = resolve_symbol(&entries, "my_lib::A::get").unwrap_err();
+        for (index, column) in [10, 41].into_iter().enumerate() {
+            let location = format!("crates/my-lib/src/lib.rs:1:{column}");
+            assert!(error.to_string().contains(&location));
+            assert_eq!(resolve_symbol(&entries, &location).unwrap(), index);
         }
     }
 

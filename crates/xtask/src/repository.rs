@@ -44,27 +44,12 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
     let new_files: BTreeSet<_> = fields(&untracked).collect();
     let mut paths = new_files.clone();
     paths.extend(fields(&tracked));
-    let diff = ancestor
-        .as_ref()
-        .map(|rev| {
-            git_bytes(&[
-                "diff",
-                "--name-status",
-                "-z",
-                "--no-renames",
-                rev.trim(),
-                "--",
-                "*.rs",
-            ])
-        })
+    // Git status can hide worktree edits normalized by clean filters or EOL rules.
+    let historical = ancestor
+        .as_deref()
+        .map(|rev| rust_blobs(rev.trim()))
         .transpose()?
         .unwrap_or_default();
-    let mut statuses = BTreeMap::new();
-    let mut records = fields(&diff);
-    while let Some(status) = records.next() {
-        let path = records.next().context("missing Git diff path")?;
-        let _ = statuses.insert(path, status);
-    }
     let mut entries = Vec::new();
     for raw in paths {
         let Ok(path) = str::from_utf8(raw) else {
@@ -79,24 +64,47 @@ pub(super) fn collect_functions(base: Option<&str>) -> Result<Vec<Entry>> {
         let source = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
         let functions =
             extract_functions(&source).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
-        let status = statuses.get(raw).copied();
-        let is_new = new_files.contains(raw);
-        let should_compare = base.is_none() || is_new || status.is_some();
-        let mut previous = if let Some(rev) = &ancestor
-            && !is_new
-            && status == Some(b"M")
+        let blob = if !new_files.contains(raw)
+            && let Some(oid) = historical.get(raw)
         {
-            let blob = git_bytes(&["cat-file", "blob", &format!("{}:{path}", rev.trim())])?;
-            source_counts(&blob)
+            git_bytes(&["cat-file", "blob", oid])?
         } else {
+            Vec::new()
+        };
+        let identical = blob == source.as_bytes();
+        let mut previous = if identical || blob.is_empty() {
             BTreeMap::new()
+        } else {
+            source_counts(&blob)
         };
         for function in functions {
-            let changed = should_compare && !take_match(&mut previous, &function.code);
+            let changed = !identical && !take_match(&mut previous, &function.code);
             entries.push(Entry::new(path, function, changed));
         }
     }
     Ok(entries)
+}
+
+fn rust_blobs(rev: &str) -> Result<BTreeMap<Vec<u8>, String>> {
+    let tree = git_bytes(&["ls-tree", "-r", "-z", rev])?;
+    regular_rust_blobs(&tree)
+}
+
+fn regular_rust_blobs(tree: &[u8]) -> Result<BTreeMap<Vec<u8>, String>> {
+    let mut blobs = BTreeMap::new();
+    for record in fields(tree) {
+        let mut parts = record.splitn(2, |&byte| byte == b'\t');
+        let header = parts.next().context("missing Git tree header")?;
+        let path = parts.next().context("missing Git tree path")?;
+        if path.ends_with(b".rs")
+            && let Some(oid) = header
+                .strip_prefix(b"100644 blob ")
+                .or_else(|| header.strip_prefix(b"100755 blob "))
+        {
+            drop(blobs.insert(path.to_vec(), str::from_utf8(oid)?.to_owned()));
+        }
+    }
+    Ok(blobs)
 }
 
 fn is_regular_file(root: &Path, path: &Path) -> std::io::Result<bool> {
@@ -186,6 +194,24 @@ mod tests {
     }
 
     #[test]
+    fn selects_only_regular_rust_blobs() {
+        let tree = b"100644 blob aaa\ta\tb.rs\0\
+                     100755 blob bbb\t\xff.rs\0\
+                     120000 blob ccc\tlink.rs\0\
+                     160000 commit ddd\tsub.rs\0\
+                     100644 blob eee\tother.txt\0";
+        let blobs = super::regular_rust_blobs(tree).unwrap();
+        assert_eq!(
+            blobs,
+            [
+                (b"a\tb.rs".to_vec(), "aaa".to_owned()),
+                (b"\xff.rs".to_vec(), "bbb".to_owned())
+            ]
+            .into()
+        );
+    }
+
+    #[test]
     fn separates_paths_before_decoding() {
         let paths =
             fields(b"bad-\xff.rs\0ok\nname.rs\0").filter_map(|path| str::from_utf8(path).ok());
@@ -195,6 +221,7 @@ mod tests {
     #[test]
     fn matches_each_historical_function_once_per_file() {
         for (before, after, changed) in [
+            ("fn a() {\n}", "fn a() {\r\n}", vec!["a"]),
             ("#[cfg(test)]\nfn a() {}", "fn a() {}", vec!["a"]),
             (
                 "fn a() {}\n// gap\nfn b() {}",

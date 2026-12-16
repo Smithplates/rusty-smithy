@@ -34,7 +34,8 @@ cargo xtask semantic-search duplicate --base origin/main --threshold 0.75 --form
 or method. `duplicate` scans all functions by default; `--base` restricts
 sources to changed functions and `--symbol` selects one source. Combine them
 to check a symbol only if it changed. Use a unique bare name, `Type::method`,
-or the qualified symbol printed in a result.
+or the qualified symbol printed in a result. If names collide, pass the
+printed `path:line:column` to `--symbol` instead.
 
 All three commands accept:
 
@@ -42,12 +43,14 @@ All three commands accept:
   and its descendants. Names follow `crates/<package>/src`, conventional
   Rust file paths and inline modules. Package hyphens become underscores.
   These are search labels; custom `#[path]` mappings are not resolved.
-- `--exclude-tests`: skip `#[test]`, simple `#[cfg(test)]` scopes, modules
-  named `tests` and `crates/integration-tests`. No full `cfg` evaluation.
+- `--exclude-tests`: skip modules named `tests`, `crates/integration-tests`
+  and functions under `#[test]` or simple `#[cfg(test)]` attributes in the
+  same file (file, inline module, trait, impl or function). No compound `cfg`
+  evaluation. `#[cfg(test)] mod support;` does not exclude `support.rs`.
 - `--threshold`: inclusive minimum cosine score from -1 to 1. Default: no cutoff.
 - `--limit`: neighbors per query before mirrored pairs are removed (default 5).
 - `--format text|json`: JSON returns `candidate`, `score` and, for pairs,
-  `source`. Locations include file, first line including attributes, module
+  `source`. Locations include file, one-based start line and column including attributes, module
   and qualified symbol.
 
 The base is the merge base of `HEAD` and the supplied revision. Scans include staged,
