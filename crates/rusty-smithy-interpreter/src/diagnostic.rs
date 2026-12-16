@@ -78,6 +78,8 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
+    /// A service or resource directly targets a private shape in another namespace.
+    PrivateTarget(String),
     /// Invalid service or resource relationship.
     InvalidRelationship {
         /// Property keyword.
@@ -211,6 +213,9 @@ impl fmt::Display for DiagnosticKind {
             Self::ResourceCycle(id) => write!(f, "resource containment cycle through {id}"),
             Self::MultipleBindings(id) => write!(f, "multiple bindings for {id}"),
             Self::InvalidResourceField(name) => write!(f, "invalid resource field {name}"),
+            Self::PrivateTarget(id) => {
+                write!(f, "cannot target private shape {id} across namespaces")
+            }
             Self::InvalidMemberTarget(id) => write!(
                 f,
                 "service, resource, operation or dedicated input/output {id} cannot be a member target"

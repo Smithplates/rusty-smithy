@@ -28,6 +28,10 @@ impl<'a> ShapeId<'a> {
         Self { root, member }
     }
 
+    pub(super) fn namespace(&self) -> Option<&'a str> {
+        self.root.split_once('#').map(|(namespace, _)| namespace)
+    }
+
     pub(super) fn resolve<'s>(
         &self,
         scope: Scope<'s>,

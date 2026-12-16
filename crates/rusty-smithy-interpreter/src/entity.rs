@@ -26,7 +26,7 @@ pub struct ResolvedService {
 }
 
 impl ResolvedService {
-    // Apply parents in declaration order, then the consumer's own properties.
+    // Apply parents in declaration order. The consumer's version is handled separately.
     pub(super) fn overlay(&mut self, later: &Self) {
         if later
             .version
@@ -231,7 +231,7 @@ impl Model {
                     continue;
                 }
                 for (role, target) in relationships {
-                    if let Err(kind) = self.check_relationship(role, target) {
+                    if let Err(kind) = self.check_relationship(id, role, target) {
                         report(id, role, target, kind)?;
                     }
                 }
@@ -252,6 +252,7 @@ impl Model {
 
     fn check_relationship(
         &self,
+        owner: &str,
         property: &'static str,
         target: &str,
     ) -> Result<(), DiagnosticKind> {
@@ -261,6 +262,14 @@ impl Model {
         }
         if shape.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
+        }
+        if ShapeId::split(owner).namespace() != ShapeId::split(target).namespace()
+            && self
+                .traits
+                .get(target)
+                .is_some_and(|traits| traits.contains_key("smithy.api#private"))
+        {
+            return Err(DiagnosticKind::PrivateTarget(target.into()));
         }
         let valid = match property {
             "resources" => matches!(shape, Some(ResolvedShape::Resource(_))),
