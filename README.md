@@ -12,6 +12,7 @@ Use stable Rust with rustfmt and Clippy. From the workspace root:
 ```sh
 cargo fmt --all
 cargo fmt --all --check
+cargo xtask code-search duplicates --base origin/main --threshold 1 --ignore-matches ignore-matches.txt --fail-on-match
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --all-features --doc
@@ -81,8 +82,21 @@ count as changed. All functions in
 new, renamed or untracked files count as changed, as do those whose previous
 file was binary, non-UTF-8 or unparseable.
 
-A high score can also mean opposite behavior with
-similar syntax. Check contracts before reusing code. Scores never fail CI.
+CI checks new and changed functions, including tests, against every function
+in the tested revision. Existing pairs outside the diff do not block CI.
+PRs compare the base branch tip to the tested merge result. Pushes to `main`
+compare the previous tip to the new one. Tags check the tagged commit
+against its first parent.
+Near matches and embedding scores are advisory. Check contracts before reusing code.
+`duplicates --fail-on-match` prints results and exits with status 3 if any
+meet the selected threshold. Searches without this flag remain advisory.
+
+For an intentional exception, copy one fully qualified symbol from the output
+into [ignore-matches.txt](ignore-matches.txt), for example `xtask::extract::Extractor::record`.
+Use one name per line. `--ignore-matches FILE` excludes a function with
+that exact name from both sides before ranking. If a name matches multiple
+functions, the command reports the ambiguous name and fails. Blank lines,
+repeated names and stale entries have no effect. An unreadable file is an error.
 
 The first embedding search downloads Python dependencies and about 164 MB of pinned,
 checksum-verified [Jina model assets](https://huggingface.co/jinaai/jina-embeddings-v2-base-code/tree/516f4baf13dec4ddddda8631e019b5737c8bc250).

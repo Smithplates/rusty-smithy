@@ -19,11 +19,21 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
+      - name: Reject new exact structural duplicates
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag || "$BASE" =~ ^0+$ ]]; then
+            BASE=HEAD^
+          fi
+          cargo xtask code-search duplicates --delta "$BASE..HEAD" \
+            --threshold 1 --ignore-matches ignore-matches.txt --fail-on-match
       - name: Run Clippy
         run: cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Run tests
