@@ -3,6 +3,7 @@
 use std::fmt::Write;
 use std::fs;
 
+use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, SourceRange, assemble, assemble_with_diagnostics,
 };
@@ -23,17 +24,18 @@ pub(super) fn position(source: &str, offset: usize) -> String {
 fn matches_java_severity_and_location(case: &str, usable: bool) {
     let path = format!("fixtures/assembly/diagnostics/{case}");
     let source = fs::read_to_string(format!("{path}.smithy")).unwrap();
-    let document = parse_document(&source).unwrap();
+    let mut document = parse_document(&source).unwrap();
     let files = [(case, &document)];
     let report = assemble_with_diagnostics(&files);
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, report.diagnostics[0].primary.span);
     let expected_model = usable.then(|| {
-        let without_import = source.replace("use missing#String\n", "");
-        let document = parse_document(&without_import).unwrap();
+        document
+            .statements
+            .retain(|statement| !matches!(statement.kind, StatementKind::Use(_)));
         assemble(&[(case, &document)]).unwrap()
     });
     assert_eq!(report.model, expected_model);
-    let strict = assemble(&files).unwrap_err();
-    assert_eq!(strict.span, report.diagnostics[0].primary.span);
     let mut projection = String::new();
     for diagnostic in &report.diagnostics {
         let span = &diagnostic.primary.span;
