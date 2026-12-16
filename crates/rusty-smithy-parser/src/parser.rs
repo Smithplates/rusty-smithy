@@ -398,17 +398,23 @@ mod tests {
         assert_eq!(error.span, prefix.len()..input.len(), "{input}");
     }
 
-    #[test]
-    fn rejects_unsupported_version_without_lexing_the_next_token() {
-        let source = "$version: \"3\"\"unterminated";
+    #[test_case("$version: ", "\"3\"", "unsupported Smithy version"; "unsupported version")]
+    #[test_case("$x: true\n$", "x", "duplicate control key"; "duplicate control key")]
+    #[test_case("$x: { x: true ", r#""\u0078""#, "duplicate object key"; "duplicate object key")]
+    fn rejects_current_token_without_lexing_the_next_token(
+        prefix: &str,
+        token: &str,
+        message: &str,
+    ) {
+        let source = format!("{prefix}{token}\"unterminated");
         let mut parser = Parser {
-            source,
-            current: next_token(source, 0),
+            source: &source,
+            current: next_token(&source, 0),
             effective_version: Version::V2_0,
         };
         let error = parser.parse_controls(&mut Vec::new()).unwrap_err();
-        assert_eq!(error.message, "unsupported Smithy version");
-        assert_eq!(error.span, 10..13);
+        assert_eq!(error.message, message);
+        assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
         assert_eq!(parser.current.span, error.span);
     }
 

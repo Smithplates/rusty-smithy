@@ -9,7 +9,8 @@ impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after metadata")?;
-        let key = self.parse_key()?;
+        let key = self.decode_current_key()?;
+        let _ = self.advance();
         self.skip_space();
         let _ = self.expect(Kind::Equals, "expected = after metadata key")?;
         self.skip_space();
@@ -20,14 +21,15 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
+    fn decode_current_key(&self) -> Result<SpannedText, ParseError> {
         const EXPECTED_KEY: &str = "expected identifier or quoted key";
+        let span = self.current.span.clone();
         match self.current.kind {
-            Kind::Identifier => {
-                let span = self.advance();
-                Ok(self.name(span))
-            }
-            Kind::Quoted => self.parse_string(EXPECTED_KEY),
+            Kind::Identifier => Ok(self.name(span)),
+            Kind::Quoted => Ok(SpannedText {
+                value: self.decode_current_string(EXPECTED_KEY)?,
+                span,
+            }),
             _ => Err(self.error(EXPECTED_KEY)),
         }
     }
@@ -37,13 +39,14 @@ impl Parser<'_> {
         keys: &mut HashSet<String>,
         duplicate_message: &'static str,
     ) -> Result<SpannedText, ParseError> {
-        let key = self.parse_key()?;
+        let key = self.decode_current_key()?;
         if !keys.insert(key.value.clone()) {
             return Err(ParseError {
                 span: key.span,
                 message: duplicate_message,
             });
         }
+        let _ = self.advance();
         Ok(key)
     }
 
