@@ -4,6 +4,7 @@ metadata signature = #hex "c3 a9"
 namespace example.api
 
 use example.types#Label
+use example.types#Query
 use smithy.protocols#indexed
 
 @indexed
@@ -14,9 +15,9 @@ service Catalog {
 
 @readonly
 operation Search {
-    input := {
+    input := for Query {
         2. filters: {String: [Label]} = {}
-        1. query: Label
+        1. $query
     }
     output := {
         1. results: [Label] = []

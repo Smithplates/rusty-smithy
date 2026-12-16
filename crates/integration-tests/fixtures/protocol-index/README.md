@@ -19,8 +19,9 @@ crates/integration-tests/fixtures/protocol-index/check.sh
 The script fetches the pinned `smithy.protocols.indexed.smithy`, both trait
 providers and `IndexedTraitValidator`. It assembles each input separately
 with those definitions. `events.txt` records acceptance and all sorted
-events as `severity ID shape line:column message`. Pass `--regenerate` to
-refresh it.
+events as `severity ID shape line:column message`. `elided.json` is Java's
+native JSON AST for `elided.smithy` plus `indexed.smithy`. Pass
+`--regenerate` to refresh both.
 
 - Duplicate indexes break ties by member name. Gaps point at the next index.
 - An inherited missing index names the consumer but points at the mixin
@@ -30,3 +31,12 @@ refresh it.
   still has an index.
 - `service.smithy` reaches an unindexed union through a list. Java calls
   it "Structure" in the diagnostic and ignores `Unreachable`.
+- `elided.smithy` indexes a resource identifier shared with a mixin and
+  a resource property on inline I/O. Java writes the input index as an
+  `apply` on the consumer. Compare expanded models against explicit targets
+  and `@idx` applications. Until the 2.1 gate opens, Rust supplies shorthand
+  digits through the public AST and checks the syntax in parser preview tests.
+- `elided-mixin.smithy` rejects an index on a mixin's own elided member.
+  `elided-invalid.smithy` covers duplicate, missing and skipped indexes.
+  Rust orders errors by shape ID, highlights missing indexes at `$name`
+  and omits Java's `MemberShouldReferenceResource` advisories.

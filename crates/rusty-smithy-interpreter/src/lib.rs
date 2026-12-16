@@ -285,7 +285,7 @@ type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
 struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
-    inherited: BTreeMap<&'a str, (&'a str, &'a SpannedText)>,
+    inherited: BTreeMap<&'a str, (&'a str, &'a rusty_smithy_ast::Member)>,
 }
 
 fn index_declarations<'a, E>(
@@ -393,12 +393,18 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     resolver.model.inherit_shape_traits(&order, &mixins);
     applications.check_definitions(&resolver.model, emit)?;
     let mut invalid_io = std::collections::BTreeSet::new();
-    resolve_shapes(files, bindings, &mut resolver, &mut entities, &mut |diagnostic| {
-        if let DiagnosticKind::InvalidOperationTarget { target, .. } = &diagnostic.kind {
-            let _ = invalid_io.insert(target.clone());
-        }
-        emit(diagnostic)
-    })?;
+    resolve_shapes(
+        files,
+        bindings,
+        &mut resolver,
+        &mut entities,
+        &mut |diagnostic| {
+            if let DiagnosticKind::InvalidOperationTarget { target, .. } = &diagnostic.kind {
+                let _ = invalid_io.insert(target.clone());
+            }
+            emit(diagnostic)
+        },
+    )?;
     let mut model = resolver.model;
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
     model.check_enums(&resolver.ordered, &origins, emit)?;

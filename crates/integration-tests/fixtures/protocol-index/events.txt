@@ -1,5 +1,14 @@
 duplicate.smithy rejected
   ERROR IndexedTrait example#Value$text 7:5 Duplicate idx value "1"
+elided-invalid.smithy rejected
+  WARNING MemberShouldReferenceResource example#Duplicate$id 14:8 This member appears to reference the following resources without being included in a `@references` trait: [`example#Item`]
+  ERROR IndexedTrait example#Duplicate$name 15:5 Duplicate idx value "1"
+  ERROR IndexedTrait example#Missing$id 20:5 Shape `example#Missing` contains an idx trait, but its member `example#Missing$id` is missing an idx trait
+  WARNING MemberShouldReferenceResource example#Missing$id 20:5 This member appears to reference the following resources without being included in a `@references` trait: [`example#Item`]
+  ERROR IndexedTrait example#Gap$name 24:5 idx must start at 1 and increase with no gaps, but no members were found for idx 1
+elided-mixin.smithy rejected
+  ERROR TraitTarget example#More$name 11:5 Trait `smithy.protocols#idx` cannot be applied to `example#More$name`. This trait may only be applied to shapes that match the following selector: :is(structure, union) :not([trait|mixin]) > member
+elided.smithy accepted
 events.smithy accepted
 gap.smithy rejected
   ERROR IndexedTrait example#Record$first 5:5 idx must start at 1 and increase with no gaps, but no members were found for idx 1

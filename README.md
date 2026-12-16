@@ -36,6 +36,12 @@ documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
 statements; the final line break is optional.
 
+Load the [protocol model](crates/integration-tests/fixtures/protocol-index)
+as a separate document for `smithy.protocols#idx` and `#indexed`.
+Indexes belong on consuming members, including `$name`, never on mixins.
+Assembly checks effective indexes for gaps, duplicates and the 1–65535 range.
+Index shorthand remains behind the 2.1 gate.
+
 The [inline collection preview](crates/integration-tests/fixtures/inline)
 exercises `[T]` and `{K: V}` through three levels behind the 2.1 gate.
 Avoid `_Synthetic` names: assembly reserves generated IDs in the declaring

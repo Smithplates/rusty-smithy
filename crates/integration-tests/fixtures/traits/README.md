@@ -68,6 +68,10 @@ With the same probe header, `@mixin structure Fields { @required label: String }
 produce a missing `label` error. Moving `@trait` to `Fields` gives the same
 result. `@note(label: "hi")` passes.
 
+With `@required $label` on `note`, Java also rejects the missing value
+when `label: String` comes from a `Fields` mixin or an identifier on
+`resource R` bound by `for R`. Both report `TraitValue` on `Api`.
+
 For `@trait string note`, `@note(1) @mixin service Base {}` and
 `service Api with [Base] { version: "1" }`, Java reports the same invalid
 value at the same position on both services. Rust reports the application

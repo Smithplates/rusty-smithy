@@ -12,6 +12,8 @@ use test_case::test_case;
 
 const IDX: &str = include_str!("../../fixtures/indexes/idx.smithy");
 const PROTOCOL: &str = include_str!("../../fixtures/protocol-index/indexed.smithy");
+const ELIDED: &str = include_str!("../../fixtures/protocol-index/elided.smithy");
+const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.json");
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
@@ -89,6 +91,85 @@ fn matches_java_and_explicit_trait() {
     );
 }
 
+#[test_case("for Item"; "identifier and output property")]
+#[test_case("with [Keys]"; "index on consuming member only")]
+#[test_case("for Item with [Keys]"; "matching resource and mixin")]
+fn indexed_elisions_match_explicit_targets_and_java(binding: &str) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let source = ELIDED.replace("for Item with [Keys]", binding);
+    let shorthand = indexed(&source, "1");
+    let explicit = parse_document(
+        &source
+            .replace("\"2.1\"", "\"2.0\"")
+            .replace("1. $id", "@idx(1) id: String")
+            .replace("$title", "title: String"),
+    )
+    .unwrap();
+    let model = assemble(&[("api", &shorthand), ("protocol", &protocol)]).unwrap();
+    assert_eq!(
+        model,
+        assemble(&[("protocol", &protocol), ("explicit", &explicit)]).unwrap()
+    );
+    assert_eq!(
+        model,
+        rusty_smithy_serialization::from_json_ast(ELIDED_JSON).unwrap()
+    );
+    assert_eq!(
+        model.traits["example#ReadInput$id"]["smithy.protocols#idx"],
+        MetadataValue::Number("1".into())
+    );
+    assert!(!model.traits.contains_key("example#Keys$id"));
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&to_json_ast(&model).unwrap()).unwrap(),
+        model
+    );
+}
+
+#[test_case("2", &DiagnosticKind::IndexGap("example#ReadInput$id".into(), 1, 1); "gap on consumed mixin member")]
+#[test_case("65536", &DiagnosticKind::IndexRange("example#ReadInput$id".into()); "out of range on consumed mixin member")]
+fn invalid_elided_shorthand_points_to_digits(digits: &str, expected: &DiagnosticKind) {
+    let source = ELIDED.replace("1. $id", &format!("{digits}. $id"));
+    let doc = indexed(&source, digits);
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("api", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(report.model.is_none());
+    assert_eq!(&error.kind, expected);
+    assert_eq!(error.primary.source, "api");
+    assert_eq!(&source[error.primary.span.clone()], digits);
+}
+
+#[test_case("structure Record for Item {$id @smithy.protocols#idx(1) other: String}", "record"; "local resource elision")]
+#[test_case("structure Record with [Keys] {$id @smithy.protocols#idx(1) other: String}", "record"; "local mixin elision")]
+#[test_case("structure Record with [Keys] {@smithy.protocols#idx(1) other: String}", "keys"; "inherited resource elision")]
+fn missing_index_marks_elision(body: &str, file: &str) {
+    let header = "$version: \"2.0\"\nnamespace example\n";
+    let source = format!("{header}{body}");
+    let base = format!(
+        "{header}resource Item {{identifiers: {{id: String}}}}\n@mixin structure Keys for Item {{$id}}"
+    );
+    let record = parse_document(&source).unwrap();
+    let keys = parse_document(&base).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[
+        ("record", &record),
+        ("keys", &keys),
+        ("protocol", &protocol),
+    ]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::MissingIndex("example#Record$id".into())
+    );
+    assert_eq!(error.primary.source, file);
+    let input = if file == "record" { source } else { base };
+    assert_eq!(&input[error.primary.span.clone()], "$id");
+}
+
 #[test_case("", "1"; "shorthand alone")]
 #[test_case("@smithy.protocols#idx(1)", "1"; "equal absolute application")]
 #[test_case("@idx(1)", "1"; "equal imported application")]
@@ -144,6 +225,13 @@ fn checks_shorthand_wire_range_after_lowering(digits: &str) {
 #[test_case(include_str!("../../fixtures/protocol-index/success.smithy"), &[]; "out of order")]
 #[test_case(include_str!("../../fixtures/protocol-index/service.smithy"), &[DiagnosticKind::MissingIndex("example#Value$text".into())]; "service through list")]
 #[test_case(include_str!("../../fixtures/protocol-index/events.smithy"), &[]; "indexed event stream service")]
+#[test_case(ELIDED, &[]; "indexed resource with consumed mixin")]
+#[test_case(include_str!("../../fixtures/protocol-index/elided-mixin.smithy"), &[DiagnosticKind::IndexTarget("example#More$name".into())]; "index on elided mixin declaration")]
+#[test_case(include_str!("../../fixtures/protocol-index/elided-invalid.smithy"), &[
+    DiagnosticKind::DuplicateIndex("example#Duplicate$name".into(), 1),
+    DiagnosticKind::IndexGap("example#Gap$name".into(), 1, 1),
+    DiagnosticKind::MissingIndex("example#Missing$id".into())
+]; "duplicate gap and missing on elisions")]
 fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) {
     // The public parser still gates 2.1. Use equivalent explicit applications.
     let explicit = source

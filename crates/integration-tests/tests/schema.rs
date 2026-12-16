@@ -24,6 +24,8 @@ fn validates_length_after_concatenating_applications() {
 
 #[test_case("@mixin structure Fields { @required label: String }\n@trait structure note with [Fields] {}"; "inherited member")]
 #[test_case("@trait @mixin structure Fields { @required label: String }\nstructure note with [Fields] {}"; "inherited trait marker")]
+#[test_case("@mixin structure Fields { label: String }\n@trait structure note with [Fields] { @required $label }"; "required on elided mixin member")]
+#[test_case("resource R { identifiers: { label: String } }\n@trait structure note for R { @required $label }"; "required on elided resource identifier")]
 fn checks_expanded_trait_on_service(definition: &str) {
     let source = format!("{HEADER}{definition}\n@note service Api {{ version: \"1\" }}");
     let doc = parse_document(&source).unwrap();

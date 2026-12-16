@@ -367,6 +367,11 @@ fn reloads_mixed_version_java_projection_without_rewriting_headers() {
         ["filters", "query"]
     );
     let map = &model.shapes[&input.members()[0].target];
+    assert_eq!(input.members()[1].target, "example.types#Label");
+    assert_eq!(
+        model.traits["example.api#SearchInput$query"]["smithy.protocols#idx"],
+        rusty_smithy_interpreter::MetadataValue::Number("1".into())
+    );
     assert_eq!(
         map.members()[1].target,
         model.shapes["example.api#SearchOutput"].members()[0].target

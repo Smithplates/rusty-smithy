@@ -235,6 +235,18 @@ impl Diagnostic {
     }
 }
 
+fn write_conflicts(
+    f: &mut fmt::Formatter<'_>,
+    target: &str,
+    pairs: &[(String, String)],
+) -> fmt::Result {
+    write!(f, "conflicting traits on {target}")?;
+    for (left, right) in pairs {
+        write!(f, "; {left} conflicts with {right}")?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -269,10 +281,7 @@ impl fmt::Display for DiagnosticKind {
             Self::ResourceCycle(id) => write!(f, "resource containment cycle through {id}"),
             Self::MultipleBindings(id) => write!(f, "multiple bindings for {id}"),
             Self::InvalidResourceField(name) => write!(f, "invalid resource field {name}"),
-            Self::PrivateResource(id) => write!(
-                f,
-                "cannot bind private resource {id} from another namespace"
-            ),
+            Self::PrivateResource(id) => write!(f, "cannot bind private resource {id}"),
             Self::MissingElision(name) => write!(f, "no target for elided member ${name}"),
             Self::NestedElision => f.write_str("cannot elide an inline collection element"),
             Self::ConflictingElision {
@@ -322,21 +331,13 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::IndexTarget(id) => write!(f, "idx cannot target {id}"),
             Self::IndexedTarget(id) => write!(f, "indexed cannot target {id}"),
-            Self::IndexRange(id) => {
-                write!(f, "idx on {id} must be an integer from 1 through 65535")
-            }
+            Self::IndexRange(id) => write!(f, "idx on {id} must be an integer in 1..=65535"),
             Self::MissingIndex(id) => write!(f, "missing idx on {id}"),
             Self::DuplicateIndex(id, value) => write!(f, "duplicate idx {value} on {id}"),
             Self::IndexGap(id, first, last) => {
                 write!(f, "missing indexes {first} through {last} before {id}")
             }
-            Self::ConflictingTraits { target, pairs } => {
-                write!(f, "conflicting traits on {target}")?;
-                for (left, right) in pairs {
-                    write!(f, "; {left} conflicts with {right}")?;
-                }
-                Ok(())
-            }
+            Self::ConflictingTraits { target, pairs } => write_conflicts(f, target, pairs),
             Self::TraitConflict { target, trait_id } => {
                 write!(f, "conflicting trait {trait_id} on {target}")
             }

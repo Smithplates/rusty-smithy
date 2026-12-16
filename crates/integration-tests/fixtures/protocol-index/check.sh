@@ -11,7 +11,7 @@ for name in IdxTrait IndexedTrait IndexedTraitValidator; do
 done
 curl -fsSL "$base/resources/META-INF/smithy/smithy.protocols.indexed.smithy" -o "$work/indexed.smithy"
 diff -u indexed.smithy "$work/indexed.smithy"
-javac -encoding UTF-8 -d "$work" "$work"/*.java Events.java
+javac -encoding UTF-8 -d "$work" "$work"/*.java Events.java ../assembly/Interchange.java
 services=$work/META-INF/services
 mkdir -p "$services"
 printf '%s\n' 'software.amazon.smithy.protocol.traits.IdxTrait$Provider' \
@@ -22,7 +22,10 @@ echo software.amazon.smithy.protocol.traits.IndexedTraitValidator \
 LC_ALL=C
 GLOBIGNORE=indexed.smithy
 java -Djava.io.tmpdir="$work" Events "$work/indexed.smithy" *.smithy > "$work/events.txt"
+java -Djava.io.tmpdir="$work" Interchange "$work/elided" indexed.smithy elided.smithy
 if [[ ${1:-} == --regenerate ]]; then
   cp "$work/events.txt" events.txt
+  cp "$work/elided/model.json" elided.json
 fi
 diff -u events.txt "$work/events.txt"
+diff -u elided.json "$work/elided/model.json"

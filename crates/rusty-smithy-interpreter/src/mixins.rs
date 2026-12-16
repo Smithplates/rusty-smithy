@@ -78,7 +78,7 @@ pub(super) fn index<'a, E>(
                         .kind
                         .members()
                         .iter()
-                        .map(|m| (m.name.value.as_str(), (base.source, &m.name))),
+                        .map(|m| (m.name.value.as_str(), (base.source, m))),
                 );
             }
         }

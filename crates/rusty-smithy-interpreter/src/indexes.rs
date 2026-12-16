@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use rusty_smithy_ast::Target;
+
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedMember,
     ResolvedShape, SimpleType, SourceRange,
@@ -35,15 +37,21 @@ impl Model {
                 let (root, name) = id.split_once('$').unwrap_or((id, ""));
                 let declaration = &declarations[root];
                 let shape = declaration.shape;
-                let (source, text) = shape
+                let member = shape
                     .kind
                     .members()
                     .iter()
                     .find(|m| m.name.value == name)
-                    .map(|m| (declaration.source, &m.name))
-                    .or_else(|| declaration.inherited.get(name).copied())
-                    .unwrap_or((declaration.source, &shape.name));
-                SourceRange::new(source, &text.span)
+                    .map(|m| (declaration.source, m))
+                    .or_else(|| declaration.inherited.get(name).copied());
+                let Some((source, member)) = member else {
+                    return SourceRange::new(declaration.source, &shape.name.span);
+                };
+                let span = match &member.target {
+                    Target::Elided(span) => span,
+                    _ => &member.name.span,
+                };
+                SourceRange::new(source, span)
             });
             emit(Diagnostic {
                 kind,

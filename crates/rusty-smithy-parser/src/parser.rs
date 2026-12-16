@@ -685,6 +685,17 @@ mod tests {
         assert_eq!(members[0].annotations.traits[0].id.value, "required");
     }
 
+    #[test_case("structure"; "indexed field")]
+    #[test_case("union"; "indexed alternative")]
+    fn separates_index_and_elision_spans(keyword: &str) {
+        let input = "{ 12. $id }";
+        let (kind, _) = preview(input).parse_member_shape(keyword).unwrap();
+        let member = &kind.members()[0];
+        assert_eq!(&input[member.span.clone()], "12. $id");
+        assert_eq!(&input[member.index.as_ref().unwrap().span.clone()], "12");
+        assert!(matches!(&member.target, Target::Elided(span) if &input[span.clone()] == "$id"));
+    }
+
     #[test_case("0. ", "0"; "zero")]
     #[test_case("01. ", "01"; "leading zero")]
     #[test_case("-1. ", "-1"; "negative")]
