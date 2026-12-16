@@ -13,7 +13,7 @@ mod diagnostic;
 mod metadata;
 pub mod prelude;
 mod shape_id;
-use shape_id::{Scope, ShapeId};
+use shape_id::resolve_relative_root;
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -173,15 +173,7 @@ fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Op
     if declarations.contains_key(id) {
         return Some(RootKind::Data);
     }
-    prelude::lookup(id)
-        .filter(|shape| shape.is_visible_from(namespace))
-        .map(|shape| {
-            if shape.is_trait {
-                RootKind::Trait
-            } else {
-                RootKind::Data
-            }
-        })
+    prelude::lookup(id).and_then(|shape| shape.root_kind_from(namespace))
 }
 
 fn collect_declarations<'a, E>(
@@ -194,7 +186,7 @@ fn collect_declarations<'a, E>(
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
-                Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
+                Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
                     let _ = entry.insert((source, shape));
                     continue;
                 }
@@ -340,31 +332,32 @@ fn resolve_imports<'a, E>(
         };
         let id = import.value.as_str();
         let name = id.split_once('#').map_or(id, |(_, name)| name);
-        if let Some(previous) = imports.get(name) {
-            emit(Diagnostic {
-                kind: DiagnosticKind::ConflictingImports(
-                    id.to_owned(),
-                    previous.target.value.clone(),
-                ),
-                primary: SourceRange::new(source, &import.span),
-                related: Some(SourceRange::new(source, &previous.target.span)),
-            })?;
-            continue;
-        }
-        let kind = lookup_root(id, namespace, declarations);
-        let _ = imports.insert(
-            name,
-            ImportBinding {
-                target: import,
-                kind,
-            },
-        );
-        if kind.is_none() {
-            emit(Diagnostic {
-                kind: DiagnosticKind::UnknownImport(id.to_owned()),
-                primary: SourceRange::new(source, &import.span),
-                related: None,
-            })?;
+        match imports.entry(name) {
+            Entry::Occupied(entry) => {
+                let previous = entry.get();
+                emit(Diagnostic {
+                    kind: DiagnosticKind::ConflictingImports(
+                        id.to_owned(),
+                        previous.target.value.clone(),
+                    ),
+                    primary: SourceRange::new(source, &import.span),
+                    related: Some(SourceRange::new(source, &previous.target.span)),
+                })?;
+            }
+            Entry::Vacant(entry) => {
+                let kind = lookup_root(id, namespace, declarations);
+                let _ = entry.insert(ImportBinding {
+                    target: import,
+                    kind,
+                });
+                if kind.is_none() {
+                    emit(Diagnostic {
+                        kind: DiagnosticKind::UnknownImport(id.to_owned()),
+                        primary: SourceRange::new(source, &import.span),
+                        related: None,
+                    })?;
+                }
+            }
         }
     }
     Ok(imports)
@@ -378,13 +371,24 @@ fn resolve_target<E>(
     target: &Target,
     emit: &mut Emit<'_, E>,
 ) -> Result<String, E> {
-    let (Target::Absolute(text) | Target::Relative(text)) = target;
-    let (id, import) =
-        ShapeId::split(&text.value).resolve(Scope::File { namespace, imports }, declarations);
-    let resolved = import.map_or_else(
-        || lookup_root(&id, namespace, declarations),
-        |binding| binding.kind,
-    );
+    let (text, id, classification, import) = match target {
+        Target::Absolute(text) => (
+            text,
+            text.value.clone(),
+            lookup_root(&text.value, namespace, declarations),
+            None,
+        ),
+        Target::Relative(text) => {
+            let (id, classification, import) =
+                resolve_relative_root(&text.value, namespace, imports, declarations);
+            (text, id, classification, import)
+        }
+    };
+    let resolved = if id.contains('$') {
+        None
+    } else {
+        classification
+    };
     let kind = match resolved {
         Some(RootKind::Data) => return Ok(id),
         Some(RootKind::Trait) => DiagnosticKind::TraitTarget(id.clone()),
@@ -393,12 +397,12 @@ fn resolve_target<E>(
     emit(Diagnostic {
         kind,
         primary: SourceRange::new(source, &text.span),
-        related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
+        related: import.map(|text| SourceRange::new(source, &text.span)),
     })?;
     Ok(id)
 }
 
-/// Whether an absolute root ID is reserved by the prelude, including private shapes.
+/// Whether an absolute root ID exactly matches a prelude shape, including private shapes.
 #[must_use]
 pub fn is_prelude_id(id: &str) -> bool {
     prelude::lookup(id).is_some()

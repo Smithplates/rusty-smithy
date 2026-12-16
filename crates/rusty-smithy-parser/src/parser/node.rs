@@ -47,14 +47,18 @@ impl Parser<'_> {
         Ok(key)
     }
 
-    pub(super) fn parse_string(
-        &mut self,
+    pub(super) fn decode_current_string(
+        &self,
         message: &'static str,
-    ) -> Result<SpannedText, ParseError> {
+    ) -> Result<String, ParseError> {
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error(message));
         }
-        let value = decode_string(self.text()).ok_or_else(|| self.error(message))?;
+        decode_string(self.text()).ok_or_else(|| self.error(message))
+    }
+
+    fn parse_string(&mut self, message: &'static str) -> Result<SpannedText, ParseError> {
+        let value = self.decode_current_string(message)?;
         Ok(SpannedText {
             value,
             span: self.advance(),
@@ -106,7 +110,14 @@ impl Parser<'_> {
     }
 
     fn is_tagged_string_prefix(&self) -> bool {
-        let tag = next_token(self.source, self.current.span.end);
+        let offset = self.current.span.end;
+        if !matches!(
+            self.source.as_bytes().get(offset),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
+        ) {
+            return false;
+        }
+        let tag = next_token(self.source, offset);
         tag.kind == Kind::Identifier
             && self.source[tag.span.end..]
                 .trim_start_matches([' ', '\t'])
@@ -252,6 +263,19 @@ fn identifier_kind(text: &str) -> NodeKind {
 #[cfg(test)]
 mod tests {
     use crate::parse_document;
+    use test_case::test_case;
+
+    #[test_case("b.T", "", ""; "dotted relative name at EOF")]
+    #[test_case("b.T", "\n", ""; "dotted relative name at newline")]
+    #[test_case("b#T$", "", ""; "missing member name at EOF")]
+    #[test_case("b#T$", "\n", ""; "missing member name at newline")]
+    #[test_case("T$x", "$", "y"; "second dollar")]
+    #[test_case("b#T$x", ".", "y"; "dotted member")]
+    fn rejects_malformed_metadata_shape_id(before: &str, token: &str, after: &str) {
+        let prefix = format!("$version: \"2.0\"\n// café\nmetadata ref = {before}");
+        let error = parse_document(&format!("{prefix}{token}{after}")).unwrap_err();
+        assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+    }
 
     #[test]
     fn rejects_malformed_metadata_at_the_first_bad_token() {
@@ -269,8 +293,6 @@ mod tests {
             ("metadata x=", r#""\q""#, ""),
             ("metadata x=\"\"", "\"hello\"", ""),
             ("metadata x=", "#", "hex \"01\""),
-            ("metadata x=foo.bar", "", ""),
-            ("metadata x=a#B$", "", ""),
             ("metadata x=[1", "", ""),
             ("metadata x={a:", "}", ""),
             ("metadata x={a:1 ", r#""\u0061""#, ":2}"),
