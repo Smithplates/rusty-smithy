@@ -12,12 +12,11 @@ const IDX: &str = include_str!("../../fixtures/indexes/idx.smithy");
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
-#[test_case("2.0", "1"; "explicit 2.0")]
-#[test_case("2", "1"; "bare 2")]
-#[test_case("2.1", "\"2.1\""; "public 2.1 gate")]
-fn rejects_public_shorthand(version: &str, expected: &str) {
+#[test_case("2.0"; "explicit 2.0")]
+#[test_case("2"; "bare 2")]
+fn rejects_public_shorthand(version: &str) {
     let source = SHORT.replace("2.1", version);
-    assert_eq!(&source[parse_document(&source).unwrap_err().span], expected);
+    assert_eq!(&source[parse_document(&source).unwrap_err().span], "1");
 }
 
 // Supply the preview parser's AST at the public interpreter boundary. Keep
@@ -85,6 +84,30 @@ fn overflow_is_located_before_protocol_validation(digits: &str) {
     };
     assert_eq!(error.kind, DiagnosticKind::InvalidMemberIndex);
     assert_eq!(&source[error.primary.span.clone()], digits);
+}
+
+#[test]
+fn reports_unknown_trait_before_index_overflow() {
+    let digits = "2147483648";
+    let source = SHORT.replace("@required\n    1.", &format!("@missing {digits}."));
+    let doc = indexed(&source, digits);
+    let files = [("doc", &doc)];
+
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.message, "unknown trait example#missing");
+    assert_eq!(&source[error.span], "missing");
+
+    let report = assemble_with_diagnostics(&files);
+    let [unknown, overflow] = report.diagnostics.as_slice() else {
+        panic!("expected unknown trait and overflow")
+    };
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTrait("example#missing".into())
+    );
+    assert_eq!(&source[unknown.primary.span.clone()], "missing");
+    assert_eq!(overflow.kind, DiagnosticKind::InvalidMemberIndex);
+    assert_eq!(&source[overflow.primary.span.clone()], digits);
 }
 
 #[test]

@@ -81,17 +81,9 @@ impl Applications {
                 emit,
             )?;
         }
-        let shorthand = match index {
-            Some(index) if !matches!(index.value.parse::<i32>(), Ok(1..)) => {
-                emit(Diagnostic {
-                    kind: Kind::InvalidMemberIndex,
-                    primary: SourceRange::new(source, &index.span),
-                    related: None,
-                })?;
-                None
-            }
-            _ => index.map(index_trait),
-        };
+        let shorthand = index
+            .filter(|index| matches!(index.value.parse::<i32>(), Ok(1..)))
+            .map(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
             let kind = if let Some((_, shape)) = declarations.get(&id) {
@@ -132,6 +124,13 @@ impl Applications {
                 }
             };
             insert(id, value, SourceRange::new(source, &annotation.span), emit)?;
+        }
+        if let (Some(index), None) = (index, shorthand) {
+            emit(Diagnostic {
+                kind: Kind::InvalidMemberIndex,
+                primary: SourceRange::new(source, &index.span),
+                related: None,
+            })?;
         }
         Ok(())
     }
