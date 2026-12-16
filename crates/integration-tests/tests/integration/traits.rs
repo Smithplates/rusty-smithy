@@ -210,6 +210,43 @@ fn permits_adjacent_shorthand_pairs_and_comments_before_colon() {
     assert_eq!(entries.len(), 2);
 }
 
+#[test_case("1e:", "1", "e"; "bare exponent marker as key")]
+#[test_case("1E2:", "1", "E2"; "unsigned exponent as key")]
+#[test_case("-1.5E2, // key\n:", "-1.5", "E2"; "trivia before key colon")]
+#[test_case("1E2next:", "1E2", "next"; "prefer viable exponent")]
+#[test_case("1e+2 next:", "1e+2", "next"; "signed exponent")]
+fn parses_exponents_at_shorthand_key_boundaries(pair: &str, number: &str, key: &str) {
+    let source = format!("{HEADER}@t(x:{pair}true) string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S");
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand");
+    };
+    let [(first, value), (second, flag)] = entries.as_slice() else {
+        panic!("expected two pairs");
+    };
+    assert_eq!(first.value, "x");
+    assert_eq!(value.kind, NodeKind::Number(number.into()));
+    assert_eq!(&source[value.span.clone()], number);
+    assert_eq!(second.value, key);
+    assert_eq!(&source[second.span.clone()], key);
+    assert_eq!(flag.kind, NodeKind::Boolean(true));
+}
+
+#[test_case("@t(x:", "1e", ")"; "incomplete shorthand exponent")]
+#[test_case("@t(x:", "1e+", ":true)"; "incomplete signed exponent")]
+#[test_case("@t(x:", "01E2", ":true)"; "leading zero")]
+#[test_case("@t(x:[", "1e", ":true])"; "nested array exponent")]
+#[test_case("@t({x:1E2", ":", "true})"; "explicit object requires separator")]
+fn rejects_malformed_numbers_and_non_shorthand_boundaries(before: &str, bad: &str, after: &str) {
+    let prefix = format!("{HEADER}{before}");
+    let error = parse_document(&format!("{prefix}{bad}{after} string S")).unwrap_err();
+    assert_eq!(error.span, prefix.len()..prefix.len() + bad.len());
+}
+
 #[test]
 fn counts_shorthand_toward_node_depth() {
     let prefix = format!("{HEADER}@t(x: {}", "[".repeat(63));
@@ -257,6 +294,21 @@ fn ignores_inline_and_separates_non_adjacent_groups() {
     assert_eq!(&source[old.clone()], "/// old");
     assert_eq!(&source[late.clone()], "/// late");
     assert_eq!(late_comment.span, *late);
+}
+
+#[test_case(",/// docs,\nstring S", "/// docs,", "docs,"; "comma before comment")]
+#[test_case("/// docs\n,string S", "/// docs", "docs"; "comma before shape")]
+#[test_case("/// first\r\n \t,/// ,second\r\n,string S", "/// first\r\n \t,/// ,second", "first\n,second"; "comma before continuation")]
+fn attaches_documentation_across_comma_whitespace(body: &str, raw: &str, expected: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(doc.dangling_documentation, NO_DOCUMENTATION);
+    let StatementKind::Shape(shape) = &doc.statements.last().unwrap().kind else {
+        panic!("expected S");
+    };
+    let docs = shape.annotations.documentation.as_ref().unwrap();
+    assert_eq!(docs.value, expected);
+    assert_eq!(&source[docs.span.clone()], raw);
 }
 
 #[test_case("\n"; "LF")]

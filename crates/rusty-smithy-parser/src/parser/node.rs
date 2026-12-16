@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{IdContext, Kind, ParseError, Parser, decode_string};
+use super::{IdContext, Kind, ParseError, Parser, decode_string, next_token};
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
@@ -137,6 +137,9 @@ impl Parser<'_> {
             self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace();
+            if closing == Kind::RightParen {
+                self.split_shorthand_exponent();
+            }
             let value = self.parse_node(depth)?;
             end = value.span.end;
             entries.push((key, value));
@@ -153,6 +156,28 @@ impl Parser<'_> {
             span: start..end,
             kind: NodeKind::Object(entries),
         })
+    }
+
+    fn split_shorthand_exponent(&mut self) {
+        if !matches!(self.current.kind, Kind::Number | Kind::Invalid) {
+            return;
+        }
+        let Some((mantissa, exponent)) = self.text().split_once(['e', 'E']) else {
+            return;
+        };
+        if !exponent.bytes().all(|byte| byte.is_ascii_digit()) || !crate::is_valid_number(mantissa)
+        {
+            return;
+        }
+        // A colon after an unsigned exponent suffix makes that suffix the next key.
+        let mut next = next_token(self.source, self.current.span.end);
+        while next.kind.is_whitespace() {
+            next = next_token(self.source, next.span.end);
+        }
+        if next.kind == Kind::Colon {
+            self.current.span.end = self.current.span.start + mantissa.len();
+            self.current.kind = Kind::Number;
+        }
     }
 
     fn parse_node_identifier(&mut self) -> Result<NodeKind, ParseError> {

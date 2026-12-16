@@ -111,8 +111,11 @@ See the [Java comparison](crates/integration-tests/fixtures/traits).
 Keep `apply` in statement order, including its unresolved member suffix
 and block form. `@t` and `@t()` both omit the value; their spans preserve
 the spelling. `@t(null)` supplies a null node. Shorthand uses the object
-parser and counts as one container. Until #25, assembly rejects attached
-documentation, explicit annotations and `apply` rather than losing them.
+parser and counts as one container. Shorthand pairs may touch; a colon
+after an adjacent `e`, `E`, or unsigned exponent suffix makes that
+suffix a key (`@t(x:1E2:true)`), which pinned Java rejects.
+Until #25, assembly rejects attached documentation, explicit annotations
+and `apply` rather than losing them.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers
