@@ -7,12 +7,11 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Annotations, Document, Member, Node, NodeKind, Shape, ShapeKind, SimpleType, SpannedText,
-    Statement, StatementKind, Target, Version,
+    Annotations, Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement,
+    StatementKind, Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
-use crate::literal::decode_string;
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,12 +47,18 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         source,
         current: next_token(source, 0, false),
         effective_version: Version::V2_0,
+        documentation: Vec::new(),
         dangling_documentation: Vec::new(),
+        adjacent_documentation: None,
         #[cfg(test)]
         preview_2_1: false,
     };
-    let mut statements = Vec::new();
-    parser.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
+    parser.skip_whitespace();
+    let mut statements = parser
+        .documentation
+        .drain(..)
+        .map(documentation_statement)
+        .collect();
     parser.parse_controls(&mut statements)?;
     while parser.text() == "metadata" {
         statements.push(parser.parse_metadata()?);
@@ -88,8 +93,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             }
             parser.parse_apply()?
         } else {
-            let annotations = parser
-                .parse_annotations(|comment| statements.push(documentation_statement(comment)))?;
+            let annotations = parser.parse_annotations()?;
             parser.parse_shape(has_namespace, annotations)?
         };
         statements.push(statement);
@@ -120,7 +124,9 @@ struct Parser<'a> {
     source: &'a str,
     current: Token,
     effective_version: Version,
+    documentation: Vec<SpannedText>,
     dangling_documentation: Vec<Range<usize>>,
+    adjacent_documentation: Option<usize>,
     #[cfg(test)]
     preview_2_1: bool,
 }
@@ -176,13 +182,13 @@ impl Parser<'_> {
         }
     }
 
-    fn skip_whitespace(&mut self, mut save_documentation: impl FnMut(SpannedText)) {
+    fn skip_whitespace(&mut self) {
         while self.current.kind.is_whitespace() {
             let is_documentation = self.current.kind == Kind::Documentation;
             let span = self.advance();
             if is_documentation {
                 self.record_documentation(&span);
-                save_documentation(self.name(span));
+                self.documentation.push(self.name(span));
             }
         }
     }
@@ -195,7 +201,8 @@ impl Parser<'_> {
         ) {
             return Err(self.error("expected a line break"));
         }
-        self.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
+        self.skip_whitespace();
+        statements.extend(self.documentation.drain(..).map(documentation_statement));
         Ok(())
     }
 
@@ -281,22 +288,18 @@ impl Parser<'_> {
     }
 
     fn parse_structure(&mut self) -> Result<(ShapeKind, usize), ParseError> {
-        let mut documentation = Vec::new();
-        let mut save_documentation = |comment| documentation.push(comment);
-        self.skip_whitespace(&mut save_documentation);
+        let documentation_start = self.documentation.len();
+        self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for structure")?;
         let mut members = Vec::new();
         let mut member_names = HashSet::new();
         loop {
-            self.skip_whitespace(&mut save_documentation);
+            self.skip_whitespace();
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
-            let annotations = self.parse_annotations(&mut save_documentation)?;
-            if self.current.kind == Kind::Number
-                && self.source[self.current.span.end..].starts_with('.')
-                && !self.supports_2_1_syntax()
-            {
+            let annotations = self.parse_annotations()?;
+            if !self.supports_2_1_syntax() && self.is_member_index_prefix() {
                 return Err(self.error("member indexes require Smithy 2.1"));
             }
             let name = self.expect(Kind::Identifier, "expected member name")?;
@@ -314,10 +317,19 @@ impl Parser<'_> {
         Ok((
             ShapeKind::Structure {
                 members,
-                documentation,
+                documentation: self.documentation.split_off(documentation_start),
             },
             end,
         ))
+    }
+
+    fn is_member_index_prefix(&self) -> bool {
+        self.current.kind == Kind::Number
+            && self.text().starts_with(|ch| matches!(ch, '1'..='9'))
+            && self.text().bytes().all(|byte| byte.is_ascii_digit())
+            && self.source[self.current.span.end..]
+                .strip_prefix('.')
+                .is_some_and(|tail| tail.starts_with([' ', '\t']))
     }
 
     fn parse_member(
@@ -357,61 +369,40 @@ impl Parser<'_> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.parse_key()?;
-            if !keys.insert(key.value.clone()) {
-                return Err(ParseError {
-                    span: key.span,
-                    message: "duplicate control key",
-                });
-            }
+            let key = self.parse_unique_key(&mut keys, "duplicate control key")?;
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
-            if key.value == "version" && self.current.kind == Kind::Invalid {
-                return Err(self.error("expected quoted version string"));
-            }
-            let value = self.parse_node(0, false)?;
-            let span = start..value.span.end;
-            let kind = match key.value.as_str() {
-                "version" => StatementKind::Version(self.apply_version(value)?),
-                "operationInputSuffix" | "operationOutputSuffix"
-                    if !matches!(value.kind, NodeKind::String(_)) =>
+            let kind = if key.value == "version" {
+                StatementKind::Version(self.parse_version()?)
+            } else {
+                let value = self.parse_node(0, false)?;
+                if matches!(
+                    key.value.as_str(),
+                    "operationInputSuffix" | "operationOutputSuffix"
+                ) && value.string_value().is_none()
                 {
                     return Err(ParseError {
                         span: value.span,
                         message: "expected string for operation suffix",
                     });
                 }
-                _ => StatementKind::Control { key, value },
+                StatementKind::Control { key, value }
             };
+            let span = start..self.current.span.start;
             statements.push(Statement { span, kind });
             self.finish_statement(statements)?;
         }
         Ok(())
     }
 
-    fn apply_version(&mut self, value: Node) -> Result<SpannedText, ParseError> {
-        let NodeKind::String(text) = value.kind else {
-            return Err(ParseError {
-                span: value.span,
-                message: "expected quoted version string",
-            });
-        };
-        self.effective_version = select_version(&text).map_err(|message| ParseError {
+    fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
+        let value = self.parse_string("expected quoted version string")?;
+        self.effective_version = select_version(&value.value).map_err(|message| ParseError {
             span: value.span.clone(),
             message,
         })?;
-        Ok(SpannedText {
-            value: text,
-            span: value.span,
-        })
-    }
-
-    fn quoted_text(&self) -> Option<String> {
-        if self.current.kind != Kind::Quoted {
-            return None;
-        }
-        decode_string(self.text())
+        Ok(value)
     }
 }
 

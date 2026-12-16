@@ -86,7 +86,24 @@ fn rejects_numeric_suffix_at_java_2_0_location() {
     assert_eq!(error.message, "expected string for operation suffix");
 }
 
-#[test_case("$operationInputSuffix: String", "String"; "bare shape id")]
+#[test]
+fn reads_bare_suffixes_without_changing_shape_id_nodes() {
+    let source = "$version: \"2.0\"\n$operationInputSuffix: String\n$operationOutputSuffix: Blob";
+    let doc = parse_document(source).unwrap();
+    assert_eq!(doc.operation_input_suffix(), "String");
+    assert_eq!(doc.operation_output_suffix(), "Blob");
+    let [_, input, output] = doc.statements.as_slice() else {
+        panic!("expected version and both suffix controls");
+    };
+    for (control, suffix) in [(input, "String"), (output, "Blob")] {
+        let StatementKind::Control { value, .. } = &control.kind else {
+            panic!("expected suffix control");
+        };
+        assert_eq!(value.kind, NodeKind::ShapeId(suffix.into()));
+        assert_eq!(&source[value.span.clone()], suffix);
+    }
+}
+
 #[test_case("$operationInputSuffix: [1]", "[1]"; "array")]
 #[test_case("$operationOutputSuffix: null", "null"; "null")]
 #[test_case("$operationOutputSuffix: false", "false"; "boolean")]
@@ -106,6 +123,15 @@ fn rejects_duplicate_decoded_key(body: &str, duplicate: &str) {
     assert_eq!(error.message, "duplicate control key");
     assert_eq!(error.span.start, source.rfind(duplicate).unwrap());
     assert_eq!(&source[error.span], duplicate);
+}
+
+#[test]
+fn rejects_duplicate_decoded_object_key_at_the_second_key() {
+    let prefix = "$x: { x: true ";
+    let duplicate = r#""\u0078""#;
+    let error = parse_document(&format!("{prefix}{duplicate}: 1 }}")).unwrap_err();
+    assert_eq!(error.message, "duplicate object key");
+    assert_eq!(error.span, prefix.len()..prefix.len() + duplicate.len());
 }
 
 #[test_case("metadata a = 1"; "after metadata")]
@@ -143,6 +169,22 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
 }
 
+#[test_case("#", "expected node value"; "bare hash")]
+#[test_case("# hex \"01\"", "expected node value"; "separated tag identifier")]
+#[test_case("#1 \"01\"", "expected node value"; "adjacent number")]
+#[test_case("#hex", "expected node value"; "missing opening quote")]
+#[test_case("#hex true", "expected node value"; "unquoted payload")]
+#[test_case("#hex\n\"01\"", "expected node value"; "newline before opening quote")]
+#[test_case("#hex\"01\"", "tagged string literals require Smithy 2.1"; "adjacent opening quote")]
+#[test_case("#hex \"01\"", "tagged string literals require Smithy 2.1"; "space before opening quote")]
+#[test_case("#hex\t\"", "tagged string literals require Smithy 2.1"; "tab before unterminated quote")]
+fn distinguishes_tagged_string_prefixes(value: &str, message: &str) {
+    let prefix = "$version: \"2.0\"\nmetadata a = ";
+    let error = parse_document(&format!("{prefix}{value}")).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(error.span, prefix.len()..prefix.len() + 1);
+}
+
 #[test_case("2.1"; "gated minor")]
 #[test_case("3"; "unsupported major")]
 fn rejects_unsupported_versions_after_other_controls(version: &str) {
@@ -152,7 +194,48 @@ fn rejects_unsupported_versions_after_other_controls(version: &str) {
     assert_eq!(&source[error.span], format!("\"{version}\""));
 }
 
-#[test_case("1. name: String", "member indexes require Smithy 2.1"; "member index")]
+#[test_case("["; "unterminated array")]
+#[test_case(r#""2\q""#; "invalid escape")]
+fn rejects_invalid_version_string_at_the_value(value: &str) {
+    let prefix = "$version: ";
+    let error = parse_document(&format!("{prefix}{value}")).unwrap_err();
+    assert_eq!(
+        (error.message, error.span),
+        (
+            "expected quoted version string",
+            prefix.len()..prefix.len() + value.len()
+        )
+    );
+}
+
+#[test_case("1. name: String", "1", "member indexes require Smithy 2.1"; "space after dot")]
+#[test_case("42.\tname: String", "42", "member indexes require Smithy 2.1"; "tab after dot")]
+#[test_case("-1. name: String", "-1", "expected member name"; "negative index")]
+#[test_case("0. name: String", "0", "expected member name"; "zero index")]
+#[test_case("01. name: String", "01", "expected member name"; "leading zero")]
+#[test_case("1.name: String", "1", "expected member name"; "missing space after dot")]
+#[test_case("1.\nname: String", "1", "expected member name"; "newline after dot")]
+#[test_case("1.5. name: String", "1.5", "expected member name"; "fractional index")]
+#[test_case("1e+2. name: String", "1e+2", "expected member name"; "exponent index")]
+fn distinguishes_member_index_prefixes(member: &str, token: &str, message: &str) {
+    let prefix = "$version: \"2.0\"\nnamespace demo\nstructure S { ";
+    let source = format!("{prefix}{member} }}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+    assert_eq!(&source[error.span], token);
+}
+
+#[test_case("$", r#""\q""#, ": 1"; "invalid escape in control key")]
+#[test_case("metadata ", "\"\"\"\nkey\"\"\"", " = 1"; "text block metadata key")]
+#[test_case("metadata x = { ", "1", ": 1 }"; "numeric object key")]
+fn rejects_invalid_keys_at_the_key(prefix: &str, key: &str, suffix: &str) {
+    let source = format!("{prefix}{key}{suffix}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "expected identifier or quoted key");
+    assert_eq!(error.span, prefix.len()..prefix.len() + key.len());
+}
+
 #[test_case("names: [String]", "inline collections require Smithy 2.1"; "inline list")]
 #[test_case("names: {String: String}", "inline collections require Smithy 2.1"; "inline map")]
 fn gates_new_member_syntax(member: &str, message: &str) {

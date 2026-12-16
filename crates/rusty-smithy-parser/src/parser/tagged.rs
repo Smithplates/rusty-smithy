@@ -181,7 +181,9 @@ mod tests {
             source,
             current: next_token(source, 0, true),
             effective_version: Version::V2_0,
+            documentation: Vec::new(),
             dangling_documentation: Vec::new(),
+            adjacent_documentation: None,
             preview_2_1: true,
         }
     }
