@@ -50,6 +50,8 @@ fn preserves_binding_and_elision(prefix: &str, suffix: &str) {
 #[test_case("structure S {$id id: String}", "id"; "duplicate explicit")]
 #[test_case("enum E {$id}", "$"; "enum member")]
 #[test_case("operation O for R {}", "for"; "operation binding")]
+#[test_case("structure S with [M] for R {}", "for"; "resource must precede mixins")]
+#[test_case("operation O {output := with [M] for R {}}", "for"; "inline binding order")]
 fn rejects_invalid_syntax(body: &str, token: &str) {
     let source = format!("{HEADER}{body}");
     let error = parse_document(&source).unwrap_err();
@@ -99,6 +101,8 @@ fn resolves_in_resource_scope(import: &str, target: &str) {
 #[test_case("structure S {$id}", "$id", &Kind::MissingElision("id".into()); "unbound")]
 #[test_case("list S {$member}", "$member", &Kind::MissingElision("member".into()); "unresolved is not absent")]
 #[test_case("union S {$id}", "$id", &Kind::MissingElision("id".into()); "unresolved is not empty")]
+#[test_case("@mixin structure M {id: String}\nstructure S with [M] {$Id}", "$Id", &Kind::MissingElision("Id".into()); "case sensitive mixin lookup")]
+#[test_case("@mixin resource M {}\nstructure S for M {}", "M", &Kind::MixinTarget("ns#M".into()); "direct resource mixin binding")]
 #[test_case("operation O {input := for R {$Id}}\nresource R {identifiers: {id: String}}", "$Id", &Kind::MissingElision("Id".into()); "case sensitive inline lookup")]
 #[test_case("operation O {output := for R {$missing}}\nresource R {}", "$missing", &Kind::MissingElision("missing".into()); "missing output property")]
 fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
@@ -165,6 +169,7 @@ fn distinguishes_elision_conflicts_from_invalid_resource_fields(property: &str, 
 
 #[test_case("string R", Severity::Error; "wrong kind")]
 #[test_case("@private resource R {}", Severity::Danger; "private across namespaces")]
+#[test_case("@mixin @private resource Base {}\nresource R with [Base] {}", Severity::Danger; "inherited private resource")]
 fn links_invalid_resource_declaration(body: &str, severity: Severity) {
     let source = format!("{HEADER}use other#R\nstructure S for R {{$id}}");
     let other = format!("$version: \"2.0\"\nnamespace other\n{body}");
@@ -179,4 +184,75 @@ fn links_invalid_resource_declaration(body: &str, severity: Severity) {
     let related = finding.related.as_ref().unwrap();
     assert_eq!(related.source, "data");
     assert_eq!(&other[related.span.clone()], "R");
+}
+
+#[test_case("structure S with [A B]", "B"; "two inherited targets")]
+#[test_case("structure S with [B A]", "A"; "reversed inherited targets")]
+#[test_case("structure S for R with [B]", "B"; "resource and mixin")]
+#[test_case("operation O {input := for R with [B]", "B"; "inline input conflict")]
+#[test_case("operation O {output := with [A B]", "B"; "inline output conflict")]
+fn conflicting_sources_point_to_elision(header: &str, parent: &str) {
+    let close = if header.starts_with("operation") {
+        "}"
+    } else {
+        ""
+    };
+    let source = format!(
+        "{HEADER}{header} {{ @required $id }}{close}\nresource R {{identifiers: {{id: String}}}}\n@mixin structure A {{id: String}}\n@mixin structure B {{id: Integer}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&finding.kind, Kind::ConflictingElision { member, first, second }
+        if member == "id" && first != second && [first.as_str(), second.as_str()].contains(&"smithy.api#Integer"))
+    );
+    assert_eq!(&source[finding.primary.span.clone()], "$id");
+    assert_eq!(
+        &source[finding.related.as_ref().unwrap().span.clone()],
+        parent
+    );
+}
+
+#[test_case("with [M]"; "single mixin")]
+#[test_case("with [Left Right]"; "transitive diamond")]
+#[test_case("for R with [Left Right]"; "resource and diamond")]
+#[test_case("for Empty with [Left]"; "resource lacks member")]
+fn matches_explicit_mixin_target(clause: &str) {
+    let base = parse_document(&format!(
+        "{HEADER}string Key
+resource R {{identifiers: {{id: Key}}}}
+resource Empty {{}}
+@mixin structure M for R {{$id}}
+@mixin structure Left with [M] {{$id}}
+@mixin structure Right with [M] {{}}"
+    ))
+    .unwrap();
+    let load = |member: &str| {
+        let source = format!("{HEADER}structure S {clause} {{before: String @required {member}}}");
+        let doc = parse_document(&source).unwrap();
+        assemble(&[("api", &doc), ("base", &base)]).unwrap()
+    };
+    let model = load("$id");
+    assert_eq!(model, load("id: Key"));
+    assert_eq!(model.shapes["ns#S"].members()[0].target, "ns#Key");
+    assert!(model.traits["ns#S$id"].contains_key("smithy.api#required"));
+}
+
+#[test_case("for R"; "resource identifier")]
+#[test_case("with [Fields]"; "inherited member")]
+fn validates_elided_defaults(clause: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}}}}\n@mixin structure Fields {{id: String}}\nstructure S {clause} {{$id = 123\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(finding.kind, Kind::InvalidDefaultValue(_)));
+    assert_eq!(&source[finding.primary.span.clone()], "123");
 }

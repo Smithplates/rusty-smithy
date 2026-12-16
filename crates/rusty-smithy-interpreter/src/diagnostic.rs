@@ -99,6 +99,8 @@ pub enum DiagnosticKind {
     PrivateResource(String),
     /// No source supplies a target for this member.
     MissingElision(String),
+    /// An inline collection element has no member name to elide.
+    NestedElision,
     /// Sources disagree about an elided target.
     ConflictingElision {
         /// Case-sensitive member name.
@@ -272,6 +274,7 @@ impl fmt::Display for DiagnosticKind {
                 "cannot bind private resource {id} from another namespace"
             ),
             Self::MissingElision(name) => write!(f, "no target for elided member ${name}"),
+            Self::NestedElision => f.write_str("cannot elide an inline collection element"),
             Self::ConflictingElision {
                 member,
                 first,

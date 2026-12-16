@@ -14,14 +14,14 @@ pub(super) struct Resolver<'a, 'd> {
 }
 
 impl<'a> Resolver<'a, '_> {
-    fn resolve_leaf<E>(
+    fn check_leaf<E>(
         &self,
         source: &str,
-        scope: Scope<'_>,
-        text: &SpannedText,
+        span: &std::ops::Range<usize>,
+        id: String,
+        binding: Option<&SpannedText>,
         emit: &mut Emit<'_, E>,
     ) -> Result<Option<String>, E> {
-        let (id, binding) = ShapeId::split(&text.value).resolve(scope, self.declarations);
         let kind = if self
             .model
             .traits
@@ -47,7 +47,7 @@ impl<'a> Resolver<'a, '_> {
         };
         emit(Diagnostic {
             kind,
-            primary: SourceRange::new(source, &text.span),
+            primary: SourceRange::new(source, span),
             related: binding.map(|import| SourceRange::new(source, &import.span)),
         })?;
         Ok(None)
@@ -83,15 +83,7 @@ impl<'a> Resolver<'a, '_> {
                 if let Some(value) =
                     binding.target(&self.model, name, inherited, source, span, emit)?
                 {
-                    self.resolve_leaf(
-                        source,
-                        scope,
-                        &SpannedText {
-                            value,
-                            span: span.clone(),
-                        },
-                        emit,
-                    )?
+                    self.check_leaf(source, span, value, None, emit)?
                 } else if inherited {
                     // The mixin pass supplies the effective slot, target and inherited traits.
                     continue;
@@ -122,7 +114,7 @@ impl<'a> Resolver<'a, '_> {
         let (shape, span) = match target {
             Target::Elided(span) => {
                 emit(Diagnostic {
-                    kind: DiagnosticKind::MissingElision("inline collection element".into()),
+                    kind: DiagnosticKind::NestedElision,
                     primary: SourceRange::new(source, span),
                     related: None,
                 })?;
@@ -131,7 +123,8 @@ impl<'a> Resolver<'a, '_> {
             Target::EnumValue(_) => return Ok(Some(UNIT.into())),
             Target::Absolute(text) | Target::Relative(text) => {
                 let scope = Scope::File { namespace, imports };
-                return self.resolve_leaf(source, scope, text, emit);
+                let (id, binding) = ShapeId::split(&text.value).resolve(scope, self.declarations);
+                return self.check_leaf(source, &text.span, id, binding, emit);
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
                 emit(Diagnostic {

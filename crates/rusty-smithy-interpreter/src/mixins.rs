@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use rusty_smithy_ast::Target;
+
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
     ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
@@ -95,14 +97,34 @@ pub(super) fn expand<E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for &id in ordered {
-        if let Err((position, kind)) = model.inherit(id, &parents[id]) {
-            let declaration = &declarations[id];
+        let declaration = &declarations[id];
+        let mut elision = None;
+        let conflict = |first: &ResolvedMember, second: &ResolvedMember| {
+            let name = &first.name;
+            let local = declaration
+                .shape
+                .kind
+                .members()
+                .iter()
+                .find(|m| m.name.value == *name);
+            if let Some(Target::Elided(span)) = local.map(|m| &m.target) {
+                elision = Some(span);
+                Kind::ConflictingElision {
+                    member: name.clone(),
+                    first: first.target.clone(),
+                    second: second.target.clone(),
+                }
+            } else {
+                Kind::MixinConflict(format!("{id}${name}"))
+            }
+        };
+        if let Err((position, kind)) = model.inherit(id, &parents[id], conflict) {
             let parent = &parents[id][position];
             emit(Diagnostic {
                 kind,
                 primary: SourceRange::new(
                     declaration.source,
-                    &declaration.shape.mixins[position].span,
+                    elision.unwrap_or(&declaration.shape.mixins[position].span),
                 ),
                 related: declarations
                     .get(parent)
@@ -168,13 +190,21 @@ impl Model {
             order(parents).map_err(|(id, pos)| Kind::MixinCycle(parents[id][pos].clone()))?;
         self.inherit_shape_traits(&ordered, parents);
         for id in ordered {
-            self.inherit(id, &parents[id]).map_err(|(_, kind)| kind)?;
+            self.inherit(id, &parents[id], |field, _| {
+                Kind::MixinConflict(format!("{id}${}", field.name))
+            })
+            .map_err(|(_, kind)| kind)?;
         }
         self.infer_enum_values();
         Ok(())
     }
 
-    fn inherit(&mut self, id: &str, parents: &[String]) -> Result<(), (usize, Kind)> {
+    fn inherit(
+        &mut self,
+        id: &str,
+        parents: &[String],
+        mut conflict: impl FnMut(&ResolvedMember, &ResolvedMember) -> Kind,
+    ) -> Result<(), (usize, Kind)> {
         let local = self
             .shapes
             .get(id)
@@ -206,10 +236,7 @@ impl Model {
             for field in base.members() {
                 if let Some(&(slot, _)) = slots.get(field.name.as_str()) {
                     if fields[slot].target != field.target {
-                        return Err((
-                            position,
-                            Kind::MixinConflict(format!("{id}${}", field.name)),
-                        ));
+                        return Err((position, conflict(&fields[slot], field)));
                     }
                 } else {
                     let _ = slots.insert(&field.name, (fields.len(), position));
@@ -236,10 +263,7 @@ impl Model {
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
                 if fields[slot].target != field.target {
-                    return Err((
-                        position,
-                        Kind::MixinConflict(format!("{id}${}", field.name)),
-                    ));
+                    return Err((position, conflict(&fields[slot], field)));
                 }
             } else {
                 fields.push(field.clone());

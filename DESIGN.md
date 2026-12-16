@@ -61,6 +61,13 @@ The AST retains the original `with` list. The resolved model and both
 writers use effective members and traits and retain the source mixin shapes.
 Java retains the relationships in serialized models. Compare after expansion.
 
+Resolve resource fields in their declaring file before resolving aggregate
+targets. For `$name`, compare identifier and property targets by absolute ID.
+If neither matches, an inherited name uses its mixin slot directly. Otherwise
+the resource target participates in the same conflict check as explicit
+members. Keep local traits and defaults on the consuming member ID. Only
+`with` edges affect expansion order; `for` is not a containment edge.
+
 ## Assembly diagnostics
 
 Both entry points run the same passes. `assemble` stops at the first

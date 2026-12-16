@@ -35,7 +35,8 @@ defaults. Java and `mixed_io_matches_java` agree on effective order and defaults
 - `FetchInput`: `names = []`, `key = "first"`, `groups = {}`, `limit = 5`.
 - `FetchOutput`: `names = null`, `key = "first"`, `count = 0`.
 
-The local `names` override keeps its slot and shares the list used by `groups`.
+The elided `$groups` retains its map default. `$names = null` keeps its
+inherited slot and shares the list used by `groups`.
 
 `service.smithy` reaches `example.io#Key` through `Store`, `Entry`, `Browse`,
 its generated output and a synthetic map of lists. Java accepts the empty

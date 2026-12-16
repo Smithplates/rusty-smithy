@@ -24,10 +24,11 @@ structure More with [Fields] {
 
 operation Fetch {
     input := with [More] {
+        $groups
         limit: Integer = 5
     }
     output := with [Fields] {
-        names: [String] = null
+        $names = null
         count: Integer = 0
     }
 }

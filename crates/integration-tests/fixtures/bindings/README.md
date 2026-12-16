@@ -8,6 +8,8 @@ java -cp "$CP" ../assembly/Interchange.java first api.smithy data.smithy
 java -cp "$CP" ../assembly/Interchange.java second data.smithy api.smithy
 diff -ru first second
 diff -ru expected first
+java -cp "$CP" ../assembly/Interchange.java third composition.smithy
+diff -ru composed third
 ```
 
 Both orders produced identical JSON and IDL. Offline tests compare the
@@ -15,6 +17,12 @@ complete JSON and reload explicit Java IDL with its 2.1 header adapted to
 2.0. `for` is syntax only. `ItemId` resolves in the resource's namespace;
 the consuming file imports only `Item`. The Java advisory about missing
 `@references` on `Key` is outside this comparison.
+
+`composition.smithy` combines resource traits, a resource-bound structure
+mixin and two agreeing parents on inline input. Java retains mixin references
+and emits member overrides as `apply` entries. Compare effective models after
+expansion, including `count = 2` on input and `count = null` on output.
+The live check regenerates `composed/` and sends flattened Rust IDL to Java.
 
 Additional probes used `$version: "2.0"` and `namespace example.weather`
 on separate lines. `R` below is `resource R {identifiers: {id: String}}`.
@@ -34,5 +42,10 @@ and map probes using matching identifiers. The [elision prose](https://smithy.io
 describes identifiers; follow `ApplyResourceBasedTargets` for properties
 and cross-namespace private access. Unlike its property overwrite, compare
 absolute targets before selecting one. Equal candidates do not conflict,
-but an identifier and property still cannot share a name. Mixin sources
-remain deferred.
+but an identifier and property still cannot share a name.
+
+With `@mixin structure A {id: String}` and `@mixin structure B {id: Integer}`
+on lines 3 and 4, `structure S with [A B] {$id}` produces `Model` at 5:25.
+With `B` and `R` instead, `structure S for R with [B] {$id}` produces `Model`
+at 5:29. Rust highlights `$id` and links the conflicting parent. Java rejects
+identifiers directly on a resource mixin; inherit resource traits only.

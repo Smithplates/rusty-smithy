@@ -23,7 +23,7 @@ const MIXINS: &str = include_str!("../../fixtures/inline/mixins.smithy");
 #[test_case("FetchInput", &["names", "key", "groups", "limit"], &MetadataValue::Array(vec![]), "5"; "transitive input defaults")]
 #[test_case("FetchOutput", &["names", "key", "count"], &MetadataValue::Null, "0"; "output override retains inherited slot")]
 fn mixed_io_matches_java(role: &str, order: &[&str], names: &MetadataValue, number: &str) {
-    let doc = fixture(MIXINS, &["[String]", "{Key: [String]}", "[String]"]);
+    let doc = fixture(MIXINS, &["[String]", "{Key: [String]}"]);
     let model = assemble(&[("io", &doc)]).unwrap();
     let root = format!("example.io#{role}");
     let fields = model.shapes[&root].members();
@@ -202,7 +202,9 @@ fn rejects_invalid_collection_default(empty: &str, invalid: &str) {
 // Fixtures use exactly one space after a map colon and no other internal gaps.
 fn fixture_target(start: usize, text: &str) -> Target {
     let span = start..start + text.len();
-    if let Some(inner) = text.strip_prefix('[') {
+    if text.starts_with('$') {
+        Target::Elided(span)
+    } else if let Some(inner) = text.strip_prefix('[') {
         Target::List {
             span,
             member: Box::new(fixture_target(start + 1, inner.strip_suffix(']').unwrap())),
@@ -343,6 +345,7 @@ fn invalid_fixture(input: &str, text: &str, marked: &str, expected: &DiagnosticK
 }
 
 #[test_case("[Missing]", "Missing", "unknown target"; "unknown leaf")]
+#[test_case("[$id]", "$id", "cannot elide"; "elision requires a named member")]
 #[test_case("[required]", "required", "trait definition"; "trait leaf")]
 #[test_case("[Unit]", "Unit", "only union"; "unit leaf")]
 #[test_case("{[Name]: Name}", "[Name]", "map key"; "collection key")]
@@ -355,6 +358,32 @@ fn validates_generated_members(text: &str, marked: &str, reason: &str) {
     let error = assemble(&[("test", &doc)]).unwrap_err();
     assert!(error.message.contains(reason), "{error:?}");
     assert_eq!(&input[error.span], marked);
+}
+
+#[test_case("[String]", true; "same synthetic target")]
+#[test_case("[Integer]", false; "different synthetic targets")]
+fn compares_inherited_inline_targets(other: &str, valid: bool) {
+    let source = format!(
+        "$version: \"2.1\"\nnamespace example\n@mixin structure A {{items: [String]}}\n@mixin structure B {{items: {other}}}\noperation Read {{output := with [A B] {{$items}}}}"
+    );
+    let doc = fixture(&source, &["[String]", other]);
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert_eq!(report.model.is_some(), valid, "{report:?}");
+    if let Some(model) = report.model {
+        assert_eq!(
+            model.shapes["example#ReadOutput"].members(),
+            model.shapes["example#A"].members()
+        );
+    } else {
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert!(matches!(
+            finding.kind,
+            DiagnosticKind::ConflictingElision { .. }
+        ));
+        assert_eq!(&source[finding.primary.span.clone()], "$items");
+    }
 }
 
 #[test_case(""; "shape")]

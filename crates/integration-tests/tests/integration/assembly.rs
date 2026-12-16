@@ -22,6 +22,8 @@ const ENTITIES: &str = include_str!("../../fixtures/entities/model.json");
 const ENTITY_MIXINS: &str = "fixtures/entities/mixins";
 const MIXED: &str = include_str!("../../fixtures/compatibility/model.json");
 const BINDINGS: &str = include_str!("../../fixtures/bindings/expected/model.json");
+const COMPOSITION: &str = include_str!("../../fixtures/bindings/composition.smithy");
+const COMPOSED: &str = "fixtures/bindings/composed";
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
@@ -202,6 +204,26 @@ fn relationships_match_java(directory: &str, expected: &str, names: [&str; 2]) {
 #[test_case("fixtures/bindings/expected", BINDINGS; "explicit Java targets after elision")]
 fn reloads_java_relationships(directory: &str, expected: &str) {
     Output::read(Path::new(directory)).verify(expected);
+}
+
+#[test_case(Origin::Input; "resource and mixin elisions")]
+#[test_case(Origin::Java; "Java apply overrides on inherited slots")]
+fn composed_bindings_match_java(origin: Origin) {
+    let java = Output::read(Path::new(COMPOSED));
+    let files = if origin == Origin::Input {
+        vec![("composition.smithy".into(), COMPOSITION.into())]
+    } else {
+        java.idl
+    };
+    let model = load_idl(&files, origin);
+    assert_eq!(model, from_json_ast(&java.json).unwrap());
+    let input = &model.traits["example.compose#FetchInput$id"];
+    assert!(input.contains_key("smithy.api#required"));
+    assert!(input.contains_key("smithy.api#documentation"));
+    assert!(model.traits["example.compose#Item"].contains_key("smithy.api#tags"));
+    let flat = Output::from_model(&model);
+    assert_eq!(load_idl(&flat.idl, flat.origin), model);
+    assert_eq!(from_json_ast(&flat.json).unwrap(), model);
 }
 
 #[test_case(["base.smithy", "store.smithy"]; "base before service")]
@@ -385,6 +407,11 @@ fn live_interchange() {
     Output::read(&java(&work.join("entity-mixins"), &flat.idl)).verify(&flat.json);
     let bindings = Output::from_model(&from_json_ast(BINDINGS).unwrap());
     Output::read(&java(&work.join("bindings"), &bindings.idl)).verify(BINDINGS);
+    let source = vec![("composition.smithy".into(), COMPOSITION.into())];
+    let composed = Output::read(&java(&work.join("composition"), &source));
+    assert_eq!(composed, Output::read(Path::new(COMPOSED)));
+    let flat = Output::from_model(&load_idl(&source, Origin::Input));
+    Output::read(&java(&work.join("composed-flat"), &flat.idl)).verify(&flat.json);
     let collision = colliding_namespace();
     let loaded = java(&work.join("collision"), &collision.idl);
     assert_eq!(Output::read(&loaded).json, collision.json);
