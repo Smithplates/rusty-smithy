@@ -88,6 +88,10 @@ pub enum DiagnosticKind {
     UnexpectedMember(String),
     /// A union has no alternatives.
     EmptyUnion(String),
+    /// An enum or intEnum has no members.
+    EmptyEnum(String),
+    /// An enum or intEnum member targets a shape other than `smithy.api#Unit`.
+    InvalidEnumTarget(String),
     /// A member ID differs from another only in ASCII case.
     MemberCaseCollision(String),
     /// The default trait cannot apply to this shape or member.
@@ -162,6 +166,8 @@ impl fmt::Display for DiagnosticKind {
             Self::MissingMember(id) => write!(f, "missing member {id}"),
             Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),
             Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
+            Self::EmptyEnum(id) => write!(f, "expected enum member in {id}"),
+            Self::InvalidEnumTarget(id) => write!(f, "expected {} target for {id}", crate::UNIT),
             Self::MemberCaseCollision(id) => write!(f, "case-insensitive member ID collision: {id}"),
             Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),

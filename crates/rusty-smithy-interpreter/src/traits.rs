@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::{
     Document, EnumKind, Member, Node, NodeKind, ShapeKind, SpannedText, StatementKind, Target,
@@ -15,6 +15,7 @@ use crate::{
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
     pending: Vec<(String, SourceRange)>,
+    failed_enum_values: HashSet<String>,
 }
 
 struct File<'a> {
@@ -118,6 +119,9 @@ impl Applications {
             let value = if let Some(node) = &annotation.value {
                 let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
                 else {
+                    if id == ENUM_VALUE {
+                        let _ = self.failed_enum_values.insert(target.to_owned());
+                    }
                     continue;
                 };
                 value
@@ -137,15 +141,13 @@ impl Applications {
                 related: None,
             })?;
         }
-        if let Some(Target::EnumValue(Some(node))) = member.map(|m| &m.target)
-            && let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
-        {
-            insert(
-                ENUM_VALUE.into(),
-                value,
-                SourceRange::new(source, &node.span),
-                emit,
-            )?;
+        if let Some(Target::EnumValue(Some(node))) = member.map(|m| &m.target) {
+            if let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)? {
+                let location = SourceRange::new(source, &node.span);
+                insert(ENUM_VALUE.into(), value, location, emit)?;
+            } else {
+                let _ = self.failed_enum_values.insert(target.to_owned());
+            }
         }
         Ok(())
     }
@@ -249,10 +251,14 @@ impl Applications {
                     let id = format!("{root}${}", name.value);
                     let traits = self.values.entry(id.clone()).or_default();
                     let name_location = || SourceRange::new(source, &name.span);
-                    if *kind == EnumKind::String {
-                        let _ = traits.entry(ENUM_VALUE.into()).or_insert_with(|| {
-                            (Value::String(name.value.clone()), name_location())
-                        });
+                    if let Entry::Vacant(entry) = traits.entry(ENUM_VALUE.into()) {
+                        if self.failed_enum_values.contains(&id) {
+                            continue;
+                        }
+                        if *kind == EnumKind::String {
+                            let _ =
+                                entry.insert((Value::String(name.value.clone()), name_location()));
+                        }
                     }
                     let application = traits.get(ENUM_VALUE);
                     let location =

@@ -3,7 +3,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
-use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, prelude};
+use crate::{
+    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT, prelude,
+};
 
 const DEFAULT: &str = "smithy.api#default";
 
@@ -85,19 +87,24 @@ impl Model {
                 errors.push((None, DiagnosticKind::EmptyUnion(id.to_owned())));
                 return errors;
             }
+            ResolvedShape::Enum(_, members) if members.is_empty() => {
+                errors.push((None, DiagnosticKind::EmptyEnum(id.to_owned())));
+                return errors;
+            }
             _ => &[],
         };
+        let is_enum = matches!(shape, ResolvedShape::Enum(..));
         let mut names = HashSet::new();
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
-            let kind = if !names.insert(name.to_ascii_lowercase()) {
+            let kind = if is_enum && target != UNIT {
+                DiagnosticKind::InvalidEnumTarget(format!("{id}${name}"))
+            } else if !names.insert(name.to_ascii_lowercase()) {
                 DiagnosticKind::MemberCaseCollision(format!("{id}${name}"))
             } else if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
-            } else if target == crate::UNIT
-                && !matches!(shape, ResolvedShape::Union(_) | ResolvedShape::Enum(..))
-            {
+            } else if target == UNIT && !is_enum && !matches!(shape, ResolvedShape::Union(_)) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if matches!(shape, ResolvedShape::Map(_))
                 && name == "key"

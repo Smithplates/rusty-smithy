@@ -1,6 +1,6 @@
-use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind, Target};
+use rusty_smithy_ast::{NodeKind, ShapeKind, SpannedText, StatementKind, Target};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, MetadataValue, assemble, assemble_with_diagnostics,
+    DiagnosticKind, ENUM_VALUE, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -116,6 +116,46 @@ fn rejects_invalid_values(body: &str, reason: &str) {
     assert!(error.message.contains(reason), "{error}");
 }
 
+#[test_case("enum E { A = Missing\nB = \"A\"\n}"; "assignment")]
+#[test_case("enum E { @enumValue(Missing) A B = \"A\"\n}"; "annotation")]
+#[test_case("enum E { A B = \"A\"\n}\napply E$A @smithy.api#enumValue(Missing)"; "apply")]
+#[test_case("intEnum E { A = Missing\n}"; "integer assignment")]
+fn failed_explicit_enum_value_is_not_inferred(body: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::UnknownTraitValueTarget("ns#Missing".into())
+    );
+    assert_eq!(&source[error.primary.span.clone()], "Missing");
+    assert!(error.related.is_none());
+}
+
+#[test]
+fn failed_enum_value_keeps_other_duplicates() {
+    let source = format!("{HEADER}enum E {{ A = Missing\nB = \"A\"\nC = \"A\"\n}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    let [unresolved, duplicate] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(
+        unresolved.kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateEnumValue("ns#E$C".into())
+    );
+    let first = duplicate.related.as_ref().unwrap().span.start;
+    assert!(source[..first].ends_with("B = "));
+}
+
 #[test_case("enum E { A B = \"\\u0041\"\n}", "A", "\"\\u0041\""; "decoded and inferred")]
 #[test_case("intEnum E { A = -0\nB = 0\n}", "-0", "0"; "signed zero")]
 #[test_case("enum E { A B }\napply E$B @enumValue(\"A\")", "A", "@enumValue(\"A\")"; "applied duplicate")]
@@ -132,7 +172,54 @@ fn locates_both_duplicate_values(body: &str, first: &str, second: &str) {
     assert_eq!(&source[error.related.as_ref().unwrap().span.clone()], first);
 }
 
+#[test_case(true, "expected enum member in ns#E", "E"; "empty enum")]
+#[test_case(false, "expected smithy.api#Unit target for ns#E$A", "String"; "wrong target")]
+fn rejects_mutated_enum_document(empty: bool, message: &str, token: &str) {
+    let source = format!("{HEADER}enum E {{ A }}\nstring String");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape")
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum")
+    };
+    if empty {
+        members.clear();
+    } else {
+        let start = source.find("String").unwrap();
+        members[0].target = Target::Relative(SpannedText {
+            value: "String".into(),
+            span: start..source.len(),
+        });
+    }
+    let error = assemble(&[("mutated", &doc)]).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], token);
+}
+
+#[test_case(true, "expected enum member in ns#E"; "empty enum")]
+#[test_case(false, "expected smithy.api#Unit target for ns#E$A"; "wrong target")]
+fn rejects_mutated_enum_model(empty: bool, message: &str) {
+    let doc = parse_document(&format!("{HEADER}enum E {{ A }}")).unwrap();
+    let mut model = assemble(&[("enum", &doc)]).unwrap();
+    let Some(ResolvedShape::Enum(_, members)) = model.shapes.get_mut("ns#E") else {
+        panic!("expected enum")
+    };
+    if empty {
+        members.clear();
+    } else {
+        members[0].target = "smithy.api#String".into();
+    }
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+    assert_eq!(
+        model.validate_aggregates().unwrap_err().to_string(),
+        message
+    );
+}
+
 #[test_case("smithy.api#Unit", "ns#Offset", "expected smithy.api#Unit"; "wrong target")]
+#[test_case("smithy.api#Unit", "ns#Missing", "expected smithy.api#Unit"; "unknown enum target")]
 #[test_case("2147483647", "2147483648", "signed 32-bit"; "overflow")]
 #[test_case("2147483647", "-2147483648", "duplicate enum value"; "duplicate integer")]
 #[test_case("ocean", "RED", "duplicate enum value"; "duplicate string")]
@@ -143,6 +230,17 @@ fn locates_both_duplicate_values(body: &str, first: &str, second: &str) {
 fn validates_json_enums(original: &str, replacement: &str, reason: &str) {
     let error = from_json_ast(&JAVA.replacen(original, replacement, 1)).unwrap_err();
     assert!(error.contains(reason), "{error}");
+}
+
+#[test_case("enum"; "string enum")]
+#[test_case("intEnum"; "integer enum")]
+fn rejects_empty_json_enum(kind: &str) {
+    let json =
+        format!(r#"{{"smithy":"2.0","shapes":{{"ns#E":{{"type":"{kind}","members":{{}}}}}}}}"#);
+    assert_eq!(
+        from_json_ast(&json).unwrap_err(),
+        "expected enum member in ns#E"
+    );
 }
 
 #[test]
