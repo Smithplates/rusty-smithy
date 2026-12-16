@@ -1,7 +1,8 @@
-//! Verify unresolved shape syntax through the public parser API.
+//! Verify shape syntax and interchange through the public APIs.
 
 use rusty_smithy_ast::{Shape, ShapeKind, SimpleType, Statement, StatementKind, Target};
 use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::{from_json_ast, to_json_ast};
 
 fn declared_shape(statement: &Statement) -> &Shape {
     let StatementKind::Shape(shape) = &statement.kind else {
@@ -40,6 +41,9 @@ fn parses_simple_shape_keywords() {
         assert_eq!(shape.name.value, "Example");
         assert_eq!(&source[shape.name.span.clone()], "Example");
         assert_eq!(shape.kind, ShapeKind::Simple(expected), "{keyword}");
+        let model = rusty_smithy_interpreter::assemble(&[("example.smithy", &document)]).unwrap();
+        let json = to_json_ast(&model).unwrap();
+        assert_eq!(from_json_ast(&json).unwrap(), model, "{keyword}");
     }
 }
 
