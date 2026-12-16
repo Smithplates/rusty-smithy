@@ -171,15 +171,7 @@ fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Op
     if declarations.contains_key(id) {
         return Some(RootKind::Data);
     }
-    prelude::lookup(id)
-        .filter(|shape| shape.is_visible_from(namespace))
-        .map(|shape| {
-            if shape.is_trait {
-                RootKind::Trait
-            } else {
-                RootKind::Data
-            }
-        })
+    prelude::lookup(id).and_then(|shape| shape.root_kind_from(namespace))
 }
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
@@ -349,20 +341,13 @@ fn resolve_target<E>(
                 if declarations.contains_key(&local) {
                     return Ok(local);
                 }
-                if let Some(shape) = prelude::by_name(name).filter(|s| s.is_visible_from(namespace))
-                {
-                    if !shape.is_trait {
-                        return Ok(format!("smithy.api#{name}"));
-                    }
-                    (
-                        text,
-                        None,
-                        format!("smithy.api#{name}"),
-                        Some(RootKind::Trait),
-                    )
+                let kind = prelude::by_name(name).and_then(|shape| shape.root_kind_from(namespace));
+                let id = if kind.is_some() {
+                    format!("smithy.api#{name}")
                 } else {
-                    (text, None, local, None)
-                }
+                    local
+                };
+                (text, None, id, kind)
             }
         }
     };

@@ -1,7 +1,7 @@
 use rusty_smithy_ast::SimpleType;
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, Model, ResolvedShape, assemble, assemble_with_diagnostics,
-    is_prelude_id, prelude,
+    DiagnosticKind, MetadataValue, Model, ResolvedShape, Severity, assemble,
+    assemble_with_diagnostics, is_prelude_id, prelude,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -148,17 +148,56 @@ fn enforces_prelude_target_visibility_in_json(namespace: &str, target: &str, val
     }
 }
 
+#[test_case(""; "unused import")]
+#[test_case("structure Record { value: TraitDiffRule }\n"; "used import")]
+fn rejects_private_import_outside_defining_namespace(body: &str) {
+    let id = "smithy.api#TraitDiffRule";
+    let source = format!("$version: \"2.0\"\nnamespace example\nuse {id}\n{body}");
+    let document = parse_document(&source).unwrap();
+    let files = [("import.smithy", &document)];
+    let report = assemble_with_diagnostics(&files);
+    let (unknown, targets) = report.diagnostics.split_first().unwrap();
+    assert_eq!(unknown.kind, DiagnosticKind::UnknownImport(id.into()));
+    assert_eq!(unknown.severity(), Severity::Warning);
+    assert_eq!(&source[unknown.primary.span.clone()], id);
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, unknown.primary.span);
+    assert_eq!(strict.message, format!("unknown import {id}"));
+
+    assert_eq!(report.model.is_some(), body.is_empty());
+    if body.is_empty() {
+        assert!(targets.is_empty());
+    } else {
+        let [target] = targets else {
+            panic!("expected one target diagnostic, got {targets:?}");
+        };
+        assert_eq!(target.kind, DiagnosticKind::UnknownTarget(id.into()));
+        assert_eq!(&source[target.primary.span.clone()], "TraitDiffRule");
+        assert_eq!(target.related.as_ref(), Some(&unknown.primary));
+    }
+}
+
 #[test]
-fn rejects_private_import_outside_defining_namespace() {
-    let source = "namespace example\nuse smithy.api#TraitDiffRule";
+fn rejects_imported_prelude_trait_as_data_at_use_site() {
+    let source = "$version: \"2.0\"\nnamespace example\nuse smithy.api#required\n\
+                  structure Record { value: required }";
     let document = parse_document(source).unwrap();
     let report = assemble_with_diagnostics(&[("import.smithy", &document)]);
-    let [unknown] = report.diagnostics.as_slice() else {
-        panic!("expected one diagnostic, got {:?}", report.diagnostics);
+    let [target] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected one target diagnostic, got {:?}",
+            report.diagnostics
+        );
     };
     assert_eq!(
-        unknown.kind,
-        DiagnosticKind::UnknownImport("smithy.api#TraitDiffRule".into())
+        target.kind,
+        DiagnosticKind::TraitTarget("smithy.api#required".into())
+    );
+    assert_eq!(target.primary.span.start, source.rfind("required").unwrap());
+    assert_eq!(&source[target.primary.span.clone()], "required");
+    assert_eq!(
+        &source[target.related.as_ref().unwrap().span.clone()],
+        "smithy.api#required"
     );
 }
 
@@ -178,6 +217,7 @@ fn rejects_private_metadata_even_with_defining_namespace() {
 #[test_case("example", "TraitDiffRule", "unknown target example#TraitDiffRule"; "private name does not fall back")]
 #[test_case("example", "smithy.api#TraitDiffRule", "unknown target smithy.api#TraitDiffRule"; "absolute private target")]
 #[test_case("example", "required", "trait definition smithy.api#required cannot be a member target"; "trait as data")]
+#[test_case("example", "smithy.api#required", "trait definition smithy.api#required cannot be a member target"; "absolute trait as data")]
 #[test_case("smithy.api", "required", "trait definition smithy.api#required cannot be a member target"; "trait as data in defining namespace")]
 #[test_case("example", "string", "unknown target example#string"; "relative case mismatch")]
 #[test_case("example", "smithy.api#string", "unknown target smithy.api#string"; "absolute shape name case mismatch")]
