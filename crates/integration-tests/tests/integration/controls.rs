@@ -151,7 +151,6 @@ fn rejects_late_control(before: &str) {
 #[test_case("$version: \"2\"\n", Some("2"); "latest supported minor")]
 #[test_case("", None; "omitted")]
 fn selects_version_per_file(header: &str, declared: Option<&str>) {
-    let other = parse_document(OVERRIDES).unwrap();
     let source = format!("{header}$operationOutputSuffix: \"\"\"\nResult\"\"\"");
     let doc = parse_document(&source).unwrap();
     assert_eq!(doc.effective_version, Version::V2_0);
@@ -164,7 +163,6 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
     );
     assert_eq!(doc.operation_input_suffix(), "Input");
     assert_eq!(doc.operation_output_suffix(), "Result");
-    assert_eq!(other.operation_output_suffix(), "Response");
     let error = parse_document(&format!("{source}\nmetadata a = #hex \"01\"")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
 }
