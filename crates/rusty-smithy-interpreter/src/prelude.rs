@@ -49,12 +49,6 @@ pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
     SHAPES.get(index)
 }
 
-/// Whether a prelude root can be used as a data target outside `smithy.api`.
-#[must_use]
-pub fn is_member_target(id: &str) -> bool {
-    is_member_target_from(id, "")
-}
-
 /// Whether a prelude root can be used as a data target from the given namespace.
 #[must_use]
 pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
