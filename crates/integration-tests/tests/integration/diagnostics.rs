@@ -10,10 +10,11 @@ use rusty_smithy_interpreter::{
 use rusty_smithy_parser::parse_document;
 use test_case::test_case;
 
+/// Project a Rust byte offset to Java's one-based line and UTF-16 column.
 pub(super) fn position(source: &str, offset: usize) -> String {
     let prefix = &source[..offset];
     let line = prefix.matches('\n').count() + 1;
-    let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+    let column = prefix.rsplit('\n').next().unwrap().encode_utf16().count() + 1;
     format!("{line}:{column}")
 }
 
