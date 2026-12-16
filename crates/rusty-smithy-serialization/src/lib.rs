@@ -1,6 +1,7 @@
-//! Exchange assembled Smithy 2.0 models as JSON ASTs.
+//! Transform assembled Smithy 2.0 models into JSON ASTs and canonical IDL.
 //! Source comments, imports and positions belong to the parser, not the model.
 
+mod idl;
 mod json;
 
 use std::collections::HashSet;
@@ -8,6 +9,7 @@ use std::collections::HashSet;
 use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, is_prelude_id};
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
+pub use idl::to_idl;
 pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
 
 fn validate_model(model: &Model) -> Result<(), String> {

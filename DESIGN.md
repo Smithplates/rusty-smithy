@@ -27,6 +27,17 @@ The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
 Both parser and interpreter depend on the AST. `integration-tests` exercises
 the pipeline through public APIs.
 
+`rusty-smithy-serialization` transforms an assembled model into Smithy JSON
+AST or IDL with `Model::visit`. The visitor dispatches metadata and both
+shape kinds without cloning the model. Each writer owns its output, not the
+ordering policy for traversal. JSON uses case-sensitive absolute IDs. For
+IDL, match Java's `ALPHA_NUMERIC` order within each namespace: compare
+ASCII names ignoring case, then break ties by spelling. Both writers order
+metadata keys by UTF-16 code units. JSON input builds the resolved model directly;
+it does not invent source spans or file-local imports. Both directions check
+the supported subset before accepting a model. Keep wire-specific dependencies
+out of the AST, parser and interpreter.
+
 The supported [prelude](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/resources/software/amazon/smithy/model/loader/prelude.smithy#L9-L60)
 includes 13 simple types, seven `Primitive` types and `Unit`. Assembly
 rejects undefined imports even when unused, where Java can warn. It rejects
