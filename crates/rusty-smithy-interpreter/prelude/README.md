@@ -16,23 +16,26 @@ path of a checkout of `smithy-lang/smithy` at
 `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`:
 
 ```bash
-set -eo pipefail
-work=$(mktemp -d)
-work=$(cd "$work" >/dev/null && pwd -P)
 (
-  cd "$smithy"
-  find smithy-{model,utils,jmespath}/src/main/java -name '*.java' \
-    ! -name module-info.java > "$work/sources.txt"
-  javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
+  set -eo pipefail
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  work=$(cd "$scratch" >/dev/null && pwd -P)
+  (
+    cd "$smithy"
+    find smithy-{model,utils,jmespath}/src/main/java -name '*.java' \
+      ! -name module-info.java > "$work/sources.txt"
+    javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
+  )
+  export CLASSPATH="$work/classes:$smithy/smithy-model/src/main/resources"
+  catalog=crates/rusty-smithy-interpreter/prelude
+  fixture=crates/integration-tests/fixtures/prelude
+  java "$catalog/Catalog.java" > "$work/catalog.in"
+  (cd "./$fixture" && java CheckPrelude.java) > "$work/expected.txt"
+  diff -u "$catalog/catalog.in" "$work/catalog.in"
+  diff -u "$fixture/expected.txt" "$work/expected.txt"
+  cargo test --locked -p integration-tests prelude::
 )
-export CLASSPATH="$work/classes:$smithy/smithy-model/src/main/resources"
-catalog=crates/rusty-smithy-interpreter/prelude
-fixture=crates/integration-tests/fixtures/prelude
-java "$catalog/Catalog.java" > "$work/catalog.in"
-(cd "./$fixture" && java CheckPrelude.java) > "$work/expected.txt"
-diff -u "$catalog/catalog.in" "$work/catalog.in"
-diff -u "$fixture/expected.txt" "$work/expected.txt"
-cargo test --locked -p integration-tests prelude::
 ```
 
 To regenerate, replace the two `diff` commands with `cp "$work/catalog.in" "$catalog/"`
