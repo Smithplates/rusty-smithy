@@ -5,8 +5,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind, Target,
-    Version,
+    Document, Member, Node, Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind,
+    Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
@@ -308,17 +308,14 @@ impl Parser<'_> {
             let kind = if key.value == "version" {
                 StatementKind::Version(self.parse_version()?)
             } else {
-                let value = self.parse_node(0)?;
-                if matches!(
+                let value = if matches!(
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
-                ) && value.string_value().is_none()
-                {
-                    return Err(ParseError {
-                        span: value.span,
-                        message: "expected string for operation suffix",
-                    });
-                }
+                ) {
+                    self.parse_operation_suffix()?
+                } else {
+                    self.parse_node(0)?
+                };
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;
@@ -326,6 +323,25 @@ impl Parser<'_> {
             self.finish_statement(statements)?;
         }
         Ok(())
+    }
+
+    fn parse_operation_suffix(&mut self) -> Result<Node, ParseError> {
+        const EXPECTED_SUFFIX: &str = "expected string for operation suffix";
+        // A boolean or null spelling can also begin a shape ID.
+        let is_bare_keyword = self.current.kind == Kind::Identifier
+            && matches!(self.text(), "true" | "false" | "null")
+            && !self.source[self.current.span.end..].starts_with(['.', '#', '$']);
+        if self.current.kind == Kind::Number || is_bare_keyword {
+            return Err(self.error(EXPECTED_SUFFIX));
+        }
+        let value = self.parse_node(0)?;
+        if value.string_value().is_none() {
+            return Err(ParseError {
+                span: value.span,
+                message: EXPECTED_SUFFIX,
+            });
+        }
+        Ok(value)
     }
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
@@ -401,6 +417,10 @@ mod tests {
     #[test_case("$version: ", "\"3\"", "unsupported Smithy version"; "unsupported version")]
     #[test_case("$x: true\n$", "x", "duplicate control key"; "duplicate control key")]
     #[test_case("$x: { x: true ", r#""\u0078""#, "duplicate object key"; "duplicate object key")]
+    #[test_case("$operationOutputSuffix: ", "2", "expected string for operation suffix"; "numeric suffix")]
+    #[test_case("$operationInputSuffix: ", "true", "expected string for operation suffix"; "true suffix")]
+    #[test_case("$operationOutputSuffix: ", "false", "expected string for operation suffix"; "false suffix")]
+    #[test_case("$operationInputSuffix: ", "null", "expected string for operation suffix"; "null suffix")]
     fn rejects_current_token_without_lexing_the_next_token(
         prefix: &str,
         token: &str,

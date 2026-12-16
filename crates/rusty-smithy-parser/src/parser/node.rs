@@ -60,14 +60,6 @@ impl Parser<'_> {
         decode_string(self.text()).ok_or_else(|| self.error(message))
     }
 
-    fn parse_string(&mut self, message: &'static str) -> Result<SpannedText, ParseError> {
-        let value = self.decode_current_string(message)?;
-        Ok(SpannedText {
-            value,
-            span: self.advance(),
-        })
-    }
-
     pub(super) fn parse_node(&mut self, depth: usize) -> Result<Node, ParseError> {
         let start = self.current.span.start;
         let kind = match self.current.kind {
@@ -87,7 +79,9 @@ impl Parser<'_> {
             }
             Kind::LeftBrace => self.parse_object(depth + 1)?,
             Kind::Quoted | Kind::TextBlock => {
-                NodeKind::String(self.parse_string("invalid string literal")?.value)
+                let value = self.decode_current_string("invalid string literal")?;
+                let _ = self.advance();
+                NodeKind::String(value)
             }
             Kind::Number => {
                 let value = self.text().to_owned();
