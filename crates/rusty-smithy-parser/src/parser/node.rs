@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{Kind, ParseError, Parser, decode_string};
+use super::{Kind, ParseError, Parser};
+use crate::literal::decode_string;
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
@@ -20,16 +21,15 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
-        let value = if self.current.kind == Kind::Identifier {
-            self.text().to_owned()
-        } else {
-            self.quoted_text()
-                .ok_or_else(|| self.error("expected identifier or quoted key"))?
-        };
-        Ok(SpannedText {
-            value,
-            span: self.advance(),
-        })
+        const EXPECTED_KEY: &str = "expected identifier or quoted key";
+        match self.current.kind {
+            Kind::Identifier => {
+                let span = self.advance();
+                Ok(self.name(span))
+            }
+            Kind::Quoted => self.parse_string(EXPECTED_KEY),
+            _ => Err(self.error(EXPECTED_KEY)),
+        }
     }
 
     pub(super) fn parse_string(

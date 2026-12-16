@@ -10,7 +10,6 @@ use rusty_smithy_ast::{
 };
 
 use crate::lexer::{Kind, Token, next_token};
-use crate::literal::decode_string;
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -240,10 +239,7 @@ impl Parser<'_> {
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
-            if self.current.kind == Kind::Number
-                && self.source[self.current.span.end..].starts_with('.')
-                && !self.supports_2_1_syntax()
-            {
+            if !self.supports_2_1_syntax() && self.is_member_index_prefix() {
                 return Err(self.error("member indexes require Smithy 2.1"));
             }
             let name = self.expect(Kind::Identifier, "expected member name")?;
@@ -265,6 +261,15 @@ impl Parser<'_> {
             },
             end,
         ))
+    }
+
+    fn is_member_index_prefix(&self) -> bool {
+        self.current.kind == Kind::Number
+            && self.text().starts_with(|ch| matches!(ch, '1'..='9'))
+            && self.text().bytes().all(|byte| byte.is_ascii_digit())
+            && self.source[self.current.span.end..]
+                .strip_prefix('.')
+                .is_some_and(|tail| tail.starts_with([' ', '\t']))
     }
 
     fn parse_member(&mut self, name: Range<usize>) -> Result<Member, ParseError> {
@@ -336,13 +341,6 @@ impl Parser<'_> {
             message,
         })?;
         Ok(value)
-    }
-
-    fn quoted_text(&self) -> Option<String> {
-        if self.current.kind != Kind::Quoted {
-            return None;
-        }
-        decode_string(self.text())
     }
 }
 
