@@ -134,10 +134,10 @@ impl Model {
     fn invalid_recursions(&self) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
-        let mut unions = BTreeSet::new();
+        let mut pending_unions = BTreeSet::new();
         let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut terminating = Vec::new();
-        for (id, shape) in &self.shapes {
+        'shapes: for (id, shape) in &self.shapes {
             let id = id.as_str();
             match shape {
                 ResolvedShape::List(fields) | ResolvedShape::Map(fields) => {
@@ -179,7 +179,6 @@ impl Model {
                     }
                 }
                 ResolvedShape::Union(fields) if !fields.is_empty() => {
-                    let _ = unions.insert(id);
                     for field in fields {
                         if matches!(
                             self.shapes.get(&field.target),
@@ -188,31 +187,33 @@ impl Model {
                             parents.entry(&field.target).or_default().push(id);
                         } else {
                             terminating.push(id);
-                            break;
+                            continue 'shapes;
                         }
                     }
+                    let _ = pending_unions.insert(id);
                 }
                 _ => {}
             }
         }
         while let Some(id) = terminating.pop() {
-            let _ = unions.remove(id);
             if let Some(containers) = parents.remove(id) {
                 for parent in containers {
                     // A union needs one terminating alternative, a structure
                     // needs every required member (including repeated targets).
-                    if let Some(count) = remaining.get_mut(parent) {
+                    let is_terminating = if let Some(count) = remaining.get_mut(parent) {
                         *count -= 1;
-                        if *count != 0 {
-                            continue;
-                        }
+                        *count == 0
+                    } else {
+                        pending_unions.remove(parent)
+                    };
+                    if is_terminating {
+                        terminating.push(parent);
                     }
-                    terminating.push(parent);
                 }
             }
         }
-        add_cycles(&edges, &mut unions);
-        unions
+        add_cycles(&edges, &mut pending_unions);
+        pending_unions
     }
 }
 
