@@ -23,10 +23,7 @@ impl Parser<'_> {
         });
     }
 
-    pub(super) fn parse_annotations(
-        &mut self,
-        save: impl FnMut(SpannedText),
-    ) -> Result<Annotations, ParseError> {
+    pub(super) fn parse_annotations(&mut self) -> Result<Annotations, ParseError> {
         let documentation = if self.adjacent_documentation.take() == Some(self.current.span.start) {
             self.dangling_documentation.pop().map(|span| {
                 let value = self.source[span.clone()]
@@ -47,18 +44,15 @@ impl Parser<'_> {
         };
         Ok(Annotations {
             documentation,
-            traits: self.parse_traits(save)?,
+            traits: self.parse_traits()?,
         })
     }
 
-    fn parse_traits(
-        &mut self,
-        mut save: impl FnMut(SpannedText),
-    ) -> Result<Vec<Trait>, ParseError> {
+    fn parse_traits(&mut self) -> Result<Vec<Trait>, ParseError> {
         let mut traits = Vec::new();
         while self.current.kind == Kind::At {
             traits.push(self.parse_trait()?);
-            self.skip_whitespace(&mut save);
+            self.skip_whitespace();
         }
         Ok(traits)
     }
@@ -69,13 +63,13 @@ impl Parser<'_> {
         let id = self.parse_shape_id(first, IdContext::RootOrMember)?;
         let value = if self.current.kind == Kind::LeftParen {
             let _ = self.advance();
-            self.skip_whitespace(|_| {});
+            self.skip_whitespace();
             let value = if self.current.kind == Kind::RightParen {
                 None
             } else {
                 Some(self.parse_trait_value()?)
             };
-            self.skip_whitespace(|_| {});
+            self.skip_whitespace();
             let _ = self.expect(Kind::RightParen, "expected ) after trait value")?;
             value
         } else {
@@ -88,10 +82,7 @@ impl Parser<'_> {
         })
     }
 
-    pub(super) fn parse_apply(
-        &mut self,
-        mut save_documentation: impl FnMut(SpannedText),
-    ) -> Result<Statement, ParseError> {
+    pub(super) fn parse_apply(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after apply")?;
         let first = self.expect(Kind::Identifier, "expected apply target")?;
@@ -99,12 +90,12 @@ impl Parser<'_> {
         if !self.current.kind.is_whitespace() {
             return Err(self.error("expected whitespace after apply target"));
         }
-        self.skip_whitespace(&mut save_documentation);
+        self.skip_whitespace();
         let is_block = self.current.kind == Kind::LeftBrace;
         let traits = if is_block {
             let _ = self.advance();
-            self.skip_whitespace(&mut save_documentation);
-            let traits = self.parse_traits(save_documentation)?;
+            self.skip_whitespace();
+            let traits = self.parse_traits()?;
             let _ = self.expect(Kind::RightBrace, "expected } after apply traits")?;
             traits
         } else {

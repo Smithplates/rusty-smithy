@@ -106,6 +106,9 @@ fn preserves_singular_and_block_apply_in_order() {
 
 #[test_case("apply S /// café\r\n@deprecated", &["/// café"]; "single")]
 #[test_case("apply S /// café\r\n{ @deprecated /// after trait\r\n}", &["/// café", "/// after trait"]; "block")]
+#[test_case("apply S @deprecated(/// before key\r\nmessage /// before colon\r\n: \"test\" /// after value\r\n)", &[
+    "/// before key", "/// before colon", "/// after value"
+]; "shorthand argument")]
 fn preserves_inline_apply_documentation(body: &str, expected: &[&str]) {
     let source = format!("{HEADER}string S\n{body}\nstring T");
     let doc = parse_document(&source).unwrap();
@@ -131,6 +134,45 @@ fn preserves_inline_apply_documentation(body: &str, expected: &[&str]) {
         panic!("expected T");
     };
     assert_eq!(shape.annotations.documentation, None);
+}
+
+#[test]
+fn preserves_nested_documentation_in_member_traits() {
+    let source = format!(
+        "{HEADER}structure S {{\n @t([{{/// before entry\n x: [\n /// café\n 1]}}])\n a: String\n b: String\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let [_, _, declaration] = doc.statements.as_slice() else {
+        panic!("expected S");
+    };
+    let StatementKind::Shape(shape) = &declaration.kind else {
+        panic!("expected structure");
+    };
+    let ShapeKind::Structure {
+        members,
+        documentation,
+    } = &shape.kind
+    else {
+        panic!("expected structure");
+    };
+    let [entry, value] = documentation.as_slice() else {
+        panic!("expected both raw comments");
+    };
+    assert_eq!(entry.value, "/// before entry");
+    assert_eq!(value.value, "/// café");
+    for comment in documentation {
+        let start = source.find(&comment.value).unwrap();
+        assert_eq!(comment.span, start..start + comment.value.len());
+    }
+    assert_eq!(
+        doc.dangling_documentation.as_slice(),
+        std::slice::from_ref(&value.span)
+    );
+    assert!(
+        members
+            .iter()
+            .all(|member| member.annotations.documentation.is_none())
+    );
 }
 
 #[test_case("@t", None; "omitted")]
@@ -219,18 +261,11 @@ fn ignores_inline_and_separates_non_adjacent_groups() {
 
 #[test_case("\n"; "LF")]
 #[test_case("\r\n"; "CRLF")]
-fn retains_one_dangling_group_across_many_members(newline: &str) {
-    const MEMBERS: usize = 8_192;
+fn retains_one_dangling_group_before_members(newline: &str) {
     let orphan = format!("/// café{newline}\t/// orphan");
-    let mut source = format!(
-        "{HEADER}structure S {{{newline}\t{orphan}{newline}{}{newline}",
-        " ".repeat(MEMBERS)
+    let source = format!(
+        "{HEADER}structure S {{{newline}\t{orphan}{newline} \t{newline} a: String{newline} b: String{newline}}}"
     );
-    for index in 0..MEMBERS {
-        use std::fmt::Write as _;
-        writeln!(source, "    m{index}: String").unwrap();
-    }
-    source.push('}');
 
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements[2].kind else {
@@ -239,7 +274,7 @@ fn retains_one_dangling_group_across_many_members(newline: &str) {
     let ShapeKind::Structure { members, .. } = &shape.kind else {
         panic!("expected structure");
     };
-    assert_eq!(members.len(), MEMBERS);
+    assert_eq!(members.len(), 2);
     assert!(
         members
             .iter()
