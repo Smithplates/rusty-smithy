@@ -1,7 +1,7 @@
 # rusty-smithy
 
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
-in early development. `rusty_smithy_parser::parse_document` parses `$version`,
+in early development. `rusty_smithy_parser::parse_document` parses controls,
 `metadata`, `namespace`, `use`, all 13 simple shape types and structures with explicit
 member targets into an owned, unresolved AST. See the [design](DESIGN.md),
 [2.1 delivery plan](PLAN.md)
@@ -9,7 +9,11 @@ and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
 
 Headers accept `"2"`, `"2.0"` or no directive, selecting the supported 2.0
 subset. A version text block must decode to exactly `2` or `2.0`, without
-a trailing newline. Other controls, traits, mixins, defaults and member-qualified
+a trailing newline. Controls precede metadata and namespace. Keys are unique
+after decoding. `Document::operation_input_suffix()` and `operation_output_suffix()`
+read `$operationInputSuffix` and `$operationOutputSuffix` per file, defaulting
+to `Input` and `Output`. Unknown controls remain in the syntax tree only.
+Inline operations, traits, mixins, defaults and member-qualified
 structure targets are unsupported. Statements, imports and structure
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between

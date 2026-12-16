@@ -1,0 +1,33 @@
+# Control comparison
+
+Checked with Smithy Java [`4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L257-L320)
+and explicit `"2.0"`. To reproduce, pass `overrides.smithy` and `defaults.smithy`
+to `Model.assembler().addUnparsedModel` by filename and contents, then call
+`assemble()`. Project non-member shapes in `example.controls` by ID:
+
+```text
+structure example.controls#Message
+  name: example.controls#Name
+string example.controls#Name
+```
+
+Assembling `wrong-type.smithy` alone reports `Expected string, but found number.`
+at 2:25. Rust reports the same value span. With `$x: true` followed by
+`$"\u0078": 1`, both reject duplicate `x`; Java points at `1`, Rust at the
+second key.
+
+In separate Java probes, `operation Read { input := {}, output := {} }`
+after the fixture headers and namespace generated `ReadRequest` and
+`ReadResponse` with overrides, `ReadInput` and `ReadOutput` without.
+Rust tests the suffixes directly until inline operations are supported.
+
+Deliberate differences:
+
+- Java accepts `$operationInputSuffix: String` and generates `ReadString`.
+  Rust distinguishes shape IDs from literal strings and rejects this value.
+- Java warns on unknown controls and reports `DANGER` for `Missing` in
+  `$unknown: [Missing]`. Rust follows the [control rule](https://smithy.io/2.0/spec/idl.html#control-section):
+  parse the node but ignore its contents during assembly.
+- Java rejects `metadata a = #hex "01"` under `"2.0"` but produces `"AQ=="`
+  under `"2"` and `"2.1"`. Rust selects 2.0 for `"2"` and omitted versions,
+  rejects tagged literals in both, and rejects explicit `"2.1"` at the version.

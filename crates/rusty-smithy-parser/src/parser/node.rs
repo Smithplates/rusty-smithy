@@ -19,7 +19,7 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
+    pub(super) fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
         let value = if self.current.kind == Kind::Identifier {
             self.text().to_owned()
         } else {
@@ -32,7 +32,7 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_node(&mut self, depth: usize) -> Result<Node, ParseError> {
+    pub(super) fn parse_node(&mut self, depth: usize) -> Result<Node, ParseError> {
         let start = self.current.span.start;
         let kind = match self.current.kind {
             Kind::LeftBrace | Kind::LeftBracket if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
@@ -62,6 +62,9 @@ impl Parser<'_> {
                 NodeKind::Number(value)
             }
             Kind::Identifier => self.parse_node_identifier()?,
+            Kind::Hash if !self.supports_2_1_syntax() => {
+                return Err(self.error("tagged string literals require Smithy 2.1"));
+            }
             _ => return Err(self.error("expected node value")),
         };
         Ok(Node {
