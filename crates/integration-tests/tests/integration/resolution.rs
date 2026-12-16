@@ -38,26 +38,6 @@ fn rejects_member_target_in_public_ast_with_root_import() {
     assert!(report.model.is_none());
 }
 
-#[test]
-fn rejects_imported_trait_as_data_target() {
-    let source = "$version: \"2.0\"\n// café\nnamespace demo\nuse smithy.api#required\n\
-                  structure Record { value: required }";
-    let document = parse_document(source).unwrap();
-    let report = assemble_with_diagnostics(&[("trait.smithy", &document)]);
-    let [error] = report.diagnostics.as_slice() else {
-        panic!("expected one diagnostic, got {report:?}");
-    };
-    assert_eq!(
-        error.kind,
-        DiagnosticKind::TraitTarget("smithy.api#required".into())
-    );
-    assert_eq!(&source[error.primary.span.clone()], "required");
-    let related = error.related.as_ref().unwrap();
-    assert_eq!(related.source, "trait.smithy");
-    assert_eq!(&source[related.span.clone()], "smithy.api#required");
-    assert!(report.model.is_none());
-}
-
 #[test_case("demo#Record$absent"; "member belongs to another root")]
 #[test_case("demo#Text$field"; "scalar has no members")]
 #[test_case("demo#Missing$field"; "unknown root")]

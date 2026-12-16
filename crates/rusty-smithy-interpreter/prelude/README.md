@@ -48,6 +48,13 @@ update the resource SHA-256 and provenance in `Catalog.java` and this file.
 It checks same-namespace private targets and Java's `PrivateAccess` and
 `Target` errors. Rust excludes private shapes from implicit prelude lookup
 outside `smithy.api`; Java resolves them before checking access.
+
+For an unused `use smithy.api#TraitDiffRule` outside `smithy.api`,
+pinned Java 1.75.1 accepts the model without events. Rust emits
+`WARNING UnknownImport`: `assemble` stops, while `assemble_with_diagnostics`
+retains the model. If a member uses the import, Rust also emits `UnknownTarget`
+and drops the model; Java emits `PrivateAccess`.
+
 Java accepts `metadata ref = TraitDiffRule` and `metadata ref = http$missing`;
 Rust requires public prelude roots and checks that referenced members exist.
 For `metadata ref = Missing`, both report `DANGER`: Rust emits

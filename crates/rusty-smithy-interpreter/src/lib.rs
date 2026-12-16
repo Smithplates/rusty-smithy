@@ -173,18 +173,7 @@ fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Op
     if declarations.contains_key(id) {
         return Some(RootKind::Data);
     }
-    prelude::lookup(id).and_then(|shape| classify_prelude_root(shape, namespace))
-}
-
-fn classify_prelude_root(shape: &prelude::Shape, namespace: &str) -> Option<RootKind> {
-    if !shape.is_visible_from(namespace) {
-        return None;
-    }
-    Some(if shape.is_trait {
-        RootKind::Trait
-    } else {
-        RootKind::Data
-    })
+    prelude::lookup(id).and_then(|shape| shape.root_kind_from(namespace))
 }
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {

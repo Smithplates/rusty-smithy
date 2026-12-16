@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rusty_smithy_ast::{ShapeKind, SpannedText};
 
-use crate::{Declarations, ImportBinding, RootKind, classify_prelude_root, prelude};
+use crate::{Declarations, ImportBinding, RootKind, prelude};
 
 struct ShapeId<'a> {
     root: &'a str,
@@ -54,9 +54,7 @@ pub(super) fn resolve_relative_root<'a>(
     if declarations.contains_key(&local) {
         return (local, Some(RootKind::Data), None);
     }
-    if let Some(kind) =
-        prelude::by_name(root).and_then(|shape| classify_prelude_root(shape, namespace))
-    {
+    if let Some(kind) = prelude::by_name(root).and_then(|shape| shape.root_kind_from(namespace)) {
         return (format!("smithy.api#{root}"), Some(kind), None);
     }
     (local, None, None)
