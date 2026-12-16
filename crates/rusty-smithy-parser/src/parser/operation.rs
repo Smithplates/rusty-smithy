@@ -115,6 +115,29 @@ mod tests {
     use super::{OperationIo, Property, ShapeKind};
     use crate::{parse_document, parser::preview};
 
+    #[test_case("input", "[String]", "[]"; "list input")]
+    #[test_case("output", "{Key: [String]}", "{}"; "map output")]
+    fn preview_preserves_inline_collection_and_default(role: &str, target: &str, default: &str) {
+        let source = format!("{{ {role} := {{ names: {target} = {default}\n}} }}");
+        let document = parse_document("namespace example").unwrap();
+        let (ShapeKind::Operation(properties), _) =
+            preview(&source).parse_operation("Read", &document).unwrap()
+        else {
+            panic!()
+        };
+        let (Property::Input(OperationIo::Inline(shape))
+        | Property::Output(OperationIo::Inline(shape))) = &properties[0].kind
+        else {
+            panic!()
+        };
+        let member = &shape.kind.members()[0];
+        assert_eq!(&source[member.target.span().unwrap().clone()], target);
+        assert_eq!(
+            &source[member.default.as_ref().unwrap().span.clone()],
+            default
+        );
+    }
+
     #[test_case("input"; "inline request")]
     #[test_case("output"; "inline response")]
     fn preview_preserves_index_and_decodes_member_trait(role: &str) {

@@ -6,7 +6,7 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, EnumKind, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
+    Document, EnumKind, Shape, ShapeKind, SimpleType, SpannedText, StatementKind,
 };
 
 mod aggregate;
@@ -17,6 +17,7 @@ mod metadata;
 mod operation;
 pub mod prelude;
 mod shape_id;
+mod target;
 mod traits;
 use shape_id::{Scope, ShapeId};
 
@@ -31,7 +32,7 @@ pub type Traits = BTreeMap<String, MetadataValue>;
 /// A model assembled from one or more Smithy documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
-    /// User declarations keyed by absolute shape ID.
+    /// User and synthetic declarations keyed by absolute shape ID.
     pub shapes: BTreeMap<String, ResolvedShape>,
     /// Model-wide metadata keyed by literal name.
     pub metadata: BTreeMap<String, MetadataValue>,
@@ -311,9 +312,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     }
     applications.resolve_enums(files, emit)?;
     let mut defaults = BTreeMap::new();
-    let traits = applications.finish(&mut defaults, emit)?;
-    let mut resolved = BTreeMap::new();
-    let mut ordered = Vec::new();
+    let mut resolver = target::Resolver {
+        declarations: &declarations,
+        model: Model {
+            shapes: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            traits: applications.finish(&mut defaults, emit)?,
+        },
+        ordered: Vec::new(),
+    };
     let mut io_uses = operation::IoUses::default();
     for (&(source, document), imports) in files.iter().zip(bindings) {
         let namespace = namespace(document);
@@ -330,14 +337,24 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                     related: Some(SourceRange::new(source, &import.span)),
                 })?;
             }
-            let fields = resolve_members(shape, source, scope, &declarations, &traits, emit)?;
+            let members = shape.kind.members();
+            let mut fields = Vec::with_capacity(members.len());
+            for member in members {
+                let target =
+                    resolver.resolve(source, namespace, &imports, &member.target, 0, emit)?;
+                fields.push(ResolvedMember {
+                    name: member.name.value.clone(),
+                    // Keep positions for later diagnostics when resolution failed.
+                    target: target.unwrap_or_default(),
+                });
+            }
             let definition = match &shape.kind {
                 ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
                     properties,
                     source,
                     scope,
                     &declarations,
-                    &traits,
+                    &resolver.model.traits,
                     &mut io_uses,
                     emit,
                 )?),
@@ -349,75 +366,24 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 ShapeKind::Union { .. } => ResolvedShape::Union(fields),
             };
             // Rejected prelude collisions have no declaration to validate.
-            let Some((declared_id, _)) = declarations.get_key_value(&id) else {
+            if !declarations.contains_key(&id) {
                 continue;
-            };
-            if let Entry::Vacant(entry) = resolved.entry(id) {
-                ordered.push((declared_id.as_str(), source, shape));
+            }
+            if let Entry::Vacant(entry) = resolver.model.shapes.entry(id) {
+                resolver.ordered.push((
+                    entry.key().clone(),
+                    source,
+                    aggregate::Origin::Named(shape),
+                ));
                 let _ = entry.insert(definition);
             }
         }
     }
-    let mut model = Model {
-        shapes: resolved,
-        metadata: BTreeMap::new(),
-        traits,
-    };
-    model.check_aggregates(&ordered, emit)?;
-    model.check_defaults(&ordered, &defaults, emit)?;
+    let mut model = resolver.model;
+    model.check_aggregates(&resolver.ordered, emit)?;
+    model.check_defaults(&resolver.ordered, &defaults, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
-}
-
-fn resolve_members<E>(
-    shape: &Shape,
-    source: &str,
-    scope: Scope<'_>,
-    declarations: &Declarations<'_>,
-    traits: &BTreeMap<String, Traits>,
-    emit: &mut Emit<'_, E>,
-) -> Result<Vec<ResolvedMember>, E> {
-    let members = shape.kind.members();
-    let mut fields = Vec::with_capacity(members.len());
-    for member in members {
-        let (Target::Absolute(text) | Target::Relative(text)) = &member.target else {
-            fields.push(ResolvedMember {
-                name: member.name.value.clone(),
-                target: UNIT.into(),
-            });
-            continue;
-        };
-        let (target, import) = ShapeId::split(&text.value).resolve(scope, declarations);
-        let is_trait = traits
-            .get(&target)
-            .is_some_and(|values| values.contains_key("smithy.api#trait"))
-            || prelude::lookup(&target).is_some_and(|shape| shape.is_public && shape.is_trait);
-        let problem = if is_trait {
-            Some(DiagnosticKind::TraitTarget(target.clone()))
-        } else if !declarations.contains_key(&target) && !prelude::is_member_target(&target) {
-            Some(DiagnosticKind::UnknownTarget(target.clone()))
-        } else if declarations
-            .get(&target)
-            .is_some_and(|(_, s)| matches!(s.kind, ShapeKind::Operation(_)))
-            || operation::is_io(traits.get(&target))
-        {
-            Some(DiagnosticKind::InvalidMemberTarget(target.clone()))
-        } else {
-            None
-        };
-        if let Some(kind) = problem {
-            emit(Diagnostic {
-                kind,
-                primary: SourceRange::new(source, &text.span),
-                related: import.map(|binding| SourceRange::new(source, &binding.span)),
-            })?;
-        }
-        fields.push(ResolvedMember {
-            name: member.name.value.clone(),
-            target,
-        });
-    }
-    Ok(fields)
 }
 
 fn namespace(document: &Document) -> &str {

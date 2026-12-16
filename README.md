@@ -28,6 +28,11 @@ documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
 statements; the final line break is optional.
 
+The [inline collection preview](crates/integration-tests/fixtures/inline)
+exercises `[T]` and `{K: V}` through three levels behind the 2.1 gate.
+Avoid `_Synthetic` names: assembly reserves generated IDs in the declaring
+namespace. The suffix is private. Use a named collection for shape-level traits.
+
 ```smithy
 $version: "2.0"
 metadata examples = [example.weather#Forecast, "Forecast"]

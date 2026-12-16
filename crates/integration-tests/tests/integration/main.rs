@@ -6,6 +6,7 @@ mod diagnostics;
 mod enums;
 mod headers;
 mod indexes;
+mod inline;
 mod lexical;
 mod metadata;
 mod nodes;

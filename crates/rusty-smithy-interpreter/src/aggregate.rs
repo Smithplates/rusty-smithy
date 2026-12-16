@@ -4,6 +4,36 @@ use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
 
 use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, prelude};
 
+pub(super) enum Origin<'a> {
+    Named(&'a Shape),
+    Inline(&'a Target, &'a std::ops::Range<usize>),
+}
+
+impl Origin<'_> {
+    fn span(&self, index: Option<usize>, kind: &DiagnosticKind) -> &std::ops::Range<usize> {
+        match self {
+            Self::Named(shape) => {
+                index
+                    .and_then(|i| shape.kind.members().get(i))
+                    .map_or(&shape.name.span, |member| {
+                        if matches!(kind, DiagnosticKind::UnexpectedMember(_)) {
+                            &member.name.span
+                        } else {
+                            member.target.span().unwrap_or(&member.name.span)
+                        }
+                    })
+            }
+            Self::Inline(target, span) => match (target, index) {
+                (Target::List { member, .. }, Some(0)) => member.span(),
+                (Target::Map { key, .. }, Some(0)) => key.span(),
+                (Target::Map { value, .. }, Some(1)) => value.span(),
+                _ => None,
+            }
+            .unwrap_or(span),
+        }
+    }
+}
+
 impl Model {
     /// Check aggregate constraints after checking unique names and resolving targets.
     ///
@@ -23,37 +53,23 @@ impl Model {
 
     pub(super) fn check_aggregates<E>(
         &self,
-        ordered: &[(&str, &str, &Shape)],
+        aggregates: &[(String, &str, Origin<'_>)],
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
-        for &(id, source, shape) in ordered {
-            if matches!(
-                shape.kind,
-                rusty_smithy_ast::ShapeKind::Simple(_) | rusty_smithy_ast::ShapeKind::Operation(_)
-            ) {
-                continue;
-            }
-            let name = &shape.name.span;
+        for (id, source, origin) in aggregates {
             for (index, kind) in self.aggregate_errors(id) {
-                let span = index
-                    .and_then(|i| shape.kind.members().get(i))
-                    .map_or(name, |member| match (&kind, &member.target) {
-                        (DiagnosticKind::UnexpectedMember(_), _) | (_, Target::EnumValue(_)) => {
-                            &member.name.span
-                        }
-                        (_, Target::Absolute(text) | Target::Relative(text)) => &text.span,
-                    });
                 emit(Diagnostic {
+                    primary: SourceRange::new(source, origin.span(index, &kind)),
                     kind,
-                    primary: SourceRange::new(source, span),
                     related: None,
                 })?;
             }
-            if recursive.contains(id) {
+            if recursive.contains(id.as_str()) {
+                let kind = DiagnosticKind::InvalidRecursion(id.clone());
                 emit(Diagnostic {
-                    kind: DiagnosticKind::InvalidRecursion(id.to_owned()),
-                    primary: SourceRange::new(source, name),
+                    primary: SourceRange::new(source, origin.span(None, &kind)),
+                    kind,
                     related: None,
                 })?;
             }

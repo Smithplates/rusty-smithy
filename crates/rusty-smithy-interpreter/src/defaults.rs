@@ -1,10 +1,8 @@
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::Shape;
-
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedShape, SourceRange, metadata, prelude,
+    ResolvedShape, SourceRange, aggregate::Origin, metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -26,11 +24,14 @@ impl Model {
 
     pub(super) fn check_defaults<E>(
         &self,
-        ordered: &[(&str, &str, &Shape)],
+        ordered: &[(String, &str, Origin<'_>)],
         locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for &(root, source, shape) in ordered {
+        for (root, source, origin) in ordered {
+            let Origin::Named(shape) = origin else {
+                continue;
+            };
             self.visit_defaults(root, |index, id, kind| {
                 let primary = locations.get(id).cloned().unwrap_or_else(|| {
                     let span =

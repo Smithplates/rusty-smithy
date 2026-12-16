@@ -413,7 +413,10 @@ pub struct Member {
     pub default: Option<Node>,
 }
 
-/// An explicit root reference or an implicit enum member target.
+/// Maximum number of inline collection delimiters nested along one target path.
+pub const MAX_INLINE_DEPTH: usize = 3;
+
+/// An unresolved member target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// Implicit `smithy.api#Unit` with an optional `=` assignment.
@@ -422,4 +425,32 @@ pub enum Target {
     Relative(SpannedText),
     /// A full shape ID such as `example.weather#City`.
     Absolute(SpannedText),
+    /// A Smithy 2.1 inline list.
+    List {
+        /// Includes both brackets.
+        span: Range<usize>,
+        /// Element target.
+        member: Box<Self>,
+    },
+    /// A Smithy 2.1 inline map.
+    Map {
+        /// Includes both braces.
+        span: Range<usize>,
+        /// Key target, checked for string type during assembly.
+        key: Box<Self>,
+        /// Value target.
+        value: Box<Self>,
+    },
+}
+
+impl Target {
+    /// Byte range of an explicit target. Enum members have implicit targets.
+    #[must_use]
+    pub fn span(&self) -> Option<&Range<usize>> {
+        match self {
+            Self::EnumValue(_) => None,
+            Self::Relative(text) | Self::Absolute(text) => Some(&text.span),
+            Self::List { span, .. } | Self::Map { span, .. } => Some(span),
+        }
+    }
 }

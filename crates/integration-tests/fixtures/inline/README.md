@@ -1,0 +1,41 @@
+# Inline collections, Smithy 2.1
+
+Run from this directory with JDK 25 and [Java `4a9450b`](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
+compiled under `$root/classes`:
+
+```sh
+cp="$root/classes:$root/smithy-model/src/main/resources"
+java -cp "$cp" Projection.java data.smithy other.smithy types.smithy
+java -cp "$cp" Projection.java types.smithy other.smithy data.smithy
+java -cp "$cp" Projection.java operation.smithy
+java -cp "$cp" Projection.java depth.smithy
+java -cp "$cp" Projection.java key.smithy
+```
+
+Both orders produce 13 shapes, five marked `smithy.api#synthetic`.
+`matches_java_graph_in_both_orders` compares the projection by following
+member edges instead of hard-coding generated suffixes:
+
+- `Record.names`, `Choice.names`, `Rows.member`, `Table.value` and
+  `Other.names` share a list of `example.types#Name`.
+- `Other.groups` maps prelude strings to that list. `Record.groups` is a
+  list of the same map.
+- `Other.local` resolves to a list of `example.data#Name`. `Directory.entries`
+  uses `example.types#Name` but generates its list in `example.types`.
+
+`operation.smithy` adds a string enum key and inline I/O. Java accepts the
+empty collection defaults and explicit enum default. `ReadInput.names` and
+the value of `ReadOutput.groups` share one synthetic string list.
+
+Java reports `Model` at `depth.smithy:3:38` (fourth opener) and `Target`
+at `key.smithy:3:27` (map opener). Rust's preview parser rejects the fourth
+opener; assembly locates invalid keys at the key target itself.
+Java's `SyntheticShapeValidator` warns on the reserved prefix. Rust documents
+the recommendation and errors on actual collisions, with both source ranges.
+Generated shapes and members are outside Rust's `apply` lookup, so attempts
+fail with `UnknownApplyTarget`.
+
+Public parsing still rejects explicit 2.1 and treats bare 2 as 2.0. Parser
+unit tests use the private preview. Integration tests mask the 2.1 syntax
+at equal byte length and supply the corresponding unresolved targets through
+the public AST, as for member indexes.
