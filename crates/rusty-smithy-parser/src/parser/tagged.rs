@@ -62,12 +62,13 @@ fn hex_pair(high: u8, low: u8) -> Option<u8> {
 
 fn hex_bytes(content: &str) -> Option<Vec<u8>> {
     let mut result = Vec::new();
-    for line in content.split('\n') {
-        let mut bytes = line.bytes();
+    for line in content.split_inclusive('\n') {
+        let mut bytes = line.bytes().peekable();
         while let Some(high) = bytes.next() {
             match high {
                 b'#' => break,
-                b' ' | b'\t' | b',' => {}
+                b'/' if bytes.peek() == Some(&b'/') && line.ends_with('\n') => break,
+                b' ' | b'\t' | b',' | b'\n' => {}
                 _ => result.push(hex_pair(high, bytes.next()?)?),
             }
         }
@@ -300,6 +301,8 @@ mod tests {
     #[test_case("#b \"\"\"\r\n  é😀\r\n  \"\"\"", r#""w6nwn5iACg==""#; "binary block preserves utf8 and newline")]
     #[test_case(r#"#hex "89 50 4e 47 0d 0A 1a 0a # png""#, r#""iVBORw0KGgo=""#; "hex png")]
     #[test_case(r#"#hex "ff,00""#, r#""/wA=""#; "comma between hex pairs")]
+    #[test_case("#hex \"ff // note\n00\"", r#""/wA=""#; "line comment between hex pairs")]
+    #[test_case("#hex \"\"\"\r\n  ff /// note\r\n  00\r\n  \"\"\"", r#""/wA=""#; "documentation comment between hex pairs")]
     #[test_case("#hex \"\"\"\n  81 # array\n  c1\tfb\n  \"\"\"", r#""gcH7""#; "hex block resumes after comment")]
     #[test_case("#hex \"# nothing\"", "\"\""; "empty hex")]
     #[test_case(r#"#timestamp "2024-01-01T05:30:00.123999+05:30""#, "1704067200.123"; "offset truncated to millis")]
@@ -333,6 +336,9 @@ mod tests {
     #[test_case("#hex \"abc\"", "\"abc\"", "expected hexadecimal byte pairs"; "odd hex digits")]
     #[test_case("#hex \"a b\"", "\"a b\"", "expected hexadecimal byte pairs"; "split pair")]
     #[test_case("#hex \"f,f\"", "\"f,f\"", "expected hexadecimal byte pairs"; "comma within hex pair")]
+    #[test_case("#hex \"f// note\nf\"", "\"f// note\nf\"", "expected hexadecimal byte pairs"; "line comment within hex pair")]
+    #[test_case("#hex \"ff // note\"", "\"ff // note\"", "expected hexadecimal byte pairs"; "unterminated hex line comment")]
+    #[test_case("#hex \"ff / note\n00\"", "\"ff / note\n00\"", "expected hexadecimal byte pairs"; "single slash between hex pairs")]
     #[test_case("#hex \"é\"", "\"é\"", "expected hexadecimal byte pairs"; "nonhex utf8")]
     #[test_case("{#re \"key\":0}", "#", "expected identifier or quoted key"; "object key")]
     fn rejects_invalid_tagged_nodes(input: &str, token: &str, message: &str) {

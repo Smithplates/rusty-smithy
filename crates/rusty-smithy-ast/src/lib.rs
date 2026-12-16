@@ -36,7 +36,7 @@ impl Document {
             match &statement.kind {
                 StatementKind::Control { key, value } => {
                     if key.value == name
-                        && let NodeKind::String(text) = &value.kind
+                        && let Some(text) = value.string_value()
                     {
                         return Some(text);
                     }
@@ -119,6 +119,17 @@ pub struct Node {
     pub span: Range<usize>,
     /// Unresolved value.
     pub kind: NodeKind,
+}
+
+impl Node {
+    /// Returns decoded string text or the original spelling of a shape ID.
+    #[must_use]
+    pub fn string_value(&self) -> Option<&str> {
+        match &self.kind {
+            NodeKind::String(text) | NodeKind::ShapeId(text) => Some(text),
+            _ => None,
+        }
+    }
 }
 
 /// Node syntax, distinguishing quoted strings from syntactic shape IDs.

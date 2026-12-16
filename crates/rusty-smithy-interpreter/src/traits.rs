@@ -109,7 +109,7 @@ impl Applications {
                 emit(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, &annotation.id.span),
-                    related: binding.map(|import| SourceRange::new(source, &import.span)),
+                    related: binding.map(|import| SourceRange::new(source, &import.target.span)),
                 })?;
                 continue;
             };
@@ -146,13 +146,21 @@ impl Applications {
         declarations: &Declarations<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for span in &document.dangling_documentation {
-            emit(Diagnostic {
-                kind: Kind::DanglingDocumentation,
-                primary: SourceRange::new(source, span),
-                related: None,
-            })?;
-        }
+        let mut dangling = document.dangling_documentation.iter().peekable();
+        let mut warn_before = |offset, emit: &mut Emit<'_, E>| {
+            while let Some(span) = dangling.next_if(|span| span.start < offset) {
+                emit(Diagnostic {
+                    kind: Kind::DanglingDocumentation,
+                    primary: SourceRange::new(source, span),
+                    related: None,
+                })?;
+            }
+            Ok::<_, E>(())
+        };
+        let ordered = &mut |diagnostic: Diagnostic| {
+            warn_before(diagnostic.primary.span.start, emit)?;
+            emit(diagnostic)
+        };
         let file = File {
             source,
             scope,
@@ -169,7 +177,7 @@ impl Applications {
                         shape.annotations.documentation.as_ref(),
                         &shape.annotations.traits,
                         None,
-                        emit,
+                        ordered,
                     )?;
                     if let ShapeKind::Structure { members, .. } = &shape.kind {
                         for member in members {
@@ -180,7 +188,7 @@ impl Applications {
                                     member.annotations.documentation.as_ref(),
                                     &member.annotations.traits,
                                     member.index.as_ref(),
-                                    emit,
+                                    ordered,
                                 )?;
                             }
                         }
@@ -193,19 +201,20 @@ impl Applications {
                     } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                         Kind::ImmutablePrelude(id)
                     } else {
-                        self.attach(&file, &id, None, traits, None, emit)?;
+                        self.attach(&file, &id, None, traits, None, ordered)?;
                         continue;
                     };
-                    emit(Diagnostic {
+                    ordered(Diagnostic {
                         kind,
                         primary: SourceRange::new(source, &target.span),
-                        related: binding.map(|import| SourceRange::new(source, &import.span)),
+                        related: binding
+                            .map(|import| SourceRange::new(source, &import.target.span)),
                     })?;
                 }
                 _ => {}
             }
         }
-        Ok(())
+        warn_before(usize::MAX, emit)
     }
 
     pub(super) fn finish<E>(self, emit: &mut Emit<'_, E>) -> Result<BTreeMap<String, Traits>, E> {

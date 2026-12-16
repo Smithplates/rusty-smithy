@@ -65,6 +65,10 @@ assert!(model.shapes.contains_key("weather#Forecast"));
 
 Relative targets use file-local imports, then the current namespace across
 all files, then the supported prelude. Absolute targets bypass lookup.
+Private prelude shapes can be imported or targeted only within `smithy.api`.
+Metadata cannot reference private prelude IDs. Absolute metadata IDs can
+reference user-defined shapes and members. Trait definitions cannot be
+member targets.
 The model contains user declarations with absolute member targets. Errors
 identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
 

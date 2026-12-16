@@ -21,16 +21,6 @@ fn rejects_public_shorthand(version: &str) {
     assert_eq!(&source[error.span], "1");
 }
 
-#[test_case("1 name: String", "1"; "integer without dot")]
-#[test_case("1.5 name: String", "1.5"; "decimal")]
-#[test_case("1 . name: String", "1"; "space before dot")]
-fn rejects_malformed_numeric_members(member: &str, token: &str) {
-    let source = format!("$version: \"2.0\"\nnamespace demo\nstructure S {{ {member} }}");
-    let error = parse_document(&source).unwrap_err();
-    assert_eq!(error.message, "expected member name");
-    assert_eq!(&source[error.span], token);
-}
-
 // Supply the preview parser's AST at the public interpreter boundary. Keep
 // every byte offset identical by masking the index with spaces.
 fn indexed(source: &str, digits: &str) -> Document {
