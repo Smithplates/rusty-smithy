@@ -42,7 +42,7 @@ pub(super) fn assemble_metadata<E>(
                 }
                 Entry::Occupied(mut entry) => {
                     let (previous, first_source, first_span) = entry.get_mut();
-                    if !previous.merge(resolved) {
+                    if !previous.merge(resolved, true) {
                         emit(Diagnostic {
                             kind: DiagnosticKind::MetadataConflict(key.value.clone()),
                             primary: SourceRange::new(source, &value.span),
@@ -60,10 +60,10 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
-    /// Concatenate arrays or retain equal values. Leave conflicts unchanged.
-    pub(super) fn merge(&mut self, other: Self) -> bool {
+    /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.
+    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> bool {
         match (self, other) {
-            (Self::Array(previous), Self::Array(values)) => {
+            (Self::Array(previous), Self::Array(values)) if concatenate_arrays => {
                 previous.extend(values);
                 true
             }
@@ -81,8 +81,11 @@ pub(super) fn resolve_node<E>(
 ) -> Result<Option<MetadataValue>, E> {
     let mut valid = true;
     let value = lower_node(node, &mut |value, span| {
-        let (id, _) = ShapeId::split(value).resolve(scope, shapes);
-        if !ShapeId::split(&id).exists(shapes) {
+        let (id, import) = ShapeId::split(value).resolve(scope, shapes);
+        if !ShapeId::split(&id).exists(shapes, |shape| match scope {
+            Scope::Metadata => shape.is_public,
+            Scope::File { namespace, .. } => shape.is_visible_from(namespace),
+        }) {
             valid = false;
             let kind = match scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
@@ -91,7 +94,7 @@ pub(super) fn resolve_node<E>(
             emit(Diagnostic {
                 kind,
                 primary: SourceRange::new(source, span),
-                related: None,
+                related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
             })?;
         }
         Ok::<_, E>(id)
