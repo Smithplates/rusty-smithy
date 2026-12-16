@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use rusty_smithy_ast::SimpleType;
 use rusty_smithy_interpreter::{MetadataValue, Model, ModelVisitor, ResolvedMember};
@@ -59,15 +60,13 @@ struct IdlWriter<'a> {
 }
 
 impl<'a> IdlWriter<'a> {
-    fn add_shape(&mut self, id: &'a str, keyword: &str, body: &str) -> Result<(), String> {
+    fn start_shape(&mut self, id: &'a str, keyword: &str) -> Result<&mut String, String> {
         let (namespace, name) = id
             .split_once('#')
             .ok_or_else(|| format!("expected absolute shape ID: {id}"))?;
-        self.namespaces
-            .entry(namespace)
-            .or_default()
-            .push((name, format!("\n{keyword} {name}{body}\n")));
-        Ok(())
+        let shapes = self.namespaces.entry(namespace).or_default();
+        shapes.push((name, format!("\n{keyword} {name}")));
+        Ok(&mut shapes.last_mut().expect("just pushed a declaration").1)
     }
 }
 
@@ -85,7 +84,8 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
     }
 
     fn visit_simple(&mut self, id: &'a str, kind: SimpleType) -> Result<(), Self::Error> {
-        self.add_shape(id, kind.keyword(), "")
+        self.start_shape(id, kind.keyword())?.push('\n');
+        Ok(())
     }
 
     fn visit_structure(
@@ -93,16 +93,14 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         id: &'a str,
         members: &[ResolvedMember],
     ) -> Result<(), Self::Error> {
-        let mut file = String::from(" {\n");
+        let declaration = self.start_shape(id, "structure")?;
+        declaration.push_str(" {\n");
         for member in members {
-            file.push_str("    ");
-            file.push_str(&member.name);
-            file.push_str(": ");
-            file.push_str(&member.target);
-            file.push('\n');
+            writeln!(declaration, "    {}: {}", member.name, member.target)
+                .expect("writing to a String cannot fail");
         }
-        file.push('}');
-        self.add_shape(id, "structure", &file)
+        declaration.push_str("}\n");
+        Ok(())
     }
 }
 
