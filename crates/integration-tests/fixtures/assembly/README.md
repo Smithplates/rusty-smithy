@@ -27,3 +27,15 @@ Rust files when the namespace is `metadata`.
 Pinned Java emits a 2.1 IDL header even for this 2.0 subset. Only the test
 reader substitutes 2.0 for that header; it never rewrites the body. JSON ASTs
 pass unchanged. Do not use this adaptation to infer general 2.1 support.
+
+## Lexical cases
+
+`lexical.smithy` adapts the comma-only line from
+[optional-commas](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/test/resources/software/amazon/smithy/model/loader/valid/optional-commas.smithy)
+to a metadata-only 2.0 document. Compare `lexical.json` with both LF and
+CRLF inputs. The final text-block line sets the six-space common indent.
+
+`incomplete-decimal.smithy` changes only the version in
+[decimal-with-no-digit-after-metadata](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/test/resources/software/amazon/smithy/model/loader/invalid/numbers/decimal-with-no-digit-after-metadata.smithy)
+from 2.1 to 2.0. Java reports `1.` at 4:16. Rust tokenizes `1` and points
+at the unexpected dot at 4:17, keeping punctuation separate for member indexes.

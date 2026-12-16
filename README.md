@@ -8,7 +8,8 @@ member targets into an owned, unresolved AST. See the [design](DESIGN.md),
 and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
 
 Headers accept `"2"`, `"2.0"` or no directive, selecting the supported 2.0
-subset. Other controls, traits, mixins, defaults and member-qualified
+subset. A version text block must decode to exactly `2` or `2.0`, without
+a trailing newline. Other controls, traits, mixins, defaults and member-qualified
 structure targets are unsupported. Statements, imports and structure
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between

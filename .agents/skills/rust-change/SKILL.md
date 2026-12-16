@@ -11,7 +11,9 @@ description: Implement or change a Smithy rule in the Rust workspace with focuse
    Select the owner: source data in `rusty-smithy-ast`, syntax in
    `rusty-smithy-parser`, resolution and validation in `rusty-smithy-interpreter`.
    Exercise public boundaries from `crates/integration-tests/tests/`.
-3. Table-drive related cases with labeled failures. Keep one behavior per test.
+3. Parameterize related examples with named `#[test_case]` attributes.
+   Verify separate entries with `cargo test -- --list`. Use loops for generated
+   checks within a case, not for a table of independent examples.
    Put unit tests in a final `#[cfg(test)] mod tests`. Avoid snapshots of
    unrelated fields and helpers that duplicate the production logic.
 4. Use slices for temporary reads, owned values for persisted syntax and enums

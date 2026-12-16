@@ -159,6 +159,55 @@ fn scan_string(rest: &str, delimiter: &str, mut kind: Kind) -> (Kind, usize) {
 #[cfg(test)]
 mod tests {
     use super::{Kind, Token, next_token};
+    use test_case::test_case;
+
+    fn assert_token_progress(source: &str) {
+        let mut offset = 0;
+        loop {
+            let Token { kind, span } = next_token(source, offset);
+            assert_eq!(span.start, offset);
+            if kind == Kind::Eof {
+                assert_eq!(span, source.len()..source.len());
+                break;
+            }
+            assert!(span.end > offset && source.is_char_boundary(span.end));
+            offset = span.end;
+        }
+    }
+
+    #[test_case(r#""é\"\\\u0041🦀""#; "escaped string")]
+    #[test_case("__9_name"; "identifier")]
+    #[test_case("-123.004E+005"; "signed exponent")]
+    #[test_case("// α\r\n/// β\r\ntrue"; "comments")]
+    #[test_case("\"\"\" \t\r\né \\\"\"\"\r\n\"\"\""; "text block")]
+    fn every_utf8_truncation_preserves_byte_spans(value: &str) {
+        let source = format!("metadata x=[{value}]");
+        for end in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+            let prefix = &source[..end];
+            assert_token_progress(prefix);
+            let result = crate::parse_document(prefix);
+            if prefix.is_empty() || end == source.len() {
+                assert!(result.is_ok(), "{prefix:?}: {result:?}");
+            } else {
+                let span = result.unwrap_err().span;
+                assert!(prefix.get(span.clone()).is_some(), "{prefix:?}: {span:?}");
+                assert!(
+                    !span.is_empty() || span.start == end,
+                    "{prefix:?}: {span:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_deep_input_at_first_excess_container_after_long_tokens() {
+        let prefix = format!("// {}\r\nmetadata x{}=", "é".repeat(4096), "_".repeat(4096));
+        let source = format!("{prefix}{}null{}", "[".repeat(4096), "]".repeat(4096));
+        assert_token_progress(&source);
+        let error = crate::parse_document(&source).unwrap_err();
+        let start = prefix.len() + rusty_smithy_ast::MAX_NODE_DEPTH;
+        assert_eq!(error.span, start..start + 1);
+    }
 
     fn assert_tokens(cases: &[(&str, Kind, &str)]) {
         let offset = "é".len();

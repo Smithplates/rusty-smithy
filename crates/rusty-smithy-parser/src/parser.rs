@@ -290,9 +290,12 @@ impl Parser<'_> {
         self.skip_space();
         let _ = self.expect(Kind::Colon, "expected colon after version")?;
         self.skip_space();
-        let value = self
-            .quoted_text()
-            .ok_or_else(|| self.error("expected quoted version string"))?;
+        // A control value is a node; only the key excludes text blocks.
+        let value = match self.current.kind {
+            Kind::Quoted | Kind::TextBlock => decode_string(self.text()),
+            _ => None,
+        }
+        .ok_or_else(|| self.error("expected quoted version string"))?;
         if !matches!(value.as_str(), "2" | "2.0") {
             let mut parts = value.split('.');
             let is_number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
@@ -321,73 +324,69 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::{StatementKind, Version, parse_document};
 
-    #[test]
-    fn preserves_version_requirement_separately_from_selection() {
-        for (input, expected) in [
-            ("", None),
-            ("\t, // café", None),
-            ("$version: \"2\"", Some("2")),
-            ("$version\t:\t\"2.0\"", Some("2.0")),
-            (r#"$"version": "\u0032.0""#, Some("2.0")),
-        ] {
-            let document = parse_document(input).unwrap();
-            assert_eq!(document.effective_version, Version::V2_0);
-            let declared = document.statements.first().map(|statement| {
-                let StatementKind::Version(version) = &statement.kind else {
-                    panic!("expected version");
-                };
-                version.value.as_str()
-            });
-            assert_eq!(declared, expected, "{input}");
-        }
+    #[test_case("", None; "empty document")]
+    #[test_case("\t, // café", None; "trivia only")]
+    #[test_case("$version: \"2\"", Some("2"); "major only")]
+    #[test_case("$version\t:\t\"2.0\"", Some("2.0"); "major and minor with tabs")]
+    #[test_case(r#"$"version": "\u0032.0""#, Some("2.0"); "quoted key and escaped value")]
+    fn preserves_version_requirement_separately_from_selection(
+        input: &str,
+        expected: Option<&str>,
+    ) {
+        let document = parse_document(input).unwrap();
+        assert_eq!(document.effective_version, Version::V2_0);
+        let declared = document.statements.first().map(|statement| {
+            let StatementKind::Version(version) = &statement.kind else {
+                panic!("expected version");
+            };
+            version.value.as_str()
+        });
+        assert_eq!(declared, expected, "{input}");
     }
 
-    #[test]
-    fn rejects_invalid_versions_at_the_value() {
-        for (value, message) in [
-            ("2", "expected quoted version string"),
-            ("\"2", "expected quoted version string"),
-            ("\"2.\"", "malformed Smithy version"),
-            ("\"\"", "malformed Smithy version"),
-            ("\"1.0\"", "unsupported Smithy version"),
-            ("\"2.1\"", "unsupported Smithy version"),
-        ] {
-            let input = format!("$version: {value}");
-            let error = parse_document(&input).unwrap_err();
-            assert_eq!(error.message, message, "{input}");
-            assert_eq!(&input[error.span], value);
-        }
+    #[test_case("2", "expected quoted version string"; "unquoted value")]
+    #[test_case("\"2", "expected quoted version string"; "unterminated string")]
+    #[test_case("\"2.\"", "malformed Smithy version"; "missing minor")]
+    #[test_case("\"\"", "malformed Smithy version"; "empty string")]
+    #[test_case("\"1.0\"", "unsupported Smithy version"; "unsupported major")]
+    #[test_case("\"2.1\"", "unsupported Smithy version"; "unsupported minor")]
+    #[test_case("\"\"\"\n2.1\"\"\"", "unsupported Smithy version"; "unsupported text block version")]
+    #[test_case("\"\"\"\n2.0\n\"\"\"", "malformed Smithy version"; "trailing newline in text block")]
+    fn rejects_invalid_versions_at_the_value(value: &str, message: &str) {
+        let input = format!("$version: {value}");
+        let error = parse_document(&input).unwrap_err();
+        assert_eq!(error.message, message, "{input}");
+        assert_eq!(&input[error.span], value);
     }
 
-    #[test]
-    fn reports_first_unexpected_token() {
-        for (input, token) in [
-            ("$version:\"2\"\n$version:\"2\"", "$"),
-            ("namespace a\n$version:\"2\"", "$"),
-            ("namespace a\nnamespace b", "namespace"),
-            ("namespace a use b#C", "use"),
-            ("namespace a,\n", ","),
-            ("namespace,a", ","),
-            ("namespace a\rb", "\r"),
-            ("namespace a..b", "."),
-            ("namespace a.", ""),
-            ("namespace 9bad", "9"),
-            ("namespace a.💧", "💧"),
-            ("use b#C", "use"),
-            ("namespace a\nuse C", ""),
-            ("namespace a\nuse b#C$member", "$"),
-            ("namespace a\nuse b #C", " "),
-            ("namespace a\nuse b#", ""),
-            ("namespace a\nlist S", "list"),
-        ] {
-            let source = format!("// café\n{input}");
-            let error = parse_document(&source).unwrap_err();
-            assert_eq!(&source[error.span.clone()], token, "{input}");
-            if token.is_empty() {
-                assert_eq!(error.span.start, source.len());
-            }
+    #[test_case("$\"\"\"\nversion\"\"\": \"2.0\"", "\"\"\"\nversion\"\"\""; "text block key")]
+    #[test_case("$version:\"2\"\n$version:\"2\"", "$"; "duplicate version")]
+    #[test_case("namespace a\n$version:\"2\"", "$"; "version after namespace")]
+    #[test_case("namespace a\nnamespace b", "namespace"; "duplicate namespace")]
+    #[test_case("namespace a use b#C", "use"; "use on namespace line")]
+    #[test_case("namespace a,\n", ","; "comma after namespace name")]
+    #[test_case("namespace,a", ","; "comma after namespace keyword")]
+    #[test_case("namespace a\rb", "\r"; "bare carriage return")]
+    #[test_case("namespace a..b", "."; "consecutive namespace dots")]
+    #[test_case("namespace a.", ""; "trailing namespace dot")]
+    #[test_case("namespace 9bad", "9"; "namespace starts with digit")]
+    #[test_case("namespace a.💧", "💧"; "emoji in namespace")]
+    #[test_case("use b#C", "use"; "use before namespace")]
+    #[test_case("namespace a\nuse C", ""; "unqualified import")]
+    #[test_case("namespace a\nuse b#C$member", "$"; "member import")]
+    #[test_case("namespace a\nuse b #C", " "; "space before import separator")]
+    #[test_case("namespace a\nuse b#", ""; "missing imported shape name")]
+    #[test_case("namespace a\nlist S", "list"; "list declaration")]
+    fn reports_first_unexpected_token(input: &str, token: &str) {
+        let source = format!("// café\n{input}");
+        let error = parse_document(&source).unwrap_err();
+        assert_eq!(&source[error.span.clone()], token, "{input}");
+        if token.is_empty() {
+            assert_eq!(error.span.start, source.len());
         }
     }
 

@@ -28,7 +28,9 @@ Record discrepancies and the version under test.
 - Use explicit verbs and domain names. Prefix pure boolean predicates with
   `is_`, `has_`, `should_`, `can_` or similar. Prefer small functions and
   concrete types. Add abstractions only for demonstrated needs.
-- Parameterize focused tests. Put `#[cfg(test)] mod tests` last in the
+- Use named `#[test_case(...; "label")]` cases for independent examples,
+  not a loop inside one `#[test]`. Each case must be runnable by name.
+  Put `#[cfg(test)] mod tests` last in the
   corresponding `.rs` file. Cross-crate tests go in `crates/integration-tests/tests/`.
   Use Testcontainers for any required Docker services.
 - Run `cargo fmt --all` before committing. Run the README checks locally
