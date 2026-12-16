@@ -27,21 +27,42 @@ fn inputs() -> [Files; 2] {
     [files.clone(), files.into_iter().rev().collect()]
 }
 
-fn load_idl(files: &Files, emitted: bool) -> Model {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Input,
+    Rust,
+    Java,
+}
+
+const RUST_HEADER: &str = "$version: \"2.0\"\n";
+const JAVA_HEADER: &str = "$version: \"2.1\"\n";
+
+fn load_idl(files: &Files, origin: Origin) -> Model {
     let documents: Vec<_> =
         files
             .iter()
             .map(|(name, source)| {
                 // Pinned Java always writes 2.1. Only this known 2.0 fixture is adapted.
                 let compatible;
-                let source = if emitted && source.starts_with("$version: \"2.1\"\n") {
-                    compatible = source.replacen("$version: \"2.1\"", "$version: \"2.0\"", 1);
-                    &compatible
-                } else {
-                    source
+                let source = match origin {
+                    Origin::Input => source,
+                    Origin::Rust => {
+                        assert!(
+                            source.starts_with(RUST_HEADER),
+                            "expected Rust 2.0 header in {name}"
+                        );
+                        source
+                    }
+                    Origin::Java => {
+                        let body = source
+                            .strip_prefix(JAVA_HEADER)
+                            .expect("expected Java 2.1 header");
+                        compatible = format!("{RUST_HEADER}{body}");
+                        &compatible
+                    }
                 };
                 let document = parse_document(source).unwrap();
-                if emitted {
+                if origin != Origin::Input {
                     let names = document
                         .statements
                         .iter()
@@ -75,6 +96,7 @@ fn load_idl(files: &Files, emitted: bool) -> Model {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Output {
+    origin: Origin,
     json: String,
     idl: Files,
 }
@@ -82,6 +104,7 @@ struct Output {
 impl Output {
     fn from_model(model: &Model) -> Self {
         Self {
+            origin: Origin::Rust,
             json: to_json_ast(model).unwrap(),
             idl: to_idl(model).unwrap().into_iter().collect(),
         }
@@ -100,6 +123,7 @@ impl Output {
             .collect();
         idl.sort_by(|a, b| a.0.cmp(&b.0));
         Self {
+            origin: Origin::Java,
             json: fs::read_to_string(directory.join("model.json")).unwrap(),
             idl,
         }
@@ -110,7 +134,7 @@ impl Output {
         assert_eq!(self.json, EXPECTED);
         let model = from_json_ast(&self.json).unwrap();
         assert_eq!(to_json_ast(&model).unwrap(), EXPECTED);
-        assert_eq!(load_idl(&self.idl, true), model);
+        assert_eq!(load_idl(&self.idl, self.origin), model);
     }
 }
 
@@ -118,9 +142,12 @@ impl Output {
 fn matches_java_in_either_file_order() {
     Output::read(&Path::new(FIXTURES).join("expected")).verify();
     for files in inputs() {
-        let first = Output::from_model(&load_idl(&files, false));
+        let first = Output::from_model(&load_idl(&files, Origin::Input));
         first.verify();
-        assert_eq!(Output::from_model(&load_idl(&first.idl, true)), first);
+        assert_eq!(
+            Output::from_model(&load_idl(&first.idl, first.origin)),
+            first
+        );
         assert_eq!(
             Output::from_model(&from_json_ast(&first.json).unwrap()),
             first
@@ -128,9 +155,18 @@ fn matches_java_in_either_file_order() {
     }
 }
 
+#[test]
+#[should_panic(expected = "expected Rust 2.0 header")]
+fn rejects_java_header_on_rust_output() {
+    let mut output = Output::from_model(&from_json_ast(EXPECTED).unwrap());
+    let source = &mut output.idl[0].1;
+    *source = source.replacen(RUST_HEADER, JAVA_HEADER, 1);
+    output.verify();
+}
+
 fn colliding_namespace() -> Output {
     let source = include_str!("../../fixtures/assembly/metadata-namespace.smithy");
-    let model = load_idl(&vec![("input.smithy".into(), source.into())], false);
+    let model = load_idl(&vec![("input.smithy".into(), source.into())], Origin::Input);
     Output::from_model(&model)
 }
 
@@ -138,7 +174,10 @@ fn colliding_namespace() -> Output {
 fn namespace_does_not_overwrite_metadata() {
     let output = colliding_namespace();
     assert_eq!(output.idl.len(), 2);
-    assert_eq!(Output::from_model(&load_idl(&output.idl, true)), output);
+    assert_eq!(
+        Output::from_model(&load_idl(&output.idl, output.origin)),
+        output
+    );
 }
 
 #[test]
@@ -226,6 +265,7 @@ fn live_interchange() {
         for start_java in [true, false] {
             for json in [true, false] {
                 let mut files = original.clone();
+                let mut origin = Origin::Input;
                 let mut previous = BTreeMap::new();
                 for hop in 0..4 {
                     let use_java = (hop % 2 == 0) == start_java;
@@ -236,11 +276,12 @@ fn live_interchange() {
                         let model = if hop > 0 && json {
                             from_json_ast(&files[0].1).unwrap()
                         } else {
-                            load_idl(&files, hop > 0)
+                            load_idl(&files, origin)
                         };
                         Output::from_model(&model)
                     };
                     output.verify();
+                    origin = output.origin;
                     files = if json {
                         vec![("model.json".into(), output.json.clone())]
                     } else {
