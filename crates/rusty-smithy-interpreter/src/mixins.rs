@@ -10,7 +10,7 @@ use crate::{
 };
 
 const MIXIN: &str = "smithy.api#mixin";
-type Parents = BTreeMap<String, Vec<String>>;
+pub(super) type Parents = BTreeMap<String, Vec<String>>;
 
 fn order(parents: &Parents) -> Result<Vec<&str>, (&str, usize)> {
     let mut complete = BTreeSet::new();
@@ -203,12 +203,31 @@ impl Model {
         &mut self,
         id: &str,
         parents: &[String],
-        mut conflict: impl FnMut(&ResolvedMember, &ResolvedMember) -> Kind,
+        conflict: impl FnMut(&ResolvedMember, &ResolvedMember) -> Kind,
     ) -> Result<(), (usize, Kind)> {
-        let local = self
+        let (key, mut local) = self
             .shapes
-            .get(id)
+            .remove_entry(id)
             .ok_or_else(|| (0, Kind::UnknownTarget(id.into())))?;
+        let inherited = self.compose(id, &mut local, parents, conflict);
+        drop(self.shapes.insert(key, local));
+        for (target, inherited) in inherited? {
+            let values = self.traits.entry(target).or_default();
+            for (name, value) in inherited {
+                let _ = values.entry(name).or_insert(value);
+            }
+        }
+        Ok(())
+    }
+
+    // Repeated declarations need the same expansion without reapplying traits.
+    pub(super) fn compose(
+        &self,
+        id: &str,
+        local: &mut ResolvedShape,
+        parents: &[String],
+        mut conflict: impl FnMut(&ResolvedMember, &ResolvedMember) -> Kind,
+    ) -> Result<BTreeMap<String, Traits>, (usize, Kind)> {
         let mut member_traits = BTreeMap::<String, Traits>::new();
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = BTreeSet::new();
@@ -269,27 +288,19 @@ impl Model {
                 fields.push(field.clone());
             }
         }
-        match self.shapes.get_mut(id) {
-            Some(ResolvedShape::Service(local)) => {
+        match local {
+            ResolvedShape::Service(local) => {
                 service.overlay(local);
                 *local = service;
             }
-            Some(ResolvedShape::Operation(operation)) => operation.errors.append(&mut errors),
-            Some(
-                ResolvedShape::Structure(members)
-                | ResolvedShape::Enum(_, members)
-                | ResolvedShape::List(members)
-                | ResolvedShape::Map(members)
-                | ResolvedShape::Union(members),
-            ) => *members = fields,
+            ResolvedShape::Operation(operation) => operation.errors.append(&mut errors),
+            ResolvedShape::Structure(members)
+            | ResolvedShape::Enum(_, members)
+            | ResolvedShape::List(members)
+            | ResolvedShape::Map(members)
+            | ResolvedShape::Union(members) => *members = fields,
             _ => {}
         }
-        for (target, inherited) in member_traits {
-            let values = self.traits.entry(target).or_default();
-            for (name, value) in inherited {
-                let _ = values.entry(name).or_insert(value);
-            }
-        }
-        Ok(())
+        Ok(member_traits)
     }
 }

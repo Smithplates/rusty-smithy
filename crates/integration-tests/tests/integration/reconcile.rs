@@ -2,10 +2,41 @@ use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, MetadataValue, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
-use rusty_smithy_serialization::to_json_ast;
+use rusty_smithy_serialization::{from_json_ast, to_json_ast};
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
+
+#[test_case(false, include_str!("../../fixtures/reconcile/extended.json"); "inherited first")]
+#[test_case(true, include_str!("../../fixtures/reconcile/reversed.json"); "restated first")]
+fn matches_java_effective_service_and_data(reverse: bool, java: &str) {
+    let base = parse_document(include_str!("../../fixtures/reconcile/bases.smithy")).unwrap();
+    let inherited =
+        parse_document(include_str!("../../fixtures/reconcile/inherited.smithy")).unwrap();
+    let restated =
+        parse_document(include_str!("../../fixtures/reconcile/restated.smithy")).unwrap();
+    let protocol =
+        parse_document(include_str!("../../fixtures/protocol-index/indexed.smithy")).unwrap();
+    let mut files = [
+        ("base", &base),
+        ("inherited", &inherited),
+        ("restated", &restated),
+        ("protocol", &protocol),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let model = assemble(&files).unwrap();
+    assert_eq!(model, from_json_ast(java).unwrap());
+    assert_eq!(
+        model.traits["example#Result$count"]["smithy.protocols#idx"],
+        MetadataValue::Number("1".into())
+    );
+    assert_eq!(
+        model.traits["example#Result$count"]["smithy.api#default"],
+        MetadataValue::Number("1".into())
+    );
+}
 
 #[test_case(false; "import first")]
 #[test_case(true; "qualified first")]
@@ -45,6 +76,25 @@ fn preserves_first_member_order(left: &str, right: &str) {
     assert_ne!(forward.shapes, reverse.shapes);
 }
 
+#[test_case("operation O {}\noperation P {}\nservice S {operations: [O P]}", "service S {operations: [example#P O]}"; "service operation set")]
+#[test_case("operation O {}\noperation P {}\nresource S {operations: [O P]}", "resource S {operations: [P example#O]}"; "resource operation set")]
+#[test_case("@mixin structure M { x: String }\nstructure S with [M] {}", "structure S with [M example#M] {}"; "repeated parent")]
+#[test_case("structure S { x: Integer = 1\n}", "structure S { x: Integer }"; "assignment merges like a trait")]
+#[test_case("structure S { x: Integer = 1\n}", "structure S { @default(1) x: Integer }"; "assignment and annotation")]
+fn keeps_effective_definition_in_both_orders(original: &str, equivalent: &str) {
+    let first = parse_document(&format!("{HEADER}{original}")).unwrap();
+    let second = parse_document(&format!("{HEADER}{equivalent}")).unwrap();
+    let expected = assemble(&[("first", &first)]).unwrap();
+    assert_eq!(
+        assemble(&[("first", &first), ("second", &second)]).unwrap(),
+        expected
+    );
+    assert_eq!(
+        assemble(&[("second", &second), ("first", &first)]).unwrap(),
+        expected
+    );
+}
+
 #[test_case("string S", "integer S"; "simple kind")]
 #[test_case("structure S { x: String }", "union S { x: String }"; "aggregate kind")]
 #[test_case("structure S { x: String }", "structure S {}"; "missing member")]
@@ -54,13 +104,26 @@ fn preserves_first_member_order(left: &str, right: &str) {
 #[test_case("use b#T\nstructure S { x: T }", "use a#T\nstructure S { x: T }"; "reversed imports")]
 #[test_case("operation S {}", "operation S { input: I }\nstructure I {}"; "operation input")]
 #[test_case("operation S {}", "operation S { errors: [E] }\n@error(\"client\") structure E {}"; "operation errors")]
+#[test_case("service S {version: \"1\"}", "service S {version: \"2\"}"; "service version")]
+#[test_case("use a#O\nservice S {operations: [O]}", "use b#O\nservice S {operations: [O]}"; "service target imports")]
+#[test_case("service S {resources: [R]}\nresource R {}", "service S {}"; "service resources")]
+#[test_case("use a#T\nresource S {identifiers: {id: T}}", "use b#T\nresource S {identifiers: {id: T}}"; "resource identifier imports")]
+#[test_case("resource S {read: a#O}", "resource S {list: a#O}"; "resource lifecycle roles")]
+#[test_case("use a#M\nstructure S with [M] {}", "use b#M\nstructure S with [M] {}"; "different parents identical members")]
+#[test_case("structure S with [a#M] {}", "structure S { x: String }"; "missing parent")]
+#[test_case("structure S { x: String }", "structure S with [a#M] {}"; "added parent")]
+#[test_case("structure S with [a#M b#M] {}", "structure S with [b#M a#M] {}"; "parent precedence")]
+#[test_case("structure S with [a#M] {}", "structure S with [a#M] { x: Integer }"; "incompatible inherited override")]
 fn reports_both_incompatible_names(left: &str, right: &str) {
     let first = format!("{HEADER}{left}");
     let second = format!("{HEADER}{right}");
     let a = parse_document(&first).unwrap();
     let b = parse_document(&second).unwrap();
-    let one = parse_document("$version: \"2.0\"\nnamespace a\nstring T").unwrap();
-    let two = parse_document("$version: \"2.0\"\nnamespace b\nstring T").unwrap();
+    let definitions = |namespace| {
+        parse_document(&format!("$version: \"2.0\"\nnamespace {namespace}\nstring T\n@readonly operation O {{}}\n@mixin structure M {{ x: String }}")).unwrap()
+    };
+    let one = definitions("a");
+    let two = definitions("b");
     let report = assemble_with_diagnostics(&[("a", &a), ("b", &b), ("one", &one), ("two", &two)]);
     assert!(report.model.is_none());
     let [error] = report.diagnostics.as_slice() else {
@@ -106,6 +169,8 @@ fn appends_trait_arrays_once_per_declaration() {
 
 #[test_case("@documentation(\"one\") string S", "@documentation(\"two\") string S", "example#S"; "root trait")]
 #[test_case("enum S { A = \"one\"\n}", "enum S { A = \"two\"\n}", "example#S$A"; "member value")]
+#[test_case("@default(1) integer S", "@default(2) integer S", "example#S"; "root default")]
+#[test_case("structure S { x: Integer = 1\n}", "structure S { @default(2) x: Integer }", "example#S$x"; "member default")]
 fn locates_trait_conflicts(left: &str, right: &str, expected: &str) {
     let a = parse_document(&format!("{HEADER}{left}")).unwrap();
     let b = parse_document(&format!("{HEADER}{right}")).unwrap();
@@ -116,6 +181,24 @@ fn locates_trait_conflicts(left: &str, right: &str, expected: &str) {
     assert!(matches!(&error.kind, Kind::TraitConflict { target, .. } if target == expected));
     assert_eq!(error.primary.source, "b");
     assert_eq!(error.related.as_ref().unwrap().source, "a");
+}
+
+#[test_case("structure S with [Fields] { X: String }"; "local member")]
+#[test_case("@mixin structure Other { X: String }\nstructure S with [Fields Other] {}"; "second parent")]
+fn rejects_case_collisions_after_inheritance(body: &str) {
+    let base =
+        parse_document("$version: \"2.0\"\nnamespace base\n@mixin structure Fields { x: String }")
+            .unwrap();
+    let doc = parse_document(&format!("{HEADER}use base#Fields\n{body}")).unwrap();
+    let report = assemble_with_diagnostics(&[("base", &base), ("consumer", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&error.kind, Kind::ShapeIdConflict(a,b) if a.eq_ignore_ascii_case("example#S$x") && a.eq_ignore_ascii_case(b))
+    );
+    assert_ne!(error.primary.source, error.related.as_ref().unwrap().source);
 }
 
 #[test_case("Example\nstring s", "Example#s"; "namespace and name")]

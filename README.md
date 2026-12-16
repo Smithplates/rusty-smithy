@@ -69,9 +69,10 @@ Pass each parsed document and its source name to `rusty_smithy_interpreter::asse
 The interpreter indexes all declarations before resolving members, so file
 order does not affect target lookup.
 
-Across files, matching IDs must have the same kind and resolved relationships.
-Aggregate members match by name and target. Assembly keeps the first declaration's
-member order and merges traits from all files. Same-file duplicates, generated
+Across files, matching IDs must have the same kind, ordered mixin parents and
+effective relationships. Aggregate members match by name and resolved target.
+Assembly keeps the first declaration's member order and merges traits, including
+defaults and protocol indexes, from all files. Same-file duplicates, generated
 name collisions, case-only ID conflicts and user definitions in `smithy.api`
 are errors. See the [Java comparison](crates/integration-tests/fixtures/reconcile).
 

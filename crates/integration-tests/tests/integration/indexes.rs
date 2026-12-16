@@ -17,6 +17,43 @@ const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.jso
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
+#[test_case("1", false; "matching index shorthand first")]
+#[test_case("1", true; "matching index explicit first")]
+#[test_case("2", false; "conflict shorthand first")]
+#[test_case("2", true; "conflict explicit first")]
+fn reconciles_indexes_on_repeated_shapes(explicit: &str, reverse: bool) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let short = indexed(
+        "$version: \"2.1\"\nnamespace example\nstructure S { 1. x: String }",
+        "1",
+    );
+    let long = parse_document(&format!("$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\nstructure S {{ @idx({explicit}) x: String }}")).unwrap();
+    let mut files = [("short", &short), ("long", &long), ("protocol", &protocol)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    if explicit == "1" {
+        let model = report.model.unwrap();
+        assert_eq!(
+            model.traits["example#S$x"]["smithy.protocols#idx"],
+            MetadataValue::Number("1".into())
+        );
+    } else {
+        assert!(report.model.is_none());
+        let conflict = &report.diagnostics[0];
+        assert_eq!(
+            conflict.kind,
+            DiagnosticKind::TraitConflict {
+                target: "example#S$x".into(),
+                trait_id: "smithy.protocols#idx".into(),
+            }
+        );
+        assert_eq!(conflict.primary.source, files[1].0);
+        assert_eq!(conflict.related.as_ref().unwrap().source, files[0].0);
+    }
+}
+
 #[test_case("2.0", "1"; "explicit 2.0")]
 #[test_case("2", "1"; "bare 2")]
 #[test_case("2.1", "\"2.1\""; "public 2.1 gate")]

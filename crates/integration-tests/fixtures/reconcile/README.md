@@ -37,3 +37,39 @@ as [trait applications](https://smithy.io/2.0/spec/idl.html#enum-shapes).
 Same-file and generated-name uniqueness and reserving the exact prelude
 namespace are local assembly policies. Public and private built-in IDs retain
 their duplicate diagnostics; rejected definitions cannot extend prelude visibility.
+
+## Effective definitions
+
+The extended 2.0 fixture uses the [pinned protocol model](../protocol-index).
+Run with the same classpath as above. Both comparisons also passed with the
+protocol trait providers and `IndexedTraitValidator` from `../protocol-index/check.sh`.
+
+```sh
+java -cp "$CP" ../assembly/Interchange.java expanded bases.smithy inherited.smithy restated.smithy ../protocol-index/indexed.smithy
+java -cp "$CP" ../assembly/Interchange.java reversed ../protocol-index/indexed.smithy restated.smithy inherited.smithy bases.smithy
+cmp expanded/model.json extended.json
+cmp reversed/model.json reversed.json
+```
+
+Java preserves the last service declaration's explicit `version` and
+`operations` when present. The tests decode each Java JSON AST and compare
+the complete expanded model. Both orders bind `Store` to `base#Read` and
+`Item` with identifier `base#Key`. `Result$count` inherits its integer target
+and has default and index `1`. Restating these properties is compatible.
+
+Further probes on the same Java pin:
+
+| Version | Repeated definitions | Java | Rust |
+| --- | --- | --- | --- |
+| 2.0 | Different resolved mixin IDs, same fields | Conflict | Conflict |
+| 2.0 | `[M]` / `[M M]` | Merge | Merge |
+| 2.0 | Reversed mixins | Merge for two empty parents, conflict for distinct inherited slots | Require the same first-use order because later parents override earlier ones |
+| 2.0 | `x: Integer = 1` / `@default(1) x: Integer` | Merge | Merge |
+| 2.0 | `x: Integer = 1` / `x: Integer` | Conflict; annotation instead of assignment merges | Merge both spellings as `default` applications |
+| 2.0 | Reordered service operations / changed resource `read` to `list` | Merge / conflict | Same |
+| 2.1 | `{String: [T]}` with `use b#T` / `{smithy.api#String: [b#T]}` | Shared synthetic map and list | Same graph |
+| 2.1 | `[T]` with imports from different namespaces | Conflict | Conflict |
+| 2.1 | `1. x: String` / `@smithy.protocols#idx(1) x: String` | Merge; `2` conflicts | Same |
+
+The 2.1 cases reuse the [inline](../inline) and [index](../indexes) AST
+fixtures behind the public version gate.

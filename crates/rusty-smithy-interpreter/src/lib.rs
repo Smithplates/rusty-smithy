@@ -294,6 +294,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let reconcile::Index {
         mut declarations,
         candidates,
+        roots,
     } = reconcile::index(files, emit)?;
     let mut applications = traits::Applications::default();
     let mut bindings = Vec::with_capacity(files.len());
@@ -308,7 +309,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             imports: &imports,
         };
         // Resource fields use the resource file's imports, even for forward bindings.
-        for &shape in shapes.iter()
+        for &shape in shapes
+            .iter()
             .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
         {
             let id = format!("{namespace}#{}", shape.name.value);
@@ -324,11 +326,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 if shape.mixins.is_empty() {
                     continue;
                 }
-                let parents = shape
-                    .mixins
-                    .iter()
-                    .map(|m| ShapeId::split(&m.value).resolve(scope, &declarations).0)
-                    .collect();
+                let parents = reconcile::parents(shape, scope, &declarations);
                 drop(mixins.insert(id, parents));
             }
         }
@@ -360,7 +358,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     resolver.model.inherit_shape_traits(&order, &mixins);
     applications.check_definitions(&resolver.model, emit)?;
     let mut invalid_io = std::collections::BTreeSet::new();
-    resolve_shapes(
+    let repeated = resolve_shapes(
         files,
         bindings,
         candidates,
@@ -374,7 +372,9 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         },
     )?;
     let mut model = resolver.model;
+    reconcile::check_generated(roots, &resolver.ordered, &declarations, &model, emit)?;
     mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
+    reconcile::check_definitions(repeated, &model, &mixins, &declarations, emit)?;
     model.check_enums(&resolver.ordered, &origins, emit)?;
     model.check_indexes(&declarations, &origins, emit)?;
     model.check_aggregates(&resolver.ordered, emit)?;
@@ -393,9 +393,10 @@ fn resolve_shapes<'a, E>(
     resolver: &mut target::Resolver<'a, '_>,
     entities: &mut entity::Locations,
     emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
+) -> Result<Vec<reconcile::Candidate>, E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
+    let mut repeated = Vec::new();
     for ((&(source, document), imports), shapes) in files.iter().zip(bindings).zip(candidates) {
         let namespace = namespace(document);
         let scope = Scope::File {
@@ -462,19 +463,16 @@ fn resolve_shapes<'a, E>(
                     ));
                     let _ = entry.insert(definition);
                 }
-                Entry::Occupied(entry) if !entry.get().is_equivalent(&definition) => {
-                    let original = &declarations[entry.key()];
-                    emit(Diagnostic {
-                        kind: DiagnosticKind::IncompatibleShape(entry.key().clone()),
-                        primary: SourceRange::new(source, &shape.name.span),
-                        related: Some(SourceRange::new(original.source, &original.shape.name.span)),
-                    })?;
-                }
-                Entry::Occupied(_) => {}
+                Entry::Occupied(entry) => repeated.push(reconcile::Candidate {
+                    id: entry.key().clone(),
+                    primary: SourceRange::new(source, &shape.name.span),
+                    definition,
+                    parents: reconcile::parents(shape, scope, declarations),
+                }),
             }
         }
     }
-    Ok(())
+    Ok(repeated)
 }
 
 fn namespace(document: &Document) -> &str {

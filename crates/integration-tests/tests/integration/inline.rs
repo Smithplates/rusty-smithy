@@ -403,21 +403,82 @@ fn synthetic_targets_are_outside_apply_scope(suffix: &str) {
     );
 }
 
-#[test]
-fn collision_reports_both_origins_but_prefix_is_legal() {
+#[test_case(false; "exact generated id")]
+#[test_case(true; "generated id differing by case")]
+fn collision_reports_both_origins_but_prefix_is_legal(change_case: bool) {
     let doc = fixture(TYPES, &["[Name]"]);
     let prefix = parse_document("namespace example.types\nstring _SyntheticUser").unwrap();
     let model = assemble(&[("types", &doc), ("prefix", &prefix)]).unwrap();
     let id = &model.shapes["example.types#Directory"].members()[0].target;
-    let name = id.split_once('#').unwrap().1;
+    let declared = if change_case {
+        id.to_ascii_lowercase()
+    } else {
+        id.clone()
+    };
+    let name = declared.split_once('#').unwrap().1;
     let input = format!("namespace example.types\nstring {name}");
     let collision = parse_document(&input).unwrap();
     let report = assemble_with_diagnostics(&[("types", &doc), ("collision", &collision)]);
     assert!(report.model.is_none());
     let error = &report.diagnostics[0];
-    assert_eq!(error.kind, DiagnosticKind::DuplicateShape(id.clone()));
+    let expected = if change_case {
+        DiagnosticKind::ShapeIdConflict(id.clone(), declared.clone())
+    } else {
+        DiagnosticKind::DuplicateShape(id.clone())
+    };
+    assert_eq!(error.kind, expected);
     assert_eq!(&TYPES[error.primary.span.clone()], "[Name]");
     let related = error.related.as_ref().unwrap();
     assert_eq!(related.source, "collision");
     assert_eq!(&input[related.span.clone()], name);
+}
+
+#[test_case(false; "imported first")]
+#[test_case(true; "absolute first")]
+fn reconciles_nested_collections_after_resolution(reverse: bool) {
+    let imported = fixture(
+        "$version: \"2.1\"\nnamespace example\nuse b#T\nstructure S { x: {String: [T]} }",
+        &["{String: [T]}"],
+    );
+    let absolute = fixture(
+        "$version: \"2.1\"\nnamespace example\nstructure S { x: {smithy.api#String: [b#T]} }",
+        &["{smithy.api#String: [b#T]}"],
+    );
+    let types = parse_document("$version: \"2.0\"\nnamespace b\nstring T").unwrap();
+    let mut files = [
+        ("imported", &imported),
+        ("absolute", &absolute),
+        ("types", &types),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let model = assemble(&files).unwrap();
+    assert_eq!(model.shapes.len(), 4);
+    let map = &model.shapes["example#S"].members()[0].target;
+    let list = &model.shapes[map].members()[1].target;
+    assert_eq!(model.shapes[list].members()[0].target, "b#T");
+}
+
+#[test_case("[T]"; "list")]
+#[test_case("{String: [T]}"; "nested map")]
+fn rejects_distinct_synthetic_targets(target: &str) {
+    let file = |ns| {
+        fixture(
+            &format!(
+                "$version: \"2.1\"\nnamespace example\nuse {ns}#T\nstructure S {{ x: {target} }}"
+            ),
+            &[target],
+        )
+    };
+    let a = file("a");
+    let b = file("b");
+    let left = parse_document("$version: \"2.0\"\nnamespace a\nstring T").unwrap();
+    let right = parse_document("$version: \"2.0\"\nnamespace b\nstring T").unwrap();
+    let report =
+        assemble_with_diagnostics(&[("a", &a), ("b", &b), ("left", &left), ("right", &right)]);
+    assert_eq!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::IncompatibleShape("example#S".into())
+    );
 }
