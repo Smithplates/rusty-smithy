@@ -155,6 +155,11 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
 type Declarations<'a> = BTreeMap<String, (&'a str, &'a Range<usize>)>;
 
+struct ImportBinding<'a> {
+    target: &'a SpannedText,
+    is_resolved: bool,
+}
+
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
     let mut declarations = BTreeMap::new();
     for &(source, document) in files {
@@ -188,9 +193,9 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
                 emit(Diagnostic {
-                    kind: DiagnosticKind::ImportCollision(id.clone(), import.value.clone()),
+                    kind: DiagnosticKind::ImportCollision(id.clone(), import.target.value.clone()),
                     primary: SourceRange::new(source, &shape.name.span),
-                    related: Some(SourceRange::new(source, &import.span)),
+                    related: Some(SourceRange::new(source, &import.target.span)),
                 })?;
             }
             let shape = match &shape.kind {
@@ -253,8 +258,8 @@ fn resolve_imports<'a, E>(
     document: &'a Document,
     declarations: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
-) -> Result<BTreeMap<&'a str, &'a SpannedText>, E> {
-    let mut imports: BTreeMap<&str, &SpannedText> = BTreeMap::new();
+) -> Result<BTreeMap<&'a str, ImportBinding<'a>>, E> {
+    let mut imports: BTreeMap<&str, ImportBinding<'_>> = BTreeMap::new();
     for statement in &document.statements {
         let StatementKind::Use(import) = &statement.kind else {
             continue;
@@ -263,14 +268,24 @@ fn resolve_imports<'a, E>(
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         if let Some(previous) = imports.get(name) {
             emit(Diagnostic {
-                kind: DiagnosticKind::ConflictingImports(id.to_owned(), previous.value.clone()),
+                kind: DiagnosticKind::ConflictingImports(
+                    id.to_owned(),
+                    previous.target.value.clone(),
+                ),
                 primary: SourceRange::new(source, &import.span),
-                related: Some(SourceRange::new(source, &previous.span)),
+                related: Some(SourceRange::new(source, &previous.target.span)),
             })?;
             continue;
         }
-        let _ = imports.insert(name, import);
-        if !declarations.contains_key(id) && !is_prelude_id(id) {
+        let is_resolved = declarations.contains_key(id) || is_prelude_id(id);
+        let _ = imports.insert(
+            name,
+            ImportBinding {
+                target: import,
+                is_resolved,
+            },
+        );
+        if !is_resolved {
             emit(Diagnostic {
                 kind: DiagnosticKind::UnknownImport(id.to_owned()),
                 primary: SourceRange::new(source, &import.span),
@@ -284,7 +299,7 @@ fn resolve_imports<'a, E>(
 fn resolve_target<E>(
     source: &str,
     namespace: &str,
-    imports: &BTreeMap<&str, &SpannedText>,
+    imports: &BTreeMap<&str, ImportBinding<'_>>,
     declarations: &Declarations<'_>,
     target: &Target,
     emit: &mut Emit<'_, E>,
@@ -292,13 +307,17 @@ fn resolve_target<E>(
     let (text, import, absolute_id) = match target {
         Target::Absolute(text) => (text, None, Some(&text.value)),
         Target::Relative(text) => {
-            let import = imports.get(text.value.as_str()).copied();
-            (text, import, import.map(|binding| &binding.value))
+            let import = imports.get(text.value.as_str());
+            (text, import, import.map(|binding| &binding.target.value))
         }
     };
     let id = if let Some(id) = absolute_id {
+        let is_resolved = match import {
+            Some(binding) => binding.is_resolved,
+            None => declarations.contains_key(id) || is_prelude_id(id),
+        };
         let id = id.clone();
-        if declarations.contains_key(&id) || is_prelude_id(&id) {
+        if is_resolved {
             return Ok(id);
         }
         id
@@ -316,7 +335,7 @@ fn resolve_target<E>(
     emit(Diagnostic {
         kind: DiagnosticKind::UnknownTarget(id.clone()),
         primary: SourceRange::new(source, &text.span),
-        related: import.map(|binding| SourceRange::new(source, &binding.span)),
+        related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
     })?;
     Ok(id)
 }
