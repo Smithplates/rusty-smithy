@@ -79,18 +79,21 @@ pub(super) fn resolve<'a>(
     declarations: &Declarations<'_>,
     is_visible: impl FnOnce(&prelude::Shape) -> bool,
 ) -> (String, bool, Option<&'a SpannedText>) {
+    let Scope::File { namespace, imports } = scope else {
+        let first_separator = value.bytes().find(|byte| matches!(byte, b'#' | b'$'));
+        let id = if first_separator == Some(b'#') {
+            value.to_owned()
+        } else {
+            ["smithy.api#", value].concat()
+        };
+        let exists = ShapeId::split(&id).exists(declarations, is_visible);
+        return (id, exists, None);
+    };
     let id = ShapeId::split(value);
     if id.root.contains('#') {
         return (value.to_owned(), id.exists(declarations, is_visible), None);
     }
-    let (mut root, import) = match scope {
-        Scope::Metadata => (format!("smithy.api#{}", id.root), None),
-        Scope::File { namespace, imports } => {
-            let (root, _, import) =
-                resolve_relative_root(id.root, namespace, imports, declarations);
-            (root, import)
-        }
-    };
+    let (mut root, _, import) = resolve_relative_root(id.root, namespace, imports, declarations);
     let exists = ShapeId {
         root: &root,
         member: id.member,
