@@ -190,6 +190,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     for &(source, document) in files {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, &declarations, emit)?;
+        check_traits(source, document, emit)?;
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
@@ -245,6 +246,40 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         shapes: resolved,
         metadata,
     })
+}
+
+fn check_traits<E>(source: &str, document: &Document, emit: &mut Emit<'_, E>) -> Result<(), E> {
+    for span in &document.dangling_documentation {
+        emit(Diagnostic {
+            kind: DiagnosticKind::DanglingDocumentation,
+            primary: SourceRange::new(source, span),
+            related: None,
+        })?;
+    }
+    let mut unsupported = |span| {
+        emit(Diagnostic {
+            kind: DiagnosticKind::UnsupportedTraits,
+            primary: SourceRange::new(source, span),
+            related: None,
+        })
+    };
+    for statement in &document.statements {
+        match &statement.kind {
+            StatementKind::Apply { .. } => unsupported(&statement.span)?,
+            StatementKind::Shape(shape) => {
+                if let Some(span) = shape.annotations.first_span() {
+                    unsupported(span)?;
+                }
+                if let ShapeKind::Structure { members, .. } = &shape.kind {
+                    for span in members.iter().filter_map(|m| m.annotations.first_span()) {
+                        unsupported(span)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn namespace(document: &Document) -> &str {

@@ -1,0 +1,29 @@
+# Trait syntax comparison
+
+Original Smithy 2.0 examples checked against
+[Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlTraitParser.java).
+Assemble each file separately with `Model.assembler().addUnparsedModel(name,
+contents).assemble()`. Inspect `getValidationEvents()` and, for `annotations.smithy`,
+project `getAllTraits()` on `example.traits` shapes with `Node.printJson(t.toNode())`.
+No events; omitting namespace prefixes:
+
+```text
+Record       documentation "Café\n\n  details"
+Record       deprecated    {}
+Record       tags          ["top"]
+Record$name  documentation "Label"
+Record$name  required      {}
+Record$name  length        {"min":1,"max":20}
+Record$name  deprecated    {}
+```
+
+Rust tests the corresponding syntax before merging or inferring `{}`.
+Java reports duplicate `min` at 4:17 in `duplicate.smithy`; Rust highlights
+the same quoted key. `dangling.smithy` produces two Java
+`Model.BadDocumentationComment` warnings at 5:5 and 8:1. Rust highlights
+the groups at 5:5 and 7:1 rather than EOF.
+
+With the same header, Java joins `/// first\n\n/// second\nstring A`
+as `"first\nsecond"`. Rust follows [immediate placement](https://smithy.io/2.0/spec/idl.html#documentation-comment):
+warn on `first`, attach `second`. For `string A /// inline\nstring B`,
+Java warns; Rust preserves the raw inline token without treating it as documentation.

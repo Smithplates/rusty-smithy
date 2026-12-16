@@ -66,6 +66,10 @@ pub struct Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
+    /// Standalone documentation without an eligible declaration.
+    DanglingDocumentation,
+    /// Trait resolution is not implemented yet.
+    UnsupportedTraits,
     /// Repeated absolute declaration or collision with a built-in shape.
     DuplicateShape(String),
     /// Later import and earlier import with the same local name.
@@ -89,7 +93,9 @@ impl Diagnostic {
     #[must_use]
     pub fn severity(&self) -> Severity {
         match self.kind {
-            DiagnosticKind::UnknownImport(_) => Severity::Warning,
+            DiagnosticKind::UnknownImport(_) | DiagnosticKind::DanglingDocumentation => {
+                Severity::Warning
+            }
             DiagnosticKind::UnknownMetadataTarget(_) => Severity::Danger,
             _ => Severity::Error,
         }
@@ -99,6 +105,8 @@ impl Diagnostic {
 impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
+            Self::UnsupportedTraits => f.write_str("trait assembly is not supported"),
             Self::DuplicateShape(id) => write!(f, "duplicate shape ID {id}"),
             Self::ConflictingImports(id, previous) => {
                 write!(f, "import {id} conflicts with earlier import {previous}")

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{IdContext, Kind, ParseError, Parser, decode_string};
+use super::{IdContext, Kind, ParseError, Parser, decode_string, next_token};
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
@@ -49,7 +49,13 @@ impl Parser<'_> {
                 let _ = self.advance();
                 NodeKind::Array(values)
             }
-            Kind::LeftBrace => self.parse_object(depth + 1)?,
+            Kind::LeftBrace => {
+                let _ = self.advance();
+                self.skip_whitespace(|_| {});
+                let object = self.parse_object(depth + 1, Kind::RightBrace)?;
+                let _ = self.advance();
+                object.kind
+            }
             Kind::Quoted | Kind::TextBlock => {
                 let value = decode_string(self.text())
                     .ok_or_else(|| self.error("invalid string literal"))?;
@@ -73,12 +79,25 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_object(&mut self, depth: usize) -> Result<NodeKind, ParseError> {
-        let _ = self.advance();
+    pub(super) fn parse_trait_value(&mut self) -> Result<Node, ParseError> {
+        if matches!(self.current.kind, Kind::Identifier | Kind::Quoted) {
+            let mut next = next_token(self.source, self.current.span.end);
+            while next.kind.is_whitespace() {
+                next = next_token(self.source, next.span.end);
+            }
+            if next.kind == Kind::Colon {
+                return self.parse_object(1, Kind::RightParen);
+            }
+        }
+        self.parse_node(0)
+    }
+
+    fn parse_object(&mut self, depth: usize, closing: Kind) -> Result<Node, ParseError> {
+        let start = self.current.span.start;
+        let mut end = start;
         let mut entries = Vec::new();
         let mut keys = HashSet::new();
-        self.skip_whitespace(|_| {});
-        while self.current.kind != Kind::RightBrace {
+        while self.current.kind != closing {
             let key = self.parse_key()?;
             if !keys.insert(key.value.clone()) {
                 return Err(ParseError {
@@ -90,20 +109,26 @@ impl Parser<'_> {
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace(|_| {});
             let value = self.parse_node(depth)?;
-            let end = value.span.end;
+            end = value.span.end;
             entries.push((key, value));
             self.skip_whitespace(|_| {});
-            if self.current.span.start == end && self.current.kind != Kind::RightBrace {
+            // TraitStructure permits adjacent pairs; NodeObject requires WS.
+            if closing == Kind::RightBrace
+                && self.current.span.start == end
+                && self.current.kind != closing
+            {
                 return Err(self.error("expected whitespace or } after object value"));
             }
         }
-        let _ = self.advance();
-        Ok(NodeKind::Object(entries))
+        Ok(Node {
+            span: start..end,
+            kind: NodeKind::Object(entries),
+        })
     }
 
     fn parse_node_identifier(&mut self) -> Result<NodeKind, ParseError> {
         let first = self.advance();
-        let span = self.parse_shape_id(first, IdContext::Node)?;
+        let span = self.parse_shape_id(first, IdContext::RootOrMember)?;
         Ok(match &self.source[span] {
             "true" => NodeKind::Boolean(true),
             "false" => NodeKind::Boolean(false),

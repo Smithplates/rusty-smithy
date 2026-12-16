@@ -1,12 +1,13 @@
 mod node;
+mod traits;
 
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Member, Node, NodeKind, Shape, ShapeKind, SimpleType, SpannedText, Statement,
-    StatementKind, Target, Version,
+    Annotations, Document, Member, Node, NodeKind, Shape, ShapeKind, SimpleType, SpannedText,
+    Statement, StatementKind, Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
@@ -35,7 +36,7 @@ impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional controls and namespace
 /// statements, metadata, imports, scalar shapes, and structures with explicit targets.
-/// Imports and member targets remain unresolved.
+/// Imports, annotations, apply statements and member targets remain unresolved.
 ///
 /// # Errors
 ///
@@ -46,6 +47,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         source,
         current: next_token(source, 0),
         effective_version: Version::V2_0,
+        dangling_documentation: Vec::new(),
     };
     let mut statements = Vec::new();
     parser.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
@@ -77,12 +79,23 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         }
     }
     while parser.current.kind != Kind::Eof {
-        statements.push(parser.parse_shape(has_namespace)?);
+        let statement = if parser.text() == "apply" {
+            if !has_namespace {
+                return Err(parser.error("expected namespace before apply"));
+            }
+            parser.parse_apply()?
+        } else {
+            let annotations = parser
+                .parse_annotations(|comment| statements.push(documentation_statement(comment)))?;
+            parser.parse_shape(has_namespace, annotations)?
+        };
+        statements.push(statement);
         parser.finish_statement(&mut statements)?;
     }
     Ok(Document {
         effective_version: parser.effective_version,
         statements,
+        dangling_documentation: parser.dangling_documentation,
     })
 }
 
@@ -97,13 +110,14 @@ fn documentation_statement(comment: SpannedText) -> Statement {
 enum IdContext {
     Import,
     Target,
-    Node,
+    RootOrMember,
 }
 
 struct Parser<'a> {
     source: &'a str,
     current: Token,
     effective_version: Version,
+    dangling_documentation: Vec<Range<usize>>,
 }
 
 impl Parser<'_> {
@@ -150,16 +164,12 @@ impl Parser<'_> {
     }
 
     fn skip_whitespace(&mut self, mut save_documentation: impl FnMut(SpannedText)) {
-        loop {
-            match self.current.kind {
-                Kind::Space | Kind::Comma | Kind::Newline | Kind::Comment => {
-                    let _ = self.advance();
-                }
-                Kind::Documentation => {
-                    let span = self.advance();
-                    save_documentation(self.name(span));
-                }
-                _ => break,
+        while self.current.kind.is_whitespace() {
+            let is_documentation = self.current.kind == Kind::Documentation;
+            let span = self.advance();
+            if is_documentation {
+                self.record_documentation(&span);
+                save_documentation(self.name(span));
             }
         }
     }
@@ -203,7 +213,7 @@ impl Parser<'_> {
             span.end = self.expect(Kind::Identifier, "expected shape name")?.end;
         }
         if self.current.kind == Kind::Dollar {
-            if context != IdContext::Node {
+            if context != IdContext::RootOrMember {
                 return Err(self.error("expected a root shape ID"));
             }
             let _ = self.advance();
@@ -214,8 +224,13 @@ impl Parser<'_> {
         Ok(span)
     }
 
-    fn parse_shape(&mut self, has_namespace: bool) -> Result<Statement, ParseError> {
+    fn parse_shape(
+        &mut self,
+        has_namespace: bool,
+        annotations: Annotations,
+    ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
+            "apply" => return Err(self.error("cannot annotate an apply statement")),
             "$" => return Err(self.error("controls must precede metadata and namespace")),
             "namespace" => return Err(self.error("duplicate namespace")),
             "metadata" => return Err(self.error("expected metadata before namespace")),
@@ -230,7 +245,11 @@ impl Parser<'_> {
         if !has_namespace {
             return Err(self.error("expected namespace before shapes"));
         }
-        let start = self.advance().start;
+        let keyword = self.advance();
+        let start = annotations
+            .traits
+            .first()
+            .map_or(keyword.start, |t| t.span.start);
         let _ = self.expect(Kind::Space, "expected space after shape type")?;
         let name_span = self.expect(Kind::Identifier, "expected shape name")?;
         let (kind, end) = if let Some(scalar) = scalar {
@@ -241,6 +260,7 @@ impl Parser<'_> {
         Ok(Statement {
             span: start..end,
             kind: StatementKind::Shape(Shape {
+                annotations,
                 name: self.name(name_span),
                 kind,
             }),
@@ -259,6 +279,7 @@ impl Parser<'_> {
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
+            let annotations = self.parse_annotations(&mut save_documentation)?;
             if self.current.kind == Kind::Number
                 && self.source[self.current.span.end..].starts_with('.')
                 && !self.supports_2_1_syntax()
@@ -272,7 +293,7 @@ impl Parser<'_> {
                     message: "duplicate member name",
                 });
             }
-            members.push(self.parse_member(name)?);
+            members.push(self.parse_member(name, annotations)?);
         }
         let end = self
             .expect(Kind::RightBrace, "expected closing brace for structure")?
@@ -286,7 +307,11 @@ impl Parser<'_> {
         ))
     }
 
-    fn parse_member(&mut self, name: Range<usize>) -> Result<Member, ParseError> {
+    fn parse_member(
+        &mut self,
+        name: Range<usize>,
+        annotations: Annotations,
+    ) -> Result<Member, ParseError> {
         self.skip_space();
         let _ = self.expect(Kind::Colon, "expected colon after member name")?;
         self.skip_space();
@@ -305,7 +330,11 @@ impl Parser<'_> {
             Target::Relative(text)
         };
         Ok(Member {
-            span: name.start..end,
+            span: annotations
+                .traits
+                .first()
+                .map_or(name.start, |t| t.span.start)..end,
+            annotations,
             name: self.name(name),
             target,
         })
@@ -471,7 +500,6 @@ mod tests {
             "string S\n|use| b#T",
             "string S\n|namespace| b",
             "string S\n|$|version:\"2\"",
-            "|@|required\nstring S",
             "string S |with| [M]",
             "structure S |with| [M] {}",
             "structure S |for| R {}",
@@ -486,7 +514,6 @@ mod tests {
     fn reports_malformed_member_spans() {
         for marked in [
             "|$|field }",
-            "|@|required a: T }",
             "|1|. a: T }",
             "a |T| }",
             "a|,|: T }",

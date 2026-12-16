@@ -17,6 +17,9 @@ pub(super) enum Kind {
     Dot,
     Hash,
     Dollar,
+    At,
+    LeftParen,
+    RightParen,
     Colon,
     LeftBrace,
     RightBrace,
@@ -28,6 +31,15 @@ pub(super) enum Kind {
     Number,
     Invalid,
     Eof,
+}
+
+impl Kind {
+    pub(super) fn is_whitespace(self) -> bool {
+        matches!(
+            self,
+            Self::Space | Self::Comma | Self::Newline | Self::Comment | Self::Documentation
+        )
+    }
 }
 
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
@@ -65,6 +77,9 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
         Some('.') => (Kind::Dot, 1),
         Some('#') => (Kind::Hash, 1),
         Some('$') => (Kind::Dollar, 1),
+        Some('@') => (Kind::At, 1),
+        Some('(') => (Kind::LeftParen, 1),
+        Some(')') => (Kind::RightParen, 1),
         Some(':') => (Kind::Colon, 1),
         Some('{') => (Kind::LeftBrace, 1),
         Some('}') => (Kind::RightBrace, 1),
