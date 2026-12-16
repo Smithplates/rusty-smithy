@@ -164,6 +164,8 @@ pub enum DiagnosticKind {
     DefaultMismatch(String),
     /// The protocol index selector excludes this shape.
     IndexTarget(String),
+    /// Only services can require indexes across their closure.
+    IndexedTarget(String),
     /// Wire indexes must fit a positive unsigned 16-bit integer.
     IndexRange(String),
     /// An indexable member has no wire index.
@@ -262,6 +264,7 @@ impl fmt::Display for DiagnosticKind {
                 f.write_str("member index must be between 1 and 2147483647")
             }
             Self::IndexTarget(id) => write!(f, "idx cannot target {id}"),
+            Self::IndexedTarget(id) => write!(f, "indexed cannot target {id}"),
             Self::IndexRange(id) => {
                 write!(f, "idx on {id} must be an integer from 1 through 65535")
             }

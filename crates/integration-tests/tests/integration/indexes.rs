@@ -142,6 +142,8 @@ fn checks_shorthand_wire_range_after_lowering(digits: &str) {
 #[test_case(include_str!("../../fixtures/protocol-index/mixin.smithy"), &[DiagnosticKind::MissingIndex("example#Record$name".into())]; "inherited member")]
 #[test_case(include_str!("../../fixtures/protocol-index/missing.smithy"), &[DiagnosticKind::MissingIndex("example#Record$value".into())]; "missing member")]
 #[test_case(include_str!("../../fixtures/protocol-index/success.smithy"), &[]; "out of order")]
+#[test_case(include_str!("../../fixtures/protocol-index/service.smithy"), &[DiagnosticKind::MissingIndex("example#Value$text".into())]; "service through list")]
+#[test_case(include_str!("../../fixtures/protocol-index/events.smithy"), &[]; "indexed event stream service")]
 fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) {
     // The public parser still gates 2.1. Use equivalent explicit applications.
     let explicit = source
@@ -158,6 +160,12 @@ fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) 
         "{:?}",
         report.diagnostics
     );
+    if let Some(model) = report.model {
+        assert_eq!(
+            rusty_smithy_serialization::from_json_ast(&to_json_ast(&model).unwrap()).unwrap(),
+            model
+        );
+    }
     assert_eq!(
         report
             .diagnostics
@@ -165,6 +173,21 @@ fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) 
             .map(|d| d.kind)
             .collect::<Vec<_>>(),
         expected
+    );
+}
+
+#[test]
+fn rejects_indexed_outside_service() {
+    let doc =
+        parse_document("namespace example\n@smithy.protocols#indexed structure Data {}").unwrap();
+    let idx = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::IndexedTarget("example#Data".into())
     );
 }
 

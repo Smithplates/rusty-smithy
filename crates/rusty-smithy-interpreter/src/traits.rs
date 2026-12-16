@@ -261,14 +261,14 @@ impl Applications {
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
-                for (id, table) in [
-                    (crate::defaults::ID, &mut locations.defaults),
-                    (ENUM_VALUE, &mut locations.enum_values),
-                    (crate::indexes::IDX, &mut locations.indexes),
-                ] {
-                    if let Some((_, location)) = values.get(id) {
-                        drop(table.insert(target.clone(), location.clone()));
-                    }
+                for (id, (_, location)) in &values {
+                    let table = match id.as_str() {
+                        crate::defaults::ID => &mut locations.defaults,
+                        ENUM_VALUE => &mut locations.enum_values,
+                        crate::indexes::IDX | crate::indexes::INDEXED => &mut locations.indexes,
+                        _ => continue,
+                    };
+                    drop(table.insert(target.clone(), location.clone()));
                 }
                 (
                     target,

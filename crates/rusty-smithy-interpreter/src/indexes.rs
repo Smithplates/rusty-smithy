@@ -8,6 +8,7 @@ use crate::{
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
+pub(super) const INDEXED: &str = "smithy.protocols#indexed";
 
 impl Model {
     /// Check effective protocol indexes in a constructed or deserialized model.
@@ -51,19 +52,27 @@ impl Model {
         &self,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
-        let candidates: BTreeSet<_> = self
-            .traits
-            .iter()
-            .filter(|(_, traits)| traits.contains_key(IDX))
-            .map(|(id, _)| id.split_once('$').map_or(id.as_str(), |(root, _)| root))
-            .collect();
+        let mut candidates = BTreeSet::new();
+        for (id, traits) in &self.traits {
+            if traits.contains_key(INDEXED) {
+                if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
+                    candidates.extend(self.service_closure(id));
+                } else {
+                    emit(id, Kind::IndexedTarget(id.clone()))?;
+                }
+            }
+            if traits.contains_key(IDX) {
+                if let Some((root, _)) = id.split_once('$') {
+                    let _ = candidates.insert(root);
+                } else {
+                    emit(id, Kind::IndexTarget(id.clone()))?;
+                }
+            }
+        }
         for id in candidates {
             let Some(shape) = self.shapes.get(id) else {
                 continue;
             };
-            if self.has_marker(id, IDX) {
-                emit(id, Kind::IndexTarget(id.into()))?;
-            }
             let eligible = matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
                 && !self.has_marker(id, "smithy.api#mixin");
             let mut indexes = Vec::new();
@@ -92,7 +101,7 @@ impl Model {
                     emit(&key, Kind::IndexRange(key.clone()))?;
                 }
             }
-            if invalid || indexes.is_empty() {
+            if invalid {
                 continue;
             }
             missing.sort_unstable();
