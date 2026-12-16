@@ -11,6 +11,7 @@ use rusty_smithy_serialization::to_json_ast;
 use test_case::test_case;
 
 const IDX: &str = include_str!("../../fixtures/indexes/idx.smithy");
+const PROTOCOL: &str = include_str!("../../fixtures/protocol-index/indexed.smithy");
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
@@ -149,7 +150,7 @@ fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) 
         .replace("2. ", "@smithy.protocols#idx(2) ")
         .replace("5. ", "@smithy.protocols#idx(5) ");
     let doc = parse_document(&explicit).unwrap();
-    let idx = parse_document(IDX).unwrap();
+    let idx = parse_document(PROTOCOL).unwrap();
     let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
     assert_eq!(
         report.model.is_some(),
@@ -165,6 +166,31 @@ fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) 
             .collect::<Vec<_>>(),
         expected
     );
+}
+
+#[test]
+fn shorthand_requires_external_protocol_definition() {
+    let doc = indexed(SHORT, "1");
+    let report = assemble_with_diagnostics(&[("short", &doc)]);
+    assert!(report.model.is_none());
+    assert!(report.diagnostics.iter().any(|d| d.kind
+        == DiagnosticKind::UnknownTrait("smithy.protocols#idx".into())
+        && &SHORT[d.primary.span.clone()] == "1"));
+}
+
+#[test_case("@idx(1) string Name", "example#Name"; "root")]
+#[test_case("list Values { @idx(1) member: String }", "example#Values$member"; "collection")]
+#[test_case("enum Option { @idx(1) A }", "example#Option$A"; "enumeration")]
+fn rejects_ineligible_index_targets(body: &str, id: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let idx = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(error.kind, DiagnosticKind::IndexTarget(id.into()));
+    assert_eq!(&source[error.primary.span.clone()], "@idx(1)");
 }
 
 #[test_case("@eventHeader header: String"; "header")]

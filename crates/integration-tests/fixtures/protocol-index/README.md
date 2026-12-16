@@ -1,5 +1,9 @@
 # Protocol indexes (#37)
 
+`indexed.smithy` is the unmodified [protocol trait model](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-protocol-traits/src/main/resources/META-INF/smithy/smithy.protocols.indexed.smithy)
+from Smithy (Copyright Amazon.com, Inc. or its affiliates, Apache-2.0).
+Load it as a separate document, never as a prelude extension.
+
 From the workspace root with JDK 25, Bash and curl, set `root` to the
 [pinned Java checkout](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
 with `smithy-{model,utils,jmespath}` compiled into `classes` as in
