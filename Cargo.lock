@@ -197,6 +197,7 @@ dependencies = [
  "rusty-smithy-parser",
  "serde",
  "serde_json",
+ "test-case",
 ]
 
 [[package]]

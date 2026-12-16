@@ -13,6 +13,7 @@ pub use idl::to_idl;
 pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
 
 fn validate_model(model: &Model) -> Result<(), String> {
+    let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
         let Some((namespace, name)) = id.split_once('#') else {
             return Err(format!("expected absolute shape ID: {id}"));
@@ -24,10 +25,17 @@ fn validate_model(model: &Model) -> Result<(), String> {
             return Err(format!("invalid user shape ID: {id}"));
         }
         if let ResolvedShape::Structure(members) = shape {
-            let mut names = HashSet::new();
             for member in members {
-                if !is_valid_identifier(&member.name) || !names.insert(&member.name) {
+                if !is_valid_identifier(&member.name)
+                    || !member_ids.insert((id.as_str(), member.name.as_str()))
+                {
                     return Err(format!("invalid or repeated member {id}${}", member.name));
+                }
+                if model.is_trait(&member.target) {
+                    return Err(format!(
+                        "trait {} cannot be a data target for {id}${}",
+                        member.target, member.name
+                    ));
                 }
                 if !model.shapes.contains_key(&member.target)
                     && !prelude::is_member_target(&member.target)
@@ -38,6 +46,24 @@ fn validate_model(model: &Model) -> Result<(), String> {
                     ));
                 }
             }
+        }
+    }
+    for (target, traits) in &model.traits {
+        let exists = match target.split_once('$') {
+            Some(member) => member_ids.contains(&member),
+            None => model.shapes.contains_key(target),
+        };
+        if !exists {
+            return Err(format!("unknown trait target {target}"));
+        }
+        if traits.is_empty() {
+            return Err(format!("empty trait set for {target}"));
+        }
+        for (id, value) in traits {
+            if !model.is_trait(id) {
+                return Err(format!("invalid trait ID {id} on {target}"));
+            }
+            validate_value(value, 0)?;
         }
     }
     model
@@ -51,7 +77,7 @@ fn validate_value(value: &MetadataValue, depth: usize) -> Result<(), String> {
         MetadataValue::Object(_) | MetadataValue::Array(_)
             if depth >= rusty_smithy_ast::MAX_NODE_DEPTH =>
         {
-            Err("metadata exceeds 64 containers".into())
+            Err("node nesting exceeds 64 containers".into())
         }
         MetadataValue::Object(entries) => entries
             .values()
@@ -60,8 +86,56 @@ fn validate_value(value: &MetadataValue, depth: usize) -> Result<(), String> {
             .iter()
             .try_for_each(|value| validate_value(value, depth + 1)),
         MetadataValue::Number(text) if !is_valid_number(text) => {
-            Err(format!("invalid metadata number: {text}"))
+            Err(format!("invalid node number: {text}"))
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusty_smithy_interpreter::{MetadataValue, Traits, assemble};
+    use rusty_smithy_parser::parse_document;
+    use test_case::test_case;
+
+    use super::{from_json_ast, to_idl, to_json_ast};
+
+    #[test_case("null"; "explicit null")]
+    #[test_case(r#"{"a":[true,-0,2.00E+03,"ns#S"]}"#; "nested node")]
+    #[test_case("{}"; "empty object")]
+    fn round_trips_explicit_traits(value: &str) {
+        let json = concat!(
+            r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"structure","members":{"a":{"#,
+            r#""target":"smithy.api#String","traits":{"ns#note":VALUE,"smithy.api#required":{}}}},"#,
+            r#""traits":{"smithy.api#documentation":"Text"}},"#,
+            r#""ns#note":{"type":"document","traits":{"smithy.api#trait":{}}}}}"#
+        ).replace("VALUE", value);
+        let model = from_json_ast(&json).unwrap();
+        assert_eq!(to_json_ast(&model).unwrap(), json);
+        let files = to_idl(&model).unwrap();
+        let source = &files["ns.smithy"];
+        assert!(source.contains(&format!(
+            "    @ns#note({value})\n    @smithy.api#required({{}})\n"
+        )));
+        let doc = parse_document(source).unwrap();
+        assert_eq!(assemble(&[("ns.smithy", &doc)]).unwrap(), model);
+    }
+
+    #[test_case("ns#Missing", "smithy.api#required", "unknown trait target"; "missing root")]
+    #[test_case("ns#S$missing", "smithy.api#required", "unknown trait target"; "missing member")]
+    #[test_case("ns#S", "ns#Missing", "invalid trait ID"; "missing trait")]
+    #[test_case("ns#S", "", "empty trait set"; "empty set")]
+    #[test_case("ns#S", "smithy.api#length", "invalid node number"; "invalid number")]
+    fn rejects_invalid_trait_maps(target: &str, id: &str, reason: &str) {
+        let mut model =
+            from_json_ast(r#"{"smithy":"2","shapes":{"ns#S":{"type":"structure"}}}"#).unwrap();
+        let traits = if id.is_empty() {
+            Traits::new()
+        } else {
+            Traits::from([(id.into(), MetadataValue::Number("01".into()))])
+        };
+        drop(model.traits.insert(target.into(), traits));
+        assert!(to_json_ast(&model).unwrap_err().contains(reason));
+        assert!(to_idl(&model).unwrap_err().contains(reason));
     }
 }

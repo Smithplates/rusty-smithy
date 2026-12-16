@@ -49,7 +49,7 @@ definitions and general model validation are deferred.
 Both entry points run the same passes. `assemble` stops at the first
 finding, including warnings, and preserves `AssemblyError` formatting.
 `assemble_with_diagnostics` visits declarations globally, then imports
-and shapes per file, then metadata globally. Each pass follows input file
+and traits per file, then member targets and metadata globally. Each pass follows input file
 and syntax order, with depth-first node traversal. First declarations and
 imports remain bound on collisions. Invalid metadata values do not
 participate in merges. Related ranges identify the original binding or value.
@@ -111,8 +111,13 @@ See the [Java comparison](crates/integration-tests/fixtures/traits).
 Keep `apply` in statement order, including its unresolved member suffix
 and block form. `@t` and `@t()` both omit the value; their spans preserve
 the spelling. `@t(null)` supplies a null node. Shorthand uses the object
-parser and counts as one container. Until #25, assembly rejects attached
-documentation, explicit annotations and `apply` rather than losing them.
+parser and counts as one container. Assembly resolves arguments in the applying
+file. Omission gives `{}` for structure/map traits, `[]` for list traits and
+`null` otherwise. Merge arrays in input order like Java, coalesce equal values,
+and link conflicts to the first application. Check user trait definitions
+after all applications, since `apply` can supply `@trait`. Trait selectors
+and value constraints are deferred to #38. Both serializers emit effective
+traits, not their source syntax.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers

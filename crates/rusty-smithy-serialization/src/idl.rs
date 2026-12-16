@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MetadataValue, Model, ModelVisitor, ResolvedMember};
+use rusty_smithy_interpreter::{MetadataValue, Model, ModelVisitor, ResolvedMember, Traits};
 
 use crate::validate_model;
 
@@ -20,7 +20,11 @@ const METADATA_FALLBACK_FILE: &str = "model-metadata.smithy";
 /// Returns an error if the model fails serialization validation.
 pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
     validate_model(model)?;
-    let mut writer = IdlWriter::default();
+    let mut writer = IdlWriter {
+        namespaces: BTreeMap::new(),
+        metadata: Vec::new(),
+        traits: &model.traits,
+    };
     model.visit(&mut writer)?;
     let mut files = BTreeMap::new();
     for (namespace, mut shapes) in writer.namespaces {
@@ -53,10 +57,25 @@ pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
     Ok(files)
 }
 
-#[derive(Default)]
 struct IdlWriter<'a> {
     namespaces: BTreeMap<&'a str, Vec<(&'a str, String)>>,
     metadata: Vec<(&'a str, String)>,
+    traits: &'a BTreeMap<String, Traits>,
+}
+
+fn node_text(value: &MetadataValue) -> Result<String, String> {
+    // Resolved JSON node syntax is also valid IDL; references stay quoted.
+    serde_json::to_string(&crate::json::JsonNode::<false>(value)).map_err(|error| error.to_string())
+}
+
+fn write_traits(output: &mut String, indent: &str, traits: Option<&Traits>) -> Result<(), String> {
+    if let Some(traits) = traits {
+        for (id, value) in traits {
+            writeln!(output, "{indent}@{id}({})", node_text(value)?)
+                .expect("writing to a String cannot fail");
+        }
+    }
+    Ok(())
 }
 
 impl<'a> IdlWriter<'a> {
@@ -65,7 +84,10 @@ impl<'a> IdlWriter<'a> {
             .split_once('#')
             .ok_or_else(|| format!("expected absolute shape ID: {id}"))?;
         let shapes = self.namespaces.entry(namespace).or_default();
-        shapes.push((name, format!("\n{keyword} {name}")));
+        let mut declaration = String::from("\n");
+        write_traits(&mut declaration, "", self.traits.get(id))?;
+        write!(declaration, "{keyword} {name}").expect("writing to a String cannot fail");
+        shapes.push((name, declaration));
         Ok(&mut shapes.last_mut().expect("just pushed a declaration").1)
     }
 }
@@ -75,9 +97,7 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
 
     fn visit_metadata(&mut self, key: &'a str, value: &MetadataValue) -> Result<(), Self::Error> {
         let quoted = serde_json::to_string(key).map_err(|error| error.to_string())?;
-        // Resolved JSON node syntax is also valid IDL; references stay quoted.
-        let value = serde_json::to_string(&crate::json::JsonMetadata::<false>(value))
-            .map_err(|error| error.to_string())?;
+        let value = node_text(value)?;
         self.metadata
             .push((key, format!("metadata {quoted} = {value}\n")));
         Ok(())
@@ -93,9 +113,15 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         id: &'a str,
         members: &[ResolvedMember],
     ) -> Result<(), Self::Error> {
+        let traits = self.traits;
         let declaration = self.start_shape(id, "structure")?;
         declaration.push_str(" {\n");
         for member in members {
+            write_traits(
+                declaration,
+                "    ",
+                traits.get(&format!("{id}${}", member.name)),
+            )?;
             writeln!(declaration, "    {}: {}", member.name, member.target)
                 .expect("writing to a String cannot fail");
         }
@@ -110,12 +136,14 @@ mod tests {
 
     use rusty_smithy_ast::SimpleType;
     use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedMember, ResolvedShape};
+    use test_case::test_case;
 
     use super::to_idl;
 
     #[test]
     fn groups_namespaces_and_preserves_member_order_and_absolute_targets() {
         let model = Model {
+            traits: BTreeMap::new(),
             metadata: BTreeMap::new(),
             shapes: BTreeMap::from([
                 (
@@ -162,6 +190,7 @@ mod tests {
     #[test]
     fn writes_metadata_without_losing_number_lexemes_or_string_escapes() {
         let model = Model {
+            traits: BTreeMap::new(),
             metadata: BTreeMap::from([
                 (
                     "z".to_owned(),
@@ -198,6 +227,7 @@ mod tests {
     #[test]
     fn keeps_the_metadata_namespace_file_when_metadata_is_present() {
         let model = Model {
+            traits: BTreeMap::new(),
             shapes: BTreeMap::from([(
                 "metadata#Example".to_owned(),
                 ResolvedShape::Simple(SimpleType::String),
@@ -216,17 +246,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_invalid_number_lexemes() {
-        for number in ["01", "1e+", "0\nmetadata extra = true"] {
-            let model = Model {
-                shapes: BTreeMap::new(),
-                metadata: BTreeMap::from([(
-                    "example".to_owned(),
-                    MetadataValue::Number(number.to_owned()),
-                )]),
-            };
-            assert!(to_idl(&model).is_err(), "{number:?}");
-        }
+    #[test_case("01"; "leading zero")]
+    #[test_case("1e+"; "missing exponent")]
+    #[test_case("0\nmetadata extra = true"; "injected statement")]
+    fn rejects_invalid_number_lexemes(number: &str) {
+        let model = Model {
+            traits: BTreeMap::new(),
+            shapes: BTreeMap::new(),
+            metadata: BTreeMap::from([(
+                "example".to_owned(),
+                MetadataValue::Number(number.to_owned()),
+            )]),
+        };
+        assert!(to_idl(&model).is_err(), "{number:?}");
     }
 }

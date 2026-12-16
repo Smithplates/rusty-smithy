@@ -1,5 +1,7 @@
 use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind};
-use rusty_smithy_interpreter::{DiagnosticKind, Severity, assemble, assemble_with_diagnostics};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, MetadataValue as Value, Severity, assemble, assemble_with_diagnostics,
+};
 use rusty_smithy_parser::parse_document;
 use test_case::test_case;
 
@@ -184,22 +186,91 @@ fn reports_unattached_member_and_shape_documentation() {
     assert_eq!(&source[shape.primary.span.clone()], "/// No shape");
 }
 
-#[test_case("@t string S", "@t"; "shape")]
-#[test_case("/// doc\nstring S", "/// doc"; "documentation")]
-#[test_case("structure S { @t name: String }", "@t"; "member")]
-#[test_case("apply S @t", "apply S @t"; "single")]
-#[test_case("apply S$name { @t }", "apply S$name { @t }"; "block")]
-fn assembly_never_drops_traits(body: &str, expected: &str) {
+#[test_case("@t string S", "t", DiagnosticKind::UnknownTrait("example.traits#t".into()); "shape")]
+#[test_case("structure S { @t name: String }", "t", DiagnosticKind::UnknownTrait("example.traits#t".into()); "member")]
+#[test_case("apply S @tags", "S", DiagnosticKind::UnknownApplyTarget("example.traits#S".into()); "single")]
+#[test_case("structure S {}\napply S$name { @required }", "S$name", DiagnosticKind::UnknownApplyTarget("example.traits#S$name".into()); "block")]
+#[test_case("apply String @tags", "String", DiagnosticKind::ImmutablePrelude("smithy.api#String".into()); "immutable prelude")]
+#[test_case("@String string S", "String", DiagnosticKind::NotATrait("smithy.api#String".into()); "prelude data")]
+#[test_case("@S string S", "S", DiagnosticKind::NotATrait("example.traits#S".into()); "user data")]
+#[test_case("@trait structure T {}\nstructure S { x: T }", "T", DiagnosticKind::TraitTarget("example.traits#T".into()); "trait as data")]
+#[test_case("@tags([Ghost]) string S", "Ghost", DiagnosticKind::UnknownTraitValueTarget("example.traits#Ghost".into()); "unknown trait argument")]
+fn rejects_invalid_applications(body: &str, expected: &str, kind: DiagnosticKind) {
     let source = format!("{HEADER}{body}");
     let doc = parse_document(&source).unwrap();
     let files = [("test", &doc)];
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
     assert_eq!(
-        report.diagnostics[0].kind,
-        DiagnosticKind::UnsupportedTraits
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [kind]
     );
     assert_eq!(&source[assemble(&files).unwrap_err().span], expected);
+}
+
+#[test_case("tags", "[]"; "list")]
+#[test_case("externalDocumentation", "{}"; "map")]
+#[test_case("note", "{}"; "structure")]
+#[test_case("marker", "null"; "document")]
+fn omitted_trait_matches_explicit_value(id: &str, value: &str) {
+    let source = format!(
+        "{HEADER}@{id}\nstring A\n@{id}()\nstring B\n@{id}({value})\nstring C\nstructure note {{}}\napply note @trait\n@trait document marker"
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("input", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["example.traits#A"],
+        model.traits["example.traits#C"]
+    );
+    assert_eq!(
+        model.traits["example.traits#B"],
+        model.traits["example.traits#C"]
+    );
+}
+
+#[test]
+fn applies_before_definition_and_resolves_argument_in_applying_file() {
+    let caller = parse_document("$version: \"2.0\"\nnamespace client\nuse example.traits#S\napply S$field @example.traits#marker(S$field)").unwrap();
+    let definitions = parse_document(&format!(
+        "{HEADER}@trait document marker\nstructure S {{ field: String }}"
+    ))
+    .unwrap();
+    let model = assemble(&[("caller", &caller), ("definitions", &definitions)]).unwrap();
+    assert_eq!(
+        model.traits["example.traits#S$field"]["example.traits#marker"],
+        Value::String("example.traits#S$field".into())
+    );
+}
+
+#[test]
+fn conflicting_documentation_reports_both_sources() {
+    let first = format!("{HEADER}/// café\nstring S");
+    let second = format!("{HEADER}apply S @documentation(\"other\")");
+    let a = parse_document(&first).unwrap();
+    let b = parse_document(&second).unwrap();
+    let report = assemble_with_diagnostics(&[("a", &a), ("b", &b)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected conflict")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::TraitConflict {
+            target: "example.traits#S".into(),
+            trait_id: "smithy.api#documentation".into()
+        }
+    );
+    let original = error.related.as_ref().unwrap();
+    assert_eq!(original.source, "a");
+    assert_eq!(&first[original.span.clone()], "/// café");
+    assert_eq!(error.primary.source, "b");
+    assert_eq!(
+        &second[error.primary.span.clone()],
+        "@documentation(\"other\")"
+    );
 }
 
 #[test]

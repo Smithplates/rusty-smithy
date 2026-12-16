@@ -14,8 +14,9 @@ after decoding. `Document::operation_input_suffix()` and `operation_output_suffi
 read `$operationInputSuffix` and `$operationOutputSuffix` per file, defaulting
 to `Input` and `Output`. Unknown controls remain in the syntax tree only.
 The parser retains shape and member annotations, leading documentation and
-single or block `apply` statements. Assembly rejects these until trait
-resolution is implemented. Unattached documentation groups produce warnings.
+single or block `apply` statements. Assembly merges them into `Model::traits`,
+keyed by absolute shape or member ID, then by trait ID. Unattached
+documentation groups produce warnings.
 Inline operations, mixins, defaults and member-qualified
 structure targets are unsupported. Statements, imports and structure
 documentation remain in source order. Statements,

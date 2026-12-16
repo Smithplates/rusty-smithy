@@ -17,6 +17,7 @@ javac -d "$work" Interchange.java Diagnostics.java
 java Interchange "$work/expected" weather.smithy types.smithy
 java Interchange "$work/rejected" conflict.smithy
 java Interchange "$work/lexical" lexical.smithy
+java Interchange "$work/traits" traits/definitions.smithy traits/applications.smithy
 if java Interchange "$work/invalid" incomplete-decimal.smithy 2>"$work/decimal.log"; then
   echo "Java accepted an incomplete decimal" >&2
   exit 1
@@ -29,10 +30,12 @@ done
 if [[ ${1:-} == --regenerate ]]; then
   cp -R "$work/expected" "$work/rejected" .
   cp "$work/lexical/model.json" lexical.json
+  cp "$work/traits/model.json" traits/model.json
   cp "$work"/diagnostics/*.txt diagnostics/
 fi
 diff -ru --exclude='*.smithy' diagnostics "$work/diagnostics"
 diff -u lexical.json "$work/lexical/model.json"
+diff -u traits/model.json "$work/traits/model.json"
 diff -ru expected "$work/expected"
 diff -ru rejected "$work/rejected"
 export SMITHY_ROUNDTRIP_DIR="$work"

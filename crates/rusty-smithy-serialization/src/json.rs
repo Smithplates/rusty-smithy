@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 
 mod decode;
 mod encode;
-pub(crate) use encode::{JsonMetadata, sort_metadata_keys};
+pub(crate) use encode::{JsonNode, sort_metadata_keys};
 
 const VERSION: &str = "2.0";
 
@@ -23,7 +23,7 @@ fn check_key(key: &str) -> Result<(), String> {
 
 /// Write a model as a compact Smithy 2.0 JSON AST.
 ///
-/// Shapes are ordered by ID, metadata object keys are sorted as in Java,
+/// Shapes and traits are ordered by ID, node object keys are sorted as in Java,
 /// and member and array order are preserved.
 ///
 /// # Errors
@@ -51,7 +51,7 @@ fn invalid_data(message: String) -> io::Error {
 /// Read a Smithy 2.0 JSON AST into the resolved model.
 ///
 /// Accepts versions `"2"` and `"2.0"` and preserves member order, array
-/// order and metadata number spellings.
+/// order and node number spellings. Empty trait sets are omitted.
 ///
 /// # Errors
 ///
@@ -119,6 +119,49 @@ mod tests {
 
     use super::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
     use rusty_smithy_interpreter::MetadataValue;
+    use test_case::test_case;
+
+    #[test_case(r#"{"smithy.api#required":{},"smithy.api#\u0072equired":{}}"#, "duplicate key"; "duplicate trait")]
+    #[test_case(r#"{"smithy.api#length":{"min":1,"min":2}}"#, "duplicate key"; "duplicate node key")]
+    #[test_case(r#"{"smithy.api#length":{"$serde_json::private::RawValue":1}}"#, "RawValue"; "reserved node key")]
+    #[test_case(r#"{"required":{}}"#, "invalid trait ID"; "relative trait")]
+    #[test_case(r#"{"ns#Missing":{}}"#, "invalid trait ID"; "unknown trait")]
+    #[test_case(r#"{"ns#S":{}}"#, "invalid trait ID"; "custom data shape")]
+    #[test_case(r#"{"smithy.api#String":{}}"#, "invalid trait ID"; "prelude data shape")]
+    #[test_case("null", "a JSON object"; "null traits")]
+    #[test_case(&format!(r#"{{"smithy.api#tags":{}null{}}}"#, "[".repeat(65), "]".repeat(65)), "nesting"; "excessive trait depth")]
+    #[test_case("[]", "a JSON object"; "array traits")]
+    fn rejects_invalid_traits(traits: &str, reason: &str) {
+        let json = format!(
+            r#"{{"smithy":"2","shapes":{{"ns#S":{{"type":"string","traits":{traits}}}}}}}"#
+        );
+        let error = from_json_ast(&json).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn omits_empty_trait_sets_but_preserves_empty_trait_values() {
+        let json = r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"structure","members":{"a":{"target":"ns#S","traits":{}},"b":{"target":"ns#S","traits":{"smithy.api#required":{}}}},"traits":{}}}}"#;
+        let model = from_json_ast(json).unwrap();
+        assert_eq!(model.traits.len(), 1);
+        assert_eq!(
+            to_json_ast(&model).unwrap(),
+            json.replace(r#","traits":{}"#, "")
+        );
+    }
+
+    #[test]
+    fn rejects_custom_trait_as_member_target() {
+        let json = r#"{"smithy":"2","shapes":{
+            "ns#S":{"type":"structure","members":{"a":{"target":"ns#T"}}},
+            "ns#T":{"type":"string","traits":{"smithy.api#trait":{}}}
+        }}"#;
+        assert!(
+            from_json_ast(json)
+                .unwrap_err()
+                .contains("trait ns#T cannot be a data target")
+        );
+    }
 
     #[test]
     fn rejects_duplicate_decoded_keys_at_every_level() {
@@ -157,20 +200,12 @@ mod tests {
                 "unknown field \"imports\"",
             ),
             (
-                r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"string","traits":{}}}}"#,
-                "unknown field \"traits\"",
-            ),
-            (
                 r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"string","members":{}}}}"#,
                 "unknown field \"members\"",
             ),
             (
                 r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"list"}}}"#,
                 "unsupported shape type \"list\"",
-            ),
-            (
-                r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"structure","members":{"a":{"target":"ns#S","traits":{}}}}}}"#,
-                "unknown field \"traits\"",
             ),
             (r#"{"smithy":"2.0","metadata":null}"#, "a JSON object"),
             (

@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
+
 use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedMember, ResolvedShape};
+use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedMember, ResolvedShape, Traits};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -13,41 +15,43 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
         return Err(format!("unsupported Smithy version {version:?}"));
     }
 
-    let metadata = root
-        .object_or_empty("metadata")?
-        .0
-        .into_iter()
-        .map(|(key, raw)| {
-            let value = read_metadata(raw.get(), 0)
-                .map_err(|error| format!("metadata {key:?}: {error}"))?;
-            Ok((key, value))
-        })
-        .collect::<Result<_, String>>()?;
+    let metadata = root.read_nodes("metadata")?;
+    let mut traits = BTreeMap::new();
     let shapes = root
         .object_or_empty("shapes")?
         .0
         .into_iter()
         .map(|(id, raw)| {
-            let shape = read_shape(raw.get()).map_err(|error| format!("shape {id:?}: {error}"))?;
+            let shape = read_shape(raw.get(), &id, &mut traits)
+                .map_err(|error| format!("shape {id:?}: {error}"))?;
             Ok((id, shape))
         })
         .collect::<Result<_, String>>()?;
 
-    Ok(Model { shapes, metadata })
+    Ok(Model {
+        shapes,
+        metadata,
+        traits,
+    })
 }
 
-fn read_shape(json: &str) -> Result<ResolvedShape, String> {
+fn read_shape(
+    json: &str,
+    id: &str,
+    traits: &mut BTreeMap<String, Traits>,
+) -> Result<ResolvedShape, String> {
     let shape: InputObject<'_> = parse(json)?;
     let kind: String = shape.require("type")?;
+    shape.read_traits(id, traits)?;
     if kind == "structure" {
-        shape.check_fields(&["type", "members"])?;
+        shape.check_fields(&["type", "members", "traits"])?;
         let members = shape
             .object_or_empty("members")?
             .0
             .into_iter()
             .map(|(name, raw)| {
-                let target =
-                    read_target(raw.get()).map_err(|error| format!("member {name:?}: {error}"))?;
+                let target = read_target(raw.get(), &format!("{id}${name}"), traits)
+                    .map_err(|error| format!("member {name:?}: {error}"))?;
                 Ok(ResolvedMember { name, target })
             })
             .collect::<Result<_, String>>()?;
@@ -56,34 +60,39 @@ fn read_shape(json: &str) -> Result<ResolvedShape, String> {
 
     let kind = SimpleType::from_keyword(&kind)
         .ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
-    shape.check_fields(&["type"])?;
+    shape.check_fields(&["type", "traits"])?;
     Ok(ResolvedShape::Simple(kind))
 }
 
-fn read_target(json: &str) -> Result<String, String> {
+fn read_target(
+    json: &str,
+    id: &str,
+    traits: &mut BTreeMap<String, Traits>,
+) -> Result<String, String> {
     let member: InputObject<'_> = parse(json)?;
-    member.check_fields(&["target"])?;
+    member.check_fields(&["target", "traits"])?;
+    member.read_traits(id, traits)?;
     member.require("target")
 }
 
-fn read_metadata(json: &str, depth: usize) -> Result<MetadataValue, String> {
+fn read_node(json: &str, depth: usize) -> Result<MetadataValue, String> {
     // RawValue has already checked the JSON grammar. Parsing numbers into
     // any numeric type here could change their spelling.
     Ok(match json.as_bytes().first() {
         Some(b'[' | b'{') if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
-            return Err("metadata nesting exceeds 64 containers".into());
+            return Err("node nesting exceeds 64 containers".into());
         }
         Some(b'[') => MetadataValue::Array(
             parse::<Vec<&RawValue>>(json)?
                 .into_iter()
-                .map(|value| read_metadata(value.get(), depth + 1))
+                .map(|value| read_node(value.get(), depth + 1))
                 .collect::<Result<_, _>>()?,
         ),
         Some(b'{') => MetadataValue::Object(
             parse::<InputObject<'_>>(json)?
                 .0
                 .into_iter()
-                .map(|(key, value)| Ok((key, read_metadata(value.get(), depth + 1)?)))
+                .map(|(key, value)| Ok((key, read_node(value.get(), depth + 1)?)))
                 .collect::<Result<_, String>>()?,
         ),
         Some(b'"') => MetadataValue::String(parse(json)?),
@@ -91,7 +100,7 @@ fn read_metadata(json: &str, depth: usize) -> Result<MetadataValue, String> {
         Some(b'f') => MetadataValue::Boolean(false),
         Some(b'n') => MetadataValue::Null,
         Some(b'-' | b'0'..=b'9') => MetadataValue::Number(json.to_owned()),
-        _ => return Err("invalid metadata value".into()),
+        _ => return Err("invalid node value".into()),
     })
 }
 
@@ -100,6 +109,30 @@ fn parse<'a, T: Deserialize<'a>>(json: &'a str) -> Result<T, String> {
 }
 
 impl<'a> InputObject<'a> {
+    fn read_nodes(&self, field: &str) -> Result<BTreeMap<String, MetadataValue>, String> {
+        self.object_or_empty(field)?
+            .0
+            .into_iter()
+            .map(|(key, raw)| {
+                let value =
+                    read_node(raw.get(), 0).map_err(|error| format!("{field} {key:?}: {error}"))?;
+                Ok((key, value))
+            })
+            .collect()
+    }
+
+    fn read_traits(
+        &self,
+        target: &str,
+        traits: &mut BTreeMap<String, Traits>,
+    ) -> Result<(), String> {
+        let values = self.read_nodes("traits")?;
+        if !values.is_empty() {
+            drop(traits.insert(target.to_owned(), values));
+        }
+        Ok(())
+    }
+
     fn check_fields(&self, allowed: &[&str]) -> Result<(), String> {
         for (key, _) in &self.0 {
             if !allowed.contains(&key.as_str()) {

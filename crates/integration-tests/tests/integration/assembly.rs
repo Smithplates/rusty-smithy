@@ -12,6 +12,7 @@ use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 
 const FIXTURES: &str = "fixtures/assembly";
 const EXPECTED: &str = include_str!("../../fixtures/assembly/expected/model.json");
+const TRAITS: &str = include_str!("../../fixtures/assembly/traits/model.json");
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
@@ -68,7 +69,14 @@ fn load_idl(files: &Files, origin: Origin) -> Model {
                         .iter()
                         .filter_map(|statement| match &statement.kind {
                             StatementKind::Shape(shape) => {
-                                Some((shape.name.value.to_ascii_lowercase(), &shape.name.value))
+                                let definition = shape.annotations.traits.iter().any(|t| {
+                                    matches!(t.id.value.as_str(), "trait" | "smithy.api#trait")
+                                });
+                                Some((
+                                    origin == Origin::Java && !definition,
+                                    shape.name.value.to_ascii_lowercase(),
+                                    &shape.name.value,
+                                ))
                             }
                             _ => None,
                         });
@@ -129,21 +137,21 @@ impl Output {
         }
     }
 
-    fn verify(&self) {
+    fn verify(&self, expected: &str) {
         // Compact native JSON is order-sensitive even for object properties.
-        assert_eq!(self.json, EXPECTED);
+        assert_eq!(self.json, expected);
         let model = from_json_ast(&self.json).unwrap();
-        assert_eq!(to_json_ast(&model).unwrap(), EXPECTED);
+        assert_eq!(to_json_ast(&model).unwrap(), expected);
         assert_eq!(load_idl(&self.idl, self.origin), model);
     }
 }
 
 #[test]
 fn matches_java_in_either_file_order() {
-    Output::read(&Path::new(FIXTURES).join("expected")).verify();
+    Output::read(&Path::new(FIXTURES).join("expected")).verify(EXPECTED);
     for files in inputs() {
         let first = Output::from_model(&load_idl(&files, Origin::Input));
-        first.verify();
+        first.verify(EXPECTED);
         assert_eq!(
             Output::from_model(&load_idl(&first.idl, first.origin)),
             first
@@ -161,7 +169,18 @@ fn rejects_java_header_on_rust_output() {
     let mut output = Output::from_model(&from_json_ast(EXPECTED).unwrap());
     let source = &mut output.idl[0].1;
     *source = source.replacen(RUST_HEADER, JAVA_HEADER, 1);
-    output.verify();
+    output.verify(EXPECTED);
+}
+
+#[test]
+fn effective_traits_match_java() {
+    let inputs = ["definitions.smithy", "applications.smithy"].map(|name| {
+        (
+            name.to_owned(),
+            fs::read_to_string(format!("{FIXTURES}/traits/{name}")).unwrap(),
+        )
+    });
+    Output::from_model(&load_idl(&inputs.into(), Origin::Input)).verify(TRAITS);
 }
 
 fn colliding_namespace() -> Output {
@@ -245,6 +264,9 @@ fn java(directory: &Path, inputs: &Files) -> PathBuf {
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
 fn live_interchange() {
     let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    Output::read(&work.join("traits")).verify(TRAITS);
+    let annotated = Output::from_model(&from_json_ast(TRAITS).unwrap());
+    Output::read(&java(&work.join("annotated"), &annotated.idl)).verify(TRAITS);
     let collision = colliding_namespace();
     let loaded = java(&work.join("collision"), &collision.idl);
     assert_eq!(Output::read(&loaded).json, collision.json);
@@ -276,7 +298,7 @@ fn live_interchange() {
                         };
                         Output::from_model(&model)
                     };
-                    output.verify();
+                    output.verify(EXPECTED);
                     origin = output.origin;
                     files = if json {
                         vec![("model.json".into(), output.json.clone())]

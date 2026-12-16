@@ -13,10 +13,14 @@ mod diagnostic;
 mod metadata;
 pub mod prelude;
 mod shape_id;
+mod traits;
 use shape_id::{Scope, ShapeId};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
+
+/// Effective applications keyed by absolute trait ID.
+pub type Traits = BTreeMap<String, MetadataValue>;
 
 /// A model assembled from one or more Smithy documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +29,8 @@ pub struct Model {
     pub shapes: BTreeMap<String, ResolvedShape>,
     /// Model-wide metadata keyed by literal name.
     pub metadata: BTreeMap<String, MetadataValue>,
+    /// Nonempty trait sets keyed by absolute shape or member ID.
+    pub traits: BTreeMap<String, Traits>,
 }
 
 /// A fallible transformation over resolved definitions, without copying the model.
@@ -57,6 +63,17 @@ pub trait ModelVisitor<'model> {
 }
 
 impl Model {
+    /// Whether this ID defines a public prelude trait or a user trait.
+    #[must_use]
+    pub fn is_trait(&self, id: &str) -> bool {
+        prelude::lookup(id).is_some_and(|shape| shape.is_public && shape.is_trait)
+            || self.shapes.contains_key(id)
+                && self
+                    .traits
+                    .get(id)
+                    .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+    }
+
     /// Visit metadata by key, then user shapes by absolute ID.
     ///
     /// # Errors
@@ -158,7 +175,10 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
 type Declarations<'a> = BTreeMap<String, (&'a str, &'a Shape)>;
 
-fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+fn index_declarations<'a, E>(
+    files: &[(&'a str, &'a Document)],
+    emit: &mut Emit<'_, E>,
+) -> Result<Declarations<'a>, E> {
     let mut declarations = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
@@ -186,11 +206,32 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         }
     }
 
-    let mut resolved = BTreeMap::new();
+    Ok(declarations)
+}
+
+fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+    let declarations = index_declarations(files, emit)?;
+    let mut applications = traits::Applications::default();
+    let mut bindings = Vec::with_capacity(files.len());
     for &(source, document) in files {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, &declarations, emit)?;
-        check_traits(source, document, emit)?;
+        applications.collect(
+            source,
+            document,
+            Scope::File {
+                namespace,
+                imports: &imports,
+            },
+            &declarations,
+            emit,
+        )?;
+        bindings.push(imports);
+    }
+    let traits = applications.finish(emit)?;
+    let mut resolved = BTreeMap::new();
+    for (&(source, document), imports) in files.iter().zip(bindings) {
+        let namespace = namespace(document);
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
@@ -213,12 +254,16 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                             },
                             &declarations,
                         );
-                        if !declarations.contains_key(&target)
-                            && !prelude::is_member_target(&target)
+                        let is_trait = traits
+                            .get(&target)
+                            .is_some_and(|values| values.contains_key("smithy.api#trait"))
+                            || prelude::lookup(&target)
+                                .is_some_and(|shape| shape.is_public && shape.is_trait);
+                        if is_trait
+                            || (!declarations.contains_key(&target)
+                                && !prelude::is_member_target(&target))
                         {
-                            let kind = if prelude::lookup(&target)
-                                .is_some_and(|shape| shape.is_public && shape.is_trait)
-                            {
+                            let kind = if is_trait {
                                 DiagnosticKind::TraitTarget(target.clone())
                             } else {
                                 DiagnosticKind::UnknownTarget(target.clone())
@@ -245,41 +290,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     Ok(Model {
         shapes: resolved,
         metadata,
+        traits,
     })
-}
-
-fn check_traits<E>(source: &str, document: &Document, emit: &mut Emit<'_, E>) -> Result<(), E> {
-    for span in &document.dangling_documentation {
-        emit(Diagnostic {
-            kind: DiagnosticKind::DanglingDocumentation,
-            primary: SourceRange::new(source, span),
-            related: None,
-        })?;
-    }
-    let mut unsupported = |span| {
-        emit(Diagnostic {
-            kind: DiagnosticKind::UnsupportedTraits,
-            primary: SourceRange::new(source, span),
-            related: None,
-        })
-    };
-    for statement in &document.statements {
-        match &statement.kind {
-            StatementKind::Apply { .. } => unsupported(&statement.span)?,
-            StatementKind::Shape(shape) => {
-                if let Some(span) = shape.annotations.first_span() {
-                    unsupported(span)?;
-                }
-                if let ShapeKind::Structure { members, .. } = &shape.kind {
-                    for span in members.iter().filter_map(|m| m.annotations.first_span()) {
-                        unsupported(span)?;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 fn namespace(document: &Document) -> &str {
