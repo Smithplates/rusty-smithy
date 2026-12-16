@@ -191,7 +191,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
-                Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
+                Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
                     let _ = entry.insert((source, shape));
                     continue;
                 }
@@ -291,31 +291,32 @@ fn resolve_imports<'a, E>(
         };
         let id = import.value.as_str();
         let name = id.split_once('#').map_or(id, |(_, name)| name);
-        if let Some(previous) = imports.get(name) {
-            emit(Diagnostic {
-                kind: DiagnosticKind::ConflictingImports(
-                    id.to_owned(),
-                    previous.target.value.clone(),
-                ),
-                primary: SourceRange::new(source, &import.span),
-                related: Some(SourceRange::new(source, &previous.target.span)),
-            })?;
-            continue;
-        }
-        let kind = lookup_root(id, namespace, declarations);
-        let _ = imports.insert(
-            name,
-            ImportBinding {
-                target: import,
-                kind,
-            },
-        );
-        if kind.is_none() {
-            emit(Diagnostic {
-                kind: DiagnosticKind::UnknownImport(id.to_owned()),
-                primary: SourceRange::new(source, &import.span),
-                related: None,
-            })?;
+        match imports.entry(name) {
+            Entry::Occupied(entry) => {
+                let previous = entry.get();
+                emit(Diagnostic {
+                    kind: DiagnosticKind::ConflictingImports(
+                        id.to_owned(),
+                        previous.target.value.clone(),
+                    ),
+                    primary: SourceRange::new(source, &import.span),
+                    related: Some(SourceRange::new(source, &previous.target.span)),
+                })?;
+            }
+            Entry::Vacant(entry) => {
+                let kind = lookup_root(id, namespace, declarations);
+                let _ = entry.insert(ImportBinding {
+                    target: import,
+                    kind,
+                });
+                if kind.is_none() {
+                    emit(Diagnostic {
+                        kind: DiagnosticKind::UnknownImport(id.to_owned()),
+                        primary: SourceRange::new(source, &import.span),
+                        related: None,
+                    })?;
+                }
+            }
         }
     }
     Ok(imports)
@@ -361,7 +362,7 @@ fn resolve_target<E>(
     Ok(id)
 }
 
-/// Whether an absolute root ID is reserved by the prelude, including private shapes.
+/// Whether an absolute root ID exactly matches a prelude shape, including private shapes.
 #[must_use]
 pub fn is_prelude_id(id: &str) -> bool {
     prelude::lookup(id).is_some()

@@ -1,5 +1,6 @@
+use rusty_smithy_ast::SimpleType;
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
+    DiagnosticKind, MetadataValue, Model, ResolvedShape, assemble, assemble_with_diagnostics,
     is_prelude_id, prelude,
 };
 use rusty_smithy_parser::parse_document;
@@ -40,11 +41,14 @@ fn rejects_metadata_reference(reference: &str) {
     assert!(error.message.starts_with("unknown metadata target "));
 }
 
-#[test]
-fn rejected_prelude_declaration_cannot_supply_metadata_members() {
-    let source = "$version: \"2.0\"\nmetadata ref = [http$uri, http$fake]\n\
-                  namespace smithy.api\nstructure http { fake: String }";
-    let document = parse_document(source).unwrap();
+#[test_case("http"; "exact ID")]
+#[test_case("Http"; "case variant")]
+fn rejected_prelude_declaration_cannot_supply_metadata_members(name: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nmetadata ref = [http$uri, {name}$fake]\n\
+         namespace smithy.api\nstructure {name} {{ fake: String }}"
+    );
+    let document = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("redeclared.smithy", &document)]);
     assert!(report.model.is_none());
     let [duplicate, unknown] = report.diagnostics.as_slice() else {
@@ -52,13 +56,58 @@ fn rejected_prelude_declaration_cannot_supply_metadata_members() {
     };
     assert_eq!(
         duplicate.kind,
-        DiagnosticKind::DuplicateShape("smithy.api#http".into())
+        DiagnosticKind::DuplicateShape(format!("smithy.api#{name}"))
     );
     assert_eq!(
         unknown.kind,
-        DiagnosticKind::UnknownMetadataTarget("smithy.api#http$fake".into())
+        DiagnosticKind::UnknownMetadataTarget(format!("smithy.api#{name}$fake"))
     );
-    assert_eq!(&source[unknown.primary.span.clone()], "http$fake");
+    assert_eq!(
+        &source[unknown.primary.span.clone()],
+        format!("{name}$fake")
+    );
+}
+
+#[test_case("smithy.api", "Required"; "shape name case")]
+#[test_case("Smithy.API", "required"; "namespace case")]
+#[test_case("Smithy.API", "Required"; "namespace and shape name case")]
+#[test_case("smithy.api", "traitdiffrule"; "private shape name case")]
+fn rejects_case_insensitive_prelude_declaration(namespace: &str, name: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace {namespace}\nstring {name}");
+    let document = parse_document(&source).unwrap();
+    let error = assemble(&[("collision.smithy", &document)]).unwrap_err();
+    assert_eq!(&source[error.span], name);
+    assert_eq!(
+        error.message,
+        format!("duplicate shape ID {namespace}#{name}")
+    );
+}
+
+#[test_case("smithy.api#Required"; "shape name case")]
+#[test_case("Smithy.API#required"; "namespace case")]
+#[test_case("Smithy.API#Required"; "namespace and shape name case")]
+#[test_case("smithy.api#traitdiffrule"; "private shape name case")]
+fn rejects_case_insensitive_prelude_declaration_in_serialization(id: &str) {
+    let json = format!(r#"{{"smithy":"2.0","shapes":{{"{id}":{{"type":"string"}}}}}}"#);
+    let expected = format!("invalid user shape ID: {id}");
+    assert_eq!(from_json_ast(&json).unwrap_err(), expected);
+
+    let model = Model {
+        shapes: [(id.to_owned(), ResolvedShape::Simple(SimpleType::String))].into(),
+        metadata: std::collections::BTreeMap::new(),
+    };
+    assert_eq!(to_json_ast(&model).unwrap_err(), expected);
+    assert_eq!(to_idl(&model).unwrap_err(), expected);
+}
+
+#[test_case("example", "Required"; "same name in another namespace")]
+#[test_case("Smithy.API", "Record"; "unreserved name in case variant namespace")]
+fn accepts_unreserved_prelude_like_declaration(namespace: &str, name: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace {namespace}\nstring {name}");
+    let document = parse_document(&source).unwrap();
+    let model = assemble(&[("unreserved.smithy", &document)]).unwrap();
+    assert!(model.shapes.contains_key(&format!("{namespace}#{name}")));
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
 }
 
 #[test_case("", "TraitDiffRule"; "relative")]
@@ -130,6 +179,9 @@ fn rejects_private_metadata_even_with_defining_namespace() {
 #[test_case("example", "smithy.api#TraitDiffRule", "unknown target smithy.api#TraitDiffRule"; "absolute private target")]
 #[test_case("example", "required", "trait definition smithy.api#required cannot be a member target"; "trait as data")]
 #[test_case("smithy.api", "required", "trait definition smithy.api#required cannot be a member target"; "trait as data in defining namespace")]
+#[test_case("example", "string", "unknown target example#string"; "relative case mismatch")]
+#[test_case("example", "smithy.api#string", "unknown target smithy.api#string"; "absolute shape name case mismatch")]
+#[test_case("example", "Smithy.API#String", "unknown target Smithy.API#String"; "absolute namespace case mismatch")]
 fn rejects_restricted_target(namespace: &str, target: &str, message: &str) {
     let source =
         format!("$version: \"2.0\"\nnamespace {namespace}\nstructure Record {{ value: {target} }}");

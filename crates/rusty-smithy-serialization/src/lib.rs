@@ -6,7 +6,7 @@ mod json;
 
 use std::collections::HashSet;
 
-use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, is_prelude_id, prelude};
+use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedShape, prelude};
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
@@ -19,7 +19,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
         };
         if !namespace.split('.').all(is_valid_identifier)
             || !is_valid_identifier(name)
-            || is_prelude_id(id)
+            || prelude::is_reserved_declaration(id)
         {
             return Err(format!("invalid user shape ID: {id}"));
         }

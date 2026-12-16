@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::fs;
 
-use rusty_smithy_ast::StatementKind;
+use rusty_smithy_ast::{ShapeKind, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, SourceRange, assemble, assemble_with_diagnostics,
 };
@@ -64,9 +64,27 @@ fn matches_java_severity_and_location(case: &str, usable: bool) {
                     );
                 }
                 // Java anchors these single-member fixtures at the member name.
-                let member = source.find("x: ").unwrap();
-                assert_eq!(span.start, member + "x: ".len());
-                ("Target.UnresolvedShape", member)
+                let members = document
+                    .statements
+                    .iter()
+                    .find_map(|statement| {
+                        let StatementKind::Shape(shape) = &statement.kind else {
+                            return None;
+                        };
+                        match &shape.kind {
+                            ShapeKind::Structure { members, .. } => Some(members.as_slice()),
+                            ShapeKind::Simple(_) => None,
+                        }
+                    })
+                    .unwrap();
+                let [member] = members else {
+                    panic!("expected one member");
+                };
+                let Target::Relative(target) = &member.target else {
+                    panic!("expected a relative target");
+                };
+                assert_eq!(*span, target.span);
+                ("Target.UnresolvedShape", member.name.span.start)
             }
             other => panic!("unexpected finding {other:?}"),
         };
@@ -131,6 +149,32 @@ fn links_each_use_of_a_missing_import_to_one_warning() {
     }
     let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.source, warning.primary.source);
+    assert_eq!(strict.span, warning.primary.span);
+    assert_eq!(strict.message, "unknown import missing#String");
+}
+
+#[test]
+fn conflicting_import_keeps_the_first_unresolved_binding() {
+    let source = "$version: \"2.0\"\nnamespace test\nuse missing#String\nuse smithy.api#String\nstructure S { a: String }";
+    let document = parse_document(source).unwrap();
+    let files = [("test", &document)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [warning, collision, target] = report.diagnostics.as_slice() else {
+        panic!("expected one warning, one collision, and one target error");
+    };
+    assert_eq!(warning.kind, Kind::UnknownImport("missing#String".into()));
+    assert_eq!(warning.severity(), Severity::Warning);
+    assert_eq!(
+        collision.kind,
+        Kind::ConflictingImports("smithy.api#String".into(), "missing#String".into())
+    );
+    assert_eq!(collision.severity(), Severity::Error);
+    assert_eq!(collision.related.as_ref(), Some(&warning.primary));
+    assert_eq!(target.kind, Kind::UnknownTarget("missing#String".into()));
+    assert_eq!(target.severity(), Severity::Error);
+    assert_eq!(target.related.as_ref(), Some(&warning.primary));
+    let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.span, warning.primary.span);
     assert_eq!(strict.message, "unknown import missing#String");
 }

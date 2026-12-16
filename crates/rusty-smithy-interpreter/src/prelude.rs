@@ -42,6 +42,20 @@ pub fn lookup(id: &str) -> Option<&'static Shape> {
     by_name(id.strip_prefix("smithy.api#")?)
 }
 
+/// Whether a declaration's absolute root ID conflicts with any prelude shape.
+///
+/// Declaration conflicts compare both namespace and name case-insensitively,
+/// including for private prelude shapes.
+#[must_use]
+pub fn is_reserved_declaration(id: &str) -> bool {
+    id.split_once('#').is_some_and(|(namespace, name)| {
+        namespace.eq_ignore_ascii_case("smithy.api")
+            && SHAPES
+                .iter()
+                .any(|shape| shape.name.eq_ignore_ascii_case(name))
+    })
+}
+
 pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
     let index = SHAPES
         .binary_search_by_key(&name, |shape| shape.name)
