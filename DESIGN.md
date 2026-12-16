@@ -113,8 +113,8 @@ Keep `apply` in statement order, including its unresolved member suffix
 and block form. `@t` and `@t()` both omit the value; their spans preserve
 the spelling. `@t(null)` supplies a null node. Shorthand uses the object
 parser and counts as one container. Shorthand pairs may touch; a colon
-after an adjacent `e`, `E`, or unsigned exponent suffix makes that
-suffix a key (`@t(x:1E2:true)`), which pinned Java rejects.
+after a valid key suffix separates it from a keyword or number
+(`@t(x:truey:false)`, `@t(x:1E2:true)`). Pinned Java rejects both.
 
 Assembly resolves arguments using the applying file's imports and namespace.
 Omission gives `{}` for structure/map traits, `[]` for list traits and

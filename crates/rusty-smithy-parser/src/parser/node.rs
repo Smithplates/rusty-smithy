@@ -81,7 +81,7 @@ impl Parser<'_> {
             Kind::LeftBrace => {
                 let _ = self.advance();
                 self.skip_whitespace();
-                let object = self.parse_object(depth + 1, Kind::RightBrace, None)?;
+                let object = self.parse_object(depth + 1, Kind::RightBrace)?;
                 let _ = self.advance();
                 object.kind
             }
@@ -114,64 +114,27 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_trait_value(&mut self) -> Result<Node, ParseError> {
-        let token_kind = self.current.kind;
-        let first_end = self.current.span.end;
-        let span = match token_kind {
-            Kind::Identifier => {
-                let first = self.advance();
-                self.parse_shape_id(first, IdContext::RootOrMember)?
-            }
-            Kind::Quoted => self.advance(),
-            _ => return self.parse_node(0),
-        };
-
-        self.skip_whitespace();
-        let is_shorthand = span.end == first_end && self.current.kind == Kind::Colon;
-        let text = &self.source[span.clone()];
-        let quoted = if token_kind == Kind::Quoted {
-            Some(decode_string(text).ok_or_else(|| ParseError {
-                span: span.clone(),
-                message: if is_shorthand {
-                    "expected identifier or quoted key"
-                } else {
-                    "invalid string literal"
-                },
-            })?)
+        if matches!(self.current.kind, Kind::Identifier | Kind::Quoted)
+            && self.is_followed_by_colon()
+        {
+            self.parse_object(1, Kind::RightParen)
         } else {
-            None
-        };
-        if is_shorthand {
-            let value = quoted.unwrap_or_else(|| text.to_owned());
-            return self.parse_object(1, Kind::RightParen, Some(SpannedText { span, value }));
+            self.parse_node(0)
         }
-        let kind = quoted.map_or_else(|| identifier_kind(text), NodeKind::String);
-        Ok(Node { span, kind })
     }
 
-    fn parse_object(
-        &mut self,
-        depth: usize,
-        closing: Kind,
-        mut first_key: Option<SpannedText>,
-    ) -> Result<Node, ParseError> {
-        let start = first_key
-            .as_ref()
-            .map_or(self.current.span.start, |key| key.span.start);
+    fn parse_object(&mut self, depth: usize, closing: Kind) -> Result<Node, ParseError> {
+        let start = self.current.span.start;
         let mut end = start;
         let mut entries = Vec::new();
         let mut keys = HashSet::new();
         while self.current.kind != closing {
-            let key = if let Some(key) = first_key.take() {
-                let _ = keys.insert(key.value.clone());
-                key
-            } else {
-                self.parse_unique_key(&mut keys, "duplicate object key")?
-            };
+            let key = self.parse_unique_key(&mut keys, "duplicate object key")?;
             self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace();
             if closing == Kind::RightParen {
-                self.split_shorthand_exponent();
+                self.split_shorthand_value();
             }
             let value = self.parse_node(depth)?;
             end = value.span.end;
@@ -191,25 +154,43 @@ impl Parser<'_> {
         })
     }
 
-    fn split_shorthand_exponent(&mut self) {
-        if !matches!(self.current.kind, Kind::Number | Kind::Invalid) {
-            return;
-        }
-        let Some((mantissa, exponent)) = self.text().split_once(['e', 'E']) else {
-            return;
-        };
-        if !exponent.bytes().all(|byte| byte.is_ascii_digit()) || !crate::is_valid_number(mantissa)
-        {
-            return;
-        }
-        // A colon after an unsigned exponent suffix makes that suffix the next key.
+    fn is_followed_by_colon(&self) -> bool {
         let mut next = next_token(self.source, self.current.span.end);
         while next.kind.is_whitespace() {
             next = next_token(self.source, next.span.end);
         }
-        if next.kind == Kind::Colon {
-            self.current.span.end = self.current.span.start + mantissa.len();
-            self.current.kind = Kind::Number;
+        next.kind == Kind::Colon
+    }
+
+    fn split_shorthand_value(&mut self) {
+        let text = self.text();
+        let (value, kind) = match self.current.kind {
+            Kind::Identifier => {
+                let Some(keyword) = ["true", "false", "null"].into_iter().find(|keyword| {
+                    text.strip_prefix(keyword)
+                        .is_some_and(crate::is_valid_identifier)
+                }) else {
+                    return;
+                };
+                (keyword, Kind::Identifier)
+            }
+            Kind::Number | Kind::Invalid => {
+                let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else {
+                    return;
+                };
+                if !exponent.bytes().all(|byte| byte.is_ascii_digit())
+                    || !crate::is_valid_number(mantissa)
+                {
+                    return;
+                }
+                (mantissa, Kind::Number)
+            }
+            _ => return,
+        };
+        // Only a following colon makes the suffix the next key.
+        if self.is_followed_by_colon() {
+            self.current.span.end = self.current.span.start + value.len();
+            self.current.kind = kind;
         }
     }
 
