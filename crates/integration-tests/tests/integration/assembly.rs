@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rusty_smithy_ast::StatementKind;
-use rusty_smithy_interpreter::{Model, assemble};
+use rusty_smithy_interpreter::{DiagnosticKind, Model, assemble, assemble_with_diagnostics};
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 
@@ -203,25 +203,21 @@ fn detects_changed_definitions_targets_and_order() {
 
 fn conflict(source: &str) -> String {
     let document = parse_document(source).unwrap();
-    let error = assemble(&[("conflict.smithy", &document)]).unwrap_err();
-    let (key, first) = error
-        .message
-        .strip_prefix("metadata conflict for key `")
-        .unwrap()
-        .split_once("`; first defined in conflict.smithy at bytes ")
-        .unwrap();
-    let offset = first.split_once("..").unwrap().0.parse::<usize>().unwrap();
-    let position = |offset| {
-        let prefix: &str = &source[..offset];
-        let line = prefix.matches('\n').count() + 1;
-        let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
-        format!("{line}:{column}")
+    let report = assemble_with_diagnostics(&[("conflict.smithy", &document)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one conflict");
     };
+    let DiagnosticKind::MetadataConflict(key) = &error.kind else {
+        panic!("unexpected diagnostic {error:?}");
+    };
+    let first = error.related.as_ref().unwrap();
+    assert_eq!(first.source, error.primary.source);
     format!(
-        "ERROR metadata-conflict {key} {} {} {}\n",
-        error.source,
-        position(offset),
-        position(error.span.start)
+        "{} metadata-conflict {key} {} {} {}\n",
+        error.severity(),
+        error.primary.source,
+        super::diagnostics::position(source, first.span.start),
+        super::diagnostics::position(source, error.primary.span.start)
     )
 }
 

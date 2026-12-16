@@ -6,6 +6,9 @@ structures, imports, absolute and forward targets, prelude lookup and metadata.
 metadata conflict and both value positions. Ordinary Rust tests use these
 files offline. A partial Java model with errors is not a successful load.
 
+Each `diagnostics/*.smithy` file assembles independently. Its matching `.txt`
+records Java events in source order as `severity ID line:column`.
+
 From this directory on Linux with JDK 25, Bash, curl and Cargo:
 
 ```sh

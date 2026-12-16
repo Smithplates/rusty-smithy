@@ -13,7 +13,7 @@ if [[ -z ${SMITHY_JAVA_CP:-} ]]; then
   SMITHY_JAVA_CP="$work/classes:$work/smithy-model/src/main/resources"
 fi
 export CLASSPATH="$work:$SMITHY_JAVA_CP"
-javac -d "$work" Interchange.java
+javac -d "$work" Interchange.java Diagnostics.java
 java Interchange "$work/expected" weather.smithy types.smithy
 java Interchange "$work/rejected" conflict.smithy
 java Interchange "$work/lexical" lexical.smithy
@@ -22,10 +22,16 @@ if java Interchange "$work/invalid" incomplete-decimal.smithy 2>"$work/decimal.l
   exit 1
 fi
 grep -Fq "line 4, column 16: Invalid number '1.'" "$work/decimal.log"
+mkdir "$work/diagnostics"
+for input in diagnostics/*.smithy; do
+  java Diagnostics "$input" > "$work/${input%.smithy}.txt"
+done
 if [[ ${1:-} == --regenerate ]]; then
   cp -R "$work/expected" "$work/rejected" .
   cp "$work/lexical/model.json" lexical.json
+  cp "$work"/diagnostics/*.txt diagnostics/
 fi
+diff -ru --exclude='*.smithy' diagnostics "$work/diagnostics"
 diff -u lexical.json "$work/lexical/model.json"
 diff -ru expected "$work/expected"
 diff -ru rejected "$work/rejected"

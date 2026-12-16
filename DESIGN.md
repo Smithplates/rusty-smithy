@@ -39,10 +39,25 @@ the supported subset before accepting a model. Keep wire-specific dependencies
 out of the AST, parser and interpreter.
 
 The supported [prelude](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/resources/software/amazon/smithy/model/loader/prelude.smithy#L9-L60)
-includes 13 simple types, seven `Primitive` types and `Unit`. Assembly
-rejects undefined imports even when unused, where Java can warn. It rejects
+includes 13 simple types, seven `Primitive` types and `Unit`. Assembly rejects
 duplicate shape IDs even for equivalent definitions; merging equivalent
 definitions and general model validation are deferred.
+
+## Assembly diagnostics
+
+Both entry points run the same passes. `assemble` stops at the first
+finding, including warnings, and preserves `AssemblyError` formatting.
+`assemble_with_diagnostics` visits declarations globally, then imports
+and shapes per file, then metadata globally. Each pass follows input file
+and syntax order, with depth-first node traversal. First declarations and
+imports remain bound on collisions. Invalid metadata values do not
+participate in merges. Related ranges identify the original binding or value.
+
+As in pinned Java, missing imports warn even when used. An unresolved
+member target also produces an error. Java locates the member name; Rust
+highlights its target and links the failed import. Missing syntactic IDs
+produce `Danger`. Unlike Java's `getResult()`, Rust exposes no partial
+model on `Danger` or `Error`. Only warning-only and clean reports carry a model.
 
 ## Compatibility and verification
 
@@ -51,9 +66,9 @@ highest supported minor, 2.0. Diagnose unsupported versions explicitly.
 The live reference also describes 2.1: defer inline collections, member
 indexes and tagged literals. See the [delivery plan](PLAN.md).
 
-For 2.0 metadata, resolve IDs before comparing values. Treat missing
-references as assembly errors, including missing members; Java can report
-`DANGER` or check only the root. Only the current prelude subset is indexed.
+For 2.0 metadata, resolve IDs before comparing values. Check missing
+members as well as roots; Java can check only the root.
+Only the current prelude subset is indexed.
 Ignore object key order but preserve array order. Compare integers and
 decimal/exponent literals as separate numeric categories (`1` differs from
 `1.0`), without Java floating-point rounding. Preserve the first spelling

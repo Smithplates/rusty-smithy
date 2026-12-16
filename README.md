@@ -60,6 +60,15 @@ all files, then the supported prelude. Absolute targets bypass lookup.
 The model contains user declarations with absolute member targets. Errors
 identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
 
+### Collect diagnostics
+
+`assemble` stops at the first finding, including an undefined import.
+`assemble_with_diagnostics` checks all files and returns an `AssemblyReport`.
+Inspect `diagnostic.kind`, `diagnostic.severity()`, `diagnostic.primary`
+and `diagnostic.related` without parsing messages. A warning alone permits
+`report.model`; `Danger` or `Error` leaves it `None`. Both APIs use the
+same resolver. A missing import never falls back to a local or prelude shape.
+
 ## Exchange assembled models
 
 `Model::visit` lends metadata and shapes to a fallible visitor. The two
