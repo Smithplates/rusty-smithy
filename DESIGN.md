@@ -116,6 +116,9 @@ the spelling. `@t(null)` supplies a null node. Shorthand uses the object
 parser and counts as one container. Shorthand pairs may touch; a colon
 after a valid key suffix separates it from a keyword or number
 (`@t(x:truey:false)`, `@t(x:1E2:true)`). Pinned Java rejects both.
+An unterminated text block in a shorthand value can split into `""` and a
+multiline quoted key followed by a colon. A closed text block takes precedence.
+Pinned Java rejects the adjacent form and accepts it with a space before the key.
 Until #25, assembly rejects attached documentation, explicit annotations
 and `apply` rather than losing them.
 
