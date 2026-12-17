@@ -27,6 +27,13 @@ native JSON AST for `elided.smithy` plus `indexed.smithy`. Pass
 - In `conflict.smithy` Java reports only the conflicting applications on `x`.
   Rust likewise excludes `x` from continuity checks, while still reporting
   out-of-range applications and independent sibling errors.
+- With `@indexed` and `@indexed(7)` on one service, or `@idx(1)` and
+  `@idx("bad")` on a list member, the Java pin reports only the trait
+  conflict. Rust checks each value and each constructible application's
+  selector, but does not activate a conflicting service policy.
+- For `x` and `X` alongside duplicate and missing sibling indexes, Java
+  reports only `ShapeIdConflict`. Rust excludes both spellings from index
+  comparisons and defers gaps while checking unambiguous siblings.
 - In `recovery*.smithy` the pinned Java assembler reports only the unresolved
   value or range failure on `x`. Rust also reports the duplicate on `b` and
   missing index on `y`: [uniqueness and coverage](https://smithy.io/2.0/spec/protocol-traits.html#idx-trait)
