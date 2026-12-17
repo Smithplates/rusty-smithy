@@ -18,6 +18,7 @@ use crate::{
     metadata::{self, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
+    traits::IncompleteArrays,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -37,8 +38,7 @@ pub(super) struct ValidationCache<'a> {
     prelude_definitions: HashMap<(&'static str, *const Value), bool>,
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: BTreeMap<&'a str, EnumValues<usize>>,
-    // Effective trait nodes are immutable during a pass.
-    incomplete_arrays: HashSet<*const Value>,
+    incomplete_arrays: Option<&'a IncompleteArrays>,
     incomplete_mixins: Option<&'a HashSet<String>>,
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
@@ -52,6 +52,7 @@ struct SchemaMember<'a> {
     traits: &'a Traits,
     position: usize,
     required: bool,
+    incomplete_enum: bool,
 }
 
 #[derive(Default)]
@@ -158,7 +159,8 @@ impl<'a> ValidationCache<'a> {
         index.by_name.reserve(shape.members.len());
         for (position, member) in shape.members.iter().enumerate() {
             let name = member.name.as_str();
-            let traits = model.schema_traits(&format!("{}${name}", shape.id));
+            let id = format!("{}${name}", shape.id);
+            let traits = model.schema_traits(&id);
             let required = shape.kind == "structure"
                 && traits
                     .get(REQUIRED)
@@ -168,6 +170,7 @@ impl<'a> ValidationCache<'a> {
                 traits,
                 position,
                 required,
+                incomplete_enum: self.has_incomplete_array(&id, ENUM),
             };
             if required {
                 index.required.push(entry);
@@ -231,6 +234,30 @@ impl<'a> ValidationCache<'a> {
 
     fn has_incomplete_members(&self, id: &str) -> bool {
         self.incomplete_mixins.is_some_and(|ids| ids.contains(id))
+    }
+
+    fn has_incomplete_array(&self, target: &str, id: &str) -> bool {
+        self.incomplete_arrays
+            .and_then(|arrays| arrays.get(target))
+            .is_some_and(|arrays| arrays.contains_key(id))
+    }
+
+    fn list_length_error(
+        &mut self,
+        definition: &'a Value,
+        length: usize,
+        exact: bool,
+    ) -> Option<(Option<usize>, String)> {
+        let bounds = self.bounds(LENGTH, None, definition)?;
+        let reason = bounds.value_error(LENGTH, &length.to_string(), exact)?;
+        // The first excess item has zero-based index max.
+        let excess = bounds
+            .max
+            .as_ref()
+            .and_then(|limit| limit.text.parse::<i64>().ok())
+            .and_then(|max| usize::try_from(max).ok())
+            .filter(|&max| max < length);
+        Some((excess, reason))
     }
 
     fn id_ref_error(
@@ -326,6 +353,25 @@ struct Schema<'a> {
     traits: &'a Traits,
 }
 
+impl<'a> Schema<'a> {
+    fn constraint(
+        &self,
+        member: Option<SchemaMember<'a>>,
+        id: &str,
+        incomplete_enum: bool,
+    ) -> Option<&'a Value> {
+        if id == ENUM && member.is_some_and(|member| member.incomplete_enum) {
+            return None;
+        }
+        member.and_then(|member| member.traits.get(id)).or_else(|| {
+            if id == ENUM && incomplete_enum {
+                return None;
+            }
+            self.traits.get(id)
+        })
+    }
+}
+
 impl Model {
     pub(super) fn schema_traits(&self, id: &str) -> &Traits {
         static EMPTY: Traits = Traits::new();
@@ -397,36 +443,57 @@ impl Model {
                 }
             }
         }
+        for (target, arrays) in &sources.incomplete_arrays {
+            for (id, evidence) in arrays {
+                if let Some(evidence) = evidence
+                    && !sources
+                        .origins
+                        .get(target)
+                        .is_some_and(|ids| ids.contains_key(id))
+                    && self.is_trait(id)
+                    && !self.is_mixin(id)
+                {
+                    ordered.push((target, id, &evidence.origin));
+                }
+            }
+        }
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
         let mut cache = ValidationCache {
             enums,
             incomplete_mixins: Some(&sources.defaults.incomplete_mixins),
-            // Mark retained nodes before visiting any consumers of their constraints.
-            incomplete_arrays: sources
-                .incomplete_arrays
-                .iter()
-                .flat_map(|(target, ids)| {
-                    ids.iter()
-                        .filter_map(move |id| self.traits.get(target)?.get(id))
-                })
-                .map(std::ptr::from_ref)
-                .collect(),
+            incomplete_arrays: Some(&sources.incomplete_arrays),
             ..ValidationCache::default()
         };
         for (target, id, origin) in ordered {
-            self.visit_trait_value(
-                target,
-                id,
-                &self.traits[target][id],
-                &mut cache,
-                |index, kind| {
+            let value = self.traits.get(target).and_then(|traits| traits.get(id));
+            if let Some(Some(array)) = sources
+                .incomplete_arrays
+                .get(target)
+                .and_then(|ids| ids.get(id))
+                && value.is_none_or(|value| matches!(value, Value::Array(_)))
+                && let Some(definition) = self.schema_traits(id).get(LENGTH)
+                && let Some((index, reason)) =
+                    cache.list_length_error(definition, array.length, false)
+            {
+                emit(Diagnostic {
+                    kind: Kind::InvalidTraitValue {
+                        target: target.clone(),
+                        trait_id: id.clone(),
+                        reason: format!("$: {reason}"),
+                    },
+                    primary: array.origin.location(index).clone(),
+                    related: None,
+                })?;
+            }
+            if let Some(value) = value {
+                self.visit_trait_value(target, id, value, &mut cache, |index, kind| {
                     emit(Diagnostic {
                         kind,
                         primary: origin.location(index).clone(),
                         related: None,
                     })
-                },
-            )?;
+                })?;
+            }
         }
         Ok(())
     }
@@ -538,7 +605,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         value: &Value,
         path: &str,
         depth: usize,
-        member: Option<&'model Traits>,
+        member: Option<SchemaMember<'model>>,
     ) -> Result<(), E> {
         let Some(shape) = self.model.schema(id) else {
             return Ok(());
@@ -586,19 +653,23 @@ impl<'model, E> Visitor<'model, '_, E> {
         if !valid {
             return self.invalid(format!("{path}: expected {} value for {id}", shape.kind));
         }
-        let effective = |id| {
-            member
-                .and_then(|traits| traits.get(id))
-                .or_else(|| shape.traits.get(id))
-        };
+        let shape_enum_incomplete = self.cache.has_incomplete_array(shape.id, ENUM);
+        let effective = |id| shape.constraint(member, id, shape_enum_incomplete);
         if let Some(reason) = constraint_error(self.model, self.cache, shape.kind, value, effective)
         {
             self.invalid(format!("{path}: {reason}"))?;
         }
         match value {
             Value::Array(items) => {
-                if let Some(node) = effective(LENGTH) {
-                    self.check_list_length(node, value, items.len(), path, depth)?;
+                if (depth != 0 || !self.cache.has_incomplete_array(self.target, self.id))
+                    && let Some(node) = effective(LENGTH)
+                    && let Some((index, reason)) =
+                        self.cache.list_length_error(node, items.len(), true)
+                {
+                    if depth == 0 {
+                        self.index = index;
+                    }
+                    self.invalid(format!("{path}: {reason}"))?;
                 }
                 let depth_issues = self.depth_issues;
                 for (i, item) in items.iter().enumerate() {
@@ -633,36 +704,6 @@ impl<'model, E> Visitor<'model, '_, E> {
             }
             Value::Object(entries) => self.object(&shape, entries, path, depth)?,
             _ => {}
-        }
-        Ok(())
-    }
-
-    fn check_list_length(
-        &mut self,
-        node: &'model Value,
-        value: &Value,
-        length: usize,
-        path: &str,
-        depth: usize,
-    ) -> Result<(), E> {
-        // A partial array establishes only a lower bound on the merged length.
-        let exact = !self
-            .cache
-            .incomplete_arrays
-            .contains(&std::ptr::from_ref(value));
-        if let Some(bounds) = self.cache.bounds(LENGTH, None, node)
-            && let Some(reason) = bounds.value_error(LENGTH, &length.to_string(), exact)
-        {
-            // In a merged list, the first excess item has zero-based index max.
-            if depth == 0 {
-                self.index = bounds
-                    .max
-                    .as_ref()
-                    .and_then(|limit| limit.text.parse::<i64>().ok())
-                    .and_then(|max| usize::try_from(max).ok())
-                    .filter(|&max| max < length);
-            }
-            self.invalid(format!("{path}: {reason}"))?;
         }
         Ok(())
     }
@@ -715,7 +756,7 @@ impl<'model, E> Visitor<'model, '_, E> {
             value,
             path,
             depth + 1,
-            Some(member.traits),
+            Some(member),
         )
     }
 
@@ -864,9 +905,6 @@ fn constraint_error<'a>(
             }
             if kind == "string"
                 && let Some(definition) = effective(ENUM)
-                && !cache
-                    .incomplete_arrays
-                    .contains(&std::ptr::from_ref(definition))
                 && let Some(index) = cache.legacy_enum(definition)
                 && !index.wires.contains(text.as_str())
                 && cache.is_valid_prelude_trait(ENUM, definition)

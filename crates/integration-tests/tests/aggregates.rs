@@ -589,6 +589,32 @@ fn required_cycles_use_effective_traits_and_exclude_incoming_paths() {
     );
 }
 
+#[test]
+fn required_cycles_report_each_shape_once_with_overlapping_reverse_edges() {
+    let mut source =
+        String::from("$version: \"2.0\"\nnamespace a\nstructure Entry { @required next: S0 }\n");
+    let count = 32;
+    for i in 0..count {
+        writeln!(source, "structure S{i} {{").unwrap();
+        for j in (0..count).filter(|&j| j != i) {
+            writeln!(source, "    @required edge{j}: S{j}").unwrap();
+        }
+        source.push_str("}\n");
+    }
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("dense", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        (0..count)
+            .map(|i| DiagnosticKind::InvalidRecursion(format!("a#S{i}")))
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test_case("L$value"; "missing list member")]
 #[test_case("M$member"; "missing map member")]
 #[test_case("U$other"; "missing alternative")]

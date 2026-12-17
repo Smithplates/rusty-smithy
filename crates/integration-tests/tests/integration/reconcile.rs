@@ -190,6 +190,78 @@ fn partial_witness_rename(reverse: bool) {
     assert_eq!(rename.kind, Kind::InvalidRename("example#O".into()));
 }
 
+#[test_case(false; "resource operation first")]
+#[test_case(true; "resource operation last")]
+fn partial_witness_does_not_rebind_lifecycle_to_prelude(reverse: bool) {
+    let doc = |body| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let resource = doc(
+        "resource R {properties: {label: smithy.api#String}, read: String }\n\
+         structure I {label: smithy.api#String}",
+    );
+    let bound = doc("@readonly operation String {output: I }\noperation P {}");
+    let other = doc("operation P {input: I }");
+    let mut files = [
+        ("resource", &resource),
+        ("bound", &bound),
+        ("other", &other),
+    ];
+    drop(assemble(&files[..2]).unwrap());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#P".into()));
+}
+
+#[test_case(false, "Integer"; "same explicit target last")]
+#[test_case(true, "Integer"; "same explicit target first")]
+#[test_case(false, "String"; "different explicit target last")]
+#[test_case(true, "String"; "different explicit target first")]
+fn rejected_identifier_elision_matches_known_target(reverse: bool, target: &str) {
+    let resource = format!("{HEADER}resource R {{identifiers: {{id: Integer}}}}");
+    let base = parse_document(&resource).unwrap();
+    let elided = parse_document(&format!("{HEADER}structure S for R {{$id}}")).unwrap();
+    let explicit = parse_document(&format!("{HEADER}structure S {{id: {target}}}")).unwrap();
+    let mut files = [
+        ("elided", &elided),
+        ("explicit", &explicit),
+        ("base", &base),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let (invalid, conflicts) = report
+        .diagnostics
+        .split_last()
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(
+        invalid.kind,
+        Kind::InvalidRelationship {
+            property: "identifiers",
+            target: "smithy.api#Integer".into(),
+        }
+    );
+    assert_eq!(invalid.primary.source, "base");
+    assert_eq!(&resource[invalid.primary.span.clone()], "Integer");
+    if target == "Integer" {
+        assert!(conflicts.is_empty(), "{report:?}");
+        assert_eq!(
+            assemble(&files).unwrap_err().message,
+            invalid.kind.to_string()
+        );
+    } else {
+        let [conflict] = conflicts else {
+            panic!("{report:?}")
+        };
+        assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
+    }
+}
+
 #[test_case(false, true; "distinct private elisions forward")]
 #[test_case(true, true; "distinct private elisions reverse")]
 #[test_case(false, false; "same private target explicit last")]
@@ -233,6 +305,127 @@ fn rejected_elision_identity(reverse: bool, distinct: bool) {
         report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
         "{report:?}"
     );
+}
+
+#[test_case(false, "Key"; "matching explicit target last")]
+#[test_case(true, "Key"; "matching explicit target first")]
+#[test_case(false, "Other"; "different explicit target last")]
+#[test_case(true, "Other"; "different explicit target first")]
+fn rejected_inherited_elision_identity(reverse: bool, target: &str) {
+    let base = parse_document(
+        "namespace b\n@private string Key\n@private string Other\n\
+         @mixin structure M {id: Key}",
+    )
+    .unwrap();
+    let inherited = parse_document(&format!("{HEADER}structure S with [b#M] {{$id}}")).unwrap();
+    let explicit = parse_document(&format!(
+        "{HEADER}structure S with [b#M] {{id: b#{target}}}"
+    ))
+    .unwrap();
+    let mut files = [
+        ("inherited", &inherited),
+        ("explicit", &explicit),
+        ("b", &base),
+    ];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut expected = vec![
+        Kind::UnknownTarget(format!("b#{target}")),
+        Kind::PrivateTarget("b#Key".into()),
+    ];
+    if reverse {
+        expected[1] = Kind::PrivateInheritedTarget {
+            member: "example#S$id".into(),
+            target: "b#Key".into(),
+        };
+    }
+    if target != "Key" {
+        expected.push(Kind::IncompatibleShape("example#S".into()));
+    }
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
+#[test_case(false, "String"; "different resource targets forward")]
+#[test_case(true, "String"; "different resource targets reverse")]
+#[test_case(false, "Key"; "same resource target forward")]
+#[test_case(true, "Key"; "same resource target reverse")]
+fn conflicting_resource_elision_identity(reverse: bool, second: &str) {
+    let base = parse_document(&format!(
+        "{HEADER}string Key\n@mixin structure M {{id: Integer}}\n\
+         resource R {{identifiers: {{id: Key}}}}\nresource Q {{identifiers: {{id: {second}}}}}"
+    ))
+    .unwrap();
+    let r = parse_document(&format!("{HEADER}structure S for R with [M] {{$id}}")).unwrap();
+    let q = parse_document(&format!("{HEADER}structure S for Q with [M] {{$id}}")).unwrap();
+    let mut files = [("r", &r), ("q", &q), ("base", &base)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let conflict = |target: &str| Kind::ConflictingElision {
+        member: "id".into(),
+        first: "smithy.api#Integer".into(),
+        second: target.into(),
+    };
+    let mut expected = vec![conflict("example#Key")];
+    if second != "Key" {
+        expected.push(conflict("smithy.api#String"));
+        if reverse {
+            expected.reverse();
+        }
+        expected.push(Kind::IncompatibleShape("example#S".into()));
+    }
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
+const DIRECT_PROPERTY: &str = "resource R {properties: {used: T} operations: [O]}\n\
+    operation O {input: I }\nstructure I {used: T}";
+const NESTED_PROPERTY: &str = "resource R {properties: {used: String} operations: [O]}\n\
+    operation O {input: I }\nstructure I {@nestedProperties data: T}";
+const NESTED_ELEMENT: &str = "resource R {identifiers: {id: String} properties: {used: String} list: O}\n\
+    @readonly operation O {output: Out }\nstructure Out {@nestedProperties data: Items}\n\
+    list Items {member: T}";
+const EXPLICIT_IDENTIFIER: &str = "resource R {identifiers: {id: T} operations: [O]}\n\
+    operation O {input: I }\nstructure I {@required @resourceIdentifier(\"id\") alias: T}";
+const MIXED_READ: &str = "resource R {read: O}\noperation O with [T] {}";
+
+#[test_case(false, DIRECT_PROPERTY, "string T\nstring P", "integer P"; "property target first")]
+#[test_case(true, DIRECT_PROPERTY, "string T\nstring P", "integer P"; "property target last")]
+#[test_case(false, NESTED_PROPERTY, "structure T {used: String}\nstructure P {}", "structure P {x: String}"; "nested structure first")]
+#[test_case(true, NESTED_PROPERTY, "structure T {used: String}\nstructure P {}", "structure P {x: String}"; "nested structure last")]
+#[test_case(false, NESTED_ELEMENT, "structure T {used: String}\nstructure P {}", "structure P {x: String}"; "nested list element first")]
+#[test_case(true, NESTED_ELEMENT, "structure T {used: String}\nstructure P {}", "structure P {x: String}"; "nested list element last")]
+#[test_case(false, EXPLICIT_IDENTIFIER, "string T\nstring P", "integer P"; "explicit identifier target first")]
+#[test_case(true, EXPLICIT_IDENTIFIER, "string T\nstring P", "integer P"; "explicit identifier target last")]
+#[test_case(false, MIXED_READ, "@readonly @mixin operation T {}\noperation P {}", "operation P {input: I }\nstructure I {}"; "readonly mixin first")]
+#[test_case(true, MIXED_READ, "@readonly @mixin operation T {}\noperation P {}", "operation P {input: I }\nstructure I {}"; "readonly mixin last")]
+fn partial_witness_resource_binding(reverse: bool, body: &str, first: &str, second: &str) {
+    let doc = |body| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let resource = doc(body);
+    let dependency = doc(first);
+    let alternative = doc(second);
+    let mut files = [
+        ("resource", &resource),
+        ("dependency", &dependency),
+        ("alternative", &alternative),
+    ];
+    drop(assemble(&files[..2]).unwrap());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(error.kind, Kind::IncompatibleShape("example#P".into()));
 }
 
 #[test_case(false, "@readonly", "id"; "complete read forward")]
@@ -1497,6 +1690,27 @@ fn checks_compatible_mixin_documents(reverse: bool, independent: bool) {
         .count();
     assert_eq!(cycles, usize::from(independent), "{report:?}");
     assert_eq!(report.diagnostics.len(), 2 + cycles);
+}
+
+#[test_case(false; "cyclic parent and first declaration together")]
+#[test_case(true; "cyclic parent and repeated declaration together")]
+fn repeating_a_cyclic_mixin_excludes_its_parent(reverse: bool) {
+    let with_parent = format!(
+        "{HEADER}@mixin structure A with [B] {{}}\n@mixin structure B with [A] {{x: String}}"
+    );
+    let repeat = parse_document(&format!("{HEADER}@mixin structure A with [B] {{}}")).unwrap();
+    let base = parse_document(&with_parent).unwrap();
+    let mut files = [("base", &base), ("repeat", &repeat)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [cycle] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(cycle.kind, Kind::MixinCycle("example#A".into()));
+    assert_eq!(cycle.primary.source, "base");
+    assert_eq!(&with_parent[cycle.primary.span.clone()], "A");
 }
 
 #[test_case("", false; "cycle on repeat")]
