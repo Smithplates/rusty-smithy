@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use super::{Graph, Matches, Predicate, Selector, Shapes, Step, Walk, graph::Vertex, is_kind};
+use super::{
+    Graph, Matches, OutputDependence, Predicate, Selector, Shapes, Step, Walk, graph::Vertex,
+    is_kind,
+};
 
 impl Step<'_> {
     pub(super) fn uses_variables(&self) -> bool {
@@ -274,6 +277,33 @@ impl<'a> Context<'a> {
                 })))
             }
             Step::Union(args) => Source::Union(i, args.iter()),
+            // A receiver or a downstream write can observe discovery order.
+            // Only split the seed from the frontier for a read-only tail.
+            Step::Recursive(arg, cache)
+                if path.receiver.is_none()
+                    && arg.output_dependence() != OutputDependence::Varying
+                    && path
+                        .steps
+                        .iter()
+                        .all(|step| matches!(step, Step::Type(_) | Step::Attribute(_))) =>
+            {
+                let start = Rc::new(Matches::from([i]));
+                let baseline = graph.recursive_baseline(arg, cache, &start);
+                // Independent filters commute with binding reads. Keep the full
+                // baseline for cycle detection and recheck bindings on emission.
+                let filtered = cache.filtered.get_or_init(|| {
+                    path.steps
+                        .iter()
+                        .filter(|step| !step.uses_variables())
+                        .fold(Rc::clone(&baseline), |current, step| {
+                            graph.apply_steps(std::slice::from_ref(step), current)
+                        })
+                });
+                let frontier = std::iter::once_with(move || {
+                    graph.recursive_frontier(arg, start, &baseline, |_| false)
+                });
+                Source::Shapes(Box::new(filtered.iter().copied().chain(frontier.flatten())))
+            }
             Step::Recursive(arg, _) => {
                 Source::Recursive(&arg.steps, VecDeque::from([i]), Matches::new())
             }

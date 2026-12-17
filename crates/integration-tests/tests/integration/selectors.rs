@@ -582,6 +582,7 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("structure $x(> member) :test(${x} > string :test(:is([var|s], $s(*) integer)))", "@mark structure A { a: String, b: String }", None; "failed predicate writes are visible on retry")]
 #[test_case("service :test(:topdown(*, $s(*) integer) operation) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", Some("example#Api"); "topdown resumes after rejected parent")]
 #[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", None; "failed predicate on A cannot hide B")]
+#[test_case("structure $s(*) :test(:recursive(:is(:root([id=example#B]), integer)) [@: @{id} = @{var|s|id}]) ${s}", "structure A {}\n@mark structure B {}", None; "recursive seed rejected for A still matches B")]
 #[test_case("structure $s(*) > member > string:test(${s} [id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", None; "shared string predicate retries for B")]
 fn selector_review_boundaries(selector: &str, body: &str, rejected: Option<&str>) {
     check_marked_selector(selector, body, rejected);
@@ -653,6 +654,10 @@ fn topdown_first_visit_fixes_qualification(qualifier: &str, other: &str) {
 #[test_case("structure $s(*) :in(:recursive(:is(:root(integer), ${s})))", true; "recursive union reads outer capture")]
 #[test_case("structure $s(*) :in(:recursive(:is(:root([id=example#B]), ${s} [id|name=B])))", false; "recursive seed cannot bypass a capture filter")]
 #[test_case("structure :test(:recursive(:is(:root([id=example#B]), $s(*)))) [var|s]", false; "recursive seed stops before a later capture")]
+#[test_case("structure $s(*) :in(:recursive(:is(:root([id=example#B]), structure)) [var|s] [id|name=A])", true; "filtered seed still checks the local frontier")]
+#[test_case("structure $s(*) :test(:recursive(:is(:root([id=example#B]), structure)) [@: @{id} = @{var|s|id}] [id|name=B])", false; "recursive seed rechecks the current binding")]
+#[test_case("structure :test(:recursive(:is(structure, :root([id=example#B]))) $s(*)) [var|s|id|name=A]", true; "recursive local arm precedes seed before a write")]
+#[test_case("structure :test(:is(:recursive(:is(structure, :root([id=example#B])))) $s(*)) [var|s|id|name=A]", true; "union receiver preserves discovery order before a write")]
 #[test_case("structure $s(*) [@var|s: @{id|name}=A && @{var|s|id|name}=A]", true; "captured shapes retain variables")]
 #[test_case("structure [@: @{var|missing} {=} @{var|unset}]", true; "unset variables are empty projections")]
 #[test_case("structure [@: @{var|missing|(first)} {=} @{var|unset}]", false; "first consumes an empty capture")]
@@ -829,6 +834,7 @@ fn check_document_selector(value: &str, selector: &str, accepted: bool) {
 #[test_case(&format!("string:in({MIXED_UNION})"); "mixed cached and local union")]
 #[test_case(&format!("string:in({RECURSIVE_MIXED_UNION})"); "recursive mixed cached and local union")]
 #[test_case(&format!("string $s(*) :in({RECURSIVE_MIXED_UNION}) [var|s]"); "independent recursive seed in a bound predicate")]
+#[test_case("string $s(*) :not(:recursive(:is(:root(string), string)) [var|s] integer)"; "failed bound suffix shares recursive seed")]
 #[test_case(&format!("string $s({RECURSIVE_MIXED_UNION}) :in(${{s}})"); "independent recursive seed in a capture")]
 #[test_case("string:in(:recursive(:each(:recursive(:is(:root(string[id|name^=S]), string[trait|sensitive])) string)))"; "nested recursive mixed union")]
 fn cached_root_membership_across_many_applications(selector: &str) {

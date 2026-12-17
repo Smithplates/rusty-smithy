@@ -98,6 +98,12 @@ struct Group<'a> {
     applications: Vec<(&'a str, &'a str)>,
 }
 
+#[derive(Default)]
+struct RecursiveCache {
+    baseline: OnceCell<Rc<Matches>>,
+    filtered: OnceCell<Rc<Matches>>,
+}
+
 enum Step<'a> {
     Type(&'a str),
     Attribute(attribute::Attribute<'a>),
@@ -110,7 +116,7 @@ enum Step<'a> {
     Not(Predicate<'a>),
     In(Predicate<'a>),
     Root(Selector<'a>, OnceCell<Rc<Matches>>),
-    Recursive(Selector<'a>, OnceCell<Rc<Matches>>),
+    Recursive(Selector<'a>, RecursiveCache),
     TopDown(Vec<Predicate<'a>>),
 }
 
@@ -338,13 +344,13 @@ impl Graph<'_> {
     fn recursive_baseline(
         &self,
         arg: &Selector<'_>,
-        cache: &OnceCell<Rc<Matches>>,
+        cache: &RecursiveCache,
         current: &Rc<Matches>,
     ) -> Rc<Matches> {
         if arg.output_dependence() == OutputDependence::Varying {
             return Rc::default();
         }
-        Rc::clone(cache.get_or_init(|| {
+        Rc::clone(cache.baseline.get_or_init(|| {
             let fixed = self.fixed(arg, current);
             if arg.cached_suffix.is_some() {
                 return fixed;
@@ -357,7 +363,7 @@ impl Graph<'_> {
     fn recursive(
         &self,
         arg: &Selector<'_>,
-        cache: &OnceCell<Rc<Matches>>,
+        cache: &RecursiveCache,
         current: Rc<Matches>,
         stop: impl Fn(&Matches) -> bool,
     ) -> Rc<Matches> {
