@@ -57,9 +57,7 @@ pub fn lookup(id: &str) -> Option<&'static Shape> {
 /// including for private prelude shapes.
 #[must_use]
 pub fn is_reserved_declaration(id: &str) -> bool {
-    id.split_once('#').is_some_and(|(namespace, name)| {
-        namespace.eq_ignore_ascii_case("smithy.api") && by_name_ignoring_case(name).is_some()
-    })
+    reserved_declaration(id).is_some()
 }
 
 pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
@@ -69,7 +67,11 @@ pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
     SHAPES.get(index)
 }
 
-pub(super) fn by_name_ignoring_case(name: &str) -> Option<&'static Shape> {
+pub(super) fn reserved_declaration(id: &str) -> Option<&'static Shape> {
+    let (namespace, name) = id.split_once('#')?;
+    if !namespace.eq_ignore_ascii_case("smithy.api") {
+        return None;
+    }
     SHAPES
         .iter()
         .find(|shape| shape.name.eq_ignore_ascii_case(name))

@@ -33,7 +33,8 @@ pub type Traits = BTreeMap<String, MetadataValue>;
 /// A model assembled from one or more Smithy documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
-    /// User declarations keyed by absolute shape ID.
+    /// Assembled shapes keyed by absolute shape ID, including generated inline
+    /// lists and maps marked with `smithy.api#synthetic`.
     pub shapes: BTreeMap<String, ResolvedShape>,
     /// Model-wide metadata keyed by literal name.
     pub metadata: BTreeMap<String, MetadataValue>,
@@ -152,7 +153,8 @@ impl Model {
         has_trait(&self.traits, id, mixins::MIXIN)
     }
 
-    /// Visit metadata by key, then user shapes by absolute ID.
+    /// Visit metadata by key, then all shapes by absolute ID. Generated inline
+    /// lists and maps are passed to [`ModelVisitor::visit_aggregate`].
     ///
     /// # Errors
     /// Stops at and returns the first visitor error.
@@ -375,25 +377,31 @@ fn index_declarations<'a, E>(
                     inherited: BTreeSet::new(),
                 };
                 let (kind, related, rejected) = match declarations.entry(id) {
-                    Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                        let Some(previous) = root_case_collision(entry.key(), folded_ids) else {
+                    Entry::Vacant(entry) => {
+                        if let Some(builtin) = prelude::reserved_declaration(entry.key()) {
+                            let id = entry.into_key();
+                            let canonical = format!("smithy.api#{}", builtin.name);
+                            let kind = if id == canonical {
+                                DiagnosticKind::DuplicateShape(id)
+                            } else {
+                                DiagnosticKind::ShapeCaseCollision(id, canonical)
+                            };
+                            (kind, None, true)
+                        } else if let Some(previous) = root_case_collision(entry.key(), folded_ids)
+                        {
+                            let id = entry.into_key();
+                            let first = &declarations[&previous];
+                            let related = SourceRange::new(first.source, &first.shape.name.span);
+                            drop(declarations.insert(id.clone(), declaration));
+                            (
+                                DiagnosticKind::ShapeCaseCollision(id, previous),
+                                Some(related),
+                                false,
+                            )
+                        } else {
                             let _ = entry.insert(declaration);
                             continue;
-                        };
-                        let id = entry.into_key();
-                        let related = declarations
-                            .get(&previous)
-                            .map(|first| SourceRange::new(first.source, &first.shape.name.span));
-                        // Only a user collision has an earlier declaration; prelude aliases stay unbound.
-                        let rejected = related.is_none();
-                        if !rejected {
-                            drop(declarations.insert(id.clone(), declaration));
                         }
-                        (
-                            DiagnosticKind::ShapeCaseCollision(id, previous),
-                            related,
-                            rejected,
-                        )
                     }
                     Entry::Occupied(entry) => {
                         let first = entry.get();
@@ -402,9 +410,6 @@ fn index_declarations<'a, E>(
                             Some(SourceRange::new(first.source, &first.shape.name.span)),
                             true,
                         )
-                    }
-                    Entry::Vacant(entry) => {
-                        (DiagnosticKind::DuplicateShape(entry.into_key()), None, true)
                     }
                 };
                 emit(Diagnostic {

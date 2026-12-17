@@ -149,11 +149,12 @@ impl Origin<'_> {
 }
 
 impl Model {
-    /// Check aggregate constraints after checking unique names and resolving targets.
+    /// Check aggregate constraints after checking exact name uniqueness, resolving
+    /// targets and rejecting reserved declarations with [`prelude::is_reserved_declaration`].
     ///
     /// # Errors
-    /// Returns the first case-only ID collision, invalid member set, target type,
-    /// default target or recursive definition.
+    /// Returns the first case-only user ID collision, invalid member set, target
+    /// type, default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
         let mut folded_ids = HashMap::new();
         for id in self.shapes.keys() {
@@ -268,13 +269,20 @@ impl Model {
                     None
                 }
             };
-            let kind = if is_enum && target != UNIT {
-                DiagnosticKind::InvalidEnumTarget(format!("{id}${name}"))
-            } else if let Some(earlier) = earlier {
+            let invalid_enum_target = is_enum && target != UNIT;
+            if invalid_enum_target {
+                errors.push((
+                    Position::Member(i),
+                    DiagnosticKind::InvalidEnumTarget(format!("{id}${name}")),
+                ));
+            }
+            let kind = if let Some(earlier) = earlier {
                 DiagnosticKind::MemberCaseConflict(
                     format!("{id}${name}"),
                     format!("{id}${earlier}"),
                 )
+            } else if invalid_enum_target {
+                continue;
             } else if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if target == UNIT && !is_enum && !matches!(shape, ResolvedShape::Union(_)) {
@@ -319,7 +327,6 @@ impl Model {
     // Leave unresolved and forbidden targets to the resolution diagnostic.
     fn member_target_kind(&self, namespace: &str, target: &str) -> Option<&'static str> {
         self.user_data_target(target)
-            .filter(|_| !self.is_operation_or_io(target))
             .map(ResolvedShape::keyword)
             .or_else(|| prelude::member_target_from(target, namespace).map(|shape| shape.kind))
     }
@@ -441,6 +448,7 @@ impl Model {
         let mut invalid = BTreeSet::new();
         if !pending_unions.is_empty() {
             // Report only unions in a cycle, excluding incoming paths.
+            // Prune edges to terminating parents before copying the transpose.
             let is_blocked = |id: &str| {
                 pending_unions.contains(id) || remaining.get(id).is_some_and(|&count| count > 0)
             };

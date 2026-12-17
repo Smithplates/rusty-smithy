@@ -34,5 +34,8 @@ structure requires an empty union. If another union targets that structure,
 Java also reports `ShapeRecursion` for the dependent union; Rust suppresses it.
 For `union Wrapper { only: Loop }` and `union Loop { next: Loop }`, Java reports
 both unions; Rust reports only `Loop`.
+For a self-recursive union with a forbidden `@input` alternative, Java also
+reports recursion on the union. Rust suppresses that cascade and still reports
+an independent required structure cycle.
 Java reports unknown list and map fields as warnings; Rust rejects them.
 Rust marks the later case collision; Java reports both IDs.

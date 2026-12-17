@@ -142,18 +142,15 @@ impl<'a, 'd> Resolver<'a, 'd> {
         file: &FileResolver<'_, 'a>,
         span: &'a Range<usize>,
     ) -> Option<Diagnostic> {
-        // An exact generated ID is already interned. Named IDs always take precedence.
-        if self.origins.contains_key(id) {
-            return None;
-        }
-        let previous = if self.declarations.contains_key(id) || crate::is_prelude_id(id) {
-            id.to_owned()
-        } else if let Some(previous) = root_case_collision(id, &mut self.folded_ids) {
-            previous
-        } else {
-            let _ = self.origins.insert(id.to_owned(), (file.source, span));
-            return None;
-        };
+        let previous =
+            if self.declarations.contains_key(id) || crate::prelude::is_reserved_declaration(id) {
+                id.to_owned()
+            } else if let Some(previous) = root_case_collision(id, &mut self.folded_ids) {
+                previous
+            } else {
+                let _ = self.origins.insert(id.to_owned(), (file.source, span));
+                return None;
+            };
         let related = self
             .declarations
             .get(&previous)
@@ -213,15 +210,17 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ResolvedShape::List(members)
         };
         let id = synthetic_id(file.namespace, &shape);
-        if complete && let Some(diagnostic) = self.reserve(&id, file, span) {
-            diagnostics.push(diagnostic);
-            complete = false;
+        if complete {
+            if self.origins.contains_key(&id) {
+                return (id, false, aggregate);
+            }
+            if let Some(diagnostic) = self.reserve(&id, file, span) {
+                diagnostics.push(diagnostic);
+                complete = false;
+            }
         }
         let rejected = if complete {
-            let Entry::Vacant(entry) = self.model.shapes.entry(id.clone()) else {
-                return (id, false, aggregate);
-            };
-            let _ = entry.insert(shape);
+            let _previous_shape = self.model.shapes.insert(id.clone(), shape);
             let _previous = self.model.traits.entry(id.clone()).or_default().insert(
                 "smithy.api#synthetic".into(),
                 MetadataValue::Object(BTreeMap::new()),

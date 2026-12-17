@@ -5,8 +5,8 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Diagnostic, DiagnosticKind, FileResolver, Model, ResolvedShape, RootKind, SourceRange, Traits,
-    UNIT, is_indexed_declaration,
+    Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedShape, RootKind,
+    SourceRange, Traits, UNIT, is_indexed_declaration,
     mixins::{MIXIN, is_private_from},
     prelude, shape_id,
 };
@@ -81,7 +81,8 @@ fn validate_target(
     if is_private_from(traits, target, namespace) {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     }
-    let has_trait = |id: &str| traits.is_some_and(|values| values.contains_key(id));
+    let trait_value = |id: &str| traits.and_then(|values| values.get(id));
+    let has_trait = |id: &str| trait_value(id).is_some();
     let Some(is_structure) = structure.or_else(|| {
         prelude::lookup(target).and_then(|s| {
             s.root_kind_from(namespace)
@@ -90,14 +91,18 @@ fn validate_target(
     }) else {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
-    let error = has_trait("smithy.api#error");
+    let error = trait_value("smithy.api#error");
+    let is_optional_marker = |id| matches!(trait_value(id), None | Some(MetadataValue::Object(_)));
     if is_structure
         && !has_trait("smithy.api#trait")
         && !has_trait(MIXIN)
         && match property {
-            "input" => !error && !has_trait(OUTPUT),
-            "output" => !error && !has_trait(INPUT),
-            _ => error && !is_io(has_trait),
+            "input" => error.is_none() && !has_trait(OUTPUT) && is_optional_marker(INPUT),
+            "output" => error.is_none() && !has_trait(INPUT) && is_optional_marker(OUTPUT),
+            _ => {
+                matches!(error, Some(MetadataValue::String(value)) if matches!(value.as_str(), "client" | "server"))
+                    && !is_io(has_trait)
+            }
         }
     {
         Ok(())

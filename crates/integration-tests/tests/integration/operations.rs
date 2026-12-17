@@ -714,6 +714,51 @@ fn json_reader_and_both_writers_reject_mixin_targets(role: &str, field: &str, ma
     );
 }
 
+#[test_case("input: T", "input", "input", "{}"; "named input marker must be an object")]
+#[test_case("output: T", "output", "output", r#"{"note":true}"#; "named output marker must be an object")]
+#[test_case("errors: [T]", "errors", "error", r#""client""#; "error marker must classify the error")]
+fn rejects_invalid_effective_operation_trait(
+    body: &str,
+    role: &'static str,
+    id: &str,
+    valid: &str,
+) {
+    let source = format!("{HEADER}operation O {{ {body} }}\nstructure T {{}}\napply T @{id}");
+    let valid_doc = parse_document(&format!("{source}({valid})")).unwrap();
+    let mut model = assemble(&[("api", &valid_doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+
+    let id = format!("smithy.api#{id}");
+    let invalid_json = json.replace(&format!(r#""{id}":{valid}"#), &format!(r#""{id}":"oops""#));
+    *model.traits.get_mut("ns#T").unwrap().get_mut(&id).unwrap() =
+        MetadataValue::String("oops".into());
+
+    let source = format!(r#"{source}("oops")"#);
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let expected = DiagnosticKind::InvalidOperationTarget {
+        property: role,
+        target: "ns#T".into(),
+    };
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.kind, expected);
+    let target = source.find('T').unwrap();
+    assert_eq!(finding.primary.span, target..target + 1);
+    assert_eq!(
+        assemble(&[("api", &doc)]).unwrap_err().span,
+        finding.primary.span
+    );
+    let message = expected.to_string();
+    assert_eq!(from_json_ast(&invalid_json).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+}
+
 #[test]
 fn both_writers_validate_mutated_operations() {
     let mut model =

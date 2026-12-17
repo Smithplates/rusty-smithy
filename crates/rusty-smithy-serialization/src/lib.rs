@@ -120,7 +120,8 @@ fn validate_applications(
         .map(|(target, traits)| (target, Some(traits)))
         .chain(empty_applies.iter().map(|target| (target, None)));
     for (target, traits) in applications {
-        let exists = match target.split_once('$') {
+        let member = target.split_once('$');
+        let exists = match member {
             Some(member) => member_ids.contains(&member),
             None => model.shapes.contains_key(target),
         };
@@ -132,6 +133,13 @@ fn validate_applications(
         };
         if traits.is_empty() {
             return Err(format!("empty trait set for {target}"));
+        }
+        if traits.contains_key(ENUM_VALUE)
+            && !member.is_some_and(|(root, _)| {
+                matches!(model.shapes.get(root), Some(ResolvedShape::Enum(..)))
+            })
+        {
+            return Err(DiagnosticKind::InvalidEnumValueTarget(target.clone()).to_string());
         }
         for (id, value) in traits {
             if !model.is_trait(id) {
