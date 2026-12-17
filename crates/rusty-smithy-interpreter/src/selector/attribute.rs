@@ -397,7 +397,10 @@ impl<'a> Part<'a> {
                 }
                 out.extend(
                     value
-                        .filter(|value| !matches!(value, Value::Null))
+                        .filter(|value| {
+                            !matches!(value, Value::Null)
+                                || vertex.is_some_and(|vertex| vertex.requires_trait(&id))
+                        })
                         .map(|value| {
                             shape.map_or(Self::Node(value), |(graph, vertex)| {
                                 Self::trait_part(graph, vertex, &id, value)
@@ -726,12 +729,12 @@ impl<'a> Part<'a> {
             && let Value::Array(items) = value
         {
             Self::EnumList(Some((graph, vertex, items)))
+        } else if id == ENUM_VALUE
+            && (vertex.may_inherit(id) || vertex.requires_trait(id) && matches!(value, Value::Null))
+        {
+            Self::enum_wire(graph, vertex)
         } else if vertex.may_inherit(id) {
-            if id == ENUM_VALUE {
-                Self::enum_wire(graph, vertex)
-            } else {
-                Self::unknown_trait_value(id)
-            }
+            Self::unknown_trait_value(id)
         } else {
             Self::Node(value)
         }
@@ -997,7 +1000,9 @@ impl<'a> Resolved<'a> {
                             .flat_map(|map| map.keys().map(String::as_str))
                             .chain(match part {
                                 Part::RequiredTrait(id, _, _) => Some(id),
-                                _ => vertex.required_trait,
+                                _ => vertex
+                                    .required_trait
+                                    .filter(|id| !map.is_some_and(|map| map.contains_key(*id))),
                             })
                             .chain(
                                 (map.is_none()
@@ -1208,6 +1213,10 @@ impl Attribute<'_> {
         self.reads_trait_path(|_| true)
     }
 
+    pub(super) fn reads_open_vertex(&self) -> bool {
+        self.reads_traits() || self.reads_path("id", |_| true)
+    }
+
     pub(super) fn observes_error(&self) -> bool {
         self.reads_trait_path(|path| match path.first() {
             Some(Key(name)) => matches!(*name, "error" | ERROR),
@@ -1216,24 +1225,31 @@ impl Attribute<'_> {
     }
 
     fn reads_trait_path(&self, reads_path: impl Fn(&[Segment<'_>]) -> bool) -> bool {
+        self.reads_path("trait", reads_path)
+    }
+
+    fn reads_path(&self, key: &str, reads_path: impl Fn(&[Segment<'_>]) -> bool) -> bool {
         let (path, assertions) = match self {
             Self::Plain(path, _) => (path, &[][..]),
             Self::Scoped(path, assertions) => (path, assertions.as_slice()),
         };
-        let reads_root_path = |path: &[Segment<'_>]| matches!(path, [Key("trait"), rest @ ..] | [Key("var"), Key(_), Key("trait"), rest @ ..] if reads_path(rest));
+        let reads_root_path = |path: &[Segment<'_>]| matches!(path, [Key(name), rest @ ..] | [Key("var"), Key(_), Key(name), rest @ ..] if *name == key && reads_path(rest));
         if reads_root_path(path) {
             return true;
         }
+        let relative = matches!(path.as_slice(), [Key(name)] | [Key("var"), Key(_), Key(name)] if *name == key);
         match path.as_slice() {
-            [] | [Key("trait")] | [Key("var"), Key(_)] | [Key("var"), Key(_), Key("trait")] => {
+            [] | [Key(_)] | [Key("var"), Key(_)] | [Key("var"), Key(_), Key(_)] => {
                 let reads_operand = |operand: &Operand<'_>| {
                     let Operand::Path(segments) = operand else {
                         return false;
                     };
-                    if matches!(path.last(), Some(Key("trait"))) {
+                    if relative {
                         reads_path(segments)
-                    } else {
+                    } else if matches!(path.as_slice(), [] | [Key("var"), Key(_)]) {
                         reads_root_path(segments)
+                    } else {
+                        false
                     }
                 };
                 assertions.iter().any(|(lhs, comparison)| {

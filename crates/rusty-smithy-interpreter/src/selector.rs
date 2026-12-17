@@ -692,10 +692,10 @@ impl Selector<'_> {
         })
     }
 
-    fn reads_traits(&self) -> bool {
+    fn reads_open_vertices(&self) -> bool {
         self.any_step(|step| match step {
             Step::Neighbor(_, labels, _) => labels.contains(&"trait"),
-            Step::Attribute(_) | Step::Local(_) => step.reads_error_value(),
+            Step::Attribute(attr) => attr.reads_open_vertex(),
             _ => false,
         })
     }
@@ -1381,7 +1381,7 @@ impl<'a> Predicate<'a> {
     fn negated_mode(&self, graph: &Graph<'_>, evidence: Evidence) -> Evidence {
         let probe = !evidence.probes_mixins()
             && !graph.open_trait_sources.is_empty()
-            && self.selector.reads_traits();
+            && self.selector.reads_open_vertices();
         graph.negated_evidence(evidence).with_mixin_probe(probe)
     }
 
@@ -2317,7 +2317,7 @@ impl Graph<'_> {
             };
         }
         if node.traits.is_none()
-            && matches!(step, Step::Not(arg) if arg.selector.is_local || arg.selector.reads_traits())
+            && matches!(step, Step::Not(arg) if arg.selector.is_local || arg.selector.reads_open_vertices())
         {
             // Negation needs definite evidence about the placeholder.
             return self

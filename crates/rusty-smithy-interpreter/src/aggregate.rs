@@ -215,26 +215,26 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
     }
 }
 
-impl ResolvedShape {
-    const fn collection_member_names(&self) -> &'static [&'static str] {
-        match self {
-            Self::List(_) => &["member"],
-            Self::Map(_) => &["key", "value"],
-            _ => &[],
-        }
+pub(super) fn collection_member_names(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "list" => &["member"],
+        "map" => &["key", "value"],
+        _ => &[],
     }
+}
 
+pub(super) fn is_map_key(kind: &str, name: &str) -> bool {
+    kind == "map" && name == "key"
+}
+
+impl ResolvedShape {
     fn is_unexpected_collection_member(&self, name: &str) -> bool {
-        let names = self.collection_member_names();
+        let names = collection_member_names(self.keyword());
         !names.is_empty() && !names.contains(&name)
     }
 
     fn is_invalid_unit_target(&self, target: &str) -> bool {
         target == UNIT && !matches!(self, Self::Union(_) | Self::Enum(..))
-    }
-
-    fn is_map_key(&self, name: &str) -> bool {
-        matches!(self, Self::Map(_)) && name == "key"
     }
 }
 
@@ -562,7 +562,7 @@ impl Model {
             } else if shape.is_invalid_unit_target(target) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if !matches!(map_keys, TargetKinds::Skip)
-                && shape.is_map_key(name)
+                && is_map_key(shape.keyword(), name)
                 && let Some(non_string) =
                     self.non_string_target(namespace, target, syntax, map_keys)
             {
@@ -584,7 +584,7 @@ impl Model {
             errors.push((Position::Member(i), kind));
         }
         if has_complete_members {
-            for name in shape.collection_member_names() {
+            for name in collection_member_names(shape.keyword()) {
                 if !shape.members().iter().any(|member| member.name == *name) {
                     errors.push((
                         Position::End,
@@ -640,7 +640,7 @@ impl Model {
         }
         let kind = self.member_target_kind(namespace, target)?;
         (!matches!(kind, "service" | "resource")
-            && (!shape.is_map_key(name) || is_string_kind(kind)))
+            && (!is_map_key(shape.keyword(), name) || is_string_kind(kind)))
         .then_some(kind)
     }
 
