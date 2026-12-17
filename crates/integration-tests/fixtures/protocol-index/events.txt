@@ -1,3 +1,5 @@
+conflict.smithy rejected
+  ERROR Model example#R$x 6:11 Conflicting `smithy.protocols#idx` trait found on shape `example#R$x`. The previous trait was defined at `conflict.smithy [5, 15]`, and a conflicting trait was defined at `conflict.smithy [6, 11]`.
 duplicate.smithy rejected
   ERROR IndexedTrait example#Value$text 7:5 Duplicate idx value "1"
 elided-invalid.smithy rejected
