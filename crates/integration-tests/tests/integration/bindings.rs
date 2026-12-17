@@ -8,6 +8,98 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace ns\n";
 
+#[test_case(false; "provider first")]
+#[test_case(true; "consumer first")]
+fn changing_resource_only_provider_closes_marker_cycle(reverse: bool) {
+    let providers = parse_document(
+        "namespace ns\n@mixin @input structure Mark {id: String}\n\
+         @mixin structure Fields {id: Integer}\nresource R {properties: {id: Z}}\n\
+         @mixin structure Provider for R {$id}\n@mixin structure Bridge with [Fields Provider] {$id}",
+    ).unwrap();
+    let consumers = parse_document(
+        "namespace ns\nstructure Z with [Mark Bridge] {$id}\nstructure A with [Mark Bridge] {$id}",
+    )
+    .unwrap();
+    let mut files = [("providers", &providers), ("consumers", &consumers)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let roots: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| match &d.kind {
+            Kind::UnstableMixinTargets(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(roots, ["ns#Z"]);
+}
+
+#[test_case(false, true; "private identifier first")]
+#[test_case(true, true; "private identifier last")]
+#[test_case(false, false; "conflicting resource first")]
+#[test_case(true, false; "conflicting resource last")]
+fn competing_resource_targets(reverse: bool, private: bool) {
+    let key = if private { "Key" } else { "String" };
+    let data = parse_document(&format!(
+        "namespace data\n@private string Key\nresource R {{identifiers: {{id: {key}}} properties: {{id: Integer}}}}"
+    )).unwrap();
+    let source = "namespace ns\n@mixin @input structure M {id: String}\n\
+        structure S for data#R with [M] {$id}\nresource Other {properties: {value: S}}";
+    let api = parse_document(source).unwrap();
+    let mut files = [("data", &data), ("api", &api)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let expected = if private {
+        Kind::PrivateTarget("data#Key".into())
+    } else {
+        Kind::ConflictingElision {
+            member: "id".into(),
+            first: "smithy.api#String".into(),
+            second: "smithy.api#Integer".into(),
+        }
+    };
+    let finding = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == expected)
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(finding.primary.source, "api");
+    assert_eq!(&source[finding.primary.span.clone()], "$id");
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, Kind::InvalidRelationship { .. })),
+        "{report:?}"
+    );
+}
+
+#[test_case(false; "unresolved marker first")]
+#[test_case(true; "unresolved marker last")]
+fn unresolved_marker_defers_elision(reverse: bool) {
+    let base =
+        parse_document("namespace ns\n@mixin(localTraits: [Unknown]) structure M {id: String}")
+            .unwrap();
+    let api = parse_document("namespace ns\nstructure S with [M] {$id}").unwrap();
+    let mut files = [("base", &base), ("api", &api)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .map(|d| &d.kind)
+            .eq([&Kind::UnknownTraitValueTarget("ns#Unknown".into())]),
+        "{report:?}"
+    );
+}
+
 #[test_case("structure S ", ""; "named structure")]
 #[test_case("operation O {input := @sensitive ", "}"; "annotated inline input")]
 #[test_case("operation O {output :=\t", "}"; "inline output with tab")]
@@ -757,7 +849,8 @@ fn inconsistent_marker_cycle_terminates(prefix: &str, first_span: &str) {
     let source = format!(
         "{HEADER}{prefix}@mixin @input structure Fields {{id: Integer}}\n\
          resource R {{identifiers: {{id: String}} properties: {{id: S}}}}\n\
-         structure S for R with [Fields] {{$id}}"
+         @mixin structure Provider for R {{$id}}\n\
+         structure S with [Fields Provider] {{$id}}"
     );
     let doc = parse_document(&source).unwrap();
     let files = [("api", &doc)];
@@ -807,9 +900,12 @@ fn unstable_marker_origin_ignores_consumers(
         "{HEADER}@mixin @input structure Fields {{id: Integer other: Integer}}\n\
          @mixin structure B {{fixed: String}}\n\
          @mixin structure C {{fixed: Integer}}\n\
-         resource R {{identifiers: {{id: String other: String}} properties: {{id: S other: A unrelated: A fixed: A}}}}\n\
-         structure S for R with [Fields {mixins}] {{$id {source_extra}}}\n\
-         structure A for R with [Fields] {{$id {consumer_extra}}}"
+         resource R {{identifiers: {{id: String other: String}} properties: {{id: S other: A}}}}\n\
+         @mixin structure Provider for R {{$id}}\n\
+         @mixin structure Other for R {{$other}}\n\
+         resource Back {{properties: {{unrelated: A fixed: A}}}}\n\
+         structure S for Back with [Fields Provider {mixins}] {{$id {source_extra}}}\n\
+         structure A with [Fields Provider Other] {{$id {consumer_extra}}}"
     );
     let doc = parse_document(&source).unwrap();
     let files = [("api", &doc)];
@@ -841,8 +937,9 @@ fn unstable_origin_uses_only_eligible_resource_candidates(
         "{HEADER}@mixin @input structure Fields {{origin: Integer}}\n\
          @mixin structure Extra {{id: Integer}}\n\
          resource R {{identifiers: {{origin: String, id: {identifier}}} properties: {{origin: S, id: {property}}}}}\n\
-         structure S for R with [Fields Extra] {{$origin $id}}\n\
-         structure A for R with [Fields] {{$origin}}"
+         @mixin structure Provider for R {{$origin $id}}\n\
+         structure S with [Fields Extra Provider] {{$origin $id}}\n\
+         structure A with [Fields Provider] {{$origin}}"
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
@@ -857,16 +954,17 @@ fn unstable_origin_uses_only_eligible_resource_candidates(
     assert_eq!(origins, [expected]);
 }
 
-#[test_case("A", "namespace ns\nstructure A for R with [Fields] {$id}", Some(Kind::NotAMixin("ns#A".into())); "non mixin")]
-#[test_case("A", "namespace ns\n@mixin structure A for R with [Fields A] {$id}", Some(Kind::MixinCycle("ns#A".into())); "cyclic mixin")]
-#[test_case("data#A", "namespace data\n@private @mixin structure A for ns#R with [ns#Fields] {$id}", Some(Kind::PrivateMixin("data#A".into())); "private mixin")]
-#[test_case("Bridge", "namespace ns\n@mixin structure A for R with [Fields] {$id}\n@mixin union Bridge with [A] {x: String}", Some(Kind::MixinKind("ns#Bridge".into())); "wrong kind bridge")]
-#[test_case("A", "namespace ns\n@mixin structure A for R with [Fields] {$id}", None; "accepted mixin closes cycle")]
+#[test_case("A", "namespace ns\nstructure A with [Fields Provider] {$id}", Some(Kind::NotAMixin("ns#A".into())); "non mixin")]
+#[test_case("A", "namespace ns\n@mixin structure A with [Fields Provider A] {$id}", Some(Kind::MixinCycle("ns#A".into())); "cyclic mixin")]
+#[test_case("data#A", "namespace data\n@private @mixin structure A with [ns#Fields ns#Provider] {$id}", Some(Kind::PrivateMixin("data#A".into())); "private mixin")]
+#[test_case("Bridge", "namespace ns\n@mixin structure A with [Fields Provider] {$id}\n@mixin union Bridge with [A] {x: String}", Some(Kind::MixinKind("ns#Bridge".into())); "wrong kind bridge")]
+#[test_case("A", "namespace ns\n@mixin structure A with [Fields Provider] {$id}", None; "accepted mixin closes cycle")]
 fn marker_cycles_follow_accepted_parents(parent: &str, consumer: &str, rejected: Option<Kind>) {
     let source = format!(
         "{HEADER}@mixin @input structure Fields {{id: Integer}}\n\
          resource R {{identifiers: {{id: String}} properties: {{id: S}}}}\n\
-         structure S for R with [Fields {parent}] {{$id}}"
+         @mixin structure Provider for R {{$id}}\n\
+         structure S with [Fields Provider {parent}] {{$id}}"
     );
     let doc = parse_document(&source).unwrap();
     let other = parse_document(consumer).unwrap();

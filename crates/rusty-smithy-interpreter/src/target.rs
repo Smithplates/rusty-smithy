@@ -24,7 +24,7 @@ pub(super) struct Resolver<'a: 'p, 'd, 'p> {
     origins: BTreeMap<String, ShapeOrigin<'a>>,
     model: Model,
     ordered: Vec<(&'a str, Aggregate<'a>)>,
-    pub(super) rejected_overrides: HashSet<String>,
+    pub(super) overrides: crate::mixins::Overrides,
     entities: crate::entity::Locations,
     parents: &'d crate::mixins::Parents<'p>,
     pub(super) candidates: crate::binding::Candidates<'p>,
@@ -62,7 +62,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 traits: BTreeMap::new(),
             },
             ordered: Vec::new(),
-            rejected_overrides: HashSet::new(),
+            overrides: crate::mixins::Overrides::default(),
             entities,
             parents,
             candidates: HashSet::new(),
@@ -162,8 +162,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
-        let is_mixed = !shape.mixins.is_empty()
-            && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let indexed = is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let is_mixed = !shape.mixins.is_empty() && indexed;
         let mut local_names = HashSet::new();
         let binding = file.binding(shape, &self.model, diagnostics);
         for (index, member) in members.iter().enumerate() {
@@ -178,14 +178,15 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     (&member.name.value, span),
                     inherited || (is_mixed && self.declarations[id].has_unknown_ancestor),
                     |target| {
-                        if inherited
+                        if indexed
                             && !local_names.contains(member.name.value.as_str())
                             && let Some((&target, _)) = self.parents.get_key_value(target)
-                            && let Some((&owner, _)) = self.parents.get_key_value(id)
                         {
-                            let _ =
-                                self.candidates
-                                    .insert((owner, member.name.value.as_str(), target));
+                            let _ = self.candidates.insert((
+                                id.to_owned(),
+                                member.name.value.as_str(),
+                                target,
+                            ));
                         }
                     },
                     diagnostics,
@@ -193,6 +194,17 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 let (target, rejected) = match result {
                     Elision::Resolved(id) => (id, false),
                     Elision::Inherited => (String::new(), false),
+                    Elision::Ambiguous => {
+                        if inherited && !local_names.contains(member.name.value.as_str()) {
+                            let _ = self
+                                .overrides
+                                .ambiguous
+                                .entry(id.to_owned())
+                                .or_default()
+                                .insert(member.name.value.clone());
+                        }
+                        (String::new(), true)
+                    }
                     Elision::Failed => (String::new(), true),
                 };
                 (target, rejected, Aggregate::default())
@@ -218,7 +230,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             }
             if rejected && inherited {
                 let _ = self
-                    .rejected_overrides
+                    .overrides
+                    .rejected
                     .insert(format!("{id}${}", member.name.value));
             }
             fields.push(ResolvedMember {
