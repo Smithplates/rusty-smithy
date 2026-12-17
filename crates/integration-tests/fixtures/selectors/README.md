@@ -44,6 +44,12 @@ Java's rendering follows the backing number type and can retain scale or
 spell the exponent differently. Numeric ordering is exact; interchange
 retains the original number lexeme.
 
+An existence predicate can see a declared unresolved edge without selecting
+its target. For example, Rust rejects `resource:not(-[put]->)` with a
+declared missing `put`. Java `4a9450b` reports only reference diagnostics
+until the operation is defined; both reject the selector after resolution.
+An unavailable mixin does not guarantee any inherited edge.
+
 Selector recovery restores unresolved edges, shares compatible named
 endpoints by shape ID, and adds anonymous edges after failed mixin expansion.
 Inherited members retain the consumer's namespace and shape name and the
@@ -55,8 +61,10 @@ targets. Applications on unresolved members can also match through these
 concrete kinds directly. Recovery tries one kind at a time across generic
 data targets. Map keys and resource identifiers probe only strings and string
 enums. Error targets require `@error`, but the relationship does not specify
-`client` or `server`. Their trait count is at least one, with no known
-upper bound. Rust rejects `-[error]-> :not([trait|error])` and
+`client` or `server`. Both values have length six, including through
+`trait|(values)`. Java `4a9450b` confirms this for resolved errors; Rust
+also uses that length for declared unresolved errors. Their trait count is
+at least one, with no known upper bound. Rust rejects `-[error]-> :not([trait|error])` and
 `-[error]-> :not([trait|(length) >= 1])` even
 when the sole error is unresolved. Java `4a9450b` reports only the unresolved
 reference until the target is defined.

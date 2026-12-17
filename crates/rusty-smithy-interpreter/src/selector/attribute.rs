@@ -23,7 +23,7 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText,
+    UnknownText(Option<usize>),
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
@@ -49,12 +49,14 @@ impl Part<'_> {
                 out.push(Self::Length(id.chars().count()));
             }
             (Self::RequiredTrait(_), Length) => out.push(Self::PositiveLength),
-            (Self::PartialId(_) | Self::UnknownText, Length) => {
+            (Self::UnknownText(Some(length)), Length) => out.push(Self::Length(length)),
+            (Self::PartialId(_) | Self::UnknownText(None), Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::PartialId(Some(_)), Name("member"))
-            | (Self::RequiredTrait(_), Values)
-            | (Self::PartialId(None), Name("namespace" | "name")) => out.push(Self::UnknownText),
+            | (Self::PartialId(None), Name("namespace" | "name")) => {
+                out.push(Self::UnknownText(None));
+            }
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
                 Self::Id(owner).descend(key, out);
             }
@@ -74,10 +76,12 @@ impl Part<'_> {
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::RequiredTrait(id), Keys) => out.push(Self::Id(id)),
-            (Self::RequiredTrait(id), Name(name))
-                if id == *name || id.strip_prefix("smithy.api#") == Some(*name) =>
+            (Self::RequiredTrait(id), key)
+                if matches!(key, Values)
+                    || matches!(key, Name(name) if id == *name || id.strip_prefix("smithy.api#") == Some(*name)) =>
             {
-                out.push(Self::UnknownText);
+                // The required @error value is either `client` or `server`.
+                out.push(Self::UnknownText(Some("client".len())));
             }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -170,7 +174,7 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) => false,
-                Part::PartialId(_) | Part::UnknownText | Part::UnknownLength | Part::PositiveLength => match self.operator {
+                Part::PartialId(_) | Part::UnknownText(_) | Part::UnknownLength | Part::PositiveLength => match self.operator {
                     ">" | ">=" if matches!(part, Part::PositiveLength) => self.compare("1"),
                     // All alternatives can fail only if they equal the same possible value.
                     "!=" => self.values.first().is_some_and(|first| {
