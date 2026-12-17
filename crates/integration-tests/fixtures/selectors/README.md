@@ -61,6 +61,12 @@ on that structure. The identity arm preserves the predicate input.
 `structure -[member, operation]->` and `structure -[member, unknown]->`
 also reject it. Java warns about `unknown`; it adds no destinations.
 
+For an input structure with a member, Java `4a9450b` accepts
+`:test(-[member, operation]->)` but rejects `:in(-[member, operation]->)`.
+Adding a `string` union arm cannot return the input; adding `*` can.
+`structure <-[input, output]-` returns operations, so Java rejects that
+selector on the input but accepts `:test(<-[input, output]-)`.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`
