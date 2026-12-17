@@ -228,7 +228,7 @@ impl<'a> Graph<'a> {
                 }
                 for edge in entity.relationships() {
                     if model
-                        .check_relationship(id, edge.role, edge.target)
+                        .check_relationship(id, edge.role, edge.target, None)
                         .is_err()
                     {
                         mark_uncertain(
@@ -242,7 +242,7 @@ impl<'a> Graph<'a> {
                 let is_mixin = model.is_mixin(id);
                 for (role, target) in op.relationships() {
                     if model
-                        .check_operation_target(namespace, role, target, is_mixin)
+                        .check_operation_target(namespace, role, target, is_mixin, None)
                         .is_err()
                     {
                         mark_uncertain(

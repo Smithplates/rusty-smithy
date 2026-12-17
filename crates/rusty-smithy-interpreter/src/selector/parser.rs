@@ -111,7 +111,11 @@ impl<'a> Parser<'a> {
                 steps.push(Step::Type("*"));
             }
         }
-        (!steps.is_empty()).then(|| Selector {
+        (!steps.is_empty()).then(|| Self::selector(position, steps))
+    }
+
+    fn selector(position: usize, steps: Vec<Step<'a>>) -> Selector<'a> {
+        Selector {
             steps,
             continuations: Default::default(),
             error_continuations: [position; 2].map(|position| {
@@ -121,7 +125,7 @@ impl<'a> Parser<'a> {
                 }
                 .into()
             }),
-        })
+        }
     }
 
     fn function(&mut self, depth: usize) -> Option<Step<'a>> {
@@ -135,9 +139,14 @@ impl<'a> Parser<'a> {
         }
         self.take(")").then_some(())?;
         match name {
-            "test" => Some(Step::Test(
-                arguments.into_iter().map(Predicate::new).collect(),
-            )),
+            "test" => {
+                let selector = if arguments.len() == 1 {
+                    arguments.pop()?
+                } else {
+                    Self::selector(self.0.len(), vec![Step::Union(arguments)])
+                };
+                Some(Step::Test(Predicate::new(selector)))
+            }
             "is" | "each" => Some(Step::Union(arguments)),
             "topdown" if arguments.len() <= 2 => Some(Step::TopDown(
                 arguments.into_iter().map(Predicate::new).collect(),

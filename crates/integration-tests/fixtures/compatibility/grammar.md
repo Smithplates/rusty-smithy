@@ -13,14 +13,14 @@ Rust 2.1 acceptance.
 | --- | --- | --- |
 | `idl`, `ControlSection`, `MetadataSection`, `ShapeSection` | [Ordered file-local controls][controls], [metadata before namespace and declarations][nodes] | [Late control, metadata after namespace][node-parser] |
 | `WS`, `Comma`, `SP`, `NL`, `BR` | [Repeated commas, tabs and LF/CRLF with byte ranges][lexical] | [Comma at statement break, newline before `=` (spans and messages)][lexical] |
-| `NotNL`, `Comment`, `DocumentationComment`, `LineComment` | [Raw `//` and `///` token ranges][lexer], [inline and indented documentation retention][lexical] | [Comment replacing a required space or separating a target (spans and messages)][lexical] |
+| `NotNL`, `Comment`, `DocumentationComment`, `LineComment` | [Raw `//` and `///` token ranges][lexer], [inline and indented documentation retention][lexical], [first scalar at U+10FFF][rust-comment-boundary] | [Comment replacing a required space or separating a target (spans and messages)][lexical]; [U+11000 accepted past the ABNF limit](#limits-and-differences) |
 | `ControlStatement`, `version_string` | [Declared vs selected version and escaped value][parser], [decoded control key][controls] | [Malformed minor, unsupported version and unquoted value][parser] |
 | `MetadataStatement`, `NodeValue`, `NodeKeyword`, `NodeStringValue` | [Literal keys, unresolved IDs and lowercase keywords][nodes] | [Case-changed keywords remain shape IDs][nodes], [incomplete absolute and member IDs][node-parser] |
 | `NodeArray`, `NodeObject`, `NodeObjectKvp`, `NodeObjectKey` | [Nested metadata entries and byte spans][nodes] | [Duplicate decoded key, missing delimiter or value][node-parser] |
 | `Number`, `DecimalPoint`, `DigitOneToNine`, `E`, `Exp`, `Frac`, `Int`, `Minus`, `Plus`, `Zero` | [Numeric spelling and adjacent IDs][nodes], [signed exponents and `0`/`-0` token spans][lexer] | [Leading zero, incomplete exponent][node-parser], [trailing dot][lexical] |
 | `QuotedText`, `QuotedChar`, `EscapedChar`, `UnicodeEscape`, `Hex`, `Escape` | [Quoted token ranges][lexer], [escapes and surrogate decoding][literal] | [Non-hex Unicode and invalid key escape spans and messages][lexical] |
-| `TextBlock`, `TextBlockContent`, `ThreeDquotes` | [CRLF normalization, indentation and raw range][lexical] | [Parser spans and messages for `text block missing opening newline`, `text block with two quote closer` and `invalid text block escape`][lexical] |
-| **Preview:** `TaggedStringLiteral`, `RawQuotedText`, `RawQuotedChar`, `RawTextBlock`, `RawTextBlockContent` | [Tagged quoted strings and raw blocks vs ordinary values][tagged] | [Parser spans and messages for `raw text block missing opening newline`, `raw text block with two quote closer`, malformed raw quoted strings and invalid tag payloads][tagged]; [2.0 rejection at `#`][nodes] |
+| `TextBlock`, `TextBlockContent`, `ThreeDquotes` | [CRLF normalization, indentation and raw range][lexical] | [Parser spans and messages for missing opening newline, two closing quotes and invalid escape][rust-block-errors]; [pinned Java opener and closer diagnostics][java-block-errors] |
+| **Preview:** `TaggedStringLiteral`, `RawQuotedText`, `RawQuotedChar`, `RawTextBlock`, `RawTextBlockContent` | [Tagged quoted strings and raw blocks vs ordinary values][tagged] | [Parser spans and messages for missing opening newline, two closing quotes, malformed raw quoted strings and invalid tag payloads][rust-raw-block-errors]; [pinned Java 2.1 opener and closer diagnostics][java-block-errors]; [2.0 rejection at `#`][nodes] |
 | `NamespaceStatement`, `UseSection`, `UseStatement` | [Namespace and ordered import ranges][headers] | [Empty component, unqualified or member import][parser] |
 | `ShapeStatements`, `ShapeOrApplyStatement`, `ShapeStatement`, `Shape` | [Declaration, singular apply and block apply order][traits] | [Annotated apply or late import][traits] |
 | `SimpleShape`, `SimpleTypeName` | [Each keyword through JSON reload][shapes] | [Uppercase keyword spans and `expected supported shape type` in `parses_simple_shape_keywords`][shapes] |
@@ -48,11 +48,21 @@ Rust 2.1 acceptance.
   `1.` at the number; Rust reports the dot. Rust spans are half-open UTF-8
   byte ranges. The parser accepts EOF after the last statement or comment
   even where the grammar spells a final newline.
-- The [pinned Java loader](../assembly/README.md) reports a missing block
-  newline and a missing third closing quote explicitly. Rust reports
-  `expected a line break` at the next quoted token for the ordinary opener
-  and `raw text block must start with a newline` at the raw opener. For a
-  two-quote closer, Rust spans the unterminated block in both cases.
+- The ABNF caps the first scalar immediately after `//` in `LineComment`
+  at U+10FFF; later scalars follow `NotNL` through U+10FFFF. The
+  [Rust lexer][rust-comment-boundary] and [pinned Java fixture][java-comment-boundary]
+  accept both U+10FFF and U+11000 immediately after `//`. Rust keeps its
+  current behavior pending an explicit conformance decision.
+- The [pinned Java probes][java-block-errors] check ordinary 2.0 and tagged
+  raw 2.1 blocks separately. Both report `Text block must start with a new line`
+  for a missing opening newline. With two closing quotes at EOF, both report
+  `Expected: '"', but found '[EOF]'` at 4:3. Java wraps the ordinary failures
+  at the opener (2:12); raw failures surface as runtime exceptions.
+  [Rust's ordinary parser][rust-block-errors] reports `expected a line break`
+  at the next quoted token and `expected node value` over the unterminated block.
+  [Rust's preview parser][rust-raw-block-errors] reports
+  `raw text block must start with a newline` at the opener and
+  `expected string after tag` over the unterminated block.
 - [Nested nodes][node-parser] stop at 64 containers. [Truncation tests][lexer]
   check token progress and UTF-8 boundaries. [Wide structures][shapes]
   check 4,096 members through JSON and IDL and reject a late duplicate.
@@ -70,6 +80,8 @@ Rust 2.1 acceptance.
 [indexes]: ../../tests/integration/indexes.rs
 [inline]: ../../tests/integration/inline.rs
 [java-aggregates]: ../aggregates/README.md
+[java-block-errors]: ../assembly/check.sh#L38-L50
+[java-comment-boundary]: ../assembly/lexical.smithy#L4-L5
 [lexer]: ../../../rusty-smithy-parser/src/lexer.rs
 [lexical]: ../../tests/integration/lexical.rs
 [literal]: ../../../rusty-smithy-parser/src/literal.rs
@@ -78,6 +90,9 @@ Rust 2.1 acceptance.
 [nodes]: ../../tests/integration/nodes.rs
 [operations]: ../../tests/integration/operations.rs
 [parser]: ../../../rusty-smithy-parser/src/parser.rs
+[rust-block-errors]: ../../tests/integration/lexical.rs#L61-L63
+[rust-comment-boundary]: ../../../rusty-smithy-parser/src/lexer.rs#L342-L347
+[rust-raw-block-errors]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L521-L558
 [shapes]: ../../tests/integration/shapes.rs
 [tagged]: ../../../rusty-smithy-parser/src/parser/tagged.rs
 [traits]: ../../tests/integration/traits.rs
