@@ -15,6 +15,85 @@ const PROPERTY: &str = "resource R {properties: {id: Item} operations: [O]}";
 const MEMBER: &str = "operation O {input: I }\nstructure I {field: Child}";
 const ERROR: &str = "@error(\"client\") structure E {id: Item}";
 
+#[test_case(false, false; "identifier first")]
+#[test_case(true, false; "identifier last")]
+#[test_case(false, true; "nested list first")]
+#[test_case(true, true; "nested list last")]
+fn partial_witness_compatibility(reverse: bool, nested: bool) {
+    let doc = |body: &str| parse_document(&format!("$version: \"2.0\"\nnamespace {body}")).unwrap();
+    let service = doc(if nested {
+        "a\nservice S {operations:[O]}\noperation O {input: I}\nstructure I {x:b#Keys,y:c#Keys}"
+    } else {
+        "a\nservice S {resources:[R]}\nresource R {identifiers:{x:b#Key,y:c#Key}}"
+    });
+    let lists = if nested {
+        "\nlist Keys {member: Inner}\nlist Inner {member: Key}"
+    } else {
+        ""
+    };
+    let b = doc(&format!("b\nstring Key\nstring P{lists}"));
+    let c = doc(&format!("c\nstring Key{lists}"));
+    let other = doc("b\ninteger P");
+    let mut files = [
+        ("service", &service),
+        ("b", &b),
+        ("c", &c),
+        ("other", &other),
+    ];
+    drop(assemble(&files[..3]).unwrap());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("b#P".into()));
+}
+
+#[test_case(false, "operation O {}", "operation O {errors:[Missing]}", "O", 1; "missing error last")]
+#[test_case(true, "operation O {}", "operation O {errors:[Missing]}", "O", 1; "missing error first")]
+#[test_case(false, "structure S {x:X}", "structure S {x:Y}", "S", 2; "different members forward")]
+#[test_case(true, "structure S {x:X}", "structure S {x:Y}", "S", 2; "different members reverse")]
+#[test_case(false, "structure S {x:X}", "structure S {x:example#X}", "", 2; "same member forward")]
+#[test_case(true, "structure S {x:X}", "structure S {x:example#X}", "", 2; "same member reverse")]
+#[test_case(false, "operation O {errors:[X]}", "operation O {errors:[example#X]}", "", 2; "same error forward")]
+#[test_case(true, "operation O {errors:[X]}", "operation O {errors:[example#X]}", "", 2; "same error reverse")]
+fn rejected_reference_identity(
+    reverse: bool,
+    left: &str,
+    right: &str,
+    conflict: &str,
+    unknown: usize,
+) {
+    let doc = |body| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let a = doc(left);
+    let b = doc(right);
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut findings = report.diagnostics.as_slice();
+    if !conflict.is_empty() {
+        let (last, rest) = findings.split_last().unwrap();
+        assert_eq!(
+            last.kind,
+            Kind::IncompatibleShape(format!("example#{conflict}")),
+            "{report:?}"
+        );
+        assert_eq!(last.primary.source, files[1].0);
+        assert_eq!(last.related.as_ref().unwrap().source, files[0].0);
+        findings = rest;
+    }
+    assert_eq!(findings.len(), unknown, "{report:?}");
+    assert!(
+        findings
+            .iter()
+            .all(|d| matches!(d.kind, Kind::UnknownTarget(_)))
+    );
+}
+
 #[test_case(false, BOUND, RESOURCE, "resource"; "resource last")]
 #[test_case(true, BOUND, RESOURCE, "resource"; "resource first")]
 #[test_case(false, MIXED, PROPERTY, "resource"; "mixin resource last")]

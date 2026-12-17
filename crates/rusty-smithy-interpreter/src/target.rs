@@ -9,7 +9,7 @@ use crate::{
     aggregate::{Aggregate, NamedOrigin, Origin},
     binding::Elision,
     is_indexed_declaration, operation,
-    reconcile::Candidate,
+    reconcile::{Candidate, Rejections},
     root_case_collision,
 };
 
@@ -31,6 +31,7 @@ pub(super) struct Resolver<'a, 'd> {
     entities: crate::entity::Locations,
     unknown_ancestors: HashSet<String>,
     repeats: Vec<Candidate<'a>>,
+    rejections: HashMap<String, Rejections<'a>>,
 }
 
 impl<'a, 'd> Resolver<'a, 'd> {
@@ -79,6 +80,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             entities,
             unknown_ancestors,
             repeats: Vec::new(),
+            rejections: HashMap::new(),
         }
     }
 
@@ -102,9 +104,9 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let parents = if first {
             Vec::new()
         } else {
-            file.parents(shape)
+            file.state.scope().parents(shape, self.declarations)
         };
-        let (fields, aggregate) =
+        let (fields, aggregate, mut rejections) =
             self.resolve_members(file, &id, shape, (!first).then_some(&parents), diagnostics);
         let definition = match &shape.kind {
             ShapeKind::Resource(_) if first => {
@@ -121,10 +123,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             .resolve(
                 &id,
                 file.source,
-                crate::Scope::File {
-                    namespace: file.namespace,
-                    imports: file.imports,
-                },
+                file.state.scope(),
                 self.declarations,
                 properties,
                 matches!(shape.kind, ShapeKind::Service(_)),
@@ -135,6 +134,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     properties,
                     file,
                     (first, io_uses),
+                    &mut rejections.errors,
                     &mut |id, shape, diagnostics| {
                         self.resolve_shape(
                             file,
@@ -155,10 +155,12 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
         let mut aggregate = aggregate;
+        let rejections = (rejections != Rejections::default()).then_some(rejections);
         // Only the indexed named definition is checked. Keep inline descendants
         // of duplicates for diagnostics.
         if !first && is_indexed_declaration(self.declarations.get(&id), file.file_index, shape) {
             self.repeats.push(Candidate {
+                different_rejections: self.rejections.get(&id) != rejections.as_ref(),
                 id,
                 source: file.source,
                 shape,
@@ -167,6 +169,11 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 locations,
             });
         } else if first && let Entry::Vacant(entry) = self.model.shapes.entry(id) {
+            if let Some(rejections) = rejections
+                && !self.declarations[entry.key()].repeats.is_empty()
+            {
+                drop(self.rejections.insert(entry.key().clone(), rejections));
+            }
             aggregate.definition =
                 Some((entry.key().clone(), Origin::Named(NamedOrigin::new(shape))));
             let _ = entry.insert(definition);
@@ -181,7 +188,8 @@ impl<'a, 'd> Resolver<'a, 'd> {
         shape: &'a Shape,
         parents: Option<&[String]>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> (Vec<ResolvedMember>, Aggregate<'a>) {
+    ) -> (Vec<ResolvedMember>, Aggregate<'a>, Rejections<'a>) {
+        let mut rejections = Rejections::default();
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
@@ -257,6 +265,14 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     continue;
                 }
             }
+            if rejected
+                && self
+                    .declarations
+                    .get(id)
+                    .is_some_and(|d| !d.repeats.is_empty())
+            {
+                rejections.record_member(name, &member.target, file);
+            }
             if rejected && inherited && parents.is_none() {
                 let _ = self
                     .rejected_overrides
@@ -267,7 +283,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 target,
             });
         }
-        (fields, aggregate)
+        (fields, aggregate, rejections)
     }
 
     fn reserve(
@@ -351,7 +367,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         } else {
             ResolvedShape::List(members)
         };
-        let id = synthetic_id(file.namespace, &shape);
+        let id = synthetic_id(file.state.namespace, &shape);
         if complete {
             if self.origins.contains_key(&id) {
                 return (id, false, aggregate);
