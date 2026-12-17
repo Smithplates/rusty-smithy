@@ -171,6 +171,7 @@ impl Part<'_> {
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::OptionalTraits, Keys) => out.push(Self::PartialId(None)),
             (Self::UnknownNode, Keys) => out.push(Self::UnknownText),
+            (Self::OptionalTraits, Name(id)) if id.contains('$') => {}
             (Self::OptionalTraits | Self::UnknownNode, Values | Name(_)) => {
                 out.push(Self::UnknownNode);
             }
