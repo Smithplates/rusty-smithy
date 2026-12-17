@@ -17,6 +17,49 @@ const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.jso
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
+#[test_case(false, false; "disconnected input last")]
+#[test_case(true, false; "disconnected input first")]
+#[test_case(false, true; "reachable member last")]
+#[test_case(true, true; "reachable member first")]
+fn requires_a_concrete_index_path(reverse: bool, reachable: bool) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let header = "$version: \"2.0\"\nnamespace example\n";
+    let doc = |body: &str| parse_document(&format!("{header}{body}")).unwrap();
+    let full = "structure I {x: String}";
+    let (a, b) = if reachable {
+        (
+            doc(
+                "@smithy.protocols#indexed service S {operations: [O]}\noperation O {input: I}\nstructure I {}",
+            ),
+            doc(full),
+        )
+    } else {
+        (
+            doc("@smithy.protocols#indexed service S {operations: [O]}\noperation O {}"),
+            doc("service S {}\noperation O {input: I}\nstructure I {x: String}"),
+        )
+    };
+    let mut files = [("a", &a), ("b", &b), ("protocol", &protocol)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+    let errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == DiagnosticKind::MissingIndex("example#I$x".into()))
+        .collect();
+    assert_eq!(errors.len(), usize::from(reachable), "{report:?}");
+    if reachable {
+        assert_eq!(errors[0].primary.source, "b");
+        assert_eq!(
+            &format!("{header}{full}")[errors[0].primary.span.clone()],
+            "x"
+        );
+    }
+}
+
 #[test_case("S", false; "indexed service grows on repeat")]
 #[test_case("S", true; "indexed service shrinks on repeat")]
 #[test_case("O", false; "operation gains indexed input")]

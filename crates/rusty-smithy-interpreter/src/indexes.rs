@@ -1,6 +1,6 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use rusty_smithy_ast::Target;
 
@@ -23,20 +23,19 @@ impl Model {
     /// # Errors
     /// Returns the first invalid application or non-contiguous member set.
     pub fn validate_indexes(&self) -> Result<(), Kind> {
-        self.visit_index_errors(&[], |_| true, &mut |_, kind| Err(kind))
+        self.visit_index_errors(|_| true, &mut |_, kind| Err(kind))
     }
 
     pub(super) fn check_indexes<E>(
         &self,
         declarations: &Declarations<'_>,
         origins: &Origins,
-        alternatives: &[Vec<crate::reconcile::Candidate<'_>>],
         rejected: &mut crate::selector::Rejected,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         // Empty targets are IDL recovery placeholders with an earlier diagnostic.
         let resolved = |target: &str| !target.is_empty();
-        self.visit_index_errors(alternatives, resolved, &mut |id, kind| {
+        self.visit_index_errors(resolved, &mut |id, kind| {
             // Record inherited failures even when only the mixin emits a diagnostic.
             rejected.record(&kind);
             let location = match kind {
@@ -87,25 +86,16 @@ impl Model {
 
     fn visit_index_errors<E>(
         &self,
-        alternatives: &[Vec<crate::reconcile::Candidate<'_>>],
         include_unindexed_target: impl Fn(&str) -> bool,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeSet::new();
-        // Include every reachable binding, but validate each member only once.
-        let mut definitions = BTreeMap::<_, Vec<_>>::new();
-        for candidate in alternatives.iter().flatten() {
-            definitions
-                .entry(candidate.id.as_str())
-                .or_default()
-                .push(&candidate.definition);
-        }
         for (id, traits) in &self.traits {
             if let Some(value) = traits.get(INDEXED) {
                 if !is_valid_indexed_value(value) {
                     emit(id, Kind::InvalidIndexedValue(id.clone()))?;
                 } else if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
-                    candidates.extend(self.service_closure(id, &definitions));
+                    candidates.extend(self.service_closure(id));
                 } else {
                     emit(id, Kind::IndexedTarget(id.clone()))?;
                 }
