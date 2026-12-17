@@ -4,7 +4,7 @@ use rusty_smithy_ast::Shape;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange,
+    SourceRange, target::Resolver,
 };
 
 pub(super) enum Binding<'a> {
@@ -61,7 +61,7 @@ impl<'a> Binding<'a> {
 
     pub(super) fn target<E>(
         &self,
-        model: &Model,
+        resolver: &Resolver<'_, '_>,
         name: &str,
         inherited: bool,
         source: &str,
@@ -72,7 +72,7 @@ impl<'a> Binding<'a> {
             Self::Invalid => return Ok(None),
             Self::Unbound => (None, None),
             Self::Resource(id, binding) => {
-                let Some(ResolvedShape::Resource(resource)) = model.shapes.get(id) else {
+                let Some(ResolvedShape::Resource(resource)) = resolver.model.shapes.get(id) else {
                     return Ok(None);
                 };
                 (Some(resource), Some(binding))
@@ -80,14 +80,18 @@ impl<'a> Binding<'a> {
         };
         let identifier = resource.and_then(|r| r.identifiers.get(name));
         let property = resource.and_then(|r| r.properties.get(name));
-        let kind = match (identifier, property) {
+        let exists = |target: &&String| ShapeId::split(target).exists(resolver.declarations);
+        let kind = match (identifier.filter(exists), property.filter(exists)) {
             (Some(a), Some(b)) if a != b => Kind::ConflictingElision {
                 member: name.into(),
                 first: a.clone(),
                 second: b.clone(),
             },
             (Some(target), _) | (_, Some(target)) => return Ok(Some(target.clone())),
-            (None, None) if inherited => return Ok(None),
+            // Entity validation reports unresolved fields at the resource declaration.
+            (None, None) if inherited || identifier.is_some() || property.is_some() => {
+                return Ok(None);
+            }
             (None, None) => Kind::MissingElision(name.into()),
         };
         emit(Diagnostic {

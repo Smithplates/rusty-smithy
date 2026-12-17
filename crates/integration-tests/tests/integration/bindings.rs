@@ -176,6 +176,37 @@ fn distinguishes_elision_conflicts_from_invalid_resource_fields(property: &str, 
     }
 }
 
+#[test_case("Unknown", "String"; "unknown identifier")]
+#[test_case("String", "Unknown"; "unknown property")]
+#[test_case("Unknown", "Missing"; "both unknown")]
+fn locates_unknown_resource_candidates_at_the_declaration(identifier: &str, property: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: {identifier}}} properties: {{id: {property}}}}}\nstructure S for R {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let unknown: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter_map(|finding| match &finding.kind {
+            Kind::UnknownTarget(id) => {
+                let token = &source[finding.primary.span.clone()];
+                assert_eq!(finding.primary.source, "api");
+                assert_eq!(id, &format!("ns#{token}"));
+                Some(token)
+            }
+            Kind::ConflictingElision { .. } | Kind::MissingElision(_) => panic!("{finding:?}"),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = [identifier, property]
+        .into_iter()
+        .filter(|&target| target != "String")
+        .collect();
+    assert_eq!(unknown, expected);
+}
+
 #[test_case("string R", Severity::Error; "wrong kind")]
 #[test_case("@private resource R {}", Severity::Danger; "private across namespaces")]
 #[test_case("@mixin @private resource Base {}\nresource R with [Base] {}", Severity::Danger; "inherited private resource")]
