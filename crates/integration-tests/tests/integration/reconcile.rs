@@ -578,6 +578,29 @@ fn compatible_operation_mixins_use_first_error_order(reverse: bool) {
         };
         assert_eq!(operation.errors, expected);
     }
+    assert_eq!(model.shapes["example#O"], model.shapes["example#M"]);
+    let ResolvedShape::Operation(local) = &model.introduced_bindings["example#O"] else {
+        panic!("expected introduced operation bindings");
+    };
+    assert!(local.errors.is_empty());
+    let mut expanded = model.clone();
+    expanded.expand_mixins(&model.mixins).unwrap();
+    assert_eq!(expanded, model);
+    let mut replay = expanded.into_expanded_mixins(&model.mixins).unwrap();
+    assert_eq!(replay, model);
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let output = to_idl(&model).unwrap();
+    let reload = parse_document(&output["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("reload", &reload)]).unwrap(), model);
+
+    let ResolvedShape::Operation(consumer) = replay.shapes.get_mut("example#O").unwrap() else {
+        panic!("expected operation O");
+    };
+    consumer.errors.reverse();
+    assert_eq!(
+        replay.validate_mixins(),
+        Err(Kind::MixinConflict("example#O".into()))
+    );
 }
 
 #[test_case(false, "Missing"; "unresolved inherited override last")]
@@ -1709,52 +1732,6 @@ fn partial_witness_private_elision(reverse: bool) {
     assert_eq!(related.source, "bound");
     assert_eq!(&source[related.span.clone()], "data#R");
     assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
-}
-
-#[test_case(false, ["example#A", "example#B"]; "consumer beside repeated mixin")]
-#[test_case(true, ["example#B", "example#A"]; "consumer beside first mixin")]
-fn inherits_first_operation_error_order(reverse: bool, expected: [&str; 2]) {
-    let a = parse_document(&format!(
-        "{HEADER}@error(\"client\") structure A {{}}\n@error(\"server\") structure B {{}}\n\
-         @mixin operation M {{ errors: [A B] }}"
-    ))
-    .unwrap();
-    let b = parse_document(&format!(
-        "{HEADER}@mixin operation M {{ errors: [B A] }}\noperation O with [M] {{}}"
-    ))
-    .unwrap();
-    let mut files = [("a", &a), ("b", &b)];
-    if reverse {
-        files.reverse();
-    }
-    let model = assemble(&files).unwrap();
-    let ResolvedShape::Operation(parent) = &model.shapes["example#M"] else {
-        panic!("expected operation M");
-    };
-    assert_eq!(parent.errors, expected);
-    assert_eq!(model.shapes["example#O"], model.shapes["example#M"]);
-    let ResolvedShape::Operation(local) = &model.introduced_bindings["example#O"] else {
-        panic!("expected introduced operation bindings");
-    };
-    assert_eq!(local.errors, Vec::<String>::new());
-    let mut expanded = model.clone();
-    expanded.expand_mixins(&model.mixins).unwrap();
-    assert_eq!(expanded, model);
-    let mut replay = expanded.into_expanded_mixins(&model.mixins).unwrap();
-    assert_eq!(replay, model);
-    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
-    let output = to_idl(&model).unwrap();
-    let reload = parse_document(&output["example.smithy"]).unwrap();
-    assert_eq!(assemble(&[("reload", &reload)]).unwrap(), model);
-
-    let ResolvedShape::Operation(consumer) = replay.shapes.get_mut("example#O").unwrap() else {
-        panic!("expected operation O");
-    };
-    consumer.errors.reverse();
-    assert_eq!(
-        replay.validate_mixins(),
-        Err(Kind::MixinConflict("example#O".into()))
-    );
 }
 
 #[test_case(false, "", "B A", &[]; "A before B")]
