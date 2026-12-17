@@ -16,10 +16,10 @@ mod equality;
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, MetadataValue as Value,
     Model, ResolvedMember, Traits, ValidationSources, defaults,
-    metadata::{self, NodeStep, NumberParts},
+    metadata::{self, GapStep, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
-    traits::IncompleteArrays,
+    traits::TraitEvidence,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -31,6 +31,34 @@ const REQUIRED: &str = "smithy.api#required";
 const SPARSE: &str = "smithy.api#sparse";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
+pub(super) const CONSTRAINTS: [&str; 6] = [ENUM, ID_REF, LENGTH, PATTERN, RANGE, UNIQUE_ITEMS];
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ConstraintStatus<'a> {
+    failed: Option<&'a HashMap<String, Option<TraitEvidence>>>,
+    provisional: Option<&'a HashSet<&'static str>>,
+}
+
+impl ConstraintStatus<'_> {
+    pub(super) fn is_unavailable(self, id: &str) -> bool {
+        self.has_failed(id) || self.provisional.is_some_and(|traits| traits.contains(id))
+    }
+
+    pub(super) fn has_failed(self, id: &str) -> bool {
+        self.failed.is_some_and(|traits| traits.contains_key(id))
+    }
+}
+
+impl ValidationSources {
+    // A winning failed application or a possible later override masks fallback.
+    pub(super) fn constraint_status(&self, target: &str) -> ConstraintStatus<'_> {
+        ConstraintStatus {
+            failed: self.incomplete_traits.get(target),
+            provisional: self.provisional_constraints.get(target),
+        }
+    }
+}
+
 type CompiledPattern = Result<regress::Regex, regress::Error>;
 type BoundsKey = (&'static str, Option<&'static str>, *const Value);
 
@@ -40,8 +68,7 @@ pub(super) struct ValidationCache<'a> {
     prelude_definitions: HashMap<(&'static str, *const Value), bool>,
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: BTreeMap<&'a str, EnumValues<usize>>,
-    incomplete_arrays: Option<&'a IncompleteArrays>,
-    incomplete_mixins: Option<&'a HashSet<String>>,
+    sources: Option<&'a ValidationSources>,
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
@@ -54,7 +81,7 @@ struct SchemaMember<'a> {
     traits: &'a Traits,
     position: usize,
     required: bool,
-    incomplete_enum: bool,
+    constraints: ConstraintStatus<'a>,
 }
 
 #[derive(Default)]
@@ -97,8 +124,7 @@ impl LegacyEnumError<'_> {
 impl<'a> ValidationCache<'a> {
     pub(super) fn for_assembly(sources: &'a ValidationSources) -> Self {
         Self {
-            incomplete_mixins: Some(&sources.defaults.incomplete_mixins),
-            incomplete_arrays: Some(&sources.incomplete_arrays),
+            sources: Some(sources),
             ..Self::default()
         }
     }
@@ -180,7 +206,7 @@ impl<'a> ValidationCache<'a> {
                 traits,
                 position,
                 required,
-                incomplete_enum: self.has_incomplete_enum(&id),
+                constraints: self.constraint_status(&id),
             };
             if required {
                 index.required.push(entry);
@@ -237,34 +263,22 @@ impl<'a> ValidationCache<'a> {
             return valid;
         }
         let valid = PRELUDE
-            .visit_trait_value(id, id, value, self, reject_invalid_trait)
+            .visit_trait_value(id, id, value, &[], self, reject_invalid_trait)
             .is_ok();
         let _ = self.prelude_definitions.insert(key, valid);
         valid
     }
 
     fn has_incomplete_members(&self, id: &str) -> bool {
-        self.incomplete_mixins.is_some_and(|ids| ids.contains(id))
+        self.sources
+            .is_some_and(|sources| sources.defaults.incomplete_mixins.contains(id))
     }
 
-    fn has_incomplete_array(&self, target: &str, id: &str) -> bool {
-        self.incomplete_arrays
-            .and_then(|arrays| arrays.get(target))
-            .is_some_and(|arrays| arrays.contains_key(id))
-    }
-
-    pub(super) fn has_incomplete_enum(&self, target: &str) -> bool {
-        self.has_incomplete_array(target, ENUM)
-    }
-
-    fn length_error(
-        &mut self,
-        definition: &'a Value,
-        length: usize,
-        exact: bool,
-    ) -> Option<ConstraintError<'a>> {
-        self.bounds(LENGTH, None, definition)?
-            .value_error(LENGTH, length.to_string().into(), exact)
+    pub(super) fn constraint_status(&self, target: &str) -> ConstraintStatus<'a> {
+        self.sources
+            .map_or_else(ConstraintStatus::default, |sources| {
+                sources.constraint_status(target)
+            })
     }
 
     fn id_ref_error(
@@ -375,14 +389,14 @@ struct Schema<'a> {
 
 pub(super) fn effective_constraint<'a>(
     id: &str,
-    member: Option<(&'a Traits, bool)>,
-    (target, incomplete_enum): (&'a Traits, bool),
+    member: Option<(&'a Traits, ConstraintStatus<'_>)>,
+    (target, target_status): (&'a Traits, ConstraintStatus<'_>),
 ) -> Option<&'a Value> {
-    if id == ENUM && member.is_some_and(|(_, incomplete)| incomplete) {
+    if member.is_some_and(|(_, status)| status.is_unavailable(id)) {
         return None;
     }
     member.and_then(|(traits, _)| traits.get(id)).or_else(|| {
-        if id == ENUM && incomplete_enum {
+        if target_status.is_unavailable(id) {
             return None;
         }
         target.get(id)
@@ -439,7 +453,7 @@ impl Model {
         let mut cache = ValidationCache::default();
         for (target, traits) in &self.traits {
             for (id, value) in traits {
-                self.visit_trait_value(target, id, value, &mut cache, reject_invalid_trait)?;
+                self.visit_trait_value(target, id, value, &[], &mut cache, reject_invalid_trait)?;
             }
         }
         Ok(())
@@ -452,63 +466,48 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
+        let evidence =
+            |target: &str, id: &str| sources.incomplete_traits.get(target)?.get(id)?.as_ref();
         for (target, traits) in &sources.origins {
             for (id, origin) in traits {
                 // Resolution and mixin expansion report their own findings.
-                if !origin.is_inherited && self.is_applicable_trait(id) {
-                    ordered.push((target, id, origin));
-                }
-            }
-        }
-        for (target, arrays) in &sources.incomplete_arrays {
-            for (id, evidence) in arrays {
-                if let Some(evidence) = evidence
-                    && !sources
-                        .origins
-                        .get(target)
-                        .is_some_and(|ids| ids.contains_key(id))
-                    && self.is_trait(id)
-                    && !self.is_mixin(id)
+                if !origin.is_inherited
+                    && evidence(target, id).is_none()
+                    && self.is_applicable_trait(id)
+                    && let Some(value) = self.schema_traits(target).get(id)
                 {
-                    ordered.push((target, id, &evidence.origin));
+                    ordered.push((target, id, origin, value, &[][..]));
                 }
             }
         }
-        ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
+        for (target, incomplete) in &sources.incomplete_traits {
+            for (id, evidence) in incomplete {
+                if let Some(evidence) = evidence
+                    && self.is_applicable_trait(id)
+                {
+                    ordered.push((
+                        target,
+                        id,
+                        &evidence.origin,
+                        &evidence.node.value,
+                        evidence.node.gaps.as_slice(),
+                    ));
+                }
+            }
+        }
+        ordered.sort_unstable_by_key(|(_, _, origin, _, _)| origin.order);
         let mut cache = ValidationCache {
             enums,
             ..ValidationCache::for_assembly(sources)
         };
-        for (target, id, origin) in ordered {
-            let value = self.traits.get(target).and_then(|traits| traits.get(id));
-            if let Some(Some(array)) = sources
-                .incomplete_arrays
-                .get(target)
-                .and_then(|ids| ids.get(id))
-                && value.is_none_or(|value| matches!(value, Value::Array(_)))
-                && let Some(definition) = self.schema_traits(id).get(LENGTH)
-                && let Some(error) = cache.length_error(definition, array.length, false)
-            {
-                let primary = array.origin.location(error.first_excess_index()).clone();
+        for (target, id, origin, value, gaps) in ordered {
+            self.visit_trait_value(target, id, value, gaps, &mut cache, |index, kind| {
                 emit(Diagnostic {
-                    kind: Kind::InvalidTraitValue {
-                        target: target.clone(),
-                        trait_id: id.clone(),
-                        reason: format!("$: {}", error.into_reason()),
-                    },
-                    primary,
+                    kind,
+                    primary: origin.location(index).clone(),
                     related: None,
-                })?;
-            }
-            if let Some(value) = value {
-                self.visit_trait_value(target, id, value, &mut cache, |index, kind| {
-                    emit(Diagnostic {
-                        kind,
-                        primary: origin.location(index).clone(),
-                        related: None,
-                    })
-                })?;
-            }
+                })
+            })?;
         }
         Ok(())
     }
@@ -518,6 +517,7 @@ impl Model {
         target: &str,
         id: &str,
         value: &'a Value,
+        gaps: &[Vec<GapStep>],
         cache: &mut ValidationCache<'a>,
         mut report: impl FnMut(Option<usize>, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -533,6 +533,7 @@ impl Model {
             depth_issues: 0,
             report: &mut report,
             cache,
+            gaps: GapNodes::new(value, gaps),
         };
         if let Some(constraint) = match id {
             LENGTH => Some(LENGTH),
@@ -542,7 +543,8 @@ impl Model {
             let kind = (constraint == RANGE)
                 .then(|| self.constraint_target_kind(target, visitor.cache))
                 .flatten();
-            if let Some(bounds) = visitor.cache.bounds(constraint, kind, value)
+            if gaps.is_empty()
+                && let Some(bounds) = visitor.cache.bounds(constraint, kind, value)
                 && let Some(reason) = &bounds.error
             {
                 let reason = format!("$: {reason}");
@@ -596,6 +598,36 @@ impl Model {
     }
 }
 
+#[derive(Default)]
+struct GapNodes {
+    // Look up placeholders by identity while visiting the assembled evidence tree.
+    missing: HashSet<*const Value>,
+    parents: HashSet<*const Value>,
+}
+
+impl GapNodes {
+    fn new(root: &Value, paths: &[Vec<GapStep>]) -> Self {
+        let mut nodes = Self::default();
+        for path in paths {
+            let mut value = root;
+            for step in path {
+                let _ = nodes.parents.insert(std::ptr::from_ref(value));
+                value = match (step, value) {
+                    (GapStep::Index(i), Value::Array(items)) => &items[*i],
+                    (GapStep::Field(name), Value::Object(fields)) => &fields[name],
+                    _ => unreachable!("path in lowered node"),
+                };
+            }
+            let _ = nodes.missing.insert(std::ptr::from_ref(value));
+        }
+        nodes
+    }
+
+    fn is_missing(&self, value: &Value) -> bool {
+        self.missing.contains(&std::ptr::from_ref(value))
+    }
+}
+
 struct Visitor<'model, 'a, E> {
     model: &'model Model,
     target: &'a str,
@@ -604,6 +636,7 @@ struct Visitor<'model, 'a, E> {
     depth_issues: usize,
     report: &'a mut dyn FnMut(Option<usize>, Kind) -> Result<(), E>,
     cache: &'a mut ValidationCache<'model>,
+    gaps: GapNodes,
 }
 
 impl<'model, E> Visitor<'model, '_, E> {
@@ -631,6 +664,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         depth: usize,
         member: Option<SchemaMember<'model>>,
     ) -> Result<(), E> {
+        if self.gaps.is_missing(value) {
+            return Ok(());
+        }
         let Some(shape) = self.model.schema(id) else {
             return Ok(());
         };
@@ -643,30 +679,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         let valid = match (shape.kind, value) {
             ("list", _) => matches!(value, Value::Array(_)),
             ("map" | "structure" | "union", _) => matches!(value, Value::Object(_)),
-            ("enum" | "intEnum", _) => {
-                let kind = if shape.kind == "enum" {
-                    EnumKind::String
-                } else {
-                    EnumKind::Integer
-                };
-                self.cache
-                    .enums
-                    .entry(shape.id)
-                    .or_insert_with(|| {
-                        let mut values = EnumValues::new(kind);
-                        // Prelude and directly constructed models have no assembly index.
-                        for (position, member) in shape.members.iter().enumerate() {
-                            let id = format!("{}${}", shape.id, member.name);
-                            drop(values.check(
-                                &id,
-                                self.model.schema_traits(&id).get(ENUM_VALUE),
-                                position,
-                            ));
-                        }
-                        values
-                    })
-                    .allows_value(shape.id, value)
-            }
+            ("enum" | "intEnum", _) => self.enum_allows(&shape, value),
             ("timestamp", Value::String(text)) => parse_timestamp(text).is_some(),
             ("bigInteger" | "bigDecimal", Value::String(text)) => {
                 is_valid_number(text)
@@ -677,18 +690,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         if !valid {
             return self.invalid(format!("{path}: expected {} value for {id}", shape.kind));
         }
-        let target = (shape.traits, self.cache.has_incomplete_enum(shape.id));
-        let member = member.map(|member| (member.traits, member.incomplete_enum));
-        // Assembly checks the merged lower bound separately, with all contribution origins.
-        let partial_list = depth == 0
-            && matches!(value, Value::Array(_))
-            && self.cache.has_incomplete_array(self.target, self.id);
-        let effective = |id| {
-            if id == LENGTH && partial_list {
-                return None;
-            }
-            effective_constraint(id, member, target)
-        };
+        let target = (shape.traits, self.cache.constraint_status(shape.id));
+        let member = member.map(|member| (member.traits, member.constraints));
+        let effective = |id| effective_constraint(id, member, target);
         if let Some(reason) = constraint_error(self.model, self.cache, shape.kind, value, effective)
         {
             if depth == 0 && matches!(value, Value::Array(_)) {
@@ -708,7 +712,12 @@ impl<'model, E> Visitor<'model, '_, E> {
                 if self.depth_issues == depth_issues
                     && effective(UNIQUE_ITEMS)
                         .is_some_and(|node| self.cache.is_valid_prelude_trait(UNIQUE_ITEMS, node))
-                    && let Some(index) = self.model.duplicate_item(self.cache, &shape, items)
+                    && let Some(index) =
+                        self.model
+                            .duplicate_item(self.cache, &shape, items, |item| {
+                                !self.gaps.is_missing(item)
+                                    && !self.gaps.parents.contains(&std::ptr::from_ref(item))
+                            })
                 {
                     if depth == 0 {
                         self.index = Some(index);
@@ -735,6 +744,31 @@ impl<'model, E> Visitor<'model, '_, E> {
         Ok(())
     }
 
+    fn enum_allows(&mut self, shape: &Schema<'model>, value: &Value) -> bool {
+        let kind = if shape.kind == "enum" {
+            EnumKind::String
+        } else {
+            EnumKind::Integer
+        };
+        self.cache
+            .enums
+            .entry(shape.id)
+            .or_insert_with(|| {
+                let mut values = EnumValues::new(kind);
+                // Prelude and directly constructed models have no assembly index.
+                for (position, member) in shape.members.iter().enumerate() {
+                    let id = format!("{}${}", shape.id, member.name);
+                    drop(values.check(
+                        &id,
+                        self.model.schema_traits(&id).get(ENUM_VALUE),
+                        position,
+                    ));
+                }
+                values
+            })
+            .allows_value(shape.id, value)
+    }
+
     fn visit_open_node(&mut self, value: &Value, path: &str, depth: usize) -> Result<(), E> {
         value.visit_node_issues(depth, &mut Vec::new(), &mut |steps, issue| {
             if depth == 0
@@ -754,6 +788,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         path: &str,
         depth: usize,
     ) -> Result<(), E> {
+        if self.gaps.is_missing(value) {
+            return Ok(());
+        }
         if matches!(value, Value::Null) {
             return if shape
                 .traits
@@ -829,7 +866,7 @@ impl<'model, E> Visitor<'model, '_, E> {
                 None => {
                     self.invalid(format!("{path}: missing required member {name}"))?;
                 }
-                Some(Value::Null) if member.required => {
+                Some(value @ Value::Null) if member.required && !self.gaps.is_missing(value) => {
                     let field = node_path(path, &[NodeStep::Field(name)]);
                     self.invalid(format!("{field}: unexpected null"))?;
                 }
@@ -997,7 +1034,9 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
         _ => None,
     };
     if let Some(length) = length {
-        return cache.length_error(effective(LENGTH)?, length, true);
+        return cache
+            .bounds(LENGTH, None, effective(LENGTH)?)?
+            .value_error(LENGTH, length.to_string().into());
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -1016,7 +1055,7 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
     }
     cache
         .bounds(RANGE, Some(kind), bounds)?
-        .value_error(RANGE, node_text(value)?.into(), true)
+        .value_error(RANGE, node_text(value)?.into())
 }
 
 fn node_text(value: &Value) -> Option<&str> {
@@ -1124,7 +1163,6 @@ impl<'a> Bounds<'a> {
         &self,
         constraint: &'static str,
         actual: Cow<'value, str>,
-        exact: bool,
     ) -> Option<ConstraintError<'value>>
     where
         'a: 'value,
@@ -1134,7 +1172,7 @@ impl<'a> Bounds<'a> {
         }
         let mut number = None;
         for (name, invalid, limit) in [
-            ("min", Ordering::Less, self.min.as_ref().filter(|_| exact)),
+            ("min", Ordering::Less, self.min.as_ref()),
             ("max", Ordering::Greater, self.max.as_ref()),
         ] {
             let Some(limit) = limit else { continue };
@@ -1208,6 +1246,7 @@ mod tests {
                 "example#S",
                 "example#t",
                 &value,
+                &[],
                 &mut ValidationCache::default(),
                 |_, kind| {
                     findings.push(match kind {
