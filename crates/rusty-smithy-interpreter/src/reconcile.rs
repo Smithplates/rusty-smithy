@@ -20,9 +20,10 @@ fn dropped_edges(
     omitted: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut parents = BTreeMap::new();
-    let Ok(states) = crate::collect_file_state(files, declarations, &mut parents, &mut |_| {
-        Ok::<_, Infallible>(())
-    });
+    let Ok(states) =
+        crate::collect_file_state(files, declarations, omitted, &mut parents, &mut |_| {
+            Ok::<_, Infallible>(())
+        });
     let mut affected = BTreeSet::new();
     let mut missing_fields = HashSet::new();
     for (id, d) in declarations {
@@ -168,11 +169,11 @@ pub(super) struct MixinRejections {
 }
 
 impl MixinRejections {
-    pub(super) fn new(members: &[ResolvedMember], is_elided: impl Fn(&str) -> bool) -> Self {
+    pub(super) fn new(members: &[ResolvedMember]) -> Self {
         Self {
             local: members
                 .iter()
-                .filter(|field| !field.target.is_empty() && is_elided(&field.name))
+                .filter(|field| !field.target.is_empty())
                 .map(|field| (field.name.clone(), field.target.clone()))
                 .collect(),
             inherited: BTreeMap::new(),
@@ -192,15 +193,19 @@ impl MixinRejections {
     }
 
     pub(super) fn merge(mut self, members: &[ResolvedMember], rejections: &mut Rejections) {
-        for field in members.iter().filter(|field| field.target.is_empty()) {
-            // Local targets take precedence even when resolution discarded them.
-            if let Some((name, target)) = self.local.remove_entry(&field.name) {
+        for field in members {
+            // Recovery may clear a slot or keep the inherited target instead.
+            if let Some((name, target)) = self.local.remove_entry(&field.name)
+                && target != field.target
+            {
                 let _ = rejections
                     .members
                     .entry(name)
                     .or_default()
                     .insert(vec![target]);
-            } else if let Some((name, targets)) = self.inherited.remove_entry(&field.name) {
+            } else if field.target.is_empty()
+                && let Some((name, targets)) = self.inherited.remove_entry(&field.name)
+            {
                 let _ = rejections.members.entry(name).or_insert(targets);
             }
         }
@@ -238,21 +243,23 @@ impl Graph {
         &mut self,
         files: &[(&'a str, &'a Document)],
         index: Index<'a>,
+        omitted: &'a BTreeSet<String>,
         blocked: bool,
         mut local: impl FnMut(Diagnostic),
     ) -> Model {
         let mut entities = Vec::new();
         let checks = (&mut self.incomplete, &mut entities);
-        let Ok(model) = crate::assemble_pass(files, index, Some(checks), blocked, &mut |d| {
-            match d.kind {
-                Kind::MixinCycle(_) | Kind::ReusedOperationIo(_) => self.early.push(d),
-                Kind::MissingIndex(_) | Kind::DuplicateIndex(..) | Kind::IndexGap(..) => {
-                    self.late.push(d);
+        let Ok(model) =
+            crate::assemble_pass(files, index, omitted, Some(checks), blocked, &mut |d| {
+                match d.kind {
+                    Kind::MixinCycle(_) | Kind::ReusedOperationIo(_) => self.early.push(d),
+                    Kind::MissingIndex(_) | Kind::DuplicateIndex(..) | Kind::IndexGap(..) => {
+                        self.late.push(d);
+                    }
+                    _ => local(d),
                 }
-                _ => local(d),
-            }
-            Ok::<_, Infallible>(())
-        });
+                Ok::<_, Infallible>(())
+            });
         self.late.extend(entities);
         model
     }
@@ -266,7 +273,7 @@ pub(super) fn validate<'a, E>(
 ) -> Result<Model, E> {
     let mut local = Vec::new();
     let mut graph = Graph::default();
-    let model = graph.collect(files, index, blocked, |d| local.push(d));
+    let model = graph.collect(files, index, &BTreeSet::new(), blocked, |d| local.push(d));
     let conflicts: BTreeSet<_> = local
         .iter()
         .filter_map(|d| match &d.kind {
@@ -326,7 +333,7 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
         let mut folded = HashMap::new();
         let Ok(mut declarations) =
             crate::index_declarations(files, &mut folded, &mut |_| Ok::<_, Infallible>(()));
-        let mut graph = Graph::default();
+        let mut omitted = BTreeSet::new();
         for (id, d) in &mut declarations {
             let generated = d.io_owner.is_some();
             let retained = d.select(files, |file, shape| {
@@ -334,16 +341,17 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
                     && (!generated || selected[file] || !layers[file].contains("operation"))
             });
             if !retained {
-                let _ = graph.incomplete.insert(id.clone());
+                let _ = omitted.insert(id.clone());
             }
         }
-        if !graph.incomplete.is_empty() {
-            let affected = dropped_edges(files, &declarations, &graph.incomplete);
-            declarations.retain(|id, _| !graph.incomplete.contains(id));
-            graph.incomplete.extend(affected);
+        let mut graph = Graph::default();
+        if !omitted.is_empty() {
+            graph.incomplete = dropped_edges(files, &declarations, &omitted);
+            declarations.retain(|id, _| !omitted.contains(id));
+            graph.incomplete.extend(omitted.iter().cloned());
         }
         folded.retain(|_, id| declarations.contains_key(id));
-        drop(graph.collect(files, (declarations, folded), true, |_| {}));
+        drop(graph.collect(files, (declarations, folded), &omitted, true, |_| {}));
         let mut fresh = HashSet::new();
         for (source, target) in [
             (graph.early, &mut results.early),
@@ -411,7 +419,6 @@ pub(super) fn compare(
             .flatten()
             .map(|p| p.id)
             .eq(edges.iter().map(|p| p.id));
-        let mut incompatible = !same_parents || expansion.failures.incompatible.contains(&id);
         let local = model
             .introduced_bindings
             .contains_key(&id)
@@ -436,12 +443,11 @@ pub(super) fn compare(
                 model.shapes.get_mut(&id).expect("indexed shape"),
                 &mut definition,
             );
-            incompatible |= inheritance.has_conflict;
             origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
         }
         let canonical = &model.shapes[&id];
         let rejections = rejections.get(&id).unwrap_or(&empty);
-        if incompatible
+        if !same_parents
             || !canonical.is_equivalent(&definition, (rejections, &candidate_rejections))
         {
             let names = cases.entry(id.clone()).or_insert_with(|| {

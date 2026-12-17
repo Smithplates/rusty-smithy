@@ -22,7 +22,18 @@ type Matches = BTreeSet<usize>;
 fn union_outputs(outputs: impl Iterator<Item = Rc<Matches>>) -> Rc<Matches> {
     let mut outputs = outputs.filter(|set| !set.is_empty());
     let mut combined = outputs.next().unwrap_or_default();
-    for output in outputs {
+    for mut output in outputs {
+        // Keep a shared hub intact when many paths return the same set,
+        // possibly alongside an individual exit already contained in it.
+        if Rc::ptr_eq(&combined, &output) {
+            continue;
+        }
+        if output.len() > combined.len() {
+            std::mem::swap(&mut combined, &mut output);
+        }
+        if Rc::strong_count(&combined) > 1 && output.is_subset(&combined) {
+            continue;
+        }
         Rc::make_mut(&mut combined).extend(output.iter().copied());
     }
     combined
@@ -131,7 +142,7 @@ impl<'a> References<'a> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Output {
     local: Rc<Matches>,
     fixed: Fixed,
@@ -156,6 +167,9 @@ impl Output {
             } else {
                 Self::default()
             };
+        }
+        if Rc::ptr_eq(&self.local, &other.local) && self.fixed.is_empty() {
+            return self;
         }
         let mut fixed = Fixed::new();
         self.fixed.retain(|root, set| {
@@ -499,22 +513,50 @@ enum Layer {
     Choices(States, Evidence, usize),
     Union(Vec<Vec<Self>>),
     Root(Seed, States, States),
-    Recursive(States, Vec<Vec<Self>>),
+    Recursive(Rc<Recursion>),
 }
 
-impl Layer {
+// One forward construction per selector position and starting frontier.
+// The table lives only while building the current layer graph.
+type Plans = BTreeMap<(usize, Rc<States>), Rc<Recursion>>;
+
+struct Recursion {
+    inputs: Rc<States>,
+    ends: States,
+    rounds: Vec<Vec<Layer>>,
+    recent: RefCell<Vec<(Results, Results)>>,
+}
+
+impl Recursion {
+    fn resolve(&self, suffix: &Results, goal: Goal) -> Results {
+        // Other union arms can add unrelated exits. Only this plan's exits
+        // affect its answer. Keep the initial and updated continuations of
+        // a cycle without retaining every intermediate fixed point.
+        let exits: Results = self.ends.iter().map(|&s| (s, suffix[&s].clone())).collect();
+        let mut recent = self.recent.borrow_mut();
+        if let Some((_, result)) = recent.iter().find(|(key, _)| *key == exits) {
+            return result.clone();
+        }
+        let result = self.closure(&exits, goal);
+        if recent.len() == 2 {
+            drop(recent.remove(0));
+        }
+        recent.push((exits, result.clone()));
+        result
+    }
+
     // A path can stop after any positive number of iterations. Feed the
     // suffix and already proven longer paths through each one-step relation
     // before intersecting client/server outcomes. Cycles add no witnesses
     // until some exit succeeds.
-    fn recursive(inputs: &States, rounds: &[Vec<Self>], suffix: &Results, goal: Goal) -> Results {
+    fn closure(&self, suffix: &Results, goal: Goal) -> Results {
         let mut reached = Results::new();
         let mut exits = suffix.clone();
         loop {
             let mut changed = false;
-            for round in rounds.iter().rev() {
+            for round in self.rounds.iter().rev() {
                 // Root continuations change as more exits become reachable.
-                let paths = Self::resolve(round, &exits, goal, &mut ErrorCache::default());
+                let paths = Layer::resolve(round, &exits, goal, &mut ErrorCache::default());
                 for (state, output) in paths {
                     let set = output.collect();
                     let previous = reached.entry(state).or_default();
@@ -530,18 +572,20 @@ impl Layer {
                 }
             }
             if !changed {
-                reached.retain(|state, _| inputs.contains(state));
+                reached.retain(|state, _| self.inputs.contains(state));
                 return reached;
             }
         }
     }
+}
 
+impl Layer {
     fn resolve(layers: &[Self], suffix: &Results, goal: Goal, cache: &mut ErrorCache) -> Results {
         let mut resolved = None;
         for layer in layers.iter().rev() {
             let outputs = resolved.as_ref().unwrap_or(suffix);
             resolved = Some(match layer {
-                Self::Recursive(inputs, rounds) => Self::recursive(inputs, rounds, outputs, goal),
+                Self::Recursive(plan) => plan.resolve(outputs, goal),
                 Self::Paths(paths) => paths
                     .iter()
                     .map(|(state, path)| {
@@ -1041,8 +1085,16 @@ impl Graph<'_> {
         cache: &mut ErrorCache,
     ) -> Results {
         let mut layers = Vec::new();
+        let mut plans = Plans::new();
         for steps in sections {
-            layers.extend(self.error_layers(&mut states, steps, evidence, &cache.roots, goal));
+            layers.extend(self.error_layers(
+                &mut states,
+                steps,
+                evidence,
+                &cache.roots,
+                goal,
+                &mut plans,
+            ));
         }
         Self::resolve_states(states, &layers, goal, cache, |state| state.0)
     }
@@ -1085,6 +1137,47 @@ impl Graph<'_> {
         }
     }
 
+    fn recursive_plan(
+        &self,
+        inputs: States,
+        arg: &Selector<'_>,
+        plans: &mut Plans,
+    ) -> Rc<Recursion> {
+        let inputs = Rc::new(inputs);
+        let key = (
+            arg.error_continuations.borrow().position,
+            Rc::clone(&inputs),
+        );
+        if let Some(plan) = plans.get(&key) {
+            return Rc::clone(plan);
+        }
+        let mut rounds = Vec::new();
+        let mut ends = States::new();
+        let mut pending = (*inputs).clone();
+        while !pending.is_empty() {
+            let mut round = self.error_layers(
+                &mut pending,
+                &arg.steps,
+                Evidence::Definite,
+                &Fixed::new(),
+                Goal::Set,
+                plans,
+            );
+            // Stopping here and continuing must use the same choice.
+            self.split_errors(&mut pending, Evidence::Definite, &mut round);
+            rounds.push(round);
+            pending.retain(|state| ends.insert(*state) && !inputs.contains(state));
+        }
+        let plan = Rc::new(Recursion {
+            inputs,
+            ends,
+            rounds,
+            recent: RefCell::default(),
+        });
+        drop(plans.insert(key, Rc::clone(&plan)));
+        plan
+    }
+
     fn error_layers(
         &self,
         states: &mut States,
@@ -1092,6 +1185,7 @@ impl Graph<'_> {
         evidence: Evidence,
         fixed: &Fixed,
         goal: Goal,
+        plans: &mut Plans,
     ) -> Vec<Layer> {
         let mut layers = Vec::new();
         for (index, step) in steps.iter().enumerate() {
@@ -1109,7 +1203,7 @@ impl Graph<'_> {
                 && arg.stream_len == 0
                 && matches!(goal, Goal::Exists)
             {
-                layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal));
+                layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal, plans));
                 continue;
             }
             if let Step::Root(root, arg, cache) = step {
@@ -1122,7 +1216,9 @@ impl Graph<'_> {
                     // Share the entire continuation under this evidence instead.
                     states.extend((0..self.root_count).map(|i| (i, None)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
-                    layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal));
+                    layers.extend(
+                        self.error_layers(states, &arg.steps, evidence, fixed, goal, plans),
+                    );
                 } else {
                     let seeds = self.root_seeds(arg, cache, evidence);
                     states.extend(seeds.iter().map(|&i| (i, None)));
@@ -1136,29 +1232,18 @@ impl Graph<'_> {
                 && evidence == Evidence::Definite
                 && arg.needs_recursive_choices(false)
             {
-                let mut rounds = Vec::new();
-                let mut pending = inputs.clone();
-                while !pending.is_empty() {
-                    let mut round = self.error_layers(
-                        &mut pending,
-                        &arg.steps,
-                        evidence,
-                        &Fixed::new(),
-                        Goal::Set,
-                    );
-                    // Stopping here and continuing must use the same choice.
-                    self.split_errors(&mut pending, evidence, &mut round);
-                    rounds.push(round);
-                    pending.retain(|state| states.insert(*state) && !inputs.contains(state));
-                }
-                layers.push(Layer::Recursive(inputs, rounds));
+                let plan = self.recursive_plan(inputs, arg, plans);
+                states.extend(plan.ends.iter().copied());
+                layers.push(Layer::Recursive(plan));
             } else if let Step::Union(args) = step
                 && !args.is_empty()
             {
                 let mut arms = Vec::new();
                 for arg in args {
                     let mut arm = inputs.clone();
-                    arms.push(self.error_layers(&mut arm, &arg.steps, evidence, fixed, goal));
+                    arms.push(
+                        self.error_layers(&mut arm, &arg.steps, evidence, fixed, goal, plans),
+                    );
                     states.append(&mut arm);
                 }
                 layers.push(Layer::Union(arms));
@@ -1248,7 +1333,14 @@ impl Graph<'_> {
         let advance = |current: Rc<Matches>, goal| {
             let mut states = current.iter().map(|&i| self.frontier_state(i)).collect();
             let mut steps = steps.borrow_mut();
-            let layers = self.error_layers(&mut states, &arg.steps, evidence, &steps.roots, goal);
+            let layers = self.error_layers(
+                &mut states,
+                &arg.steps,
+                evidence,
+                &steps.roots,
+                goal,
+                &mut Plans::new(),
+            );
             let outputs = Self::resolve_states(states, &layers, goal, &mut steps, |state| {
                 frontier_index(self.nodes.len(), state)
             });

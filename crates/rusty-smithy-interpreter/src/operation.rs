@@ -6,8 +6,8 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, FileResolver, ImportBinding, MetadataValue, Model,
-    ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT, has_trait_definition,
+    Declarations, Diagnostic, DiagnosticKind, FileResolver, FileState, MetadataValue, Model,
+    ResolvedShape, RootKind, SourceRange, TRAIT_ID, UNIT, has_trait_definition,
     is_indexed_declaration, mixins::MIXIN, prelude, shape_id,
 };
 
@@ -152,17 +152,15 @@ fn resolve_reference<'a>(
     text: &SpannedText,
     inline: Option<&Shape>,
     file_index: usize,
-    namespace: &'a str,
-    imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
+    state: &'a FileState<'a>,
     declarations: &Declarations<'_>,
 ) -> Option<(String, Option<&'a SpannedText>)> {
     if let Some(shape) = inline {
-        let id = format!("{namespace}#{}", text.value);
+        let id = format!("{}#{}", state.namespace, text.value);
         return is_indexed_declaration(declarations.get(&id), file_index, shape)
             .then_some((id, None));
     }
-    let scope = Scope::File { namespace, imports };
-    let (id, _, import) = shape_id::resolve(&text.value, scope, declarations);
+    let (id, _, import) = shape_id::resolve(&text.value, state.scope(), declarations);
     Some((id, import))
 }
 
@@ -372,14 +370,8 @@ pub(super) fn resolve<'d>(
             continue;
         }
         let mut resolve = |text: &SpannedText, inline: Option<&'d Shape>| {
-            let (id, import) = resolve_reference(
-                text,
-                inline,
-                file.file_index,
-                file.state.namespace,
-                &file.state.imports,
-                file.declarations,
-            )?;
+            let (id, import) =
+                resolve_reference(text, inline, file.file_index, file.state, file.declarations)?;
             let definition = file.declarations.get(&id);
             let structure = definition
                 .map(|declaration| matches!(declaration.shape.kind, ShapeKind::Structure { .. }));

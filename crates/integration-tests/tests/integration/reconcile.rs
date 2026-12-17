@@ -190,16 +190,31 @@ fn partial_witness_rename(reverse: bool) {
     assert_eq!(rename.kind, Kind::InvalidRename("example#O".into()));
 }
 
-#[test_case(false; "resource operation first")]
-#[test_case(true; "resource operation last")]
-fn partial_witness_does_not_rebind_lifecycle_to_prelude(reverse: bool) {
+#[test_case(false, false; "resource operation first")]
+#[test_case(true, false; "resource operation last")]
+#[test_case(false, true; "local identifier first")]
+#[test_case(true, true; "local identifier last")]
+fn partial_witness_does_not_rebind_to_prelude(reverse: bool, identifiers: bool) {
     let doc = |body| parse_document(&format!("{HEADER}{body}")).unwrap();
-    let resource = doc(
-        "resource R {properties: {label: smithy.api#String}, read: String }\n\
+    let (resource, bound, other) = if identifiers {
+        (
+            doc(
+                "resource Parent {identifiers: {id: String}, resources: [Child]}\n\
+                 resource Child {identifiers: {id: example#String}}",
+            ),
+            doc("string String\nstring P"),
+            doc("integer P"),
+        )
+    } else {
+        (
+            doc(
+                "resource R {properties: {label: smithy.api#String}, read: String }\n\
          structure I {label: smithy.api#String}",
-    );
-    let bound = doc("@readonly operation String {output: I }\noperation P {}");
-    let other = doc("operation P {input: I }");
+            ),
+            doc("@readonly operation String {output: I }\noperation P {}"),
+            doc("operation P {input: I }"),
+        )
+    };
     let mut files = [
         ("resource", &resource),
         ("bound", &bound),
@@ -1283,7 +1298,6 @@ fn diagnoses_repeats_with_distinct_parents(marker: &str, reverse: bool) {
 
 #[test_case("structure S {}", "structure S with [M N] {}", "N", false; "conflicting parents on repeat")]
 #[test_case("structure S {}", "structure S with [M N] {}", "N", true; "conflicting parents first")]
-#[test_case("structure S with [M N] {}", "structure S with [M N] {}", "N", true; "same conflict reported once")]
 #[test_case("structure S with [M] {}", "structure S with [M] {x: Integer}", "M", false; "incompatible inherited override")]
 #[test_case("structure S with [M] {}", "structure S with [M] {x: Integer}", "M", true; "incompatible inherited override first")]
 #[test_case("structure S with [M] {$x}", "structure S with [M] {x: Integer}", "M", false; "wrong restated mixin target")]
@@ -1330,6 +1344,7 @@ fn locates_mixin_conflicts_in_repeated_definitions(
 #[test_case("with [M] {x: Integer}", "with [N M] {}"; "local conflict before inherited conflict")]
 #[test_case("with [N M] {}", "with [M] {x: Integer}"; "inherited conflict before local conflict")]
 #[test_case("with [M] {x: Integer}", "with [M] {x: Boolean}"; "same participants with different targets")]
+#[test_case("with [M] {x: Boolean}", "with [M] {x: Integer}"; "same participants with different targets reversed")]
 #[test_case("with [N M] {}", "with [P M] {}"; "different mixins with the same targets")]
 fn preserves_distinct_repeated_mixin_conflicts(first: &str, second: &str) {
     let base = parse_document(&format!(
@@ -1376,6 +1391,40 @@ fn reports_identical_conflicts_once_when_only_repeats_fail() {
     assert_eq!(conflict.primary.source, "first");
     for error in [first, second] {
         assert_eq!(error.kind, Kind::IncompatibleShape("example#S".into()));
+    }
+}
+
+#[test_case("M N", "", "", false, false; "same conflicting parents forward")]
+#[test_case("M N", "", "", true, false; "same conflicting parents reverse")]
+#[test_case("M", "x: Integer", "x: smithy.api#Integer", false, false; "same failed override forward")]
+#[test_case("M", "x: Integer", "x: smithy.api#Integer", true, false; "same failed override reverse")]
+#[test_case("M N", "x: Boolean", "x: Integer", false, true; "masked overrides forward")]
+#[test_case("M N", "x: Boolean", "x: Integer", true, true; "masked overrides reverse")]
+fn compares_overrides_after_a_shared_conflict(
+    parents: &str,
+    left: &str,
+    right: &str,
+    reverse: bool,
+    incompatible: bool,
+) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let base = doc("@mixin structure M {x: String}\n@mixin structure N {x: Integer}");
+    let a = doc(&format!("structure S with [{parents}] {{{left}}}"));
+    let b = doc(&format!("structure S with [{parents}] {{{right}}}"));
+    let mut files = [("a", &a), ("b", &b), ("base", &base)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::MixinConflict("example#S$x".into()));
+    assert_eq!(conflict.primary.source, if reverse { "b" } else { "a" });
+    assert_eq!(conflict.related.as_ref().unwrap().source, "base");
+    assert_eq!(rest.len(), usize::from(incompatible), "{report:?}");
+    if incompatible {
+        assert_eq!(rest[0].kind, Kind::IncompatibleShape("example#S".into()));
     }
 }
 
@@ -1719,22 +1768,32 @@ fn checks_compatible_mixin_documents(reverse: bool, independent: bool) {
     assert_eq!(report.diagnostics.len(), 2 + cycles);
 }
 
-#[test_case(false; "cyclic parent and first declaration together")]
-#[test_case(true; "cyclic parent and repeated declaration together")]
-fn repeating_a_cyclic_mixin_excludes_its_parent(reverse: bool) {
-    let with_parent = format!(
-        "{HEADER}@mixin structure A with [B] {{}}\n@mixin structure B with [A] {{x: String}}"
-    );
-    let repeat = parse_document(&format!("{HEADER}@mixin structure A with [B] {{}}")).unwrap();
+#[test_case(false, ""; "cyclic parent and first declaration together")]
+#[test_case(true, ""; "cyclic parent and repeated declaration together")]
+#[test_case(false, "$x"; "cyclic elision forward")]
+#[test_case(true, "$x"; "cyclic elision reverse")]
+fn repeating_a_cyclic_mixin_excludes_its_parent(reverse: bool, member: &str) {
+    let a = format!("{HEADER}@mixin structure A with [B] {{{member}}}");
+    let with_parent = format!("{a}\n@mixin structure B with [A] {{x: String}}");
+    let repeat = parse_document(&a).unwrap();
     let base = parse_document(&with_parent).unwrap();
     let mut files = [("base", &base), ("repeat", &repeat)];
     if reverse {
         files.reverse();
     }
     let report = assemble_with_diagnostics(&files);
-    let [cycle] = report.diagnostics.as_slice() else {
+    let [cycle, rest @ ..] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
+    assert_eq!(
+        rest.len(),
+        if member.is_empty() { 0 } else { 2 },
+        "{report:?}"
+    );
+    assert!(
+        rest.iter()
+            .all(|d| d.kind == Kind::MissingElision("x".into()))
+    );
     assert_eq!(cycle.kind, Kind::MixinCycle("example#A".into()));
     assert_eq!(cycle.primary.source, "base");
     assert_eq!(&with_parent[cycle.primary.span.clone()], "A");
