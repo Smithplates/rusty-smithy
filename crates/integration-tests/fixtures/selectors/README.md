@@ -37,6 +37,16 @@ Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not 
 over the model. The prelude catalog excludes documentation and synthetic
 traits, so they are unavailable on prelude shapes.
 
+Like Java `4a9450b`, the selector graph derives `smithy.synthetic#enum`
+from effective string enum members and exposes `smithy.api#enum` as a lookup
+alias. `@mark enum E { X }` matches `[trait|enum]` and `[trait|(length)=2]`.
+The synthetic entry is absent from stored traits and interchange. Integer
+enums do not receive it. Both implementations accept repeated `(length)`
+on ID components and service versions. The selector specification says
+“characters” without specifying a unit. Like Java `4a9450b`, Rust counts
+UTF-16 code units for selector strings. Five `😀` characters match
+`[trait|documentation|(length)|(length)=2]` because `10` has two digits.
+
 Pinned Java's deprecated `bound` label selects a resource's containing
 service or resource in either direction. `instanceOperation` starts only
 at resources and includes ordinary operations, put, read, update and delete.
@@ -103,8 +113,11 @@ on resolved client and server errors. Other traits may contribute fields
 to `(values)`. Recovery does not carry a value assumption across an edge.
 
 Java `4a9450b` also accepts the error union with a third `>` arm on both
-resolved values. Rust keeps the local coverage and evaluates the traversal
-separately. The required trait rules out counts `< 1`, `<= 0` and `= 0`
+resolved values. Rust evaluates local prefixes with the same choice until
+traversal. For example, `[trait|error=client] < operation` and
+`[trait|error=server] < operation` together always reach the declaring
+operation. Coverage is checked separately for each missing error.
+The required trait rules out counts `< 1`, `<= 0` and `= 0`
 without fixing the count. Java accepts all three negations on errors with
 one or two traits. `[trait|error|(length)|(length)=1]` matches both values:
 the decimal text `6` has one digit. Java rejects `=6` at the second length.
