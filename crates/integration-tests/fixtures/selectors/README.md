@@ -46,16 +46,19 @@ retains the original number lexeme.
 
 During error recovery, Rust defers a trait-target error if the selector
 matches after restoring an unresolved relationship with its known target
-category, or adding anonymous member or service relationships for a failed
-mixin expansion. Recovery does not supply missing attributes or start
-selectors at placeholder shapes.
+category, or adding anonymous inherited relationships for a failed mixin
+expansion. For an application on a member with an unresolved target, Rust
+also checks possible data target kinds. It still reports independent
+mismatches such as a wrong member name; pinned Java skips those checks.
+Recovery does not supply missing attributes or start selectors at placeholders.
 
 ## Function property syntax
 
 The [Smithy 2.0 grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
 allows whitespace between tokens. `SelectorFunctionProperty` has three
 tokens: `(`, an identifier and `)`. Rust accepts `( first )` but rejects
-`(fir st)`. Pinned Java rejects both.
+`(fir st)`. Pinned Java rejects both and also rejects whitespace after
+`:` before a selector-function name.
 
 ## Quoted property names
 
@@ -129,7 +132,9 @@ and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 
 For `@{a} ?= @{b|(values)}`, Rust checks each projected boolean against
 the presence of `a`, following the [projection comparison rules](https://smithy.io/2.0/spec/selectors.html#projection-attribute).
-Pinned Java compares the whole right operand's string representation.
+Pinned Java compares the whole right operand's string representation
+and ignores `i` for `?=`. Rust treats `?=` as a string comparator, so
+`@{a} ?= TRUE i` matches a present field but `@{a} ?= TRUE` does not.
 
 Rust consumes the projection even for `[]|(values)|(first)`, so the
 absent result cannot equal an empty set under `{=}`. Pinned Java stops

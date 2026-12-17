@@ -31,7 +31,7 @@ struct Selector<'a> {
     steps: Vec<Step<'a>>,
     uses_variables: bool,
     cached_suffix: Option<(usize, OnceCell<Rc<Matches>>)>,
-    fixed_prefix: Option<OnceCell<Rc<Matches>>>,
+    mixed_step: Option<(usize, OnceCell<Rc<Matches>>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,14 +51,19 @@ impl<'a> Selector<'a> {
             .skip(last_variable.map_or(0, |i| i + 1))
             .find(|(_, step)| step.output_dependence() == OutputDependence::Fixed)
             .map(|(start, _)| (start, OnceCell::new()));
-        let fixed_prefix = (last_variable.is_none()
-            && steps[0].output_dependence() == OutputDependence::Mixed)
-            .then(OnceCell::new);
+        let mixed_step = if last_variable.is_none() && cached_suffix.is_none() {
+            steps
+                .iter()
+                .position(|step| step.output_dependence() == OutputDependence::Mixed)
+                .map(|start| (start, OnceCell::new()))
+        } else {
+            None
+        };
         Self {
             uses_variables: last_variable.is_some(),
             steps,
             cached_suffix,
-            fixed_prefix,
+            mixed_step,
         }
     }
 
@@ -84,7 +89,7 @@ impl<'a> Selector<'a> {
     fn output_dependence(&self) -> OutputDependence {
         if self.is_input_independent() {
             OutputDependence::Fixed
-        } else if self.fixed_prefix.is_some() {
+        } else if matches!(self.mixed_step, Some((0, _))) {
             OutputDependence::Mixed
         } else {
             OutputDependence::Varying
@@ -168,10 +173,10 @@ impl<'a> Predicate<'a> {
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
         self.cached(i, 0, || {
-            (
-                graph.test(&self.selector, Rc::new(Matches::from([i])), i, membership),
-                true,
-            )
+            let matched = graph.test(&self.selector, Rc::new(Matches::from([i])), &|output| {
+                Self::accepts(output, i, membership)
+            });
+            (matched, true)
         })
     }
 
@@ -230,38 +235,40 @@ impl Graph<'_> {
         &self,
         selector: &Selector<'_>,
         current: Rc<Matches>,
-        i: usize,
-        membership: bool,
+        accepts: &impl Fn(&Matches) -> bool,
     ) -> bool {
-        let accepts = |output: &Matches| Predicate::accepts(output, i, membership);
         if current.is_empty() {
             return false;
         }
-        // Terminal unions and recursion can stop as soon as a result matches.
-        // Keep cached suffixes on the set-producing path.
-        if selector.cached_suffix.is_none()
-            && let Some((last, prefix)) = selector.steps.split_last()
+        if selector.cached_suffix.is_some() {
+            return accepts(&self.select(selector, current));
+        }
+        if let Some((index, cache)) = &selector.mixed_step
+            && *index + 1 < selector.steps.len()
         {
-            match last {
-                Step::Union(args) => {
-                    let current = self.apply_steps(prefix, current);
-                    return !current.is_empty()
-                        && args
-                            .iter()
-                            .any(|arg| self.test(arg, Rc::clone(&current), i, membership));
-                }
-                Step::Recursive(arg, cache) => {
-                    let current = self.apply_steps(prefix, current);
-                    return accepts(&self.recursive(arg, cache, current, accepts));
-                }
-                _ => {}
+            let (prefix, tail) = selector.steps.split_at(*index);
+            let current = self.apply_steps(prefix, current);
+            return !current.is_empty()
+                && (accepts(&self.fixed_tail(tail, cache, &current))
+                    || accepts(&self.varying_tail(tail, current)));
+        }
+        match selector.steps.split_last() {
+            Some((Step::Union(args), prefix)) => {
+                let current = self.apply_steps(prefix, current);
+                args.iter()
+                    .any(|arg| self.test(arg, Rc::clone(&current), accepts))
             }
+            Some((Step::Recursive(arg, cache), prefix)) => {
+                let current = self.apply_steps(prefix, current);
+                if current.is_empty() || arg.cached_suffix.is_some() {
+                    return self.test(arg, current, accepts);
+                }
+                let baseline = self.recursive_baseline(arg, cache, &current);
+                accepts(&baseline)
+                    || accepts(&self.recursive_frontier(arg, current, &baseline, accepts))
+            }
+            _ => accepts(&self.select(selector, current)),
         }
-        if selector.fixed_prefix.is_some() {
-            return accepts(&self.fixed(selector, &current))
-                || accepts(&self.varying(selector, current));
-        }
-        accepts(&self.select(selector, current))
     }
 
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
@@ -278,17 +285,42 @@ impl Graph<'_> {
         }
     }
 
-    fn select(&self, selector: &Selector<'_>, current: Rc<Matches>) -> Rc<Matches> {
-        self.select_from(selector, 0, current)
+    fn recover_member_targets(&self, selector: &str, applications: &[(&str, &str)]) -> Matches {
+        let mut pending: Matches = applications
+            .iter()
+            .filter_map(|&(target, _)| self.ids.get(target).copied())
+            .filter(|&i| self.nodes[i].unresolved_member)
+            .collect();
+        let targets: Vec<_> = self.missing_member_targets().collect();
+        let kinds: BTreeSet<_> = crate::prelude::SHAPES
+            .iter()
+            .map(|shape| shape.kind)
+            .chain(["list", "map", "structure", "union", "enum", "intEnum"])
+            .filter(|kind| is_kind(kind, "dataType"))
+            .collect();
+        let mut graph = self.clone();
+        let mut rescued = Matches::new();
+        // Probe concrete data kinds for applications on the unresolved
+        // members themselves. Keep IDs and all existing graph facts intact.
+        for kind in kinds {
+            if pending.is_empty() {
+                break;
+            }
+            for &i in &targets {
+                graph.nodes[i].kind = kind;
+            }
+            let Ok(steps) = parser::parse(selector) else {
+                break;
+            };
+            let selected = graph.targets(&steps, applications);
+            rescued.extend(pending.intersection(&selected).copied());
+            pending.retain(|i| !rescued.contains(i));
+        }
+        rescued
     }
 
-    fn select_from(
-        &self,
-        selector: &Selector<'_>,
-        offset: usize,
-        current: Rc<Matches>,
-    ) -> Rc<Matches> {
-        let prefix = &selector.prefix()[offset..];
+    fn select(&self, selector: &Selector<'_>, current: Rc<Matches>) -> Rc<Matches> {
+        let prefix = selector.prefix();
         let current = if selector.uses_variables {
             Rc::new(variables::evaluate(self, prefix, &current))
         } else {
@@ -301,22 +333,31 @@ impl Graph<'_> {
             .unwrap_or(current)
     }
 
-    // A leading union or recursion can guarantee output even when it also
-    // depends on its input. Later steps distribute over those two parts.
     fn fixed(&self, selector: &Selector<'_>, current: &Rc<Matches>) -> Rc<Matches> {
         if selector.is_input_independent() {
             return self.select(selector, Rc::clone(current));
         }
-        let Some(cache) = &selector.fixed_prefix else {
-            return Rc::default();
-        };
+        match &selector.mixed_step {
+            Some((0, cache)) => self.fixed_tail(&selector.steps, cache, current),
+            _ => Rc::default(),
+        }
+    }
+
+    // Once reached, a mixed step yields a fixed part and a varying part.
+    // Later steps distribute over these parts.
+    fn fixed_tail(
+        &self,
+        tail: &[Step<'_>],
+        cache: &OnceCell<Rc<Matches>>,
+        current: &Rc<Matches>,
+    ) -> Rc<Matches> {
         Rc::clone(cache.get_or_init(|| {
-            let fixed = match &selector.steps[0] {
+            let fixed = match &tail[0] {
                 Step::Union(args) => union_outputs(args.iter().map(|arg| self.fixed(arg, current))),
                 Step::Recursive(arg, baseline) => self.recursive_baseline(arg, baseline, current),
                 _ => unreachable!("only a union or recursion has mixed output"),
             };
-            self.select_from(selector, 1, fixed)
+            self.apply_steps(&tail[1..], fixed)
         }))
     }
 
@@ -324,10 +365,14 @@ impl Graph<'_> {
         if selector.is_input_independent() {
             return Rc::default();
         }
-        if selector.fixed_prefix.is_none() {
-            return self.select(selector, current);
+        if matches!(selector.mixed_step, Some((0, _))) {
+            return self.varying_tail(&selector.steps, current);
         }
-        let varying = match &selector.steps[0] {
+        self.select(selector, current)
+    }
+
+    fn varying_tail(&self, tail: &[Step<'_>], current: Rc<Matches>) -> Rc<Matches> {
+        let varying = match &tail[0] {
             Step::Union(args) => union_outputs(
                 args.iter()
                     .map(|arg| self.varying(arg, Rc::clone(&current))),
@@ -338,7 +383,7 @@ impl Graph<'_> {
             }
             _ => unreachable!("only a union or recursion has mixed output"),
         };
-        self.select_from(selector, 1, varying)
+        self.apply_steps(&tail[1..], varying)
     }
 
     fn recursive_baseline(
@@ -352,9 +397,6 @@ impl Graph<'_> {
         }
         Rc::clone(cache.baseline.get_or_init(|| {
             let fixed = self.fixed(arg, current);
-            if arg.cached_suffix.is_some() {
-                return fixed;
-            }
             let reached = self.recursive_frontier(arg, Rc::clone(&fixed), &fixed, |_| false);
             union_outputs([fixed, Rc::new(reached)].into_iter())
         }))
@@ -365,20 +407,13 @@ impl Graph<'_> {
         arg: &Selector<'_>,
         cache: &RecursiveCache,
         current: Rc<Matches>,
-        stop: impl Fn(&Matches) -> bool,
     ) -> Rc<Matches> {
         if current.is_empty() || arg.cached_suffix.is_some() {
             // Further iterations could only yield the same set or nothing.
             return self.select(arg, current);
         }
         let baseline = self.recursive_baseline(arg, cache, &current);
-        if stop(&baseline) {
-            return baseline;
-        }
-        let reached = self.recursive_frontier(arg, current, &baseline, &stop);
-        if stop(&reached) {
-            return Rc::new(reached);
-        }
+        let reached = self.recursive_frontier(arg, current, &baseline, |_| false);
         union_outputs([baseline, Rc::new(reached)].into_iter())
     }
 
@@ -393,7 +428,7 @@ impl Graph<'_> {
         while !current.is_empty() {
             current = self.varying(arg, current);
             Rc::make_mut(&mut current).retain(|&i| !baseline.contains(&i) && visited.insert(i));
-            if arg.cached_suffix.is_some() || stop(&current) {
+            if stop(&current) {
                 break;
             }
         }
@@ -436,7 +471,7 @@ impl Graph<'_> {
                 Step::In(arg) => Rc::make_mut(&mut current).retain(|&i| arg.test(self, i, true)),
                 Step::Root(arg, _) => current = self.all(arg),
                 Step::Recursive(arg, cache) => {
-                    current = self.recursive(arg, cache, current, |_| false);
+                    current = self.recursive(arg, cache, current);
                 }
                 Step::TopDown(args) => {
                     let mut output = Matches::new();
@@ -692,25 +727,37 @@ impl Model {
             }
             let graph = graph.get_or_init(|| Graph::new(self));
             let matches = graph.targets(&steps, &applications);
+            let incomplete = || {
+                incomplete
+                    .get_or_init(|| graph.with_missing_edges(unavailable?))
+                    .as_ref()
+            };
             let recovered = OnceCell::new();
+            let recovered_members = OnceCell::new();
             for &(target, id) in &applications {
                 let Some(&index) = graph.ids.get(target) else {
                     continue;
                 };
-                if graph.nodes[index].unresolved_member {
-                    continue; // Unresolved target already diagnosed.
-                }
                 if !matches.contains(&index) {
                     // Only defer a failure if it matches when the missing
                     // relationships are present. Each graph needs its own caches.
                     let rescued = recovered.get_or_init(|| {
-                        let graph = incomplete
-                            .get_or_init(|| graph.with_missing_edges(unavailable?))
-                            .as_ref()?;
+                        let graph = incomplete()?;
                         let steps = parser::parse(selector).ok()?;
                         Some(graph.targets(&steps, &applications))
                     });
                     if rescued.as_ref().is_some_and(|set| set.contains(&index)) {
+                        continue;
+                    }
+                    if graph.nodes[index].unresolved_member
+                        && recovered_members
+                            .get_or_init(|| {
+                                incomplete()
+                                    .map(|g| g.recover_member_targets(selector, &applications))
+                            })
+                            .as_ref()
+                            .is_some_and(|set| set.contains(&index))
+                    {
                         continue;
                     }
                     report(
