@@ -1278,6 +1278,21 @@ fn reports_first_file_target_before_second_file_import() {
 }
 
 #[test]
+fn stops_at_first_target_before_lowering_later_tag_arrays() {
+    let first = format!("{HEADER}structure S {{ m: Missing }}");
+    let target = parse_document(&first).unwrap();
+    let tags = "\"tag\",".repeat(16_384);
+    let application = parse_document(&format!("{HEADER}apply S @tags([{tags}])")).unwrap();
+    let names: Vec<_> = (0..64).map(|index| format!("tags-{index}")).collect();
+    let files: Vec<_> = std::iter::once(("first", &target))
+        .chain(names.iter().map(|name| (name.as_str(), &application)))
+        .collect();
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, "first");
+    assert_eq!(&first[error.span], "Missing");
+}
+
+#[test]
 fn rejects_duplicate_decoded_argument() {
     let source = include_str!("../../fixtures/traits/duplicate.smithy");
     let error = parse_document(source).unwrap_err();

@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -441,8 +441,6 @@ fn collect_file_state<'d, E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<FileState<'d>>, E> {
     let mut file_state = Vec::with_capacity(files.len());
-    // A later `apply` can mark a trait used in an earlier file.
-    let mut trait_definitions = HashSet::new();
     for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
         let mut diagnostics = Vec::new();
@@ -452,39 +450,27 @@ fn collect_file_state<'d, E>(
             for diagnostic in diagnostics.drain(..) {
                 emit(diagnostic)?;
             }
+            effective.seed_io_markers(declarations);
         }
-        traits::discover_definitions(
+        let import_count = diagnostics.len();
+        // Later applications can affect relationships in earlier files.
+        let applications = effective.collect(
             file_index,
-            source,
-            document,
+            (source, document),
             Scope::File {
                 namespace,
                 imports: &imports,
             },
             declarations,
-            &mut trait_definitions,
+            traits::Phase::Relationships,
+            &mut diagnostics,
         );
+        effective.merge(applications, declarations, &mut diagnostics);
         file_state.push(FileState {
             imports,
-            import_count: diagnostics.len(),
+            import_count,
             diagnostics,
         });
-    }
-    effective.seed_io_markers(declarations);
-    for (file_index, (&(source, document), state)) in files.iter().zip(&mut file_state).enumerate()
-    {
-        let applications = effective.collect(
-            file_index,
-            (source, document),
-            Scope::File {
-                namespace: namespace(document),
-                imports: &state.imports,
-            },
-            declarations,
-            &trait_definitions,
-            &mut state.diagnostics,
-        );
-        effective.merge(applications, declarations, &mut state.diagnostics);
     }
     Ok(file_state)
 }
@@ -523,10 +509,23 @@ fn assemble_model<'d, E>(
         for diagnostic in syntax.drain(..import_count) {
             emit(diagnostic)?;
         }
+        let namespace = namespace(document);
+        let applications = effective.collect(
+            file_index,
+            (source, document),
+            Scope::File {
+                namespace,
+                imports: &imports,
+            },
+            &declarations,
+            traits::Phase::Remaining,
+            &mut syntax,
+        );
+        effective.merge(applications, &declarations, &mut syntax);
         let file = FileResolver {
             file_index,
             source,
-            namespace: namespace(document),
+            namespace,
             imports: &imports,
             declarations: &declarations,
             applications: &effective,
@@ -538,34 +537,21 @@ fn assemble_model<'d, E>(
             {
                 continue;
             }
-            file.check_import_collision(shape, &id, &mut syntax);
-            let fields = file.resolve_members(shape, &mut syntax);
-            let definition = match &shape.kind {
-                ShapeKind::Operation { properties, .. } => {
-                    ResolvedShape::Operation(operation::resolve(
-                        &id,
-                        properties,
-                        &file,
-                        &mut io_uses,
-                        &mut |id, shape, fields| {
-                            insert(
-                                id,
-                                file_index,
-                                source,
-                                shape,
-                                ResolvedShape::Structure(fields),
-                            );
-                        },
-                        &mut syntax,
-                    ))
-                }
-                ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
-                ShapeKind::Enum { kind, .. } => ResolvedShape::Enum(*kind, fields),
-                ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
-                ShapeKind::List { .. } => ResolvedShape::List(fields),
-                ShapeKind::Map { .. } => ResolvedShape::Map(fields),
-                ShapeKind::Union { .. } => ResolvedShape::Union(fields),
-            };
+            let definition = file.resolve_shape(
+                &id,
+                shape,
+                &mut io_uses,
+                &mut |id, shape, fields| {
+                    insert(
+                        id,
+                        file_index,
+                        source,
+                        shape,
+                        ResolvedShape::Structure(fields),
+                    );
+                },
+                &mut syntax,
+            );
             insert(id, file_index, source, shape, definition);
         }
         syntax.extend(
@@ -627,6 +613,29 @@ impl FileResolver<'_, '_> {
                 primary: SourceRange::new(self.source, &shape.name.span),
                 related: Some(SourceRange::new(self.source, &import.target.span)),
             });
+        }
+    }
+
+    fn resolve_shape<'d>(
+        &self,
+        id: &str,
+        shape: &'d Shape,
+        io_uses: &mut operation::IoUses,
+        insert_inline: &mut impl FnMut(String, &'d Shape, Vec<ResolvedMember>),
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> ResolvedShape {
+        self.check_import_collision(shape, id, diagnostics);
+        let fields = self.resolve_members(shape, diagnostics);
+        match &shape.kind {
+            ShapeKind::Operation { properties, .. } => ResolvedShape::Operation(
+                operation::resolve(id, properties, self, io_uses, insert_inline, diagnostics),
+            ),
+            ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
+            ShapeKind::Enum { kind, .. } => ResolvedShape::Enum(*kind, fields),
+            ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
+            ShapeKind::List { .. } => ResolvedShape::List(fields),
+            ShapeKind::Map { .. } => ResolvedShape::Map(fields),
+            ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         }
     }
 

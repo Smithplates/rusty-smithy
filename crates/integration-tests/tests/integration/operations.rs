@@ -196,6 +196,62 @@ fn import_warning_preserves_cross_file_operation_error(first_file: bool) {
     );
 }
 
+#[test]
+fn relationship_conflict_preserves_file_and_syntax_diagnostic_order() {
+    let api = parse_document(&format!(
+        "{HEADER}operation O {{ input := {{ m: Missing }} }}"
+    ))
+    .unwrap();
+    let later_source =
+        format!("{HEADER}use absent#Missing\napply OInput @Unknown\napply OInput @input(\"bad\")");
+    let later = parse_document(&later_source).unwrap();
+    let files = [("api", &api), ("later", &later)];
+    let report = assemble_with_diagnostics(&files);
+    let [target, import, annotation, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        target.kind,
+        DiagnosticKind::UnknownTarget("ns#Missing".into())
+    );
+    assert_eq!(
+        import.kind,
+        DiagnosticKind::UnknownImport("absent#Missing".into())
+    );
+    assert_eq!(
+        annotation.kind,
+        DiagnosticKind::UnknownTrait("ns#Unknown".into())
+    );
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: "ns#OInput".into(),
+            trait_id: "smithy.api#input".into(),
+        }
+    );
+    assert_eq!(
+        &later_source[conflict.primary.span.clone()],
+        "@input(\"bad\")"
+    );
+    assert_eq!(conflict.related.as_ref().unwrap().source, "api");
+    assert_eq!(assemble(&files).unwrap_err(), target.clone().into());
+}
+
+#[test]
+fn later_trait_definition_keeps_shadowed_relationship_spelling_ordinary() {
+    let api = parse_document(&format!(
+        "{HEADER}operation O {{ input: T }}\n@input(\"note\") structure T {{}}"
+    ))
+    .unwrap();
+    let traits = parse_document(&format!("{HEADER}string input\napply input @trait")).unwrap();
+    let model = assemble(&[("api", &api), ("traits", &traits)]).unwrap();
+    assert_eq!(
+        model.traits["ns#T"],
+        [("ns#input".into(), MetadataValue::String("note".into()))].into()
+    );
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+}
+
 #[test_case("@mixin ", "input := {}", "", "", "input", "input", "OInput"; "inline input")]
 #[test_case("", "output: Reply", "structure Reply {}", "apply O @mixin", "output", "Reply", "Reply"; "named output with cross-file apply")]
 #[test_case("@mixin ", "input: Unit", "structure Unit {}", "", "input", "Unit", "Unit"; "local Unit is not prelude Unit")]
