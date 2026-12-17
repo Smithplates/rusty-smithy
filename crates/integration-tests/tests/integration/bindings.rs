@@ -8,19 +8,35 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace ns\n";
 
-#[test_case(false; "provider first")]
-#[test_case(true; "consumer first")]
-fn changing_resource_only_provider_closes_marker_cycle(reverse: bool) {
+#[test_case(false, None; "provider first")]
+#[test_case(true, None; "consumer first")]
+#[test_case(false, Some("@private"); "inaccessible target provider first")]
+#[test_case(true, Some("@private"); "inaccessible target consumer first")]
+#[test_case(false, Some(""); "intermittently visible target provider first")]
+#[test_case(true, Some(""); "intermittently visible target consumer first")]
+fn changing_resource_only_provider_closes_marker_cycle(reverse: bool, marker: Option<&str>) {
     let providers = parse_document(
         "namespace ns\n@mixin @input structure Mark {id: String}\n\
          @mixin structure Fields {id: Integer}\nresource R {properties: {id: Z}}\n\
          @mixin structure Provider for R {$id}\n@mixin structure Bridge with [Fields Provider] {$id}",
     ).unwrap();
-    let consumers = parse_document(
-        "namespace ns\nstructure Z with [Mark Bridge] {$id}\nstructure A with [Mark Bridge] {$id}",
-    )
+    let extra = if marker.is_some() { "data#Q" } else { "" };
+    let source = format!("namespace ns\nstructure Z with [Mark Bridge {extra}] {{$id}}");
+    let consumers = parse_document(&source).unwrap();
+    let data = if let Some(marker) = marker {
+        parse_document(&format!(
+            "namespace data\n{marker} structure A with [ns#Mark ns#Bridge] {{$id}}\n\
+             resource Back {{properties: {{id: A}}}}\n@mixin structure Q for Back {{$id}}"
+        ))
+    } else {
+        parse_document("namespace ns\nstructure A with [Mark Bridge] {$id}")
+    }
     .unwrap();
-    let mut files = [("providers", &providers), ("consumers", &consumers)];
+    let mut files = [
+        ("providers", &providers),
+        ("consumers", &consumers),
+        ("data", &data),
+    ];
     if reverse {
         files.reverse();
     }
@@ -33,7 +49,19 @@ fn changing_resource_only_provider_closes_marker_cycle(reverse: bool) {
             _ => None,
         })
         .collect();
-    assert_eq!(roots, ["ns#Z"]);
+    assert_eq!(
+        roots,
+        [if marker == Some("") { "data#A" } else { "ns#Z" }],
+        "{report:?}"
+    );
+    let private = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == Kind::PrivateTarget("data#A".into()));
+    assert_eq!(
+        private.map(|d| (d.primary.source.as_str(), &source[d.primary.span.clone()])),
+        (marker == Some("@private")).then_some(("consumers", "$id"))
+    );
 }
 
 #[test_case(false, true; "private identifier first")]
@@ -78,26 +106,49 @@ fn competing_resource_targets(reverse: bool, private: bool) {
     );
 }
 
-#[test_case(false; "unresolved marker first")]
-#[test_case(true; "unresolved marker last")]
-fn unresolved_marker_defers_elision(reverse: bool) {
-    let base =
-        parse_document("namespace ns\n@mixin(localTraits: [Unknown]) structure M {id: String}")
-            .unwrap();
-    let api = parse_document("namespace ns\nstructure S with [M] {$id}").unwrap();
+#[test_case(false, "", "ns"; "unresolved marker first")]
+#[test_case(true, "", "ns"; "unresolved marker last")]
+#[test_case(false, "@private", "ns"; "private parent first")]
+#[test_case(true, "@private", "ns"; "private parent last")]
+#[test_case(false, "@private", "data"; "local private parent first")]
+#[test_case(true, "@private", "data"; "local private parent last")]
+fn unresolved_marker_defers_elision(reverse: bool, marker: &str, namespace: &str) {
+    let base = parse_document(&format!(
+        "namespace data\n{marker} @mixin(localTraits: [Unknown]) structure M {{id: String}}"
+    ))
+    .unwrap();
+    let source = format!("namespace {namespace}\nstructure S with [data#M] {{$id}}");
+    let api = parse_document(&source).unwrap();
     let mut files = [("base", &base), ("api", &api)];
     if reverse {
         files.reverse();
     }
     let report = assemble_with_diagnostics(&files);
+    let blocked = !marker.is_empty() && namespace != "data";
     assert!(
         report
             .diagnostics
             .iter()
-            .map(|d| &d.kind)
-            .eq([&Kind::UnknownTraitValueTarget("ns#Unknown".into())]),
+            .any(|d| d.kind == Kind::UnknownTraitValueTarget("data#Unknown".into()))
+    );
+    let token = |kind| {
+        report
+            .diagnostics
+            .iter()
+            .find(|d| d.kind == kind)
+            .map(|d| &source[d.primary.span.clone()])
+    };
+    assert_eq!(
+        token(Kind::PrivateMixin("data#M".into())),
+        blocked.then_some("data#M"),
         "{report:?}"
     );
+    assert_eq!(
+        token(Kind::MissingElision("id".into())),
+        blocked.then_some("$id"),
+        "{report:?}"
+    );
+    assert_eq!(report.diagnostics.len(), if blocked { 3 } else { 1 });
 }
 
 #[test_case("structure S ", ""; "named structure")]
@@ -242,6 +293,7 @@ fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
 }
 
 #[test_case("structure M {}", &Kind::NotAMixin("ns#M".into()); "not a mixin")]
+#[test_case("@mixin structure M with [String] {}", &Kind::UnknownTarget("smithy.api#String".into()); "known prelude ancestor cannot supply an elision")]
 #[test_case("@mixin list M {member: String}", &Kind::MixinKind("ns#M".into()); "wrong kind")]
 fn invalid_mixin_keeps_its_diagnostic(parent: &str, kind: &Kind) {
     let doc = parse_document(&format!("{HEADER}{parent}\nstructure S with [M] {{$id}}")).unwrap();

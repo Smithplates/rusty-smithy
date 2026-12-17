@@ -16,7 +16,7 @@ service Catalog {
 @readonly
 operation Search {
     input := for Query {
-        2. filters: {String: [Label]} = {}
+        2. searchFilters: {String: [Label]} = {}
         1. $query
     }
     output := {

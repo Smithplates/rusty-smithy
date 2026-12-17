@@ -474,8 +474,7 @@ impl Model {
         let mut ordered = Vec::new();
         for (target, traits) in &sources.origins {
             for (id, origin) in traits {
-                // Resolution and mixin expansion report their own findings.
-                if !origin.is_inherited
+                if origin.check_retained_value
                     && self.is_applicable_trait(id)
                     && let Some(value) = self.schema_traits(target).get(id)
                 {
