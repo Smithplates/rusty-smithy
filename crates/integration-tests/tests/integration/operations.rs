@@ -173,7 +173,7 @@ fn generated_case_collision(explicit_first: bool) {
         files.swap(0, 1);
     }
     let [
-        (first, first_source, first_token, _),
+        (first, first_source, first_token, previous),
         (second, second_source, second_token, id),
     ] = files;
     let report = assemble_with_diagnostics(&[first, second]);
@@ -181,7 +181,10 @@ fn generated_case_collision(explicit_first: bool) {
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
-    assert_eq!(finding.kind, DiagnosticKind::DuplicateShape(id.into()));
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::ShapeCaseCollision(id.into(), previous.into())
+    );
     assert_eq!(finding.primary.source, second.0);
     assert_eq!(&second_source[finding.primary.span.clone()], second_token);
     let related = finding.related.as_ref().unwrap();
@@ -202,7 +205,7 @@ fn json_rejects_case_collision_with_operation_io() {
     assert!(
         from_json_ast(&conflicting)
             .unwrap_err()
-            .contains("duplicate shape ID")
+            .contains("case-insensitive shape ID collision")
     );
     assert!(
         model
@@ -213,9 +216,13 @@ fn json_rejects_case_collision_with_operation_io() {
     assert!(
         to_json_ast(&model)
             .unwrap_err()
-            .contains("duplicate shape ID")
+            .contains("case-insensitive shape ID collision")
     );
-    assert!(to_idl(&model).unwrap_err().contains("duplicate shape ID"));
+    assert!(
+        to_idl(&model)
+            .unwrap_err()
+            .contains("case-insensitive shape ID collision")
+    );
 }
 
 #[test_case("smithy.api", true; "own namespace")]

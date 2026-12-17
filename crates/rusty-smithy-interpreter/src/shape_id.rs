@@ -1,8 +1,27 @@
 //! Resolve a parsed spelling before checking eligibility in its use site.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use crate::{Declarations, ImportBinding, prelude};
+
+// Keep this index separate from exact resolution. Callers check exact duplicates.
+pub(super) fn root_case_collision(id: &str, ids: &mut HashMap<String, String>) -> Option<String> {
+    let folded = id.to_ascii_lowercase();
+    if let Some(shape) = folded
+        .strip_prefix("smithy.api#")
+        .and_then(prelude::by_name_ignoring_case)
+    {
+        let builtin = format!("smithy.api#{}", shape.name);
+        return (builtin != id).then_some(builtin);
+    }
+    match ids.entry(folded) {
+        Entry::Occupied(entry) => Some(entry.get().clone()),
+        Entry::Vacant(entry) => {
+            let _ = entry.insert(id.to_owned());
+            None
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {

@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -17,7 +17,7 @@ mod operation;
 pub mod prelude;
 mod shape_id;
 mod traits;
-use shape_id::{Scope, ShapeId};
+use shape_id::{Scope, ShapeId, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use enums::{ENUM_VALUE, EnumValues, UNIT};
@@ -317,40 +317,36 @@ fn index_declarations<'a, E>(
     files: &[(&'a str, &'a Document)],
     emit: &mut Emit<'_, E>,
 ) -> Result<Declarations<'a>, E> {
-    let mut declarations = BTreeMap::new();
-    let mut folded = BTreeMap::new();
+    let mut declarations = Declarations::new();
+    let mut folded_ids = HashMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
-            let (id, related) = match declarations.entry(id) {
+            let (kind, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                    match folded.entry(entry.key().to_ascii_lowercase()) {
-                        Entry::Vacant(first) => {
-                            let _ = first.insert((source, &shape.name.span));
-                            let _ = entry.insert((source, shape));
-                            continue;
-                        }
-                        Entry::Occupied(first) => {
-                            let &(file, span) = first.get();
-                            let id = entry.key().clone();
-                            // Keep exact spellings available for subsequent diagnostics.
-                            let _ = entry.insert((source, shape));
-                            (id, Some(SourceRange::new(file, span)))
-                        }
-                    }
+                    let collision = root_case_collision(entry.key(), &mut folded_ids)
+                        .map(|previous| (entry.key().clone(), previous));
+                    let _ = entry.insert((source, shape));
+                    let Some((id, previous)) = collision else {
+                        continue;
+                    };
+                    let related = declarations
+                        .get(&previous)
+                        .map(|&(first, original)| SourceRange::new(first, &original.name.span));
+                    (DiagnosticKind::ShapeCaseCollision(id, previous), related)
                 }
                 Entry::Occupied(entry) => {
                     let &(first, original) = entry.get();
                     (
-                        entry.key().clone(),
+                        DiagnosticKind::DuplicateShape(entry.key().clone()),
                         Some(SourceRange::new(first, &original.name.span)),
                     )
                 }
-                Entry::Vacant(entry) => (entry.into_key(), None),
+                Entry::Vacant(entry) => (DiagnosticKind::DuplicateShape(entry.into_key()), None),
             };
             emit(Diagnostic {
-                kind: DiagnosticKind::DuplicateShape(id),
+                kind,
                 primary: SourceRange::new(source, &shape.name.span),
                 related,
             })?;
