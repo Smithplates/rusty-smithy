@@ -256,7 +256,7 @@ pub(super) struct Expansion<'a> {
     pub(super) incomplete: HashSet<String>,
     pub(super) diagnostics: Vec<Diagnostic>,
     origins: MemberOrigins<'a>,
-    pub(super) conflicts: HashSet<(&'a str, usize)>,
+    pub(super) conflicts: HashSet<(&'a str, &'a str)>,
 }
 
 type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
@@ -321,6 +321,18 @@ impl<'a> Expansion<'a> {
     }
 }
 
+fn elision_spans(shape: &rusty_smithy_ast::Shape) -> HashMap<&str, &Range<usize>> {
+    shape
+        .kind
+        .members()
+        .iter()
+        .filter_map(|member| match &member.target {
+            Target::Elided(span) => Some((member.name.value.as_str(), span)),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) fn expand<'a>(
     model: &mut Model,
     ordered: &[&'a str],
@@ -348,19 +360,7 @@ pub(super) fn expand<'a>(
     for &id in ordered {
         let edges = &parents[id];
         let declaration = &declarations[id];
-        let elisions: HashMap<_, _> = declaration
-            .shape
-            .kind
-            .members()
-            .iter()
-            .filter_map(|member| {
-                if let Target::Elided(span) = &member.target {
-                    Some((member.name.value.as_str(), span))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let elisions = elision_spans(declaration.shape);
         let start = diagnostics.len();
         let Ok(inheritance) = model.inherit(
             id,
@@ -387,7 +387,6 @@ pub(super) fn expand<'a>(
                         let _ = rejected.insert(member.clone());
                     }
                     Kind::ConflictingElision { member, .. } => {
-                        let _ = conflicts.insert((id, parent.position));
                         let _ = rejected.insert(format!("{id}${member}"));
                         span = elisions[member.as_str()];
                     }
@@ -412,9 +411,16 @@ pub(super) fn expand<'a>(
         let mut inherited_origins = HashMap::new();
         for &parent in &inheritance.parents {
             for field in model.shapes[parent].members() {
-                if inheritance.accepts_member(parent, field)
-                    && let Some((name, origin)) =
-                        member_origin(parent, &field.name, declarations, &origins, rejected)
+                if !inheritance.supplies_target(parent, field) {
+                    continue;
+                }
+                // Every provider participates, including those that agreed before the conflict.
+                if inheritance.ambiguous.contains(&field.name) {
+                    if elisions.contains_key(field.name.as_str()) {
+                        let _ = conflicts.insert((id, parent));
+                    }
+                } else if let Some((name, origin)) =
+                    member_origin(parent, &field.name, declarations, &origins, rejected)
                 {
                     let _ = inherited_origins.insert(name, origin);
                 }
@@ -689,7 +695,6 @@ impl Model {
         id: &str,
         first: &mut ResolvedMember,
         next: &ResolvedMember,
-        is_private: impl Fn(&str, &str) -> bool,
         is_elided: impl Fn(&str) -> bool,
     ) -> Result<bool, Kind> {
         // Rejected spellings provide no target, but still reserve member order.
@@ -697,7 +702,6 @@ impl Model {
             return Ok(false);
         }
         if first.target.is_empty() {
-            Self::check_inherited_target(id, next, is_private)?;
             first.target.clone_from(&next.target);
             return Ok(true);
         }
@@ -790,9 +794,7 @@ impl Model {
         let is_private = |target: &str, namespace: &str| {
             self.is_target_private_from(target, namespace) || is_directly_private(target, namespace)
         };
-        let merge = |slot: &mut ResolvedMember, field: &ResolvedMember| {
-            Self::merge_member_target(id, slot, field, is_private, &is_elided)
-        };
+        let mut private_elisions = HashSet::new();
         for (position, edge) in parents.iter().enumerate() {
             if edge.cyclic {
                 continue;
@@ -820,9 +822,6 @@ impl Model {
                 service.overlay(base);
             }
             for field in base.members() {
-                if inheritance.ambiguous.contains(&field.name) {
-                    continue;
-                }
                 let (slot, origin) = slots.entry(&field.name).or_insert_with(|| {
                     let slot = fields.len();
                     fields.push(ResolvedMember {
@@ -831,22 +830,29 @@ impl Model {
                     });
                     (slot, position)
                 });
-                match merge(&mut fields[*slot], field) {
+                if !field.target.is_empty()
+                    && let Err(kind) = Self::check_inherited_target(id, field, is_private)
+                {
+                    let _ = inheritance
+                        .inaccessible
+                        .insert(format!("{parent}${}", field.name));
+                    if !is_elided(&field.name)
+                        || private_elisions.insert((&field.name, &field.target))
+                    {
+                        report(position, kind)?;
+                    }
+                    continue;
+                }
+                if inheritance.ambiguous.contains(&field.name) {
+                    continue;
+                }
+                match Self::merge_member_target(id, &mut fields[*slot], field, &is_elided) {
                     Ok(true) => *origin = position,
                     Ok(false) => {}
                     Err(kind) => {
-                        if matches!(
-                            kind,
-                            Kind::MixinConflict(_) | Kind::ConflictingElision { .. }
-                        ) {
-                            // No parent wins a target conflict. Keep the slot, not the edge.
-                            fields[*slot].target.clear();
-                            let _ = inheritance.ambiguous.insert(field.name.clone());
-                        } else {
-                            let _ = inheritance
-                                .inaccessible
-                                .insert(format!("{parent}${}", field.name));
-                        }
+                        // No parent wins a target conflict. Keep the slot, not the edge.
+                        fields[*slot].target.clear();
+                        let _ = inheritance.ambiguous.insert(field.name.clone());
                         report(position, kind)?;
                     }
                 }
@@ -855,7 +861,8 @@ impl Model {
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
                 if !inheritance.ambiguous.contains(&field.name)
-                    && let Err(kind) = merge(&mut fields[slot], field)
+                    && let Err(kind) =
+                        Self::merge_member_target(id, &mut fields[slot], field, &is_elided)
                 {
                     // A rejected override leaves the inherited target intact.
                     if matches!(kind, Kind::ConflictingElision { .. }) {
@@ -884,7 +891,9 @@ impl Model {
         for parent in &inheritance.parents {
             let base = &self.shapes[*parent];
             for field in base.members() {
-                if !inheritance.accepts_member(parent, field) {
+                if inheritance.ambiguous.contains(&field.name)
+                    || !inheritance.supplies_target(parent, field)
+                {
                     continue;
                 }
                 let parent_member = format!("{parent}${}", field.name);
@@ -973,9 +982,8 @@ impl InheritedApplications {
 }
 
 impl Inheritance<'_> {
-    fn accepts_member(&self, parent: &str, field: &ResolvedMember) -> bool {
+    fn supplies_target(&self, parent: &str, field: &ResolvedMember) -> bool {
         !field.target.is_empty()
-            && !self.ambiguous.contains(&field.name)
             && !self
                 .inaccessible
                 .contains(&format!("{parent}${}", field.name))
