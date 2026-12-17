@@ -40,6 +40,17 @@ not the absence of `@error`. The equivalent `:not(-[trait]-> [id=smithy.api#erro
 uses the same rule. Recovery considers other known trait definitions only
 as possible destinations, not as actual edges or ordinary neighbors.
 
+Java `4a9450b` accepts `enum:test(> member [trait|enumValue=A])` when
+an inferred `A` follows an explicit `A = "Z"` from an earlier mixin.
+Reversing the parents gives `TraitTarget`. Rust treats the inferred export
+as settled even when the earlier parent is missing.
+
+With `@required x: String` inherited by an input structure, Java accepts
+negating `required` on the structure by name, key or either edge direction.
+Negating it on the member gives `TraitTarget`. Missing parents give Java
+model errors. Rust checks optional applications against selector kinds
+and member containers, leaving attribute-dependent matches open.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`
@@ -190,6 +201,14 @@ in `:not(:not(...))` or `:topdown(...)` alongside a server traversal, and
 both alternatives wrapped in `:test(:root(...))`. Rust preserves the
 endpoint condition through these predicates and shares root existence
 results across inputs.
+Java `4a9450b` accepts both resolved values when the client arm negates
+`< operation :recursive(-[error]-> [trait|error=server]) structure`.
+It also accepts both values with an `operation` filter before the first
+projected root. For `:not(< operation :recursive(:test(-[error]->
+[trait|documentation][trait|error=client])) operation)` on the error,
+Java rejects a documented client but accepts an undocumented client and
+both servers. Replacing `:test` with `:topdown` gives the same results.
+Rust retains the documented-client possibility through recursion.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing

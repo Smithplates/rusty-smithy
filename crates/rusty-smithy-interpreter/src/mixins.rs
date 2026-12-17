@@ -329,7 +329,7 @@ pub(super) struct Inheritance<'a> {
 }
 
 pub(super) struct Expansion<'a> {
-    pub(super) local_mixins: LocalMixins,
+    pub(super) local_mixins: LocalMixins<'a>,
     pub(super) private_bindings: PrivateBindings,
     pub(super) members: Vec<(&'a str, Inheritance<'a>)>,
     pub(super) incomplete: HashSet<String>,
@@ -344,7 +344,8 @@ pub(super) type Failures = HashSet<(String, Vec<String>, Kind, Option<String>)>;
 type PrivateBindings = HashMap<usize, HashMap<SourceRange, HashSet<String>>>;
 
 type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
-type MemberOrigins<'a> = HashMap<&'a str, HashMap<&'a str, MemberOrigin<'a>>>;
+pub(super) type MemberSites<'a> = HashMap<&'a str, MemberOrigin<'a>>;
+type MemberOrigins<'a> = HashMap<&'a str, MemberSites<'a>>;
 
 fn member_origin<'a>(
     id: &str,
@@ -465,7 +466,7 @@ pub(super) fn expand<'a>(
     model: &mut Model,
     ordered: &[&'a str],
     parents: &Parents<'a>,
-    (exclusions, syntax, local_mixins): (&Exclusions, &[Vec<Diagnostic>], LocalMixins),
+    (exclusions, syntax, local_mixins): (&Exclusions, &[Vec<Diagnostic>], LocalMixins<'a>),
     declarations: &Declarations<'a>,
     relationships: &Relationships<'_>,
     (rejected, rejections, comparing): (
@@ -546,10 +547,13 @@ pub(super) fn expand<'a>(
         {
             let _ = incomplete.remove(id);
         }
-        let inherited_origins =
-            inheritance.member_origins(model, declarations, &origins, rejected, |id| {
-                local_mixins.definition(id, declaration.file_index)
-            });
+        let inherited_origins = inheritance.member_origins(
+            model,
+            declarations,
+            &origins,
+            rejected,
+            (&local_mixins, declaration.file_index),
+        );
         if !inherited_origins.is_empty() {
             drop(origins.insert(id, inherited_origins));
         }
@@ -574,7 +578,7 @@ pub(super) struct Composition<'a, 'd> {
     pub exclusions: &'a Exclusions,
     pub rejections: &'a HashMap<String, Rejections>,
     pub private_bindings: &'a PrivateBindings,
-    pub local_mixins: &'a LocalMixins,
+    pub local_mixins: &'a LocalMixins<'d>,
 }
 impl Composition<'_, '_> {
     pub(super) fn compose<'a>(
@@ -641,6 +645,16 @@ impl Composition<'_, '_> {
                     }
                     return Ok(());
                 }
+                match &kind {
+                    Kind::MixinConflict(member) => {
+                        let _ = rejected.insert(member.clone());
+                    }
+                    Kind::ConflictingElision { member, .. } => {
+                        let _ = rejected.insert(format!("{id}${member}"));
+                        span = elisions[member.as_str()];
+                    }
+                    _ => {}
+                }
                 if !declarations[id].repeats.is_empty() {
                     let key = (
                         id.to_owned(),
@@ -652,22 +666,15 @@ impl Composition<'_, '_> {
                         return Ok(());
                     }
                 }
-                match &kind {
-                    Kind::MixinConflict(member) => {
-                        let _ = rejected.insert(member.clone());
-                    }
-                    Kind::ConflictingElision { member, .. } => {
-                        let _ = rejected.insert(format!("{id}${member}"));
-                        span = elisions[member.as_str()];
-                    }
-                    _ => {}
-                }
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, span),
-                    related: declarations
-                        .get(parent.id)
-                        .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
+                    related: declarations.get(parent.id).map(|d| {
+                        let local = local_mixins
+                            .definition(parent.id, file)
+                            .map(|_| (file, source));
+                        d.name_range_from(local)
+                    }),
                 });
                 Ok::<_, std::convert::Infallible>(())
             },
@@ -716,19 +723,37 @@ impl Inheritance<'_> {
             && edges.iter().all(|parent| !incomplete(parent.id))
     }
 
-    pub(super) fn member_origins<'d, 'm>(
+    pub(super) fn member_origins<'d>(
         &self,
-        model: &'m Model,
+        model: &Model,
         declarations: &Declarations<'d>,
         origins: &MemberOrigins<'d>,
         rejected: &HashSet<String>,
+        (local, file): (&LocalMixins<'d>, usize),
+    ) -> MemberSites<'d> {
+        self.collect_member_origins(
+            model,
+            |id| local.definition(id, file),
+            |id, name| match local.provider(id, file) {
+                Some(provider) => provider
+                    .origins
+                    .get_key_value(name)
+                    .map(|(&name, &site)| (name, site)),
+                None => member_origin(id, name, declarations, origins, rejected),
+            },
+        )
+    }
+
+    fn collect_member_origins<'d, 'm>(
+        &self,
+        model: &'m Model,
         local_parent: impl Fn(&str) -> Option<&'m ResolvedShape>,
-    ) -> HashMap<&'d str, MemberOrigin<'d>> {
+        origin: impl Fn(&str, &str) -> Option<(&'d str, MemberOrigin<'d>)>,
+    ) -> MemberSites<'d> {
         let mut inherited_origins = HashMap::new();
         for (parent, field) in self.supplied_targets(model, local_parent) {
             if !self.ambiguous.contains(&field.name)
-                && let Some((name, origin)) =
-                    member_origin(parent, &field.name, declarations, origins, rejected)
+                && let Some((name, origin)) = origin(parent, &field.name)
             {
                 let _ = inherited_origins.insert(name, origin);
             }
@@ -955,7 +980,13 @@ pub(super) fn inherit_shape_traits<'a>(
                 let exports = |id: &str| include(id) && exported(id);
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
                 provisional.inherit(parent, sources, exports, |id| values.contains_key(id));
-                provisional.inherit_exports(parent, values, sources, local, exported);
+                provisional.inherit_exports(
+                    parent,
+                    values.keys().map(String::as_str),
+                    sources,
+                    local,
+                    exported,
+                );
                 for name in operation::ELISION_MARKERS {
                     if exports(name) && values.contains_key(name) {
                         let _ = providers.insert(name, parent);
@@ -1739,9 +1770,12 @@ impl<'a> Inheritance<'a> {
                         // String enum members supply a value even before inference.
                         |id| (id == ENUM_VALUE && is_string_enum) || values.contains_key(id),
                     );
-                    provisional.inherit_exports(&parent_member, values, sources, &excluded, |id| {
-                        id != IDX
-                    });
+                    let keys = values
+                        .keys()
+                        .map(String::as_str)
+                        .chain(is_string_enum.then_some(ENUM_VALUE));
+                    provisional
+                        .inherit_exports(&parent_member, keys, sources, &excluded, |id| id != IDX);
                 } else if sources.uncertain_member_suppliers.contains(*parent) {
                     provisional.missing_parent(|_| true);
                 }
@@ -1769,10 +1803,10 @@ impl ProvisionalTraits {
 
     // A later open parent can replace any earlier value except a settled
     // absence or a non-exported trait. Known exports settle their own keys.
-    fn inherit_exports(
+    fn inherit_exports<'a>(
         &mut self,
         parent: &str,
-        values: &Traits,
+        keys: impl Iterator<Item = &'a str>,
         sources: &ValidationSources,
         local: &HashSet<String>,
         exported: impl Fn(&str) -> bool,
@@ -1787,12 +1821,10 @@ impl ProvisionalTraits {
         }
         if let Some(settled) = &mut self.settled {
             settled.extend(
-                values
-                    .keys()
-                    .filter(|id| {
-                        exported(id) && parent_settled.is_none_or(|known| known.contains(*id))
-                    })
-                    .cloned(),
+                keys.filter(|id| {
+                    exported(id) && parent_settled.is_none_or(|known| known.contains(*id))
+                })
+                .map(str::to_owned),
             );
         }
     }

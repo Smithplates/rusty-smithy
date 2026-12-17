@@ -371,6 +371,26 @@ enum Step<'a> {
 }
 
 impl Step<'_> {
+    fn kind_filter(&self, kind: &str) -> Option<bool> {
+        match self {
+            Self::Type(name) => Some(is_kind(kind, name)),
+            Self::Test(arg) | Self::In(arg) => arg.steps.kind_test(kind),
+            Self::Not(arg) => arg.steps.kind_test(kind).map(|matched| !matched),
+            Self::Union(arms) => {
+                let mut result = Some(false);
+                for arm in arms {
+                    match arm.kind_test(kind) {
+                        Some(true) => return Some(true),
+                        None => result = None,
+                        Some(false) => {}
+                    }
+                }
+                result
+            }
+            _ => None,
+        }
+    }
+
     fn is_filter(&self) -> bool {
         matches!(
             self,
@@ -412,6 +432,52 @@ impl ErrorFlow {
 }
 
 impl Selector<'_> {
+    // Inspect only syntax, never applications: a selector can read its own
+    // trait. Filters constrain the same vertex, traversal changes it.
+    fn permits_output(&self, kind: &str, owner: Option<&str>) -> bool {
+        let mut kind = kind;
+        for step in self.steps.iter().rev() {
+            match step {
+                Step::Union(arms) => return arms.iter().any(|arm| arm.permits_output(kind, owner)),
+                Step::Root(_, arg, _) => return arg.permits_output(kind, owner),
+                Step::Neighbor(false, labels) if kind == "member" => {
+                    let Some(parent) = owner else { return true };
+                    if !labels.is_empty() && !labels.contains(&"member") {
+                        return false;
+                    }
+                    kind = parent;
+                }
+                Step::TopDown(_) => return is_kind(kind, "serviceType"),
+                step if step.is_filter() => {
+                    if step.kind_filter(kind) == Some(false) {
+                        return false;
+                    }
+                }
+                _ => break,
+            }
+        }
+        true
+    }
+
+    // A predicate tests its input, not the kind reached after a traversal.
+    fn kind_test(&self, kind: &str) -> Option<bool> {
+        if let [step] = self.steps.as_slice() {
+            return step.kind_filter(kind);
+        }
+        let mut result = Some(true);
+        for step in &self.steps {
+            if !step.is_filter() {
+                return None;
+            }
+            match step.kind_filter(kind) {
+                Some(false) => return Some(false),
+                None => result = None,
+                Some(true) => {}
+            }
+        }
+        result
+    }
+
     fn any_step(&self, test: fn(&Step<'_>) -> bool) -> bool {
         self.steps.iter().any(|step| {
             test(step)
@@ -433,15 +499,28 @@ impl Selector<'_> {
         })
     }
 
-    // An initial root ignores its input. Existence tests and unions of
-    // such answers also have one projection shared by every starting shape.
-    fn fixed_presence(&self) -> bool {
-        match self.steps.as_slice() {
-            [Step::Root(..), ..] => true,
-            [Step::Test(arg) | Step::Not(arg)] => arg.steps.fixed_presence(),
-            [Step::Union(args)] => args.iter().all(Self::fixed_presence),
-            _ => false,
+    // Local gates retain the input vertex. Once their outcomes agree,
+    // roots and their projected predicates have the same existence answer.
+    // A traversal or membership check still needs the actual input.
+    fn presence_gates(&self, graph: &Graph<'_>, i: usize, gates: &mut Vec<Option<bool>>) -> bool {
+        for (index, step) in self.steps.iter().enumerate() {
+            match step {
+                Step::Root(..) => return true,
+                Step::Type(_) | Step::Attribute(_) => {
+                    gates.push(graph.error_filter((i, None), step));
+                }
+                Step::Test(arg) | Step::Not(arg) => {
+                    if !arg.steps.presence_gates(graph, i, gates) {
+                        return false;
+                    }
+                }
+                Step::Union(args) if index + 1 == self.steps.len() => {
+                    return args.iter().all(|arm| arm.presence_gates(graph, i, gates));
+                }
+                _ => return false,
+            }
         }
+        true
     }
 
     fn reads_error_value(&self) -> bool {
@@ -980,14 +1059,31 @@ impl Witness {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Projection {
+    Input(ErrorState),
+    Membership(ErrorState),
+    Gates(Vec<Option<bool>>),
+}
+
+impl Projection {
+    fn input(state: ErrorState, goal: Goal) -> Self {
+        if matches!(goal, Goal::Contains(_)) {
+            Self::Membership(state)
+        } else {
+            Self::Input(state)
+        }
+    }
+}
+
 // Nested predicates can revisit the same vertex along many paths. Cache
 // only the answer per assumption; root continuations are shared by all.
 struct Predicate<'a> {
     steps: Selector<'a>,
-    results: RefCell<BTreeMap<ErrorState, Option<bool>>>,
-    ordinary: RefCell<BTreeMap<(Option<usize>, bool), bool>>,
+    results: RefCell<BTreeMap<Projection, Option<bool>>>,
+    ordinary: RefCell<BTreeMap<(Projection, bool), bool>>,
     mixin_continuations: RefCell<ErrorCache>,
-    witnesses: RefCell<BTreeMap<(Option<ErrorState>, Evidence), Witness>>,
+    witnesses: RefCell<BTreeMap<(Projection, Evidence), Witness>>,
     definite_continuations: RefCell<ErrorCache>,
     possible_continuations: RefCell<ErrorCache>,
 }
@@ -1008,8 +1104,7 @@ impl<'a> Predicate<'a> {
     fn test(&self, graph: &Graph<'_>, i: usize, goal: Goal, probe_mixins: bool) -> bool {
         let probe =
             probe_mixins && !graph.open_trait_sources.is_empty() && self.steps.reads_traits();
-        let shared = matches!(goal, Goal::Exists) && self.steps.fixed_presence();
-        let key = ((!shared).then_some(i), probe);
+        let key = (Projection::input((i, None), goal), probe);
         *self.ordinary.borrow_mut().entry(key).or_insert_with(|| {
             let mode = if probe {
                 Evidence::MixinPossible
@@ -1058,10 +1153,16 @@ impl<'a> Predicate<'a> {
         goal: Goal,
         evidence: Evidence,
     ) -> Witness {
-        let shared = matches!(goal, Goal::Exists)
-            && self.steps.fixed_presence()
-            && (state.1.is_none() || matches!(self.steps.steps.first(), Some(Step::Root(..))));
-        let key = (!shared).then_some(state);
+        let mut gates = Vec::new();
+        let key = if matches!(goal, Goal::Exists)
+            && (state.0 < graph.root_count
+                || matches!(self.steps.steps.first(), Some(Step::Root(..))))
+            && self.steps.presence_gates(graph, state.0, &mut gates)
+        {
+            Projection::Gates(gates)
+        } else {
+            Projection::input(state, goal)
+        };
         self.witnesses
             .borrow_mut()
             .entry((key, evidence))
@@ -1074,7 +1175,8 @@ impl<'a> Predicate<'a> {
     }
 
     fn check(&self, graph: &Graph<'_>, state: ErrorState, goal: Goal) -> Option<bool> {
-        *self.results.borrow_mut().entry(state).or_insert_with(|| {
+        let key = Projection::input(state, goal);
+        *self.results.borrow_mut().entry(key).or_insert_with(|| {
             if let [step] = self.steps.steps.as_slice()
                 && step.is_filter()
             {
@@ -1549,8 +1651,9 @@ impl Graph<'_> {
             }
             self.split_errors(states, evidence, &mut layers);
             let inputs = std::mem::take(states);
+            // Possible paths need the same pinned transitions and suffix
+            // as definite ones. A vertex-only frontier loses their guards.
             if let Step::Recursive(arg, _) = step
-                && evidence != Evidence::Possible
                 && arg.needs_error_choices(false)
             {
                 let plan = self.recursive_plan(inputs, arg, evidence, plans);
