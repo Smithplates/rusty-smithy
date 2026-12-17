@@ -165,7 +165,7 @@ fn epoch_seconds(content: &str) -> Option<String> {
 mod tests {
     use super::{Kind, ParseError};
     use crate::parse_document;
-    use crate::parser::preview;
+    use crate::parser::parser_2_1;
     use rusty_smithy_ast::{Node, NodeKind, StatementKind};
     use test_case::test_case;
 
@@ -175,7 +175,7 @@ mod tests {
     #[test_case(r#"#timestamp "1970-01-01T00:00:01Z""#, &NodeKind::Number("1".into()); "epoch")]
     fn lowers_tagged_assignment(input: &str, expected: &NodeKind) {
         let source = format!("{{ 1. value: T = {input}\n}}");
-        let (shape, _) = preview(&source)
+        let (shape, _) = parser_2_1(&source)
             .with_block_choices(|parser, choices| {
                 parser.parse_member_shape("structure", 0, choices)
             })
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn lowers_tagged_trait_argument() {
-        let mut parser = preview(r#"apply S @pattern(#re "^\d+$")"#);
+        let mut parser = parser_2_1(r#"apply S @pattern(#re "^\d+$")"#);
         let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
             panic!("expected apply");
         };
@@ -226,7 +226,7 @@ mod tests {
         expected: &NodeKind,
     ) {
         let source = format!("apply S @example#data(value:{empty}{quoted_key}{trivia}:{raw})");
-        let mut parser = preview(&source);
+        let mut parser = parser_2_1(&source);
         let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
             panic!("expected apply");
         };
@@ -273,7 +273,7 @@ mod tests {
     fn empty_tag_before_array_string(tag: &str, quoted: &str, decoded: &str) {
         let empty = format!("{tag}\"\"");
         let source = format!("metadata x=[{empty}{quoted}]");
-        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
+        let NodeKind::Array(values) = parse_metadata_2_1(&source).unwrap().kind else {
             panic!("expected array");
         };
         let [first, next] = values.as_slice() else {
@@ -296,7 +296,7 @@ mod tests {
     #[test_case("#re\"\"\"\nnext\" \"\"\"\nx: \"y\n\"\"\" #re\"\"\"\na\"b\n\"\"\"\n\"\"\"x\"", &["", "\nnext", "x: \"y\n", "a\"b", "", "x"]; "split tag then complete block")]
     fn adjacent_empty_strings_between_array_values(input: &str, expected: &[&str]) {
         let source = format!("metadata x=[{input}]");
-        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
+        let NodeKind::Array(values) = parse_metadata_2_1(&source).unwrap().kind else {
             panic!("expected array");
         };
         let strings: Vec<_> = values
@@ -313,7 +313,7 @@ mod tests {
     #[test_case("a: \"b\n", ""; "unmatched quote inside later block")]
     fn multiline_array_string_before_block(body: &str, between: &str) {
         let source = format!("metadata x=[#re\"\"\"\nnext\" {between} \"\"\"\n{body}\"\"\"]");
-        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
+        let NodeKind::Array(values) = parse_metadata_2_1(&source).unwrap().kind else {
             panic!("expected array");
         };
         let [empty, next, middle @ .., block] = values.as_slice() else {
@@ -336,7 +336,7 @@ mod tests {
     fn rejects_invalid_adjacent_shorthand_value(input: &str, token: &str, message: &str) {
         let prefix = "apply S @example#data(value:";
         let source = format!("{prefix}{input})");
-        let error = preview(&source).parse_apply().unwrap_err();
+        let error = parser_2_1(&source).parse_apply().unwrap_err();
         let start = prefix.len() + input.find(token).unwrap();
         assert_eq!(error.span, start..start + token.len());
         assert_eq!(error.message, message);
@@ -346,7 +346,7 @@ mod tests {
     fn prefers_closed_tagged_block_in_shorthand() {
         let tagged = "#re\"\"\"\nnext\":0\n\"\"\"";
         let source = format!("apply S @example#data(value:{tagged})");
-        let mut parser = preview(&source);
+        let mut parser = parser_2_1(&source);
         let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
             panic!("expected apply");
         };
@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn lowers_adjacent_regex_in_structured_trait_array() {
         let source = r#"apply S @example#data(values:[String#re"\d"])"#;
-        let mut parser = preview(source);
+        let mut parser = parser_2_1(source);
         let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
             panic!("expected apply");
         };
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn preserves_qualified_id_before_quoted_trait_key() {
         let source = r#"apply S @example#data(value:true#re"next":0)"#;
-        let mut parser = preview(source);
+        let mut parser = parser_2_1(source);
         let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
             panic!("expected apply");
         };
@@ -402,8 +402,8 @@ mod tests {
         assert_eq!(&source[next.span.clone()], r#""next""#);
     }
 
-    fn preview_metadata(source: &str) -> Result<Node, ParseError> {
-        let mut parser = preview(source);
+    fn parse_metadata_2_1(source: &str) -> Result<Node, ParseError> {
+        let mut parser = parser_2_1(source);
         let StatementKind::Metadata { value, .. } = parser.parse_metadata()?.kind else {
             panic!("expected metadata");
         };
@@ -419,11 +419,11 @@ mod tests {
     #[test_case("String", r#"#b"x""#, r#""eA==""#, &["String#b", r#""x""#]; "bare shape ID before binary")]
     fn lowers_adjacent_tag(first: &str, tagged: &str, ordinary: &str, legacy_spans: &[&str]) {
         let source = format!("metadata x=[{first}{tagged}]");
-        let NodeKind::Array(actual) = preview_metadata(&source).unwrap().kind else {
+        let NodeKind::Array(actual) = parse_metadata_2_1(&source).unwrap().kind else {
             panic!("expected array");
         };
         let NodeKind::Array(expected) =
-            preview_metadata(&format!("metadata x=[{first} {ordinary}]"))
+            parse_metadata_2_1(&format!("metadata x=[{first} {ordinary}]"))
                 .unwrap()
                 .kind
         else {
@@ -462,13 +462,13 @@ mod tests {
         let StatementKind::Metadata { value, .. } = &document.statements[0].kind else {
             panic!("expected metadata");
         };
-        assert_eq!(preview_metadata(&source).unwrap(), *value);
+        assert_eq!(parse_metadata_2_1(&source).unwrap(), *value);
     }
 
     #[test]
     fn lowers_tag_after_separated_exponent_marker() {
         let source = r#"metadata x=[1 e#re"x"]"#;
-        let NodeKind::Array(values) = preview_metadata(source).unwrap().kind else {
+        let NodeKind::Array(values) = parse_metadata_2_1(source).unwrap().kind else {
             panic!("expected array");
         };
         let [number, id, regex] = values.as_slice() else {
@@ -506,7 +506,7 @@ mod tests {
     #[test_case(r#"#timestamp "2024-01-01T00:00:00.1234567891Z""#, "1704067200.123"; "unbounded fractional precision")]
     fn lowers_to_ordinary_value(tagged: &str, ordinary: &str) {
         let source = format!("metadata x=[{tagged} {ordinary}]");
-        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
+        let NodeKind::Array(values) = parse_metadata_2_1(&source).unwrap().kind else {
             panic!("expected array");
         };
         let [actual, expected] = values.as_slice() else {
@@ -552,7 +552,7 @@ mod tests {
     fn rejects_invalid_tagged_nodes(input: &str, token: &str, message: &str) {
         let prefix = "metadata x=";
         let source = format!("{prefix}{input}");
-        let error = preview_metadata(&source).unwrap_err();
+        let error = parse_metadata_2_1(&source).unwrap_err();
         let start = prefix.len() + input.find(token).unwrap();
         assert_eq!(error.span, start..start + token.len());
         assert_eq!(error.message, message);
@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn preserves_separated_empty_tag_and_ordinary_strings() {
         let source = "metadata x=[#re\"\" \"foo\" \"\"]";
-        let NodeKind::Array(values) = preview_metadata(source).unwrap().kind else {
+        let NodeKind::Array(values) = parse_metadata_2_1(source).unwrap().kind else {
             panic!("expected array");
         };
         let [empty_tag, quoted, empty_quoted] = values.as_slice() else {
@@ -582,7 +582,7 @@ mod tests {
     #[test_case("2024-01-01T00:00:00Z\n"; "trailing newline")]
     fn rejects_malformed_timestamp(text: &str) {
         let source = format!("metadata x=#timestamp \"{text}\"");
-        let error = preview_metadata(&source).unwrap_err();
+        let error = parse_metadata_2_1(&source).unwrap_err();
         assert_eq!(error.message, "invalid RFC 3339 timestamp");
         assert_eq!(&source[error.span], format!("\"{text}\""));
     }

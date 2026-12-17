@@ -67,6 +67,8 @@ impl Document {
 pub enum Version {
     /// Smithy 2.0.
     V2_0,
+    /// Smithy 2.1.
+    V2_1,
 }
 
 /// A top-level statement or documentation comment.
@@ -81,7 +83,7 @@ pub struct Statement {
 /// Syntax retained before name resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatementKind {
-    /// Explicit version requirement, preserving `2` versus `2.0`.
+    /// Explicit version requirement, preserving `2` versus an explicit minor.
     Version(SpannedText),
     /// File-local directive other than `$version`. Unknown keys have no effect.
     Control {
@@ -220,7 +222,7 @@ pub struct ResourceBinding {
     pub target: SpannedText,
 }
 
-/// Shape forms supported by the Smithy 2.0 subset.
+/// Shape forms supported by the Smithy 2 subset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
     /// Service relationships in source order.

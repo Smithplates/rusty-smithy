@@ -153,8 +153,6 @@ struct Parser<'a> {
     dangling_documentation: Vec<Range<usize>>,
     adjacent_documentation: Option<usize>,
     alternatives: BTreeMap<usize, BlockChoices>,
-    #[cfg(test)]
-    preview_2_1: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -167,19 +165,11 @@ impl<'a> Parser<'a> {
             dangling_documentation: Vec::new(),
             adjacent_documentation: None,
             alternatives: BTreeMap::new(),
-            #[cfg(test)]
-            preview_2_1: false,
         }
     }
 
     fn supports_2_1_syntax(&self) -> bool {
-        #[cfg(test)]
-        if self.preview_2_1 {
-            return true;
-        }
-        match self.effective_version {
-            Version::V2_0 => false,
-        }
+        self.effective_version == Version::V2_1
     }
 
     fn text(&self) -> &str {
@@ -690,8 +680,10 @@ impl<'a> Parser<'a> {
 }
 
 fn select_version(value: &str) -> Result<Version, &'static str> {
-    if matches!(value, "2" | "2.0") {
-        return Ok(Version::V2_0);
+    match value {
+        "2.0" => return Ok(Version::V2_0),
+        "2" | "2.1" => return Ok(Version::V2_1),
+        _ => {}
     }
     let mut parts = value.split('.');
     let is_number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
@@ -706,10 +698,10 @@ fn select_version(value: &str) -> Result<Version, &'static str> {
 }
 
 #[cfg(test)]
-fn preview(source: &str) -> Parser<'_> {
+fn parser_2_1(source: &str) -> Parser<'_> {
     Parser {
         current: next_token(source, 0, true),
-        preview_2_1: true,
+        effective_version: Version::V2_1,
         ..Parser::new(source)
     }
 }
@@ -718,7 +710,7 @@ fn preview(source: &str) -> Parser<'_> {
 mod tests {
     use test_case::test_case;
 
-    use super::{Parser, ShapeKind, StatementKind, Target, Version, parse_document, preview};
+    use super::{Parser, ShapeKind, StatementKind, Target, Version, parse_document, parser_2_1};
 
     #[test_case("structure"; "structure")]
     #[test_case("union"; "union")]
@@ -726,7 +718,7 @@ mod tests {
     #[test_case("map"; "map")]
     fn inline_target_spans(keyword: &str) {
         let input = "{ 1. names: [{ // café\r\n String : [ other.ns#Name ] }] }";
-        let (shape, end) = preview(input)
+        let (shape, end) = parser_2_1(input)
             .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, 0, choices))
             .unwrap();
         assert_eq!(end, input.len());
@@ -758,20 +750,20 @@ mod tests {
     #[test_case("[T$m]", 2; "member leaf")]
     #[test_case("[@required T]", 1; "annotation on element")]
     fn rejects_inline_target(input: &str, offset: usize) {
-        let error = preview(input).parse_target(0).unwrap_err();
+        let error = parser_2_1(input).parse_target(0).unwrap_err();
         assert_eq!(error.span, offset..offset + 1);
     }
 
-    fn preview_members(input: &str, keyword: &str) -> Result<ShapeKind, super::ParseError> {
-        preview(input)
+    fn parse_members_2_1(input: &str, keyword: &str) -> Result<ShapeKind, super::ParseError> {
+        parser_2_1(input)
             .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, 0, choices))
             .map(|(kind, _)| kind)
     }
 
     #[test_case("enum"; "string")]
     #[test_case("intEnum"; "integer")]
-    fn rejects_index_on_enum_even_in_preview(keyword: &str) {
-        let error = preview_members("{ 1. A }", keyword).unwrap_err();
+    fn rejects_index_on_enum_in_2_1(keyword: &str) {
+        let error = parse_members_2_1("{ 1. A }", keyword).unwrap_err();
         assert_eq!(error.message, "expected member name");
     }
 
@@ -780,7 +772,7 @@ mod tests {
     #[test_case("123456789012345678901234567890", "  "; "unbounded syntax")]
     fn preserves_member_index(digits: &str, gap: &str) {
         let input = format!("{{ @required {digits}.{gap}name: String }}");
-        let ShapeKind::Structure { members, .. } = preview_members(&input, "structure").unwrap()
+        let ShapeKind::Structure { members, .. } = parse_members_2_1(&input, "structure").unwrap()
         else {
             panic!("expected structure");
         };
@@ -794,7 +786,7 @@ mod tests {
     #[test_case("union"; "indexed alternative")]
     fn separates_index_and_elision_spans(keyword: &str) {
         let input = "{ 12. $id }";
-        let kind = preview_members(input, keyword).unwrap();
+        let kind = parse_members_2_1(input, keyword).unwrap();
         let member = &kind.members()[0];
         assert_eq!(&input[member.span.clone()], "12. $id");
         assert_eq!(&input[member.index.as_ref().unwrap().span.clone()], "12");
@@ -813,21 +805,23 @@ mod tests {
     #[test_case("1. @required ", "@"; "trait after index")]
     fn rejects_invalid_member_index(prefix: &str, token: &str) {
         let input = format!("{{ {prefix}name: String }}");
-        let error = preview_members(&input, "structure").unwrap_err();
+        let error = parse_members_2_1(&input, "structure").unwrap_err();
         assert_eq!(&input[error.span], token);
     }
 
-    #[test_case("", None; "empty document")]
-    #[test_case("\t, // café", None; "trivia only")]
-    #[test_case("$version: \"2\"", Some("2"); "major only")]
-    #[test_case("$version\t:\t\"2.0\"", Some("2.0"); "major and minor with tabs")]
-    #[test_case(r#"$"version": "\u0032.0""#, Some("2.0"); "quoted key and escaped value")]
+    #[test_case("", None, Version::V2_0; "empty document")]
+    #[test_case("\t, // café", None, Version::V2_0; "trivia only")]
+    #[test_case("$version: \"2\"", Some("2"), Version::V2_1; "major only")]
+    #[test_case("$version: \"2.1\"", Some("2.1"), Version::V2_1; "explicit latest minor")]
+    #[test_case("$version\t:\t\"2.0\"", Some("2.0"), Version::V2_0; "major and minor with tabs")]
+    #[test_case(r#"$"version": "\u0032.0""#, Some("2.0"), Version::V2_0; "quoted key and escaped value")]
     fn preserves_version_requirement_separately_from_selection(
         input: &str,
         expected: Option<&str>,
+        selected: Version,
     ) {
         let document = parse_document(input).unwrap();
-        assert_eq!(document.effective_version, Version::V2_0);
+        assert_eq!(document.effective_version, selected);
         let declared = document.statements.first().map(|statement| {
             let StatementKind::Version(version) = &statement.kind else {
                 panic!("expected version");
@@ -844,8 +838,8 @@ mod tests {
     #[test_case("\"2.\"", "malformed Smithy version"; "missing minor")]
     #[test_case("\"\"", "malformed Smithy version"; "empty string")]
     #[test_case("\"1.0\"", "unsupported Smithy version"; "unsupported major")]
-    #[test_case("\"2.1\"", "unsupported Smithy version"; "unsupported minor")]
-    #[test_case("\"\"\"\n2.1\"\"\"", "unsupported Smithy version"; "unsupported text block version")]
+    #[test_case("\"2.2\"", "unsupported Smithy version"; "unsupported minor")]
+    #[test_case("\"\"\"\n2.2\"\"\"", "unsupported Smithy version"; "unsupported text block version")]
     #[test_case("\"\"\"\n2.0\n\"\"\"", "malformed Smithy version"; "trailing newline in text block")]
     fn rejects_invalid_versions_at_the_value(value: &str, message: &str) {
         let prefix = "$version: ";
