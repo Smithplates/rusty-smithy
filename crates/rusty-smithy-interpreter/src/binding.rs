@@ -32,6 +32,8 @@ pub(super) struct MarkerRounds<'a> {
     varying_elisions: HashSet<(&'a str, &'a str)>,
     checkpoint_candidates: Candidates<'a>,
     varying_candidates: Candidates<'a>,
+    checkpoint_markers: mixins::MarkerEdges<'a>,
+    varying_markers: mixins::MarkerEdges<'a>,
     contributions: HashMap<(&'a str, &'a str), HashSet<&'a str>>,
 }
 
@@ -51,6 +53,7 @@ impl<'a> MarkerRounds<'a> {
         model: &Model,
         declarations: &crate::Declarations<'a>,
         candidates: Candidates<'a>,
+        marker_edges: mixins::MarkerEdges<'a>,
     ) -> MarkerStep {
         let mut changed = false;
         for (&id, edges) in &mut *parents {
@@ -90,8 +93,12 @@ impl<'a> MarkerRounds<'a> {
             self.varying_elisions.clear();
             self.checkpoint_candidates = candidates;
             self.varying_candidates.clear();
+            self.checkpoint_markers = marker_edges;
+            self.varying_markers.clear();
             self.contributions.clear();
         } else {
+            self.varying_markers
+                .extend(self.checkpoint_markers.symmetric_difference(&marker_edges));
             self.varying_candidates.extend(
                 self.checkpoint_candidates
                     .symmetric_difference(&candidates)
@@ -114,11 +121,16 @@ impl<'a> MarkerRounds<'a> {
         MarkerStep::Retry
     }
 
-    fn elision_providers(&self) -> HashSet<(&'a str, &'a str)> {
+    // Trace the same member back through the providers of changing conflicts.
+    fn elision_providers(
+        &self,
+        consumers: &mut HashMap<&'a str, Vec<&'a str>>,
+    ) -> HashSet<(&'a str, &'a str)> {
         let mut providers = self.varying_elisions.clone();
         let mut pending: Vec<_> = providers.iter().copied().collect();
         while let Some((id, name)) = pending.pop() {
             for &parent in self.contributions.get(&(id, name)).into_iter().flatten() {
+                consumers.entry(parent).or_default().push(id);
                 if providers.insert((parent, name)) {
                     pending.push((parent, name));
                 }
@@ -129,15 +141,16 @@ impl<'a> MarkerRounds<'a> {
 
     // Follow providers to consumers. Ordinary member references do not decide
     // whether a resource field can supply an elided target.
-    pub(super) fn unstable_root(&self, expansion: &mixins::Expansion<'a>) -> &str {
+    pub(super) fn unstable_root(&self) -> &str {
         let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
-        let mut consumers = expansion.inheritance_consumers();
-        let providers = self.elision_providers();
+        let mut consumers = HashMap::<_, Vec<_>>::new();
+        for &(parent, child, _) in &self.varying_markers {
+            consumers.entry(parent).or_default().push(child);
+        }
+        let providers = self.elision_providers(&mut consumers);
         for (id, name, target) in &self.varying_candidates {
-            if providers.contains(&(id.as_str(), name))
-                && let Some(dependents) = consumers.get_mut(target)
-            {
-                dependents.push(id);
+            if providers.contains(&(id.as_str(), name)) {
+                consumers.entry(target).or_default().push(id);
             }
         }
         let mut downstream = HashSet::new();
