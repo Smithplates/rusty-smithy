@@ -62,11 +62,12 @@ retains every owner. A resource operation also listed by a service cannot
 match `operation:not(<-[operation]- service)` during recovery.
 
 Assembly retries selectors against a concrete operation only when the broken direct service
-operation is the sole `Error` or `Danger` reported before selector validation.
+operation is the sole non-selector `Error` or `Danger`, including deferred
+graph and metadata findings.
 That service must have no other direct operation, and exactly one operation
 must be an eligible target. Assembly copies the model, replaces the invalid
 edge and checks the corrected model's service, resource and operation
-relationships and protocol indexes, including service closure checks.
+relationships, protocol indexes, defaults and trait values, including service closure checks.
 The same selector validation runs on both graphs with separate predicate and
 `:root` caches. If any previously matching application fails on the corrected
 graph, assembly keeps all original selector errors. Otherwise it drops errors

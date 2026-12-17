@@ -248,6 +248,31 @@ fn missing_operation() -> (Kind, &'static str) {
     (Kind::UnknownTarget("example#Missing".into()), "Missing")
 }
 
+#[test_case("metadata key = false\nnamespace example.graph\nstring Repeat", Kind::MetadataConflict("key".into()); "metadata conflict")]
+#[test_case("namespace example.graph\nstring Repeat\nresource R { resources: [R] }", Kind::ResourceCycle("example.graph#R".into()); "deferred resource cycle")]
+fn reconciled_repair_counts_late_errors(extra: &str, late: Kind) {
+    let source = SERVICE.replace("[Read]", "[Missing]").replace(
+        "namespace example.graph",
+        "metadata key = true\nnamespace example.graph\nstring Repeat",
+    );
+    let service = parse_document(&source).unwrap();
+    let other = parse_document(&format!("$version: \"2.0\"\n{extra}")).unwrap();
+    let report = assemble_with_diagnostics(&[("service", &service), ("other", &other)]);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [
+            Kind::UnknownTarget("example.graph#Missing".into()),
+            rejected_rank().0,
+            late
+        ]
+    );
+}
+
 #[test_case("operations: [Missing]", "resource:test(-[operation]-> operation:not(<-[operation]- service))", true; "shared operation cannot lack its service")]
 #[test_case("operations: [Missing]", "resource:test(-[operation]-> operation:test(<-[operation]- service))", false; "shared operation retains its service")]
 #[test_case("put: Missing", "service -[operation]-> operation <-[put]- resource", false; "service reaches resource through shared lifecycle operation")]

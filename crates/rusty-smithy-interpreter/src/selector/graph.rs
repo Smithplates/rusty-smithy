@@ -131,13 +131,14 @@ pub(super) struct Graph<'a> {
     pub nodes: Vec<Vertex<'a>>,
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
+    pub has_missing_errors: bool,
     pub string_targets: Vec<usize>,
     blocked_operations: BTreeSet<usize>,
     missing: Vec<MissingEdge<'a>>,
 }
 
 impl<'a> Graph<'a> {
-    pub(super) fn new(model: &'a Model, recovery: Option<&super::Recovery<'a>>) -> Self {
+    pub(super) fn new(model: &'a Model, recovery: Option<&'a super::Recovery<'_>>) -> Self {
         let mut graph = Self::default();
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
@@ -183,8 +184,49 @@ impl<'a> Graph<'a> {
                 graph.nodes[index].traits = Some(Cow::Owned(view));
             }
         }
-        graph.link_declared(recovery);
+        if let Some(recovery) = recovery {
+            for (owner, errors) in recovery.missing_errors {
+                if let Some(&source) = graph.ids.get(owner) {
+                    for target in errors {
+                        graph.missing.push(MissingEdge {
+                            owner: source,
+                            label: "error",
+                            target,
+                            kind: TargetKind::Error,
+                        });
+                    }
+                }
+            }
+        }
+        graph.link_declared(recovery.map(|r| r.missing_members));
+        if recovery.is_some_and(|r| r.service.is_none()) {
+            // Shared endpoints must retain every owner for reverse predicates.
+            for dest in graph.root_count..graph.nodes.len() {
+                if let [("operation", owner)] = graph.nodes[dest].reverse.as_slice()
+                    && graph.nodes[*owner].kind == "service"
+                {
+                    let _ = graph.blocked_operations.insert(dest);
+                }
+            }
+        }
         graph
+    }
+
+    pub(super) fn without_blocked_operations(&self) -> Option<Self> {
+        if self.blocked_operations.is_empty() {
+            return None;
+        }
+        let mut graph = self.clone();
+        for dest in std::mem::take(&mut graph.blocked_operations) {
+            graph.nodes[dest].reverse.clear();
+        }
+        for node in &mut graph.nodes {
+            if node.kind == "service" {
+                node.forward
+                    .retain(|(_, dest)| !self.blocked_operations.contains(dest));
+            }
+        }
+        Some(graph)
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
@@ -241,13 +283,13 @@ impl<'a> Graph<'a> {
 
     // Declared edges exist before negation. Their endpoints are reachable
     // through traversal only, never as starting shapes or by ID lookup.
-    fn link_declared(&mut self, recovery: Option<&super::Recovery<'a>>) {
+    fn link_declared(&mut self, missing_members: Option<&'a BTreeMap<String, String>>) {
         let mut edges = std::mem::take(&mut self.missing);
         let mut data_requirements = BTreeMap::new();
         for edge in &mut edges {
             if edge.target.is_empty()
                 && let VertexId::Known(member) = &self.nodes[edge.owner].id
-                && let Some(target) = recovery.and_then(|r| r.missing_members.get(member))
+                && let Some(target) = missing_members.and_then(|map| map.get(member))
             {
                 edge.target = target;
             }
@@ -289,33 +331,6 @@ impl<'a> Graph<'a> {
                 .or_insert_with(|| self.placeholder(VertexId::Known(target.into()), kind));
             self.link(owner, label, dest);
         }
-        if recovery.is_some_and(|r| !r.service) {
-            // Shared endpoints must retain every owner for reverse predicates.
-            for dest in missing_targets.into_values() {
-                if let [("operation", owner)] = self.nodes[dest].reverse.as_slice()
-                    && self.nodes[*owner].kind == "service"
-                {
-                    let _ = self.blocked_operations.insert(dest);
-                }
-            }
-        }
-    }
-
-    pub(super) fn without_blocked_operations(&self) -> Option<Self> {
-        if self.blocked_operations.is_empty() {
-            return None;
-        }
-        let mut graph = self.clone();
-        for dest in std::mem::take(&mut graph.blocked_operations) {
-            graph.nodes[dest].reverse.clear();
-        }
-        for node in &mut graph.nodes {
-            if node.kind == "service" {
-                node.forward
-                    .retain(|(_, dest)| !self.blocked_operations.contains(dest));
-            }
-        }
-        Some(graph)
     }
 
     pub(super) fn with_inherited_edges(&self, unavailable: &BTreeSet<&str>) -> Option<Self> {
@@ -324,35 +339,31 @@ impl<'a> Graph<'a> {
         }
         let mut graph = self.clone();
         for id in unavailable {
-            graph.add_inherited_placeholders(id);
-        }
-        (graph.nodes.len() != self.nodes.len()).then_some(graph)
-    }
-
-    fn add_inherited_placeholders(&mut self, id: &str) {
-        let Some(&owner) = self.ids.get(id) else {
-            return;
-        };
-        let kind = self.nodes[owner].kind;
-        let inherited: &[&str] = match kind {
-            "structure" | "union" | "list" | "map" | "enum" | "intEnum" => &["member"],
-            "service" => &["operation", "resource", "error"],
-            "operation" => &["error"],
-            _ => &[],
-        };
-        for &label in inherited {
-            let identity = if label == "member" {
-                VertexId::InheritedMember(id.into())
-            } else {
-                VertexId::Anonymous
+            let Some(&owner) = self.ids.get(*id) else {
+                continue;
             };
-            let dest = self.placeholder(identity, target_kind(label));
-            self.link(owner, label, dest);
-            if label == "member" && has_member_targets(kind) {
-                let target = self.placeholder(VertexId::Anonymous, target_kind(""));
-                self.link(dest, "", target);
+            let kind = self.nodes[owner].kind;
+            let inherited: &[&str] = match kind {
+                "structure" | "union" | "list" | "map" | "enum" | "intEnum" => &["member"],
+                "service" => &["operation", "resource", "error"],
+                "operation" => &["error"],
+                _ => &[],
+            };
+            for &label in inherited {
+                let identity = if label == "member" {
+                    VertexId::InheritedMember((*id).into())
+                } else {
+                    VertexId::Anonymous
+                };
+                let dest = graph.placeholder(identity, target_kind(label));
+                graph.link(owner, label, dest);
+                if label == "member" && has_member_targets(kind) {
+                    let target = graph.placeholder(VertexId::Anonymous, target_kind(""));
+                    graph.link(dest, "", target);
+                }
             }
         }
+        (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
     fn placeholder(&mut self, id: VertexId, kind: TargetKind) -> usize {
@@ -363,6 +374,7 @@ impl<'a> Graph<'a> {
                 // Operation and service errors require @error, but the
                 // relationship says nothing about its client/server value.
                 self.push(id, "structure", None);
+                self.has_missing_errors = true;
                 self.nodes[dest].required_trait = Some(crate::operation::ERROR);
                 let _ = self.edge(dest, "trait", crate::operation::ERROR);
                 return dest;
@@ -397,8 +409,8 @@ impl<'a> Graph<'a> {
             if let EntityRef::Service(service) = entity {
                 self.nodes[source].version = Some(service.version.as_deref().unwrap_or_default());
             }
-            for (property, target) in entity.relationships() {
-                let label = match property {
+            for edge in entity.relationships() {
+                let label = match edge.role {
                     "errors" => "error",
                     "operations" => "operation",
                     "resources" => "resource",
@@ -407,13 +419,14 @@ impl<'a> Graph<'a> {
                     "collectionOperations" => "collectionOperation",
                     lifecycle => lifecycle,
                 };
-                self.relationship(source, label, target, target_kind(label));
+                self.relationship(source, label, edge.target, target_kind(label));
             }
             return;
         }
         match shape {
             ResolvedShape::Operation(op) => {
-                for (label, target) in op.effective_relationships() {
+                for (role, target) in op.relationships().filter(|&(_, id)| id != crate::UNIT) {
+                    let label = if role == "errors" { "error" } else { role };
                     self.relationship(source, label, target, target_kind(label));
                 }
             }

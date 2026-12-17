@@ -1,6 +1,5 @@
+use rusty_smithy_ast::lexical::{identifier_prefix, number_prefix_with_tags};
 use std::ops::Range;
-
-use rusty_smithy_ast::lexical::{identifier_prefix, number_prefix};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Token {
@@ -30,6 +29,7 @@ pub(super) enum Kind {
     Equals,
     Quoted,
     TextBlock,
+    UnterminatedTextBlock,
     Number,
     Invalid,
     Eof,
@@ -44,18 +44,68 @@ impl Kind {
     }
 }
 
+pub(super) enum StringTag {
+    Regex,
+    Binary,
+    Hex,
+    Timestamp,
+}
+
+impl StringTag {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "re" => Some(Self::Regex),
+            "b" => Some(Self::Binary),
+            "hex" => Some(Self::Hex),
+            "timestamp" => Some(Self::Timestamp),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn tagged_literal_name(rest: &str) -> Option<&str> {
+    let body = rest.strip_prefix('#')?;
+    let end = identifier_prefix(body).len();
+    let name = &body[..end];
+    (crate::is_valid_identifier(name)
+        && body[end..].trim_start_matches([' ', '\t']).starts_with('"'))
+    .then_some(name)
+}
+
+pub(super) fn has_known_tagged_literal_prefix(rest: &str) -> bool {
+    tagged_literal_name(rest)
+        .and_then(StringTag::from_name)
+        .is_some()
+}
+
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
-pub(super) fn next_token(source: &str, offset: usize) -> Token {
+pub(super) fn next_token(source: &str, offset: usize, allow_tags: bool) -> Token {
     let rest = &source[offset..];
-    let (kind, len) = match rest.chars().next() {
-        Some(' ' | '\t') => (
+    let (kind, len) = scan_trivia(rest).unwrap_or_else(|| scan_non_trivia(rest, allow_tags));
+    Token {
+        kind,
+        span: offset..offset + len,
+    }
+}
+
+pub(super) fn after_trivia(mut rest: &str) -> &str {
+    while let Some((_, len)) = scan_trivia(rest) {
+        rest = &rest[len..];
+    }
+    rest
+}
+
+fn scan_trivia(rest: &str) -> Option<(Kind, usize)> {
+    Some(match rest.as_bytes().first() {
+        Some(b' ' | b'\t') => (
             Kind::Space,
             rest.find(|ch| !matches!(ch, ' ' | '\t'))
                 .unwrap_or(rest.len()),
         ),
-        Some('\n') => (Kind::Newline, 1),
-        Some('\r') if rest.starts_with("\r\n") => (Kind::Newline, 2),
-        Some('/') if rest.starts_with("//") => {
+        Some(b'\n') => (Kind::Newline, 1),
+        Some(b'\r') if rest.starts_with("\r\n") => (Kind::Newline, 2),
+        Some(b',') => (Kind::Comma, 1),
+        Some(b'/') if rest.starts_with("//") => {
             let kind = if rest.starts_with("///") {
                 Kind::Documentation
             } else {
@@ -63,20 +113,22 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
             };
             (kind, rest.find(is_disallowed_control).unwrap_or(rest.len()))
         }
-        Some('-' | '0'..='9') => {
-            let (len, valid) = number_prefix(rest);
-            (if valid { Kind::Number } else { Kind::Invalid }, len)
-        }
-        Some('A'..='Z' | 'a'..='z' | '_') => {
-            let name = identifier_prefix(rest);
-            let kind = if crate::is_valid_identifier(name) {
+        _ => return None,
+    })
+}
+
+fn scan_non_trivia(rest: &str, allow_tags: bool) -> (Kind, usize) {
+    match rest.chars().next() {
+        Some('-' | '0'..='9') => scan_number(rest, allow_tags),
+        Some('a'..='z' | 'A'..='Z' | '_') => {
+            let len = identifier_prefix(rest).len();
+            let kind = if crate::is_valid_identifier(&rest[..len]) {
                 Kind::Identifier
             } else {
                 Kind::Invalid
             };
-            (kind, name.len())
+            (kind, len)
         }
-        Some(',') => (Kind::Comma, 1),
         Some('.') => (Kind::Dot, 1),
         Some('#') => (Kind::Hash, 1),
         Some('$') => (Kind::Dollar, 1),
@@ -93,15 +145,18 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
         Some('"') => scan_string(rest, "\"", Kind::Quoted),
         Some(ch) => (Kind::Invalid, ch.len_utf8()),
         None => (Kind::Eof, 0),
-    };
-    Token {
-        kind,
-        span: offset..offset + len,
     }
 }
 
 fn is_disallowed_control(ch: char) -> bool {
     ch < ' ' && ch != '\t'
+}
+
+fn scan_number(rest: &str, allow_tags: bool) -> (Kind, usize) {
+    let (len, valid) = number_prefix_with_tags(rest, |after| {
+        allow_tags && has_known_tagged_literal_prefix(after)
+    });
+    (if valid { Kind::Number } else { Kind::Invalid }, len)
 }
 
 fn has_text_block_opening(rest: &str) -> bool {
@@ -111,21 +166,27 @@ fn has_text_block_opening(rest: &str) -> bool {
     })
 }
 
-fn scan_string(rest: &str, delimiter: &str, mut kind: Kind) -> (Kind, usize) {
+fn scan_string(rest: &str, delimiter: &str, kind: Kind) -> (Kind, usize) {
     let body = &rest[delimiter.len()..];
+    let mut token_kind = kind;
     let mut escaped = false;
     for (index, ch) in body.char_indices() {
         match ch {
             '"' if !escaped && body[index..].starts_with(delimiter) => {
-                return (kind, index + 2 * delimiter.len());
+                return (token_kind, index + 2 * delimiter.len());
             }
             '\n' | '\r' => {}
-            ch if is_disallowed_control(ch) => kind = Kind::Invalid,
+            ch if is_disallowed_control(ch) => token_kind = Kind::Invalid,
             _ => {}
         }
         escaped = ch == '\\' && !escaped;
     }
-    (Kind::Invalid, rest.len())
+    let unterminated = if kind == Kind::TextBlock {
+        Kind::UnterminatedTextBlock
+    } else {
+        Kind::Invalid
+    };
+    (unterminated, rest.len())
 }
 
 #[cfg(test)]
@@ -136,7 +197,7 @@ mod tests {
     fn assert_token_progress(source: &str) {
         let mut offset = 0;
         loop {
-            let Token { kind, span } = next_token(source, offset);
+            let Token { kind, span } = next_token(source, offset, false);
             assert_eq!(span.start, offset);
             if kind == Kind::Eof {
                 assert_eq!(span, source.len()..source.len());
@@ -186,7 +247,7 @@ mod tests {
         for &(suffix, kind, lexeme) in cases {
             let source = format!("é{suffix}");
             assert_eq!(
-                next_token(&source, offset),
+                next_token(&source, offset, false),
                 Token {
                     kind,
                     span: offset..offset + lexeme.len(),
@@ -290,7 +351,7 @@ mod tests {
             ("\"\"\" \t\r\"\"\":", Kind::Quoted, "\"\""),
             ("\"\"\" \t\n\"\"\":", Kind::TextBlock, "\"\"\" \t\n\"\"\""),
             ("\"\"\"\n\0\"\"\":", Kind::Invalid, "\"\"\"\n\0\"\"\""),
-            ("\"\"\"\n\"\"", Kind::Invalid, "\"\"\"\n\"\""),
+            ("\"\"\"\n\"\"", Kind::UnterminatedTextBlock, "\"\"\"\n\"\""),
         ]);
     }
 }
