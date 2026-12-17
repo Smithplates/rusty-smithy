@@ -1,8 +1,8 @@
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 
 use rusty_smithy_ast::{EntityPropertyKind as Property, Lifecycle, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ResolvedShape, assemble, assemble_with_diagnostics,
+    DiagnosticKind, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -144,9 +144,13 @@ fn rejects_entity_syntax(body: &str, token: &str) {
 #[test_case("service S {operations: [String]}", "String"; "invalid operation")]
 #[test_case("service S {resources: [S]}", "S"; "invalid child")]
 #[test_case("service S {errors: [E]}\nstructure E {}", "E"; "unmarked error")]
+#[test_case("service S {errors: [E]}\n@error(\"unknown\") structure E {}", "E"; "invalid error class")]
 #[test_case("resource R {read: String}", "String"; "lifecycle kind")]
 #[test_case("resource R {collectionOperations: [R]}", "R"; "collection kind")]
 #[test_case("resource R {identifiers: {k: Integer}}", "Integer"; "non string identifier")]
+#[test_case("resource R {identifiers: {id: O}}\noperation O {}", "O"; "operation identifier")]
+#[test_case("resource R {identifiers: {id: OInput}}\noperation O {input := {}}", "OInput"; "dedicated input identifier")]
+#[test_case("resource R {identifiers: {id: OOutput}}\noperation O {output := {}}", "OOutput"; "dedicated output identifier")]
 #[test_case("resource R {properties: {k: R}}", "R"; "non data property")]
 #[test_case("resource R {read: Get}\noperation Get {}", "Get"; "missing readonly")]
 #[test_case("resource R {put: Set}\noperation Set {}", "Set"; "missing idempotent")]
@@ -185,6 +189,8 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource R {identifiers: {k: String} properties: {title: String} list: All}\n@readonly operation All {input := {items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}", "resource field title"; "list input cannot infer property bindings")]
 #[test_case("resource Parent {identifiers: {x: String} resources: [Child]}\nresource Child {identifiers: {x: String y: String} collectionOperations: [All]}\noperation All {}", "invalid collectionOperations"; "collection omits parent identifier")]
 #[test_case("resource R {properties: {k: String} operations: [O]}\noperation O {output := {k: Integer}}", "resource field k"; "wrong property target")]
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate list output identifiers")]
+#[test_case("resource R {identifiers: {id: String} collectionOperations: [All]}\noperation All {output := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate collection output identifiers")]
 #[test_case("resource R {identifiers: {id: String} put: O}\n@idempotent operation O {input := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate explicit identifiers")]
 #[test_case("resource R {identifiers: {id: String} put: O}\n@idempotent operation O {input := {@resourceIdentifier(\"id\") alias: String @required id: String}}", "resource field id"; "optional explicit identifier overrides required implicit one")]
 #[test_case("resource R {identifiers: {id: String} collectionOperations: [Batch]}\noperation Batch {input := {@resourceIdentifier(\"id\") alias: String}}", "resource field id"; "collection rejects optional explicit identifier")]
@@ -199,6 +205,7 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} list: All}\n@readonly operation All {output := {@nestedProperties item: Item items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}", "resource field title"; "plain collection marker suppresses list inference")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {value: Integer}", "resource field value"; "explicit list element mismatch")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} list: All}\n@readonly operation All {output := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {title: String @required @resourceIdentifier(\"other\") alias: String}", "resource field other"; "explicit list element rejects foreign identifier")]
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {@required @resourceIdentifier(\"other\") a: String @required @resourceIdentifier(\"other\") b: String}", "resource field other"; "inferred list element rejects duplicate foreign identifier")]
 #[test_case("service S {operations: [O] rename: {\"ns#O\": \"Other\"}}\noperation O {}", "invalid service rename"; "operation rename")]
 #[test_case("service S {resources: [R] rename: {\"ns#R\": \"Other\"}}\nresource R {}", "invalid service rename"; "resource rename")]
 #[test_case("service S {rename: {\"ns#Data\": \"Other\"}}\nstructure Data {}", "invalid service rename"; "unreachable rename")]
@@ -210,30 +217,67 @@ fn rejects_invalid_graph(body: &str, reason: &str) {
     assert!(error.message.contains(reason), "{error}");
 }
 
-#[test]
-fn non_string_property_alias_cannot_fall_back() {
-    let doc = parse_document(&format!(
-        "{HEADER}resource R {{properties: {{title: String}} operations: [O]}}\n\
-         operation O {{output := {{@property(name: 42) title: String}}}}"
-    ))
-    .unwrap();
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(42) id: String}}", "resourceIdentifier", "$", "id"; "malformed list output identifier")]
+#[test_case("resource R {identifiers: {id: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties data: Data @required id: String}}\nstructure Data {}\napply GetOutput$id @resourceIdentifier(42)", "resourceIdentifier", "$", "id"; "nested properties cannot hide malformed output identifier")]
+#[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required @resourceIdentifier(42) id: String}}", "resourceIdentifier", "$", "id"; "malformed identifier trait cannot fall back")]
+#[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required id: String}}\napply OInput$id @resourceIdentifier(42)", "resourceIdentifier", "$", "id"; "malformed applied identifier trait cannot fall back")]
+#[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {@property(name: 42) title: String}}", "property", "$.name", "title"; "non string property alias cannot fall back")]
+fn rejects_malformed_binding(body: &str, marker: &str, path: &str, field: &str) {
+    let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
     assert!(report.model.is_none());
     assert!(
         matches!(
             &report.diagnostics[0].kind,
             DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
-                if trait_id == "smithy.api#property" && reason.starts_with("$.name: expected string")
+                if trait_id == &format!("smithy.api#{marker}") && reason.starts_with(&format!("{path}: expected string"))
         ),
         "{report:?}"
     );
     assert!(
         report.diagnostics.iter().any(|diagnostic| matches!(
             &diagnostic.kind,
-            DiagnosticKind::InvalidResourceField(name) if name == "title"
+            DiagnosticKind::InvalidResourceField(name) if name == field
         )),
         "{report:?}"
     );
+}
+
+#[test_case("identifiers"; "identifiers")]
+#[test_case("properties"; "properties")]
+fn locates_each_invalid_resource_target(role: &str) {
+    let source = format!("{HEADER}operation O {{}}\nresource R {{{role}: {{z: O a: O}}}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let mut spans: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::InvalidRelationship { .. }))
+        .map(|d| d.primary.span.clone())
+        .collect();
+    spans.sort_by_key(|span| span.start);
+    let z = source.find("z: O").unwrap() + 3;
+    let a = source.find("a: O").unwrap() + 3;
+    assert_eq!(spans, [z..z + 1, a..a + 1]);
+}
+
+#[test_case("used: String unused: String"; "unused second")]
+#[test_case("unused: String used: String"; "unused first")]
+fn locates_unused_property_with_shared_target(fields: &str) {
+    let source = format!(
+        "{HEADER}resource R {{properties: {{{fields}}} operations: [O]}}\noperation O {{output := {{used: String}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::InvalidResourceField("unused".into())
+    );
+    let start = source.find("unused: ").unwrap() + "unused: ".len();
+    assert_eq!(finding.primary.span, start..start + "String".len());
 }
 
 #[test_case("structure Name {}", "structure name {}", false; "case insensitive structure collision")]
@@ -306,13 +350,18 @@ operation Get {{output := {{
 #[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {@nestedProperties item: Data}}\nstructure Data {title: String}"; "nested property")]
 #[test_case("resource R {identifiers: {k: String} properties: {title: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}"; "list element property")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {title: String @required @resourceIdentifier(\"other\") alias: String}\nresource Other {identifiers: {other: String} properties: {title: String} read: GetOther}\n@readonly operation GetOther {input: Item}"; "inferred list element shares another resource identifier")]
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {@required @resourceIdentifier(\"other\") a: String}"; "inferred list element accepts single foreign identifier")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {value: Integer}"; "inferred list element mismatch")]
 #[test_case("resource R {identifiers: {id: String} collectionOperations: [Batch]}\noperation Batch {input := {@required unrelated: String}}"; "collection can omit identifiers with unrelated fields")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} read: Get list: All}\n@readonly operation Get {input := {@required id: String} output: Item}\n@readonly operation All {output := {@nestedProperties item: Item}}\nstructure Item {title: String}"; "single plain collection marker is advisory")]
 #[test_case("resource R {identifiers: {id: String ID: String}}"; "case distinct identifiers")]
+#[test_case("resource R {identifiers: {id: Key} operations: [O]}\nstring Key\noperation O {input := {@required id: Key}}"; "custom string implicit identifier")]
+#[test_case("resource R {identifiers: {id: Key} operations: [O]}\nenum Key { A }\noperation O {input := {@required @resourceIdentifier(\"id\") alias: Key}}"; "string enum explicit identifier")]
+#[test_case("@trait structure Marker {}\n@Marker service S {}\n@Marker resource R {}"; "structure defines a trait for service types")]
 #[test_case("resource R {properties: {title: String Title: String} operations: [O]}\noperation O {output := {title: String @property(name: \"Title\") other: String}}"; "case distinct properties")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} put: O}\n@idempotent operation O {input := {@notProperty @required id: String @required @resourceIdentifier(\"id\") key: String title: String}}"; "explicit identifier with a valid target overrides implicit one")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} read: Get}\n@mixin structure Key {@required alias: String}\nstructure Input with [Key] {}\napply Input$alias @resourceIdentifier(\"id\")\n@readonly operation Get {input: Input output: Output}\nstructure Output {item: Item}\napply Output$item @nestedProperties\n@mixin structure Fields {@property(name: \"title\") label: String}\nstructure Item with [Fields] {}"; "effective member traits drive resource bindings")]
+#[test_case("resource R {identifiers: {id: String} properties: {title: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(\"id\") key: String token: String items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}"; "list output identifier preserves element inference")]
 #[test_case("service S {operations: [O]}\noperation O {output: Data}\nstructure Data {item: Unit}\nstring Unit"; "implicit unit omitted")]
 fn round_trips_entities(body: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
@@ -355,6 +404,92 @@ fn rejects_invalid_explicit_identifier_from_json(required: &str, name: &str) {
     );
     let error = from_json_ast(&json).unwrap_err();
     assert!(error.contains(&format!("resource field {name}")), "{error}");
+}
+
+#[test_case("operation O {}", r#""type":"operation""#, "O"; "operation identifier")]
+#[test_case("operation O {input: Input}\n@input structure Input {}", r#""type":"structure","members":{},"traits":{"smithy.api#input":{}}"#, "Input"; "dedicated input identifier")]
+#[test_case("operation O {output: Output}\n@output structure Output {}", r#""type":"structure","members":{},"traits":{"smithy.api#output":{}}"#, "Output"; "dedicated output identifier")]
+fn interchange_rejects_non_string_identifier_target(body: &str, fields: &str, target: &str) {
+    let source = format!("{HEADER}resource R {{identifiers: {{id: String}}}}\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    let target = format!("ns#{target}");
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{"ns#R":{{"type":"resource","identifiers":{{"id":{{"target":"{target}"}}}}}},"{target}":{{{fields}}}}}}}"#
+    );
+    let message = format!("invalid identifiers target {target}");
+    assert_eq!(from_json_ast(&json).unwrap_err(), message);
+    let ResolvedShape::Resource(resource) = model.shapes.get_mut("ns#R").unwrap() else {
+        panic!()
+    };
+    *resource.identifiers.get_mut("id").unwrap() = target;
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
+}
+
+#[test]
+fn interchange_rejects_malformed_identifier_trait() {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} operations: [O]}}\noperation O {{input := {{@required @resourceIdentifier(\"id\") id: String}}}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    let invalid = json.replace(
+        r#""smithy.api#resourceIdentifier":"id""#,
+        r#""smithy.api#resourceIdentifier":42"#,
+    );
+    let message = "invalid resource field id";
+    assert_eq!(from_json_ast(&invalid).unwrap_err(), message);
+    *model
+        .traits
+        .get_mut("ns#OInput$id")
+        .unwrap()
+        .get_mut("smithy.api#resourceIdentifier")
+        .unwrap() = MetadataValue::Number("42".into());
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
+}
+
+#[test_case("service"; "service trait definition")]
+#[test_case("resource"; "resource trait definition")]
+fn rejects_entity_trait_definition(kind: &str) {
+    let message = format!("smithy.api#trait cannot apply to {kind} ns#T");
+    let definition = format!("{kind} T {{}}");
+    let source = format!("{HEADER}@trait {definition}");
+    let doc = parse_document(&source).unwrap();
+    let error = assemble(&[("api", &doc)]).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], "@trait");
+
+    let source = format!("{HEADER}{definition}\napply T @smithy.api#trait\n@T string Data");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(report.diagnostics[0].kind.to_string(), message);
+    assert_eq!(
+        &source[report.diagnostics[0].primary.span.clone()],
+        "@smithy.api#trait"
+    );
+    assert_eq!(
+        report.diagnostics[1].kind,
+        DiagnosticKind::NotATrait("ns#T".into())
+    );
+
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{"ns#T":{{"type":"{kind}","traits":{{"smithy.api#trait":{{}}}}}}}}}}"#
+    );
+    assert_eq!(from_json_ast(&json).unwrap_err(), message);
+
+    let doc = parse_document(&format!("{HEADER}{definition}")).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    drop(model.traits.entry("ns#T".into()).or_default().insert(
+        "smithy.api#trait".into(),
+        MetadataValue::Object(BTreeMap::new()),
+    ));
+    assert_eq!(model.trait_kind("ns#T"), None);
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
 }
 
 #[test]

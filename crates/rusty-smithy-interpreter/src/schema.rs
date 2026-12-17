@@ -2,23 +2,23 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use chrono::Datelike as _;
 use rusty_smithy_ast::EnumKind;
-use rusty_smithy_parser::{is_valid_number, parse_rfc3339_timestamp};
+use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier, timestamp};
+use rusty_smithy_parser::is_valid_number;
 
 mod equality;
 
 use crate::{
-    Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedMember,
-    ShapeId, Traits, defaults,
-    enums::EnumMembership,
+    Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, MetadataValue as Value,
+    Model, ResolvedMember, Traits, defaults,
     metadata::{self, NodeStep, NumberParts},
     prelude,
+    shape_id::ShapeId,
     traits::Origins,
 };
 
@@ -35,7 +35,7 @@ type CompiledPattern = Result<regress::Regex, regress::Error>;
 pub(super) struct ValidationCache<'a> {
     prelude_definitions: HashMap<(&'static str, *const Value), bool>,
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
-    pub(super) enums: EnumMembership<'a>,
+    enums: HashMap<&'a str, EnumValues<()>>,
     // Effective trait nodes are immutable during a pass.
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
@@ -221,7 +221,7 @@ impl<'a> ValidationCache<'a> {
         config: &BTreeMap<String, Value>,
     ) -> Option<String> {
         let id = ShapeId::split(text);
-        if !id.is_absolute() {
+        if !is_valid_absolute_root_id(id.root) || !id.member.is_none_or(is_valid_identifier) {
             return Some(format!("expected absolute shape ID, found {text:?}"));
         }
         if config.get("failWhenMissing") == Some(&Value::Boolean(true))
@@ -364,17 +364,13 @@ impl Model {
     pub(super) fn check_trait_values<E>(
         &self,
         origins: &Origins,
-        invalid_mixins: &BTreeSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
         for (target, traits) in origins {
             for (id, origin) in traits {
                 // Resolution and mixin expansion report their own findings.
-                if self.is_trait(id)
-                    && !self.is_mixin(id)
-                    && !(id == crate::mixins::MIXIN && invalid_mixins.contains(target))
-                {
+                if self.is_trait(id) && !self.is_mixin(id) {
                     ordered.push((target, id, origin));
                 }
             }
@@ -515,14 +511,22 @@ impl<'model, E> Visitor<'model, '_, E> {
                 };
                 self.cache
                     .enums
-                    .contains(self.model, shape.id, kind, shape.members, value)
+                    .entry(shape.id)
+                    .or_insert_with(|| {
+                        let mut values = EnumValues::new(kind);
+                        for member in shape.members {
+                            let id = format!("{}${}", shape.id, member.name);
+                            drop(values.check(
+                                &id,
+                                self.model.schema_traits(&id).get(ENUM_VALUE),
+                                (),
+                            ));
+                        }
+                        values
+                    })
+                    .allows_value(shape.id, value)
             }
             ("timestamp", Value::String(text)) => parse_timestamp(text).is_some(),
-            ("timestamp", Value::Number(text)) => {
-                // Inclusive Smithy timestamp bounds, from year 0001 to the last millisecond of 9999.
-                !metadata::compare_numbers(text, "-62135596800").is_lt()
-                    && !metadata::compare_numbers(text, "253402300799.999").is_gt()
-            }
             ("bigInteger" | "bigDecimal", Value::String(text)) => {
                 is_valid_number(text)
                     && (shape.kind == "bigDecimal" || !text.contains(['.', 'e', 'E']))
@@ -700,7 +704,7 @@ fn node_path(path: &str, steps: &[NodeStep<'_>]) -> String {
     let mut path = path.to_owned();
     for step in steps {
         match step {
-            NodeStep::Field(name) if rusty_smithy_ast::is_valid_identifier(name) => {
+            NodeStep::Field(name) if is_valid_identifier(name) => {
                 write!(path, ".{name}")
             }
             NodeStep::Field(name) => write!(path, "[{name:?}]"),
@@ -718,18 +722,18 @@ fn node_issue_reason(path: &str, issue: metadata::NodeIssue<'_>) -> String {
     }
 }
 
-fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+fn parse_timestamp(text: &str) -> Option<(i64, u32)> {
     if !text.ends_with(['Z', 'z']) {
         return None;
     }
-    parse_rfc3339_timestamp(text).filter(|date| {
-        (1..=9999).contains(&date.year())
-            && (date.timestamp() != 253_402_300_799 || timestamp_fraction(text) <= "999")
+    timestamp::parse_rfc3339(text).filter(|&(seconds, _)| {
+        (-62_135_596_800..=253_402_300_799).contains(&seconds)
+            && (seconds != 253_402_300_799 || timestamp_fraction(text) <= "999")
     })
 }
 
 fn timestamp_fraction(text: &str) -> &str {
-    // Keep all significant fractional digits; the parsed date only carries nanoseconds.
+    // Keep all significant fractional digits; the parsed date only carries milliseconds.
     text.trim_end_matches(['Z', 'z'])
         .split_once('.')
         .map_or("", |(_, digits)| digits.trim_end_matches('0'))

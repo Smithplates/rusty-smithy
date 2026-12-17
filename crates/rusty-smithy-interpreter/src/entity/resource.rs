@@ -2,19 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_ast::Lifecycle;
 
-use super::{Report, ResolvedResource};
-use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape};
+use super::{Relationship, Report, ResolvedResource};
+use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape, mixins::namespace};
 
 impl ResolvedResource {
-    pub(super) fn bindings(&self) -> impl Iterator<Item = (&'static str, &str)> {
+    pub(super) fn bindings(&self) -> impl Iterator<Item = Relationship<'_>> {
         self.lifecycle
             .iter()
-            .map(|(role, id)| (role.keyword(), id.as_str()))
-            .chain(self.operations.iter().map(|id| ("operations", id.as_str())))
+            .map(|(role, id)| Relationship::new(role.keyword(), id))
+            .chain(
+                self.operations
+                    .iter()
+                    .map(|id| Relationship::new("operations", id)),
+            )
             .chain(
                 self.collection_operations
                     .iter()
-                    .map(|id| ("collectionOperations", id.as_str())),
+                    .map(|id| Relationship::new("collectionOperations", id)),
             )
     }
 }
@@ -35,8 +39,11 @@ impl Model {
             if identifiers.contains(&name.to_ascii_lowercase()) {
                 report(
                     id,
-                    "properties",
-                    target,
+                    Relationship {
+                        role: "properties",
+                        key: name,
+                        target,
+                    },
                     DiagnosticKind::InvalidResourceField(name.clone()),
                 )?;
             }
@@ -47,14 +54,13 @@ impl Model {
                     if nested.identifiers.get(name) != Some(target) {
                         report(
                             id,
-                            "resources",
-                            child,
+                            Relationship::new("resources", child),
                             DiagnosticKind::InvalidResourceField(name.clone()),
                         )?;
                     }
                 }
-                for (role, op) in nested.bindings() {
-                    if let Some(ResolvedShape::Operation(operation)) = self.shapes.get(op)
+                for edge in nested.bindings() {
+                    if let Some(ResolvedShape::Operation(operation)) = self.shapes.get(edge.target)
                         && let Ok(bindings) =
                             self.identifier_bindings(nested, &operation.input, false)
                         && !resource
@@ -64,11 +70,10 @@ impl Model {
                     {
                         report(
                             child,
-                            role,
-                            op,
+                            edge,
                             DiagnosticKind::InvalidRelationship {
-                                property: role,
-                                target: op.into(),
+                                property: edge.role,
+                                target: edge.target.into(),
                             },
                         )?;
                     }
@@ -76,7 +81,8 @@ impl Model {
             }
         }
         let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
-        for (role, target) in resource.bindings() {
+        for edge in resource.bindings() {
+            let Relationship { role, target, .. } = edge;
             let Some(ResolvedShape::Operation(op)) = self.shapes.get(target) else {
                 continue;
             };
@@ -84,7 +90,7 @@ impl Model {
             let bindings = match self.identifier_bindings(resource, &op.input, false) {
                 Ok(bindings) => bindings,
                 Err(name) => {
-                    report(id, role, target, DiagnosticKind::InvalidResourceField(name))?;
+                    report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
                     continue;
                 }
             };
@@ -93,28 +99,33 @@ impl Model {
             {
                 report(
                     id,
-                    role,
-                    target,
+                    edge,
                     DiagnosticKind::InvalidRelationship {
                         property: role,
                         target: target.into(),
                     },
                 )?;
             }
-            for (io, output) in [(&op.input, false), (&op.output, true)] {
-                let list_output = output && role == "list";
-                if let Err(name) =
-                    self.bind_properties(resource, io, role, list_output, &mut unused)
-                {
-                    report(id, role, target, DiagnosticKind::InvalidResourceField(name))?;
+            let output = self.identifier_bindings(resource, &op.output, false);
+            for (io, identifiers, list_output) in [
+                (&op.input, Ok(bindings), false),
+                (&op.output, output, role == "list"),
+            ] {
+                if let Err(name) = identifiers.and_then(|bindings| {
+                    self.bind_properties(resource, io, role, list_output, bindings, &mut unused)
+                }) {
+                    report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
                 }
             }
         }
         for name in unused {
             report(
                 id,
-                "properties",
-                &resource.properties[name],
+                Relationship {
+                    role: "properties",
+                    key: name,
+                    target: &resource.properties[name],
+                },
                 DiagnosticKind::InvalidResourceField(name.into()),
             )?;
         }
@@ -143,17 +154,16 @@ impl Model {
         };
         for (member, traits) in self.members_with_traits(structure, shape) {
             let required = traits.is_some_and(|values| values.contains_key("smithy.api#required"));
-            if let Some(MetadataValue::String(name)) =
+            if let Some(value) =
                 traits.and_then(|values| values.get("smithy.api#resourceIdentifier"))
             {
-                let declared = resource.identifiers.contains_key(name);
-                if inferred && !declared {
-                    continue;
-                }
-                if !declared
+                let MetadataValue::String(name) = value else {
+                    return Err(member.name.clone());
+                };
+                if explicit.insert(name.as_str(), (member, required)).is_some()
+                    || (!inferred && !resource.identifiers.contains_key(name))
                     || !required
-                    || self.is_non_string_target(structure, &member.target)
-                    || explicit.insert(name.as_str(), (member, required)).is_some()
+                    || !self.is_string_target(namespace(structure), &member.target)
                 {
                     return Err(name.clone());
                 }
@@ -177,6 +187,7 @@ impl Model {
         io: &str,
         role: &str,
         list_output: bool,
+        bindings: BTreeMap<&str, &str>,
         unused: &mut BTreeSet<&str>,
     ) -> Result<(), String> {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(io) else {
@@ -210,19 +221,17 @@ impl Model {
                 return Err(member.name.clone());
             }
         }
-        if let Some(target) = nested {
+        let (target, implicit) = match (nested, candidates.as_slice()) {
+            (Some(Some(target)), _) => (target, false),
             // A collection marker without a list element suppresses inference.
-            return target.map_or(Ok(()), |target| {
-                self.bind_fields(resource, target, unused, false)
-            });
-        }
-        if !collection {
-            return self.bind_fields(resource, io, unused, false);
-        }
-        if list_output && let [target] = candidates.as_slice() {
-            return self.bind_fields(resource, target, unused, true);
-        }
-        Ok(())
+            (None, _) if !collection => {
+                return self.bind_fields(resource, io, unused, false, bindings);
+            }
+            (None, [target]) if list_output => (*target, true),
+            _ => return Ok(()),
+        };
+        let bindings = self.identifier_bindings(resource, target, implicit)?;
+        self.bind_fields(resource, target, unused, implicit, bindings)
     }
 
     fn bind_fields(
@@ -231,14 +240,12 @@ impl Model {
         id: &str,
         unused: &mut BTreeSet<&str>,
         implicit: bool,
+        bindings: BTreeMap<&str, &str>,
     ) -> Result<(), String> {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(id) else {
             return Err(id.into());
         };
-        let identifiers: BTreeSet<_> = self
-            .identifier_bindings(resource, id, implicit)?
-            .into_values()
-            .collect();
+        let identifiers: BTreeSet<_> = bindings.into_values().collect();
         let mut bound = BTreeSet::new();
         for (member, traits) in self.members_with_traits(id, shape) {
             let property = traits.and_then(|values| values.get("smithy.api#property"));
