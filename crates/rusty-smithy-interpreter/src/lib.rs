@@ -609,11 +609,7 @@ fn collect_file_state<'d, E>(
                 .get(&id)
                 .is_some_and(|d| d.is_first(file_index, shape))
             {
-                let parents = shape
-                    .mixins
-                    .iter()
-                    .map(|m| shape_id::resolve(&m.value, scope, declarations).0)
-                    .collect();
+                let parents = scope.parents(shape, declarations);
                 drop(mixins.insert(id, parents));
             }
         }
@@ -645,8 +641,7 @@ impl FileState<'_> {
         FileResolver {
             file_index,
             source,
-            namespace: self.namespace,
-            imports: &self.imports,
+            state: self,
             declarations,
             traits,
             relationships,
@@ -692,6 +687,19 @@ struct ValidationSources {
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
+    failed_indexes: HashSet<String>,
+}
+
+impl ValidationSources {
+    fn record_failure(&mut self, id: &str, target: String) {
+        let failed = match id {
+            defaults::ID => &mut self.defaults.unresolved,
+            ENUM_VALUE => &mut self.defaults.failed_enum_values,
+            indexes::IDX => &mut self.failed_indexes,
+            _ => return,
+        };
+        let _ = failed.insert(target);
+    }
 }
 
 #[derive(Default)]
@@ -744,7 +752,7 @@ fn prepare_mixin_roots(
                         }
                     },
                     declarations,
-                    &mut roots.sources.defaults,
+                    &mut roots.sources,
                     &mut roots.syntax[file_index],
                 );
             }
@@ -940,7 +948,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 self.early,
                 rejected,
                 &mut remaining,
-                &mut sources.defaults,
+                &mut sources,
                 &mut syntax,
             );
             expansion.locate_member_trait_diagnostics(declarations, rejected, &mut syntax);
@@ -1085,9 +1093,8 @@ fn validate_relationships<'a, E>(
     )?;
     model.check_indexes(
         |id| expansion.target_range(id, declarations, rejected),
-        &sources.origins,
+        sources,
         &checks.case_conflicts,
-        &sources.defaults.incomplete_mixins,
         emit,
     )?;
     model.check_trait_values(&sources.origins, checks.enums, emit)?;
@@ -1172,25 +1179,23 @@ fn has_trait(traits: &BTreeMap<String, Traits>, id: &str, trait_id: &str) -> boo
 struct FileResolver<'a, 'd> {
     file_index: usize,
     source: &'d str,
-    namespace: &'a str,
-    imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
+    state: &'a FileState<'a>,
     declarations: &'a Declarations<'d>,
     traits: &'a BTreeMap<String, Traits>,
     relationships: &'a traits::Relationships<'a>,
 }
 
-impl<'d> FileResolver<'_, 'd> {
-    fn parents(&self, shape: &Shape) -> Vec<String> {
-        let scope = Scope::File {
-            namespace: self.namespace,
-            imports: self.imports,
-        };
+impl Scope<'_> {
+    fn parents(self, shape: &Shape, declarations: &Declarations<'_>) -> Vec<String> {
         shape
             .mixins
             .iter()
-            .map(|m| shape_id::resolve(&m.value, scope, self.declarations).0)
+            .map(|m| shape_id::resolve(&m.value, self, declarations).0)
             .collect()
     }
+}
+
+impl<'d> FileResolver<'_, 'd> {
     fn resolve_shapes(
         &self,
         document: &'d Document,
@@ -1199,7 +1204,7 @@ impl<'d> FileResolver<'_, 'd> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for shape in top_level_shapes(document) {
-            let id = format!("{}#{}", self.namespace, shape.name.value);
+            let id = format!("{}#{}", self.state.namespace, shape.name.value);
             if matches!(shape.kind, ShapeKind::Operation { .. })
                 && !is_indexed_declaration(self.declarations.get(&id), self.file_index, shape)
             {
@@ -1216,16 +1221,13 @@ impl<'d> FileResolver<'_, 'd> {
         early: &traits::EarlyRoots<'_>,
         rejected: &HashSet<String>,
         remaining: &mut traits::Applications,
-        defaults: &mut defaults::Sources,
+        sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let applications = traits::Applications::collect(
             self.file_index,
             (self.source, document),
-            Scope::File {
-                namespace: self.namespace,
-                imports: self.imports,
-            },
+            self.state.scope(),
             self.declarations,
             (early, false),
             diagnostics,
@@ -1237,7 +1239,7 @@ impl<'d> FileResolver<'_, 'd> {
             }),
             |id| self.has_trait(id, TRAIT_ID),
             self.declarations,
-            defaults,
+            sources,
             diagnostics,
         );
         self.check_trait_definitions(diagnostics);
@@ -1275,7 +1277,7 @@ impl<'d> FileResolver<'_, 'd> {
     }
 
     fn check_import_collision(&self, shape: &Shape, id: &str, diagnostics: &mut Vec<Diagnostic>) {
-        if let Some(import) = self.imports.get(shape.name.value.as_str()) {
+        if let Some(import) = self.state.imports.get(shape.name.value.as_str()) {
             diagnostics.push(Diagnostic {
                 kind: DiagnosticKind::ImportCollision(id.into(), import.target.value.clone()),
                 primary: SourceRange::new(self.source, &shape.name.span),
@@ -1291,26 +1293,28 @@ impl<'d> FileResolver<'_, 'd> {
         is_inline_leaf: bool,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (String, bool) {
+        let namespace = self.state.namespace;
+        let imports = &self.state.imports;
         let (target, root, import) = if is_absolute {
             (
                 text.value.clone(),
-                lookup_root(&text.value, self.namespace, self.declarations),
+                lookup_root(&text.value, namespace, self.declarations),
                 None,
             )
         } else if is_inline_leaf && let Some((name, member)) = text.value.split_once('$') {
             // Qualify the rejected ID and retain the import span without looking up the member.
             let (mut id, _, import) =
-                resolve_relative_root(name, self.namespace, self.imports, self.declarations);
+                resolve_relative_root(name, namespace, imports, self.declarations);
             id.push('$');
             id.push_str(member);
             (id, None, import)
         } else {
-            resolve_relative_root(&text.value, self.namespace, self.imports, self.declarations)
+            resolve_relative_root(&text.value, namespace, imports, self.declarations)
         };
         let kind = match root.filter(|_| !is_member_id(&target)) {
             Some(_)
                 if self.has_trait(&target, "smithy.api#private")
-                    && target.split_once('#').map(|(ns, _)| ns) != Some(self.namespace) =>
+                    && target.split_once('#').map(|(ns, _)| ns) != Some(namespace) =>
             {
                 DiagnosticKind::UnknownTarget(target)
             }
