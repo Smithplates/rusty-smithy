@@ -34,6 +34,13 @@ pub(super) struct Comparison<'a> {
     pub insensitive: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Projection {
+    Absent,
+    Possible,
+    Present,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Scope<'a> {
     context: Option<&'a Context<'a>>,
@@ -167,19 +174,20 @@ impl<'a> Part<'a> {
         }
     }
 
-    fn projects(self, segment: Segment<'_>) -> bool {
-        matches!(
-            (self, segment),
+    fn projection(self, segment: Segment<'_>) -> Projection {
+        match (self, segment) {
             (
                 Self::Traits(_)
-                    | Self::RequiredTrait(..)
-                    | Self::UnknownTraits
-                    | Self::UnknownNode
-                    | Self::Node(Value::Object(_)),
-                Segment::Keys | Segment::Values
-            ) | (Self::Node(Value::Array(_)), Segment::Values)
-                | (Self::Variables(_), Key(_))
-        )
+                | Self::RequiredTrait(..)
+                | Self::UnknownTraits
+                | Self::Node(Value::Object(_)),
+                Segment::Keys | Segment::Values,
+            )
+            | (Self::Variables(_), Key(_))
+            | (Self::Node(Value::Array(_)), Segment::Values) => Projection::Present,
+            (Self::UnknownNode, Segment::Keys | Segment::Values) => Projection::Possible,
+            _ => Projection::Absent,
+        }
     }
 
     fn id_component(id: &'a str, property: &str) -> Option<Self> {
@@ -369,11 +377,23 @@ impl<'a> Part<'a> {
             Cow::Borrowed(text)
         })
     }
+
+    fn text_equals(self, expected: &str, insensitive: bool) -> Option<bool> {
+        if let Some(text) = self.text(insensitive) {
+            return Some(text == expected);
+        }
+        let possible = self.minimum_length().map_or_else(
+            || self.has_unknown_text(),
+            |bound| is_possible_length(expected, bound),
+        );
+        (!possible).then_some(false)
+    }
 }
 
 struct Resolved<'a> {
     parts: Vec<Part<'a>>,
-    projected: bool,
+    // A projection can exist even when it contains no elements.
+    projection: Projection,
     optional: Vec<Part<'a>>,
 }
 
@@ -382,20 +402,25 @@ impl<'a> Resolved<'a> {
         let mut parts = vec![(scope, true)];
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
-        let mut projected = false;
+        let mut projection = Projection::Absent;
         let mut values = Vec::new();
         for &segment in path {
-            if projected && matches!(segment, Segment::First) {
+            if projection != Projection::Absent && matches!(segment, Segment::First) {
                 let first = Self::first(&parts);
                 parts.clear();
                 parts.extend(first);
-                projected = false;
+                projection = Projection::Absent;
                 continue;
             }
             let mut next = Vec::new();
             let mut bindings = None::<(Part<'_>, bool)>;
             for (part, required) in parts {
-                projected |= part.projects(segment);
+                let kind = part.projection(segment);
+                projection = projection.max(if required {
+                    kind
+                } else {
+                    kind.min(Projection::Possible)
+                });
                 match (part, segment) {
                     // Bindings belong to the traversal, even on an anonymous vertex.
                     (Part::Shape(_, scope), Key("var")) => {
@@ -420,7 +445,7 @@ impl<'a> Resolved<'a> {
         }
         let mut resolved = Self {
             parts: Vec::new(),
-            projected,
+            projection,
             optional: Vec::new(),
         };
         for (part, required) in parts {
@@ -456,6 +481,18 @@ impl<'a> Resolved<'a> {
         (!self.parts.is_empty() || self.optional.is_empty()).then_some(!self.parts.is_empty())
     }
 
+    fn any_part(&self, check: impl Fn(Part<'a>) -> Option<bool>) -> Option<bool> {
+        super::local_result(
+            self.parts.iter().copied().map(&check).chain(
+                self.optional
+                    .iter()
+                    .copied()
+                    .map(|part| check(part).filter(|matched| !matched)),
+            ),
+            true,
+        )
+    }
+
     // A projected length can have any value from the weakest bound upward.
     fn may_match_unknown(&self, other: &Self, operator: &str, reversed: bool) -> bool {
         let mut minimum = None;
@@ -483,28 +520,46 @@ impl<'a> Resolved<'a> {
         })
     }
 
-    fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
-        self.projected.then(|| {
-            ProjectionIndex(
-                self.parts
-                    .iter()
-                    .map(|part| part.text(insensitive))
-                    .collect(),
-            )
-        })
+    fn index(&self, insensitive: bool) -> ProjectionIndex<'_> {
+        let mut index = ProjectionIndex {
+            texts: HashSet::new(),
+            has_null: false,
+            has_unknown: false,
+            has_optional: !self.optional.is_empty(),
+        };
+        for part in &self.parts {
+            if let Some(text) = part.text(insensitive) {
+                let _ = index.texts.insert(text);
+            } else if part.has_unknown_text() {
+                index.has_unknown = true;
+            } else {
+                index.has_null = true;
+            }
+        }
+        index
     }
 }
 
-struct ProjectionIndex<'a>(HashSet<Option<Cow<'a, str>>>);
+struct ProjectionIndex<'a> {
+    texts: HashSet<Cow<'a, str>>,
+    has_null: bool,
+    has_unknown: bool,
+    has_optional: bool,
+}
 
 impl ProjectionIndex<'_> {
-    fn distinct_text_count(&self) -> usize {
-        self.0.len() - usize::from(self.0.contains(&None))
-    }
-
-    fn is_subset(&self, other: &Self) -> bool {
-        // A projected null has no match, even against another null.
-        !self.0.contains(&None) && self.0.is_subset(&other.0)
+    fn subset_of(&self, other: &Self) -> Option<bool> {
+        // Any required value missing on the right disproves the subset.
+        // Null never matches, including against another null.
+        let known_subset = self.texts.is_subset(&other.texts);
+        if self.has_null
+            || !other.has_unknown
+                && !other.has_optional
+                && (!known_subset || self.has_unknown && other.texts.is_empty())
+        {
+            return Some(false);
+        }
+        (known_subset && !self.has_unknown && !self.has_optional).then_some(true)
     }
 }
 
@@ -568,15 +623,7 @@ impl Attribute<'_> {
                         false,
                     )
                 };
-                super::local_result(
-                    resolved.parts.into_iter().map(check_scope).chain(
-                        resolved
-                            .optional
-                            .into_iter()
-                            .map(|scope| check_scope(scope).filter(|matched| !matched)),
-                    ),
-                    true,
-                )
+                resolved.any_part(check_scope)
             }
         }
     }
@@ -592,24 +639,49 @@ impl Operand<'_> {
 }
 
 impl Comparison<'_> {
+    fn compare_sets(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> Option<bool> {
+        let unequal = self.operator == "{!=}";
+        if lhs.projection == Projection::Absent {
+            return Some(unequal);
+        }
+        let a = lhs.index(self.insensitive);
+        super::local_result(
+            self.values.iter().map(|value| {
+                let rhs = value.resolve(scope);
+                if rhs.projection == Projection::Absent {
+                    return Some(unequal);
+                }
+                let b = rhs.index(self.insensitive);
+                let mut result = a.subset_of(&b);
+                if result != Some(false) && self.operator != "{<}" {
+                    let reverse = b
+                        .subset_of(&a)
+                        .map(|matched| matched != (self.operator == "{<<}"));
+                    result = super::local_result([result, reverse].into_iter(), false);
+                }
+                if lhs.projection == Projection::Possible || rhs.projection == Projection::Possible
+                {
+                    // A positive set comparison also needs both projections to exist.
+                    result = result.filter(|matched| !matched);
+                }
+                result.map(|matched| matched != unequal)
+            }),
+            true,
+        )
+    }
+
     fn result(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> Option<bool> {
         if self.operator == "?=" {
-            let presence =
-                |expected: &str| {
-                    super::local_result(
-                        self.values.iter().map(|value| {
-                            let rhs = value.resolve(scope);
-                            if rhs.parts.iter().any(|part| {
-                                part.text(self.insensitive).as_deref() == Some(expected)
-                            }) {
-                                Some(true)
-                            } else {
-                                (!rhs.is_uncertain()).then_some(false)
-                            }
-                        }),
-                        true,
-                    )
-                };
+            let presence = |expected: &str| {
+                super::local_result(
+                    self.values.iter().map(|value| {
+                        value
+                            .resolve(scope)
+                            .any_part(|part| part.text_equals(expected, self.insensitive))
+                    }),
+                    true,
+                )
+            };
             return match lhs.has_parts() {
                 Some(true) => presence("true"),
                 Some(false) => presence("false"),
@@ -620,28 +692,7 @@ impl Comparison<'_> {
             };
         }
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
-            let unequal = self.operator == "{!=}";
-            let Some(a) = lhs.index(self.insensitive) else {
-                return Some(unequal);
-            };
-            return super::local_result(
-                self.values.iter().map(|value| {
-                    let rhs = value.resolve(scope);
-                    let Some(b) = rhs.index(self.insensitive) else {
-                        return Some(unequal);
-                    };
-                    if lhs.is_uncertain() || rhs.is_uncertain() {
-                        return None;
-                    }
-                    let subset = a.is_subset(&b);
-                    Some(match self.operator {
-                        "{<}" => subset,
-                        "{<<}" => subset && !b.is_subset(&a),
-                        _ => (subset && b.is_subset(&a)) != unequal,
-                    })
-                }),
-                true,
-            );
+            return self.compare_sets(lhs, scope);
         }
         if lhs.has_parts() == Some(false) {
             return Some(false);
@@ -679,18 +730,17 @@ impl Comparison<'_> {
                         | Part::PositiveLength
                 )
             });
-            if lhs.projected || has_required_value {
+            if lhs.projection != Projection::Absent || has_required_value {
                 return self.matches_inequality(lhs, values, has_required_value);
             }
         }
-        if self.operator == "="
-            && let Some(left) = lhs.index(self.insensitive)
-        {
+        if self.operator == "=" && lhs.projection != Projection::Absent {
+            let left = lhs.index(self.insensitive);
             return values.any(|rhs| {
                 rhs.parts
                     .iter()
                     .filter_map(|part| part.text(self.insensitive))
-                    .any(|text| left.0.contains(&Some(text)))
+                    .any(|text| left.texts.contains(&text))
             });
         }
         values.any(|rhs| {
@@ -709,9 +759,7 @@ impl Comparison<'_> {
         has_required_value: bool,
     ) -> bool {
         let left = lhs.index(self.insensitive);
-        let count = left
-            .as_ref()
-            .map_or(0, ProjectionIndex::distinct_text_count);
+        let count = left.texts.len();
         if count == 0 && !has_required_value {
             return false;
         }
@@ -721,9 +769,7 @@ impl Comparison<'_> {
             .filter_map(|part| part.minimum_length())
             .max();
         let mut first = None;
-        let single = left
-            .as_ref()
-            .and_then(|index| index.0.iter().flatten().next());
+        let single = left.texts.iter().next();
         values.any(|rhs| {
             rhs.parts.iter().any(|part| {
                 if let Some(lower) = part.minimum_length() {
@@ -739,10 +785,7 @@ impl Comparison<'_> {
                         && minimum.is_some_and(|m| !is_possible_length(&text, m)))
                     || (has_required_value
                         && first.get_or_insert_with(|| text.to_string()) != text.as_ref())
-                    || (count == 1
-                        && left
-                            .as_ref()
-                            .is_some_and(|index| !index.0.contains(&Some(text))))
+                    || (count == 1 && !left.texts.contains(&text))
             })
         })
     }

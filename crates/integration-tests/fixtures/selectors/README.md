@@ -121,6 +121,11 @@ Java `4a9450b` accepts `operation:test(:is(-[error]-> [trait|error=client],
 -[error]-> [trait|error=server]))` and rejects its `:not` counterpart
 for both resolved values. Rust also combines these traversals when they
 reach the same unresolved error.
+For both resolved values Java `4a9450b` also accepts the two traversals as
+separate `:test` arguments or separate `:root` arms, and rejects the
+negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->
+[trait|error=client]) < operation, -[error]-> [trait|error=server] < operation))`.
+Rust retains conditional witnesses across recursive steps and cached roots.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
@@ -286,6 +291,14 @@ a missing field is not. Scalars never satisfy set equality, so `a {!=} a`
 matches in both implementations. Rust preserves this when the scalar text
 or the other operand's projected values are unknown.
 
+Java `4a9450b` finds `trait|example#extra|(keys)|member` equal to
+`trait|(keys)|member` on a resolved error only when the empty structure
+trait `example#extra` is applied. Both projections are then empty. Rust
+keeps the first projection optional during recovery even though it can
+never contain a member. The required `smithy.api#error` key also guarantees
+that `trait|(keys)` differs from the empty `trait|(keys)|member` projection,
+as on resolved errors in Java.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
@@ -295,6 +308,8 @@ the presence of `a`, following the [projection comparison rules](https://smithy.
 Pinned Java compares the whole right operand's string representation
 and ignores `i` for `?=`. Rust treats `?=` as a string comparator, so
 `@{a} ?= TRUE i` matches a present field but `@{a} ?= TRUE` does not.
+`@{id} ?= @{trait|(length)}` fails even when the count is unknown: its text
+cannot be `true` or `false`. Java confirms the miss on resolved errors.
 
 Rust consumes the projection even for `[]|(values)|(first)`, so the
 absent result cannot equal an empty set under `{=}`. Pinned Java stops

@@ -13,6 +13,8 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const MISSING_ERROR_WITH_EXTRA: &str =
+    "@trait structure extra {}\n@mark operation S { errors: [Missing] }";
 const MISSING_INPUT: &str = "@mark operation S { input: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
@@ -283,6 +285,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case(&format!("operation:test(-[error]-> {}:is([trait|error=client], [trait|error=server]){})", ":test(".repeat(55), ")".repeat(55)), "@mark operation S { errors: [Missing] }", false; "deep local tests share one error choice")]
 #[test_case("operation:not(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive error union")]
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, false; "parallel traversals cover one error")]
+#[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server])", MISSING_ERROR, false; "variadic test covers one error")]
+#[test_case("operation:not(:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, true; "cannot negate exhaustive variadic test")]
+#[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=client])", MISSING_ERROR, true; "variadic client alone remains conditional")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [trait|error=client]) < operation, -[error]-> [trait|error=server] < operation))", MISSING_ERROR, false; "recursive client completes membership")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [trait|error=client]) < operation, -[error]-> [trait|error=server]))", MISSING_ERROR, true; "recursive membership needs common witness")]
+#[test_case("operation:in(:is(:recursive(:is(operation, -[error]-> [trait|error=client])) < operation, -[error]-> [trait|error=server] < operation))", MISSING_ERROR, false; "cyclic recursive client completes membership")]
+#[test_case("operation:in(-[error]-> :is([trait|error=server] < operation, [trait|error=client] < operation -[input]-> :is(:recursive(:is(< operation, operation -[error]-> [trait|error=client])) < operation, < operation -[error]-> [trait|error=server] < operation)))", "structure I {}\n@mark operation S { input: I, errors: [Missing] }", false; "pending witness propagates through recursive cycle")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [trait|error=client]), :root(operation -[error]-> [trait|error=server])))", MISSING_ERROR, false; "root alternatives cover one error")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [trait|error=client]), :root(operation -[error]-> [trait|error=client])))", MISSING_ERROR, true; "root client alone remains conditional")]
 #[test_case("operation:not(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, true; "cannot negate exhaustive parallel traversals")]
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], > [trait|error=server] < operation))", MISSING_ERROR, false; "parallel traversals have different witnesses")]
 #[test_case("operation:in(:is(-[error]-> [trait|error=client], > [trait|error=server] < operation))", MISSING_ERROR, true; "parallel membership needs common witness")]
@@ -464,6 +475,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation :not(:root(operation -[error]-> [trait|error=client]) $x(*) [trait|error=client])", MISSING_ERROR, true; "compatible root emission reaches filter")]
 #[test_case("operation :not(:root(operation $e(-[error]->) ${e} [trait|error=client]) $x(*))", MISSING_ERROR, true; "isolated root can read a possible seed")]
 #[test_case("operation :not(:root(operation -[error]-> [trait|error=other]) $x(*))", MISSING_ERROR, false; "impossible root seed cannot reach store")]
+#[test_case("operation:not(-[error]-> [@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}])", MISSING_ERROR_WITH_EXTRA, false; "optional trait projection does not guarantee empty set equality")]
 fn incomplete_relationship_preserves_independent_errors(
     selector: &str,
     body: &str,
@@ -583,6 +595,16 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("input", MISSING_INPUT, ":not([@: @{trait|(keys)|(first)|namespace|(length)} = 0])", false; "optional input trait namespace cannot be empty")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} {!=} x]", false; "unknown first trait key cannot equal a set")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|(first)} {=} x])", false; "unknown first trait key is not a projection")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, "[@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}]", true; "optional trait projection does not guarantee presence")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, ":not([@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}])", true; "optional empty projection can equal a guaranteed empty projection")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, "[@: @{trait|example#extra|(keys)|member} ?= false]", false; "optional empty projection never has an element")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)} {!=} @{trait|(keys)|member}]", false; "required error key witnesses set inequality")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<} @{trait|(keys)|member}])", false; "required error key cannot be in the empty set")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|member} {<<} @{trait|(keys)}]", false; "empty set is a proper subset of required error keys")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{id} ?= @{trait|(length)}])", false; "unknown positive count cannot render a boolean")]
+#[test_case("input", MISSING_INPUT, ":not([@: @{id} ?= @{trait|(length)}])", false; "unknown nonnegative count cannot render a boolean")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{id} ?= @{trait|documentation}])", true; "optional text could render a boolean")]
+#[test_case("error", MISSING_ERROR, "[@: @{id} ?= @{trait|(length)}, TRUE i]", false; "known boolean alternative still matches")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|extra} != @{id|member}]", true; "absent member cannot witness inequality")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|extra} != @{id|member}])", false; "absent member makes inequality a definite miss")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{id|member} != @{trait|extra}])", false; "absent left member also makes inequality a definite miss")]
@@ -639,7 +661,8 @@ fn resolved_conditional_capture(selector: &str, client: Option<&str>, server: Op
 #[test_case("[var|t|trait|sensitive]", false; "known trait survives unavailable traits")]
 #[test_case("[@var|t|trait: @{sensitive} ?= true]", false; "known trait scope survives unavailable traits")]
 #[test_case("[var|t|trait|documentation ?= false]", true; "unavailable traits cannot establish absence")]
-#[test_case("[@: @{var|t|trait|(keys)} {!=} @{var|unset}]", true; "partial keys cannot establish set inequality")]
+#[test_case("[@: @{var|t|trait|(keys)} {!=} @{var|unset}]", false; "known sensitive key disproves equality with empty projection")]
+#[test_case("[@: @{var|t|trait|(keys)} {=} @{var|unset}]", true; "optional keys cannot hide known sensitive key")]
 fn mixed_target_projection(assertion: &str, rejected: bool) {
     check_incomplete_relationship(
         &format!("structure $t(> member >) [var|t|id|name=Missing] {assertion}"),
@@ -849,6 +872,9 @@ fn resolved_error_trait_key_sets(extra: &str, rejected: Option<&str>) {
 
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
+#[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [id|name=A][trait|error=client]) < operation, -[error]-> [id|name=B][trait|error=server] < operation))"; "recursive membership needs same error")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [id|name=A][trait|error=client]), :root(operation -[error]-> [id|name=B][trait|error=server])))"; "root alternatives need same error")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client] < operation, [id|name=B][trait|error=server] < operation))"; "distinct prefixes reach same operation")]
 #[test_case("operation:in(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server] < operation) :is(< operation, operation))"; "membership suffix cannot combine independent errors")]
 #[test_case(RETURNED_OPERATION; "either error can lead back to operation")]
@@ -1828,6 +1854,7 @@ fn cached_root_membership_across_many_applications(selector: &str) {
 #[test_case(512, ":is(:is(:root(string), blob), integer)"; "error root unrelated 512")]
 #[test_case(2048, ":is(:is(:root(string), blob), integer)"; "error root unrelated 2048")]
 #[test_case(2048, &format!("{ERROR_ROOT} :is(< operation, operation) :root(string)"); "error root shared continuation")]
+#[test_case(512, ":is(:root(operation -[error]-> [trait|error=client] :root(string)), :root(operation -[error]-> [trait|error=server] :root(string)))"; "replayed roots retain conditional membership")]
 #[test_case(512, ":root(:is(string, :root(blob)) :recursive(:is(string, operation -[error]-> [trait|error=client])) string)"; "cached rooted union retains first emissions")]
 fn membership_with_missing_error(count: usize, selector: &str) {
     let mut body = String::from("operation O { errors: [Missing] }\n");
