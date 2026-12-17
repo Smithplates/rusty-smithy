@@ -24,6 +24,7 @@ enum Part<'a> {
     Text(&'a str),
     UnknownText,
     UnknownLength,
+    PositiveLength,
     Traits(&'a Traits),
     RequiredTrait(&'a str),
     Node(&'a Value),
@@ -46,7 +47,8 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::PartialId(_) | Self::UnknownText | Self::RequiredTrait(_), Length) => {
+            (Self::RequiredTrait(_), Length) => out.push(Self::PositiveLength),
+            (Self::PartialId(_) | Self::UnknownText, Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::PartialId(Some(_)), Name("member"))
@@ -161,6 +163,15 @@ impl Attribute<'_> {
                 | Part::PartialId(_)
                 | Part::UnknownText
                 | Part::UnknownLength => false,
+                Part::PositiveLength => match self.operator {
+                    ">" | ">=" => self.compare("1"),
+                    // Only a single shared positive count can falsify every inequality.
+                    "!=" => self.values.first().is_some_and(|first| {
+                        !matches!(first.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+                            || self.compare(first)
+                    }),
+                    _ => false,
+                },
                 Part::Length(n) => self.compare(&n.to_string()),
                 _ => self.compare(""),
             }),
