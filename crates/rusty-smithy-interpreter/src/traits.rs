@@ -852,7 +852,7 @@ impl Applications {
                 continue;
             };
             let value = crate::normalize_trait_value(&id, value);
-            if id == defaults::ID && shape_id::is_member_id(&target) {
+            if id == defaults::ID {
                 sources
                     .defaults
                     .record_local(file_index, &target, &value, &location);
