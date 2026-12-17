@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use rusty_smithy_ast::{MAX_INLINE_DEPTH, ShapeKind, SpannedText, Target};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember,
-    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, operation, prelude,
+    Declarations, Diagnostic, DiagnosticKind, Emit, ImportBinding, MetadataValue, Model,
+    ResolvedMember, ResolvedShape, RootKind, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin,
+    lookup_root, operation,
 };
 
 pub(super) struct Resolver<'a, 'd> {
@@ -17,44 +18,49 @@ impl<'a> Resolver<'a, '_> {
     fn resolve_leaf<E>(
         &self,
         source: &str,
-        scope: Scope<'_>,
+        namespace: &str,
+        imports: &BTreeMap<&str, ImportBinding<'_>>,
         text: &SpannedText,
+        is_inline: bool,
         emit: &mut Emit<'_, E>,
     ) -> Result<Option<String>, E> {
+        let scope = Scope::File { namespace, imports };
         let (id, binding) = ShapeId::split(&text.value).resolve(scope, self.declarations);
-        let kind = if self
-            .model
-            .traits
-            .get(&id)
-            .is_some_and(|t| t.contains_key("smithy.api#trait"))
-            || prelude::lookup(&id).is_some_and(|shape| shape.is_public && shape.is_trait)
+        let root = binding.map_or_else(
+            || lookup_root(&id, namespace, self.declarations),
+            |import| import.kind,
+        );
+        let traits = self.model.traits.get(&id);
+        let kind = if matches!(root, Some(RootKind::Trait))
+            || traits.is_some_and(|values| values.contains_key("smithy.api#trait"))
         {
-            DiagnosticKind::TraitTarget(id)
-        } else if !self.declarations.contains_key(&id) && !prelude::is_member_target(&id) {
-            DiagnosticKind::UnknownTarget(id)
+            DiagnosticKind::TraitTarget(id.clone())
+        } else if root.is_none() {
+            DiagnosticKind::UnknownTarget(id.clone())
         } else if self
             .declarations
             .get(&id)
             .is_some_and(|(_, s)| matches!(s.kind, ShapeKind::Operation(_)))
-            || operation::is_io(self.model.traits.get(&id))
+            || operation::is_io(traits)
         {
-            DiagnosticKind::InvalidMemberTarget(id)
+            DiagnosticKind::InvalidMemberTarget(id.clone())
         } else {
             return Ok(Some(id));
         };
         emit(Diagnostic {
             kind,
             primary: SourceRange::new(source, &text.span),
-            related: binding.map(|import| SourceRange::new(source, &import.span)),
+            related: binding.map(|import| SourceRange::new(source, &import.target.span)),
         })?;
-        Ok(None)
+        // Keep named edges for later diagnostics without interning invalid collections.
+        Ok((!is_inline).then_some(id))
     }
 
     pub(super) fn resolve<E>(
         &mut self,
         source: &'a str,
         namespace: &str,
-        imports: &BTreeMap<&str, &SpannedText>,
+        imports: &BTreeMap<&str, ImportBinding<'_>>,
         target: &'a Target,
         depth: usize,
         emit: &mut Emit<'_, E>,
@@ -62,8 +68,7 @@ impl<'a> Resolver<'a, '_> {
         let (shape, span) = match target {
             Target::EnumValue(_) => return Ok(Some(UNIT.into())),
             Target::Absolute(text) | Target::Relative(text) => {
-                let scope = Scope::File { namespace, imports };
-                return self.resolve_leaf(source, scope, text, emit);
+                return self.resolve_leaf(source, namespace, imports, text, depth > 0, emit);
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
                 emit(Diagnostic {
