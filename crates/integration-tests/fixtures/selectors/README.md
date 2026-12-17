@@ -290,6 +290,20 @@ With `errors: [A, B]`, Java reports two unresolved references for
 Rust also rejects the target: A and B can differ. Capturing A twice
 instead rules out the mixed choice.
 
+Java `4a9450b` reports only `Target.UnresolvedShape` for the following
+cases. Rust agrees on the first two:
+
+- `operation $s(*) :not(:not(${s}))` on `@mark operation S {}` with
+  `operation Other { errors: [Missing] }`.
+- `operation :not(:root(operation -[error]-> [trait|error=client]) $x(*) [trait|error=server])`
+  on `@mark operation S { errors: [Missing] }`. The same endpoint cannot
+  be both client and server.
+- On that same operation, Rust also reports `InvalidTraitTarget` for
+  `operation $e(-[error]-> [trait|error=client])` followed by `:not(${e})`
+  or `[var|e ?= false]`, and for `operation :not($e(-[error]-> [trait|error=client]) ${e})`.
+  Possible membership prevents proving absence. With `Missing` resolved,
+  both implementations reject these selectors for client and accept for server.
+
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
 

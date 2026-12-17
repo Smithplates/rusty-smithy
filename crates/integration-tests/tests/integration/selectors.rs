@@ -387,7 +387,13 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure $s(*) :test(> member > dataType [var|s|id|name=S])", "@mark structure S with [Missing] {}", false; "anonymous inherited target can read captured owner")]
 #[test_case("structure:test(> member > operation)", "@mark structure S with [Missing] {}", true; "failed aggregate mixin cannot supply an operation target")]
 #[test_case("enum:test(> member >)", "@mark enum S with [Missing] { X }", true; "failed enum mixin cannot supply a member target")]
+#[test_case("operation $s(*) :not(:not(${s}))", "@mark operation S {}\noperation Other { errors: [Missing] }", false; "unrelated missing error preserves double negation")]
+#[test_case("operation $s(integer) :not(:not(${s}))", "@mark operation S {}\noperation Other { errors: [Missing] }", true; "empty binding fails double negation")]
+#[test_case("operation :not($e(-[error]-> [trait|error=client]) ${e})", MISSING_ERROR, true; "capture inside negation also defeats absence")]
 #[test_case("operation :not(:root(operation -[error]-> [trait|error=client]) $x(*))", MISSING_ERROR, true; "possible root seed reaches store")]
+#[test_case(ROOT_CONTRADICTION, MISSING_ERROR, false; "root emission retains client through store")]
+#[test_case("operation :not(:root(operation $e(-[error]->) ${e} [trait|error=client]) $x(*) [trait|error=server])", MISSING_ERROR, false; "isolated root retains filtered endpoint")]
+#[test_case("operation :not(:root(operation -[error]-> [trait|error=client]) $x(*) [trait|error=client])", MISSING_ERROR, true; "compatible root emission reaches filter")]
 #[test_case("operation :not(:root(operation $e(-[error]->) ${e} [trait|error=client]) $x(*))", MISSING_ERROR, true; "isolated root can read a possible seed")]
 #[test_case("operation :not(:root(operation -[error]-> [trait|error=other]) $x(*))", MISSING_ERROR, false; "impossible root seed cannot reach store")]
 fn incomplete_relationship_preserves_independent_errors(
@@ -396,6 +402,58 @@ fn incomplete_relationship_preserves_independent_errors(
     rejected: bool,
 ) {
     check_incomplete_relationship(selector, body, None, rejected);
+}
+
+const ROOT_CONTRADICTION: &str =
+    "operation :not(:root(operation -[error]-> [trait|error=client]) $x(*) [trait|error=server])";
+
+#[test_case("client"; "unrelated resolved client")]
+#[test_case("server"; "unrelated resolved server")]
+fn captured_double_negation(error: &str) {
+    check_marked_selector(
+        "operation $s(*) :not(:not(${s}))",
+        &format!(
+            "@error(\"{error}\") structure Known {{}}\n@mark operation S {{}}\noperation Other {{ errors: [Known] }}"
+        ),
+        None,
+    );
+}
+
+#[test_case(":not(${e})", true; "possible member defeats negation")]
+#[test_case("[var|e ?= false]", true; "possible member prevents absence")]
+#[test_case("[var|e]", true; "possible member cannot prove presence")]
+#[test_case(":test(${e})", true; "possible member cannot prove existence")]
+#[test_case(":not(:test(${e}))", true; "possible member reaches nested test")]
+#[test_case(":not([var|e|trait|error=server])", false; "projected client cannot be server")]
+#[test_case(":not(${e} $x(*) integer) [var|x ?= false]", false; "possible member cannot write to caller")]
+#[test_case(":not(${e} [trait|error=server])", false; "possible client cannot be server")]
+#[test_case(":not(${e} [trait|error=client])", true; "possible client remains readable")]
+#[test_case("$e(integer) [var|e ?= false]", false; "overwrite clears possible membership")]
+#[test_case("$f(${e}) :not(${f})", true; "copy retains possible membership")]
+fn conditional_capture(assertion: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("operation $e(-[error]-> [trait|error=client]) {assertion}"),
+        MISSING_ERROR,
+        None,
+        rejected,
+    );
+}
+
+#[test_case(ROOT_CONTRADICTION, None, None; "resolved root cannot change error value")]
+#[test_case("operation :not($e(-[error]-> [trait|error=client]) ${e})", Some("example#S"), None; "resolved capture inside negation")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) :not(${e})", Some("example#S"), None; "resolved capture negation")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) [var|e ?= false]", Some("example#S"), None; "resolved capture absence")]
+fn resolved_conditional_capture(selector: &str, client: Option<&str>, server: Option<&str>) {
+    check_marked_selector(
+        selector,
+        "@error(\"client\") structure Missing {}\n@mark operation S { errors: [Missing] }",
+        client,
+    );
+    check_marked_selector(
+        selector,
+        "@error(\"server\") structure Missing {}\n@mark operation S { errors: [Missing] }",
+        server,
+    );
 }
 
 #[test_case("[var|t|trait|sensitive]", false; "known trait survives unavailable traits")]

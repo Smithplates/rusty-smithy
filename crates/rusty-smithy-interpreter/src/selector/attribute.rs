@@ -115,14 +115,18 @@ pub(super) fn choices(
 }
 
 impl<'a> Scope<'a> {
+    pub(super) fn choice(self, identity: *const ()) -> Option<&'static str> {
+        self.context
+            .and_then(|ctx| ctx.choice(identity))
+            .or_else(|| (*self.endpoint.get_or_init(|| identity) == identity).then_some(self.error))
+    }
+
     fn error_value(self, vertex: &'a Vertex<'a>) -> Part<'a> {
         // Only aliases of the same endpoint share a choice. Retain
         // guaranteed lengths for other errors without branching again.
         let identity = std::ptr::from_ref(vertex).cast();
-        if let Some(error) = self.context.and_then(|ctx| ctx.choice(identity)) {
+        if let Some(error) = self.choice(identity) {
             Part::Text(error)
-        } else if *self.endpoint.get_or_init(|| identity) == identity {
-            Part::Text(self.error)
         } else {
             Part::UnknownText(Some(self.error.len()))
         }
@@ -180,7 +184,9 @@ impl Part<'_> {
             }
             (Self::Variables(scope), Key(name)) => {
                 if let Some(context) = scope.context {
-                    out.extend(context.shapes(name).map(|node| Self::Shape(node, scope)));
+                    out.extend(context.shapes(name, scope).map(|node| {
+                        node.map_or(Self::Unavailable, |node| Self::Shape(node, scope))
+                    }));
                 }
             }
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {

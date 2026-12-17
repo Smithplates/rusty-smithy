@@ -234,6 +234,7 @@ struct RootCache {
     seeds: OnceCell<Rc<Matches>>,
     filtered: OnceCell<Rc<Matches>>,
     possible: OnceCell<Rc<Matches>>,
+    emissions: OnceCell<Rc<variables::Candidates>>,
 }
 
 enum Step<'a> {
