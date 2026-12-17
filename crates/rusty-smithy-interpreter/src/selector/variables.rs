@@ -858,7 +858,7 @@ impl<'a> Context<'a> {
                 if matches!(check, Check::Negated) {
                     self.probe = Some(match evidence {
                         Evidence::Possible => Evidence::Definite,
-                        Evidence::Definite => Evidence::Possible,
+                        Evidence::Ordinary | Evidence::Definite => Evidence::Possible,
                     });
                 }
                 let matched = self.run(i, &selector.steps, &mut |j, _| !membership || i == j);
@@ -1231,7 +1231,7 @@ impl<'a> Context<'a> {
                     .count();
                 let (filters, tail) = path.steps.split_at(count);
                 path.steps = tail;
-                let seeds = graph.root_seeds(arg, results, Evidence::Definite);
+                let seeds = graph.root_seeds(arg, results, Evidence::Ordinary);
                 let values = if filters.is_empty() {
                     seeds
                 } else {
