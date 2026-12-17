@@ -1430,6 +1430,17 @@ fn visit_roots<'a>(
                     .and_then(|mixins| local_apply_target(&id, file_index, declarations, mixins))
                     .unwrap_or(exists);
                 let kind = if !exists {
+                    if let Some(mixins) = local_mixins
+                        && visit_external_defaults(
+                            &id,
+                            traits,
+                            (file_index, scope),
+                            (declarations, mixins),
+                            &mut visit,
+                        )
+                    {
+                        continue;
+                    }
                     Kind::UnknownApplyTarget(id)
                 } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                     Kind::ImmutablePrelude(id)
@@ -1452,6 +1463,43 @@ fn visit_roots<'a>(
     }
 }
 
+// Only defaults use alternate occurrences outside the canonical member set.
+fn visit_external_defaults<'a>(
+    id: &str,
+    traits: &'a [Trait],
+    (file, scope): (usize, Scope<'_>),
+    (declarations, mixins): (&Declarations<'_>, &LocalMixins<'_>),
+    visit: &mut impl FnMut(Result<RootApplication<'a>, Diagnostic>),
+) -> bool {
+    let Some((root, _)) = id.split_once('$') else {
+        return false;
+    };
+    let Some(declaration) = declarations.get(root) else {
+        return false;
+    };
+    if declaration.in_file(file).is_some()
+        || mixins
+            .occurrences
+            .external_owner(id, declaration.file_index)
+            .is_none_or(|owner| mixins.occurrences.has_member_in_file(id, owner) != Some(true))
+    {
+        return false;
+    }
+    let mut all_defaults = !traits.is_empty();
+    for annotation in traits {
+        if shape_id::resolve(&annotation.id.value, scope, declarations).0 == defaults::ID {
+            visit(Ok(RootApplication {
+                id: id.into(),
+                shape: None,
+                traits: std::slice::from_ref(annotation),
+            }));
+        } else {
+            all_defaults = false;
+        }
+    }
+    all_defaults
+}
+
 fn local_apply_target(
     id: &str,
     file: usize,
@@ -1459,15 +1507,9 @@ fn local_apply_target(
     mixins: &LocalMixins<'_>,
 ) -> Option<bool> {
     let (root, member) = id.split_once('$')?;
-    if let Some(definition) = mixins.definition(root, file) {
-        return Some(
-            definition
-                .members()
-                .iter()
-                .any(|field| field.name == member),
-        );
+    let declaration = declarations.get(root)?;
+    if declaration.in_file(file).is_none() && !mixins.enum_member_groups(root, member).is_empty() {
+        return Some(true);
     }
-    (declarations.get(root)?.in_file(file).is_none()
-        && !mixins.enum_member_groups(root, member).is_empty())
-    .then_some(true)
+    mixins.occurrences.has_member_in_file(id, file)
 }

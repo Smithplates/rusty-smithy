@@ -28,6 +28,82 @@ pub(in crate::mixins) struct Provider<'d> {
 
 type Occurrence = (String, usize);
 
+#[derive(Default)]
+pub(crate) struct Occurrences {
+    roots: HashMap<String, HashMap<usize, usize>>,
+    incompatible: HashSet<String>,
+    members: HashMap<String, BTreeMap<usize, bool>>,
+    rejected: HashMap<String, HashSet<usize>>,
+    contested: HashSet<String>,
+}
+
+impl Occurrences {
+    pub(crate) fn needs_default_checks(&self) -> bool {
+        !self.incompatible.is_empty() || !self.contested.is_empty()
+    }
+
+    pub(crate) fn is_incompatible(&self, root: &str) -> bool {
+        self.incompatible.contains(root)
+    }
+
+    pub(crate) fn affects_default(&self, id: &str, target: &str) -> bool {
+        self.contested.contains(id) || self.is_incompatible(target)
+    }
+
+    pub(crate) fn are_compatible(&self, root: &str, first: usize, second: usize) -> bool {
+        first == second
+            || self.roots.get(root).is_some_and(|groups| {
+                groups
+                    .get(&first)
+                    .is_some_and(|group| groups.get(&second) == Some(group))
+            })
+    }
+
+    pub(crate) fn is_rejected(&self, member: &str, file: usize) -> Option<bool> {
+        let (root, _) = member.split_once('$')?;
+        self.roots.get(root)?.contains_key(&file).then(|| {
+            self.rejected
+                .get(member)
+                .is_some_and(|files| files.contains(&file))
+        })
+    }
+
+    pub(crate) fn has_member_in_file(&self, id: &str, file: usize) -> Option<bool> {
+        let (root, _) = id.split_once('$')?;
+        self.roots.get(root)?.contains_key(&file).then(|| {
+            self.members
+                .get(id)
+                .is_some_and(|members| members.contains_key(&file))
+        })
+    }
+
+    pub(crate) fn external_owner(&self, id: &str, canonical: usize) -> Option<usize> {
+        let Some(members) = self.members.get(id) else {
+            return Some(canonical);
+        };
+        if members.get(&canonical) == Some(&false) {
+            return Some(canonical);
+        }
+        let mut eligible = members.iter().filter(|&(_, rejected)| !rejected);
+        let Some((&owner, _)) = eligible.next() else {
+            return members.contains_key(&canonical).then_some(canonical);
+        };
+        let (root, _) = id.split_once('$')?;
+        eligible
+            .all(|(&file, _)| self.are_compatible(root, owner, file))
+            .then_some(owner)
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct DefinitionKey<'a> {
+    root: &'a str,
+    kind: &'static str,
+    members: Vec<(&'a str, ComparisonTarget<'a>)>,
+    parents: Vec<(&'a str, Option<usize>)>,
+    enum_group: Option<usize>,
+}
+
 struct DefaultParents {
     owner: Occurrence,
     parents: Vec<Occurrence>,
@@ -144,8 +220,7 @@ pub(crate) struct LocalMixins<'d> {
     enum_representatives: Vec<Occurrence>,
     enum_member_groups: HashMap<String, HashMap<String, Vec<usize>>>,
     default_parents: Vec<DefaultParents>,
-    // Empty targets are unresolved; None marks differing resolved targets.
-    member_targets: HashMap<String, HashMap<String, Option<String>>>,
+    pub(crate) occurrences: Rc<Occurrences>,
 }
 
 impl<'d> LocalMixins<'d> {
@@ -170,18 +245,6 @@ impl<'d> LocalMixins<'d> {
             .get(id)
             .and_then(|members| members.get(member))
             .map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn contested_member_targets(&self) -> HashSet<String> {
-        self.member_targets
-            .iter()
-            .flat_map(|(root, members)| {
-                members
-                    .iter()
-                    .filter(|(_, target)| target.is_none())
-                    .map(move |(name, _)| format!("{root}${name}"))
-            })
-            .collect()
     }
 
     pub(crate) fn enum_kind(&self, group: usize) -> EnumKind {
@@ -253,6 +316,7 @@ impl<'d> LocalMixins<'d> {
         }
         let mut schedule = super::unique_parents(&raw);
         let Ok(order) = super::order(&mut schedule, |_, _| Ok::<_, Infallible>(()));
+        let mut definition_order = Vec::new();
         for key in order {
             let ((id, file), bases) = &nodes[key];
             let (id, file) = (*id, *file);
@@ -290,16 +354,12 @@ impl<'d> LocalMixins<'d> {
             if provider.enum_inheritance.is_some() {
                 result.enum_order.push((id.into(), file));
             }
-            result.index_members(id, &provider);
-            drop(
-                result
-                    .providers
-                    .entry(id.into())
-                    .or_default()
-                    .insert(file, provider),
-            );
+            definition_order.push((id, file, edges));
+            let providers = result.providers.entry(id.into()).or_default();
+            drop(providers.insert(file, provider));
         }
         result.index_enum_groups();
+        result.occurrences = Rc::new(result.index_occurrences(&definition_order, parent_file));
         result
     }
 
@@ -328,21 +388,64 @@ impl<'d> LocalMixins<'d> {
         }
     }
 
-    fn index_members(&mut self, id: &str, provider: &Provider<'_>) {
-        let targets = self.member_targets.entry(id.into()).or_default();
-        for member in provider.definition.members() {
-            let _ = targets
-                .entry(member.name.clone())
-                .and_modify(|target| {
-                    if target
-                        .as_ref()
-                        .is_some_and(|previous| *previous != member.target)
-                    {
-                        *target = None;
-                    }
-                })
-                .or_insert_with(|| Some(member.target.clone()));
+    fn index_occurrences<'a>(
+        &'a self,
+        order: &[(&'a str, usize, Vec<Parent<'a>>)],
+        parent_file: impl Fn(&str, usize) -> Option<usize>,
+    ) -> Occurrences {
+        let mut index = Occurrences::default();
+        let mut keys = HashMap::new();
+        let mut member_targets = HashMap::new();
+        for &(root, file, ref parents) in order {
+            let provider = &self.providers[root][&file];
+            let key = DefinitionKey {
+                root,
+                kind: provider.definition.keyword(),
+                members: sorted_targets(&provider.definition, &provider.rejections),
+                enum_group: self.enum_group(root, file),
+                parents: parents
+                    .iter()
+                    .map(|edge| {
+                        let group = (!edge.cyclic)
+                            .then(|| {
+                                index
+                                    .roots
+                                    .get(edge.id)?
+                                    .get(&parent_file(edge.id, file)?)
+                                    .copied()
+                            })
+                            .flatten();
+                        (edge.id, group)
+                    })
+                    .collect(),
+            };
+            let next = keys.len();
+            let group = *keys.entry(key).or_insert(next);
+            let groups = index.roots.entry(root.into()).or_default();
+            if groups.values().next().is_some_and(|&first| first != group) {
+                let _ = index.incompatible.insert(root.into());
+            }
+            let _ = groups.insert(file, group);
+            for member in provider.rejections.rejected_members(root) {
+                let _ = index.rejected.entry(member).or_default().insert(file);
+            }
+            for member in provider.definition.members() {
+                let id = format!("{root}${}", member.name);
+                let rejected = provider.rejections.has_rejected_member(&member.name);
+                let target = (member.target.as_str(), rejected);
+                if *member_targets.entry(id.clone()).or_insert(target) != target {
+                    let _ = index.contested.insert(id.clone());
+                }
+                let _ = index.members.entry(id).or_default().insert(file, rejected);
+            }
         }
+        index
+            .contested
+            .extend(index.members.iter().filter_map(|(id, files)| {
+                let (root, _) = id.split_once('$')?;
+                (files.len() != index.roots[root].len()).then(|| id.clone())
+            }));
+        index
     }
 
     fn index_enum_groups(&mut self) {

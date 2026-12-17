@@ -169,6 +169,15 @@ Repeating the client exclusion accepts server. Negating the two opposite
 exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
 missing error; Rust also rejects exclusions that leave no legal value on
 the same endpoint.
+An arm that tests for a client and then excludes that client has no
+witness. Pairing it with the corresponding server arm cannot qualify the
+operation. Java rejects either resolved value; Rust also rejects the
+application when the shared error is missing.
+The same contradiction survives wrapping in `:is` or continuing through a
+shared `:root`. An exhaustive positive test still admits an ordinary uncertain
+exclusion in Rust. Inserting an identity `:is(operation)` or reversing the
+filters does not change that result. Java `4a9450b` accepts the resolved
+server control and rejects the client control in each case.
 For `operation:not(:not(-[error]-> [trait|error=client])
 :test(-[error]-> [trait|error=client]))`, all four assignments of two resolved
 errors match in Java `4a9450b`. Rust also matches when both errors are missing:

@@ -1063,17 +1063,16 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             syntax,
             ..
         } = roots;
-        if self.use_local {
-            let defaults = &mut sources.defaults;
-            defaults.contested_members = expansion.local_mixins.contested_member_targets();
-            if !defaults.contested_members.is_empty()
+        let occurrences = &expansion.local_mixins.occurrences;
+        if self.use_local
+            && (occurrences.needs_default_checks()
                 || declarations.values().any(|d| {
-                    d.has_kind_conflict
-                        || (!d.repeats.is_empty() && matches!(d.shape.kind, ShapeKind::Enum { .. }))
-                })
-            {
-                defaults.track_locals();
-            }
+                    !d.repeats.is_empty() && matches!(d.shape.kind, ShapeKind::Enum { .. })
+                }))
+        {
+            sources
+                .defaults
+                .track_locals(std::rc::Rc::clone(occurrences));
         }
         for (file_index, ((&(source, document), state), mut syntax)) in
             self.files.iter().zip(self.states).zip(syntax).enumerate()
@@ -1466,7 +1465,19 @@ impl<'d> FileResolver<'_, 'd> {
         remaining.merge(
             self.file_index,
             applications.into_iter().filter(|app| {
-                app.is_apply || app.id == mixins::MIXIN || !rejected.contains(&app.target)
+                if app.is_apply || app.id == mixins::MIXIN {
+                    return true;
+                }
+                // Defaults need a usable local target. Other traits can still
+                // validate the member itself when its target is unresolved.
+                if app.id == defaults::ID
+                    && let Some(rejected) = local_mixins
+                        .occurrences
+                        .is_rejected(&app.target, self.file_index)
+                {
+                    return !rejected;
+                }
+                !rejected.contains(&app.target)
             }),
             |id| self.has_trait(id, TRAIT_ID),
             (self.declarations, Some(local_mixins)),
