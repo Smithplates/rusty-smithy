@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
@@ -116,8 +115,10 @@ impl Vertex<'_> {
     }
 
     pub(super) fn may_inherit(&self, id: &str) -> bool {
-        self.settled_traits
-            .is_some_and(|settled| !settled.contains(id))
+        self.settled_traits.as_ref().map_or_else(
+            || self.requires_trait(crate::mixins::MIXIN),
+            |settled| !settled.contains(id),
+        )
     }
 
     pub(super) fn requires_trait(&self, id: &str) -> bool {
@@ -158,8 +159,8 @@ pub(super) struct Graph<'a> {
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
     pub has_missing_errors: bool,
-    pub has_incomplete_mixins: bool,
-    trait_definitions: OnceCell<Vec<usize>>,
+    pub open_trait_sources: Vec<usize>,
+    trait_definitions: Vec<usize>,
     pub string_targets: Vec<usize>,
     missing: Vec<MissingEdge<'a>>,
 }
@@ -205,6 +206,9 @@ impl<'a> Graph<'a> {
             let Some(Cow::Borrowed(traits)) = graph.nodes[index].traits else {
                 continue;
             };
+            if traits.contains_key(super::TRAIT) {
+                graph.trait_definitions.push(index);
+            }
             for id in traits.keys() {
                 let _ = graph.edge(index, "trait", id);
             }
@@ -225,7 +229,7 @@ impl<'a> Graph<'a> {
             for (id, settled) in recovery.settled_traits {
                 if let Some(&i) = graph.ids.get(id) {
                     graph.nodes[i].settled_traits = Some(settled);
-                    graph.has_incomplete_mixins = true;
+                    graph.open_trait_sources.push(i);
                 }
             }
             for (owner, errors) in recovery.missing_errors {
@@ -245,27 +249,37 @@ impl<'a> Graph<'a> {
         graph
     }
 
-    pub(super) fn possible_traits(&self, source: usize) -> impl Iterator<Item = usize> + '_ {
-        let node = &self.nodes[source];
-        self.trait_definitions
-            .get_or_init(|| {
-                self.nodes[..self.root_count]
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, node)| {
-                        node.traits
-                            .as_ref()?
-                            .contains_key(super::TRAIT)
-                            .then_some(i)
-                    })
-                    .collect()
-            })
-            .iter()
-            .copied()
-            .filter(|&i| {
-                node.traits.is_none()
-                    || matches!(&self.nodes[i].id, VertexId::Known(id) if node.may_inherit(id))
-            })
+    fn is_trait_definition(&self, index: usize) -> bool {
+        // Definitions are collected in vertex order.
+        self.trait_definitions.binary_search(&index).is_ok()
+    }
+
+    pub(super) fn may_inherit_trait(&self, source: usize, id: &str) -> bool {
+        self.nodes[source].may_inherit(id)
+            && self
+                .ids
+                .get(id)
+                .is_some_and(|&i| self.is_trait_definition(i))
+    }
+
+    // Probe only the opposite endpoint set, without materializing every
+    // potential application as an edge in the ordinary graph.
+    pub(super) fn possible_traits(
+        &self,
+        index: usize,
+        reverse: bool,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let candidates: &[usize] = if reverse && self.is_trait_definition(index) {
+            &self.open_trait_sources
+        } else if !reverse && self.nodes[index].has_open_traits() {
+            &self.trait_definitions
+        } else {
+            &[]
+        };
+        candidates.iter().copied().filter(move |&other| {
+            let (source, definition) = if reverse { (other, index) } else { (index, other) };
+            matches!(&self.nodes[definition].id, VertexId::Known(id) if self.nodes[source].may_inherit(id))
+        })
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
@@ -371,7 +385,7 @@ impl<'a> Graph<'a> {
                 .or_insert_with(|| self.placeholder(VertexId::Known(target.into()), kind));
             // A compatible member reference may have created this vertex first.
             if label == "mixin" && self.nodes[dest].required_trait.is_none() {
-                self.has_incomplete_mixins = true;
+                self.open_trait_sources.push(dest);
                 self.require_trait(dest, crate::mixins::MIXIN);
             }
             self.link(owner, label, dest);
