@@ -6,7 +6,9 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Model, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    Model, Scope, ShapeId, SourceRange, Traits,
+    indexes::{IDX, INDEXED, IndexLocations},
+    metadata, namespace, prelude,
 };
 
 #[derive(Default)]
@@ -79,7 +81,7 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
     }
     Some(Trait {
         id: SpannedText {
-            value: crate::indexes::IDX.into(),
+            value: IDX.into(),
             span: index.span.clone(),
         },
         value: Some(Node {
@@ -303,22 +305,32 @@ impl Applications {
         warn_before(usize::MAX, emit)
     }
 
-    pub(super) fn take_values(&mut self, origins: &mut Origins) -> BTreeMap<String, Traits> {
+    pub(super) fn take_values(
+        &mut self,
+        origins: &mut Origins,
+        index_locations: &mut IndexLocations,
+    ) -> BTreeMap<String, Traits> {
         std::mem::take(&mut self.values)
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
                 let locations = origins.entry(target.clone()).or_default();
-                (
-                    target,
-                    values
-                        .into_iter()
-                        .map(|(id, (value, origin))| {
-                            drop(locations.insert(id.clone(), origin));
-                            (id, value)
-                        })
-                        .collect(),
-                )
+                let values = values
+                    .into_iter()
+                    .map(|(id, (value, origin))| {
+                        if matches!(id.as_str(), IDX | INDEXED) {
+                            drop(
+                                index_locations
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .insert(target.clone(), origin.first.clone()),
+                            );
+                        }
+                        drop(locations.insert(id.clone(), origin));
+                        (id, value)
+                    })
+                    .collect();
+                (target, values)
             })
             .collect()
     }

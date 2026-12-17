@@ -1,13 +1,13 @@
 //! Only `with` edges participate in the dependency order, never data targets.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::is_valid_absolute_root_id;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
     ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
-    indexes::{IDX, INDEXED, is_valid_indexed_value},
+    indexes::{IDX, INDEXED, IndexLocations, is_valid_indexed_value},
 };
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
@@ -101,11 +101,11 @@ pub(super) fn expand<E>(
     ordered: &[&str],
     parents: &Parents,
     declarations: &Declarations<'_>,
-    indexed_locations: &mut BTreeMap<String, SourceRange>,
+    index_locations: &mut IndexLocations,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for &id in ordered {
-        if let Err((position, kind)) = model.inherit(id, &parents[id], indexed_locations) {
+        if let Err((position, kind)) = model.inherit(id, &parents[id], index_locations) {
             let declaration = &declarations[id];
             let parent = &parents[id][position];
             emit(Diagnostic {
@@ -126,42 +126,45 @@ pub(super) fn expand<E>(
 
 #[derive(Default)]
 struct InheritedTraits {
-    values: Traits,
-    indexed_location: Option<SourceRange>,
+    values: BTreeMap<String, (Value, Option<SourceRange>)>,
 }
 
 impl InheritedTraits {
-    fn insert(&mut self, id: &str, value: &Value, indexed_location: Option<&SourceRange>) {
-        if id == INDEXED {
-            // Keep malformed annotations on their original applications.
-            if !is_valid_indexed_value(value) {
-                return;
-            }
-            self.indexed_location = indexed_location.cloned();
+    fn insert(&mut self, id: &str, value: &Value, parent: &str, index_locations: &IndexLocations) {
+        // Keep malformed `indexed` annotations on their original applications.
+        if id == INDEXED && !is_valid_indexed_value(value) {
+            return;
         }
-        drop(self.values.insert(id.into(), value.clone()));
+        let location = index_locations
+            .get(id)
+            .and_then(|ranges| ranges.get(parent))
+            .cloned();
+        drop(self.values.insert(id.into(), (value.clone(), location)));
     }
 
     fn apply(
         self,
         traits: &mut BTreeMap<String, Traits>,
         target: impl Into<String>,
-        indexed_locations: &mut BTreeMap<String, SourceRange>,
+        index_locations: &mut IndexLocations,
     ) {
         if self.values.is_empty() {
             return;
         }
         let target = target.into();
-        if let Some(location) = self.indexed_location
-            && !traits
-                .get(&target)
-                .is_some_and(|local| local.contains_key(INDEXED))
-        {
-            drop(indexed_locations.insert(target.clone(), location));
-        }
-        let local = traits.entry(target).or_default();
-        for (id, value) in self.values {
-            let _ = local.entry(id).or_insert(value);
+        let local = traits.entry(target.clone()).or_default();
+        for (id, (value, location)) in self.values {
+            if let Entry::Vacant(entry) = local.entry(id) {
+                if let Some(location) = location {
+                    drop(
+                        index_locations
+                            .entry(entry.key().clone())
+                            .or_default()
+                            .insert(target.clone(), location),
+                    );
+                }
+                let _ = entry.insert(value);
+            }
         }
     }
 }
@@ -226,7 +229,7 @@ pub(super) fn inherit_shape_traits<E>(
     traits: &mut BTreeMap<String, Traits>,
     ordered: &[&str],
     parents: &Parents,
-    indexed_locations: &mut BTreeMap<String, SourceRange>,
+    index_locations: &mut IndexLocations,
     keyword: impl Fn(&str) -> Option<&'static str>,
     mut invalid: impl FnMut(&str, Kind) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -258,15 +261,14 @@ pub(super) fn inherit_shape_traits<E>(
                 && let Ok(values) =
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
-                let location = indexed_locations.get(parent);
                 for (trait_id, value) in values {
                     if trait_id != MIXIN && !local.contains(trait_id) {
-                        inherited.insert(trait_id, value, location);
+                        inherited.insert(trait_id, value, parent, index_locations);
                     }
                 }
             }
         }
-        inherited.apply(traits, id, indexed_locations);
+        inherited.apply(traits, id, index_locations);
     }
     Ok(())
 }
@@ -280,17 +282,17 @@ impl Model {
         let ordered = order(parents, |id, pos| {
             Err(Kind::MixinCycle(parents[id][pos].clone()))
         })?;
-        let mut indexed_locations = BTreeMap::new();
+        let mut index_locations = IndexLocations::new();
         inherit_shape_traits(
             &mut self.traits,
             &ordered,
             parents,
-            &mut indexed_locations,
+            &mut index_locations,
             |id| self.shapes.get(id).map(ResolvedShape::keyword),
             |_, kind| Err(kind),
         )?;
         for id in ordered {
-            self.inherit(id, &parents[id], &mut indexed_locations)
+            self.inherit(id, &parents[id], &mut index_locations)
                 .map_err(|(_, kind)| kind)?;
         }
         self.infer_enum_values();
@@ -301,7 +303,7 @@ impl Model {
         &mut self,
         id: &str,
         parents: &[String],
-        indexed_locations: &mut BTreeMap<String, SourceRange>,
+        index_locations: &mut IndexLocations,
     ) -> Result<(), (usize, Kind)> {
         let local = self
             .shapes
@@ -357,10 +359,9 @@ impl Model {
                     let inherited = member_traits
                         .entry(format!("{id}${}", field.name))
                         .or_default();
-                    let indexed_location = indexed_locations.get(&parent_member);
                     for (id, value) in values {
                         if id != IDX {
-                            inherited.insert(id, value, indexed_location);
+                            inherited.insert(id, value, &parent_member, index_locations);
                         }
                     }
                 }
@@ -394,7 +395,7 @@ impl Model {
             _ => {}
         }
         for (target, inherited) in member_traits {
-            inherited.apply(&mut self.traits, target, indexed_locations);
+            inherited.apply(&mut self.traits, target, index_locations);
         }
         Ok(())
     }

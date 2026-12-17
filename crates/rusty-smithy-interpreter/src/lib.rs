@@ -444,27 +444,21 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         )?;
     }
     let mut origins = traits::Origins::default();
+    let mut index_locations = indexes::IndexLocations::new();
     let mut resolver = target::Resolver {
         declarations: &declarations,
         model: Model {
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
-            traits: applications.take_values(&mut origins),
+            traits: applications.take_values(&mut origins, &mut index_locations),
         },
     };
-    let mut indexed_locations = origins
-        .iter()
-        .filter_map(|(target, traits)| {
-            let origin = traits.get(indexes::INDEXED)?;
-            Some((target.clone(), origin.first.clone()))
-        })
-        .collect();
     let mut invalid_mixins = BTreeSet::new();
     mixins::inherit_shape_traits(
         &mut resolver.model.traits,
         &order,
         &mixins,
-        &mut indexed_locations,
+        &mut index_locations,
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id, kind| {
             let _ = invalid_mixins.insert(id.to_owned());
@@ -484,14 +478,14 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         &order,
         &mixins,
         &declarations,
-        &mut indexed_locations,
+        &mut index_locations,
         emit,
     )?;
     for (_, aggregate) in &mut ordered {
         aggregate.align_inline(&model.shapes);
     }
     model.check_enums(&ordered, &origins, emit)?;
-    model.check_indexes(&declarations, &origins, &indexed_locations, emit)?;
+    model.check_indexes(&declarations, &index_locations, emit)?;
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &origins, emit)?;
     model.check_trait_values(&origins, &invalid_mixins, emit)?;
