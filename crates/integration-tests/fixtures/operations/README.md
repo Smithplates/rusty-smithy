@@ -34,7 +34,7 @@ separate lines, then the indicated body:
 | `@trait operation O {}` or `apply O @trait` | `TraitTarget`; using `@O` also reports `TraitValue` | Invalid trait definition at `@trait`; `@O` reports that `O` is not a trait definition |
 | `@mixin operation O { input := {} }` or named output with `apply O @mixin` | `Model` error at the operation in IDL and JSON | Invalid operation target at the I/O reference; omitted or explicit `smithy.api#Unit` and valid errors remain accepted |
 | `operation O { output := {} }` then `string OOutput` | Conflicting definitions | Duplicate ID with both locations |
-| `operation Read { input := {} }` and `structure READINPUT {}` in either order | `ShapeIdConflict` | Duplicate ID at the second declaration, related to the first |
+| `operation Read { input := {} }` and `structure READINPUT {}` in either order | `ShapeIdConflict` on both declarations | `ShapeCaseCollision` at the second declaration, related to the first |
 | `operation O {input := {} }` then `structure OInput {}` | Equivalent duplicate accepted | Strict duplicate policy until model reconciliation |
 | `operation O {input: String}` | Expected whitespace before `}` | [OperationBody](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-OperationBody) permits optional whitespace; assembly rejects the scalar |
 | `operation Read { input: smithy.api#TraitDiffRule }` | `PrivateAccess` outside `smithy.api`; valid in `smithy.api` | Unknown target outside `smithy.api`; valid in `smithy.api` |

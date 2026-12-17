@@ -216,7 +216,8 @@ pub(super) fn resolve<'d>(
             {
                 return None;
             }
-            let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
+            let structure = definition
+                .map(|declaration| matches!(declaration.shape.kind, ShapeKind::Structure { .. }));
             let trait_value = |trait_id: &str| file.applications.trait_value(&id, trait_id);
             let location = || SourceRange::new(file.source, &text.span);
             if let Err(kind) =
@@ -227,11 +228,7 @@ pub(super) fn resolve<'d>(
                     primary: location(),
                     related: import
                         .map(|target| SourceRange::new(file.source, &target.span))
-                        .or_else(|| {
-                            definition.map(|&(index, shape)| {
-                                SourceRange::new(file.files[index].0, &shape.name.span)
-                            })
-                        }),
+                        .or_else(|| definition.map(crate::Declaration::name_range)),
                 });
             } else if is_io(|id| trait_value(id).is_some()) {
                 if let Some(first) = used.get(&id) {

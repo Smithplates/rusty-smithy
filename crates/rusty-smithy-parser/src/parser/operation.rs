@@ -6,7 +6,7 @@ use rusty_smithy_ast::{
     SpannedText,
 };
 
-use super::{IdContext, Kind, ParseError, Parser};
+use super::{Kind, ParseError, Parser};
 
 impl Parser<'_> {
     pub(super) fn parse_operation(
@@ -104,8 +104,7 @@ impl Parser<'_> {
     }
 
     fn operation_target(&mut self) -> Result<SpannedText, ParseError> {
-        let first = self.expect(Kind::Identifier, "expected operation target")?;
-        let span = self.parse_shape_id(first, IdContext::Target)?;
+        let span = self.parse_root_id("expected operation target", "expected shape name")?;
         Ok(self.name(span))
     }
 }
