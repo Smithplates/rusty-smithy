@@ -7,6 +7,12 @@ use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape, mixins::namespa
 
 const RESOURCE_IDENTIFIER: &str = "smithy.api#resourceIdentifier";
 
+struct IdentifierBindings<'a> {
+    members: BTreeMap<&'a str, &'a str>,
+    // Keep valid bindings even when another member failed validation.
+    status: Result<(), Option<String>>,
+}
+
 impl ResolvedResource {
     pub(super) fn bindings(&self) -> impl Iterator<Item = Relationship<'_>> {
         self.lifecycle
@@ -130,20 +136,15 @@ impl Model {
                 continue;
             };
             let collection = matches!(role, "create" | "list" | "collectionOperations");
-            let bindings = match self.identifier_bindings(resource, &op.input, false) {
-                Ok(bindings) => bindings,
-                Err(None) => continue,
-                Err(Some(name)) => {
-                    report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
-                    continue;
-                }
-            };
-            if (bindings.len() == resource.identifiers.len()) == collection
-                || (collection
-                    && inherited
-                        .is_some_and(|names| names.iter().any(|name| !bindings.contains_key(name))))
-                || !self.has_lifecycle_traits(role, target)
-            {
+            let input = self.identifier_bindings(resource, &op.input, false);
+            let bindings = &input.members;
+            let invalid_binding = input.status.is_ok()
+                && ((bindings.len() == resource.identifiers.len()) == collection
+                    || (collection
+                        && inherited.is_some_and(|names| {
+                            names.iter().any(|name| !bindings.contains_key(name))
+                        })));
+            if invalid_binding || !self.has_lifecycle_traits(role, target) {
                 report(
                     id,
                     edge,
@@ -155,12 +156,18 @@ impl Model {
             }
             let output = self.identifier_bindings(resource, &op.output, false);
             for (io, identifiers, list_output) in [
-                (&op.input, Ok(bindings), false),
+                (&op.input, input, false),
                 (&op.output, output, role == "list"),
             ] {
-                if let Err(Some(name)) = identifiers.and_then(|bindings| {
-                    self.bind_properties(resource, io, role, list_output, bindings, &mut unused)
-                }) {
+                let properties = self.bind_properties(
+                    resource,
+                    io,
+                    role,
+                    list_output,
+                    identifiers.members,
+                    &mut unused,
+                );
+                if let Err(Some(name)) = identifiers.status.and(properties) {
                     report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
                 }
             }
@@ -193,27 +200,33 @@ impl Model {
         resource: &ResolvedResource,
         structure: &'a str,
         inferred: bool,
-    ) -> Result<BTreeMap<&'a str, &'a str>, Option<String>> {
+    ) -> IdentifierBindings<'a> {
+        let mut status = Ok(());
         let mut selected = BTreeMap::new();
         let mut explicit = BTreeMap::new();
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(structure) else {
-            return Ok(BTreeMap::new());
+            return IdentifierBindings {
+                members: BTreeMap::new(),
+                status,
+            };
         };
         for (member, traits) in self.members_with_traits(structure, shape) {
             let required = traits.is_some_and(|values| values.contains_key("smithy.api#required"));
             if let Some(value) = traits.and_then(|values| values.get(RESOURCE_IDENTIFIER)) {
-                let MetadataValue::String(name) = value else {
-                    // Already reported by check_explicit_identifiers.
-                    return Err(None);
+                let name = match value {
+                    MetadataValue::String(name) if !name.is_empty() => name,
+                    _ => {
+                        // Already reported by check_explicit_identifiers.
+                        status = status.and(Err(None));
+                        continue;
+                    }
                 };
-                if name.is_empty() {
-                    return Err(None);
-                }
                 if (!inferred && !resource.identifiers.contains_key(name))
                     || !required
                     || !self.is_string_target(namespace(structure), &member.target)
                 {
-                    return Err(Some(name.clone()));
+                    status = status.and(Err(Some(name.clone())));
+                    continue;
                 }
                 let _ = explicit.insert(name.as_str(), (member, required));
             } else {
@@ -221,13 +234,14 @@ impl Model {
             }
         }
         selected.extend(explicit);
-        Ok(selected
+        let members = selected
             .into_iter()
             .filter(|(name, (member, required))| {
                 *required && resource.identifiers.get(*name) == Some(&member.target)
             })
             .map(|(name, (member, _))| (name, member.name.as_str()))
-            .collect())
+            .collect();
+        IdentifierBindings { members, status }
     }
 
     fn bind_properties(
@@ -283,13 +297,14 @@ impl Model {
         };
         // A nested structure supplies properties, not another set of IO
         // identifiers. Collection elements can represent individual resources.
-        let bindings = if collection {
-            self.identifier_bindings(resource, target, implicit)?
-        } else {
-            BTreeMap::new()
-        };
-        self.bind_fields(resource, target, unused, implicit, bindings)
-            .map_err(Some)
+        if !collection {
+            return self
+                .bind_fields(resource, target, unused, implicit, BTreeMap::new())
+                .map_err(Some);
+        }
+        let bindings = self.identifier_bindings(resource, target, implicit);
+        let fields = self.bind_fields(resource, target, unused, implicit, bindings.members);
+        bindings.status.and(fields.map_err(Some))
     }
 
     fn bind_fields(
@@ -305,6 +320,7 @@ impl Model {
         };
         let identifiers: BTreeSet<_> = bindings.into_values().collect();
         let mut bound = BTreeSet::new();
+        let mut error = None;
         for (member, traits) in self.members_with_traits(id, shape) {
             if identifiers.contains(member.name.as_str()) {
                 continue;
@@ -314,10 +330,16 @@ impl Model {
                 Some(MetadataValue::Object(args)) => match args.get("name") {
                     Some(MetadataValue::String(name)) => Some(name),
                     None => None,
-                    _ => return Err(member.name.clone()),
+                    _ => {
+                        let _ = error.get_or_insert(&member.name);
+                        continue;
+                    }
                 },
                 None => None,
-                _ => return Err(member.name.clone()),
+                _ => {
+                    let _ = error.get_or_insert(&member.name);
+                    continue;
+                }
             };
             if alias.is_none()
                 && traits.is_some_and(|values| {
@@ -344,15 +366,15 @@ impl Model {
                     let _ = unused.remove(name.as_str());
                     let first = bound.insert(name);
                     if !implicit && (!first || target != &member.target) {
-                        return Err(name.clone());
+                        let _ = error.get_or_insert(name);
                     }
                 }
                 None if !implicit && (property.is_some() || !resource.properties.is_empty()) => {
-                    return Err(name.clone());
+                    let _ = error.get_or_insert(name);
                 }
                 None => {}
             }
         }
-        Ok(())
+        error.map_or(Ok(()), |name| Err(name.clone()))
     }
 }
