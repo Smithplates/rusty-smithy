@@ -111,7 +111,47 @@ impl<'a> Parser<'a> {
                 steps.push(Step::Type("*"));
             }
         }
-        (!steps.is_empty()).then(|| Self::selector(position, steps))
+        (!steps.is_empty()).then(|| Self::selector(position, Self::combine_exclusions(steps)))
+    }
+
+    // Filters keep the same input. Evaluate their exclusions as one negated
+    // union so complementary witnesses meet before either becomes a bool.
+    // Traversals start a new group; unrelated endpoints keep distinct pins.
+    fn combine_exclusions(steps: Vec<Step<'a>>) -> Vec<Step<'a>> {
+        if steps
+            .iter()
+            .filter(|s| matches!(s, Step::Not(_)))
+            .nth(1)
+            .is_none()
+        {
+            return steps;
+        }
+        let mut result = Vec::with_capacity(steps.len());
+        let mut exclusions = Vec::new();
+        let mut steps = steps.into_iter().peekable();
+        while let Some(step) = steps.next() {
+            match step {
+                Step::Not(arg) if arg.steps.needs_error_choices(false) => {
+                    exclusions.push(arg.steps);
+                }
+                _ => result.push(step),
+            }
+            if !exclusions.is_empty() && !steps.peek().is_some_and(Step::is_filter) {
+                let position = exclusions[0].error_continuations.borrow().position;
+                let predicate = Self::alternatives(position, std::mem::take(&mut exclusions));
+                result.push(Step::Not(predicate));
+            }
+        }
+        result
+    }
+
+    fn alternatives(position: usize, mut arms: Vec<Selector<'a>>) -> Predicate<'a> {
+        let selector = if arms.len() == 1 {
+            arms.remove(0)
+        } else {
+            Self::selector(position, vec![Step::Union(arms)])
+        };
+        Predicate::new(selector)
     }
 
     fn selector(position: usize, steps: Vec<Step<'a>>) -> Selector<'a> {
@@ -139,14 +179,7 @@ impl<'a> Parser<'a> {
         }
         self.take(")").then_some(())?;
         match name {
-            "test" => {
-                let selector = if arguments.len() == 1 {
-                    arguments.pop()?
-                } else {
-                    Self::selector(self.0.len(), vec![Step::Union(arguments)])
-                };
-                Some(Step::Test(Predicate::new(selector)))
-            }
+            "test" => Some(Step::Test(Self::alternatives(self.0.len(), arguments))),
             "is" | "each" => Some(Step::Union(arguments)),
             "topdown" if arguments.len() <= 2 => Some(Step::TopDown(
                 arguments.into_iter().map(Predicate::new).collect(),
