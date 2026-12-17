@@ -283,6 +283,11 @@ and the corresponding namespace and full ID checks. Rust rules out empty
 additional trait keys even when the required key misses. Object keys can
 be empty: both implementations allow `''` in `trait|(values)|(keys)`.
 
+Java `4a9450b` accepts `:not([trait|(keys) = 'ab'])` with or without `(first)`
+on an error with `@k`. Trait keys are absolute root IDs, names are identifiers,
+and namespace components are identifiers. Rust checks these rules after case
+folding: like Java, `[trait|(keys)|name = 'K' i]` can match `k`.
+
 Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
 On an unresolved error, neither the required key nor any additional key
 can have length two. Java also counts an inherited `x` on `example#S` as
@@ -404,6 +409,12 @@ rendered count; a digit run can match if it contains a decimal at or
 above the lower bound. Trait IDs still require a namespace and name,
 checked after case folding. Java `4a9450b` confirms these comparisons
 on resolved errors.
+
+A fragment of an unknown root ID must fit the namespace, `#`, and name
+grammar. For example, `example.` can start a key and `6#item` can end it,
+but `6` cannot start it, `#` cannot end it, and `$` and `##` cannot occur.
+Java `4a9450b` confirms the rejected fragments and accepts folded
+prefixes of resolved keys.
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
