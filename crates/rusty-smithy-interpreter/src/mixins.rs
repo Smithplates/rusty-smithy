@@ -22,7 +22,7 @@ pub(super) type Exclusions = HashMap<String, Option<HashSet<String>>>;
 type InheritedTraits<'a> = BTreeMap<&'a str, Option<Candidate<'a>>>;
 
 struct Candidate<'a> {
-    value: &'a Value,
+    value: Option<&'a Value>,
     location: Option<&'a SourceRange>,
     incomplete: bool,
 }
@@ -856,22 +856,22 @@ impl InheritedApplications {
         traits: &mut BTreeMap<String, Traits>,
         sources: &mut ValidationSources,
     ) {
-        if self.values.is_empty() && self.failures.is_empty() {
+        if self.values.is_empty() && self.failures.is_empty() && self.incomplete.is_empty() {
             return;
         }
         let target = target.into();
         for id in self.failures {
             sources.record_failure(&id, target.clone());
         }
-        if self.values.is_empty() {
-            return;
-        }
         if !self.incomplete.is_empty() {
             sources
                 .incomplete_arrays
                 .entry(target.clone())
                 .or_default()
-                .extend(self.incomplete);
+                .extend(self.incomplete.into_iter().map(|id| (id, None)));
+        }
+        if self.values.is_empty() {
+            return;
         }
         for (id, location) in self.locations {
             drop(
@@ -914,7 +914,14 @@ fn resolve_inherited_traits(
     }
     let mut applications = InheritedApplications::default();
     for (id, candidate) in inherited {
-        if local.is_some_and(|local| local.contains_key(id)) || sources.is_disputed(target, id) {
+        if local.is_some_and(|local| local.contains_key(id))
+            || sources.is_disputed(target, id)
+            || sources
+                .incomplete_arrays
+                .get(target)
+                .and_then(|arrays| arrays.get(id))
+                .is_some_and(Option::is_some)
+        {
             continue;
         }
         if let Some(Candidate {
@@ -923,7 +930,9 @@ fn resolve_inherited_traits(
             incomplete,
         }) = candidate
         {
-            drop(applications.values.insert(id.to_owned(), value.clone()));
+            if let Some(value) = value {
+                drop(applications.values.insert(id.to_owned(), value.clone()));
+            }
             if incomplete {
                 let _ = applications.incomplete.insert(id.to_owned());
             }
@@ -954,11 +963,23 @@ fn merge_candidates<'a>(
                 .get(id)
                 .and_then(|ranges| ranges.get(parent));
             let candidate = is_constructible_trait(id, value).then_some(Candidate {
-                value,
+                value: Some(value),
                 location,
-                incomplete: incomplete.is_some_and(|ids| ids.contains(id)),
+                incomplete: incomplete.is_some_and(|ids| ids.contains_key(id)),
             });
             let _ = inherited.insert(id, candidate);
+        }
+    }
+    for id in incomplete.into_iter().flat_map(|arrays| arrays.keys()) {
+        if include(id) && !values.is_some_and(|traits| traits.contains_key(id)) {
+            let _ = inherited.insert(
+                id,
+                Some(Candidate {
+                    value: None,
+                    location: None,
+                    incomplete: true,
+                }),
+            );
         }
     }
     // An unresolved winner masks earlier parents, but a later parent or
@@ -983,7 +1004,11 @@ fn merge_member_traits<'a>(
         && !values.is_some_and(|traits| traits.contains_key(ENUM_VALUE));
     let failed_default = sources.defaults.unresolved.contains(parent);
     let failed_enum = sources.defaults.failed_enum_values.contains(parent);
-    if values.is_none() && !failed_default && !failed_enum && !sources.disputed.contains_key(parent)
+    if values.is_none()
+        && !failed_default
+        && !failed_enum
+        && !sources.disputed.contains_key(parent)
+        && !sources.incomplete_arrays.contains_key(parent)
     {
         if is_implicit && let Some(previous) = inherited.get_mut(&format!("{shape}${member}")) {
             let _ = previous.remove(ENUM_VALUE);
