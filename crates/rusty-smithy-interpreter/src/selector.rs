@@ -283,13 +283,12 @@ impl Step<'_> {
                 // An empty scope can read traits through relative operands.
                 matches!(path.first(), None | Some(attribute::Segment::Key("trait")))
             }
-            Self::Test(_) | Self::Not(_) | Self::In(_) | Self::TopDown(_) => true,
-            Self::Union(args) => args
-                .iter()
-                .any(|arg| arg.steps.iter().any(Self::reads_error_value)),
-            Self::Root(_, arg, _) | Self::Recursive(arg, _) => {
-                arg.steps.iter().any(Self::reads_error_value)
+            Self::Test(args) | Self::TopDown(args) => {
+                args.iter().any(|arg| arg.steps.reads_error_value())
             }
+            Self::Not(arg) | Self::In(arg) => arg.steps.reads_error_value(),
+            Self::Union(args) => args.iter().any(Selector::reads_error_value),
+            Self::Root(_, arg, _) | Self::Recursive(arg, _) => arg.reads_error_value(),
             _ => false,
         }
     }
@@ -304,9 +303,12 @@ struct ErrorFlow {
 }
 
 impl Selector<'_> {
-    fn needs_recursive_choices(&self, starts_at_error: bool) -> bool {
+    fn reads_error_value(&self) -> bool {
         self.steps.iter().any(Step::reads_error_value)
-            && (starts_at_error || self.error_flow().reaches_error)
+    }
+
+    fn needs_recursive_choices(&self, starts_at_error: bool) -> bool {
+        self.reads_error_value() && (starts_at_error || self.error_flow().reaches_error)
     }
 
     fn error_flow(&self) -> ErrorFlow {
@@ -382,6 +384,7 @@ struct Recursion {
     inputs: Rc<States>,
     ends: States,
     rounds: Vec<Vec<Layer>>,
+    has_choices: bool,
     recent: RefCell<Vec<(Results, Results)>>,
 }
 
@@ -438,6 +441,15 @@ impl Recursion {
 }
 
 impl Layer {
+    fn has_choices(&self) -> bool {
+        match self {
+            Self::Choices(..) => true,
+            Self::Union(arms) => arms.iter().flatten().any(Self::has_choices),
+            Self::Recursive(plan) => plan.has_choices,
+            Self::Paths(_) | Self::Root(..) => false,
+        }
+    }
+
     fn resolve(layers: &[Self], suffix: &Results, goal: Goal, cache: &mut ErrorCache) -> Results {
         let mut resolved = None;
         for layer in layers.iter().rev() {
@@ -887,6 +899,21 @@ impl Graph<'_> {
         cache: &mut ErrorCache,
         index: impl Fn(ErrorState) -> usize,
     ) -> Output {
+        // We need the union over starts. Without a reachable choice the
+        // forward frontier already contains exactly that union. Avoid
+        // propagating every exit back to every ancestor on long chains.
+        let mut layers = layers;
+        while let [Layer::Recursive(plan), tail @ ..] = layers
+            && !plan.has_choices
+        {
+            layers = tail;
+        }
+        if layers.is_empty() {
+            return Output {
+                local: Rc::new(states.into_iter().map(index).collect()),
+                fixed: Fixed::new(),
+            };
+        }
         let outputs = states
             .into_iter()
             .map(|state| {
@@ -952,6 +979,7 @@ impl Graph<'_> {
         let plan = Rc::new(Recursion {
             inputs,
             ends,
+            has_choices: rounds.iter().flatten().any(Layer::has_choices),
             rounds,
             recent: RefCell::default(),
         });

@@ -346,6 +346,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not(simpleType))", "@mark structure S { x: Missing }", false; "missing target could be aggregate data")]
 #[test_case("map:test(> [id|member=key] > string)", "@mark map S { key: Missing, value: String }", false; "missing map key is string like")]
 #[test_case("map:test(> [id|member=key] > enum)", "@mark map S { key: Missing, value: String }", false; "missing map key could be an enum")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|name|missing ?= false])", MISSING_ERROR, false; "trait key name has no fields")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|namespace|(values) ?= false])", MISSING_ERROR, false; "trait key namespace has no values")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|name|missing ?= true])", MISSING_ERROR, true; "trait key name cannot supply a field")]
 #[test_case("map:test(> [id|member=key] > :not(string))", "@mark map S { key: Missing, value: String }", true; "missing map key cannot be nonstring")]
 #[test_case("map:test(> [id|member=value] > :not(string))", "@mark map S { key: String, value: Missing }", false; "missing map value could be nonstring")]
 #[test_case("service:test(-[operation]-> operation)", "@mark service S with [Missing] {}", false; "failed service mixin can supply an operation")]
@@ -1317,6 +1320,19 @@ fn recursive_membership_misses_fixed_and_local_results() {
         &body,
         None,
     );
+}
+
+#[test_case(128, ":not(blob)"; "unrelated error 128")]
+#[test_case(256, ":not(blob)"; "unrelated error 256")]
+#[test_case(512, ":not(blob)"; "unrelated error 512")]
+#[test_case(512, ":test(:in(:not(blob)))"; "nested independent predicates")]
+#[test_case(512, ":not([trait|error=client])"; "choice never reached")]
+fn recursive_chain_with_missing_error(count: usize, filter: &str) {
+    let mut body = String::from("operation Bad { errors: [Missing] }\n@mark structure S0 {}\n");
+    for index in 1..count {
+        writeln!(body, "structure S{index} {{ tail: S{} }}", index - 1).unwrap();
+    }
+    check_unknown_targets(&format!("structure :recursive(> {filter})"), &body, 1);
 }
 
 #[test_case("structure ~> [id=example#End]"; "all structure starts")]

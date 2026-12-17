@@ -231,7 +231,7 @@ impl<'a> Resolved<'a> {
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
-        let mut incomplete = false;
+        let mut incomplete = None;
         for &segment in path {
             if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
@@ -249,16 +249,15 @@ impl<'a> Resolved<'a> {
                     Segment::Keys | Segment::Values
                 ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
             );
-            incomplete |= projected && matches!(parts.as_slice(), [Part::RequiredTrait(..)]);
-            if incomplete
-                && matches!(parts.as_slice(), [Part::RequiredTrait(..)])
-                && path.iter().any(|s| matches!(s, Segment::First))
-            {
-                if matches!(segment, Segment::Values) {
-                    return None;
+            if projected && matches!(parts.as_slice(), [Part::RequiredTrait(..)]) {
+                incomplete = Some(segment);
+                if path.iter().any(|s| matches!(s, Segment::First)) {
+                    if matches!(segment, Segment::Values) {
+                        return None;
+                    }
+                    parts[0] = Part::PartialId(None);
+                    continue;
                 }
-                parts[0] = Part::PartialId(None);
-                continue;
             }
             let mut next = Vec::new();
             for value in parts {
@@ -266,14 +265,18 @@ impl<'a> Resolved<'a> {
             }
             parts = next;
         }
-        // Other projected traits can still supply a field missing on @error.
-        if incomplete && parts.is_empty() {
-            return None;
+        if parts.is_empty() {
+            // Other values may supply a missing field. Every key is a root
+            // shape ID, so the same properties are absent on all keys.
+            if matches!(incomplete, Some(Segment::Values)) {
+                return None;
+            }
+            incomplete = None;
         }
         Some(Self {
             parts,
             projected,
-            incomplete,
+            incomplete: incomplete.is_some(),
         })
     }
 
