@@ -8,7 +8,7 @@ use crate::{
     CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
     MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
     aggregate::{Aggregate, MapKeys, Origin, is_invalid_structure_default_kind},
-    metadata, mixins, prelude,
+    metadata, mixins, prelude, traits,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -18,7 +18,7 @@ pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
-    local: Option<HashMap<usize, HashMap<String, LocalDefault>>>,
+    local: Option<HashMap<usize, HashMap<String, Vec<LocalDefault>>>>,
 }
 
 pub(super) struct LocalDefault {
@@ -41,11 +41,12 @@ impl Sources {
         location: &SourceRange,
     ) {
         if let Some(local) = &mut self.local {
-            let _ = local
+            local
                 .entry(file)
                 .or_default()
                 .entry(id.into())
-                .or_insert_with(|| LocalDefault {
+                .or_default()
+                .push(LocalDefault {
                     value: value.clone(),
                     location: location.clone(),
                     invalid: Cell::new(None),
@@ -53,8 +54,20 @@ impl Sources {
         }
     }
 
-    pub(super) fn local(&self, file: usize, id: &str) -> Option<&LocalDefault> {
-        self.local.as_ref()?.get(&file)?.get(id)
+    pub(super) fn local(&self, file: usize, id: &str) -> &[LocalDefault] {
+        self.local
+            .as_ref()
+            .and_then(|local| local.get(&file))
+            .and_then(|members| members.get(id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn checked_at(&self, id: &str, origin: &traits::Origin) -> Option<bool> {
+        self.local(origin.order.0, id).iter().find_map(|local| {
+            (local.location == origin.first)
+                .then(|| local.invalid.get())
+                .flatten()
+        })
     }
 
     pub(super) fn has_unproven_relationships(
@@ -122,12 +135,7 @@ impl Model {
                     .collect();
                 values.sort_unstable_by_key(|(_, evidence)| evidence.origin.order);
                 for (id, evidence) in values {
-                    if defaults
-                        .local(evidence.origin.order.0, id)
-                        .is_some_and(|local| {
-                            local.invalid.get().is_some() && local.location == evidence.origin.first
-                        })
-                    {
+                    if defaults.checked_at(id, &evidence.origin).is_some() {
                         continue;
                     }
                     let member = if let Some((_, name)) = id.split_once('$') {
@@ -162,7 +170,7 @@ impl Model {
                 root,
                 defaults,
                 enum_values,
-                Some(aggregate.file_index),
+                Some(&sources.origins),
                 |index, id, kind| {
                     let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                         let span = origin.member_name_span(&self.shapes[root], index);
@@ -194,7 +202,7 @@ impl Model {
         root: &str,
         sources: &Sources,
         enum_values: &BTreeMap<&str, EnumValues<T>>,
-        file: Option<usize>,
+        origins: Option<&traits::Origins>,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
@@ -223,9 +231,9 @@ impl Model {
                 continue;
             }
             let value = self.default_value(&id);
-            let local = file
-                .and_then(|file| sources.local(file, &id))
-                .and_then(|local| local.invalid.get());
+            let local = origins
+                .and_then(|origins| origins.get(&id)?.get(ID))
+                .and_then(|origin| sources.checked_at(&id, origin));
             if local == Some(true) {
                 continue;
             }
@@ -328,37 +336,37 @@ pub(super) fn check_local_values<E>(
             continue;
         }
         let id = format!("{root}${}", member.name);
-        let Some(local) = scope.local_default(defaults, &id) else {
-            continue;
-        };
-        if is_invalid_structure_default_kind(keyword) {
-            local.invalid.set(Some(true));
-            continue;
-        }
-        let finding = check_default_value(&id, &member.target, keyword, &local.value, |value| {
-            // Alternate enum membership is unsettled; its wire type is known.
-            crate::enums::wire_key(
-                if keyword == "enum" {
-                    rusty_smithy_ast::EnumKind::String
-                } else {
-                    rusty_smithy_ast::EnumKind::Integer
-                },
-                &id,
-                Some(value),
-            )
-            .is_ok()
-        });
-        local.invalid.set(Some(
-            finding
-                .as_ref()
-                .is_some_and(|kind| !matches!(kind, Kind::InvalidBlobEncoding(_))),
-        ));
-        if let Some(kind) = finding {
-            emit(Diagnostic {
-                kind,
-                primary: local.location.clone(),
-                related: None,
-            })?;
+        for local in scope.local_defaults(defaults, &id) {
+            if is_invalid_structure_default_kind(keyword) {
+                local.invalid.set(Some(true));
+                continue;
+            }
+            let finding =
+                check_default_value(&id, &member.target, keyword, &local.value, |value| {
+                    // Alternate enum membership is unsettled; its wire type is known.
+                    crate::enums::wire_key(
+                        if keyword == "enum" {
+                            rusty_smithy_ast::EnumKind::String
+                        } else {
+                            rusty_smithy_ast::EnumKind::Integer
+                        },
+                        &id,
+                        Some(value),
+                    )
+                    .is_ok()
+                });
+            local.invalid.set(Some(
+                finding
+                    .as_ref()
+                    .is_some_and(|kind| !matches!(kind, Kind::InvalidBlobEncoding(_))),
+            ));
+            if let Some(kind) = finding {
+                emit(Diagnostic {
+                    kind,
+                    primary: local.location.clone(),
+                    related: None,
+                })?;
+            }
         }
     }
     Ok(())
