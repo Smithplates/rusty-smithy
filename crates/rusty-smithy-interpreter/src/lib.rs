@@ -207,6 +207,10 @@ impl ResolvedShape {
             | Self::Union(fields) => fields,
         }
     }
+
+    fn has_member(&self, name: &str) -> bool {
+        self.members().iter().any(|member| member.name == name)
+    }
 }
 
 /// A member and its absolute target.

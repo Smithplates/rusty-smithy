@@ -97,7 +97,7 @@ pub(super) fn expand<E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for &id in ordered {
-        if let Err((position, kind)) = model.inherit(id, &parents[id], origins) {
+        model.inherit(id, &parents[id], origins, |position, kind| {
             let declaration = &declarations[id];
             let parent = &parents[id][position];
             emit(Diagnostic {
@@ -109,8 +109,8 @@ pub(super) fn expand<E>(
                 related: declarations
                     .get(parent)
                     .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
-            })?;
-        }
+            })
+        })?;
     }
     model.infer_enum_values();
     Ok(())
@@ -258,23 +258,22 @@ impl Model {
             &mut origins,
         );
         for id in ordered {
-            self.inherit(id, &parents[id], &mut origins)
-                .map_err(|(_, kind)| kind)?;
+            self.inherit(id, &parents[id], &mut origins, |_, kind| Err(kind))?;
         }
         self.infer_enum_values();
         Ok(())
     }
 
-    fn inherit(
+    fn inherit<E>(
         &mut self,
         id: &str,
         parents: &[String],
         origins: &mut TraitOrigins<'_>,
-    ) -> Result<(), (usize, Kind)> {
-        let local = self
-            .shapes
-            .get(id)
-            .ok_or_else(|| (0, Kind::UnknownTarget(id.into())))?;
+        mut reject: impl FnMut(usize, Kind) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(local) = self.shapes.get(id) else {
+            return reject(0, Kind::UnknownTarget(id.into()));
+        };
         let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = BTreeSet::new();
@@ -286,15 +285,18 @@ impl Model {
                 continue;
             }
             let Some(base) = self.shapes.get(parent) else {
-                return Err((position, Kind::UnknownTarget(parent.clone())));
+                reject(position, Kind::UnknownTarget(parent.clone()))?;
+                continue;
             };
-            let _ = eligible_parent_traits(
+            if let Err(kind) = eligible_parent_traits(
                 parent,
                 local.keyword(),
                 base.keyword(),
                 self.traits.get(parent),
-            )
-            .map_err(|kind| (position, kind))?;
+            ) {
+                reject(position, kind)?;
+                continue;
+            }
             if let ResolvedShape::Operation(operation) = base {
                 errors.extend(operation.errors.iter().cloned());
             } else if let ResolvedShape::Service(base) = base {
@@ -303,10 +305,10 @@ impl Model {
             for field in base.members() {
                 if let Some(&(slot, _)) = slots.get(field.name.as_str()) {
                     if fields[slot].target != field.target {
-                        return Err((
+                        return reject(
                             position,
                             Kind::MixinConflict(format!("{id}${}", field.name)),
-                        ));
+                        );
                     }
                 } else {
                     let _ = slots.insert(&field.name, (fields.len(), position));
@@ -335,10 +337,10 @@ impl Model {
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
                 if fields[slot].target != field.target {
-                    return Err((
+                    return reject(
                         position,
                         Kind::MixinConflict(format!("{id}${}", field.name)),
-                    ));
+                    );
                 }
             } else {
                 fields.push(field.clone());

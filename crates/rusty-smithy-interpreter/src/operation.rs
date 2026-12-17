@@ -6,7 +6,7 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, Traits, UNIT, prelude,
+    SourceRange, Traits, UNIT, mixins::TraitOrigins, prelude,
 };
 
 const INPUT: &str = "smithy.api#input";
@@ -147,7 +147,13 @@ pub(super) struct IoUses {
 }
 
 impl IoUses {
-    pub(super) fn covers_conflict(&self, target: &str, left: &str, right: &str) -> bool {
+    pub(super) fn covers_conflict(
+        &self,
+        target: &str,
+        left: &str,
+        right: &str,
+        origins: &TraitOrigins<'_>,
+    ) -> bool {
         let Some(&marker) = self.rejected_inline.get(target) else {
             return false;
         };
@@ -161,7 +167,9 @@ impl IoUses {
         matches!(
             (marker, other),
             (INPUT, OUTPUT | ERROR) | (OUTPUT, INPUT | ERROR)
-        )
+        ) && origins
+            .get(target, marker)
+            .is_some_and(|origin| origin.is_synthetic)
     }
 }
 
