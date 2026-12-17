@@ -164,6 +164,7 @@ fn merged_length_blames_first_excess(max: usize, source: &str) {
 #[test_case(r#"["a"]"#, r#"apply S @t(["b"])"#, "apply S @t([Missing])", 3, "second"; "failed contribution last")]
 #[test_case(r#"["a"]"#, "apply S @t([Missing])", r#"apply S @t(["b"])"#, 3, "second"; "failed contribution first excess")]
 #[test_case("[Missing, String]", "", "", 2, "first"; "failed contribution only")]
+#[test_case("[]", "apply S @t([Missing, String])", "apply S @t([])", 2, "second"; "empty contributions own no items")]
 fn failed_array_counts_toward_merged_max(
     first: &str,
     second: &str,
@@ -193,25 +194,235 @@ fn failed_array_counts_toward_merged_max(
     assert_eq!(length.primary.source, excess);
 }
 
-#[test_case("[Missing]", r#"["x",1]"#; "missing first")]
-#[test_case(r#"["x",1]"#, "[Missing]"; "missing last")]
-fn incomplete_array_preserves_max_and_type(first: &str, second: &str) {
-    let source = format!(
-        "{HEADER}@trait @length(max:1) list t {{ member: String }}\n@t({first}) string S\napply S @t({second})"
+#[test_case("[Missing, 42]", "", 1, "first"; "sibling in the same array")]
+#[test_case("[Missing]", r#"apply S @t(["x",1])"#, 2, "second"; "missing before another contribution")]
+#[test_case(r#"["x",1]"#, "apply S @t([Missing])", 1, "first"; "missing after a retained contribution")]
+#[test_case(r#"["x"]"#, "apply S @t([Missing,42])", 2, "second"; "partial contribution appended")]
+fn incomplete_array_preserves_max_and_type(first: &str, second: &str, index: usize, blame: &str) {
+    let first = parse_document(&format!(
+        "{HEADER}@trait @length(max:1) list t {{ member: String }}\n@t({first}) string S"
+    ))
+    .unwrap();
+    let second = parse_document(&format!("{HEADER}{second}")).unwrap();
+    let report = assemble_with_diagnostics(&[("first", &first), ("second", &second)]);
+    let [unresolved, length, wrong_type] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(
+        unresolved.kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    assert!(
+        length.kind.to_string().contains("length max 1"),
+        "{report:?}"
     );
-    let doc = parse_document(&source).unwrap();
+    assert!(
+        wrong_type
+            .kind
+            .to_string()
+            .contains(&format!("$[{index}]: expected string")),
+        "{report:?}"
+    );
+    assert_eq!(wrong_type.primary.source, blame);
+}
+
+#[test_case(
+    "structure Item { @required absent: String, wrong: String }\n@trait list t { member: Item }",
+    "[{absent:Missing,wrong:42}]", &["$[0].wrong: expected string"];
+    "required field in list item"
+)]
+#[test_case(
+    "@length(max:1) list Items { member: String }\n@trait structure t { items: Items }",
+    "items:[Missing,42]", &["$.items: smithy.api#length max 1", "$.items[1]: expected string"];
+    "nested array in structure shorthand"
+)]
+#[test_case(
+    "@trait map t { key: String, value: String }",
+    "absent:Missing,wrong:42", &[r#"$["wrong"]: expected string"#];
+    "map value"
+)]
+#[test_case(
+    "@trait @uniqueItems list t { member: String }",
+    r#"[Missing,"x","x"]"#, &["$[2]: duplicate item"];
+    "duplicate resolved siblings"
+)]
+#[test_case(
+    "@trait @sparse @uniqueItems list t { member: String }",
+    "[Missing,null]", &["smithy.api#uniqueItems conflicts with smithy.api#sparse"];
+    "unresolved item is not a duplicate of null"
+)]
+#[test_case(
+    "@trait @length(min:2) list t { member: String }",
+    "[Missing]", &["$: smithy.api#length min 2, found 1"];
+    "length minimum uses the original element count"
+)]
+fn incomplete_nodes_check_resolved_siblings(definition: &str, value: &str, reasons: &[&str]) {
+    let doc = parse_document(&format!("{HEADER}{definition}\n@t({value}) string S")).unwrap();
     let report = assemble_with_diagnostics(&[("schema", &doc)]);
-    let reasons: Vec<_> = report
-        .diagnostics
-        .iter()
-        .filter_map(|d| match &d.kind {
-            DiagnosticKind::InvalidTraitValue { reason, .. } => Some(reason.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(report.diagnostics.len(), 3, "{report:?}");
-    assert!(reasons[0].contains("length max 1"), "{report:?}");
-    assert!(reasons[1].contains("expected string"), "{report:?}");
+    assert_eq!(report.diagnostics.len(), reasons.len() + 1, "{report:?}");
+    assert!(matches!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    for (finding, reason) in report.diagnostics[1..].iter().zip(reasons) {
+        assert!(finding.kind.to_string().contains(reason), "{report:?}");
+    }
+}
+
+#[test_case("", "structure t { @length(max:Missing) v: Target }", false; "member masks target")]
+#[test_case(
+    "@mixin structure A { @length(max:1) v: Target }\n@mixin structure B { @length(max:Missing) v: Target }\n@mixin structure Middle with [A, B] {}",
+    "structure t with [Middle] {}", false;
+    "inherited failure masks earlier parent and target"
+)]
+#[test_case(
+    "@mixin structure A { @length(max:1) v: Target }",
+    "structure t with [A] { @length(max:Missing) v: Target }", false;
+    "local failure masks parent and target"
+)]
+#[test_case(
+    "@mixin structure A { @length(max:Missing) v: Target }\n@mixin structure B { @length(max:1) v: Target }",
+    "structure t with [A, B] {}", true;
+    "later complete parent restores constraint"
+)]
+#[test_case(
+    "@mixin structure A { @length(max:Missing) v: Target }",
+    "structure t with [A] { @length(max:1) v: Target }", true;
+    "complete local application restores constraint"
+)]
+fn unresolved_length_preserves_override(parents: &str, definition: &str, enforces_length: bool) {
+    let doc = parse_document(&format!(
+        "{HEADER}@length(max:2) string Target\n{parents}\n@trait {definition}\n@t(v:\"wide\") string S"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    assert_eq!(
+        report.diagnostics.len(),
+        1 + usize::from(enforces_length),
+        "{report:?}"
+    );
+    assert!(matches!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    if enforces_length {
+        assert!(
+            report.diagnostics[1]
+                .kind
+                .to_string()
+                .contains("$.v: smithy.api#length max 1"),
+            "{report:?}"
+        );
+    }
+}
+
+#[test_case(r#"@pattern("^x$")"#, "@pattern(Missing)", "wide"; "pattern")]
+#[test_case("@idRef(failWhenMissing:true)", "@idRef(failWhenMissing:Missing)", "not a shape ID"; "idRef")]
+fn unresolved_member_constraint_masks_target(target: &str, member: &str, value: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}{target} string Target\n@trait structure t {{ {member} v: Target }}\n@t(v:\"{value}\") string S"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        diagnostic.kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+}
+
+#[test_case(
+    "@mixin @range(min:1) integer M\n@trait integer t with [M, Missing]",
+    "-1", false; "later missing root parent"
+)]
+#[test_case(
+    "@mixin @range(min:1) integer M\n@trait integer t with [Missing, M]",
+    "-1", true; "later known root parent"
+)]
+#[test_case(
+    "@mixin @range(min:1) integer M\n@trait @range(min:1) integer t with [M, Missing]",
+    "-1", true; "local root constraint"
+)]
+#[test_case(
+    "@mixin @range(min:1) integer M\n@mixin integer Middle with [M, Missing]\n@trait integer t with [Middle]",
+    "-1", false; "transitive incomplete root constraint"
+)]
+#[test_case(
+    "@mixin structure M { @range(min:1) v: Integer }\n@trait structure t with [M, Missing] {}",
+    "v:-1", false; "later missing member parent"
+)]
+#[test_case(
+    "@mixin structure M { @range(min:1) v: Integer }\n@trait structure t with [Missing, M] {}",
+    "v:-1", true; "later known member parent"
+)]
+#[test_case(
+    "@mixin structure M { @range(min:1) v: Integer }\n@trait structure t with [M, Missing] { @range(min:1) v: Integer }",
+    "v:-1", true; "local member constraint"
+)]
+fn incomplete_mixins_preserve_settled_constraints(
+    definition: &str,
+    value: &str,
+    checks_range: bool,
+) {
+    let doc = parse_document(&format!("{HEADER}{definition}\n@t({value}) string S")).unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    assert_eq!(
+        report.diagnostics.len(),
+        1 + usize::from(checks_range),
+        "{report:?}"
+    );
+    assert!(matches!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::UnknownTarget(_)
+    ));
+    if checks_range {
+        assert!(
+            report.diagnostics[1]
+                .kind
+                .to_string()
+                .contains("range min 1"),
+            "{report:?}"
+        );
+    }
+}
+
+#[test_case(0, "first", "@records([Missing])"; "first excess is unresolved")]
+#[test_case(1, "second", r#"@records(["a"])"#; "first excess is in a later apply")]
+fn partial_trait_uses_first_application_order_and_excess_location(
+    max: usize,
+    file: &str,
+    span: &str,
+) {
+    let first = format!(
+        "{HEADER}@trait @length(max:{max}) list records {{ member: String }}\n@trait boolean flag\n@records([Missing])\n@flag(1)\nstring S"
+    );
+    let second = format!("{HEADER}apply S @records([\"a\"])");
+    let first_doc = parse_document(&first).unwrap();
+    let second_doc = parse_document(&second).unwrap();
+    let report = assemble_with_diagnostics(&[("first", &first_doc), ("second", &second_doc)]);
+    let [unresolved, length, flag] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(
+        unresolved.kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    assert!(
+        length
+            .kind
+            .to_string()
+            .contains(&format!("length max {max}, found 2")),
+        "{report:?}"
+    );
+    assert!(
+        flag.kind.to_string().contains("expected boolean"),
+        "{report:?}"
+    );
+    assert_eq!(length.primary.source, file);
+    let content = if file == "first" { &first } else { &second };
+    assert_eq!(&content[length.primary.span.clone()], span);
 }
 
 #[test_case("documentation", "tags"; "early local trait")]
