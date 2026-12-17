@@ -29,12 +29,23 @@ enum Part<'a> {
     Traits(&'a Vertex<'a>, &'a Traits),
     // The key is present even if a later mixin replaces its value.
     Provisional(&'a str),
-    PartialTraits(Option<Required<'a>>),
+    PartialTraits {
+        marker: Option<Required<'a>>,
+        synthetic_enum: bool,
+    },
     PartialObject,
-    EnumList,
+    EnumList(&'a [Value]),
     EnumEntry,
+    KnownEnumEntry(&'a Traits),
+    EnumTags,
     Node(&'a Value),
     Length(usize),
+}
+
+#[derive(Default)]
+struct Projection<'a> {
+    required: Vec<Part<'a>>,
+    possible: Vec<Part<'a>>,
 }
 
 enum Required<'a> {
@@ -43,7 +54,38 @@ enum Required<'a> {
     Mixin,
 }
 
-impl Required<'_> {
+impl<'a> Required<'a> {
+    fn project_entries(
+        marker: Option<Self>,
+        synthetic_enum: bool,
+        key: &Segment<'_>,
+        out: &mut Vec<Part<'a>>,
+    ) {
+        let entries = [marker, synthetic_enum.then_some(Self::Enum)]
+            .into_iter()
+            .flatten();
+        if *key == Segment::Length {
+            out.push(Part::UnknownLength(entries.count()));
+        } else {
+            out.extend(entries.filter_map(|entry| entry.project(key)));
+        }
+    }
+
+    fn project(self, key: &Segment<'_>) -> Option<Part<'a>> {
+        match key {
+            Segment::Keys => return Some(Part::Id(self.id())),
+            Segment::Values => {}
+            Segment::Name(name) if self.matches(name) => {}
+            _ => return None,
+        }
+        Some(match self {
+            Self::Error(value) => Part::Text(value),
+            Self::Enum => Part::EnumList(&[]),
+            // @mixin is present, but its localTraits field is optional.
+            Self::Mixin => Part::PartialObject,
+        })
+    }
+
     fn id(&self) -> &'static str {
         match self {
             Self::Error(_) => crate::operation::ERROR,
@@ -74,19 +116,26 @@ fn trait_id<'a>(map: Option<&Traits>, name: &'a str) -> Cow<'a, str> {
 }
 
 impl<'a> Part<'a> {
-    fn project(self, path: &[Segment<'_>]) -> Vec<Self> {
-        let mut parts = vec![self];
+    fn project(self, path: &[Segment<'_>]) -> Projection<'a> {
+        let mut parts = Projection {
+            required: vec![self],
+            possible: Vec::new(),
+        };
         for key in path {
-            let mut next = Vec::new();
-            for value in parts {
-                value.descend(key, &mut next);
+            let mut next = Projection::default();
+            for value in parts.required.drain(..) {
+                value.descend(key, &mut next.required, &mut next.possible);
             }
+            for value in parts.possible {
+                value.descend(key, &mut next.possible, &mut parts.required);
+            }
+            next.possible.extend(parts.required);
             parts = next;
         }
         parts
     }
 
-    fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>) {
+    fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>, possible: &mut Vec<Self>) {
         use Segment::{Keys, Length, Name, Values};
 
         match (self, key) {
@@ -97,20 +146,11 @@ impl<'a> Part<'a> {
             (Self::UnknownLength(minimum), Length) => {
                 out.push(Self::UnknownLength(minimum.to_string().len()));
             }
-            (Self::PartialTraits(required), Length) => {
-                out.push(Self::UnknownLength(usize::from(required.is_some())));
+            (part @ (Self::EnumList(_) | Self::EnumEntry | Self::EnumTags), key) => {
+                part.descend_partial_enum(key, out, possible);
             }
-            (Self::EnumList, Length) => out.push(Self::UnknownLength(1)),
             (Self::PartialObject, Length) => {
                 out.push(Self::UnknownLength(0));
-            }
-            (Self::EnumList, Values) => out.push(Self::EnumEntry),
-            // Every synthetic entry has both fields. Their text is unknown
-            // but neither an enum member name nor its wire value can be empty.
-            (Self::EnumEntry, Length) => out.push(Self::UnknownLength(2)),
-            (Self::EnumEntry, Keys) => out.extend([Self::Text("name"), Self::Text("value")]),
-            (Self::EnumEntry, Values | Name("name" | "value")) => {
-                out.push(Self::UnknownText(1));
             }
             (Self::UnknownText(minimum), Length) => out.push(Self::UnknownLength(minimum)),
             (Self::PartialId(_), Length) => out.push(Self::UnknownLength(0)),
@@ -119,7 +159,7 @@ impl<'a> Part<'a> {
                 out.push(Self::UnknownText(0));
             }
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
-                Self::Id(owner).descend(key, out);
+                Self::Id(owner).descend(key, out, possible);
             }
             (Self::Node(Value::String(value)), Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
@@ -136,18 +176,16 @@ impl<'a> Part<'a> {
                 }
             }
             (Self::Traits(_, map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::PartialTraits(Some(required)), Keys) => out.push(Self::Id(required.id())),
-            (Self::PartialTraits(Some(required)), key)
-                if matches!(key, Values) || matches!(key, Name(name) if required.matches(name)) =>
-            {
-                out.push(match required {
-                    Required::Error(value) => Self::Text(value),
-                    Required::Enum => Self::EnumList,
-                    // @mixin is present, but its localTraits field is optional.
-                    Required::Mixin => Self::PartialObject,
-                });
+            (
+                Self::PartialTraits {
+                    marker,
+                    synthetic_enum,
+                },
+                key,
+            ) => {
+                Required::project_entries(marker, synthetic_enum, key, out);
             }
-            (Self::Node(Value::Object(map)), Keys) => {
+            (Self::KnownEnumEntry(map) | Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
             }
             (Self::Traits(vertex, map), Values) => {
@@ -159,7 +197,13 @@ impl<'a> Part<'a> {
             (Self::Node(Value::Object(map)), Values) => {
                 out.extend(map.values().map(Self::Node));
             }
-            (Self::Traits(_, map) | Self::Node(Value::Object(map)), Length) => {
+            (Self::KnownEnumEntry(map), Values) => {
+                out.extend(map.iter().map(|(key, value)| Self::enum_field(key, value)));
+            }
+            (
+                Self::KnownEnumEntry(map) | Self::Traits(_, map) | Self::Node(Value::Object(map)),
+                Length,
+            ) => {
                 out.push(Self::Length(map.len()));
             }
             (Self::Node(Value::Array(items)), Values) => {
@@ -183,12 +227,74 @@ impl<'a> Part<'a> {
                         .map(Self::Node),
                 );
             }
+            (Self::KnownEnumEntry(map), Name(name)) => {
+                out.extend(map.get(*name).map(|value| Self::enum_field(name, value)));
+            }
             _ => {}
         }
     }
 
+    fn descend_partial_enum(
+        self,
+        key: &Segment<'_>,
+        out: &mut Vec<Self>,
+        possible: &mut Vec<Self>,
+    ) {
+        use Segment::{Keys, Length, Name, Values};
+
+        static DEPRECATED: Value = Value::Boolean(true);
+        match (self, key) {
+            (Self::EnumList(known), Length) => out.push(Self::UnknownLength(known.len().max(1))),
+            (Self::EnumList(known), Values) => {
+                out.extend(known.iter().map(|entry| match entry {
+                    Value::Object(fields) => Self::KnownEnumEntry(fields),
+                    value => Self::Node(value),
+                }));
+                if known.is_empty() {
+                    out.push(Self::EnumEntry);
+                } else {
+                    possible.push(Self::EnumEntry);
+                }
+            }
+            // Every synthetic entry has a nonempty name and wire value.
+            (Self::EnumEntry, Length) => out.push(Self::UnknownLength(2)),
+            (Self::EnumEntry, Keys) => {
+                out.extend([Self::Text("name"), Self::Text("value")]);
+                possible.extend(["documentation", "deprecated", "tags"].map(Self::Text));
+            }
+            (Self::EnumEntry, Values) => {
+                out.extend([Self::UnknownText(1), Self::UnknownText(1)]);
+                possible.extend([
+                    Self::UnknownText(0),
+                    Self::Node(&DEPRECATED),
+                    Self::EnumTags,
+                ]);
+            }
+            (Self::EnumEntry, Name("name" | "value")) => out.push(Self::UnknownText(1)),
+            (Self::EnumEntry, Name("documentation")) => possible.push(Self::UnknownText(0)),
+            (Self::EnumEntry, Name("deprecated")) => possible.push(Self::Node(&DEPRECATED)),
+            (Self::EnumEntry, Name("tags")) => possible.push(Self::EnumTags),
+            (Self::EnumTags, Values) => out.push(Self::UnknownText(0)),
+            (Self::EnumTags, Length) => out.push(Self::UnknownLength(1)),
+            _ => {}
+        }
+    }
+
+    fn enum_field(key: &str, value: &'a Value) -> Self {
+        if key == "value" && matches!(value, Value::Null) {
+            Self::UnknownText(1)
+        } else {
+            Self::Node(value)
+        }
+    }
+
     fn trait_part(vertex: &Vertex<'_>, id: &'a str, value: &'a Value) -> Self {
-        if vertex.may_inherit(id) {
+        if id == SYNTHETIC_ENUM
+            && vertex.incomplete_enum_members
+            && let Value::Array(items) = value
+        {
+            Self::EnumList(items)
+        } else if vertex.may_inherit(id) {
             Self::Provisional(id)
         } else {
             Self::Node(value)
@@ -267,10 +373,19 @@ impl Attribute<'_> {
         {
             return false;
         }
-        if vertex.eligible_traits.is_none() {
-            return vertex.traits.is_none();
-        }
         let map = vertex.traits.as_deref();
+        if let [Name(name), ..] = path
+            && Required::Enum.matches(name)
+            && (map.is_some_and(|map| map.contains_key(SYNTHETIC_ENUM))
+                || (map.is_none() && vertex.kind == "enum"))
+        {
+            // The synthetic entry shadows the ordinary alias. Its own
+            // projection tracks which member data may still be supplied.
+            return false;
+        }
+        if vertex.eligible_traits.is_none() {
+            return map.is_none();
+        }
         match path {
             [Name(name), ..] => vertex.may_inherit(&trait_id(map, name)),
             // A projected key must be available through the same optional
@@ -284,9 +399,9 @@ impl Attribute<'_> {
                 }
                 let parts = Part::Id(id).project(rest);
                 if matches!(self.operator, "" | "?=") {
-                    !parts.is_empty()
+                    !parts.required.is_empty()
                 } else {
-                    self.matches_parts(&parts)
+                    self.matches_parts(&parts.required) == Some(true)
                 }
             }),
             _ => true,
@@ -323,16 +438,14 @@ impl Attribute<'_> {
             [Name("trait"), rest @ ..] => {
                 let traits = match vertex.traits.as_deref() {
                     Some(map) => Part::Traits(vertex, map),
-                    None if vertex.requires_trait(crate::mixins::MIXIN) => {
-                        Part::PartialTraits(Some(Required::Mixin))
-                    }
-                    // Probing an enum guarantees its synthetic entry, not
-                    // the names or wire values of its members.
-                    None if vertex.kind == "enum" => Part::PartialTraits(Some(Required::Enum)),
-                    None if vertex.requires_trait(crate::operation::ERROR) => {
-                        Part::PartialTraits(error.map(Required::Error))
-                    }
-                    None => Part::PartialTraits(None),
+                    None => Part::PartialTraits {
+                        marker: if vertex.requires_trait(crate::mixins::MIXIN) {
+                            Some(Required::Mixin)
+                        } else {
+                            error.map(Required::Error)
+                        },
+                        synthetic_enum: vertex.kind == "enum",
+                    },
                 };
                 (Some(traits), rest)
             }
@@ -342,63 +455,103 @@ impl Attribute<'_> {
             }
             _ => return Some(false),
         };
-        let parts = first.map_or_else(Vec::new, |value| value.project(path));
+        let parts = first.map_or_else(Projection::default, |value| value.project(path));
         let incomplete = self.has_unknown_parts(graph, index, path);
         // Incomplete trait maps cannot establish absence of an optional trait.
         if self.operator == "?=" {
             let present = self.values.contains(&"true");
             // A document application keeps its key even if a later parent
             // supplies null, which removes the named value from the path.
-            let nullable = matches!((path, parts.as_slice()),
+            let nullable = matches!((path, parts.required.as_slice()),
                 ([Name(_)], [Part::Provisional(id)])
                 if graph.ids.get(*id).is_some_and(|&i| graph.nodes[i].kind == "document"));
-            if !parts.is_empty() && !nullable {
+            if !parts.required.is_empty() && !nullable {
                 return Some(present);
             }
             let absent = self.values.contains(&"false");
-            return (!incomplete || present == absent).then_some(absent);
+            return ((!incomplete && parts.possible.is_empty()) || present == absent)
+                .then_some(absent);
         }
-        if let [Part::UnknownLength(minimum)] = parts.as_slice() {
-            return self.length_bound_match(*minimum);
+        // A direct length already models uncertainty in its source. Other
+        // traits cannot add a second result to this scalar path.
+        match (path, parts.required.as_slice()) {
+            (
+                [Segment::Length, ..] | [Name(_), Segment::Length, ..],
+                [Part::UnknownLength(minimum)],
+            )
+            | ([Segment::Length, ..], [Part::Length(minimum)])
+                if incomplete =>
+            {
+                return self.length_bound_match(*minimum);
+            }
+            _ => {}
         }
-        if incomplete
-            && matches!(path.first(), Some(Segment::Length))
-            && let [Part::Length(minimum)] = parts.as_slice()
-        {
-            return self.length_bound_match(*minimum);
+        match self.matches_parts(&parts.required) {
+            // Any guaranteed witness proves the match. A miss needs to
+            // rule out both uncertain projected values and optional parts.
+            Some(false) if incomplete || self.matches_parts(&parts.possible) != Some(false) => None,
+            result => result,
         }
-        let matched = self.matches_parts(&parts);
-        // Other traits can supply additional keys, values and fields.
-        if !matched && incomplete {
-            return None;
-        }
-        Some(matched)
     }
 
-    fn matches_parts(&self, parts: &[Part<'_>]) -> bool {
+    fn matches_parts(&self, parts: &[Part<'_>]) -> Option<bool> {
+        if self.operator.is_empty() {
+            return Some(!parts.is_empty());
+        }
+        let mut result = Some(false);
+        for part in parts {
+            let matched = match part {
+                Part::UnknownLength(minimum) => self.length_bound_match(*minimum),
+                Part::UnknownText(minimum) if self.reads_traits() => {
+                    self.unknown_text_match(*minimum)
+                }
+                _ => Some(self.matches_value(part)),
+            };
+            match matched {
+                Some(true) => return Some(true),
+                None => result = None,
+                Some(false) => {}
+            }
+        }
+        result
+    }
+
+    fn unknown_text_match(&self, minimum: usize) -> Option<bool> {
+        let can_equal = |text: &str| text.encode_utf16().count() >= minimum;
         match self.operator {
-            "" => !parts.is_empty(),
-            _ => parts.iter().any(|part| match part {
-                Part::Node(Value::Number(s))
-                    if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
-                        && is_valid_number(s) =>
-                {
-                    self.compare(&metadata::number_text(s))
-                }
-                Part::Id(s) | Part::Text(s) => self.compare(s),
-                Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
-                Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null)
-                | Part::Provisional(_)
-                | Part::EnumList
-                | Part::EnumEntry => false,
-                Part::PartialId(_) | Part::UnknownText(_) => {
-                    self.operator == "!="
-                        && self.values.first().is_some_and(|first| self.compare(first))
-                }
-                Part::Length(n) => self.compare(&n.to_string()),
-                _ => self.compare(""),
-            }),
+            "=" => (!self.values.iter().any(|value| can_equal(value))).then_some(false),
+            "!=" => self
+                .values
+                .first()
+                .and_then(|first| (!can_equal(first) || self.compare(first)).then_some(true)),
+            "^=" | "$=" | "*=" => self.compare("").then_some(true),
+            _ => None,
+        }
+    }
+
+    fn matches_value(&self, part: &Part<'_>) -> bool {
+        match part {
+            Part::Node(Value::Number(s))
+                if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
+                    && is_valid_number(s) =>
+            {
+                self.compare(&metadata::number_text(s))
+            }
+            Part::Id(s) | Part::Text(s) => self.compare(s),
+            Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
+            Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
+            Part::Node(Value::Null)
+            | Part::Provisional(_)
+            | Part::EnumList(_)
+            | Part::EnumEntry
+            | Part::KnownEnumEntry(_)
+            | Part::EnumTags => false,
+            Part::PartialId(_) | Part::UnknownText(_) => {
+                self.operator == "!="
+                    && self.values.first().is_some_and(|first| self.compare(first))
+            }
+            Part::Length(n) => self.compare(&n.to_string()),
+            _ => self.compare(""),
         }
     }
 

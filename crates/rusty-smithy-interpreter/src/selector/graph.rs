@@ -12,20 +12,30 @@ use crate::{
 
 pub(super) const SYNTHETIC_ENUM: &str = "smithy.synthetic#enum";
 
-fn enum_definition(member: &Vertex<'_>) -> Option<Value> {
+fn enum_definition(member: &Vertex<'_>, recovery: Option<&super::Recovery<'_>>) -> Option<Value> {
     let VertexId::Known(id) = &member.id else {
         return None;
     };
     let traits = member.traits.as_deref()?;
-    let Value::String(value) = traits.get(ENUM_VALUE)? else {
-        return None;
+    // The selector-only entry can keep its known name when the effective
+    // wire value is unavailable. Null marks that required, unknown field.
+    let value = match traits.get(ENUM_VALUE) {
+        _ if recovery
+            .and_then(|r| r.settled_traits.get(id))
+            .is_some_and(|settled| !settled.contains(ENUM_VALUE)) =>
+        {
+            Value::Null
+        }
+        Some(Value::String(value)) => Value::String(value.clone()),
+        _ if recovery.is_some() => Value::Null,
+        _ => return None,
     };
     let mut fields = Traits::from([
         (
             "name".into(),
             Value::String(ShapeId::split(id).member?.into()),
         ),
-        ("value".into(), Value::String(value.clone())),
+        ("value".into(), value),
     ]);
     if let Some(doc) = traits.get("smithy.api#documentation") {
         drop(fields.insert("documentation".into(), doc.clone()));
@@ -165,6 +175,7 @@ pub(super) struct Vertex<'a> {
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
+    pub incomplete_enum_members: bool,
     forward: Vec<(&'static str, usize)>,
     reverse: Vec<(&'static str, usize)>,
 }
@@ -259,6 +270,11 @@ impl<'a> Graph<'a> {
                 }
             }
             graph.connect(id, shape);
+            if shape.keyword() == "enum"
+                && recovery.is_some_and(|r| r.unavailable_mixins.contains(id.as_str()))
+            {
+                graph.nodes[graph.ids[id]].incomplete_enum_members = true;
+            }
         }
         for index in 0..graph.nodes.len() {
             let Some(Cow::Borrowed(traits)) = graph.nodes[index].traits else {
@@ -272,15 +288,18 @@ impl<'a> Graph<'a> {
             }
             // Java exposes the synthetic key only for string enums whose
             // effective members all have string values. It has no model edge.
-            if graph.nodes[index].kind == "enum"
-                && let Some(items) = graph.nodes[index]
+            let node = &graph.nodes[index];
+            if node.kind == "enum" {
+                let partial = recovery.filter(|_| node.incomplete_enum_members);
+                if let Some(items) = node
                     .neighbors(false, &["member"])
-                    .map(|i| enum_definition(&graph.nodes[i]))
+                    .map(|i| enum_definition(&graph.nodes[i], partial))
                     .collect::<Option<Vec<_>>>()
-            {
-                let mut view = traits.clone();
-                drop(view.insert(SYNTHETIC_ENUM.into(), Value::Array(items)));
-                graph.nodes[index].traits = Some(Cow::Owned(view));
+                {
+                    let mut view = traits.clone();
+                    drop(view.insert(SYNTHETIC_ENUM.into(), Value::Array(items)));
+                    graph.nodes[index].traits = Some(Cow::Owned(view));
+                }
             }
         }
         if let Some(recovery) = recovery {
@@ -398,6 +417,7 @@ impl<'a> Graph<'a> {
             required_trait: None,
             version: None,
             unresolved_member: false,
+            incomplete_enum_members: false,
             forward: Vec::new(),
             reverse: Vec::new(),
         });

@@ -144,6 +144,15 @@ For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 positive length, and the entry has at least two keys. Neither entry has
 documentation. Java rejects an empty wire value with `EnumShape`.
 
+For `enum E with [Base] { Y }`, Java `4a9450b` accepts either enum alias
+on a resolved `@mixin enum Base { X }`. Negating that parent match or
+negating `[trait|enum|(length)>1]` on `E` gives `TraitTarget`. If `Base`
+is missing, Java reports the missing mixin. Rust still knows that `Base`
+has both the `@mixin` and synthetic enum keys. On `E`, Rust retains `Y`
+and any settled wire value, but the parent may supply more members. A
+complete enum has an exact array length. On legacy `@enum` strings the
+aliases still look up the ordinary trait.
+
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
 matches a service: the scalar version has no `missing` property. ID
