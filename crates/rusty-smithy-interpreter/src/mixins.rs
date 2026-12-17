@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::is_valid_absolute_root_id;
+use rusty_smithy_ast::{EnumKind, is_valid_absolute_root_id};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ResolvedShape, SourceRange, Traits, prelude,
+    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
+    Model, ResolvedMember, ResolvedShape, SourceRange, Traits, prelude,
 };
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
@@ -121,13 +121,14 @@ pub(super) fn expand<E>(
     parents: &Parents<'_>,
     exclusions: &HashMap<String, HashSet<String>>,
     declarations: &Declarations<'_>,
+    failed_enum_values: &mut HashSet<String>,
     emit: &mut Emit<'_, E>,
 ) -> Result<HashSet<String>, E> {
     // Cycles are absent from `ordered`; failed parents also leave consumers incomplete.
     let mut incomplete: HashSet<_> = parents.keys().copied().collect();
     for &id in ordered {
         let edges = &parents[id];
-        match model.inherit(id, edges, exclusions) {
+        match model.inherit(id, edges, exclusions, failed_enum_values) {
             Ok(true) if edges.iter().all(|parent| !incomplete.contains(parent.id)) => {
                 let _ = incomplete.remove(id);
             }
@@ -296,6 +297,7 @@ impl Model {
             Err(Kind::MixinCycle(parent.id.into()))
         })?;
         let exclusions = mixin_exclusions(&self.traits, |_, kind| Err(kind))?;
+        let mut failed_enum_values = HashSet::new();
         if !parents.is_empty() {
             let mut staged = Self {
                 shapes: self.shapes.clone(),
@@ -307,13 +309,13 @@ impl Model {
             });
             for id in ordered {
                 let _ = staged
-                    .inherit(id, &parents[id], &exclusions)
+                    .inherit(id, &parents[id], &exclusions, &mut failed_enum_values)
                     .map_err(|(_, kind)| kind)?;
             }
             self.shapes = staged.shapes;
             self.traits = staged.traits;
         }
-        self.infer_enum_values(&HashSet::new());
+        self.infer_enum_values(&failed_enum_values, &HashSet::new());
         Ok(())
     }
 
@@ -359,13 +361,17 @@ impl Model {
         is_private_from(self.traits.get(target), target, namespace)
     }
 
-    fn inherit_operation_errors(
+    fn inherit_operation_errors<'a>(
         &self,
         operation: &str,
-        parent_errors: &[String],
+        parent_errors: &'a [String],
+        seen: &mut HashSet<&'a str>,
         errors: &mut Vec<String>,
     ) -> Result<(), Kind> {
         for target in parent_errors {
+            if !seen.insert(target.as_str()) {
+                continue;
+            }
             if self.is_target_private_from(target, namespace(operation)) {
                 return Err(Kind::PrivateInheritedOperationError {
                     operation: operation.into(),
@@ -382,6 +388,7 @@ impl Model {
         id: &str,
         parents: &[Parent<'_>],
         exclusions: &HashMap<String, HashSet<String>>,
+        failed_enum_values: &mut HashSet<String>,
     ) -> Result<bool, (usize, Kind)> {
         let local = self
             .shapes
@@ -390,6 +397,8 @@ impl Model {
         let mut member_traits = BTreeMap::<String, Traits>::new();
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = Vec::new();
+        let mut seen_errors = HashSet::new();
+        let mut inherited_failed_values = HashSet::new();
         let mut slots = HashMap::<&str, (usize, usize)>::new();
         let mut complete = true;
         for (position, &Parent { id: parent, .. }) in parents.iter().enumerate() {
@@ -407,7 +416,7 @@ impl Model {
             let _ = check_parent(id, local.keyword(), parent, base.keyword(), traits)
                 .map_err(|kind| (position, kind))?;
             if let ResolvedShape::Operation(operation) = base {
-                self.inherit_operation_errors(id, &operation.errors, &mut errors)
+                self.inherit_operation_errors(id, &operation.errors, &mut seen_errors, &mut errors)
                     .map_err(|kind| (position, kind))?;
             }
             for field in base.members() {
@@ -424,28 +433,17 @@ impl Model {
                     let _ = slots.insert(&field.name, (fields.len(), position));
                     fields.push(field.clone());
                 }
-                let values = self.traits.get(&format!("{parent}${}", field.name));
-                // A later implicit string value supersedes an earlier explicit value.
-                if matches!(
-                    base,
-                    ResolvedShape::Enum(rusty_smithy_ast::EnumKind::String, _)
-                ) && !values.is_some_and(|traits| traits.contains_key(crate::ENUM_VALUE))
-                    && let Some(previous) = member_traits.get_mut(&format!("{id}${}", field.name))
-                {
-                    drop(previous.remove(crate::ENUM_VALUE));
-                }
-                if let Some(values) =
-                    values.filter(|values| values.len() > 1 || !values.contains_key(MIXIN))
-                {
-                    member_traits
-                        .entry(format!("{id}${}", field.name))
-                        .or_default()
-                        .extend(
-                            values
-                                .iter()
-                                .filter(|(id, _)| *id != MIXIN)
-                                .map(|(id, value)| (id.clone(), value.clone())),
-                        );
+                let parent_member = format!("{parent}${}", field.name);
+                let values = self.traits.get(&parent_member);
+                if values.is_some() || matches!(base, ResolvedShape::Enum(..)) {
+                    merge_member_traits(
+                        format!("{id}${}", field.name),
+                        base,
+                        values,
+                        failed_enum_values.contains(&parent_member),
+                        &mut member_traits,
+                        &mut inherited_failed_values,
+                    );
                 }
             }
         }
@@ -471,6 +469,12 @@ impl Model {
         {
             *members = fields;
         }
+        // A successfully resolved local value takes precedence over a failed parent.
+        failed_enum_values.extend(
+            inherited_failed_values
+                .into_iter()
+                .filter(|target| !crate::has_trait(&self.traits, target, ENUM_VALUE)),
+        );
         for (target, inherited) in member_traits {
             let values = self.traits.entry(target).or_default();
             for (name, value) in inherited {
@@ -478,6 +482,38 @@ impl Model {
             }
         }
         Ok(complete)
+    }
+}
+
+fn merge_member_traits(
+    target: String,
+    base: &ResolvedShape,
+    values: Option<&Traits>,
+    failed: bool,
+    inherited: &mut BTreeMap<String, Traits>,
+    inherited_failed_values: &mut HashSet<String>,
+) {
+    if let ResolvedShape::Enum(kind, _) = base {
+        let has_explicit = values.is_some_and(|traits| traits.contains_key(ENUM_VALUE));
+        // Later failed or implicit values supersede an earlier explicit value.
+        if (failed || (*kind == EnumKind::String && !has_explicit))
+            && let Some(previous) = inherited.get_mut(&target)
+        {
+            drop(previous.remove(ENUM_VALUE));
+        }
+        if failed {
+            let _ = inherited_failed_values.insert(target.clone());
+        } else if has_explicit || *kind == EnumKind::String {
+            let _ = inherited_failed_values.remove(&target);
+        }
+    }
+    if let Some(values) = values.filter(|values| values.len() > 1 || !values.contains_key(MIXIN)) {
+        inherited.entry(target).or_default().extend(
+            values
+                .iter()
+                .filter(|(id, _)| *id != MIXIN && !(failed && *id == ENUM_VALUE))
+                .map(|(id, value)| (id.clone(), value.clone())),
+        );
     }
 }
 

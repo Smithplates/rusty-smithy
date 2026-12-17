@@ -215,6 +215,74 @@ fn incomplete_mixins_do_not_create_default_mismatches(body: &str) {
     assert_eq!(&source[independent.primary.span.clone()], "y");
 }
 
+#[test_case(
+    "@mixin intEnum A { X = 1\n}\n@mixin intEnum Bad with [A, Missing] { X }\nintEnum C with [Bad] {}",
+    &Kind::UnknownTarget("example#Missing".into()); "integer slot after failed expansion"
+)]
+#[test_case(
+    "@mixin enum A { X = \"wire\"\n}\n@mixin enum Bad with [A, Missing] { X }\nenum C with [Bad] { Y = \"X\"\n}",
+    &Kind::UnknownTarget("example#Missing".into()); "string inference after failed expansion"
+)]
+#[test_case(
+    "@mixin enum A { X = \"wire\"\n}\nenum C with [A] { X = Missing\nY = \"wire\"\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()); "failed local override"
+)]
+#[test_case(
+    "@mixin enum A { X }\n@mixin enum Bad { X = Missing\n}\nenum C with [A, Bad] { Y = \"X\"\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()); "failed later parent override"
+)]
+#[test_case(
+    "@mixin intEnum A { X = 1\n}\n@mixin intEnum Bad with [A] { X = Missing\n}\nintEnum C with [Bad] { Y = 1\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()); "failed override inherited transitively"
+)]
+fn provisional_enum_value_has_no_secondary_diagnostic(body: &str, kind: &Kind) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&finding.kind, kind);
+    assert_eq!(&source[finding.primary.span.clone()], "Missing");
+}
+
+#[test_case(
+    "enum C with [Missing] { X = \"same\"\nY = \"same\"\n}",
+    &Kind::UnknownTarget("example#Missing".into()), "\"same\"", "\"same\""; "known local values on incomplete enum"
+)]
+#[test_case(
+    "@mixin enum Bad { X = Missing\n}\n@mixin enum Good { X = \"same\"\n}\nenum C with [Bad, Good] { Y = \"same\"\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()), "\"same\"", "C"; "later parent supplies a known value"
+)]
+#[test_case(
+    "@mixin enum Bad { X = Missing\n}\nenum C with [Bad] { X = \"same\"\nY = \"same\"\n}",
+    &Kind::UnknownTraitValueTarget("example#Missing".into()), "\"same\"", "\"same\""; "local override supplies a known value"
+)]
+fn provable_enum_duplicates_survive_inheritance_errors(
+    body: &str,
+    cause: &Kind,
+    primary: &str,
+    related: &str,
+) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [failure, duplicate] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&failure.kind, cause);
+    assert_eq!(
+        duplicate.kind,
+        Kind::DuplicateEnumValue("example#C$Y".into())
+    );
+    assert_eq!(&source[duplicate.primary.span.clone()], primary);
+    assert_eq!(
+        &source[duplicate.related.as_ref().unwrap().span.clone()],
+        related
+    );
+}
+
 #[test_case("@default(\"wrong\") integer N with [Missing]", "example#N", "@default(\"wrong\")"; "root annotation")]
 #[test_case("structure S with [Missing] { x: Integer = \"wrong\"\n}", "example#S$x", "\"wrong\""; "member assignment")]
 #[test_case("structure S with [Missing] { x: Integer }\napply S$x @default(\"wrong\")", "example#S$x", "@default(\"wrong\")"; "member apply")]
@@ -423,6 +491,46 @@ fn operation_errors_keep_first_seen_mixin_order(json: bool) {
     let idl = to_idl(&model).unwrap();
     let doc = parse_document(&idl["example.smithy"]).unwrap();
     assert_eq!(assemble(&[("roundtrip", &doc)]).unwrap(), model);
+}
+
+#[test_case(1; "single branch")]
+#[test_case(64; "shared errors across many branches")]
+fn operation_error_fan_in_keeps_one_ordered_copy(branches: usize) {
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}@error(\"client\") structure Local {{}}\n");
+    for i in 0..64 {
+        writeln!(source, "@error(\"client\") structure E{i} {{}}").unwrap();
+    }
+    let errors: Vec<_> = (0..64).rev().map(|i| format!("E{i}")).collect();
+    writeln!(
+        source,
+        "@mixin operation Base {{ errors: [{}] }}",
+        errors.join(", ")
+    )
+    .unwrap();
+    let parents: Vec<_> = (0..branches).map(|i| format!("P{i}")).collect();
+    for parent in &parents {
+        writeln!(source, "@mixin operation {parent} with [Base] {{}}").unwrap();
+    }
+    writeln!(
+        source,
+        "operation Get with [{}] {{ errors: [E0, Local] }}",
+        parents.join(", ")
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("model", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = &model.shapes["example#Get"] else {
+        panic!("expected operation");
+    };
+    let expected: Vec<_> = errors
+        .iter()
+        .map(String::as_str)
+        .chain(["Local"])
+        .map(|id| format!("example#{id}"))
+        .collect();
+    assert_eq!(operation.errors, expected);
 }
 
 #[test_case(false; "inline marker after earlier errors")]

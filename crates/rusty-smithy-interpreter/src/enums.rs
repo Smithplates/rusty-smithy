@@ -28,9 +28,15 @@ pub(super) fn integer_value(
 }
 
 impl Model {
-    pub(super) fn infer_enum_values(&mut self, failed_values: &HashSet<String>) {
+    pub(super) fn infer_enum_values(
+        &mut self,
+        failed_values: &HashSet<String>,
+        incomplete_mixins: &HashSet<String>,
+    ) {
         for (root, shape) in &self.shapes {
-            if let ResolvedShape::Enum(EnumKind::String, members) = shape {
+            if let ResolvedShape::Enum(EnumKind::String, members) = shape
+                && !incomplete_mixins.contains(root)
+            {
                 for member in members {
                     let id = format!("{root}${}", member.name);
                     if !failed_values.contains(&id) {
@@ -51,6 +57,7 @@ impl Model {
         ordered: &[(&str, Aggregate<'_>)],
         locations: &BTreeMap<String, SourceRange>,
         failed_values: &HashSet<String>,
+        incomplete_mixins: &HashSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<HashSet<String>, E> {
         let mut incomplete = HashSet::new();
@@ -62,6 +69,7 @@ impl Model {
             let ResolvedShape::Enum(kind, members) = resolved else {
                 continue;
             };
+            let is_complete = !incomplete_mixins.contains(root);
             let locate = |index: usize| {
                 let id = format!("{root}${}", members[index].name);
                 locations.get(&id).cloned().unwrap_or_else(|| {
@@ -75,14 +83,15 @@ impl Model {
                     continue;
                 }
                 let id = format!("{root}${}", member.name);
+                // An incomplete expansion cannot establish a value without a local assignment.
+                if failed_values.contains(&id) || (!is_complete && !locations.contains_key(&id)) {
+                    let _ = incomplete.insert(root.clone());
+                    continue;
+                }
                 let value = self
                     .traits
                     .get(&id)
                     .and_then(|traits| traits.get(ENUM_VALUE));
-                if value.is_none() && failed_values.contains(&id) {
-                    let _ = incomplete.insert(root.clone());
-                    continue;
-                }
                 if let Err((kind, related)) = values.check(&id, value, i) {
                     if matches!(kind, DiagnosticKind::InvalidEnumValue(..)) {
                         let _ = incomplete.insert(root.clone());
