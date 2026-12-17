@@ -67,6 +67,12 @@ Adding a `string` union arm cannot return the input; adding `*` can.
 `structure <-[input, output]-` returns operations, so Java rejects that
 selector on the input but accepts `:test(<-[input, output]-)`.
 
+Java `4a9450b` rejects `:test(-[member]-> structure)`, `:test(-[unknown]->)`,
+`:in(-[input]->)` and `string -[input]->` on the same input. It accepts
+`:test(-[member]-> > string)` and `:in(-[member]-> <-[member]-)`.
+Rust tracks possible kinds from each starting kind, including the member's
+container. A root resets the kind only if the prefix can reach it.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`
