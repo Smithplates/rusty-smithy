@@ -383,24 +383,28 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     };
     // Keep direct origins for schema validation, which reports each application once.
     let mut effective_origins = mixins::TraitOrigins::new(&origins);
-    mixins::inherit_shape_traits(
-        &mut resolver.model.traits,
+    let mut mixin_diagnostics = Vec::new();
+    let selected = mixins::select_idl_parents(
+        &resolver.model.traits,
         &order,
         &mixins,
-        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+        &declarations,
+        files,
+        &bindings,
+        &mut mixin_diagnostics,
+    );
+    mixins::inherit_shape_traits(
+        &mut resolver.model.traits,
+        &selected,
         &mut effective_origins,
     );
     applications.check_definitions(&resolver.model, emit)?;
     let (entities, io_uses) = resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;
-    mixins::expand(
-        &mut model,
-        &order,
-        &mixins,
-        &declarations,
-        &mut effective_origins,
-        emit,
-    )?;
+    for diagnostic in mixin_diagnostics {
+        emit(diagnostic)?;
+    }
+    model.inherit_members(&selected, &mut effective_origins);
     model.check_enums(&resolver.ordered, &origins, emit)?;
     model.check_indexes(&declarations, &origins, emit)?;
     model.check_aggregates(&resolver.ordered, emit)?;

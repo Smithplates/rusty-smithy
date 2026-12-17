@@ -330,6 +330,50 @@ fn rejected_mixin_edges_preserve_member_inheritance(bad: &str, parents: &str) {
     );
 }
 
+#[test_case("", "Early Bad Good", "", "Child"; "sibling collision")]
+#[test_case("", "Bad Good", "clash: String", "Child"; "local collision")]
+#[test_case(
+    "@mixin structure Middle with [Early Bad Good] {}",
+    "Middle", "", "Middle"; "transitive collision"
+)]
+fn rejected_mixin_collisions_keep_only_eligible_traits(
+    middle: &str,
+    parents: &str,
+    local: &str,
+    owner: &str,
+) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [b]) structure a {{}}\n\
+         @trait structure b {{}}\n\
+         @mixin structure Early {{ clash: String }}\n\
+         @mixin @a @output structure Bad {{ @required leaked: String, clash: Integer }}\n\
+         @mixin structure Good {{ @required kept: String }}\n\
+         {middle}\n\
+         @b structure Child with [{parents}] {{ @recommended kept: String, {local} }}\n\
+         apply Child$leaked @recommended\n\
+         operation Op {{ input: Child }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let [edge, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        edge.kind,
+        DiagnosticKind::MixinConflict(format!("example.traits#{owner}$clash"))
+    );
+    assert_eq!(&source[edge.primary.span.clone()], "Bad");
+    assert!(matches!(
+        &conflict.kind,
+        DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Child$kept"
+    ));
+    assert_eq!(&source[conflict.primary.span.clone()], "@recommended");
+    assert_eq!(
+        conflict.related.as_ref().unwrap().span.start,
+        source.find("@required kept").unwrap()
+    );
+}
+
 #[test_case("", ""; "rejected parent contributes no conflict")]
 #[test_case(" @a", ""; "local conflict survives rejected parent")]
 #[test_case("", " Good"; "eligible parent survives rejected parent")]
@@ -398,6 +442,59 @@ fn json_mixin_expansion_fails_before_inherited_member_conflicts() {
     assert_eq!(
         error,
         DiagnosticKind::MixinKind("example#Bad".into()).to_string()
+    );
+}
+
+#[test]
+fn json_mixin_collision_fails_before_trait_conflicts() {
+    let json = r#"{"smithy":"2","shapes":{
+        "example#Bad":{"type":"structure","traits":{"smithy.api#mixin":{},"smithy.api#output":{}},
+            "members":{"x":{"target":"smithy.api#Integer"}}},
+        "example#Child":{"type":"structure","mixins":[{"target":"example#Bad"}],
+            "traits":{"smithy.api#input":{}},"members":{"x":{"target":"smithy.api#String"}}}
+    }}"#;
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(json).unwrap_err(),
+        DiagnosticKind::MixinConflict("example#Child$x".into()).to_string()
+    );
+}
+
+#[test]
+fn checks_wide_annotated_members_in_absolute_id_order() {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}structure Wide {{");
+    for i in (0..2_000).rev() {
+        writeln!(source, "@documentation(\"test\") field{i:04}: String").unwrap();
+    }
+    source.push('}');
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("wide", &doc)]).unwrap();
+    assert_eq!(model.validate_trait_conflicts(), Ok(()));
+
+    for name in ["field1999", "field0001", "absent"] {
+        model
+            .traits
+            .entry(format!("example.traits#Wide${name}"))
+            .or_default()
+            .extend([
+                ("smithy.api#required".into(), Value::Object(BTreeMap::new())),
+                (
+                    "smithy.api#recommended".into(),
+                    Value::Object(BTreeMap::new()),
+                ),
+            ]);
+    }
+    assert_eq!(
+        model.validate_trait_conflicts(),
+        Err(DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Wide$field0001".into(),
+            pairs: vec![(
+                "smithy.api#recommended".into(),
+                "smithy.api#required".into()
+            )],
+        })
     );
 }
 
