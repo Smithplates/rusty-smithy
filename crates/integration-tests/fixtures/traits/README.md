@@ -160,6 +160,16 @@ the definition, deferring comparisons at applications.
 With `@range(min:2)` and `apply t @range(min:1)` on an integer trait,
 pinned Java reports only the conflict in either order. Rust also checks
 independent payload types, deferring comparisons against the disputed range.
+Adding `apply t @range(min:2)` to the partial byte range above gives Java's
+unresolved ID, construction error and conflict in both orders. Rust reports
+the unresolved ID, conflict and byte overflow; `@t(1)` adds no minimum error.
+
+For `@trait enum t { @enumValue("x") X }`, `apply t$X @enumValue("y")`
+and `@t("y") string S`, Java and Rust report only the conflict in either
+order. Rust still rejects `@t(false)`. With `@trait structure t { @required a: String }`,
+`apply t$a @required(false)` and `@t string S`, Java reports only the
+conflict. Rust also diagnoses the malformed marker in either order. Neither
+reports a missing `a`.
 
 With `@t("x")` on two shapes and `@trait @length(max:-1) string t`, pinned
 Java instead reports `TraitValue` on both applications. Reversed length
@@ -269,6 +279,11 @@ type and range diagnostics.
 `ERROR TraitConflict` at 13:16, 16:23 and 19:28. Java anchors the target.
 Rust reports one finding per target in absolute ID order, with sorted
 directed pairs and the later application linked to the earlier one.
+
+For `@trait(conflicts: [enumValue]) structure custom {}` and
+`enum E { @custom A }`, pinned Java reports `TraitConflict` at `A`.
+Rust links `@custom` to `A`, including the original mixin member name
+when the value is inferred on an inherited member.
 
 Both retain known conflicts when a syntactic ID in `conflicts` is missing
 and report the missing reference. Rust omits pairs involving an application

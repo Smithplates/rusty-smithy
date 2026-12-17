@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model,
-    operation::IoUses, shape_id::ShapeId, traits::Origins,
+    Diagnostic, DiagnosticKind, ENUM_VALUE, Emit, MetadataValue as Value, Model, SourceRange,
+    ValidationSources, shape_id::ShapeId,
 };
 
 impl Model {
@@ -100,40 +100,36 @@ impl Model {
 
     pub(super) fn check_conflicts<E>(
         &self,
-        origins: &Origins,
-        declarations: &Declarations<'_>,
-        io_uses: &IoUses,
+        location: impl Fn(&str) -> SourceRange,
+        sources: &ValidationSources,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_conflicts(|target, mut pairs| {
-            pairs.retain(|(left, right)| !io_uses.covers_conflict(target, left, right, origins));
+            pairs.retain(|(left, right)| {
+                !sources
+                    .io_uses
+                    .covers_conflict(target, left, right, &sources.origins)
+            });
             let Some((left, right)) = pairs.first() else {
                 return Ok(());
             };
-            let mut sites = [left, right]
-                .into_iter()
-                .filter_map(|id| origins.get(target)?.get(id))
-                .collect::<Vec<_>>();
-            sites.sort_unstable_by_key(|site| site.order);
-            let primary = sites.pop().map(|site| site.first.clone()).or_else(|| {
-                declarations
-                    .get(ShapeId::split(target).root)
-                    .map(crate::Declaration::name_range)
-            });
-            if let Some(primary) = primary {
-                emit(Diagnostic {
-                    related: sites
-                        .pop()
-                        .map(|site| site.first.clone())
-                        .filter(|other| *other != primary),
-                    primary,
-                    kind: DiagnosticKind::ConflictingTraits {
-                        target: target.into(),
-                        pairs,
-                    },
-                })?;
-            }
-            Ok(())
+            let origins = sources.origins.get(target);
+            let mut sites = [left, right].map(|id| (id, origins.and_then(|traits| traits.get(id))));
+            sites.sort_unstable_by_key(|(_, site)| site.map(|origin| origin.order));
+            let [(id, earlier), (_, later)] = sites;
+            let primary = later.map_or_else(|| location(target), |site| site.first.clone());
+            // Inferred enum values have no application; the member name supplies the value.
+            let related = earlier
+                .map(|site| site.first.clone())
+                .or_else(|| (id == ENUM_VALUE).then(|| location(target)));
+            emit(Diagnostic {
+                related: related.filter(|other| *other != primary),
+                primary,
+                kind: DiagnosticKind::ConflictingTraits {
+                    target: target.into(),
+                    pairs,
+                },
+            })
         })
     }
 }
