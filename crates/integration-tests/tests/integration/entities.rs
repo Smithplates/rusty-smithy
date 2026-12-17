@@ -785,6 +785,12 @@ structure Out {{{output}}}
 #[test_case("", r#"@skip @property(name:"title") label: String"#, "@trait @notProperty structure skip {}", &["title"]; "custom exclusion prevents alias usage")]
 #[test_case(r#"@idempotencyToken @property(name:"title") label: String"#, "", "", &["title"]; "token alias is excluded")]
 #[test_case("", "@nestedProperties data: Data", r#"structure Data {@notProperty @property(name:"title") label: String}"#, &["title"]; "nested excluded alias")]
+#[test_case(r#"@property(name:"ghost") label: String @nestedProperties data: Data"#, "", "structure Data {title: String}", &["ghost"]; "unknown input alias before nested carrier")]
+#[test_case("", r#"@nestedProperties data: Data @property(name:"ghost") label: String"#, "structure Data {title: String}", &["ghost"]; "unknown output alias after nested carrier")]
+#[test_case("", r#"@nestedProperties data: Data @property(name:"title") label: Integer"#, "structure Data {}", &["title"]; "envelope alias leaves property unused")]
+#[test_case("", r#"@nestedProperties data: Data @property(name:"title") label: Integer"#, "structure Data {title: String}", &[]; "envelope alias checks only the name")]
+#[test_case("title: Integer", "@nestedProperties data: In", "", &["title"]; "direct input shared with nested output")]
+#[test_case("@nestedProperties data: Out", "title: Integer", "", &["title"]; "nested input shared with direct output")]
 #[test_case(r#"@required @resourceIdentifier("missing") alias: String title: Integer"#, "", "", &["missing","title"]; "bad input identifier and target")]
 #[test_case("", r#"@required @resourceIdentifier("missing") alias: String title: Integer"#, "", &["missing","title"]; "bad output identifier and target")]
 #[test_case(r#"@required @resourceIdentifier("a") x: String @required @resourceIdentifier("b") y: String"#, "@nestedProperties data: Data", "structure Data {title: Integer bad: String worse: String}", &["a","b","title","bad","worse"]; "all identifiers and nested properties")]
@@ -801,6 +807,31 @@ operation Op {{input: In output: Out}}
 structure In {{{input}}}
 structure Out {{{output}}}
 {nested}"
+    );
+    assert_resource_fields(&source, errors);
+}
+
+#[test_case("Data", "Envelope"; "direct input excludes identifier")]
+#[test_case("Envelope", "Data"; "direct output excludes identifier")]
+fn shared_carrier_identifiers(input: &str, output: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} operations: [Op]}}
+operation Op {{input: {input} output: {output}}}
+structure Envelope {{@required id: String @nestedProperties data: Data}}
+structure Data {{@required id: String title: Integer}}"
+    );
+    assert_resource_fields(&source, &["id", "title"]);
+}
+
+#[test_case("collectionOperations: [O]", "ghost", "title: String", &["ghost"]; "collection envelope alias must exist")]
+#[test_case("collectionOperations: [O]", "title", "", &["title"]; "collection envelope alias cannot supply property")]
+#[test_case("create: O collectionOperations: [O]", "ghost", "title: String", &["ghost"]; "mixed roles check envelope alias once")]
+fn collection_envelope_alias(roles: &str, alias: &str, fields: &str, errors: &[&str]) {
+    let source = format!(
+        r#"{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} {roles}}}
+operation O {{output := {{@nestedProperties items: Items @property(name:"{alias}") label: String}}}}
+list Items {{member: Item}}
+structure Item {{{fields}}}"#
     );
     assert_resource_fields(&source, errors);
 }
