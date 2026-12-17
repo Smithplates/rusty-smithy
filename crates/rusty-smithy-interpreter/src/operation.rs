@@ -1,32 +1,74 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_ast::{
-    OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
-    SpannedText,
+    Node, NodeKind, OperationIo, OperationProperty, OperationPropertyKind as Property, Shape,
+    ShapeKind, SpannedText,
 };
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, FileResolver, FileState, ImportBinding,
-    MetadataValue, Model, ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT,
-    has_trait_definition, is_indexed_declaration, prelude, shape_id,
+    Declarations, Diagnostic, DiagnosticKind, FileResolver, ImportBinding, MetadataValue, Model,
+    ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT, has_trait_definition,
+    is_indexed_declaration, prelude, shape_id,
 };
 
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
-const MIXIN: &str = "smithy.api#mixin";
+pub(super) const MIXIN: &str = "smithy.api#mixin";
 const PRIVATE: &str = "smithy.api#private";
 const ERROR: &str = "smithy.api#error";
 
-pub(super) fn is_relationship_trait(
+pub(super) fn is_relationship_trait(id: &str) -> bool {
+    matches!(id, TRAIT_ID | INPUT | OUTPUT | MIXIN | PRIVATE | ERROR)
+}
+
+pub(super) fn is_operation(id: &str, declarations: &Declarations<'_>) -> bool {
+    declarations
+        .get(id)
+        .is_some_and(|decl| matches!(decl.shape.kind, ShapeKind::Operation { .. }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TraitValue {
+    Object,
+    ErrorClass,
+    Other,
+}
+
+impl TraitValue {
+    pub(super) fn of_node(id: &str, node: Option<&Node>) -> Self {
+        match node.map(|node| &node.kind) {
+            None if id != ERROR => Self::Object,
+            Some(NodeKind::Object(_)) => Self::Object,
+            Some(NodeKind::String(value)) if is_error_class(value) => Self::ErrorClass,
+            _ => Self::Other,
+        }
+    }
+
+    pub(super) fn of_value(value: &MetadataValue) -> Self {
+        match value {
+            MetadataValue::Object(_) => Self::Object,
+            MetadataValue::String(value) if is_error_class(value) => Self::ErrorClass,
+            _ => Self::Other,
+        }
+    }
+}
+
+fn is_error_class(value: &str) -> bool {
+    matches!(value, "client" | "server")
+}
+
+fn is_optional_marker(value: Option<TraitValue>) -> bool {
+    matches!(value, None | Some(TraitValue::Object))
+}
+
+pub(super) fn is_operation_mixin(
     id: &str,
-    is_operation: impl FnOnce() -> bool,
-    is_target: impl FnOnce() -> bool,
-) -> bool {
-    match id {
-        TRAIT_ID | INPUT | OUTPUT => true,
-        MIXIN => is_operation() || is_target(),
-        PRIVATE | ERROR => is_target(),
-        _ => false,
+    value: Option<TraitValue>,
+) -> Result<bool, DiagnosticKind> {
+    if is_optional_marker(value) {
+        Ok(value.is_some())
+    } else {
+        Err(DiagnosticKind::InvalidOperationMixin(id.into()))
     }
 }
 
@@ -114,56 +156,23 @@ fn resolve_reference<'a>(
     Some((id, import))
 }
 
-pub(super) fn referenced_targets(
-    declarations: &Declarations<'_>,
-    files: &[FileState<'_>],
-) -> HashSet<String> {
-    let mut targets = HashSet::new();
-    for declaration in declarations.values() {
-        let ShapeKind::Operation { properties, .. } = &declaration.shape.kind else {
-            continue;
-        };
-        let state = &files[declaration.file_index];
-        for (_, property, _) in check_properties(properties).filter(|(_, _, first)| first.is_none())
-        {
-            let (texts, inline) = references(property);
-            for text in texts {
-                if let Some((id, _)) = resolve_reference(
-                    text,
-                    inline,
-                    declaration.file_index,
-                    state.namespace,
-                    &state.imports,
-                    declarations,
-                ) && declarations.contains_key(&id)
-                {
-                    let _ = targets.insert(id);
-                }
-            }
-        }
-    }
-    targets
-}
-
 pub(super) fn is_io(has_trait: impl Fn(&str) -> bool) -> bool {
     has_trait(INPUT) || has_trait(OUTPUT)
 }
 
-fn validate_target<'a>(
+fn validate_target(
     property: &'static str,
     target: &str,
     namespace: &str,
     is_mixin: bool,
     structure: Option<bool>,
-    trait_value: impl Fn(&str) -> Option<&'a MetadataValue>,
+    trait_value: impl Fn(&str) -> Option<TraitValue>,
 ) -> Result<(), DiagnosticKind> {
     let has_trait = |id: &str| trait_value(id).is_some();
     let invalid_target = || DiagnosticKind::InvalidOperationTarget {
         property,
         target: target.into(),
     };
-    let is_optional_marker =
-        |value: Option<&MetadataValue>| matches!(value, None | Some(MetadataValue::Object(_)));
     let private = trait_value(PRIVATE);
     if !is_optional_marker(private) {
         return Err(invalid_target());
@@ -191,10 +200,7 @@ fn validate_target<'a>(
             "output" => {
                 error.is_none() && !has_trait(INPUT) && is_optional_marker(trait_value(OUTPUT))
             }
-            _ => {
-                matches!(error, Some(MetadataValue::String(value)) if matches!(value.as_str(), "client" | "server"))
-                    && !is_io(has_trait)
-            }
+            _ => error == Some(TraitValue::ErrorClass) && !is_io(has_trait),
         }
     {
         Ok(())
@@ -207,7 +213,7 @@ impl Model {
     /// Validate operation declarations and relationships in a constructed or deserialized model.
     ///
     /// # Errors
-    /// Rejects operation trait definitions, non-Unit mixin I/O, and missing,
+    /// Rejects operation trait definitions, malformed mixin markers, non-Unit mixin I/O, and missing,
     /// ineligible or shared dedicated targets.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
@@ -218,10 +224,12 @@ impl Model {
             if has_trait_definition(&self.traits, id) {
                 return Err(DiagnosticKind::InvalidOperationTraitDefinition(id.clone()));
             }
-            let is_mixin = self
+            let mixin = self
                 .traits
                 .get(id)
-                .is_some_and(|traits| traits.contains_key(MIXIN));
+                .and_then(|traits| traits.get(MIXIN))
+                .map(TraitValue::of_value);
+            let is_mixin = is_operation_mixin(id, mixin)?;
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let io = [("input", &operation.input), ("output", &operation.output)];
             for (property, target) in io
@@ -229,7 +237,11 @@ impl Model {
                 .chain(operation.errors.iter().map(|id| ("errors", id)))
             {
                 let traits = self.traits.get(target);
-                let trait_value = |id: &str| traits.and_then(|values| values.get(id));
+                let trait_value = |id: &str| {
+                    traits
+                        .and_then(|values| values.get(id))
+                        .map(TraitValue::of_value)
+                };
                 let structure = self
                     .shapes
                     .get(target)
@@ -270,7 +282,8 @@ pub(super) fn resolve<'d>(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedOperation {
     let mut operation = ResolvedOperation::default();
-    let is_mixin = file.applications.has_trait(operation_id, MIXIN);
+    // The per-file merge diagnoses malformed effective markers at their application.
+    let is_mixin = file.relationship_trait(operation_id, MIXIN) == Some(TraitValue::Object);
     for (role, property, first) in check_properties(properties) {
         if let Some(first) = first {
             diagnostics.push(Diagnostic {
@@ -292,7 +305,7 @@ pub(super) fn resolve<'d>(
             let definition = file.declarations.get(&id);
             let structure = definition
                 .map(|declaration| matches!(declaration.shape.kind, ShapeKind::Structure { .. }));
-            let trait_value = |trait_id: &str| file.applications.trait_value(&id, trait_id);
+            let trait_value = |trait_id: &str| file.relationship_trait(&id, trait_id);
             let location = || SourceRange::new(file.source, &text.span);
             if let Err(kind) =
                 validate_target(role, &id, file.namespace, is_mixin, structure, trait_value)

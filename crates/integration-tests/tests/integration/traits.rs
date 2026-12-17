@@ -1314,23 +1314,64 @@ fn stops_at_first_target_before_lowering_later_tag_arrays() {
     assert_eq!(&first[error.span], "Missing");
 }
 
-#[test_case(""; "without operations")]
-#[test_case("operation Read { input: Request }\nstructure Request {}"; "with an unrelated operation")]
-fn stops_at_first_target_before_lowering_unrelated_mixin_arrays(operation: &str) {
-    let first = format!("{HEADER}structure S {{ m: Missing }}\n{operation}");
+#[test_case("mixin", ""; "unused mixin without operations")]
+#[test_case("mixin", "operation Read { input: Request }\nstructure Request {}"; "unused mixin with an operation")]
+#[test_case("input", ""; "unused input")]
+#[test_case("output", ""; "unused output")]
+#[test_case("trait", ""; "unused trait definition")]
+#[test_case("private", ""; "unused private")]
+#[test_case("error", ""; "unused error")]
+fn stops_at_first_target_before_lowering_relationship_arrays(marker: &str, operation: &str) {
+    let first = format!("{HEADER}structure S {{ m: Missing }}");
     let target = parse_document(&first).unwrap();
     let local_traits = "\"smithy.api#documentation\",".repeat(16_384);
     let application = parse_document(&format!(
-        "{HEADER}apply T @mixin(localTraits: [{local_traits}])"
+        "{HEADER}apply T @{marker}(localTraits: [{local_traits}])"
     ))
     .unwrap();
-    let declaration = parse_document(&format!("{HEADER}structure T {{}}")).unwrap();
+    let declaration = parse_document(&format!("{HEADER}structure T {{}}\n{operation}")).unwrap();
     // Reuse the parsed application to stress lowering independently of parsing.
     let mut files = vec![("first", &target), ("declaration", &declaration)];
     files.extend(std::iter::repeat_n(("apply", &application), 64));
     let error = assemble(&files).unwrap_err();
     assert_eq!(error.source, "first");
     assert_eq!(&first[error.span], "Missing");
+}
+
+#[test_case("input", false; "unresolvable input is absent")]
+#[test_case("output", true; "later resolvable output is visible")]
+#[test_case("trait", true; "later resolvable trait is visible")]
+fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_later_marker: bool) {
+    let first = format!("{HEADER}structure S {{ m: T }}\nstructure T {{}}");
+    let middle = format!("{HEADER}apply T @{marker}(extra: [Missing])");
+    let last = if has_later_marker {
+        format!("{HEADER}apply T @{marker}")
+    } else {
+        HEADER.into()
+    };
+    let first = parse_document(&first).unwrap();
+    let middle = parse_document(&middle).unwrap();
+    let last = parse_document(&last).unwrap();
+    let files = [("first", &first), ("middle", &middle), ("last", &last)];
+    let report = assemble_with_diagnostics(&files);
+    let kinds: Vec<_> = report.diagnostics.iter().map(|d| d.kind.clone()).collect();
+    let unresolved = DiagnosticKind::UnknownTraitValueTarget("example.traits#Missing".into());
+    let expected = match marker {
+        "output" => vec![
+            DiagnosticKind::InvalidMemberTarget("example.traits#T".into()),
+            unresolved,
+        ],
+        "trait" => vec![
+            DiagnosticKind::TraitTarget("example.traits#T".into()),
+            unresolved,
+        ],
+        _ => vec![unresolved],
+    };
+    assert_eq!(kinds, expected);
+    assert_eq!(
+        assemble(&files).unwrap_err(),
+        report.diagnostics[0].clone().into()
+    );
 }
 
 #[test_case("@mixin(localTraits: [\"smithy.api#documentation\"])", true; "equal values coalesce")]

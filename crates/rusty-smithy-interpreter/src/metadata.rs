@@ -108,6 +108,19 @@ pub(super) fn resolve_node<E>(
     Ok(valid.then_some(value))
 }
 
+pub(super) fn has_resolved_ids(node: &Node, scope: Scope<'_>, shapes: &Declarations<'_>) -> bool {
+    match &node.kind {
+        NodeKind::ShapeId(value) => shape_id::resolve(value, scope, shapes).1,
+        NodeKind::Array(values) => values
+            .iter()
+            .all(|value| has_resolved_ids(value, scope, shapes)),
+        NodeKind::Object(entries) => entries
+            .iter()
+            .all(|(_, value)| has_resolved_ids(value, scope, shapes)),
+        _ => true,
+    }
+}
+
 fn lower_node<E>(
     node: &Node,
     resolve: &mut impl FnMut(&str, &std::ops::Range<usize>) -> Result<String, E>,
