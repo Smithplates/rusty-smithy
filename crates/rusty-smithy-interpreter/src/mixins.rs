@@ -103,7 +103,7 @@ pub(super) fn index<'a, E>(
     })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
-    let _ = index_members(&ordered, parents, declarations, |_, _| true);
+    let _ = index_members(&ordered, parents, declarations, false, |_, _| true);
     Ok(ordered)
 }
 
@@ -111,6 +111,7 @@ fn index_members(
     ordered: &[&str],
     parents: &Parents<'_>,
     declarations: &mut Declarations<'_>,
+    only_remove: bool,
     accepted: impl Fn(&str, &str) -> bool,
 ) -> bool {
     let mut changed = false;
@@ -125,6 +126,9 @@ fn index_members(
             }
         }
         if let Some(declaration) = declarations.get_mut(id) {
+            if only_remove {
+                names.retain(|name| declaration.inherited.contains(name));
+            }
             changed |= declaration.inherited != names;
             declaration.inherited = names;
         }
@@ -132,12 +136,13 @@ fn index_members(
     changed
 }
 
-pub(super) fn prune_members(
+pub(super) fn reconcile_members(
     ordered: &[&str],
     parents: &Parents<'_>,
     declarations: &mut Declarations<'_>,
     traits: &BTreeMap<String, Traits>,
     exclusions: &Exclusions,
+    round: usize,
 ) -> bool {
     let mut rejected = HashSet::new();
     for &id in ordered {
@@ -157,8 +162,10 @@ pub(super) fn prune_members(
             }
         }
     }
-    !rejected.is_empty()
-        && index_members(ordered, parents, declarations, |id, parent| {
+    // Losing inherited privacy can restore an edge. For circular marker
+    // dependencies eventually allow removals only, bounding recovery by slots.
+    (round != 0 || !rejected.is_empty())
+        && index_members(ordered, parents, declarations, round >= 64, |id, parent| {
             !rejected.contains(&(id, parent))
         })
 }
@@ -213,7 +220,20 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    pub(super) fn member_range(
+    pub(super) fn target_range(
+        &self,
+        id: &str,
+        declarations: &Declarations<'a>,
+        rejected: &HashSet<String>,
+    ) -> SourceRange {
+        self.member_range(id, declarations, rejected)
+            .unwrap_or_else(|| {
+                let root = id.split_once('$').map_or(id, |(root, _)| root);
+                declarations[root].name_range()
+            })
+    }
+
+    fn member_range(
         &self,
         id: &str,
         declarations: &Declarations<'a>,
@@ -416,6 +436,7 @@ pub(super) fn inherit_shape_traits(
     exclusions: &Exclusions,
     sources: &mut ValidationSources,
     keyword: impl Fn(&str) -> Option<&'static str>,
+    include: impl Fn(&str) -> bool,
 ) {
     for &id in ordered {
         let Some(local_kind) = keyword(id) else {
@@ -429,9 +450,12 @@ pub(super) fn inherit_shape_traits(
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
                 inherited.extend(trait_candidates(values, parent, &sources.indexes, |id| {
-                    !local.contains(id)
+                    include(id) && !local.contains(id)
                 }));
-                if sources.defaults.unresolved.contains(parent) && !local.contains(defaults::ID) {
+                if include(defaults::ID)
+                    && sources.defaults.unresolved.contains(parent)
+                    && !local.contains(defaults::ID)
+                {
                     let _ = inherited.insert(defaults::ID, None);
                 }
             }
@@ -509,6 +533,7 @@ impl Model {
             &exclusions,
             &mut sources,
             |id| self.shapes.get(id).map(ResolvedShape::keyword),
+            |_| true,
         );
         for id in ordered {
             let inheritance = self.inherit(
