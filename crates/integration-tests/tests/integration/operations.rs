@@ -370,9 +370,9 @@ fn later_malformed_mixin_conflicts_with_effective_object_marker() {
         panic!("{report:?}");
     };
     assert_eq!(invalid.primary, finding.primary);
-    assert!(
-        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { reason, .. }
-        if reason.contains("expected structure"))
+    assert_eq!(
+        invalid.kind,
+        DiagnosticKind::InvalidOperationMixin("ns#O".into())
     );
     assert_eq!(
         finding.kind,

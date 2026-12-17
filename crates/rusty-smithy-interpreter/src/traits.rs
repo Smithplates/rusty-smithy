@@ -11,7 +11,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
     enums,
-    indexes::{IDX, INDEXED, classify_application},
+    indexes::IDX,
     metadata::{self, GapStep, IdContext, LoweredNode},
     mixins::{MIXIN, Parents},
     operation, prelude,
@@ -277,6 +277,16 @@ enum ApplicationValue {
     Failed,
 }
 
+impl ApplicationValue {
+    fn known_root(&self) -> Option<&Value> {
+        match self {
+            Self::Complete(value) => Some(value),
+            Self::Partial(node) => node.known_root(),
+            Self::Failed => None,
+        }
+    }
+}
+
 struct File<'a> {
     source: &'a str,
     scope: Scope<'a>,
@@ -461,18 +471,19 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
     })
 }
 
-// Numeric trait equality can discard the original spelling.
+// Check placement even if the root is unknown. Numeric equality can discard
+// the original spelling, so check known wires before merging.
 fn check_before_merge(
     id: &str,
     target: &str,
-    value: &Value,
+    value: Option<&Value>,
     declarations: &Declarations<'_>,
 ) -> Option<Kind> {
     match id {
-        IDX if matches!(value, Value::Number(text) if !is_valid_number(text)) => {
+        IDX if matches!(value, Some(Value::Number(text)) if !is_valid_number(text)) => {
             Some(Kind::IndexRange(target.into()))
         }
-        defaults::ID => defaults::check_number(target, value),
+        defaults::ID => defaults::check_number(target, value?),
         ENUM_VALUE => {
             let member_shape = target
                 .split_once('$')
@@ -480,7 +491,7 @@ fn check_before_merge(
                 .map(|declaration| &declaration.shape.kind);
             match member_shape {
                 Some(ShapeKind::Enum { kind, .. }) => {
-                    enums::wire_key(*kind, target, Some(value)).err()
+                    enums::wire_key(*kind, target, Some(value?)).err()
                 }
                 _ => Some(Kind::InvalidEnumValueTarget(target.into())),
             }
@@ -512,15 +523,9 @@ impl Applications {
         if matches!(*kind, "list" | "set")
             && retained.is_none()
             && let Some(array) = self.arrays.get(target).and_then(|ids| ids.get(id))
+            && !matches!(value.known_root()?, Value::Array(_))
         {
-            let root = match value {
-                ApplicationValue::Complete(value) => value,
-                ApplicationValue::Partial(node) => node.known_root()?,
-                ApplicationValue::Failed => return None,
-            };
-            if !matches!(root, Value::Array(_)) {
-                return Some(&array.origin);
-            }
+            return Some(&array.origin);
         }
         let (evidence, witness) = match value {
             ApplicationValue::Partial(node) if !node.malformed => {
@@ -576,6 +581,7 @@ impl Applications {
         &mut self,
         application: &mut Application,
         file_index: usize,
+        sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         if let Some(previous) = self.partial_conflict(application) {
@@ -593,6 +599,17 @@ impl Applications {
             kind,
             ..
         } = application;
+        if id == MIXIN
+            && shape_id::is_member_id(target)
+            && let Entry::Vacant(entry) = self.mixin_locations.entry(target.clone())
+        {
+            let _ = entry.insert((file_index, location.clone()));
+            diagnostics.push(Diagnostic {
+                kind: crate::mixins::member_marker_error(target),
+                primary: location.clone(),
+                related: None,
+            });
+        }
         let partial = match std::mem::replace(value, ApplicationValue::Failed) {
             ApplicationValue::Partial(node) => Some(node),
             other => {
@@ -600,9 +617,8 @@ impl Applications {
                 None
             }
         };
-        if matches!(id.as_str(), IDX | INDEXED)
-            && let Some(root) = partial.as_ref().and_then(LoweredNode::known_root)
-            && let (_, Some(kind)) = classify_application(id, target, root)
+        if let Some(root) = partial.as_ref().and_then(LoweredNode::known_root)
+            && let Some(kind) = sources.check_discarded_index(id, target, root, location)
         {
             diagnostics.push(Diagnostic {
                 kind,
@@ -749,30 +765,17 @@ impl Applications {
         sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        // The index pass only sees the retained value.
-        if matches!(id.as_str(), IDX | INDEXED) {
-            let (constructible, error) = classify_application(&id, &target, &evidence.node.value);
-            if constructible {
-                let conflicts = if id == IDX {
-                    &mut sources.conflicting_indexes
-                } else {
-                    &mut sources.conflicting_policies
-                };
-                conflicts
-                    .entry(target.clone())
-                    .or_default()
-                    .push(evidence.origin.first.clone());
-            }
-            if let Some(kind) = error {
-                diagnostics.push(Diagnostic {
-                    kind,
-                    primary: evidence.origin.first,
-                    related: None,
-                });
-            } else if id == INDEXED {
-                // The protocol pass checks object constructibility, not its fields.
-                sources.evidence.push((target, id, evidence));
-            }
+        if let Some(kind) = sources.check_discarded_index(
+            &id,
+            &target,
+            &evidence.node.value,
+            &evidence.origin.first,
+        ) {
+            diagnostics.push(Diagnostic {
+                kind,
+                primary: evidence.origin.first,
+                related: None,
+            });
         } else if let Value::Array(items) = &evidence.node.value
             && let Some(array) = self
                 .arrays
@@ -801,7 +804,29 @@ impl Applications {
             if application.is_user_trait_reference && !is_trait(&application.id) {
                 continue;
             }
-            self.record_evidence(&mut application, file_index, diagnostics);
+            if let Some(kind) = check_before_merge(
+                &application.id,
+                &application.target,
+                application.value.known_root(),
+                declarations,
+            ) {
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: application.location.clone(),
+                    related: None,
+                });
+                // Partial containers still contribute settled paths. A rejected
+                // complete wire cannot settle them or displace a valid assignment.
+                if matches!(application.value, ApplicationValue::Complete(_)) {
+                    if application.id == ENUM_VALUE {
+                        let _ = self.incomplete_evidence(application.target, application.id);
+                    } else {
+                        sources.record_failure(&application.id, application.target);
+                    }
+                    continue;
+                }
+            }
+            self.record_evidence(&mut application, file_index, sources, diagnostics);
             let Application {
                 target,
                 id,
@@ -823,33 +848,9 @@ impl Applications {
                 continue;
             };
             let value = crate::normalize_trait_value(&id, value);
-            if let Some(kind) = check_before_merge(&id, &target, &value, declarations) {
-                if id == ENUM_VALUE {
-                    // An invalid scalar wire contributes no fields. A valid local
-                    // replacement can settle it, unlike two conflicting values.
-                    let _ = self.incomplete_evidence(target, id);
-                } else {
-                    sources.record_failure(&id, target);
-                }
-                diagnostics.push(Diagnostic {
-                    kind,
-                    primary: location,
-                    related: None,
-                });
-                continue;
-            }
             match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
-                    if entry.key() == MIXIN && shape_id::is_member_id(&target) {
-                        diagnostics.push(Diagnostic {
-                            kind: Kind::InvalidMixinTrait {
-                                target: target.clone(),
-                                reason: "@mixin can only be applied to root shapes".into(),
-                            },
-                            primary: location.clone(),
-                            related: None,
-                        });
-                    } else if entry.key() == MIXIN {
+                    if entry.key() == MIXIN && !shape_id::is_member_id(&target) {
                         drop(
                             self.mixin_locations
                                 .insert(target, (file_index, location.clone())),

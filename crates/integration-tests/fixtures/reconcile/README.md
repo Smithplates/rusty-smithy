@@ -30,6 +30,7 @@ on separate lines unless noted. `/` separates files.
 | Same pair with explicit private `b#Other` instead | `Model` conflict in both orders | Also `IncompatibleShape` in both orders |
 | Private `b#E` inherited from `b#M` through `a#Bridge` into `b#S`, repeated with explicit `errors: [E]` | Equivalent duplicate note and `PrivateAccess` on `Bridge` only | `PrivateInheritedOperationError` on `Bridge` only; compare accepted and rejected IDs together without restoring rejected edges |
 | `map M {key:String,value:String}` / same with `key:Integer` | Definition conflict | `InvalidMapKey` at `Integer` and `IncompatibleShape`, even past the graph budget |
+| `map M {key:Key,value:String}` in both files, beside `string Key` / `integer Key` | `Key` conflict and equivalent `M` note in both orders; integer-only control reports `Target` | `IncompatibleShape` on `Key`, and `InvalidMapKey` only in the integer-backed file, in both orders |
 | `@documentation("a") string S` / same with `"b"` | Conflicting trait | `TraitConflict` |
 | `string Foo` / `string foo`, or `structure S { x: String X: String }` | `ShapeIdConflict` on each ID | One error linking both names |
 | `string Foo` twice in one file | Note | `DuplicateShape` |
@@ -98,12 +99,22 @@ always rejects the model. Further graph errors are supplementary.
   targeting `T` give Rust two `UnknownTarget` errors and the conflict on `P`.
   Java reports only the conflict. Neither order establishes reuse by omitting
   `Hide`.
+  With `T {u: U}` and `U {x: String}` in an indexed service's input closure,
+  Java reports only the `P` conflict in both orders. Without the conflict,
+  Java follows the private input and adds `IndexedTrait` errors to `PrivateAccess`.
+  Rust rejects that input edge. An independent output to `U` establishes
+  `MissingIndex` on `U$x` in Rust even with the `P` conflict; Java's output-only
+  control without the conflict also reports the missing index.
 - In input order, pack documents with disjoint claims into one pass. Prefer
   uncovered documents next, then fill with compatible earlier files. Stop
   when all documents have participated or after eight passes. Disjoint
   changes share a pass instead of rescanning all services for each file.
 - Use the ordinary assembly checks for mixin cycles, dedicated I/O, entity
-  graphs and indexes on each selection. Never traverse a union of alternatives.
+  graphs and indexes on each selection. Indexed traversal stops at shapes
+  whose omitted mixins leave relationship eligibility uncertain, and still
+  checks shapes reached by independent eligible paths. Map-key checks that
+  depend on a changing target kind use the selection containing the map
+  occurrence. Never traverse a union of alternatives.
   The budget and greedy ordering may omit downstream errors or change which
   source is reported. These passes do not try every combination.
 
