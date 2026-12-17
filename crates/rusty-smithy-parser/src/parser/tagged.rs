@@ -56,7 +56,9 @@ impl Parser<'_> {
                     if kind != Kind::Identifier
                         || !self.is_followed_by_colon(self.current.span.end) =>
                 {
-                    drop(self.parse_value_kind(depth, position, choices)?);
+                    // Preserve member IDs so control recovery can distinguish
+                    // a suffix from an adjacent `$key:` on the same line.
+                    return self.parse_value_kind(depth, position, choices);
                 }
                 Kind::Invalid => {}
                 _ => {

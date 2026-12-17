@@ -135,6 +135,7 @@ fn late_version_requires_colon(prefix: &str) {
 #[test_case("#hex false", "2"; "boolean body")]
 #[test_case("#b null", "2.1"; "null body")]
 #[test_case("#re example#Shape$member", "2.1"; "shape ID body")]
+#[test_case("#re Shape$member", "2"; "relative member ID body")]
 #[test_case("#timestamp [1, true]", "2.1"; "array body")]
 #[test_case("#re {key: null}", "2"; "object body")]
 #[test_case("{key: #re 42}", "2.1"; "numeric body before object delimiter")]
@@ -607,6 +608,9 @@ fn duplicate_recovery_does_not_promote_version_text_in_a_block(delimiter: &str) 
 }
 
 #[test_case("$x: #re $other: true\n"; "control on the same line")]
+#[test_case("$x: #re Shape$other: true\n"; "adjacent control after malformed tag")]
+#[test_case("$x: #re example.ns#Shape$other : true\n"; "adjacent control after qualified tag body")]
+#[test_case("$x: #re Shape $other: true\n"; "separate control after malformed tag")]
 #[test_case("$x: #re #re \"ok\" $other: true\n"; "control after tag chain on the same line")]
 #[test_case("$x: #re 42\n$other true\n"; "control missing a colon")]
 #[test_case("$x: #re 42\nnamespace example\n"; "version after namespace")]
