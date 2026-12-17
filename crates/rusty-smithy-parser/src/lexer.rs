@@ -46,15 +46,31 @@ impl Kind {
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
 pub(super) fn next_token(source: &str, offset: usize) -> Token {
     let rest = &source[offset..];
-    let (kind, len) = match rest.chars().next() {
-        Some(' ' | '\t') => (
+    let (kind, len) = scan_trivia(rest).unwrap_or_else(|| scan_non_trivia(rest));
+    Token {
+        kind,
+        span: offset..offset + len,
+    }
+}
+
+pub(super) fn after_trivia(mut rest: &str) -> &str {
+    while let Some((_, len)) = scan_trivia(rest) {
+        rest = &rest[len..];
+    }
+    rest
+}
+
+fn scan_trivia(rest: &str) -> Option<(Kind, usize)> {
+    Some(match rest.as_bytes().first() {
+        Some(b' ' | b'\t') => (
             Kind::Space,
             rest.find(|ch| !matches!(ch, ' ' | '\t'))
                 .unwrap_or(rest.len()),
         ),
-        Some('\n') => (Kind::Newline, 1),
-        Some('\r') if rest.starts_with("\r\n") => (Kind::Newline, 2),
-        Some('/') if rest.starts_with("//") => {
+        Some(b'\n') => (Kind::Newline, 1),
+        Some(b'\r') if rest.starts_with("\r\n") => (Kind::Newline, 2),
+        Some(b',') => (Kind::Comma, 1),
+        Some(b'/') if rest.starts_with("//") => {
             let kind = if rest.starts_with("///") {
                 Kind::Documentation
             } else {
@@ -62,6 +78,12 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
             };
             (kind, rest.find(is_disallowed_control).unwrap_or(rest.len()))
         }
+        _ => return None,
+    })
+}
+
+fn scan_non_trivia(rest: &str) -> (Kind, usize) {
+    match rest.chars().next() {
         Some('-' | '0'..='9') => scan_number(rest),
         Some(ch) if is_identifier_char(ch) => {
             let len = rest
@@ -74,7 +96,6 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
             };
             (kind, len)
         }
-        Some(',') => (Kind::Comma, 1),
         Some('.') => (Kind::Dot, 1),
         Some('#') => (Kind::Hash, 1),
         Some('$') => (Kind::Dollar, 1),
@@ -91,10 +112,6 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
         Some('"') => scan_string(rest, "\"", Kind::Quoted),
         Some(ch) => (Kind::Invalid, ch.len_utf8()),
         None => (Kind::Eof, 0),
-    };
-    Token {
-        kind,
-        span: offset..offset + len,
     }
 }
 

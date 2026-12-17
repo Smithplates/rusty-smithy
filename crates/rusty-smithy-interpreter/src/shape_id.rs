@@ -79,8 +79,7 @@ pub(super) fn resolve<'a>(
     declarations: &Declarations<'_>,
 ) -> (String, bool, Option<&'a SpannedText>) {
     let Scope::File { namespace, imports } = scope else {
-        let first_separator = value.bytes().find(|byte| matches!(byte, b'#' | b'$'));
-        let id = if first_separator == Some(b'#') {
+        let id = if value.contains('#') {
             value.to_owned()
         } else {
             ["smithy.api#", value].concat()

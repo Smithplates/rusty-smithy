@@ -934,6 +934,7 @@ fn rejects_duplicate_decoded_argument() {
 :0)"#, r#""\q""#, "expected identifier or quoted key"; "shorthand key")]
 #[test_case(r#"@t("\q")"#, r#""\q""#, "invalid string literal"; "positional string")]
 #[test_case("@t(a#B:0)", ":", "expected ) after trait value"; "qualified ID is not a key")]
+#[test_case("@t(x:1e, /// : café\r\n \"unterminated", "1e", "expected node value"; "invalid exponent before unrelated quote")]
 fn preserves_trait_argument_errors(annotation: &str, bad: &str, message: &str) {
     let source = format!("{HEADER}{annotation} string S");
     let error = parse_document(&source).unwrap_err();
@@ -953,11 +954,19 @@ fn preserves_trait_argument_errors(annotation: &str, bad: &str, message: &str) {
 #[test_case("apply S @a ", "@", "b"; "second singular trait")]
 #[test_case("apply S { ", "string", " T }"; "declaration in block")]
 #[test_case("structure S { @t ", "}", ""; "missing member")]
+#[test_case("@tstring ", "S", ""; "trait ID consumes shape keyword")]
+#[test_case("structure S { @ta", ":", " String }"; "trait ID consumes member name")]
 #[test_case("apply S @t\n", "use", " a#T"; "late import")]
 fn rejects_invalid_traits(before: &str, bad: &str, after: &str) {
     let prefix = format!("{HEADER}{before}");
     let error = parse_document(&format!("{prefix}{bad}{after}")).unwrap_err();
     assert_eq!(error.span, prefix.len()..prefix.len() + bad.len());
+}
+
+#[test_case("@t()string S"; "shape after closing paren")]
+#[test_case("structure S { @t()a: String }"; "member after closing paren")]
+fn accepts_traits_without_whitespace_at_token_boundaries(body: &str) {
+    assert!(parse_document(&format!("{HEADER}{body}")).is_ok());
 }
 
 #[test]

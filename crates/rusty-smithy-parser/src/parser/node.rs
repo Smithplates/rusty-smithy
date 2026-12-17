@@ -3,13 +3,15 @@ use std::collections::HashSet;
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
 use super::{IdContext, Kind, ParseError, Parser, next_token};
+use crate::lexer::after_trivia;
 use crate::literal::decode_string;
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after metadata")?;
-        let key = self.parse_key()?;
+        let key = self.decode_current_key()?;
+        let _ = self.advance();
         self.skip_space();
         let _ = self.expect(Kind::Equals, "expected = after metadata key")?;
         self.skip_space();
@@ -20,14 +22,15 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
+    fn decode_current_key(&self) -> Result<SpannedText, ParseError> {
         const EXPECTED_KEY: &str = "expected identifier or quoted key";
+        let span = self.current.span.clone();
         match self.current.kind {
-            Kind::Identifier => {
-                let span = self.advance();
-                Ok(self.name(span))
-            }
-            Kind::Quoted => self.parse_string(EXPECTED_KEY),
+            Kind::Identifier => Ok(self.name(span)),
+            Kind::Quoted => Ok(SpannedText {
+                value: self.decode_current_string(EXPECTED_KEY)?,
+                span,
+            }),
             _ => Err(self.error(EXPECTED_KEY)),
         }
     }
@@ -37,13 +40,14 @@ impl Parser<'_> {
         keys: &mut HashSet<String>,
         duplicate_message: &'static str,
     ) -> Result<SpannedText, ParseError> {
-        let key = self.parse_key()?;
+        let key = self.decode_current_key()?;
         if !keys.insert(key.value.clone()) {
             return Err(ParseError {
                 span: key.span,
                 message: duplicate_message,
             });
         }
+        let _ = self.advance();
         Ok(key)
     }
 
@@ -55,14 +59,6 @@ impl Parser<'_> {
             return Err(self.error(message));
         }
         decode_string(self.text()).ok_or_else(|| self.error(message))
-    }
-
-    fn parse_string(&mut self, message: &'static str) -> Result<SpannedText, ParseError> {
-        let value = self.decode_current_string(message)?;
-        Ok(SpannedText {
-            value,
-            span: self.advance(),
-        })
     }
 
     pub(super) fn parse_node(&mut self, depth: usize) -> Result<Node, ParseError> {
@@ -90,7 +86,9 @@ impl Parser<'_> {
                 object.kind
             }
             Kind::Quoted | Kind::TextBlock => {
-                NodeKind::String(self.parse_string("invalid string literal")?.value)
+                let value = self.decode_current_string("invalid string literal")?;
+                let _ = self.advance();
+                NodeKind::String(value)
             }
             Kind::Number => {
                 let value = self.text().to_owned();
@@ -167,11 +165,7 @@ impl Parser<'_> {
     }
 
     fn is_followed_by_colon(&self, end: usize) -> bool {
-        let mut next = next_token(self.source, end);
-        while next.kind.is_whitespace() {
-            next = next_token(self.source, next.span.end);
-        }
-        next.kind == Kind::Colon
+        after_trivia(&self.source[end..]).starts_with(':')
     }
 
     fn parse_shorthand_value(&mut self, depth: usize) -> Result<Node, ParseError> {

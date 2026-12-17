@@ -86,16 +86,20 @@ fn rejects_numeric_suffix_at_java_2_0_location() {
     assert_eq!(error.message, "expected string for operation suffix");
 }
 
-#[test]
-fn reads_bare_suffixes_without_changing_shape_id_nodes() {
-    let source = "$version: \"2.0\"\n$operationInputSuffix: String\n$operationOutputSuffix: Blob";
-    let doc = parse_document(source).unwrap();
-    assert_eq!(doc.operation_input_suffix(), "String");
-    assert_eq!(doc.operation_output_suffix(), "Blob");
+#[test_case("String", "Blob"; "relative IDs")]
+#[test_case("true.ns#Type", "false#Type"; "keyword namespace prefixes")]
+#[test_case("null$member", "true#Type$member"; "keyword member ID prefixes")]
+fn reads_bare_suffixes_without_changing_shape_id_nodes(input_suffix: &str, output_suffix: &str) {
+    let source = format!(
+        "$version: \"2.0\"\n$operationInputSuffix: {input_suffix}\n$operationOutputSuffix: {output_suffix}"
+    );
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(doc.operation_input_suffix(), input_suffix);
+    assert_eq!(doc.operation_output_suffix(), output_suffix);
     let [_, input, output] = doc.statements.as_slice() else {
         panic!("expected version and both suffix controls");
     };
-    for (control, suffix) in [(input, "String"), (output, "Blob")] {
+    for (control, suffix) in [(input, input_suffix), (output, output_suffix)] {
         let StatementKind::Control { value, .. } = &control.kind else {
             panic!("expected suffix control");
         };
@@ -105,6 +109,7 @@ fn reads_bare_suffixes_without_changing_shape_id_nodes() {
 }
 
 #[test_case("$operationInputSuffix: [1]", "[1]"; "array")]
+#[test_case("$operationOutputSuffix: {x: [1]}", "{x: [1]}"; "object")]
 #[test_case("$operationOutputSuffix: null", "null"; "null")]
 #[test_case("$operationOutputSuffix: false", "false"; "boolean")]
 fn rejects_non_string_suffix(control: &str, bad: &str) {
