@@ -1,6 +1,6 @@
 //! Guards on shared client/server choices for unresolved error endpoints.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::{ErrorState, Evidence};
@@ -83,17 +83,117 @@ impl Guard {
             exclusion,
         }
     }
+}
 
-    // Only project exclusions once all predicates on this path have met.
-    // Ordinary negation tolerates an uncertain exclusion on its own.
+// Condition trees share guarded continuations. Joining a prefix to a
+// shared choice never distributes over all the suffix's alternatives.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Condition {
+    Leaf(Guard),
+    Any(Rc<Vec<Self>>),
+    All(Rc<[Self; 2]>),
+}
+
+impl Condition {
+    pub(super) fn positive(witness: Witness) -> Self {
+        Self::Leaf(Guard::positive(witness))
+    }
+
+    pub(super) fn unrestricted(&self) -> Option<&Witness> {
+        match self {
+            Self::Leaf(guard) => guard.unrestricted(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn and(&self, suffix: &Self, mode: Evidence) -> Self {
+        match (self.unrestricted(), suffix.unrestricted()) {
+            (Some(Witness::Fail), _) | (_, Some(Witness::Fail)) => Self::positive(Witness::Fail),
+            (Some(Witness::Pass), _) => suffix.clone(),
+            (_, Some(Witness::Pass)) => self.clone(),
+            _ => match (self, suffix) {
+                (Self::Leaf(left), Self::Leaf(right)) => Self::Leaf(left.and(right, mode)),
+                _ => Self::All(Rc::new([self.clone(), suffix.clone()])),
+            },
+        }
+    }
+
+    fn shared_id(&self) -> Option<*const ()> {
+        match self {
+            Self::Any(arms) => Some(Rc::as_ptr(arms).cast()),
+            Self::All(factors) => Some(Rc::as_ptr(factors).cast()),
+            Self::Leaf(_) => None,
+        }
+    }
+
+    pub(super) fn any(conditions: impl IntoIterator<Item = Self>) -> Self {
+        let mut arms = Vec::new();
+        let mut shared = BTreeMap::new();
+        for condition in conditions {
+            match condition.unrestricted() {
+                Some(Witness::Pass) => return condition,
+                Some(Witness::Fail) => continue,
+                _ => {}
+            }
+            if let Self::All(factors) = &condition
+                && let Some(id) = factors[1].shared_id()
+            {
+                // (a AND suffix) OR (b AND suffix) needs one suffix.
+                let (_, prefixes) = shared
+                    .entry(id)
+                    .or_insert_with(|| (factors[1].clone(), Vec::new()));
+                prefixes.push(factors[0].clone());
+            } else {
+                arms.push(condition);
+            }
+        }
+        for (suffix, prefixes) in shared.into_values() {
+            arms.push(Self::any(prefixes).and(&suffix, Evidence::Ordinary));
+        }
+        arms.sort_unstable();
+        arms.dedup();
+        match arms.len() {
+            0 => Self::positive(Witness::Fail),
+            1 => arms.pop().unwrap_or_else(|| Self::positive(Witness::Fail)),
+            _ => Self::Any(Rc::new(arms)),
+        }
+    }
+
     pub(super) fn coverage(&self) -> Witness {
-        let Some(exclusion) = &self.exclusion else {
-            return self.positive.clone();
-        };
-        if self.positive == Witness::Pass && exclusion.possible != Witness::Fail {
-            Witness::Pass
+        // An ordinary exclusion is enough only on a path whose positive
+        // guards all pass. Otherwise contribute definite coverage.
+        if self.project(Evidence::Possible) == Witness::Fail {
+            self.project(Evidence::Definite)
         } else {
-            self.positive.and(&exclusion.definite, Evidence::Definite)
+            Witness::Pass
+        }
+    }
+
+    fn project(&self, mode: Evidence) -> Witness {
+        match self {
+            Self::Leaf(guard) if mode == Evidence::Possible => {
+                if guard.positive == Witness::Pass {
+                    guard
+                        .exclusion
+                        .as_ref()
+                        .map_or(Witness::Pass, |e| e.possible.clone())
+                } else {
+                    Witness::Fail
+                }
+            }
+            Self::Leaf(guard) => guard.exclusion.as_ref().map_or_else(
+                || guard.positive.clone(),
+                |e| guard.positive.and(&e.definite, mode),
+            ),
+            Self::Any(arms) => Witness::union(arms.iter().map(|arm| arm.project(mode)), mode),
+            Self::All(factors) => {
+                let left = factors[0].project(mode);
+                if left == Witness::Fail {
+                    left
+                } else {
+                    left.and(&factors[1].project(mode), mode)
+                }
+            }
         }
     }
 }
@@ -438,7 +538,8 @@ impl Alternatives {
 
 #[cfg(test)]
 mod tests {
-    use super::{Evidence, MIXED_LIMIT, Witness};
+    use super::{Condition, Evidence, Guard, MIXED_LIMIT, Witness};
+    use std::rc::Rc;
 
     #[test]
     fn mixed_overflow_keeps_required_pins_without_proving_a_match() {
@@ -454,5 +555,32 @@ mod tests {
         let possible = required.and(&alternatives, Evidence::Possible);
         assert!(possible == required);
         assert!(possible.under((0, Some("client")), Evidence::Possible) == Witness::Fail);
+    }
+
+    #[test]
+    fn shared_suffix_retains_one_leaf_per_input_and_exit() {
+        let exclude = |id, value| {
+            let allowed = Witness::Pin((id, value));
+            Condition::Leaf(Guard::exclusion(allowed.clone(), allowed))
+        };
+        for count in [256, 512, 1024] {
+            let suffix = Condition::any((0..count).map(|id| exclude(id, 0)));
+            let joined = Condition::any(
+                (0..count).map(|id| exclude(id, 1).and(&suffix, Evidence::Ordinary)),
+            );
+            let Condition::All(join) = &joined else {
+                panic!("expected one conjunction for the shared continuation");
+            };
+            let [Condition::Any(inputs), Condition::Any(exits)] = &**join else {
+                panic!("expected separate alternatives for inputs and exits");
+            };
+            let Condition::Any(original) = suffix else {
+                panic!("expected guarded suffix alternatives");
+            };
+            assert!(Rc::ptr_eq(exits, &original));
+            assert_eq!(inputs.len(), count);
+            assert_eq!(exits.len(), count);
+            assert!(joined.coverage() == Witness::Pass);
+        }
     }
 }
