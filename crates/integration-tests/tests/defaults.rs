@@ -33,6 +33,85 @@ fn model(source: &str) -> Model {
     assemble(&[("example.smithy", &doc)]).unwrap()
 }
 
+#[test_case("@length(min: 1) @default([]) list L {member: String}"; "empty list minimum")]
+#[test_case("@length(min: 1) @default({}) map M {key: String value: String}"; "empty map minimum")]
+#[test_case("@range(min: 2) @default(1) intEnum E { ONE = 1\n}"; "integer enum range")]
+#[test_case("@pattern(\"^B\") @default(\"A\") enum E { A }"; "string enum pattern")]
+#[test_case("@range(max: 1.00000000000000001) @default(1.00000000000000002) bigDecimal D"; "exact decimal")]
+#[test_case("@pattern(\"^B\") string T\nstructure S { @length(min: 1) v: T = \"A\"\n}"; "unrelated constraint retains target pattern")]
+fn rejects_constrained_default(body: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("constraints", &doc)]);
+    assert!(report.model.is_none());
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d] if matches!(d.kind, Kind::DefaultConstraint(..))),
+        "{report:?}"
+    );
+}
+
+#[test_case("@length(max: 1) @default(\"AA==\") blob B"; "decoded bytes")]
+#[test_case("@length(max: 1) @default(\"🌷\") string S"; "unicode scalar")]
+#[test_case("@range(min: 2) integer N\nstructure S { @range(min: 1) n: N = 1\n}"; "member supersedes target range")]
+fn applies_effective_constraints(body: &str) {
+    let assembled = model(&format!("$version: \"2.0\"\nnamespace a\n{body}"));
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+}
+
+#[test]
+fn rejects_constraint_violations_on_import_and_export() {
+    let mut assembled =
+        model("$version: \"2.0\"\nnamespace a\n@range(min: 2) @default(2) integer N");
+    let json = to_json_ast(&assembled).unwrap();
+    let invalid = json.replace("\"smithy.api#default\":2", "\"smithy.api#default\":1");
+    assert!(
+        from_json_ast(&invalid)
+            .unwrap_err()
+            .contains("smithy.api#range")
+    );
+    *assembled
+        .traits
+        .get_mut("a#N")
+        .unwrap()
+        .get_mut("smithy.api#default")
+        .unwrap() = MetadataValue::Number("1".into());
+    assert!(
+        to_json_ast(&assembled)
+            .unwrap_err()
+            .contains("smithy.api#range")
+    );
+    assert!(to_idl(&assembled).unwrap_err().contains("smithy.api#range"));
+}
+
+#[test_case("@range(min: 1) integer N\nstructure S { n: N = 0\n}"; "target range")]
+#[test_case("structure S { @range(max: -1) n: BigDecimal = -0.00\n}"; "member negative decimal zero")]
+fn zero_range_warning_retains_model(body: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("range", &doc)]);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(
+        report.diagnostics[0].severity(),
+        rusty_smithy_interpreter::Severity::Warning
+    );
+    let assembled = report.model.unwrap();
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+    let idl = to_idl(&assembled).unwrap();
+    let reloaded = parse_document(&idl["a.smithy"]).unwrap();
+    assert_eq!(
+        assemble_with_diagnostics(&[("a", &reloaded)])
+            .model
+            .unwrap(),
+        assembled
+    );
+}
+
 #[test]
 fn matches_java_blob_warning_without_losing_model() {
     let source = include_str!("../fixtures/defaults/blob.smithy");

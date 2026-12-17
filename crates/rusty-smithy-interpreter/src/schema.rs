@@ -226,12 +226,7 @@ impl<E> Visitor<'_, E> {
         if !valid {
             return self.invalid(format!("{path}: expected {} value for {id}", shape.kind));
         }
-        let effective = |id| {
-            member
-                .and_then(|traits| traits.get(id))
-                .or_else(|| shape.traits.get(id))
-        };
-        if let Some(reason) = constraint_error(shape.kind, value, effective) {
+        if let Some(reason) = constraint_error(shape.kind, value, shape.traits, member) {
             self.invalid(format!("{path}: {reason}"))?;
         }
         if id == PATTERN
@@ -248,7 +243,8 @@ impl<E> Visitor<'_, E> {
                     }
                     self.collection(&shape, "member", item, &format!("{path}[{i}]"), depth)?;
                 }
-                if effective(UNIQUE_ITEMS).is_some()
+                if (shape.traits.contains_key(UNIQUE_ITEMS)
+                    || member.is_some_and(|traits| traits.contains_key(UNIQUE_ITEMS)))
                     && let Some(index) = self.model.duplicate_item(&shape, items)
                 {
                     if depth == 0 {
@@ -357,17 +353,23 @@ impl<E> Visitor<'_, E> {
     }
 }
 
-fn constraint_error<'a>(
+pub(super) fn constraint_error(
     kind: &str,
     value: &Value,
-    effective: impl Fn(&'static str) -> Option<&'a Value>,
+    target: &Traits,
+    member: Option<&Traits>,
 ) -> Option<String> {
+    let effective = |id: &str| {
+        member
+            .and_then(|traits| traits.get(id))
+            .or_else(|| target.get(id))
+    };
     let length = match (kind, value) {
         ("blob", Value::String(text)) => match defaults::base64_len(text) {
             Some(length) => Some(length),
             None => return Some("invalid Base64 blob".into()),
         },
-        ("string", Value::String(text)) => {
+        ("string" | "enum", Value::String(text)) => {
             if let Some(Value::String(pattern)) = effective(PATTERN)
                 && let Ok(regex) = compile_pattern(pattern)
                 && regex.find(text).is_none()
@@ -390,7 +392,15 @@ fn constraint_error<'a>(
     let bounds = effective("smithy.api#range")?;
     if !matches!(
         kind,
-        "byte" | "short" | "integer" | "long" | "float" | "double" | "bigInteger" | "bigDecimal"
+        "byte"
+            | "short"
+            | "integer"
+            | "intEnum"
+            | "long"
+            | "float"
+            | "double"
+            | "bigInteger"
+            | "bigDecimal"
     ) {
         return None;
     }

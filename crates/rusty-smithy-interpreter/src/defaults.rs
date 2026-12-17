@@ -1,6 +1,6 @@
 use crate::{
     Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedShape,
-    SourceRange, aggregate::Origin, metadata, prelude,
+    SourceRange, aggregate::Origin, metadata, prelude, schema,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -13,7 +13,7 @@ impl Model {
     pub fn validate_defaults(&self) -> Result<(), Kind> {
         for root in self.shapes.keys() {
             self.visit_defaults(root, |_, _, kind| match kind {
-                Kind::InvalidBlobEncoding(_) => Ok(()),
+                Kind::InvalidBlobEncoding(_) | Kind::ZeroDefaultOutOfRange(..) => Ok(()),
                 _ => Err(kind),
             })?;
         }
@@ -89,7 +89,11 @@ impl Model {
         if matches!(value, Some(Value::Null))
             || matches!(
                 finding,
-                Some(Kind::InvalidDefaultTarget(_) | Kind::InvalidDefaultValue(_))
+                Some(
+                    Kind::InvalidDefaultTarget(_)
+                        | Kind::InvalidDefaultValue(_)
+                        | Kind::DefaultConstraint(..)
+                )
             )
         {
             return finding;
@@ -123,7 +127,17 @@ impl Model {
             }
             _ => is_scalar_value(keyword, value),
         };
-        (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
+        if !valid {
+            return Some(Kind::InvalidDefaultValue(id.to_owned()));
+        }
+        let member = (id != target).then(|| self.schema_traits(id));
+        let reason = schema::constraint_error(keyword, value, self.schema_traits(target), member)?;
+        Some(match value {
+            Value::Number(number) if metadata::compare_numbers(number, "0").is_eq() => {
+                Kind::ZeroDefaultOutOfRange(id.to_owned(), reason)
+            }
+            _ => Kind::DefaultConstraint(id.to_owned(), reason),
+        })
     }
 }
 

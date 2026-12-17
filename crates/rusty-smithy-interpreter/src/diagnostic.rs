@@ -158,6 +158,10 @@ pub enum DiagnosticKind {
     InvalidDefaultTarget(String),
     /// Default node incompatible with the target type.
     InvalidDefaultValue(String),
+    /// A correctly typed default violates an effective constraint.
+    DefaultConstraint(String, String),
+    /// Smithy permits an out-of-range zero default with a migration warning.
+    ZeroDefaultOutOfRange(String, String),
     /// An effective trait node violates its definition.
     InvalidTraitValue {
         /// Shape or member receiving the trait.
@@ -204,6 +208,7 @@ impl Diagnostic {
             DiagnosticKind::UnknownImport(_)
             | DiagnosticKind::UnknownTraitField(..)
             | DiagnosticKind::DanglingDocumentation
+            | DiagnosticKind::ZeroDefaultOutOfRange(..)
             | DiagnosticKind::InvalidBlobEncoding(_) => Severity::Warning,
             DiagnosticKind::UnknownMetadataTarget(_)
             | DiagnosticKind::UnknownTraitValueTarget(_) => Severity::Danger,
@@ -301,6 +306,9 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::InvalidDefaultTarget(id) => write!(f, "default is not allowed on {id}"),
             Self::InvalidDefaultValue(id) => write!(f, "invalid default value for {id}"),
+            Self::DefaultConstraint(id, reason) | Self::ZeroDefaultOutOfRange(id, reason) => {
+                write!(f, "invalid default for {id}: {reason}")
+            }
             Self::InvalidBlobEncoding(id) => write!(f, "blob default for {id} should use Base64"),
             Self::DefaultMismatch(id) => {
                 write!(f, "{id} must repeat its target's default or use null")
