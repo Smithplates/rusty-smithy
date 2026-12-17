@@ -125,6 +125,11 @@ fn binds_eligible_targets_before_they_are_resolved(body: &str, shape: &str, targ
 #[test_case("@mixin resource M {}\nstructure S for M {}", "M", &Kind::MixinTarget("ns#M".into()); "direct resource mixin binding")]
 #[test_case("operation O {input := for R {$Id}}\nresource R {identifiers: {id: String}}", "$Id", &Kind::MissingElision("Id".into()); "case sensitive inline lookup")]
 #[test_case("operation O {output := for R {$missing}}\nresource R {}", "$missing", &Kind::MissingElision("missing".into()); "missing output property")]
+#[test_case("structure S with [Unknown] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown mixin")]
+#[test_case("operation O {input := with [Unknown] {$id}}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown inline mixin")]
+#[test_case("@mixin structure M with [Unknown] {}\nstructure S with [M] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown ancestor mixin")]
+#[test_case("resource R {identifiers: {id: String}}\nstructure S for R with [Unknown] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown mixin with valid resource binding")]
+#[test_case("@mixin structure M {}\nstructure S with [M] {$missing}", "$missing", &Kind::MissingElision("missing".into()); "valid mixin missing name")]
 fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
     let source = format!("{HEADER}// café\r\n{body}");
     let doc = parse_document(&source).unwrap();
@@ -141,6 +146,18 @@ fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
         assemble(&[("api", &doc)]).unwrap_err().span,
         finding.primary.span
     );
+}
+
+#[test_case("structure M {}", &Kind::NotAMixin("ns#M".into()); "not a mixin")]
+#[test_case("@mixin list M {member: String}", &Kind::MixinKind("ns#M".into()); "wrong kind")]
+fn invalid_mixin_keeps_its_diagnostic(parent: &str, kind: &Kind) {
+    let doc = parse_document(&format!("{HEADER}{parent}\nstructure S with [M] {{$id}}")).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [missing, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(missing.kind, Kind::MissingElision("id".into()));
+    assert_eq!(&invalid.kind, kind);
 }
 
 #[test]
@@ -427,6 +444,33 @@ fn checks_elided_target_visibility(namespace: &str, body: &str, role: &str, defi
         assert_eq!(&source[finding.primary.span.clone()], "$id");
         assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
     }
+}
+
+#[test_case("structure S with [data#Fields] {$id}", "api", "$id"; "local elision from resource mixin")]
+#[test_case("structure S with [data#Explicit] {$id}", "api", "$id"; "local elision from explicit parent target")]
+#[test_case("structure S with [data#Fields] {}", "data", "$id"; "inherited only from resource mixin")]
+#[test_case("structure S with [data#Explicit] {}", "data", "id"; "inherited only from explicit parent target")]
+#[test_case("operation O {input := with [data#Nested] {$id}}", "api", "$id"; "nested mixin in inline input")]
+#[test_case("structure S for data#R with [data#Fields] {$id}", "api", "$id"; "same private resource and mixin target")]
+fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str) {
+    let api = format!("namespace api\n{body}");
+    let data = "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
+                @mixin structure Fields for R {$id}\n@mixin structure Explicit {id: Key}\n\
+                @mixin structure Nested with [Fields] {}";
+    let api_doc = parse_document(&api).unwrap();
+    let data_doc = parse_document(data).unwrap();
+    let files = [("api", &api_doc), ("data", &data_doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(finding.kind, Kind::PrivateTarget("data#Key".into()));
+    assert_eq!(finding.primary.source, file);
+    let source = if file == "api" { &api } else { data };
+    assert_eq!(&source[finding.primary.span.clone()], token);
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, file);
+    assert_eq!(error.span, finding.primary.span);
 }
 
 #[test_case("structure S with [A B]", "B"; "two inherited targets")]

@@ -4,7 +4,7 @@ use rusty_smithy_ast::Shape;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, mixins::is_private_from, target::Resolver,
+    SourceRange, target::Resolver,
 };
 
 pub(super) enum Binding<'a> {
@@ -32,11 +32,7 @@ impl<'a> Binding<'a> {
         let kind = if model.is_mixin(&target) {
             Kind::MixinTarget(target)
         } else if matches!(model.shapes.get(&target), Some(ResolvedShape::Resource(_))) {
-            if !model
-                .traits
-                .get(&target)
-                .is_some_and(|traits| is_private_from(traits, &target, owner))
-            {
+            if !model.is_private_target(&target, owner) {
                 return Ok(Self::Resource(target, &text.span));
             }
             Kind::PrivateResource(target)
@@ -63,7 +59,7 @@ impl<'a> Binding<'a> {
         resolver: &Resolver<'_, '_>,
         owner: &str,
         name: &str,
-        inherited: bool,
+        (skip_missing, inherited): (bool, Option<&str>),
         location: (&str, &Range<usize>),
         emit: &mut Emit<'_, E>,
     ) -> Result<Option<String>, E> {
@@ -101,19 +97,22 @@ impl<'a> Binding<'a> {
                 second: b.clone(),
             },
             (Some(target), _) | (_, Some(target)) => {
-                if !resolver
-                    .model
-                    .traits
-                    .get(target)
-                    .is_some_and(|traits| is_private_from(traits, target, owner))
-                {
+                if !resolver.model.is_private_target(target, owner) {
                     return Ok(Some(target.clone()));
                 }
                 Kind::PrivateTarget(target.clone())
             }
             // Entity validation reports invalid fields at the resource declaration.
-            (None, None) if inherited || identifier.is_some() || property.is_some() => {
+            (None, None) if identifier.is_some() || property.is_some() => {
                 return Ok(None);
+            }
+            (None, None) if skip_missing => {
+                let Some(target) =
+                    inherited.filter(|target| resolver.model.is_private_target(target, owner))
+                else {
+                    return Ok(None);
+                };
+                Kind::PrivateTarget(target.into())
             }
             (None, None) => Kind::MissingElision(name.into()),
         };

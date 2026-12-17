@@ -13,7 +13,17 @@ use crate::{
 };
 
 type Imports<'a> = BTreeMap<&'a str, &'a SpannedText>;
-type Selection<'a> = (Vec<SelectedParents<'a>>, Vec<Diagnostic>);
+type Selection<'a> = (
+    Vec<SelectedParents<'a>>,
+    Vec<Diagnostic>,
+    HashMap<&'a str, IdlElisions>,
+);
+
+pub(crate) struct IdlElisions {
+    pub targets: HashMap<String, String>,
+    // An unknown ancestor can contain the name a local elision is looking for.
+    pub has_unknown_parent: bool,
+}
 
 struct Input<'a, 's> {
     source: &'a str,
@@ -41,7 +51,7 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<Selection<'a>, E> {
     if ordered.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), HashMap::new()));
     }
 
     let positions: HashMap<_, _> = ordered.iter().enumerate().map(|(i, &id)| (id, i)).collect();
@@ -70,6 +80,7 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
     let mut preview = Preview {
         resolver: Resolver {
             declarations: resolver.declarations,
+            mixin_elisions: None,
             model: Model {
                 shapes: resolver.model.shapes.clone(),
                 metadata: BTreeMap::new(),
@@ -83,45 +94,11 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
         effective: HashMap::new(),
         results: HashMap::new(),
     };
-    for mut component in dependency_components(&dependencies) {
-        // Always evaluate `with` parents first, even inside a marker cycle.
-        component.sort_unstable_by_key(|id| (positions.get(id), *id));
-        let cyclic = component.len() > 1 || dependencies[component[0]].contains(&component[0]);
-        let mut stabilized = false;
-        // Only marker presence is read out of `with` order. Valid bindings
-        // accept every parent and stabilize once all root traits are inherited.
-        // Invalid bindings can oscillate; bound retries to this component.
-        for _ in 0..=component.len() {
-            let mut changed = false;
-            for &id in &component {
-                changed |= preview.resolve(id, parents.get(id).map(Vec::as_slice));
-            }
-            if !cyclic || !changed {
-                stabilized = true;
-                break;
-            }
-        }
-        if !stabilized {
-            let id = component[0];
-            let declaration = &resolver.declarations[id];
-            emit(Diagnostic {
-                kind: Kind::UnstableMixinTargets(id.into()),
-                primary: SourceRange::new(declaration.source, &declaration.shape.name.span),
-                related: None,
-            })?;
-            // Recover with direct declarations, as for an invalid `with` cycle.
-            for &id in &component {
-                preview.reset_traits(id);
-                drop(preview.results.remove(id));
-            }
-            for id in component {
-                let _ = preview.resolve(id, None);
-            }
-        }
-    }
+    preview.resolve_components(&positions, &dependencies, parents, emit)?;
 
     let Preview {
         mut results,
+        mut effective,
         resolver:
             Resolver {
                 model:
@@ -135,8 +112,30 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
     } = preview;
     let mut selected = Vec::with_capacity(ordered.len());
     let mut diagnostics = Vec::new();
+    let mut elisions = HashMap::<_, IdlElisions>::new();
     for &id in ordered {
         if let Some((selection, findings)) = results.remove(id) {
+            let has_unknown_parent = findings
+                .iter()
+                .any(|d| matches!(d.kind, Kind::UnknownTarget(_)))
+                || selection.parents.iter().any(|parent| {
+                    elisions
+                        .get(parent)
+                        .is_some_and(|info| info.has_unknown_parent)
+                });
+            let targets = effective
+                .remove(id)
+                .into_iter()
+                .flatten()
+                .map(|field| (field.name, field.target))
+                .collect();
+            drop(elisions.insert(
+                id,
+                IdlElisions {
+                    targets,
+                    has_unknown_parent,
+                },
+            ));
             selected.push(selection);
             diagnostics.extend(findings);
             if let Some(values) = effective_traits.remove(id) {
@@ -144,7 +143,41 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
             }
         }
     }
-    Ok((selected, diagnostics))
+    Ok((selected, diagnostics, elisions))
+}
+
+pub(crate) fn check_inherited_target_visibility<E>(
+    model: &Model,
+    declarations: &Declarations<'_>,
+    selected: &[SelectedParents<'_>],
+    emit: &mut Emit<'_, E>,
+) -> Result<(), E> {
+    for selection in selected {
+        let id = selection.id;
+        let declaration = &declarations[id];
+        let local = declaration.shape.kind.members();
+        for field in model.shapes[id].members() {
+            if !model.is_private_target(&field.target, id)
+                || local.iter().any(|member| member.name.value == field.name)
+            {
+                continue;
+            }
+            if let Some(&(source, member)) = declaration.inherited.get(field.name.as_str()) {
+                emit(Diagnostic {
+                    kind: Kind::PrivateTarget(field.target.clone()),
+                    primary: SourceRange::new(
+                        source,
+                        match &member.target {
+                            Target::Elided(span) => span,
+                            _ => &member.name.span,
+                        },
+                    ),
+                    related: None,
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn preview_inputs<'a, 'd, 's>(
@@ -189,6 +222,52 @@ fn preview_inputs<'a, 'd, 's>(
 }
 
 impl<'a> Preview<'a, '_, '_, '_> {
+    fn resolve_components<E>(
+        &mut self,
+        positions: &HashMap<&'a str, usize>,
+        dependencies: &HashMap<&'a str, Vec<&'a str>>,
+        parents: &'a Parents,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        for mut component in dependency_components(dependencies) {
+            // Always evaluate `with` parents first, even inside a marker cycle.
+            component.sort_unstable_by_key(|id| (positions.get(id), *id));
+            let cyclic = component.len() > 1 || dependencies[component[0]].contains(&component[0]);
+            let mut stabilized = false;
+            // Only marker presence is read out of `with` order. Valid bindings
+            // accept every parent and stabilize once all root traits are inherited.
+            // Invalid bindings can oscillate; bound retries to this component.
+            for _ in 0..=component.len() {
+                let mut changed = false;
+                for &id in &component {
+                    changed |= self.resolve(id, parents.get(id).map(Vec::as_slice));
+                }
+                if !cyclic || !changed {
+                    stabilized = true;
+                    break;
+                }
+            }
+            if !stabilized {
+                let id = component[0];
+                let declaration = &self.resolver.declarations[id];
+                emit(Diagnostic {
+                    kind: Kind::UnstableMixinTargets(id.into()),
+                    primary: SourceRange::new(declaration.source, &declaration.shape.name.span),
+                    related: None,
+                })?;
+                // Recover with direct declarations, as for an invalid `with` cycle.
+                for &id in &component {
+                    self.reset_traits(id);
+                    drop(self.results.remove(id));
+                }
+                for id in component {
+                    let _ = self.resolve(id, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn resolve(&mut self, id: &'a str, parents: Option<&'a [String]>) -> bool {
         let input = &self.inputs[id];
         let Ok(local) = self.resolver.resolve_members(

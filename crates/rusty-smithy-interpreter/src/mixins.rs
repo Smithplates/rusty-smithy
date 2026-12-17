@@ -10,7 +10,7 @@ use crate::{
 };
 
 mod idl;
-pub(super) use idl::select_idl_parents;
+pub(super) use idl::{IdlElisions, check_inherited_target_visibility, select_idl_parents};
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
 type Parents = BTreeMap<String, Vec<String>>;
@@ -316,6 +316,14 @@ pub(super) fn is_private_from(traits: &Traits, target: &str, owner: &str) -> boo
     traits.contains_key("smithy.api#private")
         && target.split_once('#').map(|(namespace, _)| namespace)
             != owner.split_once('#').map(|(namespace, _)| namespace)
+}
+
+impl Model {
+    pub(super) fn is_private_target(&self, target: &str, owner: &str) -> bool {
+        self.traits
+            .get(target)
+            .is_some_and(|traits| is_private_from(traits, target, owner))
+    }
 }
 
 fn check_parent<'a>(

@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
 use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember,
-    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, operation, prelude,
+    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, mixins::IdlElisions,
+    operation, prelude,
 };
 
 pub(super) struct Resolver<'a, 'd> {
     pub declarations: &'d Declarations<'a>,
+    pub mixin_elisions: Option<&'d HashMap<&'d str, IdlElisions>>,
     pub model: Model,
     pub ordered: Vec<(String, &'a str, Origin<'a>)>,
 }
@@ -73,6 +75,7 @@ impl<'a> Resolver<'a, '_> {
             emit,
         )?;
         let members = shape.kind.members();
+        let mixins = self.mixin_elisions.and_then(|elisions| elisions.get(id));
         let mut fields = Vec::with_capacity(members.len());
         for member in members {
             let target = if let Target::Elided(span) = &member.target {
@@ -81,7 +84,20 @@ impl<'a> Resolver<'a, '_> {
                     .declarations
                     .get(id)
                     .is_some_and(|d| d.inherited.contains_key(name.as_str()));
-                let target = binding.target(self, id, name, inherited, (source, span), emit)?;
+                let fallback = mixins
+                    .filter(|_| inherited)
+                    .and_then(|mixins| mixins.targets.get(name))
+                    .map(String::as_str);
+                let skip_missing =
+                    inherited || mixins.is_some_and(|mixins| mixins.has_unknown_parent);
+                let target = binding.target(
+                    self,
+                    id,
+                    name,
+                    (skip_missing, fallback),
+                    (source, span),
+                    emit,
+                )?;
                 if target.is_none() && inherited {
                     // The mixin pass supplies the effective slot, target and inherited traits.
                     continue;

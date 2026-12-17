@@ -409,6 +409,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut origins = traits::Origins::default();
     let mut resolver = target::Resolver {
         declarations: &declarations,
+        mixin_elisions: None,
         model: Model {
             shapes: resources,
             metadata: BTreeMap::new(),
@@ -418,7 +419,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     };
     // Keep direct origins for schema validation, which reports each application once.
     let mut effective_origins = mixins::TraitOrigins::new(&origins);
-    let (selected, mixin_diagnostics) = mixins::select_idl_parents(
+    let (selected, mixin_diagnostics, elisions) = mixins::select_idl_parents(
         &mut resolver,
         &order,
         &mixins,
@@ -427,6 +428,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         &mut effective_origins,
         emit,
     )?;
+    resolver.mixin_elisions = Some(&elisions);
     applications.check_definitions(&resolver.model, emit)?;
     let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
     let target::Resolver {
@@ -437,6 +439,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     }
     model.inherit_members(&selected, &mut effective_origins);
     mixins::index_selected_members(&selected, &mut declarations);
+    mixins::check_inherited_target_visibility(&model, &declarations, &selected, emit)?;
     model.check_enums(&ordered, &origins, emit)?;
     entities.check(
         &model,
