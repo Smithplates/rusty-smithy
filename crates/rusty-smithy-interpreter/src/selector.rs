@@ -163,21 +163,65 @@ impl Output {
             }
         }));
         let mut shared = Self::union([self, shared].into_iter());
-        if let Some(paths) = &shared.pending {
-            let candidates = union_outputs(
-                paths
-                    .iter()
-                    .filter(|(guard, _)| !matches!(guard, Witness::Pin(_)))
-                    .map(|(_, branch)| branch.clone().collect()),
-            );
-            let proven: Matches = candidates
-                .iter()
-                .copied()
-                .filter(|&i| shared.witness(Goal::Contains(i), Evidence::Definite) == Witness::Pass)
-                .collect();
-            Rc::make_mut(&mut shared.local).extend(proven);
+        if let Some(paths) = &shared.pending
+            && paths.keys().any(|guard| !matches!(guard, Witness::Pin(_)))
+        {
+            let proven = Self::complete_mixed(paths);
+            shared.local = union_outputs([shared.local, proven].into_iter());
         }
         shared
+    }
+
+    fn complete_mixed(paths: &BTreeMap<Witness, Self>) -> Rc<Matches> {
+        // Collect choices for each shared set once, then visit only the
+        // outputs in that set. Many guards can reuse a root continuation.
+        let mut sets = BTreeMap::new();
+        for (guard, branch) in paths {
+            for set in std::iter::once(&branch.local).chain(branch.fixed.values()) {
+                if !set.is_empty() {
+                    let (_, guards) = sets
+                        .entry(Rc::as_ptr(set))
+                        .or_insert_with(|| (set, Vec::new()));
+                    if guards.last() != Some(&guard) {
+                        guards.push(guard);
+                    }
+                }
+            }
+        }
+        let mut proven = Vec::new();
+        let mut guards_by_set = Vec::new();
+        let mut reached = BTreeMap::<usize, Vec<usize>>::new();
+        for (set, guards) in sets.into_values() {
+            if guards.len() > 1
+                && Witness::union(guards.iter().copied().cloned(), Evidence::Definite)
+                    == Witness::Pass
+            {
+                proven.push(Rc::clone(set));
+            } else {
+                for &output in set.iter() {
+                    reached.entry(output).or_default().push(guards_by_set.len());
+                }
+                guards_by_set.push(guards);
+            }
+        }
+        // Outputs reached by the same sets need the same coverage proof.
+        let mut coverage = BTreeMap::new();
+        let overlaps = reached
+            .into_iter()
+            .filter(|(_, sets)| sets.len() > 1)
+            .filter_map(|(output, sets)| {
+                coverage
+                    .entry(sets)
+                    .or_insert_with_key(|sets| {
+                        let guards = sets.iter().flat_map(|&index| guards_by_set[index].iter());
+                        Witness::union(guards.copied().cloned(), Evidence::Definite)
+                            == Witness::Pass
+                    })
+                    .then_some(output)
+            })
+            .collect();
+        proven.push(Rc::new(overlaps));
+        union_outputs(proven.into_iter())
     }
 
     fn witness(&self, goal: Goal, evidence: Evidence) -> Witness {
@@ -452,9 +496,10 @@ impl Step<'_> {
 
     fn needs_error_layers(&self) -> bool {
         match self {
-            Self::Union(args) => ErrorFlow::union(args).branches,
-            Self::Root(_, arg, _) => arg.error_flow().branches,
+            Self::Union(args) => ErrorFlow::union(args).needs_layers(),
+            Self::Root(_, arg, _) => arg.error_flow().needs_layers(),
             Self::Recursive(arg, _) => arg.needs_error_choices(false),
+            Self::Test(arg) | Self::In(arg) => arg.steps.needs_error_choices(false),
             Self::TopDown(_) => self.reads_error_value(),
             _ => false,
         }
@@ -493,9 +538,14 @@ impl Step<'_> {
 struct ErrorFlow {
     reaches_error: bool,
     branches: bool,
+    gates: bool,
 }
 
 impl ErrorFlow {
+    fn needs_layers(&self) -> bool {
+        self.branches || self.gates
+    }
+
     fn union(args: &[Selector<'_>]) -> Self {
         let mut flow = Self::default();
         let mut parallel = false;
@@ -503,6 +553,7 @@ impl ErrorFlow {
             let arm = arg.error_flow();
             parallel |= flow.reaches_error && arm.reaches_error;
             flow.branches |= arm.branches;
+            flow.gates |= arm.gates;
             flow.reaches_error |= arm.reaches_error;
         }
         flow.branches |= parallel && args.iter().any(Selector::reads_error_value);
@@ -527,21 +578,31 @@ impl ErrorFlow {
                     flow.reaches_error = true;
                 }
                 Step::Test(arg) | Step::In(arg) | Step::Not(arg) => {
-                    flow.reaches_error |= arg.steps.error_flow().reaches_error;
+                    let predicate = arg.steps.error_flow();
+                    // Positive filters may let different starts reach the
+                    // same suffix under complementary choices.
+                    flow.gates |= !matches!(step, Step::Not(_))
+                        && predicate.reaches_error
+                        && step.reads_error_value();
+                    flow.reaches_error |= predicate.reaches_error;
                 }
                 Step::Local(steps) => {
-                    flow.reaches_error |= Self::of(steps).reaches_error;
+                    let local = Self::of(steps);
+                    flow.gates |= local.gates;
+                    flow.reaches_error |= local.reaches_error;
                 }
                 Step::Root(_, arg, _) => {
                     // A root resets the vertex, but reaching it may still
                     // depend on the error value tested by its prefix.
                     let root = arg.error_flow();
                     flow.branches = root.branches;
+                    flow.gates |= root.gates;
                     flow.reaches_error |= root.reaches_error;
                 }
                 Step::Union(args) => {
                     let arms = Self::union(args);
                     flow.branches = flow.reaches_error || arms.branches;
+                    flow.gates |= arms.gates;
                     flow.reaches_error |= arms.reaches_error;
                 }
                 _ => {}
@@ -603,6 +664,10 @@ impl Selector<'_> {
 
     fn needs_error_choices(&self, starts_at_error: bool) -> bool {
         self.reads_error_value() && (starts_at_error || self.error_flow().reaches_error)
+    }
+
+    fn has_branching_error_values(&self) -> bool {
+        self.reads_error_value() && self.error_flow().branches
     }
 
     fn error_flow(&self) -> ErrorFlow {
@@ -892,10 +957,10 @@ impl Layer {
                     arms.iter()
                         .map(|arm| Self::aggregate(arm, outputs, goal, cache)),
                 )
-                .complete(goal, cache)
             }
             _ => Output::union(Self::resolve(layers, suffix, goal, cache).into_values()),
-        };
+        }
+        .complete(goal, cache);
         if let Some(root) = outer_root {
             cache.root(root, || output)
         } else {
@@ -1035,10 +1100,7 @@ impl<'a> Predicate<'a> {
             Goal::Exists
         };
         *self.ordinary.borrow_mut().entry(i).or_insert_with(|| {
-            if graph.has_missing_errors
-                && self.steps.reads_error_value()
-                && self.steps.error_flow().branches
-            {
+            if graph.has_missing_errors && self.steps.has_branching_error_values() {
                 return matches!(
                     self.witness(graph, (i, ErrorValue::Unassigned), goal, Evidence::Definite),
                     Witness::Pass
@@ -1678,8 +1740,19 @@ impl Graph<'_> {
                 };
                 return self.top_down(args, &Matches::from([state.0]), evidence);
             }
-            Step::Test(arg) => arg.witness(self, state, Goal::Exists, mode),
-            Step::In(arg) => arg.witness(self, state, Goal::Contains(state.0), mode),
+            Step::Test(arg) | Step::In(arg) => {
+                let mode = if mode == Evidence::Ordinary && arg.steps.has_branching_error_values() {
+                    Evidence::Definite
+                } else {
+                    mode
+                };
+                let goal = if matches!(step, Step::In(_)) {
+                    Goal::Contains(state.0)
+                } else {
+                    Goal::Exists
+                };
+                arg.witness(self, state, goal, mode)
+            }
             Step::Not(arg) => self.predicate_witness(arg, state, mode, true),
             Step::Local(steps) => self.local_witness(steps, state, mode),
             _ => Witness::Fail,
@@ -2102,7 +2175,7 @@ impl Model {
             // Aggregate validation checked this application against its local
             // target kind. The merged graph may contain a conflicting kind.
             if id == defaults::ID
-                && site.is_some_and(|origin| sources.defaults.checked_at(target, origin).is_some())
+                && site.is_some_and(|origin| sources.defaults.was_checked(target, origin))
             {
                 return Ok(());
             }
