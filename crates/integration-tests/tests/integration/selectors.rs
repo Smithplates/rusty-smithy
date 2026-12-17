@@ -190,6 +190,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not(:is([trait|error=other], < operation)))", "@mark operation S { errors: [Missing] }", true; "local miss cannot negate reverse traversal")]
 #[test_case("operation:test(-[error]-> :not(< service))", "@mark operation S { errors: [Missing] }", false; "negated traversal still checks graph")]
 #[test_case("operation:test(-[error]-> :not(< operation))", "@mark operation S { errors: [Missing] }", true; "negated traversal finds operation")]
+#[test_case("operation:test(-[error]-> :not(:not(< operation)))", "@mark operation S { errors: [Missing] }", false; "double negation preserves reverse operation")]
+#[test_case("operation:test(-[error]-> :not(:not(< service)))", "@mark operation S { errors: [Missing] }", true; "double negation preserves reverse miss")]
+#[test_case("operation:test(-[error]-> :not(:not([trait|documentation])))", "@mark operation S { errors: [Missing] }", true; "double negation preserves uncertainty")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], > [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "traversal cannot complete local error coverage")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server], <) operation)", "@mark operation S { errors: [Missing] }", false; "mixed union still emits reverse neighbors")]
 #[test_case(&format!("operation:test(-[error]-> {}:is([trait|error=client], [trait|error=server]){})", ":test(".repeat(55), ")".repeat(55)), "@mark operation S { errors: [Missing] }", false; "deep local tests share one error choice")]
@@ -693,6 +696,14 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 }
 
 #[test_case("enum > member :not(>)", "enum E { @mark X }", None; "enum member has no outgoing target")]
+#[test_case("[trait|enum]", "@mark enum E { X }", None; "enum exposes synthetic trait")]
+#[test_case("[trait|smithy.api#enum|(values)|value=x]", "@mark enum E { X = \"x\"\n}", None; "qualified enum projects explicit value")]
+#[test_case("[trait|(length)=1]", "@mark enum E { X }", Some("example#E"); "synthetic trait contributes to count")]
+#[test_case("[trait|(keys)=smithy.synthetic#enum][trait|(length)=2]", "@mark enum E { X }", None; "synthetic key counted once")]
+#[test_case("[trait|enum]", "@mark intEnum E { X = 1\n}", Some("example#E"); "integer enum has no synthetic trait")]
+#[test_case("[id|name|(length)|(length)=1]", "@mark string S", None; "repeated name length")]
+#[test_case("[id|name|(length)|(length)=1]", "@mark string LongShapeName", Some("example#LongShapeName"); "two digit name length")]
+#[test_case("[service|version|(length)|(length)=1]", "@mark service S { version: \"v1\" }", None; "repeated version length")]
 #[test_case("enum > member :test(> [id=smithy.api#Unit])", "enum E { @mark X }", Some("example#E$X"); "enum unit edge absent and application checked")]
 #[test_case("intEnum > member :not(>)", "intEnum E { @mark X = 1\n}", None; "intEnum member has no outgoing target")]
 #[test_case("[id=smithy.api#Unit] < member", "intEnum E { @mark X = 1\n}", Some("example#E$X"); "intEnum unit reverse edge absent")]
@@ -779,6 +790,19 @@ fn marked_selector_source(selector: &str, body: &str) -> String {
     )
 }
 
+#[test]
+fn inherited_enum_projection_stays_out_of_model() {
+    let text = marked_selector_source(
+        "[trait|enum|(values)|name=X][trait|enum|(values)|tags|(values)=internal]",
+        "@mixin enum Base { @internal X }\n@mark enum E with [Base] {}",
+    );
+    let document = parse_document(&text).unwrap();
+    let model = assemble(&[("test", &document)]).unwrap();
+    assert_eq!(model.traits["example#E"].len(), 1);
+    assert!(model.traits["example#E"].contains_key("example#mark"));
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+}
+
 fn check_marked_selector(selector: &str, body: &str, rejected: Option<&str>) {
     let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
@@ -822,6 +846,17 @@ fn cached_root_membership_across_many_applications(selector: &str) {
         writeln!(body, "@mark string S{index}").unwrap();
     }
     check_marked_selector(selector, &body, None);
+}
+
+#[test_case(1024; "one thousand shared targets")]
+#[test_case(4096; "four thousand shared targets")]
+fn terminal_reverse_existence(count: usize) {
+    let mut body = String::from("structure S {\n");
+    for index in 0..count {
+        writeln!(body, "@mark m{index}: String").unwrap();
+    }
+    body.push('}');
+    check_marked_selector("member:test(> <)", &body, None);
 }
 
 fn nested_selector(depth: usize, prefix: &str, step: &str) -> String {

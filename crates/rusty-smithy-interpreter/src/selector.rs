@@ -9,7 +9,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
     indexes, traits,
 };
-use graph::{Graph, Vertex};
+use graph::Graph;
 
 mod attribute;
 mod graph;
@@ -148,23 +148,24 @@ impl Step<'_> {
         }
     }
 
-    fn local_match(&self, node: &Vertex<'_>, error: &str) -> Option<bool> {
+    fn local_match(&self, graph: &Graph<'_>, i: usize, error: &str) -> Option<bool> {
+        let node = &graph.nodes[i];
         match self {
             Self::Type(name) => Some(is_kind(node.kind, name)),
             Self::Attribute(attr) => attr.matches(node, Some(error)),
-            Self::Union(args) => {
-                local_result(args.iter().map(|arg| arg.local_match(node, error)), true)
-            }
-            Self::Test(args) => local_result(
-                args.iter().map(|arg| arg.steps.local_match(node, error)),
+            Self::Union(args) => local_result(
+                args.iter().map(|arg| arg.local_match(graph, i, error)),
                 true,
             ),
-            // No local output does not rule out a traversal match.
-            Self::Not(arg) if arg.steps.is_local() => {
-                arg.steps.local_match(node, error).map(|value| !value)
-            }
-            Self::Not(_) => None,
-            Self::In(arg) => arg.steps.local_match(node, error),
+            Self::Test(args) => local_result(
+                args.iter()
+                    .map(|arg| arg.steps.local_match(graph, i, error)),
+                true,
+            ),
+            // A definite traversal hit defeats negation at any nesting depth.
+            Self::Not(arg) if !arg.steps.is_local() && arg.test(graph, i, false) => Some(false),
+            Self::Not(arg) => arg.steps.local_match(graph, i, error).map(|value| !value),
+            Self::In(arg) => arg.steps.local_match(graph, i, error),
             // Traversals contribute only to graph evaluation.
             _ => Some(false),
         }
@@ -183,9 +184,11 @@ impl Selector<'_> {
         self.steps.iter().all(Step::is_local)
     }
 
-    fn local_match(&self, node: &Vertex<'_>, error: &str) -> Option<bool> {
+    fn local_match(&self, graph: &Graph<'_>, i: usize, error: &str) -> Option<bool> {
         local_result(
-            self.steps.iter().map(|step| step.local_match(node, error)),
+            self.steps
+                .iter()
+                .map(|step| step.local_match(graph, i, error)),
             false,
         )
     }
@@ -455,17 +458,11 @@ impl Graph<'_> {
                     return true;
                 }
                 let mut errors = ["client", "server"].into_iter();
-                // Negation needs both a definite local miss and a graph miss.
-                if let Step::Not(arg) = step
-                    && !local
-                {
-                    return errors.all(|value| arg.steps.local_match(node, value) == Some(false));
-                }
-                if errors.all(|value| step.local_match(node, value) == Some(true)) {
+                if errors.all(|value| step.local_match(self, i, value) == Some(true)) {
                     let _ = retained.insert(i);
                 }
                 // Mixed unions can also emit vertices reached by traversal.
-                !local
+                !local && !matches!(step, Step::Not(_))
             });
             let mut output = self.advance_graph(step, current, goal);
             Rc::make_mut(&mut output.local).extend(retained);
@@ -485,12 +482,14 @@ impl Graph<'_> {
                     .retain(|&i| attr.matches(&self.nodes[i], None) == Some(true));
             }
             Step::Neighbor(reverse, labels) => {
-                current = Rc::new(
-                    current
-                        .iter()
-                        .flat_map(|&i| self.nodes[i].neighbors(*reverse, labels))
-                        .collect(),
-                );
+                let neighbors = current
+                    .iter()
+                    .flat_map(|&i| self.nodes[i].neighbors(*reverse, labels));
+                current = Rc::new(if matches!(goal, Goal::Exists) {
+                    neighbors.take(1).collect()
+                } else {
+                    neighbors.collect()
+                });
             }
             Step::Closure => {
                 current = Rc::new(self.closure(&current));
@@ -776,7 +775,7 @@ mod tests {
         };
         let graph = Graph::new(&model, None);
         for node in &graph.nodes {
-            if let Some(selector) = node.traits.and_then(constraint) {
+            if let Some(selector) = node.traits.as_deref().and_then(constraint) {
                 let steps = parser::parse(selector)
                     .unwrap_or_else(|at| panic!("{:?}: {selector} at {at}", node.id));
                 drop(graph.all(&steps));

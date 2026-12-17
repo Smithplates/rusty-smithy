@@ -34,8 +34,14 @@ unknown labels with a warning. The resolved model expands mixins without
 retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
 Nesting is capped at 64 levels including
 the outer expression (Java: 100). Traversal uses visited sets, not recursion
-over the model. The prelude catalog excludes documentation and synthetic
-traits, so they are unavailable on prelude shapes.
+over the model. The prelude catalog excludes documentation and synthetic traits.
+
+Like Java `4a9450b`, the selector graph derives `smithy.synthetic#enum`
+from effective string enum members and exposes `smithy.api#enum` as a lookup
+alias. `@mark enum E { X }` matches `[trait|enum]` and `[trait|(length)=2]`.
+The synthetic entry is absent from stored traits and interchange. Integer
+enums do not receive it. Both implementations accept repeated `(length)`
+on ID components and service versions.
 
 String comparators render numeric nodes from their exact value. Rust
 normalizes signed zero and redundant decimal zeros, and uses scientific
