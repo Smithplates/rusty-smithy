@@ -938,9 +938,10 @@ fn inherited_default_precedence(template: &str, parents: &str, independent: &[Ki
     );
 }
 
-#[test_case(DATA; "assignments and apply")]
-#[test_case(&JAVA_IDL.replacen("\"2.1\"", "\"2.0\"", 1); "java idl with fixture header adaptation")]
-fn matches_java(source: &str) {
+#[test_case(DATA, "2.0"; "assignments and apply")]
+#[test_case(JAVA_IDL, "2.1"; "java idl")]
+fn matches_java(source: &str, version: &str) {
+    assert!(source.starts_with(&format!("$version: \"{version}\"\n")));
     let assembled = model(source);
     assert_eq!(to_json_ast(&assembled).unwrap(), JSON);
     assert_eq!(from_json_ast(JSON).unwrap(), assembled);
@@ -1836,7 +1837,7 @@ fn checks_large_enum_defaults_across_interchange(default: &str, valid: bool) {
 #[test_case("union U { a: String = null\n}", "="; "union assignment")]
 #[test_case("structure S { a: String = null }", "}"; "required line break")]
 #[test_case("structure S { a: String =\n}", "\n"; "missing node")]
-#[test_case("structure S { a: Blob = #hex \"ff\"\n}", "#"; "preview syntax gated")]
+#[test_case("structure S { a: Blob = #hex \"ff\"\n}", "#"; "tagged default requires 2.1")]
 fn rejects_syntax(body: &str, token: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let error = parse_document(&source).unwrap_err();

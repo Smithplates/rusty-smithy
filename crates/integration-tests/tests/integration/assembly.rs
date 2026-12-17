@@ -28,20 +28,41 @@ const COMPOSED: &str = "fixtures/bindings/composed";
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
-fn inputs() -> [Files; 2] {
-    let files: Files = ["weather.smithy", "types.smithy"]
-        .map(|name| {
-            (
-                name.to_owned(),
-                fs::read_to_string(Path::new(FIXTURES).join(name)).unwrap(),
-            )
-        })
-        .into();
-    [files.clone(), files.into_iter().rev().collect()]
+#[derive(Debug, Clone, Copy)]
+enum Fixture {
+    Weather,
+    Mixed,
+}
+
+impl Fixture {
+    fn inputs(self, reverse: bool) -> Files {
+        let names: &[&str] = match self {
+            Self::Weather => &["assembly/weather.smithy", "assembly/types.smithy"],
+            Self::Mixed => &[
+                "compatibility/api.smithy",
+                "compatibility/types.smithy",
+                "protocol-index/indexed.smithy",
+            ],
+        };
+        let mut files: Files = names
+            .iter()
+            .map(|name| {
+                let path = Path::new("fixtures").join(name);
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    fs::read_to_string(path).unwrap(),
+                )
+            })
+            .collect();
+        if reverse {
+            files.reverse();
+        }
+        files
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Origin {
+pub(super) enum Origin {
     Input,
     Rust,
     Java,
@@ -50,30 +71,22 @@ enum Origin {
 const RUST_HEADER: &str = "$version: \"2.0\"\n";
 const JAVA_HEADER: &str = "$version: \"2.1\"\n";
 
-fn load_idl(files: &Files, origin: Origin) -> Model {
+pub(super) fn load_idl(files: &Files, origin: Origin) -> Model {
     let documents: Vec<_> =
         files
             .iter()
             .map(|(name, source)| {
-                // Pinned Java always writes 2.1. Only this known 2.0 fixture is adapted.
-                let compatible;
-                let source = match origin {
-                    Origin::Input => source,
-                    Origin::Rust => {
-                        assert!(
-                            source.starts_with(RUST_HEADER),
-                            "expected Rust 2.0 header in {name}"
-                        );
-                        source
-                    }
-                    Origin::Java => {
-                        let body = source
-                            .strip_prefix(JAVA_HEADER)
-                            .expect("expected Java 2.1 header");
-                        compatible = format!("{RUST_HEADER}{body}");
-                        &compatible
-                    }
-                };
+                match origin {
+                    Origin::Input => {}
+                    Origin::Rust => assert!(
+                        source.starts_with(RUST_HEADER),
+                        "expected Rust 2.0 header in {name}"
+                    ),
+                    Origin::Java => assert!(
+                        source.starts_with(JAVA_HEADER),
+                        "expected Java 2.1 header in {name}"
+                    ),
+                }
                 let document = parse_document(source).unwrap();
                 if origin != Origin::Input {
                     let names = document
@@ -81,7 +94,14 @@ fn load_idl(files: &Files, origin: Origin) -> Model {
                         .iter()
                         .filter_map(|statement| match &statement.kind {
                             StatementKind::Shape(shape) => {
-                                Some((shape.name.value.to_ascii_lowercase(), &shape.name.value))
+                                let definition = shape.annotations.traits.iter().any(|t| {
+                                    matches!(t.id.value.as_str(), "trait" | "smithy.api#trait")
+                                });
+                                Some((
+                                    origin == Origin::Java && !definition,
+                                    shape.name.value.to_ascii_lowercase(),
+                                    &shape.name.value,
+                                ))
                             }
                             _ => None,
                         });
@@ -151,21 +171,21 @@ impl Output {
     }
 }
 
-#[test]
-fn matches_java_in_either_file_order() {
+#[test_case(false; "weather first")]
+#[test_case(true; "types first")]
+fn matches_java_in_either_file_order(reverse: bool) {
     Output::read(&Path::new(FIXTURES).join("expected")).verify(EXPECTED);
-    for files in inputs() {
-        let first = Output::from_model(&load_idl(&files, Origin::Input));
-        first.verify(EXPECTED);
-        assert_eq!(
-            Output::from_model(&load_idl(&first.idl, first.origin)),
-            first
-        );
-        assert_eq!(
-            Output::from_model(&from_json_ast(&first.json).unwrap()),
-            first
-        );
-    }
+    let files = Fixture::Weather.inputs(reverse);
+    let first = Output::from_model(&load_idl(&files, Origin::Input));
+    first.verify(EXPECTED);
+    assert_eq!(
+        Output::from_model(&load_idl(&first.idl, first.origin)),
+        first
+    );
+    assert_eq!(
+        Output::from_model(&from_json_ast(&first.json).unwrap()),
+        first
+    );
 }
 
 #[test]
@@ -345,8 +365,18 @@ pub(super) fn java(directory: &Path, inputs: &[(String, String)]) -> PathBuf {
     directory.join("out")
 }
 
-fn mixed_projection() -> (Model, Output) {
+fn load_mixed_projection() -> Model {
     let model = from_json_ast(MIXED).unwrap();
+    assert_eq!(
+        model.metadata["signature"],
+        rusty_smithy_interpreter::MetadataValue::String("w6k=".into())
+    );
+    model
+}
+
+#[test]
+fn reloads_mixed_version_java_projection_without_rewriting_headers() {
+    let model = load_mixed_projection();
     let output = Output::from_model(&model);
     let expected: Value = serde_json::from_str(MIXED).unwrap();
     let actual: Value = serde_json::from_str(&output.json).unwrap();
@@ -361,28 +391,147 @@ fn mixed_projection() -> (Model, Output) {
             );
         }
     }
-    (model, output)
-}
-
-#[test]
-fn reloads_mixed_version_java_projection_without_rewriting_headers() {
-    let (model, output) = mixed_projection();
     assert_eq!(from_json_ast(&output.json).unwrap(), model);
     assert_eq!(load_idl(&output.idl, output.origin), model);
 }
 
-fn mixed_interchange(work: &Path) {
-    let (expected, rust) = mixed_projection();
-    let java_idl = Output::read(&java(&work.join("mixed-idl"), &rust.idl));
-    let java_json = Output::read(&java(
-        &work.join("mixed-json"),
-        &[("model.json".into(), rust.json)],
-    ));
-    assert_eq!(java_idl, java_json);
-    assert_eq!(from_json_ast(&java_idl.json).unwrap(), expected);
-    // Until #39 opens the version gate, only Java consumes the 2.1 spelling.
-    let reloaded = Output::read(&java(&work.join("mixed-reload"), &java_idl.idl));
-    assert_eq!(reloaded, java_idl);
+// Follow matching member positions from authored roots. Only generated
+// collection suffixes may differ; shared targets must stay shared.
+fn compare_inline(mut actual: Model, expected: &Model) {
+    let generated = |model: &Model, id: &str| {
+        model
+            .traits
+            .get(id)
+            .is_some_and(|t| t.contains_key("smithy.api#synthetic"))
+            && matches!(
+                model.shapes[id],
+                ResolvedShape::List(_) | ResolvedShape::Map(_)
+            )
+    };
+    let mut pending: Vec<_> = expected
+        .shapes
+        .keys()
+        .filter(|id| !generated(expected, id))
+        .map(|id| (id, id))
+        .collect();
+    let mut names = BTreeMap::new();
+    while let Some((left, right)) = pending.pop() {
+        let shape = &actual.shapes[left];
+        let reference = &expected.shapes[right];
+        assert_eq!(shape.keyword(), reference.keyword());
+        for (a, b) in shape.members().iter().zip(reference.members()) {
+            if generated(expected, &b.target) {
+                assert!(generated(&actual, &a.target));
+                assert_eq!(
+                    a.target.split_once("#_Synthetic").unwrap().0,
+                    b.target.split_once("#_Synthetic").unwrap().0
+                );
+                if let Some(previous) = names.insert(a.target.clone(), b.target.clone()) {
+                    assert_eq!(previous, b.target);
+                } else {
+                    pending.push((&a.target, &b.target));
+                }
+            }
+        }
+    }
+    for (id, mut shape) in std::mem::take(&mut actual.shapes) {
+        if let ResolvedShape::Structure(members)
+        | ResolvedShape::Union(members)
+        | ResolvedShape::List(members)
+        | ResolvedShape::Map(members) = &mut shape
+        {
+            for member in members {
+                if let Some(name) = names.get(&member.target) {
+                    member.target.clone_from(name);
+                }
+            }
+        }
+        let key = names.get(&id).cloned().unwrap_or(id);
+        assert!(actual.shapes.insert(key, shape).is_none());
+    }
+    for (id, traits) in std::mem::take(&mut actual.traits) {
+        let key = names.remove(&id).unwrap_or(id);
+        assert!(actual.traits.insert(key, traits).is_none());
+    }
+    assert_eq!(&actual, expected);
+}
+
+#[test_case("2", ""; "bare major")]
+#[test_case("2.1", ""; "lists maps and nested collections")]
+#[test_case("2.1", "-grouping"; "shared targets")]
+#[test_case("2.1", "-local-target"; "local targets")]
+#[test_case("2.1", "-nested-local-target"; "nested local targets")]
+#[test_case("2.1", "-union"; "union members")]
+#[test_case("2.1", "-use"; "imported target")]
+#[ignore = "requires pinned Java loader resources; see fixtures/compatibility"]
+fn upstream_inline_collections(version: &str, suffix: &str) {
+    let base = PathBuf::from(std::env::var_os("SMITHY_LOADER").unwrap())
+        .join("valid")
+        .join(version)
+        .join(format!("inline-collections{suffix}"));
+    let idl = fs::read_to_string(base.with_extension("smithy")).unwrap();
+    let mut json = fs::read_to_string(base.with_extension("json")).unwrap();
+    let mut files = vec![("input.smithy".into(), idl)];
+    // The Java loader fixture leaves the imported target unresolved.
+    if suffix == "-use" {
+        files.push((
+            "widget.smithy".into(),
+            "namespace foo.example\nstring Widget".into(),
+        ));
+        json = json.replacen(
+            r#""shapes": {"#,
+            r#""shapes": {"foo.example#Widget":{"type":"string"},"#,
+            1,
+        );
+    }
+    check_inline_roundtrip(&files, &from_json_ast(&json).unwrap());
+}
+
+fn check_inline_roundtrip(files: &Files, expected: &Model) {
+    let model = load_idl(files, Origin::Input);
+    let output = Output::from_model(&model);
+    assert_eq!(from_json_ast(&output.json).unwrap(), model);
+    assert_eq!(load_idl(&output.idl, Origin::Rust), model);
+    compare_inline(model, expected);
+}
+
+#[test_case(false; "api first")]
+#[test_case(true; "definitions first")]
+fn assembles_original_mixed_service(reverse: bool) {
+    check_inline_roundtrip(&Fixture::Mixed.inputs(reverse), &load_mixed_projection());
+}
+
+#[test_case(false; "bare major last")]
+#[test_case(true; "bare major first")]
+fn many_mixed_version_consumers_share_nested_collections(reverse: bool) {
+    use std::fmt::Write;
+
+    let mut expected = load_mixed_projection();
+    let filters = expected.shapes["example.api#SearchInput"].members()[0].clone();
+    let mut source =
+        String::from("$version: \"2\"\r\nnamespace example.api\r\nuse example.types#Label\r\n");
+    for index in (0..1024).rev() {
+        writeln!(
+            source,
+            "structure Batch{index} {{ filters: {{String: [Label]}} }}\r"
+        )
+        .unwrap();
+        assert!(
+            expected
+                .shapes
+                .insert(
+                    format!("example.api#Batch{index}"),
+                    ResolvedShape::Structure(vec![filters.clone()]),
+                )
+                .is_none()
+        );
+    }
+    let mut files = Fixture::Mixed.inputs(false);
+    files.push(("batches.smithy".into(), source));
+    if reverse {
+        files.reverse();
+    }
+    check_inline_roundtrip(&files, &expected);
 }
 
 #[test_case("fixtures/mixins", true; "diamond json")]
@@ -418,7 +567,6 @@ fn live_mixin_exchange(fixture: &str, json: bool) {
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
 fn live_interchange() {
     let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
-    mixed_interchange(&work);
     Output::read(&work.join("traits")).verify(TRAITS);
     let annotated = Output::from_model(&from_json_ast(TRAITS).unwrap());
     Output::read(&java(&work.join("annotated"), &annotated.idl)).verify(TRAITS);
@@ -447,37 +595,64 @@ fn live_interchange() {
         fs::read_to_string(rejected.join("diagnostic.txt")).unwrap(),
         DIAGNOSTIC
     );
-    for (order, original) in inputs().into_iter().enumerate() {
-        for start_java in [true, false] {
-            for json in [true, false] {
-                let mut files = original.clone();
-                let mut origin = Origin::Input;
-                let mut previous = BTreeMap::new();
-                for hop in 0..4 {
-                    let use_java = (hop % 2 == 0) == start_java;
-                    let output = if use_java {
-                        let path = work.join(format!("{order}-{start_java}-{json}-{hop}"));
-                        Output::read(&java(&path, &files))
-                    } else {
-                        let model = if hop > 0 && json {
-                            from_json_ast(&files[0].1).unwrap()
-                        } else {
-                            load_idl(&files, origin)
-                        };
-                        Output::from_model(&model)
-                    };
-                    output.verify(EXPECTED);
-                    origin = output.origin;
-                    files = if json {
-                        vec![("model.json".into(), output.json.clone())]
-                    } else {
-                        output.idl.clone()
-                    };
-                    if let Some(first) = previous.insert(use_java, output) {
-                        assert_eq!(previous[&use_java], first);
-                    }
-                }
+}
+
+#[test_case(Fixture::Weather, false, false, false; "weather rust idl")]
+#[test_case(Fixture::Weather, false, false, true; "weather rust json")]
+#[test_case(Fixture::Weather, false, true, false; "weather java idl")]
+#[test_case(Fixture::Weather, false, true, true; "weather java json")]
+#[test_case(Fixture::Weather, true, false, false; "weather reversed rust idl")]
+#[test_case(Fixture::Weather, true, false, true; "weather reversed rust json")]
+#[test_case(Fixture::Weather, true, true, false; "weather reversed java idl")]
+#[test_case(Fixture::Weather, true, true, true; "weather reversed java json")]
+#[test_case(Fixture::Mixed, false, false, false; "mixed rust idl")]
+#[test_case(Fixture::Mixed, false, false, true; "mixed rust json")]
+#[test_case(Fixture::Mixed, false, true, false; "mixed java idl")]
+#[test_case(Fixture::Mixed, false, true, true; "mixed java json")]
+#[test_case(Fixture::Mixed, true, false, false; "mixed reversed rust idl")]
+#[test_case(Fixture::Mixed, true, false, true; "mixed reversed rust json")]
+#[test_case(Fixture::Mixed, true, true, false; "mixed reversed java idl")]
+#[test_case(Fixture::Mixed, true, true, true; "mixed reversed java json")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_round_trip(fixture: Fixture, reverse: bool, start_java: bool, json: bool) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let mut files = fixture.inputs(reverse);
+    let mut origin = Origin::Input;
+    let mut previous = BTreeMap::new();
+    // The first Rust pass sorts trait object keys. If Java starts with
+    // authored keys, compare that pass to the fixture, then check four hops.
+    let authored = matches!(fixture, Fixture::Mixed) && start_java;
+    for hop in 0..4 + usize::from(authored) {
+        let use_java = (hop % 2 == 0) == start_java;
+        let output = if use_java {
+            let path = work.join(format!("{fixture:?}-{reverse}-{start_java}-{json}-{hop}"));
+            Output::read(&java(&path, &files))
+        } else {
+            let model = if hop > 0 && json {
+                from_json_ast(&files[0].1).unwrap()
+            } else {
+                load_idl(&files, origin)
+            };
+            Output::from_model(&model)
+        };
+        match fixture {
+            Fixture::Weather => output.verify(EXPECTED),
+            Fixture::Mixed => {
+                let native = from_json_ast(&output.json).unwrap();
+                compare_inline(load_idl(&output.idl, output.origin), &native);
+                compare_inline(native, &load_mixed_projection());
             }
+        }
+        origin = output.origin;
+        files = if json {
+            vec![("model.json".into(), output.json.clone())]
+        } else {
+            output.idl.clone()
+        };
+        if authored && hop == 0 {
+            assert_eq!(output.json, MIXED);
+        } else if let Some(first) = previous.insert(use_java, output) {
+            assert_eq!(previous[&use_java], first);
         }
     }
 }

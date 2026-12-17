@@ -50,9 +50,9 @@ fn invalid_data(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Read a Smithy 2.0 JSON AST into the resolved model.
+/// Read a Smithy 2.x JSON AST into the resolved model.
 ///
-/// Accepts versions `"2"` and `"2.0"` and preserves member order, array
+/// Accepts versions `"2"`, `"2.0"` and `"2.1"` and preserves member order, array
 /// order and node number spellings. Empty trait sets are omitted.
 /// Expands ordered mixins and member `apply` entries into effective shapes
 /// and traits. Writers retain direct mixins and member overrides.
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_syntax_and_incorrect_field_types() {
         for (json, reason) in [
-            (r#"{"smithy":"2.1"}"#, "unsupported Smithy version"),
+            (r#"{"smithy":"2.2"}"#, "unsupported Smithy version"),
             (
                 r#"{"smithy":"2.0","imports":[]}"#,
                 "unknown field \"imports\"",

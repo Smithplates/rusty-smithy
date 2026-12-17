@@ -42,13 +42,12 @@ fn matches_java_and_reloads(names: [&str; 2]) {
 }
 
 #[test]
-fn reloads_java_idl_with_fixture_only_header_change() {
+fn reloads_java_idl() {
     let model = load(["example", "keys", "metadata"].map(|name| {
         let path = format!("fixtures/aggregates/expected/idl/{name}.smithy");
         let source = fs::read_to_string(&path).unwrap();
-        assert!(parse_document(&source).is_err());
-        let body = source.strip_prefix("$version: \"2.1\"\n").unwrap();
-        (path, format!("$version: \"2.0\"\n{body}"))
+        assert!(source.starts_with("$version: \"2.1\"\n"));
+        (path, source)
     }));
     assert_eq!(to_json_ast(&model).unwrap(), EXPECTED);
 }

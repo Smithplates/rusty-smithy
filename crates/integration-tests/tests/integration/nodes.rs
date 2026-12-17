@@ -15,12 +15,18 @@ fn rejects_tagged_values_in_smithy_2_0(literal: &str) {
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
 }
 
-#[test]
-fn tagged_metadata_does_not_enable_smithy_2_1() {
-    let source = include_str!("../../fixtures/tagged/values.smithy");
-    let error = parse_document(source).unwrap_err();
-    assert_eq!(&source[error.span], "\"2.1\"");
-    assert_eq!(error.message, "unsupported Smithy version");
+#[test_case("2.1"; "explicit minor")]
+#[test_case("2"; "latest minor")]
+fn tagged_metadata_matches_java(version: &str) {
+    let source = include_str!("../../fixtures/tagged/values.smithy").replacen("2.1", version, 1);
+    let doc = parse_document(&source).unwrap();
+    let ordinary = parse_document(
+        r#"metadata quoted=["^\\d+\\\"$","iVBORw0KGgo=","iVBORw0KGgo=",1704067200.123]
+metadata blocks=["^\\d+$","w6nwn5iACg==","gcH7",-0.001]"#,
+    )
+    .unwrap();
+    let model = |doc| rusty_smithy_interpreter::assemble(&[("values", doc)]).unwrap();
+    assert_eq!(model(&doc), model(&ordinary));
 }
 
 #[test]

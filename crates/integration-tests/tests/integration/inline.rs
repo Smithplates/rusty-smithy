@@ -1,10 +1,8 @@
-//! Inline collection assembly before the public 2.1 gate opens.
+//! Smithy 2.1 inline collection assembly.
 
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::{
-    Document, OperationIo, OperationPropertyKind, ShapeKind, SpannedText, StatementKind, Target,
-};
+use rusty_smithy_ast::{Document, ShapeKind, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, assemble, assemble_with_diagnostics,
 };
@@ -119,7 +117,7 @@ fn reused_inline_maps_check_their_local_key_kind(reverse: bool) {
 #[test_case("FetchInput", &["names", "key", "groups", "limit"], &MetadataValue::Array(vec![]), "5"; "transitive input defaults")]
 #[test_case("FetchOutput", &["names", "key", "count"], &MetadataValue::Null, "0"; "output override retains inherited slot")]
 fn mixed_io_matches_java(role: &str, order: &[&str], names: &MetadataValue, number: &str) {
-    let doc = fixture(MIXINS, &["[String]", "{Key: [String]}"]);
+    let doc = parse_document(MIXINS).unwrap();
     let model = assemble(&[("io", &doc)]).unwrap();
     let root = format!("example.io#{role}");
     let fields = model.shapes[&root].members();
@@ -143,10 +141,10 @@ fn mixed_io_matches_java(role: &str, order: &[&str], names: &MetadataValue, numb
 
 #[test]
 fn locates_inline_diagnostics_after_inherited_slots() {
-    let source = "namespace example\n\
+    let source = "$version: \"2.1\"\nnamespace example\n\
         @mixin structure M { a: String b: String }\n\
         structure S with [M] { invalid: Unit map: {Integer: String} }";
-    let doc = fixture(source, &["{Integer: String}"]);
+    let doc = parse_document(source).unwrap();
     let report = assemble_with_diagnostics(&[("mixed", &doc)]);
     let [unit, key] = report.diagnostics.as_slice() else {
         panic!("expected two findings: {:?}", report.diagnostics);
@@ -164,19 +162,32 @@ fn locates_inline_diagnostics_after_inherited_slots() {
     assert_eq!(&source[key.primary.span.clone()], "Integer");
 }
 
-#[test_case(DEPTH, "2", "["; "bare version")]
-#[test_case(DATA, "2.1", "\"2.1\""; "explicit preview gate")]
-fn public_gate(input: &str, version: &str, expected: &str) {
-    let source = input.replace("2.1", version);
-    let error = parse_document(&source).unwrap_err();
+#[test_case(&DATA.replacen("2.1", "2.0", 1), "["; "explicit 2.0 list")]
+#[test_case(&KEY.replacen("2.1", "2.0", 1), "{"; "explicit 2.0 map")]
+#[test_case(DATA.split_once('\n').unwrap().1, "["; "omitted list")]
+#[test_case(KEY.split_once('\n').unwrap().1, "{"; "omitted map")]
+fn rejects_inline_in_2_0(source: &str, expected: &str) {
+    let error = parse_document(source).unwrap_err();
+    assert_eq!(error.message, "inline collections require Smithy 2.1");
     assert_eq!(&source[error.span], expected);
+}
+
+fn first_target(doc: &mut Document) -> &mut Target {
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected a shape");
+    };
+    let (ShapeKind::Structure { members, .. } | ShapeKind::List { members, .. }) = &mut shape.kind
+    else {
+        panic!("expected a structure or list");
+    };
+    &mut members[0].target
 }
 
 #[test_case("[data#Key]"; "list leaf")]
 #[test_case("{String: [data#Key]}"; "nested map value leaf")]
 fn checks_private_inline_collection_leaf(target: &str) {
-    let source = format!("namespace api\nstructure S {{id: {target}}}");
-    let api = fixture(&source, &[target]);
+    let source = format!("$version: \"2.1\"\nnamespace api\nstructure S {{id: {target}}}");
+    let api = parse_document(&source).unwrap();
     let data = parse_document("namespace data\n@private string Key").unwrap();
     let report = assemble_with_diagnostics(&[("api", &api), ("data", &data)]);
     assert!(report.model.is_none());
@@ -191,60 +202,10 @@ fn checks_private_inline_collection_leaf(target: &str) {
     assert_eq!(&source[finding.primary.span.clone()], "data#Key");
 }
 
-// Like the index fixtures, mask only preview syntax, retaining byte positions.
-// Supply the corresponding public AST directly, without a public parser bypass.
-fn fixture(input: &str, targets: &[&str]) -> Document {
-    let mut masked = input.replace("2.1\"", "2.0\"");
-    let mut replacements = Vec::new();
-    for &text in targets {
-        let start = masked.find(text).unwrap();
-        masked.replace_range(start..start + text.len(), &"X".repeat(text.len()));
-        replacements.push((start, text));
-    }
-    let mut doc = parse_document(&masked).unwrap();
-    for statement in &mut doc.statements {
-        let StatementKind::Shape(shape) = &mut statement.kind else {
-            continue;
-        };
-        restore_targets(&mut shape.kind, &replacements);
-    }
-    doc
-}
-
-fn restore_targets(kind: &mut ShapeKind, replacements: &[(usize, &str)]) {
-    let members = match kind {
-        ShapeKind::Simple(_)
-        | ShapeKind::Enum { .. }
-        | ShapeKind::Service(_)
-        | ShapeKind::Resource(_) => return,
-        ShapeKind::Operation { properties, .. } => {
-            for property in properties {
-                if let OperationPropertyKind::Input(OperationIo::Inline(shape))
-                | OperationPropertyKind::Output(OperationIo::Inline(shape)) = &mut property.kind
-                {
-                    restore_targets(&mut shape.kind, replacements);
-                }
-            }
-            return;
-        }
-        ShapeKind::Structure { members, .. }
-        | ShapeKind::Union { members, .. }
-        | ShapeKind::List { members, .. }
-        | ShapeKind::Map { members, .. } => members,
-    };
-    for member in members {
-        if let Some(&(start, text)) = replacements
-            .iter()
-            .find(|(at, _)| *at == member.target.span().unwrap().start)
-        {
-            member.target = fixture_target(start, text);
-        }
-    }
-}
-
-#[test]
-fn operation_io_shares_collections_and_preserves_member_traits() {
-    let doc = fixture(OPERATION, &["[String]", "{Key: [String]}"]);
+#[test_case(OPERATION; "explicit 2.1")]
+#[test_case(&OPERATION.replacen("2.1", "2", 1); "bare 2")]
+fn operation_io_shares_collections_and_preserves_member_traits(source: &str) {
+    let doc = parse_document(source).unwrap();
     let model = assemble(&[("io", &doc)]).unwrap();
     let input = model.shapes["example.io#ReadInput"].members();
     let map = &model.shapes["example.io#ReadOutput"].members()[0].target;
@@ -274,7 +235,7 @@ fn operation_io_shares_collections_and_preserves_member_traits() {
 
 #[test]
 fn model_writers_round_trip_synthetic_collections() {
-    let doc = fixture(OPERATION, &["[String]", "{Key: [String]}"]);
+    let doc = parse_document(OPERATION).unwrap();
     let model = assemble(&[("io", &doc)]).unwrap();
     let json = to_json_ast(&model).unwrap();
     assert_eq!(from_json_ast(&json).unwrap(), model);
@@ -297,8 +258,8 @@ fn service_closure_follows_inline_targets(renamed: bool) {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let service = fixture(&input, &["{String: [example.io#Key]}"]);
-    let io = fixture(OPERATION, &["[String]", "{Key: [String]}"]);
+    let service = parse_document(&input).unwrap();
+    let io = parse_document(OPERATION).unwrap();
     let report = assemble_with_diagnostics(&[("store", &service), ("io", &io)]);
     if renamed {
         let model = report.model.unwrap();
@@ -327,7 +288,7 @@ fn rejects_forbidden_inline_leaf(name: &str) {
         "{}\nservice Store {{}}\nresource Entry {{}}",
         OPERATION.replacen("[String]", &target, 1)
     );
-    let doc = fixture(&input, &[&target, "{Key: [String]}"]);
+    let doc = parse_document(&input).unwrap();
     let report = assemble_with_diagnostics(&[("io", &doc)]);
     assert_eq!(
         report.diagnostics[0].kind,
@@ -342,12 +303,12 @@ fn operation_inline_recovery_keeps_property_order(first: &str, second: &str) {
     let first_target = "{Integer: Call}";
     let second_target = "{Boolean: Missing}";
     let input = format!(
-        "namespace example\nuse api#Call\noperation Read {{\n\
+        "$version: \"2.1\"\nnamespace example\nuse api#Call\noperation Read {{\n\
          {first} := {{\n// café\nfield: {first_target} = \"bad default\"\n}}\n\
          {second} := {{ field: {second_target} }}\n}}"
     );
     let operation = parse_document("namespace api\noperation Call {}").unwrap();
-    let doc = fixture(&input, &[first_target, second_target]);
+    let doc = parse_document(&input).unwrap();
     let report = assemble_with_diagnostics(&[("io", &doc), ("api", &operation)]);
     let [forbidden, unresolved, first_key, second_key] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
@@ -381,7 +342,7 @@ fn operation_inline_recovery_keeps_property_order(first: &str, second: &str) {
 #[test_case("{}", "{a: []}"; "nonempty map")]
 fn rejects_invalid_collection_default(empty: &str, invalid: &str) {
     let input = OPERATION.replace(empty, invalid);
-    let doc = fixture(&input, &["[String]", "{Key: [String]}"]);
+    let doc = parse_document(&input).unwrap();
     let error = assemble(&[("io", &doc)]).unwrap_err();
     assert_eq!(&input[error.span], invalid);
 }
@@ -403,7 +364,7 @@ fn repeated_member_checks_its_resolved_inline_default(
     let input = format!(
         "$version: \"2.1\"\nnamespace example\nstructure S {{ field: {target} = {value}\n}}"
     );
-    let owner = fixture(&input, &[target]);
+    let owner = parse_document(&input).unwrap();
     let other = parse_document("$version: \"2.0\"\nnamespace example\nstructure S {field: String}")
         .unwrap();
     let control = assemble_with_diagnostics(&[("owner", &owner)]);
@@ -436,15 +397,11 @@ fn repeated_member_checks_its_resolved_inline_default(
     assert_eq!(defaults, control.diagnostics);
 }
 
-#[test_case("structure S { field: [Missing] = [\"x\"]\n}", &["[Missing]"], false; "rejected inline list skips its default")]
-#[test_case("list L { member: Missing }\nstructure S { field: L = [\"x\"]\n}", &[], true; "resolved named list still checks its default")]
-fn checks_defaults_only_on_resolved_collection_targets(
-    body: &str,
-    targets: &[&str],
-    checks_default: bool,
-) {
+#[test_case("structure S { field: [Missing] = [\"x\"]\n}", false; "rejected inline list skips its default")]
+#[test_case("list L { member: Missing }\nstructure S { field: L = [\"x\"]\n}", true; "resolved named list still checks its default")]
+fn checks_defaults_only_on_resolved_collection_targets(body: &str, checks_default: bool) {
     let input = format!("$version: \"2.1\"\nnamespace example\n{body}");
-    let doc = fixture(&input, targets);
+    let doc = parse_document(&input).unwrap();
     let report = assemble_with_diagnostics(&[("input", &doc)]);
     assert!(report.model.is_none());
     let mut expected = vec![(
@@ -465,57 +422,11 @@ fn checks_defaults_only_on_resolved_collection_targets(
     assert_eq!(findings, expected);
 }
 
-// Fixtures use exactly one space after a map colon and no other internal gaps.
-fn fixture_target(start: usize, text: &str) -> Target {
-    let span = start..start + text.len();
-    if text.starts_with('$') {
-        Target::Elided(span)
-    } else if let Some(inner) = text.strip_prefix('[') {
-        Target::List {
-            span,
-            member: Box::new(fixture_target(start + 1, inner.strip_suffix(']').unwrap())),
-        }
-    } else if let Some(inner) = text.strip_prefix('{') {
-        let (key, value) = inner.strip_suffix('}').unwrap().split_once(": ").unwrap();
-        Target::Map {
-            span,
-            key: Box::new(fixture_target(start + 1, key)),
-            value: Box::new(fixture_target(start + 3 + key.len(), value)),
-        }
-    } else {
-        let id = SpannedText {
-            span,
-            value: text.into(),
-        };
-        if text.contains('#') {
-            Target::Absolute(id)
-        } else {
-            Target::Relative(id)
-        }
-    }
-}
-
 #[test]
 fn matches_java_graph_in_both_orders() {
-    let data = fixture(
-        DATA,
-        &[
-            "[Name]",
-            "[{String: [example.types#Name]}]",
-            "[Name]",
-            "[Name]",
-            "[Name]",
-        ],
-    );
-    let other = fixture(
-        OTHER,
-        &[
-            "[example.types#Name]",
-            "[Name]",
-            "{smithy.api#String: [example.types#Name]}",
-        ],
-    );
-    let types = fixture(TYPES, &["[Name]"]);
+    let data = parse_document(DATA).unwrap();
+    let other = parse_document(OTHER).unwrap();
+    let types = parse_document(TYPES).unwrap();
     let mut files = [("data", &data), ("other", &other), ("types", &types)];
     let model = assemble(&files).unwrap();
     files.reverse();
@@ -564,7 +475,7 @@ fn distinct_signatures(left: &str, right: &str) {
     let underscored = parse_document("namespace a_b\nstring Name").unwrap();
     let input =
         format!("$version: \"2.1\"\nnamespace example\nstructure Pair {{ a: {left}, b: {right} }}");
-    let doc = fixture(&input, &[left, right]);
+    let doc = parse_document(&input).unwrap();
     let model = assemble(&[
         ("pair", &doc),
         ("dotted", &dotted),
@@ -580,7 +491,7 @@ fn distinct_signatures(left: &str, right: &str) {
 fn unresolved_map_leaves_keep_independent_locations() {
     let text = "{Missing: [Absent]}";
     let input = KEY.replace("{Integer: String}", text);
-    let doc = fixture(&input, &[text]);
+    let doc = parse_document(&input).unwrap();
     let report = assemble_with_diagnostics(&[("keys", &doc)]);
     assert!(report.model.is_none());
     let [key, value] = report.diagnostics.as_slice() else {
@@ -610,9 +521,27 @@ fn rejects_member_ids_as_inline_leaves(
     expected: &str,
     related: Option<&str>,
 ) {
-    let target = format!("[{leaf}]");
-    let input = format!("// café\nnamespace example\n{import}structure S {{ field: {target} }}");
-    let doc = fixture(&input, &[&target]);
+    let source = |id: &str| {
+        format!(
+            "// café\n$version: \"2.1\"\nnamespace example\n{import}structure S {{ field: [{id}] }}"
+        )
+    };
+    let input = source(leaf);
+    let error = parse_document(&input).unwrap_err();
+    assert_eq!(error.message, "expected a root shape ID");
+    assert_eq!(&input[error.span], "$");
+
+    let (root, _) = leaf.split_once('$').unwrap();
+    let mut doc = parse_document(&source(root)).unwrap();
+    let Target::List { member, span } = first_target(&mut doc) else {
+        panic!("expected a list");
+    };
+    let (Target::Relative(id) | Target::Absolute(id)) = member.as_mut() else {
+        panic!("expected a shape ID");
+    };
+    leaf.clone_into(&mut id.value);
+    id.span.end = id.span.start + leaf.len();
+    span.end = id.span.end + 1;
     let types = parse_document("namespace api\nlist T { member: String }").unwrap();
     let files = [("input", &doc), ("api", &types)];
     let report = assemble_with_diagnostics(&files);
@@ -639,7 +568,7 @@ fn rejects_member_ids_as_inline_leaves(
 #[test_case("{[String]: Missing}", "[String]"; "collection key with unresolved value")]
 fn unresolved_value_keeps_map_key_validation(text: &str, key: &str) {
     let input = KEY.replace("{Integer: String}", text);
-    let doc = fixture(&input, &[text]);
+    let doc = parse_document(&input).unwrap();
     let report = assemble_with_diagnostics(&[("keys", &doc)]);
     assert!(report.model.is_none());
     let [unresolved, invalid] = report.diagnostics.as_slice() else {
@@ -657,12 +586,12 @@ fn unresolved_value_keeps_map_key_validation(text: &str, key: &str) {
     assert_eq!(&input[invalid.primary.span.clone()], key);
 }
 
-#[test_case("map M { key: O, value: String }", &[]; "named map")]
-#[test_case("structure S { field: {O: String} }", &["{O: String}"]; "inline map")]
-#[test_case("structure S { field: {O: String} }\nstring _Syntheticmap_texample_hO_tsmithy_dapi_hString", &["{O: String}"]; "rejected map does not reserve an ID")]
-fn rejected_operation_key_suppresses_map_key_validation(body: &str, targets: &[&str]) {
+#[test_case("map M { key: O, value: String }"; "named map")]
+#[test_case("structure S { field: {O: String} }"; "inline map")]
+#[test_case("structure S { field: {O: String} }\nstring _Syntheticmap_texample_hO_tsmithy_dapi_hString"; "rejected map does not reserve an ID")]
+fn rejected_operation_key_suppresses_map_key_validation(body: &str) {
     let input = format!("// café\n$version: \"2.1\"\nnamespace example\noperation O {{}}\n{body}");
-    let doc = fixture(&input, targets);
+    let doc = parse_document(&input).unwrap();
     let files = [("input", &doc)];
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
@@ -685,8 +614,10 @@ fn rejected_operation_key_suppresses_map_key_validation(body: &str, targets: &[&
 #[test]
 fn unresolved_inline_key_cannot_target_a_generated_shape() {
     let map = "{_Syntheticlist_tsmithy_dapi_hString: String}";
-    let input = format!("namespace example\nstructure S {{ list: [String], map: {map} }}");
-    let doc = fixture(&input, &["[String]", map]);
+    let input = format!(
+        "$version: \"2.1\"\nnamespace example\nstructure S {{ list: [String], map: {map} }}"
+    );
+    let doc = parse_document(&input).unwrap();
     let report = assemble_with_diagnostics(&[("input", &doc)]);
     assert!(report.model.is_none());
     let [error] = report.diagnostics.as_slice() else {
@@ -698,21 +629,23 @@ fn unresolved_inline_key_cannot_target_a_generated_shape() {
     );
 }
 
-#[test_case("structure S { field: {[Missing]: String} }", "{[Missing]: String}", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "[Missing]", "list"; "inline map with failed list key")]
-#[test_case("map M { key: [Missing], value: String }", "[Missing]", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "[Missing]", "list"; "named map with failed list key")]
-#[test_case("map M { key: {String: [Missing]}, value: String }", "{String: [Missing]}", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "{String: [Missing]}", "map"; "named map with nested failed map key")]
-#[test_case("structure S { field: [{[required]: String}] }", "[{[required]: String}]", "required", &DiagnosticKind::TraitTarget("smithy.api#required".into()), "[required]", "list"; "nested map with forbidden leaf in key")]
-#[test_case("structure S { field: [[{[String]: String}]] }", "[[{[String]: String}]]", "[String]", &DiagnosticKind::InlineDepthExceeded, "[String]", "list"; "nested map with depth-limited key")]
+#[test_case("structure S { field: {[Missing]: String} }", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "[Missing]", "list"; "inline map with failed list key")]
+#[test_case("map M { key: [Missing], value: String }", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "[Missing]", "list"; "named map with failed list key")]
+#[test_case("map M { key: {String: [Missing]}, value: String }", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "{String: [Missing]}", "map"; "named map with nested failed map key")]
+#[test_case("structure S { field: [{[required]: String}] }", "required", &DiagnosticKind::TraitTarget("smithy.api#required".into()), "[required]", "list"; "nested map with forbidden leaf in key")]
+#[test_case("structure S { field: [{[String]: String}] }", "[String]", &DiagnosticKind::InlineDepthExceeded, "[String]", "list"; "nested map with depth-limited key")]
 fn failed_inline_keys_keep_their_collection_kind(
     body: &str,
-    target: &str,
     failed: &str,
     failure: &DiagnosticKind,
     key: &str,
     kind: &str,
 ) {
     let input = format!("// café\n$version: \"2.1\"\nnamespace example\n{body}");
-    let doc = fixture(&input, &[target]);
+    let mut doc = parse_document(&input).unwrap();
+    if *failure == DiagnosticKind::InlineDepthExceeded {
+        wrap_in_list(first_target(&mut doc));
+    }
     let files = [("input", &doc)];
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
@@ -736,17 +669,10 @@ fn failed_inline_keys_keep_their_collection_kind(
 #[test_case("map M { key: Integer, value: [Unit] }", "Integer", true; "member order with equal spans")]
 #[test_case("map M { key: [Unit], value: String }", "[Unit]", false; "owning member before its children")]
 fn aggregate_findings_follow_member_order(body: &str, key: &str, same_span: bool) {
-    let input = format!("// café\nnamespace example\n{body}");
-    let mut doc = fixture(
-        &input,
-        &[if body.starts_with("map") {
-            "[Unit]"
-        } else {
-            "{Integer: [Unit]}"
-        }],
-    );
+    let input = format!("// café\n$version: \"2.1\"\nnamespace example\n{body}");
+    let mut doc = parse_document(&input).unwrap();
     if same_span {
-        let StatementKind::Shape(shape) = &mut doc.statements[1].kind else {
+        let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
             panic!("expected a shape");
         };
         let ShapeKind::Map { members, .. } = &mut shape.kind else {
@@ -781,9 +707,8 @@ fn aggregate_findings_follow_member_order(body: &str, key: &str, same_span: bool
 
 #[test]
 fn duplicate_shape_keeps_inline_diagnostics_in_declaration_order() {
-    let input =
-        "namespace example\nmap M { key: Integer, value: String }\nstructure M { field: [Unit] }";
-    let doc = fixture(input, &["[Unit]"]);
+    let input = "$version: \"2.1\"\nnamespace example\nmap M { key: Integer, value: String }\nstructure M { field: [Unit] }";
+    let doc = parse_document(input).unwrap();
     let report = assemble_with_diagnostics(&[("input", &doc)]);
     assert!(report.model.is_none());
     let [duplicate, key, unit] = report.diagnostics.as_slice() else {
@@ -804,10 +729,29 @@ fn duplicate_shape_keeps_inline_diagnostics_in_declaration_order() {
     assert_eq!(&input[unit.primary.span.clone()], "Unit");
 }
 
-#[test_case(KEY, "{Integer: String}", "Integer", &DiagnosticKind::InvalidMapKey("smithy.api#Integer".into()); "java map key")]
-#[test_case(DEPTH, "[{String: [[String]]}]", "[String]", &DiagnosticKind::InlineDepthExceeded; "depth four AST")]
-fn invalid_fixture(input: &str, text: &str, marked: &str, expected: &DiagnosticKind) {
-    let doc = fixture(input, &[text]);
+fn wrap_in_list(target: &mut Target) {
+    *target = Target::List {
+        span: target.span().unwrap().clone(),
+        member: Box::new(target.clone()),
+    };
+}
+
+#[test_case(DEPTH; "explicit 2.1")]
+#[test_case(&DEPTH.replacen("2.1", "2", 1); "bare 2")]
+fn rejects_fourth_opener(input: &str) {
+    let error = parse_document(input).unwrap_err();
+    let start = input.find("[String]").unwrap();
+    assert_eq!(error.span, start..start + 1);
+    assert_eq!(error.message, "inline collection nesting exceeds 3 levels");
+}
+
+#[test_case(KEY, "Integer", &DiagnosticKind::InvalidMapKey("smithy.api#Integer".into()); "java map key")]
+#[test_case(&DEPTH.replace("[{String: [[String]]}]", "{String: [[String]]}"), "[String]", &DiagnosticKind::InlineDepthExceeded; "depth four AST")]
+fn invalid_fixture(input: &str, marked: &str, expected: &DiagnosticKind) {
+    let mut doc = parse_document(input).unwrap();
+    if *expected == DiagnosticKind::InlineDepthExceeded {
+        wrap_in_list(first_target(&mut doc));
+    }
     let report = assemble_with_diagnostics(&[("input", &doc)]);
     assert!(report.model.is_none());
     assert_eq!(report.diagnostics.len(), 1);
@@ -816,8 +760,26 @@ fn invalid_fixture(input: &str, text: &str, marked: &str, expected: &DiagnosticK
     assert_eq!(&input[error.primary.span.clone()], marked);
 }
 
+#[test]
+fn rejects_nested_elision_in_source_and_edited_ast() {
+    let input = "$version: \"2.1\"\nnamespace example\nlist Loop { member: [$id] }";
+    let error = parse_document(input).unwrap_err();
+    assert_eq!(error.message, "expected member target");
+    assert_eq!(&input[error.span], "$");
+
+    let mut doc = parse_document(&input.replace("$id", "String")).unwrap();
+    let Target::List { member, span } = first_target(&mut doc) else {
+        panic!("expected a list");
+    };
+    let start = input.find("$id").unwrap();
+    span.end = start + 4;
+    **member = Target::Elided(start..start + 3);
+    let error = assemble(&[("test", &doc)]).unwrap_err();
+    assert!(error.message.contains("cannot elide"), "{error:?}");
+    assert_eq!(&input[error.span], "$id");
+}
+
 #[test_case("[Missing]", "Missing", "unknown target"; "unknown leaf")]
-#[test_case("[$id]", "$id", "cannot elide"; "elision requires a named member")]
 #[test_case("[required]", "required", "trait definition"; "trait leaf")]
 #[test_case("[Unit]", "Unit", "only union"; "unit leaf")]
 #[test_case("{[Name]: Name}", "[Name]", "map key"; "collection key")]
@@ -826,7 +788,7 @@ fn validates_generated_members(text: &str, marked: &str, reason: &str) {
     let input = format!(
         "$version: \"2.1\"\nnamespace example\nstring Name\nlist Loop {{ member: {text} }}"
     );
-    let doc = fixture(&input, &[text]);
+    let doc = parse_document(&input).unwrap();
     let error = assemble(&[("test", &doc)]).unwrap_err();
     assert!(error.message.contains(reason), "{error:?}");
     assert_eq!(&input[error.span], marked);
@@ -838,7 +800,7 @@ fn compares_inherited_inline_targets(other: &str, valid: bool) {
     let source = format!(
         "$version: \"2.1\"\nnamespace example\n@mixin structure A {{items: [String]}}\n@mixin structure B {{items: {other}}}\noperation Read {{output := with [A B] {{$items}}}}"
     );
-    let doc = fixture(&source, &["[String]", other]);
+    let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
     assert_eq!(report.model.is_some(), valid, "{report:?}");
     if let Some(model) = report.model {
@@ -861,7 +823,7 @@ fn compares_inherited_inline_targets(other: &str, valid: bool) {
 #[test_case(""; "shape")]
 #[test_case("$member"; "member")]
 fn synthetic_targets_are_outside_apply_scope(suffix: &str) {
-    let doc = fixture(TYPES, &["[Name]"]);
+    let doc = parse_document(TYPES).unwrap();
     let model = assemble(&[("types", &doc)]).unwrap();
     let id = &model.shapes["example.types#Directory"].members()[0].target;
     let target = format!("{id}{suffix}");
@@ -879,7 +841,7 @@ fn synthetic_targets_are_outside_apply_scope(suffix: &str) {
 #[test_case("example.types", "_syntheticlist_texample_dtypes_hname", false; "case-only shape name")]
 #[test_case("Example.Types", "_Syntheticlist_texample_dtypes_hName", true; "case-only namespace with reversed files")]
 fn declaration_collision_reports_both_origins(namespace: &str, name: &str, reverse: bool) {
-    let doc = fixture(TYPES, &["[Name]"]);
+    let doc = parse_document(TYPES).unwrap();
     let input = format!("namespace {namespace}\nstring {name}");
     let collision = parse_document(&input).unwrap();
     let mut files = [("types", &doc), ("collision", &collision)];
@@ -905,7 +867,7 @@ fn declaration_collision_reports_both_origins(namespace: &str, name: &str, rever
 #[test_case("example.types", "_SyntheticUser"; "prefix alone is legal")]
 #[test_case("example.other", "_Syntheticlist_texample_dtypes_hName"; "distinct namespace")]
 fn unrelated_declarations_do_not_block_synthetic_ids(namespace: &str, name: &str) {
-    let doc = fixture(TYPES, &["[Name]"]);
+    let doc = parse_document(TYPES).unwrap();
     let other = parse_document(&format!("namespace {namespace}\nstring {name}")).unwrap();
     let model = assemble(&[("types", &doc), ("other", &other)]).unwrap();
     let target = &model.shapes["example.types#Directory"].members()[0].target;
@@ -918,10 +880,10 @@ fn unrelated_declarations_do_not_block_synthetic_ids(namespace: &str, name: &str
 
 #[test]
 fn generated_case_collision_reports_both_inline_origins() {
-    let first = "namespace example\nstructure A { field: [String] }";
-    let second = "namespace Example\nstructure B { field: [smithy.api#String] }";
-    let a = fixture(first, &["[String]"]);
-    let b = fixture(second, &["[smithy.api#String]"]);
+    let first = "$version: \"2.1\"\nnamespace example\nstructure A { field: [String] }";
+    let second = "$version: \"2.1\"\nnamespace Example\nstructure B { field: [smithy.api#String] }";
+    let a = parse_document(first).unwrap();
+    let b = parse_document(second).unwrap();
     let report = assemble_with_diagnostics(&[("first", &a), ("second", &b)]);
     assert!(report.model.is_none());
     let [error] = report.diagnostics.as_slice() else {
@@ -941,8 +903,9 @@ fn generated_case_collision_reports_both_inline_origins() {
 #[test]
 fn rejected_inline_map_keeps_parent_and_own_key_diagnostics() {
     let text = "{Integer: String}";
-    let input = format!("namespace example\nmap M {{ key: {text}, value: String }}");
-    let doc = fixture(&input, &[text]);
+    let input =
+        format!("$version: \"2.1\"\nnamespace example\nmap M {{ key: {text}, value: String }}");
+    let doc = parse_document(&input).unwrap();
     let collision = parse_document(
         "namespace example\nstring _syntheticmap_tsmithy_dapi_hinteger_tsmithy_dapi_hstring",
     )
@@ -967,8 +930,8 @@ fn rejected_inline_map_keeps_parent_and_own_key_diagnostics() {
 
 #[test]
 fn inline_leaf_references_remain_case_sensitive() {
-    let input = "namespace example\nstring Name\nstructure S { field: [name] }";
-    let doc = fixture(input, &["[name]"]);
+    let input = "$version: \"2.1\"\nnamespace example\nstring Name\nstructure S { field: [name] }";
+    let doc = parse_document(input).unwrap();
     let report = assemble_with_diagnostics(&[("input", &doc)]);
     assert!(report.model.is_none());
     let [error] = report.diagnostics.as_slice() else {

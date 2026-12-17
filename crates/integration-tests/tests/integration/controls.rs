@@ -152,13 +152,14 @@ fn rejects_late_control(before: &str) {
     assert_eq!(&source[error.span], "$");
 }
 
-#[test_case("$version: \"2.0\"\n", Some("2.0"); "explicit")]
-#[test_case("$version: \"2\"\n", Some("2"); "latest supported minor")]
-#[test_case("", None; "omitted")]
-fn selects_version_per_file(header: &str, declared: Option<&str>) {
+#[test_case("$version: \"2.0\"\n", Some("2.0"), Version::V2_0; "explicit 2.0")]
+#[test_case("$version: \"2.1\"\n", Some("2.1"), Version::V2_1; "explicit 2.1")]
+#[test_case("$version: \"2\"\n", Some("2"), Version::V2_1; "latest supported minor")]
+#[test_case("", None, Version::V2_0; "omitted")]
+fn selects_version_per_file(header: &str, declared: Option<&str>, effective: Version) {
     let source = format!("{header}$operationOutputSuffix: \"\"\"\nResult\"\"\"");
     let doc = parse_document(&source).unwrap();
-    assert_eq!(doc.effective_version, Version::V2_0);
+    assert_eq!(doc.effective_version, effective);
     assert_eq!(
         doc.statements.iter().find_map(|s| match &s.kind {
             StatementKind::Version(text) => Some(text.value.as_str()),
@@ -168,8 +169,14 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
     );
     assert_eq!(doc.operation_input_suffix(), "Input");
     assert_eq!(doc.operation_output_suffix(), "Result");
-    let error = parse_document(&format!("{source}\nmetadata a = #hex \"01\"")).unwrap_err();
-    assert_eq!(error.message, "tagged string literals require Smithy 2.1");
+    let tagged = parse_document(&format!("{source}\nmetadata a = #hex \"01\""));
+    match effective {
+        Version::V2_0 => assert_eq!(
+            tagged.unwrap_err().message,
+            "tagged string literals require Smithy 2.1"
+        ),
+        Version::V2_1 => assert_eq!(tagged.unwrap().effective_version, effective),
+    }
 }
 
 #[test_case("#", "expected node value"; "bare hash")]
@@ -191,7 +198,7 @@ fn distinguishes_tagged_string_prefixes(value: &str, message: &str) {
     assert_eq!(error.span, prefix.len()..prefix.len() + 1);
 }
 
-#[test_case("2.1"; "gated minor")]
+#[test_case("2.2"; "unsupported minor")]
 #[test_case("3"; "unsupported major")]
 fn rejects_unsupported_versions_after_other_controls(version: &str) {
     let source = format!("$future: true\n$version: \"{version}\"");

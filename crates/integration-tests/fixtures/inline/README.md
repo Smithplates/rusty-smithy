@@ -45,7 +45,7 @@ map default and contextual rename. Removing the `rename` line produces
 collision naming both IDs.
 
 Java reports `Model` at `depth.smithy:3:38` (fourth opener) and `Target`
-at `key.smithy:3:27` (map opener). Rust's preview parser rejects the fourth
+at `key.smithy:3:27` (map opener). Rust's parser rejects the fourth
 opener; assembly locates invalid keys at the key target itself.
 Named and inline maps report only the resolution error for an operation
 used as a key, following `5b79eca`. A bad key with a known collection or
@@ -63,7 +63,6 @@ the recommendation and errors on actual collisions, with both source ranges.
 Generated shapes and members are outside Rust's `apply` lookup, so attempts
 fail with `UnknownApplyTarget`.
 
-Public parsing still rejects explicit 2.1 and treats bare 2 as 2.0. Parser
-unit tests use the private preview. Integration tests mask the 2.1 syntax
-at equal byte length and supply the corresponding unresolved targets through
-the public AST, as for member indexes.
+Integration tests parse inline collections under explicit 2.1 and bare 2,
+and reject them under 2.0 or an omitted version. Edited ASTs exercise
+assembly diagnostics for excessive depth, nested elision and member IDs.

@@ -14,7 +14,7 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
     let root: InputObject<'_> = parse(json)?;
     root.check_fields(&["smithy", "metadata", "shapes"])?;
     let version: String = root.require("smithy")?;
-    if !matches!(version.as_str(), "2" | VERSION) {
+    if !matches!(version.as_str(), "2" | VERSION | "2.1") {
         return Err(format!("unsupported Smithy version {version:?}"));
     }
 

@@ -1,11 +1,8 @@
-//! Member index assembly before the public 2.1 version gate opens.
+//! Smithy 2.1 member index assembly.
 
 use std::fmt::Write as _;
 
-use rusty_smithy_ast::{
-    Document, NodeKind, OperationIo, OperationPropertyKind as Property, ShapeKind, SpannedText,
-    StatementKind,
-};
+use rusty_smithy_ast::{Document, NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
 };
@@ -269,47 +266,12 @@ fn unresolved_resource_field_does_not_require_index(target: &str, expected: &Dia
     assert_eq!(assemble(&files).unwrap_err(), error.clone().into());
 }
 
-#[test_case("2.0"; "explicit 2.0")]
-#[test_case("2"; "bare 2")]
-fn rejects_public_shorthand(version: &str) {
-    let source = SHORT.replace("2.1", version);
-    let error = parse_document(&source).unwrap_err();
+#[test_case(&SHORT.replacen("2.1", "2.0", 1); "explicit 2.0")]
+#[test_case(SHORT.split_once('\n').unwrap().1; "omitted")]
+fn rejects_shorthand_in_2_0(source: &str) {
+    let error = parse_document(source).unwrap_err();
     assert_eq!(error.message, "member indexes require Smithy 2.1");
     assert_eq!(&source[error.span], "1");
-}
-
-// Supply the preview parser's AST at the public interpreter boundary. Keep
-// every byte offset identical by masking the index with spaces.
-fn indexed(source: &str, digits: &str) -> Document {
-    let marker = format!("{digits}. ");
-    let start = source.find(&marker).unwrap();
-    let masked = source
-        .replace("2.1\"", "2.0\"")
-        .replacen(&marker, &" ".repeat(marker.len()), 1);
-    let mut document = parse_document(&masked).unwrap();
-    let StatementKind::Shape(shape) = &mut document.statements.last_mut().unwrap().kind else {
-        panic!("expected shape")
-    };
-    let kind = match &mut shape.kind {
-        ShapeKind::Operation { properties, .. } => match &mut properties[0].kind {
-            Property::Input(OperationIo::Inline(shape))
-            | Property::Output(OperationIo::Inline(shape)) => &mut shape.kind,
-            _ => panic!("expected inline structure"),
-        },
-        kind => kind,
-    };
-    let (ShapeKind::Structure { members, .. }
-    | ShapeKind::List { members, .. }
-    | ShapeKind::Map { members, .. }
-    | ShapeKind::Union { members, .. }) = kind
-    else {
-        panic!("expected aggregate")
-    };
-    members[0].index = Some(SpannedText {
-        value: digits.into(),
-        span: start..start + digits.len(),
-    });
-    document
 }
 
 #[test_case("input", "ReadInput"; "generated request")]
@@ -318,7 +280,7 @@ fn lowers_inline_index(role: &str, name: &str) {
     let source = format!(
         "$version: \"2.1\"\nnamespace example\noperation Read {{ {role} := {{ 1. code: String }} }}"
     );
-    let doc = indexed(&source, "1");
+    let doc = parse_document(&source).unwrap();
     let idx = parse_document(IDX).unwrap();
     let model = assemble(&[("idx", &idx), ("api", &doc)]).unwrap();
     assert_eq!(
@@ -332,11 +294,12 @@ fn lowers_inline_index(role: &str, name: &str) {
     );
 }
 
-#[test]
-fn matches_java_and_explicit_trait() {
+#[test_case(SHORT; "explicit 2.1")]
+#[test_case(&SHORT.replacen("2.1", "2", 1); "bare 2")]
+fn matches_java_and_explicit_trait(source: &str) {
     let idx = parse_document(IDX).unwrap();
     let explicit = parse_document(EXPLICIT).unwrap();
-    let short = indexed(SHORT, "1");
+    let short = parse_document(source).unwrap();
     let model = assemble(&[("idx", &idx), ("short", &short)]).unwrap();
     assert_eq!(
         model,
@@ -354,10 +317,9 @@ fn matches_java_and_explicit_trait() {
 fn indexed_elisions_match_explicit_targets_and_java(binding: &str) {
     let protocol = parse_document(PROTOCOL).unwrap();
     let source = ELIDED.replace("for Item with [Keys]", binding);
-    let shorthand = indexed(&source, "1");
+    let shorthand = parse_document(&source).unwrap();
     let explicit = parse_document(
         &source
-            .replace("\"2.1\"", "\"2.0\"")
             .replace("1. $id", "@idx(1) id: String")
             .replace("$title", "title: String"),
     )
@@ -392,7 +354,7 @@ fn indexed_elisions_match_explicit_targets_and_java(binding: &str) {
 #[test_case("65536", &DiagnosticKind::IndexRange("example#ReadInput$id".into()); "out of range on consumed mixin member")]
 fn invalid_elided_shorthand_points_to_digits(digits: &str, expected: &DiagnosticKind) {
     let source = ELIDED.replace("1. $id", &format!("{digits}. $id"));
-    let doc = indexed(&source, digits);
+    let doc = parse_document(&source).unwrap();
     let protocol = parse_document(PROTOCOL).unwrap();
     let report = assemble_with_diagnostics(&[("protocol", &protocol), ("api", &doc)]);
     let [error] = report.diagnostics.as_slice() else {
@@ -427,9 +389,10 @@ fn missing_index_marks_elision(body: &str, file: &str) {
 #[test_case("@idx(1)"; "equal imported application")]
 fn coalesces_matching_indexes(annotation: &str) {
     let source = EXPLICIT
+        .replacen("2.0", "2.1", 1)
         .replace("@required", annotation)
         .replace("@idx(1)\n    name", "1. name");
-    let doc = indexed(&source, "1");
+    let doc = parse_document(&source).unwrap();
     let idx = parse_document(IDX).unwrap();
     let model = assemble(&[("idx", &idx), ("doc", &doc)]).unwrap();
     assert_eq!(
@@ -1069,12 +1032,34 @@ fn failed_inherited_index_preserves_sibling_errors(value: &str, consumer_first: 
 
 #[test_case("2147483648"; "first out of range")]
 #[test_case("99999999999999999999999999999"; "unbounded digits")]
-#[test_case("+1"; "leading plus")]
-#[test_case("01"; "leading zero")]
 fn invalid_index_is_located_before_protocol_validation(digits: &str) {
     let source = SHORT.replace("1. name", &format!("{digits}. name"));
-    let doc = indexed(&source, digits);
-    let files = [("doc", &doc)];
+    let doc = parse_document(&source).unwrap();
+    assert_invalid_index(&source, &doc, digits);
+}
+
+#[test_case("+1", "+"; "leading plus")]
+#[test_case("01", "01"; "leading zero")]
+fn rejects_invalid_index_spelling_in_source_and_edited_ast(digits: &str, token: &str) {
+    let source = SHORT.replace("1. name", &format!("{digits}. name"));
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(&source[error.span], token);
+
+    let mut doc = parse_document(SHORT).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected shape");
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure");
+    };
+    let index = members[0].index.as_mut().unwrap();
+    digits.clone_into(&mut index.value);
+    index.span.end = index.span.start + digits.len();
+    assert_invalid_index(&source, &doc, digits);
+}
+
+fn assert_invalid_index(source: &str, doc: &Document, digits: &str) {
+    let files = [("doc", doc)];
     let fail_fast = assemble(&files).unwrap_err();
     assert_eq!(
         fail_fast.message,
@@ -1095,7 +1080,7 @@ fn invalid_index_is_located_before_protocol_validation(digits: &str) {
 #[test_case("65536"; "first index outside wire range")]
 fn checks_shorthand_wire_range_after_lowering(digits: &str) {
     let source = SHORT.replace("1. name", &format!("{digits}. name"));
-    let doc = indexed(&source, digits);
+    let doc = parse_document(&source).unwrap();
     let idx = parse_document(IDX).unwrap();
     let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
     let [error] = report.diagnostics.as_slice() else {
@@ -1125,8 +1110,7 @@ fn checks_shorthand_wire_range_after_lowering(digits: &str) {
     DiagnosticKind::MissingIndex("example#Missing$id".into())
 ]; "duplicate gap and missing on elisions")]
 fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) {
-    let explicit = explicit_protocol_indexes(source);
-    let doc = parse_document(&explicit).unwrap();
+    let doc = parse_document(source).unwrap();
     let idx = parse_document(PROTOCOL).unwrap();
     let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
     assert_eq!(
@@ -1149,15 +1133,6 @@ fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) 
             .collect::<Vec<_>>(),
         expected
     );
-}
-
-fn explicit_protocol_indexes(source: &str) -> String {
-    // The public parser still gates 2.1. Use equivalent explicit applications.
-    source
-        .replace("\"2.1\"", "\"2.0\"")
-        .replace("1. ", "@smithy.protocols#idx(1) ")
-        .replace("2. ", "@smithy.protocols#idx(2) ")
-        .replace("5. ", "@smithy.protocols#idx(5) ")
 }
 
 #[test_case("resources: [A]", r#", "resources": [{"target": "example#A"}]"#, &[DiagnosticKind::ResourceCycle("example#A".into()), DiagnosticKind::MissingIndex("example#Request$x".into())]; "cycle precedes missing index without a duplicate binding cascade")]
@@ -1213,8 +1188,7 @@ fn checks_containment_before_index_continuity(
 #[test_case("eventPayload", "Update$body", "Update$body"; "numeric event payload")]
 #[test_case("streaming", "SubscribeInput$data", "Data"; "numeric streaming blob")]
 fn numeric_annotations_do_not_exempt_indexes(trait_name: &str, member: &str, trait_target: &str) {
-    let source =
-        explicit_protocol_indexes(include_str!("../../fixtures/protocol-index/events.smithy"));
+    let source = include_str!("../../fixtures/protocol-index/events.smithy");
     let protocol = parse_document(PROTOCOL).unwrap();
     let annotation = format!("@{trait_name}");
     let invalid = source.replacen(&annotation, &format!("{annotation}(42)"), 1);
@@ -1238,7 +1212,7 @@ fn numeric_annotations_do_not_exempt_indexes(trait_name: &str, member: &str, tra
         format!("{annotation}(42)")
     );
 
-    let doc = parse_document(&source).unwrap();
+    let doc = parse_document(source).unwrap();
     let model = assemble(&[("protocol", &protocol), ("events", &doc)]).unwrap();
     let json = to_json_ast(&model).unwrap();
     let key = format!("\"smithy.api#{trait_name}\":");
@@ -1412,7 +1386,7 @@ fn locates_overlapping_index_traits_independently() {
 
 #[test]
 fn shorthand_requires_external_protocol_definition() {
-    let doc = indexed(SHORT, "1");
+    let doc = parse_document(SHORT).unwrap();
     let report = assemble_with_diagnostics(&[("short", &doc)]);
     assert!(report.model.is_none());
     assert!(report.diagnostics.iter().any(|d| d.kind
@@ -2618,7 +2592,7 @@ fn assert_trait_error_before_index_overflow_and_unknown_target(
     let source = format!(
         "$version: \"2.1\"\nnamespace example\n{shape} {{ {annotations} {digits}. {members} }}{suffix}"
     );
-    let doc = indexed(&source, digits);
+    let doc = parse_document(&source).unwrap();
     let files = [("doc", &doc)];
 
     let error = assemble(&files).unwrap_err();
@@ -2640,8 +2614,10 @@ fn assert_trait_error_before_index_overflow_and_unknown_target(
 
 #[test]
 fn conflicting_explicit_index_has_both_spans() {
-    let source = EXPLICIT.replace("name:", "2. name:");
-    let doc = indexed(&source, "2");
+    let source = EXPLICIT
+        .replacen("2.0", "2.1", 1)
+        .replace("name:", "2. name:");
+    let doc = parse_document(&source).unwrap();
     let idx = parse_document(IDX).unwrap();
     let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
     let [error] = report.diagnostics.as_slice() else {
