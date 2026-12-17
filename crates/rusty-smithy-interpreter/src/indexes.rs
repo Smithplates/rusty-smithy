@@ -51,11 +51,9 @@ impl Model {
                 let declaration = &declarations[root];
                 let shape = declaration.shape;
                 let inherited = declaration.inherited.get(name).copied();
+                // The effective origin already accounts for failed overrides.
                 let member = inherited
-                    .filter(|_| {
-                        matches!(kind, Kind::MissingIndex(_))
-                            && declaration.failed_elisions.contains_key(name)
-                    })
+                    .filter(|_| matches!(kind, Kind::MissingIndex(_)))
                     .or_else(|| {
                         shape
                             .kind

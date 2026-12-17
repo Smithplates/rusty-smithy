@@ -608,7 +608,10 @@ fn diagnostics_follow_effective_member_origin(
 #[test_case("id: String", "$id @idx(1) other: String", false, ("doc", "$id"), &DiagnosticKind::MissingIndex("example#S$id".into()); "successful resource elision keeps local span")]
 #[test_case("other: String", "$id @idx(1) other: String", false, ("doc", "$id"), &DiagnosticKind::MissingIndex("example#S$id".into()); "successful mixin elision keeps local span")]
 #[test_case("id: Missing", "@idx(2) $id", true, ("doc", "@idx(2)"), &DiagnosticKind::IndexGap("example#S$id".into(), 1, 1); "failed resource elision keeps explicit index span")]
-fn direct_elision_index_diagnostic_location(
+#[test_case("other: String", "id: Missing @idx(1) other: String", true, ("mixin", "id"), &DiagnosticKind::MissingIndex("example#S$id".into()); "failed explicit override uses defining span")]
+#[test_case("other: String", "@idx(1) other: String id: String", false, ("doc", "id"), &DiagnosticKind::MissingIndex("example#S$id".into()); "successful explicit override keeps local span")]
+#[test_case("other: String", "@idx(2) id: Missing", true, ("doc", "@idx(2)"), &DiagnosticKind::IndexGap("example#S$id".into(), 1, 1); "failed explicit override keeps explicit index span")]
+fn direct_override_index_diagnostic_location(
     field: &str,
     members: &str,
     missing_target: bool,
@@ -617,17 +620,17 @@ fn direct_elision_index_diagnostic_location(
 ) {
     let source = format!(
         "namespace example\nuse smithy.protocols#idx\nresource R {{ identifiers: {{ {field} }} }}\n\
-         structure S for R with [Good] {{ {members} }}"
+         structure S for R with [data#Good] {{ {members} }}"
     );
-    let mixin = "namespace example\n@mixin structure Good { id: String }";
+    let mixin = "namespace data\n@mixin structure Good { id: String }";
     let doc = parse_document(&source).unwrap();
     let good = parse_document(mixin).unwrap();
     let idx = parse_document(IDX).unwrap();
     let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc), ("mixin", &good)]);
     assert!(report.model.is_none());
-    let (index, resource) = report.diagnostics.split_last().unwrap();
+    let (index, targets) = report.diagnostics.split_last().unwrap();
     if missing_target {
-        let [error] = resource else {
+        let [error] = targets else {
             panic!("{report:?}");
         };
         assert_eq!(
@@ -637,12 +640,12 @@ fn direct_elision_index_diagnostic_location(
         assert_eq!(error.primary.source, "doc");
         assert_eq!(&source[error.primary.span.clone()], "Missing");
     } else {
-        assert!(resource.is_empty(), "{report:?}");
+        assert!(targets.is_empty(), "{report:?}");
     }
     assert_eq!(&index.kind, kind);
     assert_eq!(index.primary.source, file);
     let input = if file == "doc" { &source } else { mixin };
-    let start = input.find(token).unwrap();
+    let start = input.rfind(token).unwrap();
     assert_eq!(index.primary.span, start..start + token.len());
 }
 
