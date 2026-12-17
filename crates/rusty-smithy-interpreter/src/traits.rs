@@ -164,26 +164,34 @@ impl Applications {
             if is_user_trait_reference && !trait_definitions.contains(&id) {
                 continue;
             }
-            // Numeric trait equality can discard the original spelling.
-            if id == ENUM_VALUE
-                && let Some((root, _)) = target.split_once('$')
-                && let Some((_, shape)) = declarations.get(root)
-                && matches!(
-                    shape.kind,
-                    ShapeKind::Enum {
+            if id == ENUM_VALUE {
+                let member_shape = target
+                    .split_once('$')
+                    .and_then(|(root, _)| declarations.get(root))
+                    .map(|(_, shape)| &shape.kind);
+                let result = match member_shape {
+                    // Numeric trait equality can discard the original spelling.
+                    Some(ShapeKind::Enum {
                         kind: EnumKind::Integer,
                         ..
+                    }) => enums::integer_value(&target, Some(&value)).map(|_| ()),
+                    Some(ShapeKind::Enum {
+                        kind: EnumKind::String,
+                        ..
+                    }) => Ok(()),
+                    _ => Err(Kind::InvalidEnumValueTarget(target.clone())),
+                };
+                if let Err(kind) = result {
+                    if matches!(kind, Kind::InvalidEnumValue(..)) {
+                        let _ = self.failed_enum_values.insert(target);
                     }
-                )
-                && let Err(kind) = enums::integer_value(&target, Some(&value))
-            {
-                diagnostics.push(Diagnostic {
-                    kind,
-                    primary: location,
-                    related: None,
-                });
-                let _ = self.failed_enum_values.insert(target);
-                continue;
+                    diagnostics.push(Diagnostic {
+                        kind,
+                        primary: location,
+                        related: None,
+                    });
+                    continue;
+                }
             }
             match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {

@@ -7,7 +7,7 @@ mod json;
 use std::collections::HashSet;
 
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedShape, prelude,
+    DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedShape, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -71,7 +71,8 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
         }
     }
     for (target, traits) in &model.traits {
-        let exists = match target.split_once('$') {
+        let member = target.split_once('$');
+        let exists = match member {
             Some(member) => member_ids.contains(&member),
             None => model.shapes.contains_key(target),
         };
@@ -80,6 +81,13 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
         }
         if traits.is_empty() && !allow_empty_traits {
             return Err(format!("empty trait set for {target}"));
+        }
+        if traits.contains_key(ENUM_VALUE)
+            && !member.is_some_and(|(root, _)| {
+                matches!(model.shapes.get(root), Some(ResolvedShape::Enum(..)))
+            })
+        {
+            return Err(DiagnosticKind::InvalidEnumValueTarget(target.clone()).to_string());
         }
         for (id, value) in traits {
             if !model.is_trait(id) {

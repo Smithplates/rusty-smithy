@@ -628,3 +628,54 @@ fn applies_json_enum_value_before_inference() {
         MetadataValue::String("B".into())
     );
 }
+
+#[test_case("@enumValue(\"x\") enum E { A }", "ns#E"; "enum root")]
+#[test_case("@enumValue(\"x\") string S", "ns#S"; "simple root")]
+#[test_case("structure S { @enumValue(\"x\") a: String }", "ns#S$a"; "structure member")]
+#[test_case("union U { a: Unit }\napply U$a @enumValue(\"x\")", "ns#U$a"; "applied unit union member")]
+fn rejects_enum_value_outside_enum_members(body: &str, target: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("placement.smithy", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind.to_string(),
+        format!("{ENUM_VALUE} cannot apply to {target}")
+    );
+    assert_eq!(error.primary.source, "placement.smithy");
+    assert_eq!(&source[error.primary.span.clone()], "@enumValue(\"x\")");
+}
+
+#[test]
+fn rejects_misplaced_enum_value_through_json_apply() {
+    let json = r#"{"smithy":"2.0","shapes":{
+        "ns#U":{"type":"union","members":{"a":{"target":"smithy.api#Unit"}}},
+        "ns#U$a":{"type":"apply","traits":{"smithy.api#enumValue":"x"}}
+    }}"#;
+    let expected = format!("{ENUM_VALUE} cannot apply to ns#U$a");
+    assert_eq!(from_json_ast(json).unwrap_err(), expected);
+}
+
+#[test_case(true; "JSON writer")]
+#[test_case(false; "IDL writer")]
+fn writers_reject_misplaced_enum_value(json: bool) {
+    let source = format!("{HEADER}union U {{ a: Unit }}");
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("placement.smithy", &doc)]).unwrap();
+    drop(
+        model
+            .traits
+            .entry("ns#U$a".into())
+            .or_default()
+            .insert(ENUM_VALUE.into(), MetadataValue::String("x".into())),
+    );
+    let error = if json {
+        to_json_ast(&model).unwrap_err()
+    } else {
+        to_idl(&model).unwrap_err()
+    };
+    assert_eq!(error, format!("{ENUM_VALUE} cannot apply to ns#U$a"));
+}
