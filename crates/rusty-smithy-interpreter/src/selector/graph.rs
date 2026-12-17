@@ -1,8 +1,51 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{EntityRef, Model, ResolvedShape, Traits, prelude};
+use crate::{
+    ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits, prelude,
+    shape_id::ShapeId,
+};
 
 use super::is_kind;
+
+pub(super) const SYNTHETIC_ENUM: &str = "smithy.synthetic#enum";
+
+fn enum_definition(member: &Vertex<'_>) -> Option<Value> {
+    let VertexId::Known(id) = &member.id else {
+        return None;
+    };
+    let traits = member.traits.as_deref()?;
+    let Value::String(value) = traits.get(ENUM_VALUE)? else {
+        return None;
+    };
+    let mut fields = Traits::from([
+        (
+            "name".into(),
+            Value::String(ShapeId::split(id).member?.into()),
+        ),
+        ("value".into(), Value::String(value.clone())),
+    ]);
+    if let Some(doc) = traits.get("smithy.api#documentation") {
+        drop(fields.insert("documentation".into(), doc.clone()));
+    }
+    if traits.contains_key("smithy.api#deprecated") {
+        drop(fields.insert("deprecated".into(), Value::Boolean(true)));
+    }
+    let mut tags = match traits.get("smithy.api#tags") {
+        Some(Value::Array(tags)) => tags.clone(),
+        _ => Vec::new(),
+    };
+    if traits.contains_key("smithy.api#internal") {
+        let tag = Value::String("internal".into());
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    if !tags.is_empty() {
+        drop(fields.insert("tags".into(), Value::Array(tags)));
+    }
+    Some(Value::Object(fields))
+}
 
 fn has_member_targets(kind: &str) -> bool {
     !matches!(kind, "enum" | "intEnum")
@@ -54,7 +97,7 @@ pub(super) enum VertexId {
 pub(super) struct Vertex<'a> {
     pub id: VertexId,
     pub kind: &'static str,
-    pub traits: Option<&'a Traits>,
+    pub traits: Option<Cow<'a, Traits>>,
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
@@ -63,17 +106,20 @@ pub(super) struct Vertex<'a> {
 }
 
 impl Vertex<'_> {
+    pub(super) fn edges(&self, reverse: bool) -> &[(&'static str, usize)] {
+        if reverse {
+            &self.reverse
+        } else {
+            &self.forward
+        }
+    }
+
     pub(super) fn neighbors<'a>(
         &'a self,
         reverse: bool,
         labels: &'a [&str],
     ) -> impl Iterator<Item = usize> + 'a {
-        let edges = if reverse {
-            &self.reverse
-        } else {
-            &self.forward
-        };
-        edges
+        self.edges(reverse)
             .iter()
             .filter(move |(label, _)| is_selected_label(label, labels))
             .map(|&(_, index)| index)
@@ -120,9 +166,23 @@ impl<'a> Graph<'a> {
             graph.connect(id, shape);
         }
         for index in 0..graph.nodes.len() {
-            let traits = graph.nodes[index].traits;
-            for id in traits.into_iter().flat_map(Traits::keys) {
+            let Some(Cow::Borrowed(traits)) = graph.nodes[index].traits else {
+                continue;
+            };
+            for id in traits.keys() {
                 let _ = graph.edge(index, "trait", id);
+            }
+            // Java exposes the synthetic key only for string enums whose
+            // effective members all have string values. It has no model edge.
+            if graph.nodes[index].kind == "enum"
+                && let Some(items) = graph.nodes[index]
+                    .neighbors(false, &["member"])
+                    .map(|i| enum_definition(&graph.nodes[i]))
+                    .collect::<Option<Vec<_>>>()
+            {
+                let mut view = traits.clone();
+                drop(view.insert(SYNTHETIC_ENUM.into(), Value::Array(items)));
+                graph.nodes[index].traits = Some(Cow::Owned(view));
             }
         }
         graph.link_declared(missing_members);
@@ -142,7 +202,7 @@ impl<'a> Graph<'a> {
         self.nodes.push(Vertex {
             id,
             kind,
-            traits,
+            traits: traits.map(Cow::Borrowed),
             required_trait: None,
             version: None,
             unresolved_member: false,

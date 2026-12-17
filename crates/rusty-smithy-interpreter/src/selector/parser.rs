@@ -109,6 +109,7 @@ impl<'a> Parser<'a> {
         (!steps.is_empty()).then(|| Selector {
             steps,
             continuations: super::Cache::default(),
+            choices: std::cell::RefCell::default(),
         })
     }
 
@@ -323,11 +324,10 @@ impl<'a> Parser<'a> {
 fn validate_root(path: &[Segment<'_>]) -> Option<()> {
     // On a scalar, (first) and every subsequent lookup yield absence.
     let scalar = |tail: &[Segment<'_>]| {
-        matches!(
-            tail,
-            [] | [Segment::Length] | [Segment::First, ..] | [Segment::Length, Segment::First, ..]
-        )
-        .then_some(())
+        tail.iter()
+            .find(|s| !matches!(s, Segment::Length))
+            .is_none_or(|s| matches!(s, Segment::First))
+            .then_some(())
     };
     match path {
         [Key("trait"), Segment::First, ..] => None,

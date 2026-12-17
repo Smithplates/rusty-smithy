@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::lexical::is_valid_number;
 
-use super::graph::{Vertex, VertexId};
+use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
 use Segment::Key;
 
@@ -49,6 +49,11 @@ enum Part<'a> {
 }
 
 fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
+    if matches!(name, "enum" | "smithy.api#enum")
+        && let Some(value) = map.get(SYNTHETIC_ENUM)
+    {
+        return Some(value);
+    }
     if name.contains('#') {
         map.get(name)
     } else {
@@ -68,14 +73,14 @@ impl Part<'_> {
             }
             (Self::Shape(vertex, value), Key("trait")) => out.push(match vertex.required_trait {
                 Some(id) => Self::RequiredTrait(id, value?),
-                None => Self::Traits(vertex.traits?),
+                None => Self::Traits(vertex.traits.as_deref()?),
             }),
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
             (Self::Service(vertex), Key("version")) => out.extend(vertex.version.map(Self::Text)),
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
-                out.push(Self::Length(id.chars().count()));
+                out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
             (
@@ -103,7 +108,7 @@ impl Part<'_> {
                 Self::Id(owner).descend(segment, out)?;
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
-                out.push(Self::Length(value.chars().count()));
+                out.push(Self::Length(value.encode_utf16().count()));
             }
             (Self::Id(id), Key(property)) => {
                 if let Some((namespace, name)) = id.split_once('#') {
@@ -309,6 +314,7 @@ impl Attribute<'_> {
                     return Some(
                         vertex
                             .traits
+                            .as_deref()
                             .is_some_and(|map| trait_value(map, id).is_some()),
                     );
                 }
