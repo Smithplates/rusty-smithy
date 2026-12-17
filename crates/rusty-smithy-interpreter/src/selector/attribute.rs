@@ -997,6 +997,19 @@ impl<'a> Resolved<'a> {
         (!self.parts.is_empty() || self.optional.is_empty()).then_some(!self.parts.is_empty())
     }
 
+    fn is_nonnullable_projection(&self) -> bool {
+        self.projection == Projection::Present
+            && self
+                .parts
+                .iter()
+                .chain(&self.optional)
+                .all(|part| !part.is_nullable())
+    }
+
+    fn has_guaranteed_first_text(&self) -> bool {
+        !self.parts.is_empty() && self.is_nonnullable_projection()
+    }
+
     fn any_part(&self, check: impl Fn(Part<'a>) -> Option<bool>) -> Option<bool> {
         super::local_result(
             self.parts.iter().copied().map(&check).chain(
@@ -1349,12 +1362,23 @@ impl Attribute<'_> {
 
 impl Operand<'_> {
     fn refers_to(&self, other: &Self, scope: Part<'_>) -> bool {
-        if self == other {
-            return true;
+        match (self, other) {
+            (Self::Path(left), Self::Path(right)) => Self::same_path(left, right, scope),
+            _ => self == other,
         }
-        let (Self::Path(left), Self::Path(right)) = (self, other) else {
+    }
+
+    fn is_first_of(&self, other: &Self, scope: Part<'_>) -> bool {
+        let (Self::Path(first), Self::Path(projection)) = (self, other) else {
             return false;
         };
+        matches!(first.as_slice(), [path @ .., Segment::First] if Self::same_path(path, projection, scope))
+    }
+
+    fn same_path(left: &[Segment<'_>], right: &[Segment<'_>], scope: Part<'_>) -> bool {
+        if left == right {
+            return true;
+        }
         let shared = left.iter().zip(right).take_while(|(a, b)| a == b).count();
         let (prefix, left) = left.split_at(shared);
         let right = &right[shared..];
@@ -1402,14 +1426,7 @@ impl Comparison<'_> {
                 if self.operator == "{<<}" && same {
                     return Some(false);
                 }
-                if same
-                    && lhs.projection == Projection::Present
-                    && lhs
-                        .parts
-                        .iter()
-                        .chain(&lhs.optional)
-                        .all(|part| !part.is_nullable())
-                {
+                if same && lhs.is_nonnullable_projection() {
                     return Some(matches!(self.operator, "{=}" | "{<}"));
                 }
                 let rhs = value.resolve(scope);
@@ -1468,7 +1485,10 @@ impl Comparison<'_> {
             return Some(false);
         }
         let refers_to_source = |value| source.is_some_and(|source| source.refers_to(value, scope));
-        if self.values.iter().any(refers_to_source) && self.matches_self(lhs) {
+        if self.values.iter().any(refers_to_source) && self.matches_self(lhs)
+            || self.operator == "="
+                && source.is_some_and(|source| self.first_matches_projection(lhs, scope, source))
+        {
             return Some(true);
         }
         if matches!(self.operator, "=" | "!=")
@@ -1503,6 +1523,20 @@ impl Comparison<'_> {
                 || rhs.may_match_unknown(lhs, self.operator, true, self.insensitive)
         });
         (!possible).then_some(false)
+    }
+
+    fn first_matches_projection(
+        &self,
+        lhs: &Resolved<'_>,
+        scope: Part<'_>,
+        source: &Operand<'_>,
+    ) -> bool {
+        self.values.iter().any(|value| {
+            if value.is_first_of(source, scope) {
+                return lhs.has_guaranteed_first_text();
+            }
+            source.is_first_of(value, scope) && value.resolve(scope).has_guaranteed_first_text()
+        })
     }
 
     fn matches_self(&self, lhs: &Resolved<'_>) -> bool {

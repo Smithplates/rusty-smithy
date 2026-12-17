@@ -326,6 +326,18 @@ impl Output {
         .complete(goal, cache)
     }
 
+    fn release_choice(mut self, state: ErrorState, vertices: usize) -> Self {
+        // A recursive frontier stores assigned vertices as distinct indices.
+        // Once this split is resolved, the exit is fresh again.
+        let assigned = frontier_index(vertices, state);
+        if self.local.contains(&assigned) {
+            let local = Rc::make_mut(&mut self.local);
+            let _ = local.remove(&assigned);
+            let _ = local.insert(state.0);
+        }
+        self
+    }
+
     fn optional_choice(
         branches: [Self; 3],
         goal: Goal,
@@ -718,9 +730,18 @@ impl<'a> Step<'a> {
         let reads = match self {
             Self::Recursive(arg, _) => arg.recursive_exit_reads(following_reads()),
             Self::Root(..) | Self::Union(_) => following_reads(),
+            Self::TopDown(_) => return self.needs_top_down_choices(following_reads()),
             _ => return false,
         };
         reads != 0 && self.reads_attribute(Attribute::reads_error_value)
+    }
+
+    fn needs_top_down_choices(&self, following_reads: usize) -> bool {
+        if !matches!(self, Self::TopDown(_)) {
+            return false;
+        }
+        let reads = Self::input_reads(std::slice::from_ref(self), 0);
+        reads != 0 && reads + following_reads > 1
     }
 
     fn is_simple_filter(&self) -> bool {
@@ -1034,11 +1055,67 @@ fn frontier_index(vertices: usize, (i, value): ErrorState) -> usize {
 // the same branches. Union arms share both their input and their suffix.
 enum Layer {
     Paths(Vec<(ErrorState, Vec<ErrorState>)>),
-    Predicates(BTreeMap<ErrorState, Vec<(ErrorState, Guard)>>, Evidence),
+    Predicates(BTreeMap<ErrorState, Vec<GuardedExit>>, Evidence, usize),
     Choices(States, Evidence, usize),
     Union(Vec<Vec<Self>>),
     Root(Seed, States, States),
     Recursive(Rc<Recursion>, OnceCell<States>),
+}
+
+enum GuardedExit {
+    Path(ErrorState, Guard),
+    OptionalChild(usize, [Witness; 3]),
+}
+
+impl GuardedExit {
+    fn add_states(&self, states: &mut States) {
+        match self {
+            Self::Path(state, _) => {
+                let _ = states.insert(*state);
+            }
+            Self::OptionalChild(id, choices) => {
+                states.extend(ErrorValue::OPTIONAL.into_iter().zip(choices).filter_map(
+                    |(value, witness)| (*witness != Witness::Fail).then_some((*id, value)),
+                ));
+            }
+        }
+    }
+
+    fn unconditional(&self) -> Option<ErrorState> {
+        match self {
+            Self::Path(state, guard) if guard.unrestricted() == Some(&Witness::Pass) => {
+                Some(*state)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve(
+        &self,
+        outputs: &Results,
+        goal: Goal,
+        cache: &mut ErrorCache,
+        evidence: Evidence,
+        vertices: usize,
+    ) -> Output {
+        match self {
+            Self::Path(state, guard) => outputs[state].gated(guard, evidence),
+            Self::OptionalChild(id, choices) => {
+                let branches = std::array::from_fn(|index| {
+                    let witness = &choices[index];
+                    if *witness == Witness::Fail {
+                        return Output::default();
+                    }
+                    let state = (*id, ErrorValue::OPTIONAL[index]);
+                    outputs[&state]
+                        .clone()
+                        .release_choice(state, vertices)
+                        .gated(&Guard::positive(witness.clone()), evidence)
+                });
+                Output::optional_choice(branches, goal, cache, evidence)
+            }
+        }
+    }
 }
 
 // One forward construction per selector position and starting frontier.
@@ -1183,13 +1260,11 @@ impl Layer {
                     .filter(|(state, _)| inputs.contains(state))
                     .flat_map(|(_, path)| path.iter().copied())
                     .collect(),
-                Self::Predicates(filters, _) => filters
+                Self::Predicates(filters, ..) => filters
                     .iter()
                     .filter(|(state, _)| inputs.contains(state))
                     .flat_map(|(_, paths)| paths)
-                    .filter_map(|(end, guard)| {
-                        (guard.unrestricted() == Some(&Witness::Pass)).then_some(*end)
-                    })
+                    .filter_map(GuardedExit::unconditional)
                     .collect(),
                 Self::Choices(..) => continue,
                 Self::Union(arms) => {
@@ -1302,10 +1377,10 @@ impl Layer {
     fn has_choices(&self) -> bool {
         match self {
             Self::Choices(..) => true,
-            Self::Predicates(filters, _) => filters
+            Self::Predicates(filters, ..) => filters
                 .values()
                 .flatten()
-                .any(|(_, guard)| guard.unrestricted() != Some(&Witness::Pass)),
+                .any(|exit| exit.unconditional().is_none()),
             Self::Union(arms) => arms.iter().flatten().any(Self::has_choices),
             Self::Recursive(plan, _) => plan.has_choices,
             Self::Paths(_) | Self::Root(..) => false,
@@ -1323,14 +1398,13 @@ impl Layer {
                     }
                     _ => plan.resolve(outputs, goal, cache.defer_completion),
                 },
-                Self::Predicates(filters, evidence) => filters
+                Self::Predicates(filters, evidence, vertices) => filters
                     .iter()
                     .map(|(state, paths)| {
-                        let output = Output::union(
-                            paths
-                                .iter()
-                                .map(|(end, witness)| outputs[end].gated(witness, *evidence)),
-                        );
+                        let output =
+                            Output::union(paths.iter().map(|exit| {
+                                exit.resolve(outputs, goal, cache, *evidence, *vertices)
+                            }));
                         (*state, output.complete(goal, cache))
                     })
                     .collect(),
@@ -1373,17 +1447,7 @@ impl Layer {
                         }
                         let branch = |value| {
                             let choice = (state.0, value);
-                            let mut output = outputs[&choice].clone();
-                            // A local filter may split a fresh recursive exit.
-                            // Release only this split so the suffix can test
-                            // the endpoint under its enclosing assumption.
-                            let assumed = frontier_index(*vertices, choice);
-                            if output.local.contains(&assumed) {
-                                let local = Rc::make_mut(&mut output.local);
-                                let _ = local.remove(&assumed);
-                                let _ = local.insert(state.0);
-                            }
-                            output
+                            outputs[&choice].clone().release_choice(choice, *vertices)
                         };
                         let client = branch(ErrorValue::Client);
                         let server = branch(ErrorValue::Server);
@@ -2065,33 +2129,22 @@ impl Graph<'_> {
                 goal,
                 reads: following_reads(),
             };
+            let nested = |states: &mut States, steps: &[Step<'_>], plans: &mut Plans| {
+                self.error_layers(states, steps, evidence, fixed, following(), plans)
+            };
             // A positive closure has a witness iff its first step does.
             // Keep each choice's witness and shared roots in the same layers.
             if let Step::Recursive(arg, _) = step
                 && arg.stream_len == 0
                 && matches!(goal, Goal::Exists)
             {
-                layers.extend(self.error_layers(
-                    states,
-                    &arg.steps,
-                    evidence,
-                    fixed,
-                    following(),
-                    plans,
-                ));
+                layers.extend(nested(states, &arg.steps, plans));
                 continue;
             }
             if let Step::Root(root, arg, cache) = step {
                 layers.push(self.root_layer(*root, arg, cache, states, fixed, evidence));
                 if arg.stream_len == 0 && !states.is_empty() {
-                    layers.extend(self.error_layers(
-                        states,
-                        &arg.steps,
-                        evidence,
-                        fixed,
-                        following(),
-                        plans,
-                    ));
+                    layers.extend(nested(states, &arg.steps, plans));
                 }
                 continue;
             }
@@ -2106,14 +2159,7 @@ impl Graph<'_> {
             if let Some(group) = guarded_group {
                 // Feed the enclosing suffix through the group before
                 // projecting ordinary exclusions into coverage.
-                layers.extend(self.error_layers(
-                    states,
-                    group,
-                    evidence,
-                    fixed,
-                    following(),
-                    plans,
-                ));
+                layers.extend(nested(states, group, plans));
                 continue;
             }
             let inputs = std::mem::take(states);
@@ -2145,7 +2191,14 @@ impl Graph<'_> {
                 }
                 layers.push(Layer::Union(arms));
             } else {
-                layers.push(self.error_paths(inputs, states, step, evidence, fixed));
+                layers.push(self.error_paths(
+                    inputs,
+                    states,
+                    step,
+                    evidence,
+                    fixed,
+                    following_reads,
+                ));
             }
         }
         layers
@@ -2181,17 +2234,23 @@ impl Graph<'_> {
         step: &Step<'_>,
         evidence: Evidence,
         fixed: &RootAnswers,
+        following_reads: impl FnOnce() -> usize,
     ) -> Layer {
         if step.has_guarded_filter() {
+            let split_children = self.has_optional_errors
+                && matches!(step, Step::TopDown(_))
+                && step.needs_top_down_choices(following_reads());
             let filters = inputs
                 .into_iter()
                 .map(|state| {
-                    let paths = self.guarded_paths(step, state, evidence);
-                    states.extend(paths.iter().map(|&(end, _)| end));
+                    let paths = self.guarded_paths(step, state, evidence, split_children);
+                    for exit in &paths {
+                        exit.add_states(states);
+                    }
                     (state, paths)
                 })
                 .collect();
-            return Layer::Predicates(filters, evidence);
+            return Layer::Predicates(filters, evidence, self.nodes.len());
         }
         let mut paths = Vec::new();
         let mut roots = BTreeMap::new();
@@ -2246,7 +2305,8 @@ impl Graph<'_> {
         step: &Step<'_>,
         state: ErrorState,
         evidence: Evidence,
-    ) -> Vec<(ErrorState, Guard)> {
+        split_children: bool,
+    ) -> Vec<GuardedExit> {
         let mode = if evidence == Evidence::Ordinary
             && (state.1 != ErrorValue::Unassigned
                 || matches!(step, Step::Not(_)) && self.has_unassigned_optional_error(state))
@@ -2258,17 +2318,14 @@ impl Graph<'_> {
         let guard = match step {
             Step::TopDown(args) => {
                 let evidence = if mode == Evidence::Ordinary
+                    && self.has_missing_errors
                     && step.reads_attribute(Attribute::reads_error_class)
                 {
                     Evidence::Definite
                 } else {
                     mode
                 };
-                return self
-                    .guarded_top_down(args, state, evidence)
-                    .into_iter()
-                    .map(|(end, witness)| (end, Guard::positive(witness)))
-                    .collect();
+                return self.guarded_top_down(args, state, evidence, split_children);
             }
             Step::Test(args) => Guard::positive(Witness::union(
                 args.iter()
@@ -2289,7 +2346,7 @@ impl Graph<'_> {
         if guard.unrestricted() == Some(&Witness::Fail) {
             Vec::new()
         } else {
-            vec![(state, guard)]
+            vec![GuardedExit::Path(state, guard)]
         }
     }
 
@@ -2610,9 +2667,18 @@ impl Graph<'_> {
             while let Some((i, ())) = walk.top_down(
                 self,
                 |i, inherited| {
-                    ((inherited.is_some() || args[0].test(self, i, false))
-                        && !args.get(1).is_some_and(|arg| arg.test(self, i, false)))
-                    .then_some(())
+                    let inherited = if inherited.is_some() {
+                        Witness::Pass
+                    } else {
+                        Witness::Fail
+                    };
+                    (self.top_down_witness(
+                        args,
+                        (i, ErrorValue::Unassigned),
+                        Evidence::Ordinary,
+                        &inherited,
+                    ) != Witness::Fail)
+                        .then_some(())
                 },
                 |i, matched| {
                     !share || !self.independent_subtrees()[i] || expanded.insert((i, matched))
@@ -2629,10 +2695,12 @@ impl Graph<'_> {
         args: &[Predicate<'_>],
         start: ErrorState,
         evidence: Evidence,
-    ) -> Vec<(ErrorState, Witness)> {
+        split_children: bool,
+    ) -> Vec<GuardedExit> {
         let mut pending = vec![(start, Witness::Fail)];
         let mut incoming = BTreeMap::new();
         let mut result = BTreeMap::new();
+        let mut optional = BTreeMap::new();
         while let Some((state, inherited)) = pending.pop() {
             let node = &self.nodes[state.0];
             if !is_kind(node.kind, "serviceType") {
@@ -2649,21 +2717,21 @@ impl Graph<'_> {
                     entry.into_mut()
                 }
             };
-            let mut matched = inherited.clone();
-            if matched != Witness::Pass {
-                matched = matched.or(
-                    self.predicate_witness(&args[0], state, evidence, false),
-                    evidence,
+            if split_children && self.has_unassigned_optional_error(state) {
+                // Unresolved operations and resources are containment leaves.
+                // Keep their own choices separate until the suffix is known.
+                debug_assert!(
+                    node.neighbors(false, &["resource", "operation"])
+                        .next()
+                        .is_none()
                 );
+                let choices = ErrorValue::OPTIONAL.map(|value| {
+                    self.top_down_witness(args, (state.0, value), evidence, inherited)
+                });
+                drop(optional.insert(state.0, choices));
+                continue;
             }
-            if matched != Witness::Fail
-                && let Some(arg) = args.get(1)
-            {
-                matched = matched.and(
-                    &self.predicate_witness(arg, state, evidence, true),
-                    evidence,
-                );
-            }
+            let matched = self.top_down_witness(args, state, evidence, inherited);
             if result.get(&state) == Some(&matched) {
                 continue;
             }
@@ -2675,8 +2743,42 @@ impl Graph<'_> {
         }
         result
             .into_iter()
-            .filter(|(_, guard)| *guard != Witness::Fail)
+            .filter_map(|(state, witness)| {
+                (witness != Witness::Fail)
+                    .then(|| GuardedExit::Path(state, Guard::positive(witness)))
+            })
+            .chain(
+                optional
+                    .into_iter()
+                    .map(|(id, choices)| GuardedExit::OptionalChild(id, choices)),
+            )
             .collect()
+    }
+
+    fn top_down_witness(
+        &self,
+        args: &[Predicate<'_>],
+        state: ErrorState,
+        evidence: Evidence,
+        inherited: &Witness,
+    ) -> Witness {
+        let mode = if evidence == Evidence::Ordinary
+            && (state.1 != ErrorValue::Unassigned || self.has_unassigned_optional_error(state))
+        {
+            Evidence::Definite
+        } else {
+            evidence
+        };
+        let mut matched = inherited.clone();
+        if matched != Witness::Pass {
+            matched = matched.or(self.predicate_witness(&args[0], state, mode, false), mode);
+        }
+        if matched != Witness::Fail
+            && let Some(arg) = args.get(1)
+        {
+            matched = matched.and(&self.predicate_witness(arg, state, mode, true), mode);
+        }
+        matched
     }
 
     fn walk_closure(&self, start: usize) -> impl Iterator<Item = usize> + '_ {

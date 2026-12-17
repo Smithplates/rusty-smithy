@@ -296,6 +296,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:test(-[put]-> :not([trait|error=client] :topdown([trait|error=client])))", MISSING_PUT, true; "topdown admits a compatible initial error choice")]
 #[test_case("resource:test(-[put]-> :not([trait|error=client] :topdown(*, [trait|error=client])))", MISSING_PUT, false; "topdown exclusion observes the initial error choice")]
 #[test_case("resource:test(-[put]-> :not(:topdown([trait|error=client]) [trait|error=server]))", MISSING_PUT, false; "topdown keeps the choice on an unchanged output")]
+#[test_case("service:test(-[operation]-> :not(< service :topdown([trait|error=client]) [trait|error=server]))", "@mark service S { operations: [Missing] }", false; "topdown child choice survives to an incompatible suffix")]
+#[test_case("service:test(-[operation]-> :not(< service :topdown([trait|error=client]) [trait|error=client]))", "@mark service S { operations: [Missing] }", true; "topdown child can match a compatible suffix")]
+#[test_case("service $x(:topdown([trait|error=client]) operation) :not(${x} [trait|error=server])", "@mark service S { operations: [Missing] }", false; "captured topdown child cannot change to an incompatible suffix choice")]
+#[test_case("service $x(:topdown([trait|error=client]) operation) :not(${x} [trait|error=client])", "@mark service S { operations: [Missing] }", true; "captured topdown child can match its admitted suffix choice")]
+#[test_case("service:test(:topdown([trait|error=client]) operation [trait|error=client])", "@mark service S { operations: [Missing] }", true; "topdown child match in one class is not definite")]
+#[test_case("service:test(:topdown(operation:is([trait|error ?= false], [trait|error])) operation)", "@mark service S { operations: [Missing] }", false; "topdown can cover all child choices without inheriting admission")]
+#[test_case("resource:test(-[put]-> :topdown(*, [trait|error=client]))", MISSING_PUT, true; "topdown single exclusion needs definite evidence on a placeholder")]
+#[test_case("resource:test(-[put]-> :topdown(*, [trait|error=other]))", MISSING_PUT, false; "topdown can definitely exclude an impossible class")]
+#[test_case("resource:topdown(*, -[put]-> [trait|error=client])", MISSING_PUT, false; "topdown retains ordinary exclusion on a resolved input")]
+#[test_case("resource:topdown(*, :is([trait|error=client], -[put]-> [trait|error=client])) [trait|error ?= false]", MISSING_PUT, false; "layered topdown retains ordinary exclusion on a resolved input")]
 #[test_case("resource:is(:not(-[put]->), :test(-[read]->))", "@mark resource S { put: Missing, read: Get }\n@readonly operation Get {}", false; "resolved read provides a positive alternative to negated put")]
 #[test_case("service:not(-[operation]->)", "@mark service S with [Missing] {}", false; "unknown mixin need not supply an operation")]
 #[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
@@ -890,6 +900,8 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*) integer) :not([var|a|trait|error=client] $x(*) [var|x]), [var|unset])", true; "rewriting private capture grants projection to the new negation")]
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*) integer) :not([var|a|trait|error=client] $x(*) integer) :not(${x}), [var|unset])", false; "rewritten private capture is hidden after the new negation")]
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*) :not($x(*) integer) ${x}), [var|unset])", true; "nested rewrite preserves the ancestor probe grant")]
+#[test_case("operation $a(-[error]->) [@: @{var|a|trait|(keys)|(first)} = @{var|a|trait|(keys)}]", false; "first required captured error key belongs to its projection")]
+#[test_case("operation $a(-[error]->) :not([var|a|trait|error=client] [@: @{var|a|trait|(keys)} = @{var|a|trait|(keys)|(first)}] $x(*) [var|x])", true; "first membership inside a guarded capture preserves its witness")]
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(integer) integer) [var|a|trait|error=client] $x(*) [var|x], [var|a|trait|error=server])", false; "positive overwrite grants projection under its guard")]
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(integer) integer) [var|a|trait|error=client] $x(*) ${x}, [var|a|trait|error=server])", false; "positive overwrite grants replay under its guard")]
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(integer) integer) [var|a|trait|error=client] $x(*) :test(${x}), [var|a|trait|error=server])", false; "positive overwrite grants nested replay under its guard")]
@@ -1160,6 +1172,14 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} ?= true]", false; "first projected length is guaranteed")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} = 6]", true; "first projected length can belong to another trait")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)} ?= false]", true; "a leading null is possible but not guaranteed")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} = @{(keys)}]", false; "first required error key belongs to its projection")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} = @{(keys)|(first)}]", false; "required error keys contain their first key on the right")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} = @{(keys)} i]", false; "folding preserves first error key membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} = @{(keys)|(first)} i]", false; "folding preserves first error key membership on the right")]
+#[test_case("input", MISSING_INPUT, "[@trait: @{(keys)|(first)} = @{(keys)}]", true; "optional input keys cannot prove first membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)} = @{(values)|(first)}]", true; "possibly null first trait value cannot prove membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|member|(first)} = @{(keys)|member}]", true; "empty projection cannot prove first membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)|name} = @{(keys)}]", true; "property after first is not the selected key")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)|(first)} ?= false]", false; "first consumes the projection")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)|(values)|(first)} ?= false]", true; "another projection can follow first")]
 #[test_case("input", MISSING_INPUT, "[@: @{trait|(keys)|(first)|name|missing} ?= false]", false; "optional key name cannot have fields")]
@@ -1360,6 +1380,7 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
 #[test_case("enum :not([@trait: @{enum|(values)|(length)} {<} @{enum|(values)|(length)|(length)}])", false; "entry lengths cannot be a subset of their digit counts")]
 #[test_case("enum :not([@trait: @{enum|(values)|(length)|(length)} {<} @{enum|(values)|(length)}])", false; "digit counts cannot be a subset of entry lengths")]
 #[test_case("enum [@trait: @{enum|(values)|(length)|(length)} {=} @{enum|(values)|(keys)|(length)|(length)|(length)}]", false; "entry length digits and repeated key lengths are the same set")]
+#[test_case("enum [@: @{trait|enum|(values)|(keys)|(first)} = @{trait|smithy.synthetic#enum|(values)|(keys)}]", false; "first enum key belongs to its aliased projection")]
 #[test_case("enum [@trait: @{enum|(values)|(length)} >= @{enum|(values)|(length)}]", false; "projected entry length is greater than or equal to itself")]
 #[test_case("enum [@trait: @{enum|(values)|(length)} <= @{smithy.synthetic#enum|(values)|(length)}]", false; "aliased projected entry length is less than or equal to itself")]
 #[test_case("enum [@trait: @{enum|(values)|value} ^= @{enum|(values)|value}]", false; "projected enum wire is its own prefix")]
@@ -1726,6 +1747,20 @@ fn resolved_negation_in_guarded_filter_arms(selector: &str, value: &str, rejecte
 #[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent topdown starts can both miss the shared output")]
 fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
     check_guarded_selection(&format!("{SPLIT_TOPDOWN}{suffix}"), body, 2, rejected);
+}
+
+#[test_case("B", Some("example#S"); "sibling can have an independent error choice")]
+#[test_case("Unreachable", None; "unreachable sibling supplies no choice")]
+fn topdown_sibling_choices(name: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "service:test(-[operation]-> [id|name=A] :not([trait|error=client] \
+             :test(< service :topdown([id|name={name}][trait|error=server]) [trait|error=server])))"
+        ),
+        "@mark service S { operations: [A, B] }",
+        2,
+        rejected,
+    );
 }
 
 #[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
@@ -3061,6 +3096,18 @@ fn comparable_projection_reflexivity(operator: &str, values: &str, accepted: boo
     check_document_selector(
         &format!("{{a:{values}}}"),
         &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{a|(values)}}]"),
+        accepted,
+    );
+}
+
+#[test_case(r#"{"a":[{"first":"value"}]}"#, "@{a|(values)|first} = @{a|(values)}", false; "object field first is not the projection function")]
+#[test_case(r#"{"a":[null,"value"]}"#, "@{a|(values)|(first)} = @{a|(values)}", false; "null first element is not a text member")]
+#[test_case(r#"{"a":["value",null]}"#, "@{a|(values)|(first)} = @{a|(values)}", true; "known first text matches despite a later null")]
+#[test_case(r#"{"a":[]}"#, "@{a|(values)} = @{a|(values)|(first)}", false; "empty array has no first member")]
+fn first_projection_comparison(value: &str, assertion: &str, accepted: bool) {
+    check_document_selector(
+        value,
+        &format!("[@trait|example#info|x: {assertion}]"),
         accepted,
     );
 }
