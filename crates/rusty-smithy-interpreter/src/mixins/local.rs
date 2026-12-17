@@ -75,6 +75,8 @@ enum TargetGroup {
 pub(crate) enum DefaultGroup {
     Indexed(usize, Option<usize>),
     Unindexed(usize),
+    // The member owner group is known, but the target group needs consumer context.
+    Unanchored(usize),
 }
 
 impl Occurrences {
@@ -186,6 +188,21 @@ impl Occurrences {
         )
     }
 
+    pub(crate) fn unanchored_default_group(&self, id: &str, owner: usize) -> Option<DefaultGroup> {
+        let site = self.members.get(id)?.get(&owner)?;
+        Some(DefaultGroup::Unanchored(site.owner_group))
+    }
+
+    pub(crate) fn application_default_group(
+        &self,
+        id: &str,
+        owner: usize,
+        file: usize,
+    ) -> Option<DefaultGroup> {
+        self.default_group(id, owner, Some(file))
+            .or_else(|| self.unanchored_default_group(id, owner))
+    }
+
     pub(crate) fn external_default_owner(
         &self,
         id: &str,
@@ -257,7 +274,7 @@ impl Occurrences {
         members
             .map(|(owner, _)| owner)
             .chain(roots)
-            .filter_map(move |&owner| self.default_group(id, owner, Some(file)))
+            .filter_map(move |&owner| self.application_default_group(id, owner, file))
     }
 }
 

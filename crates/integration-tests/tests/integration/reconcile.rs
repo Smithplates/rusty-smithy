@@ -10,6 +10,173 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case([0, 1, 2]; "ABC")]
+#[test_case([0, 2, 1]; "ACB")]
+#[test_case([1, 0, 2]; "BAC")]
+#[test_case([1, 2, 0]; "BCA")]
+#[test_case([2, 0, 1]; "CAB")]
+#[test_case([2, 1, 0]; "CBA")]
+fn unanchored_mixin_default_uses_the_consumers_target(order: [usize; 3]) {
+    compare_default_with_conflict(
+        &[
+            ("mixin", "@mixin structure M {x: K = 1\n}"),
+            ("consumer", "@default(1) integer K\nstructure S with [M] {}"),
+            ("string", "string K"),
+        ],
+        &order,
+        2,
+        "example#K",
+        None,
+    );
+}
+
+const DEFAULT_BRIDGE: &str = "@mixin structure M {x: K}\n@mixin structure Bridge with [M] {}";
+const DEFAULT_CONSUMER: &str = "@default(1) integer K\nstructure S with [Bridge] {}";
+
+#[test_case([0, 1, 2, 3]; "ABCD")]
+#[test_case([0, 1, 3, 2]; "ABDC")]
+#[test_case([0, 2, 1, 3]; "ACBD")]
+#[test_case([0, 2, 3, 1]; "ACDB")]
+#[test_case([0, 3, 1, 2]; "ADBC")]
+#[test_case([0, 3, 2, 1]; "ADCB")]
+#[test_case([1, 0, 2, 3]; "BACD")]
+#[test_case([1, 0, 3, 2]; "BADC")]
+#[test_case([1, 2, 0, 3]; "BCAD")]
+#[test_case([1, 2, 3, 0]; "BCDA")]
+#[test_case([1, 3, 0, 2]; "BDAC")]
+#[test_case([1, 3, 2, 0]; "BDCA")]
+#[test_case([2, 0, 1, 3]; "CABD")]
+#[test_case([2, 0, 3, 1]; "CADB")]
+#[test_case([2, 1, 0, 3]; "CBAD")]
+#[test_case([2, 1, 3, 0]; "CBDA")]
+#[test_case([2, 3, 0, 1]; "CDAB")]
+#[test_case([2, 3, 1, 0]; "CDBA")]
+#[test_case([3, 0, 1, 2]; "DABC")]
+#[test_case([3, 0, 2, 1]; "DACB")]
+#[test_case([3, 1, 0, 2]; "DBAC")]
+#[test_case([3, 1, 2, 0]; "DBCA")]
+#[test_case([3, 2, 0, 1]; "DCAB")]
+#[test_case([3, 2, 1, 0]; "DCBA")]
+fn unanchored_external_default_survives_transitive_inheritance(order: [usize; 4]) {
+    compare_default_with_conflict(
+        &[
+            ("mixins", DEFAULT_BRIDGE),
+            ("consumer", DEFAULT_CONSUMER),
+            ("string", "string K"),
+            ("applied", "apply M$x @default(1)"),
+        ],
+        &order,
+        2,
+        "example#K",
+        None,
+    );
+}
+
+#[test_case([0, 1, 2, 3], 1; "application anchors the integer group")]
+#[test_case([2, 3, 0, 1], 2; "matching application, string competitor first")]
+fn compatible_external_default_keeps_its_explicit_target_group(
+    order: [usize; 4],
+    conflicts: usize,
+) {
+    compare_defaults_with_conflicts(
+        &[
+            ("mixins", DEFAULT_BRIDGE),
+            ("consumer", DEFAULT_CONSUMER),
+            ("string", "string K"),
+            ("applied", "integer K\napply M$x @default(1)"),
+        ],
+        &order,
+        2,
+        ("example#K", conflicts),
+        None,
+    );
+}
+
+#[test_case([1, 0, 2]; "integer consumer first")]
+#[test_case([2, 0, 1]; "incompatible application first")]
+fn incompatible_external_default_cannot_supply_the_consumers_group(order: [usize; 3]) {
+    let mixins = parse_document(&format!("{HEADER}{DEFAULT_BRIDGE}")).unwrap();
+    let consumer = parse_document(&format!("{HEADER}{DEFAULT_CONSUMER}")).unwrap();
+    let applied = parse_document(&format!("{HEADER}string K\napply M$x @default(\"s\")")).unwrap();
+    let files = [
+        ("mixins", &mixins),
+        ("consumer", &consumer),
+        ("applied", &applied),
+    ];
+    let string_consumer =
+        parse_document(&format!("{HEADER}structure S with [Bridge] {{}}")).unwrap();
+    assert!(assemble(&[files[0], files[2], ("consumer", &string_consumer)]).is_ok());
+    let control = assemble_with_diagnostics(&files[..2]);
+    let kind = Kind::DefaultMismatch("example#S$x".into());
+    let expected = control
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == kind)
+        .unwrap_or_else(|| panic!("{control:?}"));
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::IncompatibleShape("example#K".into())),
+        "{report:?}"
+    );
+    assert!(report.diagnostics.contains(expected), "{report:?}");
+}
+
+#[test_case([0, 1, 2, 3]; "integer consumer before competitor")]
+#[test_case([3, 2, 0, 1]; "integer consumer after competitor")]
+fn selected_consumer_validates_a_differing_unanchored_default(order: [usize; 4]) {
+    let mixins = parse_document(&format!("{HEADER}{DEFAULT_BRIDGE}")).unwrap();
+    let consumer_text = format!("{HEADER}{DEFAULT_CONSUMER}");
+    let consumer = parse_document(&consumer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}string K")).unwrap();
+    let applied = parse_document(&format!("{HEADER}apply M$x @default(2)")).unwrap();
+    let files = [
+        ("mixins", &mixins),
+        ("consumer", &consumer),
+        ("string", &string),
+        ("applied", &applied),
+    ];
+    let control = assemble_with_diagnostics(&[files[0], files[1], files[3]]);
+    let kind = Kind::DefaultMismatch("example#S$x".into());
+    let expected = control
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == kind)
+        .unwrap_or_else(|| panic!("{control:?}"));
+    assert_eq!(&consumer_text[expected.primary.span.clone()], "S");
+    assert_eq!(
+        &consumer_text[expected.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#K".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(defaults, [expected], "{report:?}");
+}
+
+#[test_case([0, 1, 2, 3]; "consumer before unresolved application")]
+#[test_case([3, 2, 0, 1]; "unresolved application before consumer")]
+fn unresolved_unanchored_default_defers_the_consumers_missing_default(order: [usize; 4]) {
+    compare_default_with_conflict(
+        &[
+            ("mixins", DEFAULT_BRIDGE),
+            ("consumer", DEFAULT_CONSUMER),
+            ("string", "string K"),
+            ("applied", "apply M$x @default(Missing)"),
+        ],
+        &order,
+        2,
+        "example#K",
+        Some(&Kind::UnknownTraitValueTarget("example#Missing".into())),
+    );
+}
+
 #[test_case([0, 1, 2], "integer", false; "integer ABC")]
 #[test_case([0, 2, 1], "integer", false; "integer ACB")]
 #[test_case([1, 0, 2], "integer", false; "integer BAC")]

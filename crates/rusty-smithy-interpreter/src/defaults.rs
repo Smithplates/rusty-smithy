@@ -89,7 +89,9 @@ impl Sources {
                 match owner {
                     DefaultSelection::Anchored(owner) | DefaultSelection::Unique(owner) => {
                         applications.by_owner.entry(owner).or_default().push(file);
-                        if let Some(group) = self.occurrences.default_group(id, owner, Some(file)) {
+                        if let Some(group) =
+                            self.occurrences.application_default_group(id, owner, file)
+                        {
                             let direct = applications.shared.entry(group).or_default();
                             if direct.is_none() {
                                 *direct = values
@@ -167,11 +169,27 @@ impl Sources {
             return GroupApplication::Absent;
         };
         let group = self.occurrences.default_group(id, occurrence, target_file);
-        match group.and_then(|group| applications.shared.get(&group)) {
-            Some(Some((file, index))) => GroupApplication::Known(&applications.files[file][*index]),
-            Some(None) => GroupApplication::Unavailable,
-            None => GroupApplication::Absent,
+        let anchored = group
+            .as_ref()
+            .and_then(|group| applications.shared.get(group));
+        let unanchored = self
+            .occurrences
+            .unanchored_default_group(id, occurrence)
+            .and_then(|group| applications.shared.get(&group));
+        if anchored.is_none() && unanchored.is_none() {
+            return GroupApplication::Absent;
         }
+        if group.is_none() {
+            return GroupApplication::Unavailable;
+        }
+        anchored
+            .into_iter()
+            .chain(unanchored)
+            .filter_map(|entry| *entry)
+            .min()
+            .map_or(GroupApplication::Unavailable, |(file, index)| {
+                GroupApplication::Known(&applications.files[&file][index])
+            })
     }
 
     fn locals(&self, id: &str) -> Option<&LocalApplications> {
@@ -185,9 +203,21 @@ impl Sources {
         target_file: Option<usize>,
     ) -> Option<impl Iterator<Item = &LocalDefault>> {
         let applications = self.locals(id)?;
-        let group = self.occurrences.default_group(id, owner, target_file)?;
-        let files = applications.ambiguous_groups.get(&group)?;
-        Some(files.iter().flat_map(|file| &applications.files[file]))
+        let anchored = self
+            .occurrences
+            .default_group(id, owner, target_file)
+            .and_then(|group| applications.ambiguous_groups.get(&group));
+        let unanchored = self
+            .occurrences
+            .unanchored_default_group(id, owner)
+            .and_then(|group| applications.ambiguous_groups.get(&group));
+        (anchored.is_some() || unanchored.is_some()).then(|| {
+            anchored
+                .into_iter()
+                .chain(unanchored)
+                .flatten()
+                .flat_map(|file| &applications.files[file])
+        })
     }
 
     fn inherited_at(
@@ -196,10 +226,9 @@ impl Sources {
         file: usize,
         target_file: Option<usize>,
     ) -> Option<&InheritedDefault> {
-        let group = self.occurrences.default_group(id, file, target_file)?;
-        self.inherited
-            .get(id)
-            .and_then(|owners| owners.get(&(file, group)))
+        self.occurrences
+            .default_group(id, file, target_file)
+            .and_then(|group| self.inherited.get(id)?.get(&(file, group)))
             .or_else(|| {
                 self.ambiguous_applications(id, file, target_file)
                     .map(|_| &InheritedDefault::Unavailable)
