@@ -80,6 +80,54 @@ fn rejects_inconsistent_mixin_transform(change: &str) {
     assert!(to_idl(&model).is_err());
 }
 
+#[test_case("", 1; "inherited operation error")]
+#[test_case("errors: [Problem]", 2; "explicit equal operation error")]
+fn writes_only_introduced_errors(local: &str, occurrences: usize) {
+    let source = format!(
+        "{HEADER}@error(\"client\") structure Problem {{}}\n\
+         @mixin operation Common {{ errors: [Problem] }}\n\
+         operation Get with [Common] {{ {local} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("api", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(json.matches(r#""errors":["#).count(), occurrences);
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let files = to_idl(&model).unwrap();
+    assert_eq!(
+        files["example.smithy"].matches("errors:").count(),
+        occurrences
+    );
+    let doc = parse_document(&files["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("api", &doc)]).unwrap(), model);
+}
+
+#[test_case("missing"; "missing introduced bindings")]
+#[test_case("stale"; "changed inherited version")]
+#[test_case("orphan"; "orphaned introduced bindings")]
+fn rejects_inconsistent_service_bindings(change: &str) {
+    let source = format!(
+        "{HEADER}@mixin service Base {{ version: \"one\" }}\nservice Child with [Base] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    match change {
+        "missing" => model.introduced_bindings.clear(),
+        "stale" => {
+            let Some(rusty_smithy_interpreter::ResolvedShape::Service(child)) =
+                model.shapes.get_mut("example#Child")
+            else {
+                panic!()
+            };
+            child.version = Some("two".into());
+        }
+        "orphan" => model.mixins.clear(),
+        _ => unreachable!(),
+    }
+    assert!(to_json_ast(&model).is_err());
+    assert!(to_idl(&model).is_err());
+}
+
 #[test]
 fn operation_inherits_errors_and_inline_input_members() {
     let source = format!(

@@ -27,7 +27,7 @@ pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
         metadata: Vec::new(),
         model,
     };
-    model.visit(&mut writer)?;
+    model.visit_introduced_bindings(&mut writer)?;
     let mut files = BTreeMap::new();
     for (namespace, mut shapes) in writer.namespaces {
         shapes.sort_unstable_by(|(left, _), (right, _)| crate::compare_ids(left, right));
@@ -226,10 +226,6 @@ mod tests {
     #[test]
     fn groups_namespaces_and_preserves_member_order_and_absolute_targets() {
         let model = Model {
-            mixins: BTreeMap::new(),
-            inherited: BTreeMap::new(),
-            traits: BTreeMap::new(),
-            metadata: BTreeMap::new(),
             shapes: BTreeMap::from([
                 (
                     "example#Zulu".to_owned(),
@@ -254,6 +250,7 @@ mod tests {
                     ResolvedShape::Simple(SimpleType::String),
                 ),
             ]),
+            ..Model::default()
         };
         let files = to_idl(&model).unwrap();
         assert_eq!(files.len(), 2);
@@ -275,9 +272,6 @@ mod tests {
     #[test]
     fn writes_metadata_without_losing_number_lexemes_or_string_escapes() {
         let model = Model {
-            mixins: BTreeMap::new(),
-            inherited: BTreeMap::new(),
-            traits: BTreeMap::new(),
             metadata: BTreeMap::from([
                 (
                     "z".to_owned(),
@@ -296,7 +290,7 @@ mod tests {
                     ]),
                 ),
             ]),
-            shapes: BTreeMap::new(),
+            ..Model::default()
         };
         let files = to_idl(&model).unwrap();
         assert_eq!(files.len(), 1);
@@ -314,14 +308,12 @@ mod tests {
     #[test]
     fn keeps_the_metadata_namespace_file_when_metadata_is_present() {
         let model = Model {
-            mixins: BTreeMap::new(),
-            inherited: BTreeMap::new(),
-            traits: BTreeMap::new(),
             shapes: BTreeMap::from([(
                 "metadata#Example".to_owned(),
                 ResolvedShape::Simple(SimpleType::String),
             )]),
             metadata: BTreeMap::from([("example".to_owned(), MetadataValue::Boolean(true))]),
+            ..Model::default()
         };
         let files = to_idl(&model).unwrap();
         assert_eq!(files.len(), 2);
@@ -340,14 +332,11 @@ mod tests {
     #[test_case("0\nmetadata extra = true"; "injected statement")]
     fn rejects_invalid_number_lexemes(number: &str) {
         let model = Model {
-            mixins: BTreeMap::new(),
-            inherited: BTreeMap::new(),
-            traits: BTreeMap::new(),
-            shapes: BTreeMap::new(),
             metadata: BTreeMap::from([(
                 "example".to_owned(),
                 MetadataValue::Number(number.to_owned()),
             )]),
+            ..Model::default()
         };
         assert!(to_idl(&model).is_err(), "{number:?}");
     }

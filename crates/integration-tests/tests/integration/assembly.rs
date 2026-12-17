@@ -20,7 +20,6 @@ const OPERATIONS: &str = include_str!("../../fixtures/operations/model.json");
 const DEFAULTS: &str = include_str!("../../fixtures/defaults/expected/model.json");
 const ENTITIES: &str = include_str!("../../fixtures/entities/model.json");
 const ENTITY_MIXINS: &str = "fixtures/entities/mixins";
-const DIAMOND: &str = include_str!("../../fixtures/mixins/expected/model.json");
 const MIXED: &str = include_str!("../../fixtures/compatibility/model.json");
 const BINDINGS: &str = include_str!("../../fixtures/bindings/expected/model.json");
 const COMPOSITION: &str = include_str!("../../fixtures/bindings/composition.smithy");
@@ -257,9 +256,7 @@ fn effective_entities_match_java(names: [&str; 2]) {
     );
     assert!(model.traits["example.shop#Cart"].contains_key("smithy.api#tags"));
     assert!(!model.is_mixin("example.shop#Cart"));
-    let output = Output::from_model(&model);
-    assert_eq!(load_idl(&output.idl, output.origin), model);
-    assert_eq!(from_json_ast(&output.json).unwrap(), model);
+    Output::from_model(&model).verify(&java.json);
 }
 
 #[test]
@@ -392,14 +389,17 @@ fn mixed_interchange(work: &Path) {
     assert_eq!(reloaded, java_idl);
 }
 
-#[test_case(true; "json")]
-#[test_case(false; "idl")]
+#[test_case("fixtures/mixins", true; "diamond json")]
+#[test_case("fixtures/mixins", false; "diamond idl")]
+#[test_case(ENTITY_MIXINS, true; "service json")]
+#[test_case(ENTITY_MIXINS, false; "service idl")]
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
-fn live_mixin_exchange(json: bool) {
+fn live_mixin_exchange(fixture: &str, json: bool) {
     let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
-    let mut output = Output::read(Path::new("fixtures/mixins/expected"));
+    let mut output = Output::read(&Path::new(fixture).join("expected"));
+    let expected = output.json.clone();
     for hop in 0..4 {
-        output.verify(DIAMOND);
+        output.verify(&expected);
         output = match output.origin {
             Origin::Java if json => Output::from_model(&from_json_ast(&output.json).unwrap()),
             Origin::Java => Output::from_model(&load_idl(&output.idl, Origin::Java)),
@@ -409,12 +409,13 @@ fn live_mixin_exchange(json: bool) {
                 } else {
                     output.idl
                 };
-                Output::read(&java(&work.join(format!("diamond-{json}-{hop}")), &files))
+                let name = fixture.replace('/', "-");
+                Output::read(&java(&work.join(format!("{name}-{json}-{hop}")), &files))
             }
             Origin::Input => unreachable!(),
         };
     }
-    output.verify(DIAMOND);
+    output.verify(&expected);
 }
 
 #[test]
@@ -431,9 +432,6 @@ fn live_interchange() {
     Output::read(&java(&work.join("defaults"), &defaults.idl)).verify(DEFAULTS);
     let entities = Output::from_model(&from_json_ast(ENTITIES).unwrap());
     Output::read(&java(&work.join("entities"), &entities.idl)).verify(ENTITIES);
-    let native = Output::read(&Path::new(ENTITY_MIXINS).join("expected"));
-    let entities = Output::from_model(&from_json_ast(&native.json).unwrap());
-    Output::read(&java(&work.join("entity-mixins"), &entities.idl)).verify(&entities.json);
     let bindings = Output::from_model(&from_json_ast(BINDINGS).unwrap());
     Output::read(&java(&work.join("bindings"), &bindings.idl)).verify(BINDINGS);
     let source = vec![("composition.smithy".into(), COMPOSITION.into())];

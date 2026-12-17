@@ -16,7 +16,7 @@ pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
         shapes: Object(Vec::new()),
         model,
     };
-    model.visit(&mut output)?;
+    model.visit_introduced_bindings(&mut output)?;
     if !model.mixins.is_empty() {
         output.add_member_applies();
     }

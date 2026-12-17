@@ -770,17 +770,10 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::{Graph, Model, constraint, parser};
-    use std::collections::BTreeMap;
 
     #[test]
     fn generated_prelude_selectors_parse_and_evaluate() {
-        let model = Model {
-            mixins: BTreeMap::new(),
-            inherited: BTreeMap::new(),
-            shapes: BTreeMap::new(),
-            traits: BTreeMap::new(),
-            metadata: BTreeMap::new(),
-        };
+        let model = Model::default();
         let graph = Graph::new(&model);
         for node in &graph.nodes {
             if let Some(selector) = constraint(node.traits) {

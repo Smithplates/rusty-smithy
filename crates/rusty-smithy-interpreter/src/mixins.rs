@@ -419,6 +419,11 @@ impl Model {
     /// Returns an error if expansion would change a member, binding or application.
     pub fn validate_mixins(&self) -> Result<(), Kind> {
         let parents = &self.mixins;
+        for id in self.introduced_bindings.keys() {
+            if !parents.contains_key(id) {
+                return Err(Kind::MixinConflict(id.clone()));
+            }
+        }
         let ordered = order(parents, |cycle| Err(Kind::MixinCycle(cycle.target.into())))?;
         let mut inherited = BTreeMap::<String, BTreeMap<&String, &Value>>::new();
         for id in ordered {
@@ -430,7 +435,17 @@ impl Model {
                 .shapes
                 .get(id)
                 .ok_or_else(|| Kind::UnknownTarget(id.into()))?;
-            let mut effective = shape.clone();
+            let mut effective = match (shape, self.introduced_bindings.get(id)) {
+                (ResolvedShape::Service(_) | ResolvedShape::Operation(_), Some(local))
+                    if shape.keyword() == local.keyword() =>
+                {
+                    local.clone()
+                }
+                (ResolvedShape::Service(_) | ResolvedShape::Operation(_), _) | (_, Some(_)) => {
+                    return Err(Kind::MixinConflict(id.into()));
+                }
+                (_, None) => shape.clone(),
+            };
             self.compose(&mut effective, targets, None, |parent, _, member| {
                 let values = inherited
                     .entry(format!("{id}${}", member.name))
@@ -506,6 +521,14 @@ impl Model {
             .remove_entry(id)
             .ok_or_else(|| (0, FailureCause::UnknownTarget(id.into())))?;
         let mut inherited = BTreeMap::<String, Traits>::new();
+        if !parents.is_empty()
+            && matches!(
+                local,
+                ResolvedShape::Service(_) | ResolvedShape::Operation(_)
+            )
+        {
+            drop(self.introduced_bindings.insert(id.into(), local.clone()));
+        }
         let composed = self.compose(&mut local, parents, shape, |parent, base, field| {
             let values = self.traits.get(&format!("{parent}${}", field.name));
             let member = inherited.entry(format!("{id}${}", field.name)).or_default();

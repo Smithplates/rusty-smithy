@@ -329,6 +329,12 @@ pub(super) fn check_definitions<'a, 'm, E>(
         // Parent order affects overrides. A repeated parent contributes only once.
         let first = mixins.get(id).map_or(&[][..], Vec::as_slice);
         let same_parents = unique_parents(first).eq(unique_parents(parents));
+        // Java writes the last compatible declaration's local bindings.
+        // Keep the first effective definition and its member order.
+        let local = model
+            .introduced_bindings
+            .contains_key(id)
+            .then(|| definition.clone());
         let composed = if parents.is_empty() {
             true
         } else if !same_parents && let Some(position) = mixins::repeated_cycle(id, parents, mixins)
@@ -393,6 +399,8 @@ pub(super) fn check_definitions<'a, 'm, E>(
                 primary: SourceRange::new(source, &shape.name.span),
                 related: Some(SourceRange::new(original.source, &original.shape.name.span)),
             })?;
+        } else if let Some(local) = local {
+            drop(model.introduced_bindings.insert(id.clone(), local));
         }
         if composed && definition.changes_entity_graph(&model.shapes[id]) {
             entity_graphs.push(candidate);

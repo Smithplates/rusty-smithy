@@ -76,6 +76,8 @@ fn matches_java_effective_service_and_data(reverse: bool, java: &str) {
     }
     let model = assemble(&files).unwrap();
     assert_eq!(model, from_json_ast(java).unwrap());
+    // Protocol trait object keys differ in order; the binding provenance must not.
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
     assert_eq!(
         model.traits["example#Result$count"]["smithy.protocols#idx"],
         MetadataValue::Number("1".into())
@@ -220,7 +222,7 @@ fn normalizes_service_versions_in_both_writers(version: &str, expected_field: &s
 
 #[test_case("operation O {}\noperation P {}\nservice S {operations: [O P]}", "service S {operations: [example#P O]}"; "service operation set")]
 #[test_case("operation O {}\nservice S {operations: [O]}", "service S {version: \"\" operations: [O]}"; "empty and omitted service versions")]
-#[test_case("operation O {}\n@mixin service Base {version: \"1\" operations: [O]}\nservice S with [Base] {}", "service S with [Base] {version: \"\" operations: [O]}"; "empty version keeps inherited service version")]
+#[test_case("operation O {}\n@mixin service Base {version: \"1\" operations: [O]}\nservice S with [Base] {}", "service S with [Base] {version: \"\"}"; "empty version keeps inherited service version")]
 #[test_case("operation O {}\noperation P {}\nresource S {operations: [O P]}", "resource S {operations: [P example#O]}"; "resource operation set")]
 #[test_case("@mixin structure M { x: String }\nstructure S with [M] {}", "structure S with [M example#M] {}"; "repeated parent")]
 #[test_case("structure S { x: Integer = 1\n}", "structure S { x: Integer }"; "assignment merges like a trait")]

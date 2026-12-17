@@ -147,8 +147,8 @@ override earlier renames and nonempty versions; local values take precedence.
 An empty IDL service version is equivalent to omission.
 Resource mixins contribute traits only. Ordinary relationships cannot target
 mixins. IDL and JSON writers preserve direct mixins and emit only locally
-introduced applications on inherited members. They emit effective service
-and operation bindings.
+introduced applications on inherited members. They also preserve local
+service properties and operation errors, including explicit repeats of inherited values.
 
 Assembly and interchange check relationship kinds, identifier and property
 bindings, lifecycle traits, containment cycles and case-insensitive collisions
