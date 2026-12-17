@@ -144,6 +144,11 @@ Repeating the client exclusion accepts server. Negating the two opposite
 exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
 missing error; Rust also rejects exclusions that leave no legal value on
 the same endpoint.
+Wrapping the client exclusion in `:test` or `:in`, even nested across an
+`:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
+An alternative `operation` arm admits client; `service` does not. Traversing
+to the error before the client exclusion admits client under `:test`, but
+`:in` rejects both because the traversal does not return the operation.
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the
 negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->
