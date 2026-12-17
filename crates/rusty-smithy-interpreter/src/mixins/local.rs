@@ -35,6 +35,7 @@ pub(crate) struct Occurrences {
     members: HashMap<String, BTreeMap<usize, MemberSite>>,
     rejected: HashMap<String, HashSet<usize>>,
     contested: HashSet<String>,
+    default_consumers: HashSet<String>,
 }
 
 struct MemberSite {
@@ -80,8 +81,24 @@ impl Occurrences {
         self.incompatible.contains(root)
     }
 
-    pub(crate) fn affects_default(&self, id: &str, target: &str) -> bool {
-        self.contested.contains(id) || self.is_incompatible(target)
+    pub(crate) fn affects_default(&self, root: &str, id: &str, target: &str) -> bool {
+        self.contested.contains(id)
+            || self.is_incompatible(target)
+            || self.default_consumers.contains(root)
+            || self.default_consumers.contains(target)
+    }
+
+    fn index_default_consumers(&mut self, order: &[(&str, usize, Vec<Parent<'_>>)]) {
+        // All conflicts are indexed before this provider-first pass.
+        for &(root, _, ref parents) in order {
+            if parents.iter().any(|parent| {
+                !parent.cyclic
+                    && (self.is_incompatible(parent.id)
+                        || self.default_consumers.contains(parent.id))
+            }) {
+                let _ = self.default_consumers.insert(root.into());
+            }
+        }
     }
 
     fn group_at(&self, root: &str, file: usize) -> Option<usize> {
@@ -604,6 +621,7 @@ impl<'d> LocalMixins<'d> {
             }
         }
         index.members = members;
+        index.index_default_consumers(order);
         index
     }
 

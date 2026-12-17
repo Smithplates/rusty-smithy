@@ -9,6 +9,94 @@ use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
+const INHERITING_K: &str = "@mixin @default(1) integer Base\n\
+    @mixin integer M with [Base]\n\
+    integer K with [M]\n\
+    structure S {x: K}";
+const PLAIN_M: &str = "@mixin integer M";
+
+#[test_case([0, 1], false; "inheriting provider first")]
+#[test_case([1, 0], false; "plain provider first")]
+#[test_case([0, 1], true; "transitive inheriting provider first")]
+#[test_case([1, 0], true; "transitive plain provider first")]
+fn unique_target_inherits_defaults_from_its_selected_mixin(order: [usize; 2], transitive: bool) {
+    let inheriting = if transitive {
+        INHERITING_K.replace(
+            "integer K with [M]",
+            "@mixin integer Bridge with [M]\ninteger K with [Bridge]",
+        )
+    } else {
+        INHERITING_K.to_owned()
+    };
+    compare_default_with_conflict(
+        &[("inheriting", &inheriting), ("plain", PLAIN_M)],
+        &order,
+        1,
+        "example#M",
+        Some(&Kind::DefaultMismatch("example#S$x".into())),
+    );
+}
+
+#[test_case([0, 1, 2], "1"; "matching ABC")]
+#[test_case([0, 2, 1], "1"; "matching ACB")]
+#[test_case([1, 0, 2], "1"; "matching BAC")]
+#[test_case([1, 2, 0], "1"; "matching BCA")]
+#[test_case([2, 0, 1], "1"; "matching CAB")]
+#[test_case([2, 1, 0], "1"; "matching CBA")]
+#[test_case([0, 1, 2], "2"; "differing ABC")]
+#[test_case([0, 2, 1], "2"; "differing ACB")]
+#[test_case([1, 0, 2], "2"; "differing BAC")]
+#[test_case([1, 2, 0], "2"; "differing BCA")]
+#[test_case([2, 0, 1], "2"; "differing CAB")]
+#[test_case([2, 1, 0], "2"; "differing CBA")]
+#[test_case([0, 1, 2], "null"; "null ABC")]
+#[test_case([0, 2, 1], "null"; "null ACB")]
+#[test_case([1, 0, 2], "null"; "null BAC")]
+#[test_case([1, 2, 0], "null"; "null BCA")]
+#[test_case([2, 0, 1], "null"; "null CAB")]
+#[test_case([2, 1, 0], "null"; "null CBA")]
+fn ambiguous_mixin_application_only_defers_defaults_it_can_change(order: [usize; 3], value: &str) {
+    let inheriting_text = format!("{HEADER}{INHERITING_K}");
+    let inheriting = parse_document(&inheriting_text).unwrap();
+    let plain = parse_document(&format!("{HEADER}{PLAIN_M}")).unwrap();
+    let application = format!("@default({value})");
+    let apply_text = format!("{HEADER}apply M {application}");
+    let applied = parse_document(&apply_text).unwrap();
+    let files = [
+        ("inheriting", &inheriting),
+        ("plain", &plain),
+        ("applied", &applied),
+    ];
+    let control = assemble_with_diagnostics(&files[..1]);
+    let [missing] = control.diagnostics.as_slice() else {
+        panic!("{control:?}");
+    };
+    assert_eq!(missing.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&inheriting_text[missing.primary.span.clone()], "x");
+
+    if value == "null" {
+        let plain_control = assemble_with_diagnostics(&files[1..]);
+        let [invalid] = plain_control.diagnostics.as_slice() else {
+            panic!("{plain_control:?}");
+        };
+        assert_eq!(invalid.kind, Kind::InvalidDefaultValue("example#M".into()));
+        assert_eq!(&apply_text[invalid.primary.span.clone()], application);
+    } else {
+        assert!(assemble(&files[1..]).is_ok());
+    }
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#M".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let expected = if value == "1" {
+        control.diagnostics
+    } else {
+        Vec::new()
+    };
+    assert_eq!(defaults, expected);
+}
 
 #[test_case([0, 1, 2, 3]; "ABCD")]
 #[test_case([0, 1, 3, 2]; "ABDC")]

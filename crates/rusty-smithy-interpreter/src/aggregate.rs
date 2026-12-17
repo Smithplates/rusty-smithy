@@ -178,7 +178,7 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         [root, target]
             .iter()
             .any(|id| declarations.get(*id).is_some_and(|d| d.has_kind_conflict))
-            || defaults.occurrences.affects_default(id, target)
+            || defaults.occurrences.affects_default(root, id, target)
             || defaults.enum_wires.checked.contains_key(target)
     }
 
