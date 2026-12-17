@@ -166,6 +166,64 @@ fn duplicate_control_reports_same_error_before_version(prefix: &str, key: &str, 
     );
 }
 
+const AMBIGUOUS_CONTROL: &str = "$x:[#re\"\"\"\nabc\"]\n";
+const BLOCK_DUPLICATE: &str = "$x:[\"\"\"\n\" \"\"\" #hex\"zz\"]\n";
+
+#[test_case("2.1"; "explicit minor")]
+#[test_case("2"; "bare major")]
+fn duplicate_precedes_invalid_hex_after_ambiguous_block(version: &str) {
+    let declaration = format!("$version:\"{version}\"\n");
+    let controls = format!("{AMBIGUOUS_CONTROL}{BLOCK_DUPLICATE}");
+    let late = parse_document(&format!("{controls}{declaration}")).unwrap_err();
+    let early = parse_document(&format!("{declaration}{controls}")).unwrap_err();
+    assert_eq!(late.message, "duplicate control key");
+    assert_eq!(
+        late.span,
+        AMBIGUOUS_CONTROL.len() + 1..AMBIGUOUS_CONTROL.len() + 2
+    );
+    assert_eq!(early.message, late.message);
+    assert_eq!(
+        early.span,
+        declaration.len() + late.span.start..declaration.len() + late.span.end
+    );
+}
+
+#[test_case("2.1"; "explicit minor")]
+#[test_case("2"; "bare major")]
+fn ambiguous_block_with_valid_hex_keeps_the_decoded_value(version: &str) {
+    let source =
+        format!("{AMBIGUOUS_CONTROL}$x:[\"\"\"\n\" \"\"\" #hex\"61\"]\n$version:\"{version}\"");
+    let document = parse_document(&source).unwrap();
+    let [control, declaration] = document.statements.as_slice() else {
+        panic!("expected one control and a version declaration");
+    };
+    assert!(matches!(declaration.kind, StatementKind::Version(_)));
+    let StatementKind::Control { value, .. } = &control.kind else {
+        panic!("expected control");
+    };
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    assert_eq!(
+        items.last().and_then(|item| item.string_value()),
+        Some("YQ==")
+    );
+}
+
+#[test_case("", "#", "tagged string literals require Smithy 2.1"; "omitted version")]
+#[test_case("$version:\"2.0\"\n", "#", "tagged string literals require Smithy 2.1"; "legacy version")]
+#[test_case("$version:\"2.2\"\n", "\"2.2\"", "unsupported Smithy version"; "unsupported version")]
+fn ambiguous_block_duplicate_requires_a_supported_version(
+    declaration: &str,
+    token: &str,
+    message: &str,
+) {
+    let source = format!("{AMBIGUOUS_CONTROL}{BLOCK_DUPLICATE}{declaration}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], token);
+}
+
 #[test_case("2", " !"; "bare major with trailing junk")]
 #[test_case("2.1", " !"; "explicit minor with trailing junk")]
 #[test_case("2.1", ""; "completed control before document retry")]

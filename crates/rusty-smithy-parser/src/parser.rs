@@ -51,7 +51,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     parser.skip_whitespace();
     let late_version = parser.current.kind == Kind::Dollar
         && !source[parser.current.span.start..].starts_with("$version:");
-    let (first, needs_latest) = parse_with_retries(parser);
+    let (first, first_version) = parse_with_retries(parser);
     if first.is_ok() || !late_version {
         return first;
     }
@@ -59,21 +59,46 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     // independent block choices and never mix grammars within a document.
     let latest = Parser {
         effective_version: Version::V2_1,
+        control_pass: ControlPass::DiscoverVersion,
         ..Parser::new(source)
     };
-    let (second, declared_latest) = parse_with_retries(latest);
-    if needs_latest || declared_latest || second.is_ok() {
+    let (second, discovered_version) = parse_with_retries(latest);
+    if second.is_err()
+        && let Some(version) = discovered_version
+        && version.version == Some(Version::V2_1)
+    {
+        // Once discovery finds a real declaration, diagnose in its grammar
+        // without recovery changing which block alternatives can parse.
+        let strict = Parser {
+            effective_version: Version::V2_1,
+            control_pass: ControlPass::ReplayVersion(version),
+            ..Parser::new(source)
+        };
+        let (replay, replay_version) = parse_with_retries(strict);
+        if replay.is_err() && version.matches_replay(replay_version) {
+            return replay;
+        }
+    }
+    if second.is_ok()
+        || [first_version, discovered_version]
+            .into_iter()
+            .flatten()
+            .any(|decision| decision.version != Some(Version::V2_0))
+    {
         second
     } else {
         first
     }
 }
 
-fn parse_with_retries(mut parser: Parser<'_>) -> (Result<Document, ParseError>, bool) {
+fn parse_with_retries(
+    mut parser: Parser<'_>,
+) -> (Result<Document, ParseError>, Option<ControlVersion>) {
     let source = parser.source;
     let initial = parser.effective_version;
+    let control_pass = parser.control_pass;
     let mut error = match parse_statements(&mut parser) {
-        Ok(doc) => return (Ok(doc), parser.supports_2_1_syntax()),
+        Ok(doc) => return (Ok(doc), parser.control_version),
         Err(error) => error,
     };
     let mut decision = parser.control_version;
@@ -86,25 +111,30 @@ fn parse_with_retries(mut parser: Parser<'_>) -> (Result<Document, ParseError>, 
         parser = Parser {
             alternatives: parser.alternatives,
             effective_version: initial,
+            control_pass,
             ..Parser::new(source)
         };
         let retry = match parse_statements(&mut parser) {
-            Ok(doc) => return (Ok(doc), parser.supports_2_1_syntax()),
+            Ok(doc) => return (Ok(doc), parser.control_version),
             Err(error) => error,
         };
-        // Prefer a declaration (or end of controls) beyond an apparent
-        // version inside a block. Keep the diagnostic from that same parse.
-        if let Some(next) = parser.control_version
-            && decision.is_none_or(|old| next.offset > old.offset)
-        {
+        let next = parser.control_version;
+        let prefer_retry = match control_pass {
+            // In a replay only replace errors from a different interpretation
+            // of where the declaration is. Keep the first applicable error.
+            ControlPass::ReplayVersion(version) => {
+                !version.matches_replay(decision) && version.matches_replay(next)
+            }
+            // Discovery prefers a declaration (or end of controls) beyond
+            // an apparent version inside a block.
+            _ => next.is_some_and(|next| decision.is_none_or(|old| next.offset > old.offset)),
+        };
+        if prefer_retry {
             error = retry;
-            decision = Some(next);
+            decision = next;
         }
     }
-    (
-        Err(error),
-        decision.is_some_and(|d| d.version != Some(Version::V2_0)),
-    )
+    (Err(error), decision)
 }
 
 fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
@@ -183,16 +213,31 @@ fn documentation_statement(comment: SpannedText) -> Statement {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ControlVersion {
     offset: usize,
     version: Option<Version>,
+}
+
+impl ControlVersion {
+    fn matches_replay(self, found: Option<Self>) -> bool {
+        // A syntax error can stop the replay before it reaches the declaration.
+        found.is_none_or(|found| found == self)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ControlPass {
+    Normal,
+    DiscoverVersion,
+    ReplayVersion(ControlVersion),
 }
 
 struct Parser<'a> {
     source: &'a str,
     current: Token,
     effective_version: Version,
+    control_pass: ControlPass,
     control_version: Option<ControlVersion>,
     control_error: Option<ParseError>,
     documentation: Vec<SpannedText>,
@@ -207,6 +252,7 @@ impl<'a> Parser<'a> {
             source,
             current: next_token(source, 0, false),
             effective_version: Version::V2_0,
+            control_pass: ControlPass::Normal,
             control_version: None,
             control_error: None,
             documentation: Vec::new(),
@@ -690,7 +736,9 @@ impl<'a> Parser<'a> {
 
     // Only the speculative 2.1 pass can defer an error while locating the version.
     fn defer_control_error(&mut self, error: ParseError) -> Result<(), ParseError> {
-        if self.control_version.is_some() || !self.supports_2_1_syntax() {
+        if !matches!(self.control_pass, ControlPass::DiscoverVersion)
+            || self.control_version.is_some()
+        {
             return Err(error);
         }
         let _ = self.control_error.get_or_insert(error);
