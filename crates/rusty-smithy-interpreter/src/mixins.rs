@@ -127,15 +127,19 @@ pub(super) fn expand<E>(
     Ok(())
 }
 
+// Keep a malformed annotation on its original application for validation.
+fn is_malformed_indexed(id: &str, value: &Value) -> bool {
+    id == INDEXED && !is_valid_indexed_value(value)
+}
+
 fn inherit_traits(into: &mut Traits, from: &Traits) {
     let local = match from.get(MIXIN) {
         Some(Value::Object(config)) => config.get("localTraits"),
         _ => None,
     };
     for (id, value) in from {
-        // Keep a malformed annotation on its original application for validation.
         if id == MIXIN
-            || (id == INDEXED && !is_valid_indexed_value(value))
+            || is_malformed_indexed(id, value)
             || matches!(local, Some(Value::Array(ids)) if ids.iter().any(|v| matches!(v, Value::String(name) if name == id)))
         {
             continue;
@@ -278,7 +282,9 @@ impl Model {
                     // A mixin member's index is invalid and stays on its declaration.
                     let inherited = values
                         .iter()
-                        .filter(|(id, _)| id.as_str() != IDX)
+                        .filter(|(id, value)| {
+                            id.as_str() != IDX && !is_malformed_indexed(id, value)
+                        })
                         .map(|(id, value)| (id.clone(), value.clone()));
                     member_traits
                         .entry(format!("{id}${}", field.name))
