@@ -11,6 +11,10 @@ use crate::{
 use crate::defaults::ID as DEFAULT;
 const REQUIRED: &str = "smithy.api#required";
 
+fn is_string_kind(kind: &str) -> bool {
+    matches!(kind, "string" | "enum")
+}
+
 pub(super) enum Origin<'a> {
     Named(NamedOrigin<'a>),
     Inline {
@@ -423,9 +427,9 @@ impl Model {
             })
     }
 
-    pub(super) fn is_non_string_target(&self, container: &str, target: &str) -> bool {
-        self.non_string_target(crate::mixins::namespace(container), target, None)
-            .is_some()
+    pub(super) fn is_string_target(&self, namespace: &str, target: &str) -> bool {
+        self.member_target_kind(namespace, target)
+            .is_some_and(is_string_kind)
     }
 
     fn non_string_target<'target>(
@@ -443,7 +447,7 @@ impl Model {
             };
         }
         self.member_target_kind(namespace, target)
-            .filter(|kind| !matches!(*kind, "string" | "enum"))
+            .filter(|kind| !is_string_kind(kind))
             .map(|_| target)
     }
 

@@ -198,6 +198,13 @@ pub enum DiagnosticKind {
     MixinTrait(String),
     /// An operation marked as a trait definition.
     InvalidOperationTraitDefinition(String),
+    /// A service or resource marked as a trait definition.
+    InvalidEntityTraitDefinition {
+        /// Smithy shape keyword.
+        shape_kind: &'static str,
+        /// Shape ID.
+        id: String,
+    },
     /// An operation's effective mixin trait is not an object.
     InvalidOperationMixin(String),
     /// Missing shape or member in an apply statement.
@@ -342,6 +349,9 @@ impl fmt::Display for DiagnosticKind {
             Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::InvalidOperationTraitDefinition(id) => {
                 write!(f, "{} cannot apply to operation {id}", crate::TRAIT_ID)
+            }
+            Self::InvalidEntityTraitDefinition { shape_kind, id } => {
+                write!(f, "{} cannot apply to {shape_kind} {id}", crate::TRAIT_ID)
             }
             Self::InvalidOperationMixin(id) => {
                 write!(f, "expected object for {} on operation {id}", crate::mixins::MIXIN)
