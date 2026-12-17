@@ -7,7 +7,7 @@ use crate::{
     shape_id::ShapeId,
 };
 
-use super::is_kind;
+use super::{Evidence, is_kind};
 
 pub(super) const SYNTHETIC_ENUM: &str = "smithy.synthetic#enum";
 
@@ -121,25 +121,6 @@ impl Vertex<'_> {
             &self.forward
         }
     }
-
-    pub(super) fn neighbors<'a>(
-        &'a self,
-        reverse: bool,
-        labels: &'a [&str],
-    ) -> impl Iterator<Item = usize> + 'a {
-        // Java's deprecated bound selector follows incoming resource
-        // bindings in both directions, never ordinary operation bindings.
-        let owners = (self.kind == "resource" && labels.contains(&"bound"))
-            .then_some(&self.reverse)
-            .into_iter()
-            .flatten()
-            .filter(|(label, _)| *label == "resource");
-        self.edges(reverse)
-            .iter()
-            .filter(move |(label, _)| is_selected_label(self.kind, label, labels))
-            .chain(owners)
-            .map(|&(_, index)| index)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -151,6 +132,7 @@ pub(super) struct Graph<'a> {
     pub has_missing_errors: bool,
     pub has_required_traits: bool,
     pub string_targets: Vec<usize>,
+    pub uncertain_edges: BTreeSet<(usize, &'static str, usize)>,
     declared_operations: Vec<(usize, usize)>,
     missing: Vec<MissingEdge<'a>>,
 }
@@ -164,15 +146,15 @@ impl<'a> Graph<'a> {
             const EDGES: &[&str] = &["resource", "operation"];
             let mut leaves = Vec::new();
             let mut remaining = Vec::with_capacity(self.nodes.len());
-            for (i, node) in self.nodes.iter().enumerate() {
-                let count = node.neighbors(false, EDGES).count();
+            for i in 0..self.nodes.len() {
+                let count = self.neighbors(i, false, EDGES, Evidence::Possible).count();
                 remaining.push(count);
                 if count == 0 {
                     leaves.push(i);
                 }
             }
             while let Some(child) = leaves.pop() {
-                let mut parents = self.nodes[child].neighbors(true, EDGES);
+                let mut parents = self.neighbors(child, true, EDGES, Evidence::Possible);
                 if let (Some(parent), None) = (parents.next(), parents.next()) {
                     remaining[parent] -= 1;
                     if remaining[parent] == 0 {
@@ -230,8 +212,8 @@ impl<'a> Graph<'a> {
             // Java exposes the synthetic key only for string enums whose
             // effective members all have string values. It has no model edge.
             if graph.nodes[index].kind == "enum"
-                && let Some(items) = graph.nodes[index]
-                    .neighbors(false, &["member"])
+                && let Some(items) = graph
+                    .neighbors(index, false, &["member"], Evidence::Definite)
                     .map(|i| enum_definition(&graph.nodes[i]))
                     .collect::<Option<Vec<_>>>()
             {
@@ -275,11 +257,10 @@ impl<'a> Graph<'a> {
         for (id, shape) in &model.shapes {
             let mut strip = |role, target: &str| {
                 if let Some(&dest) = self.ids.get(target) {
-                    valid.get_or_insert_with(|| self.clone()).unlink(
-                        self.ids[id],
-                        relationship_label(role),
-                        dest,
-                    );
+                    let _ = valid
+                        .get_or_insert_with(|| self.clone())
+                        .uncertain_edges
+                        .insert((self.ids[id], relationship_label(role), dest));
                 }
             };
             if let Some(entity) = shape.entity() {
@@ -304,12 +285,59 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let valid = valid?;
+        let mut valid = valid?;
+        valid.independent = OnceCell::new();
         let mut independent = self.clone();
-        for &(owner, dest) in &self.declared_operations {
-            independent.unlink(owner, "operation", dest);
-        }
+        independent.independent = OnceCell::new();
+        independent.uncertain_edges.extend(
+            self.declared_operations
+                .iter()
+                .map(|&(owner, dest)| (owner, "operation", dest)),
+        );
         Some([valid, independent])
+    }
+
+    pub(super) fn neighbors<'b>(
+        &'b self,
+        index: usize,
+        reverse: bool,
+        labels: &'b [&str],
+        evidence: Evidence,
+    ) -> impl Iterator<Item = usize> + 'b {
+        let node = &self.nodes[index];
+        // `bound` follows incoming resource bindings in either direction.
+        let owners = (node.kind == "resource" && labels.contains(&"bound"))
+            .then_some(&node.reverse)
+            .into_iter()
+            .flatten()
+            .filter(move |&&(label, next)| {
+                label == "resource" && self.edge_is_evidence(index, label, next, true, evidence)
+            });
+        node.edges(reverse)
+            .iter()
+            .filter(move |&&(label, next)| {
+                is_selected_label(node.kind, label, labels)
+                    && self.edge_is_evidence(index, label, next, reverse, evidence)
+            })
+            .chain(owners)
+            .map(|&(_, next)| next)
+    }
+
+    pub(super) fn edge_is_evidence(
+        &self,
+        index: usize,
+        label: &'static str,
+        next: usize,
+        reverse: bool,
+        evidence: Evidence,
+    ) -> bool {
+        evidence == Evidence::Possible
+            || self.uncertain_edges.is_empty()
+            || !self.uncertain_edges.contains(&if reverse {
+                (next, label, index)
+            } else {
+                (index, label, next)
+            })
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
@@ -345,16 +373,6 @@ impl<'a> Graph<'a> {
     fn link(&mut self, source: usize, label: &'static str, dest: usize) {
         self.nodes[source].forward.push((label, dest));
         self.nodes[dest].reverse.push((label, source));
-    }
-
-    fn unlink(&mut self, source: usize, label: &'static str, dest: usize) {
-        self.independent = OnceCell::new();
-        self.nodes[source]
-            .forward
-            .retain(|&edge| edge != (label, dest));
-        self.nodes[dest]
-            .reverse
-            .retain(|&edge| edge != (label, source));
     }
 
     fn relationship(

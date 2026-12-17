@@ -163,6 +163,79 @@ string Text
     check_errors(&source, &errors);
 }
 
+#[test_case(
+    "service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(-[operation]-> operation))",
+    true, true; "removing declared operation cannot create a negative alternative"
+)]
+#[test_case(
+    "service:test(:is(:test(-[operation]-> operation):test(-[resource]-> string), :test(:not(:root(service -[operation]-> operation)))))",
+    true, true; "nested predicate and root retain the declared operation"
+)]
+#[test_case(
+    "service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(~> string))",
+    true, false; "removing invalid resource cannot create a negative closure"
+)]
+#[test_case(
+    "service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(:not(-[operation]-> operation)):test(-[resource]-> string))",
+    true, true; "double negation still requires the declared operation"
+)]
+#[test_case(
+    "service:test(:is(:test(-[operation]-> operation):test(-[resource]-> string), :test(-[resource]-> string)))",
+    false, true; "nested resource-only alternative remains independent"
+)]
+#[test_case(
+    "service:test(:is(:test(-[operation]-> operation):test(-[resource]-> string), :test(-[operation]-> operation)))",
+    false, false; "nested operation-only alternative survives invalid resource"
+)]
+#[test_case(
+    "service:not(-[operation]-> [trait|documentation])",
+    false, false; "unknown operation trait retains ordinary negation behavior"
+)]
+fn service_selector_needs_original_evidence(
+    selector: &str,
+    rejected: bool,
+    repaired_rejected: bool,
+) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+@mark service Api {{ operations: [Missing], resources: [Text] }}
+string Text
+"#
+    );
+    let rejection = (
+        Kind::InvalidTraitTarget {
+            target: "example#Api".into(),
+            trait_id: "example#mark".into(),
+            selector: selector.into(),
+        },
+        "@mark",
+    );
+    let repaired = source.replace("resources: [Text]", "resources: [R]")
+        + "operation Missing {}\nresource R {}\n";
+    if repaired_rejected {
+        check_errors(&repaired, std::slice::from_ref(&rejection));
+    } else {
+        let doc = parse_document(&repaired).unwrap();
+        assert!(assemble(&[("service.smithy", &doc)]).is_ok());
+    }
+    let mut errors = vec![
+        missing_operation(),
+        (
+            Kind::InvalidRelationship {
+                property: "resources",
+                target: "example#Text".into(),
+            },
+            "Text",
+        ),
+    ];
+    if rejected {
+        errors.push(rejection);
+    }
+    check_errors(&source, &errors);
+}
+
 #[test]
 fn same_selector_checks_placeholder_dependence_per_target() {
     let selector = "service:test(-[operation]-> operation) -[resource]-> string";

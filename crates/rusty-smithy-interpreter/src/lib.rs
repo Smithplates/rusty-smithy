@@ -965,9 +965,7 @@ fn assemble_pass<'d, E>(
         (&expansion, &rejected),
         &mut record,
     )?;
-    if let Some(owner) = service
-        && !blocked
-        && errors == 1
+    if let Some(owner) = service.filter(|_| !blocked && errors == 1)
         // Replacing a mixin binding would also change its expanded consumers.
         && !parents.values().flatten().any(|parent| parent.id == owner)
     {

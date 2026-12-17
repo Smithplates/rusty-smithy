@@ -254,7 +254,7 @@ pub(super) struct Context<'a> {
     bindings: Rc<Bindings<'a>>,
     writes: usize,
     // Predicate addresses are stable for the lifetime of the borrowed selector.
-    predicates: BTreeMap<*const Predicate<'a>, Effects<'a>>,
+    predicates: BTreeMap<(*const Predicate<'a>, Option<Evidence>), Effects<'a>>,
 }
 
 // A union branch or recursive argument returns to its suspended producer.
@@ -485,6 +485,7 @@ impl<'a> Frame<'a> {
                 let i = walk.top_down(
                     context.graph,
                     args,
+                    context.probe.unwrap_or(Evidence::Definite),
                     |arg, j, exclude| {
                         let check = if exclude {
                             Check::Negated
@@ -690,10 +691,12 @@ impl<'a> Context<'a> {
         starts: impl Iterator<Item = usize>,
         arg: &'a Selector<'a>,
         before: &Rc<Bindings<'a>>,
+        evidence: Evidence,
     ) -> Rc<Candidates> {
         let mut output = Candidates::new();
         for i in starts {
             let mut probe = self.probe(before, None);
+            probe.probe = Some(evidence);
             probe.collect_candidates(i, &arg.steps, &mut output);
             if matches!(arg.steps.first(), Some(Step::Root(..))) {
                 break;
@@ -732,9 +735,9 @@ impl<'a> Context<'a> {
                 definite: Rc::new(definite),
             };
         }
-        let possible = (self.graph.has_required_traits
+        let possible = ((self.graph.has_required_traits || !self.graph.uncertain_edges.is_empty())
             && (arg.stream_len != 0 || arg.reads_error_value()))
-        .then(|| self.candidates(std::iter::once(i), arg, &self.bindings));
+        .then(|| self.candidates(std::iter::once(i), arg, &self.bindings, Evidence::Possible));
         let definite = self.capture(i, arg);
         let mut possible = possible.filter(|values| values.keys().any(|j| !definite.contains(j)));
         if let Some(values) = &mut possible {
@@ -758,7 +761,7 @@ impl<'a> Context<'a> {
             output
         };
         self.graph
-            .evaluate(selector, Rc::new(starts), Goal::Set)
+            .evaluate(selector, Rc::new(starts), Goal::Set, Evidence::Definite)
             .collect()
     }
 
@@ -775,7 +778,12 @@ impl<'a> Context<'a> {
             if self.graph.has_required_traits && matches!(check, Check::Negated) {
                 return arg.check(self.graph, (i, None), Goal::Exists) != Some(false);
             }
-            return arg.test(self.graph, i, membership);
+            let evidence = if matches!(check, Check::Negated) {
+                self.graph.negated_evidence(Evidence::Definite)
+            } else {
+                Evidence::Definite
+            };
+            return arg.test(self.graph, i, membership, evidence);
         }
         let goal = Goal::predicate(i, membership);
         if let [Step::Get(name)] = arg.selector.steps.as_slice()
@@ -787,7 +795,7 @@ impl<'a> Context<'a> {
         let generation = self.writes;
         let speculative = self.probe.is_some();
         let mut evaluate = || {
-            let key = std::ptr::from_ref(arg);
+            let key = (std::ptr::from_ref(arg), self.probe);
             if let Some(effects) = self.predicates.get(&key)
                 && let Some(matched) = effects.replay(i, &mut self.bindings, &mut self.writes)
             {
@@ -800,10 +808,7 @@ impl<'a> Context<'a> {
                 // A possible negation needs only the absence of a definite
                 // witness. A definite negation must exclude even possible ones.
                 if matches!(check, Check::Negated) {
-                    self.probe = Some(match evidence {
-                        Evidence::Possible => Evidence::Definite,
-                        Evidence::Definite => Evidence::Possible,
-                    });
+                    self.probe = Some(evidence.opposite());
                 }
                 let matched = self.run(i, &selector.steps, &mut |j, _| !membership || i == j);
                 self.probe = Some(evidence);
@@ -818,7 +823,8 @@ impl<'a> Context<'a> {
             }
             // Keep the entire pure suffix together: a captured error must
             // satisfy every local filter under the same assumption.
-            let negated = graph.has_required_traits && matches!(check, Check::Negated);
+            let negated = matches!(check, Check::Negated)
+                && (graph.has_required_traits || !graph.uncertain_edges.is_empty());
             let mut end = selector.stream_len;
             if negated {
                 while end > 0 && !selector.steps[end - 1].uses_variables() {
@@ -832,7 +838,13 @@ impl<'a> Context<'a> {
                     return !membership || i == j;
                 }
                 let starts = Rc::new(Matches::from([j]));
-                if goal.satisfied(&graph.evaluate_steps(tail, starts, goal, Some(selector))) {
+                if goal.satisfied(&graph.evaluate_steps(
+                    tail,
+                    starts,
+                    goal,
+                    Some(selector),
+                    Evidence::Definite,
+                )) {
                     return true;
                 }
                 // A possible witness defeats negation but must not stop
@@ -956,7 +968,7 @@ impl<'a> Context<'a> {
                 && node.required_trait.is_some()
                 && !step.uses_variables() =>
             {
-                graph.matches_filter(step, i)
+                graph.matches_filter(step, i, Evidence::Definite)
             }
             _ if self.probe == Some(Evidence::Possible) && step.is_single_filter() => {
                 let (args, check) = match step {
@@ -1102,6 +1114,7 @@ impl<'a> Context<'a> {
         frames: &[Frame<'a>],
     ) -> Option<Source<'a>> {
         let graph = self.graph;
+        let evidence = self.probe.unwrap_or(Evidence::Definite);
         Some(match step {
             Step::Get(name) => {
                 // A later store may replace this binding during iteration.
@@ -1133,12 +1146,12 @@ impl<'a> Context<'a> {
                     && path.steps.iter().all(Step::is_simple_filter) =>
             {
                 let start = Rc::new(Matches::from([i]));
-                let output =
-                    cache
-                        .ordinary
-                        .search(start, Goal::Set, graph.nodes.len(), |starts, goal| {
-                            graph.evaluate(arg, starts, goal)
-                        });
+                let output = cache.ordinary[Evidence::Definite as usize].search(
+                    start,
+                    Goal::Set,
+                    graph.nodes.len(),
+                    |starts, goal| graph.evaluate(arg, starts, goal, Evidence::Definite),
+                );
                 // Independent filters commute with binding reads. Keep full
                 // closures for cycle detection and recheck bindings on emission.
                 let mut filtered = cache.filtered.borrow_mut();
@@ -1149,7 +1162,11 @@ impl<'a> Context<'a> {
                             .iter()
                             .filter(|step| !step.uses_variables())
                             .fold(closure, |current, step| {
-                                graph.apply_steps(std::slice::from_ref(step), current)
+                                graph.apply_steps(
+                                    std::slice::from_ref(step),
+                                    current,
+                                    Evidence::Definite,
+                                )
                             })
                     });
                     sets.push(Rc::clone(values));
@@ -1163,14 +1180,19 @@ impl<'a> Context<'a> {
             ),
             Step::TopDown(args) => Source::TopDown(args, Walk::new(i)),
             Step::Neighbor(reverse, labels) => {
-                Source::Shapes(Box::new(graph.nodes[i].neighbors(*reverse, labels)))
+                Source::Shapes(Box::new(graph.neighbors(i, *reverse, labels, evidence)))
             }
-            Step::Closure => Source::Shapes(Box::new(graph.walk_closure(i))),
+            Step::Closure => Source::Shapes(Box::new(graph.walk_closure(i, evidence))),
             Step::Root(_, arg, results) => {
                 if self.probe.is_some() {
-                    let seeds = results
-                        .emissions
-                        .get_or_init(|| self.candidates(0..graph.root_count, arg, &Rc::default()));
+                    let evidence = if graph.uncertain_edges.is_empty() {
+                        Evidence::Possible
+                    } else {
+                        evidence
+                    };
+                    let seeds = results.emissions[evidence as usize].get_or_init(|| {
+                        self.candidates(0..graph.root_count, arg, &Rc::default(), evidence)
+                    });
                     return Some(Source::Candidates(Rc::clone(seeds), 0));
                 }
                 // Preserve order and repeated emissions before a write.
@@ -1185,9 +1207,9 @@ impl<'a> Context<'a> {
                 let values = if filters.is_empty() {
                     seeds
                 } else {
-                    results
-                        .filtered
-                        .get_or_init(|| graph.apply_steps(filters, Rc::clone(seeds)))
+                    results.filtered.get_or_init(|| {
+                        graph.apply_steps(filters, Rc::clone(seeds), Evidence::Definite)
+                    })
                 };
                 Source::Shapes(Box::new(values.iter().copied()))
             }

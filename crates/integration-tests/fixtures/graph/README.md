@@ -53,6 +53,12 @@ an operation's input or output. A target that needs the declared service
 operation must still match without invalid entity or operation relationships.
 Targets that match without declared service operations keep their original
 result, even for another application of the same selector.
+Excluded edges can still defeat negation during evidence checks. For
+`service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(-[operation]-> operation))`,
+an unresolved operation and a string in `resources` cannot make either
+alternative valid. After both relationships are corrected, pinned Java
+reports `TraitTarget` on `@mark`; Rust reports `InvalidTraitTarget` before
+and after correction.
 Pinned Java reports only the unresolved references and syntactic ID
 events with `Api.operations: [Missing]`, whether `Other` is absent,
 references `Absent`, or shares `Missing`. Java accepts the positive
