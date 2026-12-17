@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{Shape, SimpleType, Target};
 
@@ -7,7 +7,7 @@ use crate::{
     Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, member_traits, prelude,
 };
 
-const DEFAULT: &str = "smithy.api#default";
+pub(super) const DEFAULT: &str = "smithy.api#default";
 const REQUIRED: &str = "smithy.api#required";
 
 impl Model {
@@ -36,12 +36,17 @@ impl Model {
     pub(super) fn check_aggregates<E>(
         &self,
         aggregates: &[(&str, &str, &Shape)],
+        defaults: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
         for &(id, source, shape) in aggregates {
             let name = &shape.name.span;
             for (index, kind) in self.aggregate_errors(id) {
+                let related = match &kind {
+                    DiagnosticKind::InvalidDefaultTarget(target) => defaults.get(target).cloned(),
+                    _ => None,
+                };
                 let span = index
                     .and_then(|i| shape.kind.members().get(i))
                     .map_or(name, |member| match (&kind, &member.target) {
@@ -56,7 +61,7 @@ impl Model {
                 emit(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, span),
-                    related: None,
+                    related,
                 })?;
             }
             if recursive.contains(id) {

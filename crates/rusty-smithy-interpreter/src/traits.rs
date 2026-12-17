@@ -99,19 +99,25 @@ impl Applications {
         }
     }
 
-    pub(super) fn into_traits(self) -> BTreeMap<String, Traits> {
-        self.values
+    pub(super) fn into_traits(self) -> (BTreeMap<String, Traits>, BTreeMap<String, SourceRange>) {
+        let mut defaults = BTreeMap::new();
+        let traits = self
+            .values
             .into_iter()
             .map(|(target, values)| {
-                (
-                    target,
-                    values
-                        .into_iter()
-                        .map(|(id, (value, _))| (id, value))
-                        .collect(),
-                )
+                let traits = values
+                    .into_iter()
+                    .map(|(id, (value, location))| {
+                        if id == crate::aggregate::DEFAULT {
+                            drop(defaults.insert(target.clone(), location));
+                        }
+                        (id, value)
+                    })
+                    .collect();
+                (target, traits)
             })
-            .collect()
+            .collect();
+        (traits, defaults)
     }
 }
 
