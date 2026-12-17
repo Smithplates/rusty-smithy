@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusty_smithy_ast::Lifecycle;
 
 use super::{Report, ResolvedResource};
-use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape};
+use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape, mixins::namespace};
 
 impl ResolvedResource {
     pub(super) fn bindings(&self) -> impl Iterator<Item = (&'static str, &str)> {
@@ -143,16 +143,19 @@ impl Model {
         };
         for (member, traits) in self.members_with_traits(structure, shape) {
             let required = traits.is_some_and(|values| values.contains_key("smithy.api#required"));
-            if let Some(MetadataValue::String(name)) =
+            if let Some(value) =
                 traits.and_then(|values| values.get("smithy.api#resourceIdentifier"))
             {
+                let MetadataValue::String(name) = value else {
+                    return Err(member.name.clone());
+                };
                 let declared = resource.identifiers.contains_key(name);
                 if inferred && !declared {
                     continue;
                 }
                 if !declared
                     || !required
-                    || self.is_non_string_target(structure, &member.target)
+                    || !self.is_string_target(namespace(structure), &member.target)
                     || explicit.insert(name.as_str(), (member, required)).is_some()
                 {
                     return Err(name.clone());

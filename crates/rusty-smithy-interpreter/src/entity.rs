@@ -4,7 +4,7 @@ use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, SourceRange, UNIT,
-    operation, prelude, shape_id,
+    has_trait_definition, operation, prelude, shape_id,
 };
 
 mod closure;
@@ -210,7 +210,7 @@ impl Model {
     /// Validate service and resource targets, bindings, cycles and contextual names.
     ///
     /// # Errors
-    /// Returns the first invalid relationship or closure.
+    /// Returns the first invalid trait definition, relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
         self.check_entities(&mut |_, _, _, kind| Err(kind))
     }
@@ -218,6 +218,17 @@ impl Model {
     fn check_entities<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         for (id, shape) in &self.shapes {
             if let Some(entity) = shape.entity() {
+                if has_trait_definition(&self.traits, id) {
+                    report(
+                        id,
+                        "trait",
+                        "",
+                        DiagnosticKind::InvalidEntityTraitDefinition {
+                            shape_kind: entity.keyword(),
+                            id: id.clone(),
+                        },
+                    )?;
+                }
                 let relationships = entity.relationships();
                 if matches!(entity, EntityRef::Resource(_))
                     && self.is_mixin(id)
@@ -279,7 +290,7 @@ impl Model {
                 },
             )
             .is_ok(),
-            "identifiers" => !self.is_non_string_target(owner, target),
+            "identifiers" => self.is_string_target(namespace, target),
             "properties" => {
                 target != UNIT
                     && !self.is_operation_or_io(target)

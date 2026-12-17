@@ -161,8 +161,8 @@ impl Model {
         }
         self.shapes
             .get(id)
-            .filter(|shape| !matches!(shape, ResolvedShape::Operation(_)))
             .map(ResolvedShape::keyword)
+            .filter(|kind| traits::can_define_trait(kind))
     }
 
     /// Whether the effective traits mark this shape as a mixin.
