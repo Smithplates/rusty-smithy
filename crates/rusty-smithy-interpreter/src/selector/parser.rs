@@ -163,7 +163,7 @@ impl<'a> Parser<'a> {
             Vec::new()
         } else {
             let first = Key(self.identifier()?);
-            let path = self.path(first)?;
+            let path = self.path(first, true)?;
             validate_root(&path)?;
             path
         };
@@ -188,20 +188,26 @@ impl<'a> Parser<'a> {
         self.take("]").then_some(attribute)
     }
 
-    fn path(&mut self, first: Segment<'a>) -> Option<Vec<Segment<'a>>> {
+    fn path(&mut self, first: Segment<'a>, at_root: bool) -> Option<Vec<Segment<'a>>> {
         let mut path = vec![first];
         self.skip_space();
         while self.take("|") {
-            path.push(self.segment()?);
+            path.push(self.segment(at_root && matches!(path.as_slice(), [Key("trait")]))?);
             self.skip_space();
         }
         Some(path)
     }
 
-    fn segment(&mut self) -> Option<Segment<'a>> {
+    fn segment(&mut self, trait_key: bool) -> Option<Segment<'a>> {
         self.skip_space();
         if !self.take("(") {
-            return self.literal().map(Key);
+            let start = self.0;
+            let name = self.literal()?;
+            if trait_key && !Parser(name).is_trait_id() {
+                self.0 = start;
+                return None;
+            }
+            return Some(Key(name));
         }
         self.skip_space();
         let property = self.identifier()?;
@@ -220,8 +226,8 @@ impl<'a> Parser<'a> {
         self.skip_space();
         let value = if self.take("@{") {
             let prefix = scope?;
-            let first = self.segment()?;
-            let path = self.path(first)?;
+            let first = self.segment(matches!(prefix, [Key("trait")]))?;
+            let path = self.path(first, prefix.is_empty())?;
             self.take("}").then_some(())?;
             if prefix.is_empty() {
                 validate_root(&path)?;
@@ -305,7 +311,6 @@ fn validate_root(path: &[Segment<'_>]) -> Option<()> {
     };
     match path {
         [Key("trait"), Segment::First, ..] => None,
-        [Key("trait"), Key(name), ..] => Parser(name).is_trait_id().then_some(()),
         [Key("service")] | [Key("trait"), ..] => Some(()),
         [Key("service"), Key("version"), tail @ ..] => scalar(tail),
         [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {

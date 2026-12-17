@@ -318,14 +318,11 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[trait|range|min > 1e+]"; "incomplete signed exponent")]
 #[test_case("[trait|range|min > 1.]"; "missing fractional digits")]
 #[test_case("[trait|'not an id' ?= false]"; "invalid quoted trait id")]
-#[test_case("[trait|'bad..ns#info']"; "invalid quoted trait namespace")]
-#[test_case("[@trait: @{'bad..ns#info'} = x]"; "invalid scoped trait namespace")]
 #[test_case("[trait|'example#info$']"; "empty quoted member suffix")]
 #[test_case("[trait|'example#info$1']"; "invalid quoted member identifier")]
 #[test_case("[trait|'example#info$foo$bar']"; "multiple quoted member suffixes")]
 #[test_case("[trait|example#info$foo]"; "unquoted member suffix")]
 #[test_case("[id|name|( length name )=1]"; "attribute function expects one identifier")]
-#[test_case("[trait|1]"; "numeric trait key")]
 #[test_case("$x(*)"; "unsupported variable")]
 #[test_case("[@id @{name} = S]"; "missing scope colon")]
 #[test_case("[@:]"; "empty assertion")]
@@ -344,22 +341,34 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("operation -[bogus]->"; "unknown relationship")]
 #[test_case(&format!("{}*{}", ":not(".repeat(200), ")".repeat(200)); "depth limit")]
 fn malformed_definition_is_reported_once(selector: &str) {
-    check_malformed_selector(selector, "@mark string A\n@mark string B");
+    let _ = check_malformed_selector(selector, "@mark string A\n@mark string B");
 }
 
 #[test]
 fn unused_definition_with_invalid_trait_key() {
-    check_malformed_selector("[trait|'not an id' ?= false]", "string S");
+    assert_eq!(
+        check_malformed_selector("[trait|'not an id' ?= false]", "string S"),
+        7
+    );
 }
 
-fn check_malformed_selector(selector: &str, body: &str) {
+#[test_case("[trait|1]", 7; "numeric trait key")]
+#[test_case("[trait|'bad..ns#info']", 7; "invalid quoted trait namespace")]
+#[test_case("[@trait: @{'bad..ns#info'} = x]", 11; "invalid scoped trait namespace")]
+#[test_case("[@trait: @{1} = x]", 11; "numeric scoped trait key")]
+#[test_case("[@: x = @{trait|  1}]", 18; "relative trait path with whitespace")]
+fn invalid_trait_key_offset(selector: &str, expected: usize) {
+    assert_eq!(check_malformed_selector(selector, "string S"), expected);
+}
+
+fn check_malformed_selector(selector: &str, body: &str) -> usize {
     let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
-    assert!(
-        matches!(report.diagnostics.as_slice(), [error] if matches!(error.kind, DiagnosticKind::InvalidTraitSelector { .. })),
-        "{report:?}"
-    );
+    match report.diagnostics.as_slice() {
+        [error] if let DiagnosticKind::InvalidTraitSelector { offset, .. } = error.kind => offset,
+        _ => panic!("{report:?}"),
+    }
 }
 
 #[test_case("structure > member:test(> string)"; "predicate keeps member")]
