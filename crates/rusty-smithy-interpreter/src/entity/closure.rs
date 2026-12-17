@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use rusty_smithy_ast::SimpleType;
 
@@ -10,9 +11,7 @@ impl Model {
     pub(super) fn check_containment<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         let mut active = BTreeSet::new();
         let mut done = BTreeSet::new();
-        let mut children = BTreeSet::new();
-        let mut shared = false;
-        let mut forks = Vec::new();
+        let mut order = Vec::new();
         for (root, shape) in &self.shapes {
             if !matches!(shape, ResolvedShape::Resource(_)) || done.contains(root) {
                 continue;
@@ -22,6 +21,7 @@ impl Model {
                 if leave {
                     let _ = active.remove(id);
                     let _ = done.insert(id);
+                    order.push(id);
                     continue;
                 }
                 let Some(ResolvedShape::Resource(resource)) = self.shapes.get(id) else {
@@ -32,11 +32,7 @@ impl Model {
                 }
                 let _ = active.insert(id);
                 stack.push((id, true));
-                if resource.resources.len() > 1 {
-                    forks.push(id);
-                }
                 for child in &resource.resources {
-                    shared |= !children.insert(child);
                     if active.contains(child) {
                         report(
                             id,
@@ -49,26 +45,37 @@ impl Model {
                 }
             }
         }
-        // Duplicate paths start at a fork. Linear ancestors and independent roots
-        // sharing a tail need no second walk.
-        if shared {
-            for fork in forks {
-                let mut seen = BTreeSet::new();
-                let mut pending = vec![fork];
-                while let Some(id) = pending.pop() {
-                    if let Some(ResolvedShape::Resource(resource)) = self.shapes.get(id) {
-                        for child in &resource.resources {
-                            if seen.insert(child) {
-                                pending.push(child);
-                            } else {
-                                report(
-                                    id,
-                                    Relationship::new("resources", child),
-                                    DiagnosticKind::MultipleBindings(child.clone()),
-                                )?;
-                            }
-                        }
-                    }
+        // Propagate the outermost forks in parent-first order. Two paths
+        // collide only if they share a fork. Linear tails reuse the same set.
+        let mut incoming = BTreeMap::new();
+        for id in order.into_iter().rev() {
+            let _ = done.remove(id);
+            let ResolvedShape::Resource(resource) = &self.shapes[id] else {
+                continue;
+            };
+            let forks = match incoming.remove(id) {
+                Some(forks) => forks,
+                None if resource.resources.len() > 1 => Rc::new(BTreeSet::from([id])),
+                None => continue,
+            };
+            for child in &resource.resources {
+                // Exclude non-resource targets and already reported back edges.
+                if !done.contains(child) {
+                    continue;
+                }
+                let Some(previous) = incoming.get_mut(child) else {
+                    drop(incoming.insert(child, Rc::clone(&forks)));
+                    continue;
+                };
+                if !forks.is_disjoint(previous) {
+                    report(
+                        id,
+                        Relationship::new("resources", child),
+                        DiagnosticKind::MultipleBindings(child.clone()),
+                    )?;
+                }
+                if !Rc::ptr_eq(previous, &forks) {
+                    Rc::make_mut(previous).extend(forks.iter().copied());
                 }
             }
         }
