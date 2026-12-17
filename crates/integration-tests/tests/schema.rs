@@ -311,6 +311,47 @@ fn reports_invalid_length_without_rejecting_trait_again(bounds: &str, wire: &str
     );
 }
 
+#[test_case("length(max:-1)", "string", "\"x\"", "max must be nonnegative"; "negative length")]
+#[test_case("length(min:2,max:1)", "string", "\"x\"", "min 2 exceeds max 1"; "reversed length")]
+#[test_case("range(min:2,max:1)", "integer", "1", "min 2 exceeds max 1"; "reversed range")]
+#[test_case("range(min:128)", "byte", "1", "128 does not fit byte"; "out of type range")]
+#[test_case("range(min:2,max:128)", "byte", "1", "128 does not fit byte"; "invalid peer suppresses usable minimum")]
+fn invalid_bounds_report_only_the_definition(bounds: &str, kind: &str, wire: &str, reason: &str) {
+    let source =
+        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} {kind} t\n@t({wire}) string Z");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("bounds", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&source[finding.primary.span.clone()], format!("@{bounds}"));
+    assert!(
+        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { reason: actual, .. }
+        if actual.contains(reason)),
+        "{finding:?}"
+    );
+}
+
+#[test_case("range(min:2)", "1", "range min 2"; "valid bound checks both applications")]
+#[test_case("range(min:128)", "false", "expected byte"; "invalid bound preserves node type checks")]
+fn independent_application_errors_survive(bounds: &str, wire: &str, reason: &str) {
+    let source =
+        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} byte t\n@t({wire}) string Z");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("bounds", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .filter(|finding| matches!(&finding.kind,
+        DiagnosticKind::InvalidTraitValue { reason: actual, .. } if actual.contains(reason)))
+            .count(),
+        2,
+        "{:?}",
+        report.diagnostics
+    );
+}
+
 #[test]
 fn matches_java_severities_for_trait_fields_and_omitted_map() {
     let source = include_str!("../fixtures/traits/errors.smithy");
