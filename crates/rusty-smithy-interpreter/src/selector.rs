@@ -11,7 +11,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
     ValidationSources, defaults, indexes,
 };
-use graph::{EvidenceGraphs, Graph, Vertex};
+use graph::{Graph, Vertex};
 
 mod attribute;
 mod graph;
@@ -391,16 +391,18 @@ enum Goal {
     Set,
     Exists,
     Contains(usize),
+    ContainsResource(usize, usize, usize),
     // A recursive miss must still emit the next frontier.
     Reach(usize),
 }
 
 impl Goal {
-    fn predicate(i: usize, membership: bool) -> Self {
-        if membership {
-            Self::Contains(i)
-        } else {
-            Self::Exists
+    fn accepts_index(self, index: usize) -> bool {
+        match self {
+            Self::Set => false,
+            Self::Exists => true,
+            Self::Contains(i) | Self::Reach(i) => index == i,
+            Self::ContainsResource(i, start, end) => index == i || (start..end).contains(&index),
         }
     }
 
@@ -409,6 +411,9 @@ impl Goal {
             Self::Set => false,
             Self::Exists => !set.is_empty(),
             Self::Contains(i) | Self::Reach(i) => set.contains(&i),
+            Self::ContainsResource(i, start, end) => {
+                set.contains(&i) || set.range(start..end).next().is_some()
+            }
         }
     }
 
@@ -1358,16 +1363,18 @@ impl Witness {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Projection {
     Input(ErrorState),
-    Membership(ErrorState, usize),
+    Membership(ErrorState, usize, Option<(usize, usize)>),
     Gates(Vec<bool>),
 }
 
 impl Projection {
     fn input(state: ErrorState, goal: Goal) -> Self {
-        if let Goal::Contains(target) = goal {
-            Self::Membership(state, target)
-        } else {
-            Self::Input(state)
+        match goal {
+            Goal::Contains(target) => Self::Membership(state, target, None),
+            Goal::ContainsResource(target, start, end) => {
+                Self::Membership(state, target, Some((start, end)))
+            }
+            _ => Self::Input(state),
         }
     }
 }
@@ -1401,7 +1408,7 @@ impl<'a> Predicate<'a> {
     }
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool, evidence: Evidence) -> bool {
-        let goal = Goal::predicate(i, membership);
+        let goal = graph.predicate_goal(i, membership);
         *self
             .ordinary
             .borrow_mut()
@@ -1581,7 +1588,7 @@ fn is_kind(kind: &str, selector: &str) -> bool {
     }
 }
 
-impl<'a> Graph<'a> {
+impl Graph<'_> {
     fn select(
         &self,
         selector: &Selector<'_>,
@@ -1603,6 +1610,16 @@ impl<'a> Graph<'a> {
         self.apply_steps(tail, current, evidence)
     }
 
+    fn predicate_goal(&self, index: usize, membership: bool) -> Goal {
+        if membership {
+            self.resource_views(index)
+                .map_or(Goal::Contains(index), |views| {
+                    Goal::ContainsResource(self.resource_origin(index), views.start, views.end)
+                })
+        } else {
+            Goal::Exists
+        }
+    }
     // Steps distribute over unions. Run the local part through every stage,
     // and finish each reached root's continuation once, even across arms.
     fn evaluate(
@@ -1717,20 +1734,28 @@ impl<'a> Graph<'a> {
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
-        if selector.steps.iter().all(Step::is_filter) {
+        let targets = if selector.steps.iter().all(Step::is_filter) {
             let candidates = applications
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
+                .flat_map(|i| {
+                    std::iter::once(i).chain(self.resource_views(i).into_iter().flatten())
+                })
                 .collect();
             self.select(selector, Rc::new(candidates), Evidence::ORDINARY)
         } else {
             self.all(selector, Evidence::ORDINARY)
+        };
+        if self.scoped_vertices().is_empty() {
+            targets
+        } else {
+            Rc::new(targets.iter().map(|&i| self.resource_origin(i)).collect())
         }
     }
 
     fn possible_targets(
         &self,
-        (model, evidence): (&Model, &OnceCell<Option<EvidenceGraphs<'a>>>),
+        (model, evidence): (&Model, &OnceCell<Option<[Self; 2]>>),
         selector: &str,
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
@@ -1743,7 +1768,7 @@ impl<'a> Graph<'a> {
             && let Some(graphs) = evidence.get_or_init(|| self.evidence_graphs(model))
         {
             let mut supported = Matches::new();
-            for graph in graphs.views() {
+            for graph in graphs {
                 let Ok(steps) = parser::parse(selector) else {
                     break;
                 };
@@ -2081,7 +2106,7 @@ impl<'a> Graph<'a> {
                 } else if arg.stream_len == 0 {
                     // Ordinary root seeds can negate an uncertain match.
                     // Share the entire continuation under this evidence instead.
-                    states.extend((0..self.root_count).map(|i| (i, None)));
+                    states.extend(self.root_starts().map(|i| (i, None)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
                     layers.extend(
                         self.error_layers(states, &arg.steps, evidence, fixed, goal, plans),
@@ -2224,7 +2249,7 @@ impl<'a> Graph<'a> {
                 return self.guarded_top_down(args, state.0, evidence);
             }
             Step::Test(args) => args[0].witness(self, state, Goal::Exists, mode),
-            Step::In(arg) => arg.witness(self, state, Goal::Contains(state.0), mode),
+            Step::In(arg) => arg.witness(self, state, self.predicate_goal(state.0, true), mode),
             Step::Not(arg) => self.predicate_witness(arg, state, mode, true),
             _ => Witness::Fail,
         };
@@ -2296,7 +2321,7 @@ impl<'a> Graph<'a> {
             Step::Not(arg) => arg
                 .check(self, state, Goal::Exists, self.negated_evidence(evidence))
                 .map(|value| !value),
-            Step::In(arg) => arg.check(self, state, Goal::Contains(state.0), evidence),
+            Step::In(arg) => arg.check(self, state, self.predicate_goal(state.0, true), evidence),
             _ => None,
         }
     }
@@ -2319,7 +2344,7 @@ impl<'a> Graph<'a> {
         }
         match step {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
-            Step::Attribute(_) if self.nodes[i].has_open_traits() => self
+            Step::Attribute(_) if self.nodes[i].eligible_traits.is_some() => self
                 .error_filter((i, None), step, evidence)
                 .unwrap_or(evidence.allows_inherited_traits()),
             Step::Attribute(attr) => attr.matches(&self.nodes[i], None),
@@ -2469,7 +2494,7 @@ impl<'a> Graph<'a> {
             if evidence.is_ordinary() && !evidence.probes_mixins() {
                 return self.all(arg, evidence);
             }
-            let starts = 0..self.root_count;
+            let starts = self.root_starts();
             if arg.stream_len == 0 {
                 self.resolve_errors(
                     starts.map(|i| (i, None)).collect(),
@@ -2491,7 +2516,7 @@ impl<'a> Graph<'a> {
     }
 
     fn all(&self, selector: &Selector<'_>, evidence: Evidence) -> Rc<Matches> {
-        self.select(selector, Rc::new((0..self.root_count).collect()), evidence)
+        self.select(selector, Rc::new(self.root_starts().collect()), evidence)
     }
 
     fn closure(&self, starts: &Matches, evidence: Evidence) -> Matches {

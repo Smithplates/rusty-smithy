@@ -11,7 +11,10 @@ use crate::{
 
 impl Model {
     // Enter/leave frames keep deep containment independent of the call stack.
-    pub(crate) fn check_containment<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+    pub(crate) fn check_containment<E>(
+        &self,
+        report: &mut Report<'_, E>,
+    ) -> Result<Vec<&String>, E> {
         let mut active = BTreeSet::new();
         let mut done = BTreeSet::new();
         let mut order = Vec::new();
@@ -60,7 +63,7 @@ impl Model {
         }
         // Propagate the outermost forks in parent-first order. Two paths
         // collide only if they share a fork. Linear tails reuse the same set.
-        for id in order.into_iter().rev() {
+        for &id in order.iter().rev() {
             let _ = done.remove(id);
             let ResolvedShape::Resource(resource) = &self.shapes[id] else {
                 continue;
@@ -91,7 +94,7 @@ impl Model {
                 }
             }
         }
-        Ok(())
+        Ok(order)
     }
 
     // Follow effective shapes, not mixin declarations or implicit operation Unit.

@@ -932,7 +932,7 @@ impl<'a> Context<'a> {
         Rc::clone(cache.emissions[evidence.index()].get_or_init(|| {
             Rc::new(Self::isolated_candidates(
                 graph,
-                0..graph.root_count,
+                graph.root_starts(),
                 &arg.steps,
                 evidence,
             ))
@@ -1078,7 +1078,7 @@ impl<'a> Context<'a> {
             };
             return arg.test(self.graph, i, membership, evidence);
         }
-        let goal = Goal::predicate(i, membership);
+        let goal = self.graph.predicate_goal(i, membership);
         if let [Step::Get(name)] = arg.selector.steps.as_slice()
             && let Some(capture) = self.bindings.captures.get(name)
             && capture.possible.is_none()
@@ -1094,7 +1094,7 @@ impl<'a> Context<'a> {
                 if matches!(check, Check::Negated) {
                     ctx.probe = Some(arg.negated_mode(graph, evidence.negate_errors()));
                 }
-                let matched = ctx.run(i, &selector.steps, &mut |j, _| !membership || i == j);
+                let matched = ctx.run(i, &selector.steps, &mut |j, _| goal.accepts_index(j));
                 ctx.probe = Some(evidence);
                 return matched;
             }
@@ -1112,7 +1112,7 @@ impl<'a> Context<'a> {
             let mut possible = false;
             let matched = ctx.run(i, stream, &mut |j, _| {
                 if tail.is_empty() {
-                    return !membership || i == j;
+                    return goal.accepts_index(j);
                 }
                 let starts = Rc::new(Matches::from([j]));
                 if goal.satisfied(&graph.evaluate_steps(
@@ -1170,7 +1170,7 @@ impl<'a> Context<'a> {
             let endpoint = OnceCell::new();
             let outcomes = choices(Some(self), &endpoint, |scope| step.local_match(node, scope));
             let allow_unknown = evidence.allows_unknown_errors()
-                || (evidence.probes_mixins() && node.has_open_traits());
+                || (evidence.probes_mixins() && node.eligible_traits.is_some());
             let [client, server] = outcomes.map(|hit| hit.unwrap_or(allow_unknown));
             if client == server {
                 if allow_unknown && outcomes.contains(&None) {
@@ -1194,6 +1194,9 @@ impl<'a> Context<'a> {
     }
 
     fn witnesses(&mut self, i: usize, args: &'a [Predicate<'a>], check: Check) -> Conditions {
+        let goal = self
+            .graph
+            .predicate_goal(i, matches!(check, Check::Membership));
         let initial = Rc::clone(&self.bindings.choices);
         let evidence = self.probe;
         if matches!(check, Check::Negated) {
@@ -1207,7 +1210,7 @@ impl<'a> Context<'a> {
                 &arg.selector.steps,
                 &mut result,
                 &mut |j, ctx, result| {
-                    if i == j || !matches!(check, Check::Membership) {
+                    if goal.accepts_index(j) {
                         result.include(&ctx.bindings.choices);
                         return result.unconditional() || initial.without(result).0.is_empty();
                     }

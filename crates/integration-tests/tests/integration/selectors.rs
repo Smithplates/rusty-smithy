@@ -1763,6 +1763,114 @@ fn unresolved_member_preserves_independent_errors(
     );
 }
 
+const IDENTIFIER_MEMBER: &str = "resource -[identifier]-> string < member";
+const BOUND_MISSING: &str = "resource R {identifiers: {x: Missing}}\nstructure S for R {@mark $x}";
+// A rejected local override drops its annotations. Apply to the inherited member.
+const MIXED_MISSING: &str = "resource R {identifiers: {x: Missing}}\n@mixin structure Base {x: Integer}\nstructure S for R with [Base] {$x}\napply S$x @mark";
+
+#[test_case(IDENTIFIER_MEMBER, BOUND_MISSING, false; "identifier and elision share a reverse edge")]
+#[test_case("member:test(> integer)", BOUND_MISSING, true; "missing identifier retains string restriction")]
+#[test_case("member:test(> [id=example#Missing])", BOUND_MISSING, false; "elision retains provider id")]
+#[test_case("member:test(> [id=example#Other])", BOUND_MISSING, true; "elision cannot match another id")]
+#[test_case(IDENTIFIER_MEMBER, "resource R {identifiers: {x: Missing}}\n@mixin structure Base for R {$x}\nstructure S with [Base] {@mark $x}", false; "mixin transmits unresolved resource identifier")]
+#[test_case("member:test(> integer)", "resource R {identifiers: {x: Missing}}\n@mixin structure Base for R {$x}\nstructure S with [Base] {}\napply S$x @mark", true; "inherited identifier excludes integer")]
+#[test_case(IDENTIFIER_MEMBER, MIXED_MISSING, true; "missing resource cannot replace resolved mixin edge")]
+#[test_case("member:test(> integer)", MIXED_MISSING, false; "resolved mixin keeps its integer target")]
+fn missing_identifier_elision(selector: &str, body: &str, rejected: bool) {
+    check_unresolved_member(selector, body, DiagnosticKind::UnknownTarget, rejected);
+}
+
+#[test_case(IDENTIFIER_MEMBER, false; "explicit member shares missing identifier")]
+#[test_case("member:test(> integer)", true; "explicit member respects identifier restriction")]
+fn explicit_missing_identifier(selector: &str, rejected: bool) {
+    let text = marked_selector_source(selector, &BOUND_MISSING.replace("$x", "x: Missing"));
+    let doc = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &doc)]);
+    let [member, resource, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        member.kind,
+        DiagnosticKind::UnknownTarget("example#Missing".into())
+    );
+    assert_eq!(resource.kind, member.kind);
+    assert_ne!(resource.primary, member.primary);
+    check_member_selector(&text, rest, rejected);
+}
+
+#[test_case("resource -[property]-> dataType < member", false; "property shares unresolved endpoint")]
+#[test_case("member:test(> integer)", false; "property is not restricted to strings")]
+#[test_case("member:test(> [id=example#Other])", true; "property retains its own identity")]
+fn missing_property_elision(selector: &str, rejected: bool) {
+    let text = marked_selector_source(
+        selector,
+        "resource R {properties: {x: Missing}}\nstructure S for R {@mark $x}",
+    );
+    let doc = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &doc)]);
+    let [unknown, unused, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTarget("example#Missing".into())
+    );
+    assert_eq!(
+        unused.kind,
+        DiagnosticKind::InvalidResourceField("x".into())
+    );
+    assert_eq!(unknown.primary, unused.primary);
+    check_member_selector(&text, rest, rejected);
+}
+
+#[test_case("identifiers: {x: Missing} properties: {x: Other}", "example#Missing"; "distinct unresolved fields cannot choose identifier")]
+#[test_case("identifiers: {x: Missing} properties: {x: Other}", "example#Other"; "distinct unresolved fields cannot choose property")]
+#[test_case("identifiers: {x: Integer}", "smithy.api#Integer"; "invalid prelude identifier supplies no identity")]
+#[test_case("identifiers: {x: data#Secret}", "data#Secret"; "private identifier supplies no identity")]
+#[test_case("identifiers: {x: data#Number}", "data#Number"; "invalid declared identifier supplies no identity")]
+fn rejected_elision_has_no_provider_id(fields: &str, id: &str) {
+    let text = marked_selector_source(
+        &format!("member:test(> [id={id}])"),
+        &format!("resource R {{{fields}}}\nstructure S for R {{@mark $x}}"),
+    );
+    let doc = parse_document(&text).unwrap();
+    let data =
+        parse_document("$version: \"2.0\"\nnamespace data\n@private string Secret\ninteger Number")
+            .unwrap();
+    let report = assemble_with_diagnostics(&[("test", &doc), ("data", &data)]);
+    let (selector, providers) = report.diagnostics.split_last().unwrap();
+    assert!(!providers.is_empty(), "{report:?}");
+    check_member_selector(&text, std::slice::from_ref(selector), true);
+}
+
+#[test_case("Missing", "Other", false; "candidate cannot replace unresolved canonical identifier")]
+#[test_case("Other", "Missing", true; "candidate cannot supply unresolved canonical identifier")]
+#[test_case("Integer", "Missing", true; "candidate cannot name a rejected canonical identifier")]
+fn elided_provider_isolation(first: &str, other: &str, rejected: bool) {
+    let text = marked_selector_source(
+        "member:test(> [id=example#Missing])",
+        &format!("resource R {{identifiers: {{x: {first}}}}}\nstructure S for R {{@mark $x}}"),
+    );
+    let doc = parse_document(&text).unwrap();
+    let candidate = parse_document(&format!("$version: \"2.0\"\nnamespace example\nresource T {{identifiers: {{x: {other}}}}}\nstructure S for T {{$x}}")).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &doc), ("candidate", &candidate)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_)))
+            .count(),
+        if first == "Integer" { 1 } else { 2 },
+        "{report:?}"
+    );
+    let selectors: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::InvalidTraitTarget { .. }))
+        .collect();
+    check_member_selector(&text, &selectors, rejected);
+}
+
 #[test_case("structure S with [Base] { @mark $x }", "Missing", false; "elided member retains missing supplier id")]
 #[test_case("structure S with [Base] {}\napply S$x @mark", "Missing", false; "apply retains missing supplier id")]
 #[test_case("@mixin structure Mid with [Base] { $x }\nstructure S with [Mid] { @mark $x }", "Missing", false; "transitive elision retains missing supplier id")]
@@ -1804,16 +1912,24 @@ fn check_unresolved_member(
         "{report:?}"
     );
     assert_eq!(&text[missing.primary.span.clone()], "Missing");
+    check_member_selector(&text, rest, rejected);
+}
+
+fn check_member_selector(
+    text: &str,
+    rest: &[rusty_smithy_interpreter::Diagnostic],
+    rejected: bool,
+) {
     if rejected {
-        let [error] = rest else { panic!("{report:?}") };
+        let [error] = rest else { panic!("{rest:?}") };
         assert!(
             matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
                 if target == "example#S$x" && trait_id == "example#mark"),
-            "{report:?}"
+            "{rest:?}"
         );
         assert_eq!(&text[error.primary.span.clone()], "@mark");
     } else {
-        assert!(rest.is_empty(), "{report:?}");
+        assert!(rest.is_empty(), "{rest:?}");
     }
 }
 

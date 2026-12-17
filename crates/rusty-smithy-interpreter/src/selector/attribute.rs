@@ -242,7 +242,7 @@ impl<'a> Part<'a> {
             Self::Traits(vertex, _) => Some(vertex),
             _ => None,
         };
-        let is_open = vertex.is_some_and(Vertex::has_open_traits);
+        let is_open = vertex.is_some_and(|vertex| vertex.eligible_traits.is_some());
         match segment {
             Segment::Keys if vertex.is_some() => {
                 out.extend(map.keys().map(|id| Self::Id(id)));
@@ -356,7 +356,7 @@ impl<'a> Part<'a> {
             }
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::AtLeast(0)),
             (Self::RequiredTrait(_, vertex, _), Key(name)) => {
-                if !vertex.has_open_traits() || vertex.may_inherit(&trait_id(None, name)) {
+                if vertex.eligible_traits.is_none() || vertex.may_inherit(&trait_id(None, name)) {
                     *optional = Some(Self::UnknownNode);
                 }
             }
@@ -571,7 +571,7 @@ impl<'a> Resolved<'a> {
                     (
                         Part::Traits(vertex, _) | Part::RequiredTrait(_, vertex, _),
                         Segment::Keys,
-                    ) if vertex.has_open_traits() => {
+                    ) if vertex.eligible_traits.is_some() => {
                         let map = vertex.traits.as_deref();
                         let mut keys: Vec<_> = map
                             .into_iter()

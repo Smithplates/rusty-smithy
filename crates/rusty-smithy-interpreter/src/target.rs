@@ -293,17 +293,33 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         id: &str,
         member: &Member,
         (failure, diagnostic): (Option<MemberTargetFailure>, Option<&Diagnostic>),
+        rejected_fields: &[String],
     ) {
-        let failure = failure.or_else(|| match diagnostic.map(|d| &d.kind) {
-            Some(DiagnosticKind::UnknownTarget(missing)) => {
-                Some(MemberTargetFailure::Unresolved(missing.clone()))
+        let failure = failure.or_else(|| {
+            match (&member.target, rejected_fields, diagnostic.map(|d| &d.kind)) {
+                // Elision errors are reported at the resource. A single distinct,
+                // undeclared provider can still identify the member's endpoint.
+                (Target::Elided(_), [provider, others @ ..], _)
+                    if others.iter().all(|other| other == provider)
+                        && !self.declarations.contains_key(provider)
+                        && !crate::is_prelude_id(provider) =>
+                {
+                    Some(MemberTargetFailure::Unresolved(provider.clone()))
+                }
+                (_, _, Some(DiagnosticKind::UnknownTarget(missing))) => {
+                    Some(MemberTargetFailure::Unresolved(missing.clone()))
+                }
+                (
+                    _,
+                    _,
+                    Some(
+                        DiagnosticKind::InvalidMemberTarget(_)
+                        | DiagnosticKind::TraitTarget(_)
+                        | DiagnosticKind::MixinTarget(_),
+                    ),
+                ) => Some(MemberTargetFailure::Rejected),
+                _ => None,
             }
-            Some(
-                DiagnosticKind::InvalidMemberTarget(_)
-                | DiagnosticKind::TraitTarget(_)
-                | DiagnosticKind::MixinTarget(_),
-            ) => Some(MemberTargetFailure::Rejected),
-            _ => None,
         });
         if let Some(failure) = failure
             && !(matches!(failure, MemberTargetFailure::Unresolved(_))
@@ -407,8 +423,13 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 }
                 (target, rejected, inline)
             };
-            if parents.is_none() {
-                self.record_member_target_failure(id, member, (failure, diagnostics.get(start)));
+            if parents.is_none() && !local_names.contains_key(name) {
+                self.record_member_target_failure(
+                    id,
+                    member,
+                    (failure, diagnostics.get(start)),
+                    &rejected_fields,
+                );
             }
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it

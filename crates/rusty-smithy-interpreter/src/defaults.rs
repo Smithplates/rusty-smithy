@@ -52,6 +52,10 @@ impl Sources {
         self.local = Some(HashMap::new());
     }
 
+    pub(super) fn tracks_locals(&self) -> bool {
+        self.local.is_some()
+    }
+
     pub(super) fn record_local(
         &mut self,
         file: usize,
@@ -391,16 +395,24 @@ pub(super) fn check_local_values<E>(
     defaults: &Sources,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
-    if defaults.local.is_none() {
+    if !defaults.tracks_locals() {
         return Ok(());
     }
     let check = |id: &str, target: &str, is_member, emit: &mut Emit<'_, E>| {
         let applications = scope.local_defaults(defaults, id);
         if !applications.is_empty()
-            && let Some((file, shape)) = scope.contested_shape(target)
+            && let Some((file, shape)) = scope.local_shape(target)
         {
             let keyword = shape.kind.keyword();
-            let values = defaults.enum_wires.check_occurrence(target, file, shape);
+            let values = defaults
+                .enum_wires
+                .checked
+                .get(target)
+                .and_then(|occurrences| occurrences.get(&file));
+            let is_enum = matches!(shape.kind, rusty_smithy_ast::ShapeKind::Enum { .. });
+            if values.is_none() && (is_enum || scope.contested_kind(target).is_none()) {
+                return Ok(());
+            }
             let aggregate_reports_target = if is_member {
                 is_invalid_structure_default_kind(keyword)
             } else {
@@ -410,7 +422,7 @@ pub(super) fn check_local_values<E>(
                 local.check(
                     id,
                     target,
-                    (keyword, values.as_ref()),
+                    (keyword, values),
                     aggregate_reports_target,
                     emit,
                 )?;
@@ -418,23 +430,14 @@ pub(super) fn check_local_values<E>(
         }
         Ok(())
     };
-    // The merged enum pass can settle inherited membership on the first enum.
-    if !scope.contested_shape(root).is_some_and(|(_, shape)| {
-        matches!(shape.kind, rusty_smithy_ast::ShapeKind::Enum { .. })
-            && !shape.mixins.is_empty()
-            && scope.is_first_declaration(root)
-    }) {
-        check(root, root, false, emit)?;
-    }
+    check(root, root, false, emit)?;
     let ResolvedShape::Structure(members) = definition else {
         return Ok(());
     };
     let mut names = HashSet::new();
     for (index, member) in members.iter().enumerate() {
         let id = format!("{root}${}", member.name);
-        if scope
-            .member_default_kind(&id, &member.target, origin.member_target(definition, index))
-            .is_some()
+        if scope.has_local_member_target(&id, origin.member_target(definition, index))
             && names.insert(member.name.to_ascii_lowercase())
         {
             check(&id, &member.target, true, emit)?;
@@ -448,7 +451,7 @@ impl LocalDefault {
         &self,
         id: &str,
         target: &str,
-        (keyword, values): (&str, Option<&EnumValues<()>>),
+        (keyword, values): (&str, Option<&EnumValues<usize>>),
         aggregate_reports_target: bool,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {

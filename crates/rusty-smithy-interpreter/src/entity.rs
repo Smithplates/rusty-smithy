@@ -446,7 +446,7 @@ impl Model {
         incomplete: Option<&BTreeSet<String>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        self.check_containment(report)?;
+        drop(self.check_containment(report)?);
         let mut reported = BTreeSet::new();
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Service(service) = shape {
