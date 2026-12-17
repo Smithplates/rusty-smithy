@@ -85,7 +85,7 @@ Further probes on the same Java pin:
 | 2.0 | Empty service / service with `rename: {"a#Missing": "Alias"}` | Definition conflict in both orders | Also `InvalidRename` at the rename key |
 | 2.0 | `resource R {}` / `resource R {resources: [C]}` with `C` containing `R` | Definition conflict in both orders | Also `ResourceCycle` at the containment reference |
 | 2.0 | Empty operation / operation that targets another operation's dedicated `@input` | Definition conflict in both orders | Also `ReusedOperationIo` linking the two owners' references |
-| 2.0 | Omitted / empty service `version`; distinct nonempty versions | Merge without a version; conflict | Same |
+| 2.0 | Omitted / empty service `version`; distinct nonempty versions | Merge without a version; conflict | Keep the first equivalent version; conflict |
 | 2.1 | `{String: [T]}` with `use b#T` / `{smithy.api#String: [b#T]}` | Shared synthetic map and list | Same graph |
 | 2.1 | `[T]` with imports from different namespaces | Conflict | Conflict |
 | 2.1 | `1. x: String` / `@smithy.protocols#idx(1) x: String` | Merge; `2` conflicts | Same |
@@ -96,9 +96,9 @@ fixtures behind the public version gate.
 [Target elision](https://smithy.io/2.0/spec/idl.html#target-elision) uses the
 declaring shape's resource and mixins before definitions are compared. The
 [service specification](https://smithy.io/2.0/spec/service-types.html#service)
-makes `version` optional and leaves its format open. Rust follows the pinned
-Java normalization of empty versions in IDL and JSON AST, and preserves
-inherited nonempty versions.
+makes `version` optional and leaves its format open. Rust preserves explicit
+empty versions in IDL and JSON AST. They override inherited versions before
+comparison, as described in the [entity probes](../entities/README.md).
 
 ## Bound member targets
 
