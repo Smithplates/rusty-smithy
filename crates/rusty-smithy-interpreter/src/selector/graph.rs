@@ -131,6 +131,7 @@ pub(super) struct Graph<'a> {
     pub root_count: usize,
     pub has_missing_errors: bool,
     pub has_required_traits: bool,
+    trait_definitions: OnceCell<Vec<usize>>,
     pub string_targets: Vec<usize>,
     pub uncertain_edges: BTreeSet<(usize, &'static str, usize)>,
     declared_operations: Vec<(usize, usize)>,
@@ -338,6 +339,21 @@ impl<'a> Graph<'a> {
             } else {
                 (index, label, next)
             })
+    }
+
+    pub(super) fn trait_definitions(&self) -> &[usize] {
+        self.trait_definitions.get_or_init(|| {
+            self.nodes[..self.root_count]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, node)| {
+                    node.traits
+                        .as_ref()?
+                        .contains_key(super::TRAIT)
+                        .then_some(i)
+                })
+                .collect()
+        })
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {

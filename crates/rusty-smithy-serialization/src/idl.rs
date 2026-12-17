@@ -177,13 +177,22 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         let assignment = EnumKind::from_keyword(keyword).map(|_| ENUM_VALUE);
         let mut applications = String::new();
         declaration.push_str(" {\n");
-        for (member, traits) in members {
-            if model.is_inherited_member(id, &member.name) {
+        if model.mixins.contains_key(id) {
+            for (member, _) in members
+                .clone()
+                .filter(|(member, _)| model.is_inherited_member(id, &member.name))
+            {
                 let target = format!("{id}${}", member.name);
                 for (key, value) in model.introduced_traits(&target) {
                     writeln!(applications, "apply {target} @{key}({})", node_text(value)?)
                         .expect("writing to a String cannot fail");
                 }
+            }
+        }
+        for (member, traits) in members.declarations() {
+            if model.is_inherited_member(id, &member.name) && assignment.is_some() {
+                writeln!(declaration, "    {}", member.name)
+                    .expect("writing to a String cannot fail");
                 continue;
             }
             write_traits(
@@ -197,7 +206,7 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
                 let value = traits
                     .and_then(|t| t.get(key))
                     .ok_or_else(|| format!("missing enum value for {id}${}", member.name))?;
-                if !matches!(value, MetadataValue::String(text) if text == &member.name) {
+                if !model.is_inferred_enum_value(&format!("{id}${}", member.name)) {
                     write!(declaration, " = {}", node_text(value)?)
                         .expect("writing to a String cannot fail");
                 }

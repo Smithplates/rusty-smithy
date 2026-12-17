@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -265,6 +265,8 @@ impl<'a> ValidationCache<'a> {
             introduced_bindings: BTreeMap::new(),
             mixins: BTreeMap::new(),
             inherited: BTreeMap::new(),
+            overlapping_declarations: BTreeMap::new(),
+            inferred_enum_values: BTreeSet::new(),
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
             traits: BTreeMap::new(),

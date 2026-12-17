@@ -36,7 +36,9 @@ consumers, and `~>` reaches ancestors transitively.
 For `structure:test(-[mixin]-> :not([trait|error]))`, pinned Java accepts
 a plain structure mixin and reports `TraitTarget` on the consumer when
 its parent has `@error("client")`. An unresolved parent guarantees `@mixin`,
-not the absence of `@error`.
+not the absence of `@error`. The equivalent `:not(-[trait]-> [id=smithy.api#error])`
+uses the same rule. Recovery considers other known trait definitions only
+as possible destinations, not as actual edges or ordinary neighbors.
 
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion

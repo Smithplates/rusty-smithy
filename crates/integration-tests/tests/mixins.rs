@@ -2410,9 +2410,11 @@ fn json_expansion_keeps_inferred_enum_values_out_of_sparse_applies() {
         assert!(!idl.contains(&format!("apply {target} ")), "{idl}");
     }
     assert_eq!(from_json_ast(&json).unwrap(), model);
+    let implicit = r#""example#Old":{"type":"enum","members":{"A":{"target":"smithy.api#Unit"}"#;
+    assert!(json.contains(implicit), "{json}");
     let edited = json.replace(
-        r#""smithy.api#enumValue":"A""#,
-        r#""smithy.api#enumValue":"edited""#,
+        implicit,
+        r#""example#Old":{"type":"enum","members":{"A":{"target":"smithy.api#Unit","traits":{"smithy.api#enumValue":"edited"}}"#,
     );
     let reloaded = from_json_ast(&edited).unwrap();
     assert_eq!(
@@ -2440,6 +2442,149 @@ fn reexpansion_replaces_inherited_implicit_enum_values(consume: bool) {
         );
     }
     model.validate_mixins().unwrap();
+}
+
+#[test_case(false, "source"; "mutable assembled")]
+#[test_case(true, "source"; "consuming assembled")]
+#[test_case(false, "json"; "mutable sparse JSON")]
+#[test_case(true, "json"; "consuming sparse JSON")]
+#[test_case(false, "idl"; "mutable sparse IDL")]
+#[test_case(true, "idl"; "consuming sparse IDL")]
+fn reexpansion_distinguishes_local_inferred_and_assigned_enum_values(consume: bool, origin: &str) {
+    let source = format!(
+        "{HEADER}@mixin enum New {{ A = \"new\"\n TAIL }}\n\
+         @mixin enum Later {{ A = \"later\"\n TAIL\n LOCAL = \"local\"\n}}\n\
+         enum Child {{ @documentation(\"keep\") A\n LOCAL }}\n\
+         enum Explicit {{ A = \"A\"\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let before = assemble(&[("before", &doc)]).unwrap();
+    let mut model = match origin {
+        "json" => from_json_ast(&to_json_ast(&before).unwrap()).unwrap(),
+        "idl" => {
+            let files = to_idl(&before).unwrap();
+            let doc = parse_document(&files["example.smithy"]).unwrap();
+            assemble(&[("idl", &doc)]).unwrap()
+        }
+        _ => before.clone(),
+    };
+    assert_eq!(model, before);
+    let expanded_source = source
+        .replace("enum Child {", "enum Child with [New] {")
+        .replace("enum Explicit {", "enum Explicit with [New] {");
+    let doc = parse_document(&expanded_source).unwrap();
+    let expected = assemble(&[("fresh", &doc)]).unwrap();
+    expand_again(&mut model, &expected.mixins, consume).unwrap();
+    assert_eq!(model, expected);
+    assert_eq!(
+        model.traits["example#Child$A"]["smithy.api#enumValue"],
+        Value::String("new".into())
+    );
+    assert_eq!(
+        model.traits["example#Explicit$A"]["smithy.api#enumValue"],
+        Value::String("A".into())
+    );
+    model.validate_mixins().unwrap();
+
+    let later_source = expanded_source.replace("with [New]", "with [Later]");
+    let doc = parse_document(&later_source).unwrap();
+    let later = assemble(&[("later", &doc)]).unwrap();
+    expand_again(&mut model, &later.mixins, consume).unwrap();
+    assert_eq!(model, later);
+}
+
+#[test_case(false, "source"; "mutable second replay")]
+#[test_case(true, "source"; "consuming second replay")]
+#[test_case(false, "json"; "mutable second replay after sparse JSON")]
+#[test_case(true, "json"; "consuming second replay after sparse JSON")]
+#[test_case(false, "idl"; "mutable second replay after sparse IDL")]
+#[test_case(true, "idl"; "consuming second replay after sparse IDL")]
+fn reexpansion_restores_overlapping_declarations(consume: bool, origin: &str) {
+    let build = |enums: &str, fields: &str| {
+        let doc = parse_document(&format!(
+            "{HEADER}@mixin enum Old {{ A = \"parent\"\n}}\n@mixin enum New {{ B }}\n\
+             enum Child {enums} {{ A }}\nenum Explicit {enums} {{ A = \"A\"\n}}\n\
+             @mixin structure Fields {{ @required x: String, z: Boolean }}\n\
+             @mixin structure Other {{ b: String }}\n\
+             structure Record {fields} {{ z: Boolean, y: Integer, @documentation(\"keep\") x: String }}"
+        ))
+        .unwrap();
+        assemble(&[("source", &doc)]).unwrap()
+    };
+    let mut model = build("", "");
+    let first = build("with [Old]", "with [Fields]");
+    expand_again(&mut model, &first.mixins, consume).unwrap();
+    assert_eq!(model, first);
+    model = match origin {
+        "json" => from_json_ast(&to_json_ast(&model).unwrap()).unwrap(),
+        "idl" => {
+            let files = to_idl(&model).unwrap();
+            let doc = parse_document(&files["example.smithy"]).unwrap();
+            assemble(&[("idl", &doc)]).unwrap()
+        }
+        _ => model,
+    };
+    assert_eq!(model, first);
+    let expected = build("with [New]", "with [Other]");
+    expand_again(&mut model, &expected.mixins, consume).unwrap();
+    assert_eq!(model, expected);
+    assert!(model.is_inferred_enum_value("example#Child$A"));
+    assert!(!model.is_inferred_enum_value("example#Explicit$A"));
+    model.validate_mixins().unwrap();
+}
+
+#[test_case(false; "mutable")]
+#[test_case(true; "consuming")]
+fn reexpansion_checks_the_original_local_target(consume: bool) {
+    let build = |local: &str| {
+        let doc = parse_document(&format!(
+            "{HEADER}@mixin structure Base {{ x: String }}\n\
+             @mixin structure Other {{ x: Integer }}\n\
+             structure Child with [Base] {{ {local} }}"
+        ))
+        .unwrap();
+        assemble(&[("source", &doc)]).unwrap()
+    };
+    let mut model = build("x: String");
+    let mut sparse = build("");
+    assert_eq!(model, sparse);
+    let parents = BTreeMap::from([("example#Child".into(), vec!["example#Other".into()])]);
+    expand_again(&mut sparse, &parents, consume).unwrap();
+    assert_eq!(
+        expand_again(&mut model, &parents, consume),
+        Err(Kind::MixinConflict("example#Child$x".into()))
+    );
+    expand_again(&mut model, &BTreeMap::new(), consume).unwrap();
+    assert!(model.overlapping_declarations.is_empty());
+    assert_eq!(
+        model.shapes["example#Child"].members()[0].target,
+        "smithy.api#String"
+    );
+}
+
+#[test_case(false; "conflicting local target")]
+#[test_case(true; "duplicate local declaration")]
+fn rejects_invalid_overlapping_declarations(duplicate: bool) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin structure Base {{ x: String }}\nstructure Child with [Base] {{ x: String }}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("source", &doc)]).unwrap();
+    let local = model
+        .overlapping_declarations
+        .get_mut("example#Child")
+        .unwrap();
+    if duplicate {
+        local.push(local[0].clone());
+    } else {
+        local[0].target = "smithy.api#Integer".into();
+    }
+    assert_eq!(
+        model.validate_mixins(),
+        Err(Kind::MixinConflict("example#Child$x".into()))
+    );
+    assert!(to_idl(&model).is_err());
+    assert!(to_json_ast(&model).is_err());
 }
 
 #[test_case(false, "assembled"; "mutable assembled")]

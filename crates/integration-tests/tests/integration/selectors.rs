@@ -358,6 +358,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(-[mixin]-> :not([trait|error]))", "@mark structure S with [Missing] {}", true; "optional error marker may be present")]
 #[test_case("structure:test(-[mixin]-> :not([trait|smithy.api#error=client]))", "@mark structure S with [Missing] {}", true; "optional error marker may be client")]
 #[test_case("structure:test(-[mixin]-> [trait|error])", "@mark structure S with [Missing] {}", true; "optional error marker may be absent")]
+#[test_case("structure:test(-[mixin]-> :not(-[trait]-> [id=smithy.api#error]))", "@mark structure S with [Missing] {}", true; "optional error edge may be present")]
+#[test_case("structure:test(-[mixin]-> -[trait]-> [id=smithy.api#error])", "@mark structure S with [Missing] {}", true; "optional error edge may be absent")]
+#[test_case("structure:test(-[mixin]-> :not(-[trait]-> [id=smithy.api#documentation]))", "@mark structure S with [Missing] {}", true; "optional documentation edge may be present")]
+#[test_case("structure:not(-[mixin]-> -[trait]-> [id=smithy.api#documentation])", "@mark structure S with [Missing] {}", true; "consumer cannot negate possible documentation edge")]
+#[test_case("structure:not(:is(-[mixin]->, blob) -[trait]-> [id=smithy.api#documentation])", "@mark structure S with [Missing] {}", true; "consumer cannot negate union parent edge")]
+#[test_case("structure:not(:test(-[mixin]-> -[trait]-> [id=smithy.api#documentation]))", "@mark structure S with [Missing] {}", true; "consumer cannot negate tested parent edge")]
+#[test_case("structure:not(-[mixin]-> [trait|documentation])", "@mark structure S with [Missing] {}", true; "consumer cannot negate possible documentation attribute")]
+#[test_case("structure:not(-[mixin]-> -[trait]-> [id=smithy.api#String])", "@mark structure S with [Missing] {}", false; "consumer can negate impossible trait edge")]
+#[test_case("structure:test(-[mixin]-> :not(-[trait]-> [id=smithy.api#String]))", "@mark structure S with [Missing] {}", false; "optional trait edge cannot target ordinary string")]
+#[test_case("structure:test(-[mixin]-> :not(> [id=smithy.api#error]))", "@mark structure S with [Missing] {}", false; "optional trait edge excluded from ordinary neighbors")]
 #[test_case("structure:not(-[mixin]-> [trait|smithy.api#mixin])", "@mark structure S with [Missing] {}", true; "missing direct mixin defeats negated marker")]
 #[test_case("structure:test(-[mixin]-> -[trait]-> [id=smithy.api#mixin])", "@mark structure S with [Missing] {}", false; "missing direct mixin exposes marker edge")]
 #[test_case("structure:not(-[mixin]-> -[trait]-> [id=smithy.api#mixin])", "@mark structure S with [Missing] {}", true; "missing direct mixin defeats negated marker edge")]
@@ -1817,6 +1827,16 @@ fn check_distinct_errors(count: usize, selector: &str) {
         .unwrap();
     }
     check_unknown_targets(selector, &body, count);
+}
+
+#[test_case("client"; "missing parent does not pin independent client error")]
+#[test_case("server"; "missing parent does not pin independent server error")]
+fn unrelated_parent_preserves_error_alternatives(value: &str) {
+    check_unknown_targets(
+        &format!("operation:not(-[error]-> [trait|error={value}])"),
+        "@mark operation S with [Missing] {errors:[Other]}",
+        2,
+    );
 }
 
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {

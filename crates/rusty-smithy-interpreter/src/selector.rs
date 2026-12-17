@@ -444,6 +444,31 @@ struct ErrorFlow {
 }
 
 impl Selector<'_> {
+    fn any_step(&self, test: fn(&Step<'_>) -> bool) -> bool {
+        self.steps.iter().any(|step| {
+            test(step)
+                || match step {
+                    Step::Union(args) => args.iter().any(|arg| arg.any_step(test)),
+                    Step::Test(args) | Step::TopDown(args) => {
+                        args.iter().any(|arg| arg.selector.any_step(test))
+                    }
+                    Step::Not(arg) | Step::In(arg) => arg.selector.any_step(test),
+                    Step::Recursive(arg, _) | Step::Root(_, arg, _) | Step::Store(_, arg) => {
+                        arg.any_step(test)
+                    }
+                    _ => false,
+                }
+        })
+    }
+
+    fn follows_mixins(&self) -> bool {
+        self.any_step(|step| match step {
+            Step::Neighbor(false, labels) => labels.is_empty() || labels.contains(&"mixin"),
+            Step::Closure => true,
+            _ => false,
+        })
+    }
+
     fn reads_error_value(&self) -> bool {
         self.steps.iter().any(Step::reads_error_value)
     }
@@ -775,6 +800,24 @@ impl<'a> Predicate<'a> {
                     evidence,
                 ))
             })
+    }
+
+    fn excludes(&self, graph: &Graph<'_>, i: usize, evidence: Evidence) -> bool {
+        // A parent predicate needs a definite miss even when negation starts
+        // one step earlier on the consumer. Other relationships keep their
+        // own recovery rules, including independent operation error choices.
+        if graph
+            .neighbors(i, false, &["mixin"], evidence)
+            .any(|parent| graph.nodes[parent].required_trait == Some(crate::mixins::MIXIN))
+            && self.selector.follows_mixins()
+        {
+            let witness = self.check(graph, (i, None), Goal::Exists);
+            return match evidence {
+                Evidence::Definite => witness == Some(false),
+                Evidence::Possible => witness != Some(true),
+            };
+        }
+        !self.test(graph, i, false, graph.negated_evidence(evidence))
     }
 
     fn check(&self, graph: &Graph<'_>, state: ErrorState, goal: Goal) -> Option<bool> {
@@ -1402,11 +1445,21 @@ impl Graph<'_> {
             } else {
                 // Traversal starts a fresh choice. Group recursive fixed
                 // outputs by seed so each suffix runs once, not per input.
-                let output = if let Step::Recursive(arg, cache) = step {
+                let mut output = if let Step::Recursive(arg, cache) = step {
                     self.error_frontier(arg, cache, state, evidence)
                 } else {
                     self.advance_graph(step, Rc::new(Matches::from([state.0])), Goal::Set, evidence)
                 };
+                // The marker is guaranteed, but a missing mixin may carry
+                // other traits. Probe them only when testing possible paths.
+                if evidence == Evidence::Possible
+                    && self.nodes[state.0].required_trait == Some(crate::mixins::MIXIN)
+                    && let Step::Neighbor(false, labels) = step
+                    && labels.contains(&"trait")
+                {
+                    Rc::make_mut(&mut output.local)
+                        .extend(self.trait_definitions().iter().copied());
+                }
                 for (root, seed) in output.fixed {
                     let (sources, _) = roots.entry(root).or_insert_with(|| (States::new(), seed));
                     let _ = sources.insert(state);
@@ -1521,7 +1574,7 @@ impl Graph<'_> {
         match step {
             Step::Attribute(attr) => attr.matches(&self.nodes[i], None),
             Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false, evidence)),
-            Step::Not(arg) => !arg.test(self, i, false, self.negated_evidence(evidence)),
+            Step::Not(arg) => arg.excludes(self, i, evidence),
             Step::In(arg) => arg.test(self, i, true, evidence),
             _ => false,
         }
