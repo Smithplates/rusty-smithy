@@ -541,6 +541,19 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $x(*) $e(:is(-[error]-> [trait|error=server] [var|x], -[error]-> [trait|error=client] $x(integer) integer) < operation) :not(${e})", true; "server witness precedes client clear")]
 #[test_case("operation $x(*) $e(:is(-[error]-> [trait|error=client] $x(integer) integer, -[error]-> [trait|error=client] [var|x]) < operation) :not(${e})", false; "client clear suppresses client witness")]
 #[test_case("operation $x(*) $e(-[error]-> [trait|error=client] $x(integer)) [var|x]", true; "conditional overwrite leaves no definite outer binding")]
+#[test_case("operation $a(-[error]->) :test(:is([var|a|trait|error=client], $x(*)), string) :not([var|x] [var|a|trait|error=client])", false; "inner union skips store for client")]
+#[test_case("operation $a(-[error]->) :test(:is([var|a|trait|error=client], $x(*)), string) :not([var|x] [var|a|trait|error=server])", true; "inner union still stores for server")]
+#[test_case("operation $a(-[error]->) :test(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=client])", false; "single test arm stops on client")]
+#[test_case("operation $a(-[error]->) :topdown(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=client])", false; "topdown qualifier skips store for client")]
+#[test_case("operation $a(-[error]->) :topdown(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=server])", true; "topdown qualifier stores for server")]
+#[test_case("operation $a(-[error]->) $c(:topdown(:is([var|a|trait|error=client], $x(*)))) :not([var|x] [var|a|trait|error=client])", false; "captured topdown qualifier stops on client")]
+#[test_case("operation $a(-[error]->) $x(*) :not([var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=client])", false; "failed negated predicate clears client")]
+#[test_case("operation $a(-[error]->) $x(*) :not([var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=server])", true; "failed negated predicate preserves server")]
+#[test_case("operation $a(-[error]->) $x(*) :not([var|a|trait|error=client] $x(integer) integer) [var|x]", true; "failed negated overwrite loses definite membership")]
+#[test_case("operation $a(-[error]->) $x(integer) :not([var|a|trait|error=client] $x(*) integer) :not([var|x] [var|a|trait|error=client])", true; "failed negated predicate overwrites empty binding for client")]
+#[test_case("operation $a(-[error]->) $c(:recursive(:is(operation [var|a|trait|error=client], operation)) $x(:not([var|x]))) [var|x]", false; "recursive overlap toggles once per resolution")]
+#[test_case("operation $a(-[error]->) $c(:recursive(:is(operation, operation [var|a|trait|error=client])) $x(:not([var|x]))) [var|x]", false; "recursive unconditional discovery subsumes client")]
+#[test_case("operation $a(-[error]->) $c(:recursive(:is(operation [var|a|trait|error=client], operation [var|a|trait|error=client])) $x(:not([var|x]))) [var|x]", true; "recursive repeated client misses server")]
 fn conditional_endpoint(selector: &str, rejected: bool) {
     check_incomplete_relationship(selector, MISSING_ERROR, None, rejected);
 }

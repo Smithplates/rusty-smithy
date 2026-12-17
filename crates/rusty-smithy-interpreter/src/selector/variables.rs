@@ -539,9 +539,19 @@ impl<'a> Frame<'a> {
         self.seen.insert((remaining, input))
     }
 
-    fn resume(&mut self, context: &mut Context<'a>, index: usize) -> Option<(usize, Path<'a>)> {
+    fn resume(
+        &mut self,
+        context: &mut Context<'a>,
+        index: usize,
+        covered: &Conditions,
+    ) -> Option<(usize, Path<'a>)> {
         // Backtrack assumptions, not stores, when resuming a sibling path.
         context.set_choices(Rc::clone(&self.choices));
+        // A predicate stops per resolution, including between emissions
+        // of one arm. Queued and inherited choices also predate the hit.
+        if !covered.0.is_empty() && !context.exclude(covered) {
+            return None;
+        }
         let receiver = Some(index);
         match &mut self.source {
             Source::Shapes(values) => Some((values.next()?, self.tail)),
@@ -586,16 +596,26 @@ impl<'a> Frame<'a> {
                     },
                 ))
             }
-            Source::Recursive(steps, queue, _) => {
+            Source::Recursive(steps, queue, _) => loop {
                 let (i, choices) = queue.pop_front()?;
                 context.set_choices(choices);
-                Some((i, Path { steps, receiver }))
-            }
+                if covered.0.is_empty() || context.exclude(covered) {
+                    return Some((i, Path { steps, receiver }));
+                }
+            },
             Source::TopDown(args, walk) => {
+                let active = Rc::clone(&context.bindings.choices);
                 let (i, choices) = walk.top_down(
                     context.graph,
                     |j, inherited| {
-                        context.set_choices(Rc::clone(&self.choices));
+                        context.set_choices(Rc::clone(&active));
+                        let inherited = inherited.map(|paths| {
+                            if covered.0.is_empty() {
+                                paths
+                            } else {
+                                Rc::new(paths.without(covered))
+                            }
+                        });
                         context.qualify(j, args, inherited)
                     },
                     |_, _| true,
@@ -606,12 +626,16 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn receive(&mut self, i: usize, choices: &Choices) -> Option<Path<'a>> {
+    fn receive(&mut self, i: usize, context: &mut Context<'a>) -> Option<Path<'a>> {
         self.received += 1;
         if let Source::Recursive(_, queue, visited) = &mut self.source {
-            // Ordinary emissions are unconditional and visit once. A probe
-            // must also propagate a new path to the vertex's descendants.
-            let choices = Conditions::retained(choices);
+            // Only newly reached resolutions run the tail and visit children.
+            if let Some(previous) = visited.get(&i)
+                && !context.exclude(previous)
+            {
+                return None;
+            }
+            let choices = Conditions::retained(&context.bindings.choices);
             if !record_candidate(visited, i, &choices) {
                 return None;
             }
@@ -826,6 +850,17 @@ impl<'a> Context<'a> {
         });
     }
 
+    fn store(&mut self, name: &'a str, values: Capture) {
+        if self.bindings.captures.get(name) != Some(&values) {
+            drop(
+                Rc::make_mut(&mut self.bindings)
+                    .captures
+                    .insert(name, values),
+            );
+            self.writes += 1;
+        }
+    }
+
     fn binding(&mut self, i: usize, name: &str, arg: &'a Selector<'a>) -> Capture {
         // Record path choices before the producer backtracks. Nested stores
         // must run in this probe so later reads can restore those choices.
@@ -978,11 +1013,17 @@ impl<'a> Context<'a> {
                 }
                 false
             });
-            // Only definite paths may change the caller's bindings. Replay
-            // from the original snapshot so speculative stores are visible
-            // to subsequent reads and nested predicates on that path alone.
             let matched =
                 matched || possible || (negated && self.possible(i, &selector.steps, &before));
+            if negated && !matched && !before.captures.is_empty() {
+                // A failed predicate can still overwrite an existing binding.
+                // Keep speculative new names private to the replay.
+                let mut probe = self.probe(&before, None);
+                drop(probe.witnesses(i, std::slice::from_ref(arg), check));
+                for name in before.captures.keys() {
+                    self.store(name, probe.bindings.captures[name].clone());
+                }
+            }
             if self.writes != generation {
                 let effects = self.predicates.entry(key).or_default();
                 effects.remember(i, before, &self.bindings, matched, graph.nodes.len());
@@ -1033,29 +1074,22 @@ impl<'a> Context<'a> {
         let initial = Rc::clone(&self.bindings.choices);
         let mut result = Conditions(Vec::new());
         for arg in args {
-            let remaining = Rc::clone(&self.bindings.choices);
-            let complete = self.run(i, &arg.selector.steps, &mut |j, ctx| {
-                if i == j || !matches!(check, Check::Membership) {
-                    result.include(&ctx.bindings.choices);
-                    return result.unconditional()
-                        || (ctx.bindings.choices == remaining
-                            && remaining.0.iter().all(|t| !t.incomplete));
-                }
-                false
-            });
-            // Only the resolutions without a witness reach the next arm.
-            // Writes remain visible under the conditions that produced them.
+            self.set_choices(Rc::clone(&initial));
+            let complete = self.stream(
+                i,
+                &arg.selector.steps,
+                &mut result,
+                &mut |j, ctx, result| {
+                    if i == j || !matches!(check, Check::Membership) {
+                        result.include(&ctx.bindings.choices);
+                        return result.unconditional() || initial.without(result).0.is_empty();
+                    }
+                    false
+                },
+            );
             if complete {
                 result = (*initial).clone();
                 break;
-            }
-            if !result.0.is_empty() {
-                let rest = initial.without(&result);
-                if rest.0.is_empty() {
-                    result = (*initial).clone();
-                    break;
-                }
-                self.set_choices(Rc::new(rest));
             }
         }
         self.set_choices(initial);
@@ -1078,7 +1112,16 @@ impl<'a> Context<'a> {
         inherited: Option<Choices>,
     ) -> Option<Choices> {
         if self.probe != Some(Evidence::Possible) {
-            return ((inherited.is_some() || self.test(i, &args[0], Check::Exists))
+            let qualified = inherited.is_some()
+                || if self.probe.is_none()
+                    && self.graph.has_missing_errors
+                    && args[0].selector.stream_len != 0
+                {
+                    self.guaranteed_test(i, &args[..1])
+                } else {
+                    self.test(i, &args[0], Check::Exists)
+                };
+            return (qualified
                 && !args
                     .get(1)
                     .is_some_and(|arg| self.test(i, arg, Check::Negated)))
@@ -1102,6 +1145,13 @@ impl<'a> Context<'a> {
             }
         }
         Some(Rc::clone(&self.bindings.choices))
+    }
+
+    fn guaranteed_test(&mut self, i: usize, args: &'a [Predicate<'a>]) -> bool {
+        let mut probe = self.probe(&self.bindings, None);
+        let result = probe.witnesses(i, args, Check::Exists);
+        let _ = self.apply_effects(probe);
+        result.unconditional()
     }
 
     fn filter(&mut self, i: usize, step: &'a Step<'a>) -> bool {
@@ -1140,14 +1190,10 @@ impl<'a> Context<'a> {
             Step::Test(args)
                 if self.probe.is_none()
                     && graph.has_missing_errors
-                    && args.len() > 1
                     && step.uses_variables()
                     && !step.is_local() =>
             {
-                let mut probe = self.probe(&self.bindings, None);
-                let result = probe.witnesses(i, args, Check::Exists);
-                let _ = self.apply_effects(probe);
-                result.unconditional()
+                self.guaranteed_test(i, args)
             }
             Step::Test(args) => {
                 let mut coverage = Coverage::default();
@@ -1189,6 +1235,21 @@ impl<'a> Context<'a> {
         steps: &'a [Step<'a>],
         should_stop: &mut dyn FnMut(usize, &Self) -> bool,
     ) -> bool {
+        self.stream(
+            start,
+            steps,
+            &mut Conditions(Vec::new()),
+            &mut |j, ctx, _| should_stop(j, ctx),
+        )
+    }
+
+    fn stream(
+        &mut self,
+        start: usize,
+        steps: &'a [Step<'a>],
+        covered: &mut Conditions,
+        should_stop: &mut dyn FnMut(usize, &Self, &mut Conditions) -> bool,
+    ) -> bool {
         let mut pending = vec![Frame::new(
             Source::Shapes(Box::new(std::iter::once(start))),
             Path {
@@ -1199,7 +1260,7 @@ impl<'a> Context<'a> {
         )];
         while !pending.is_empty() {
             let index = pending.len() - 1;
-            let Some((i, mut path)) = pending[index].resume(self, index) else {
+            let Some((i, mut path)) = pending[index].resume(self, index, covered) else {
                 if let Some(frame) = pending.pop() {
                     frame.finish(&mut pending, self);
                 }
@@ -1208,11 +1269,11 @@ impl<'a> Context<'a> {
             loop {
                 let Some((step, tail)) = path.steps.split_first() else {
                     if let Some(receiver) = path.receiver {
-                        if let Some(next) = pending[receiver].receive(i, &self.bindings.choices) {
+                        if let Some(next) = pending[receiver].receive(i, self) {
                             path = next;
                             continue;
                         }
-                    } else if should_stop(i, self) {
+                    } else if should_stop(i, self, covered) {
                         return true;
                     }
                     break;
@@ -1222,14 +1283,7 @@ impl<'a> Context<'a> {
                     Step::Store(name, arg) => {
                         let values = self.binding(i, name, arg);
                         // Nested captures may have changed the binding during evaluation.
-                        if self.bindings.captures.get(name) != Some(&values) {
-                            drop(
-                                Rc::make_mut(&mut self.bindings)
-                                    .captures
-                                    .insert(name, values),
-                            );
-                            self.writes += 1;
-                        }
+                        self.store(name, values);
                         true
                     }
                     Step::Type(_)

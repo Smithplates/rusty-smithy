@@ -415,6 +415,16 @@ still find A server and B client. Java rejects the negated read only for
 that resolution, in either arm order. Rust propagates new conditions to
 descendants while ordinary traversal emits each vertex once.
 
+Java `4a9450b` accepts both resolutions of `Missing` for these cases
+after `operation $a(-[error]->)`:
+
+- `:test(:is([var|a|trait|error=client], $x(*)), string) :not([var|x] [var|a|trait|error=client])`.
+  Only server reaches the store, also when the union qualifies `:topdown`.
+- `$x(*) :not([var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=client])`.
+  The failed predicate clears `x` only for client.
+- `$c(:recursive(:is(operation [var|a|trait|error=client], operation)) $x(:not([var|x]))) [var|x]`.
+  The second discovery adds only server. Each resolution toggles `x` once.
+
 With `a` bound to the sole error, Java `4a9450b` accepts
 `:test(${a} [trait|error=client], ${a} [trait|error=server])` for both
 values. In `:test([var|a|trait|error=client], $x(*)) [var|x]`, only a
