@@ -12,6 +12,8 @@ use rusty_smithy_ast::{
 
 use crate::lexer::{Kind, Token, next_token};
 
+use self::node::NodeContext;
+
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParseError {
@@ -381,11 +383,15 @@ impl<'a> Parser<'a> {
             let kind = if key.value == "version" {
                 StatementKind::Version(self.parse_version()?)
             } else {
-                let requires_string = matches!(
+                let context = if matches!(
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
-                );
-                let value = self.parse_node(0, requires_string)?;
+                ) {
+                    NodeContext::OperationSuffix
+                } else {
+                    NodeContext::Ordinary
+                };
+                let value = self.parse_node(0, context)?;
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;

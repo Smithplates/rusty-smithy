@@ -6,6 +6,13 @@ use super::{Kind, ParseError, Parser, next_token};
 use crate::lexer::after_trivia;
 use crate::literal::decode_string;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NodeContext {
+    Ordinary,
+    TraitShorthand,
+    OperationSuffix,
+}
+
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
@@ -15,7 +22,7 @@ impl Parser<'_> {
         self.skip_space();
         let _ = self.expect(Kind::Equals, "expected = after metadata key")?;
         self.skip_space();
-        let value = self.parse_node(0, false)?;
+        let value = self.parse_node(0, NodeContext::Ordinary)?;
         Ok(Statement {
             span: start..value.span.end,
             kind: StatementKind::Metadata { key, value },
@@ -64,9 +71,12 @@ impl Parser<'_> {
     pub(super) fn parse_node(
         &mut self,
         depth: usize,
-        requires_string: bool,
+        context: NodeContext,
     ) -> Result<Node, ParseError> {
         const EXPECTED_SUFFIX: &str = "expected string for operation suffix";
+        if context == NodeContext::TraitShorthand {
+            self.split_shorthand_token();
+        }
         let start = self.current.span.start;
         let kind = match self.current.kind {
             Kind::LeftBrace | Kind::LeftBracket if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
@@ -77,7 +87,7 @@ impl Parser<'_> {
                 let mut values = Vec::new();
                 self.skip_whitespace();
                 while self.current.kind != Kind::RightBracket {
-                    values.push(self.parse_node(depth + 1, false)?);
+                    values.push(self.parse_node(depth + 1, NodeContext::Ordinary)?);
                     self.skip_whitespace();
                 }
                 NodeKind::Array(values)
@@ -90,10 +100,19 @@ impl Parser<'_> {
             Kind::Quoted | Kind::TextBlock => {
                 NodeKind::String(self.decode_current_string("invalid string literal")?)
             }
-            Kind::Number if requires_string => return Err(self.error(EXPECTED_SUFFIX)),
+            Kind::Number if context == NodeContext::OperationSuffix => {
+                return Err(self.error(EXPECTED_SUFFIX));
+            }
             Kind::Number => NodeKind::Number(self.text().to_owned()),
             Kind::Identifier => {
-                let id = self.parse_root_or_member_id("expected node value")?;
+                let mut id = self.parse_root_or_member_id("expected node value")?;
+                if context == NodeContext::TraitShorthand
+                    && self.is_followed_by_colon(id.end)
+                    && let Some(boundary) = shorthand_id_boundary(&self.source[id.clone()])
+                {
+                    id.end = id.start + boundary;
+                    self.current.span.end = id.end;
+                }
                 identifier_kind(&self.source[id])
             }
             Kind::Hash if !self.supports_2_1_syntax() && self.is_tagged_string_prefix() => {
@@ -105,7 +124,7 @@ impl Parser<'_> {
             span: start..self.current.span.end,
             kind,
         };
-        if requires_string && node.string_value().is_none() {
+        if context == NodeContext::OperationSuffix && node.string_value().is_none() {
             return Err(ParseError {
                 span: node.span,
                 message: EXPECTED_SUFFIX,
@@ -136,11 +155,16 @@ impl Parser<'_> {
         {
             self.parse_object(1, Kind::RightParen)
         } else {
-            self.parse_node(0, false)
+            self.parse_node(0, NodeContext::Ordinary)
         }
     }
 
     fn parse_object(&mut self, depth: usize, closing: Kind) -> Result<Node, ParseError> {
+        let context = if closing == Kind::RightParen {
+            NodeContext::TraitShorthand
+        } else {
+            NodeContext::Ordinary
+        };
         let start = self.current.span.start;
         let mut end = start;
         let mut entries = Vec::new();
@@ -150,11 +174,7 @@ impl Parser<'_> {
             self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace();
-            let value = if closing == Kind::RightParen {
-                self.parse_shorthand_value(depth)?
-            } else {
-                self.parse_node(depth, false)?
-            };
+            let value = self.parse_node(depth, context)?;
             end = value.span.end;
             entries.push((key, value));
             self.skip_whitespace();
@@ -176,23 +196,10 @@ impl Parser<'_> {
         after_trivia(&self.source[end..]).starts_with(':')
     }
 
-    fn parse_shorthand_value(&mut self, depth: usize) -> Result<Node, ParseError> {
-        if self.current.kind == Kind::Identifier {
-            let mut span = self.parse_root_or_member_id("expected node value")?;
-            if self.is_followed_by_colon(span.end)
-                && let Some(boundary) = shorthand_id_boundary(&self.source[span.clone()])
-            {
-                span.end = span.start + boundary;
-                self.current.span.end = span.end;
-            }
-            let kind = identifier_kind(&self.source[span.clone()]);
-            let _ = self.advance();
-            return Ok(Node { span, kind });
-        }
+    fn split_shorthand_token(&mut self) {
         if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
             self.split_shorthand_exponent();
-        }
-        if self.current.kind == Kind::UnterminatedTextBlock {
+        } else if self.current.kind == Kind::UnterminatedTextBlock {
             // An empty string may touch a quoted key whose first line is blank.
             let end = self.current.span.start + 2;
             let key = next_token(self.source, end);
@@ -201,7 +208,6 @@ impl Parser<'_> {
                 self.current.kind = Kind::Quoted;
             }
         }
-        self.parse_node(depth, false)
     }
 
     fn split_shorthand_exponent(&mut self) {
