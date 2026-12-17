@@ -463,6 +463,112 @@ fn invalid_entity_relationships_do_not_require_indexes(
     assert_eq!(diagnostic.kind, expected);
 }
 
+#[test_case("input", "Data", "@error(\"client\")", false; "input rejects error")]
+#[test_case("output", "Data", "@input", false; "output rejects dedicated input")]
+#[test_case("errors", "[Data]", "", false; "errors reject ordinary structure")]
+#[test_case("input", "Data", "@input", true; "input requires indexes")]
+#[test_case("output", "Data", "@output", true; "output requires indexes")]
+#[test_case("errors", "[Data]", "@error(\"client\")", true; "error requires indexes")]
+fn indexed_service_checks_accepted_operation_targets(
+    property: &'static str,
+    target: &str,
+    annotation: &str,
+    accepted: bool,
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\n\
+         @indexed service Api {{ version: \"1\", operations: [Read] }}\n\
+         operation Read {{ {property}: {target} }}\n\
+         {annotation} structure Data {{ name: String }}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    let (expected, span) = if accepted {
+        (
+            DiagnosticKind::MissingIndex("example#Data$name".into()),
+            "name",
+        )
+    } else {
+        (
+            DiagnosticKind::InvalidOperationTarget {
+                property,
+                target: "example#Data".into(),
+            },
+            "Data",
+        )
+    };
+    assert_eq!(error.kind, expected);
+    assert_eq!(error.primary.source, "doc");
+    assert_eq!(&source[error.primary.span.clone()], span);
+}
+
+#[test_case(
+    "@trait structure Target { name: String }",
+    DiagnosticKind::TraitTarget("example#Target".into());
+    "trait target"
+)]
+#[test_case(
+    "operation Target { output: Data }",
+    DiagnosticKind::InvalidMemberTarget("example#Target".into());
+    "operation target"
+)]
+#[test_case(
+    "map Target { key: Data, value: String }",
+    DiagnosticKind::InvalidMapKey("example#Data".into());
+    "map key target"
+)]
+fn rejected_member_edges_do_not_require_indexes(definition: &str, expected: DiagnosticKind) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
+         @indexed service Api {{ operations: [Read] }}\n\
+         operation Read {{ input: Request }}\n\
+         structure Request {{ @idx(1) value: Target }}\n\
+         structure Data {{ name: String }}\n{definition}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(error.kind, expected);
+}
+
+#[test_case("", None; "reachable enum needs no indexes")]
+#[test_case("@idx(1)", Some(DiagnosticKind::IndexTarget("example#Option$A".into())); "reachable enum still rejects explicit index")]
+fn indexed_service_enum_members(annotation: &str, expected: Option<DiagnosticKind>) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#indexed\n\
+         use smithy.protocols#idx\n\
+         @indexed service Api {{ operations: [Read] }}\n\
+         operation Read {{ input: Request }}\n\
+         structure Request {{ @idx(1) option: Option }}\n\
+         enum Option {{ {annotation} A }}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    if let Some(expected) = expected {
+        let [error] = report.diagnostics.as_slice() else {
+            panic!("{:?}", report.diagnostics);
+        };
+        assert_eq!(error.kind, expected);
+        assert_eq!(&source[error.primary.span.clone()], annotation);
+    } else {
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let model = report.model.unwrap();
+        assert_eq!(model.validate_indexes(), Ok(()));
+        assert_eq!(
+            rusty_smithy_serialization::from_json_ast(&to_json_ast(&model).unwrap()).unwrap(),
+            model
+        );
+    }
+}
+
 #[test_case("@idx(1) string Name", "example#Name"; "root")]
 #[test_case("list Values { @idx(1) member: String }", "example#Values$member"; "collection")]
 #[test_case("enum Option { @idx(1) A }", "example#Option$A"; "enumeration")]
