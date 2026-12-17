@@ -124,6 +124,53 @@ fn preserves_first_member_order(left: &str, right: &str) {
     assert_ne!(forward.shapes, reverse.shapes);
 }
 
+#[test_case(false; "valid map first")]
+#[test_case(true; "duplicate key first")]
+fn compares_map_member_multiplicity(reverse: bool) {
+    let valid = parse_document(&format!("{HEADER}map S {{key: String value: String}}")).unwrap();
+    let mut malformed = valid.clone();
+    let members = malformed
+        .statements
+        .iter_mut()
+        .find_map(|statement| {
+            if let rusty_smithy_ast::StatementKind::Shape(shape) = &mut statement.kind
+                && let rusty_smithy_ast::ShapeKind::Map { members, .. } = &mut shape.kind
+            {
+                return Some(members);
+            }
+            None
+        })
+        .unwrap();
+    members[1].name.value = "key".into();
+    let mut files = [("valid", &valid), ("malformed", &malformed)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let error = &report.diagnostics[0];
+    assert_eq!(error.kind, Kind::IncompatibleShape("example#S".into()));
+    assert_eq!(error.primary.source, files[1].0);
+    assert_eq!(error.related.as_ref().unwrap().source, files[0].0);
+}
+
+#[test_case("", ""; "empty version omitted")]
+#[test_case("1", r#","version":"1""#; "nonempty version preserved")]
+fn normalizes_service_versions_across_formats(version: &str, expected_field: &str) {
+    let doc = parse_document(&format!("{HEADER}service S {{version: \"{version}\"}}")).unwrap();
+    let decoded = from_json_ast(&format!(
+        r#"{{"smithy":"2.0","shapes":{{"example#S":{{"type":"service","version":"{version}"}}}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(decoded, assemble(&[("idl", &doc)]).unwrap());
+    assert_eq!(
+        to_json_ast(&decoded).unwrap(),
+        format!(
+            r#"{{"smithy":"2.0","shapes":{{"example#S":{{"type":"service"{expected_field}}}}}}}"#
+        )
+    );
+}
+
 #[test_case("operation O {}\noperation P {}\nservice S {operations: [O P]}", "service S {operations: [example#P O]}"; "service operation set")]
 #[test_case("operation O {}\nservice S {operations: [O]}", "service S {version: \"\" operations: [O]}"; "empty and omitted service versions")]
 #[test_case("operation O {}\n@mixin service Base {version: \"1\" operations: [O]}\nservice S with [Base] {}", "service S with [Base] {version: \"\" operations: [O]}"; "empty version keeps inherited service version")]
@@ -419,6 +466,64 @@ fn diagnoses_repeats_with_distinct_parents(marker: &str, reverse: bool) {
     assert_eq!(error.source, first.primary.source);
     assert_eq!(error.span, first.primary.span);
     assert_eq!(error.message, first.kind.to_string());
+}
+
+#[test_case("M", "", false; "self cycle on repeat")]
+#[test_case("M", "", true; "self cycle first")]
+#[test_case("Bridge", "@mixin structure Bridge with [M] {}", false; "indirect cycle on repeat")]
+#[test_case("Bridge", "@mixin structure Bridge with [M] {}", true; "indirect cycle first")]
+fn diagnoses_cycles_in_repeated_mixins(parent: &str, extra: &str, reverse: bool) {
+    let plain = format!("{HEADER}@mixin structure M {{}}\n{extra}");
+    let cyclic = format!("{HEADER}@mixin structure M with [{parent}] {{}}");
+    let a = parse_document(&plain).unwrap();
+    let b = parse_document(&cyclic).unwrap();
+    let mut files = [("plain", &a), ("cyclic", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [cycle, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(cycle.kind, Kind::MixinCycle(format!("example#{parent}")));
+    assert_eq!(cycle.primary.source, "cyclic");
+    assert_eq!(&cyclic[cycle.primary.span.clone()], parent);
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#M".into())
+    );
+}
+
+#[test_case(false; "valid elision first")]
+#[test_case(true; "conflicting elision first")]
+fn diagnoses_conflicting_resource_elision_in_repeats(reverse: bool) {
+    let base = parse_document(&format!(
+        "{HEADER}resource R {{identifiers: {{x: String}}}}\n@mixin structure M {{x: Integer}}"
+    ))
+    .unwrap();
+    let valid = parse_document(&format!("{HEADER}structure S with [M] {{$x}}")).unwrap();
+    let source = format!("{HEADER}structure S for R with [M] {{$x}}");
+    let conflict = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("conflict", &conflict), ("base", &base)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error, ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(report.model.is_none());
+    assert_eq!(
+        error.kind,
+        Kind::ConflictingElision {
+            member: "x".into(),
+            first: "smithy.api#Integer".into(),
+            second: "smithy.api#String".into(),
+        }
+    );
+    assert_eq!(error.primary.source, "conflict");
+    assert_eq!(&source[error.primary.span.clone()], "$x");
+    assert_eq!(error.related.as_ref().unwrap().source, "base");
 }
 
 #[test]
