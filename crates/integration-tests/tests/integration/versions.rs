@@ -83,7 +83,13 @@ fn compares_file_gate(feature: Feature, version: &str) {
     match feature {
         Tagged => assert_eq!(model.metadata["k"], MetadataValue::String("YQ==".into())),
         Inline => {
-            let id = &model.shapes["demo#S"].members()[0].target;
+            let structure = &model.shapes["demo#S"];
+            assert_eq!(structure.keyword(), "structure");
+            let [member] = structure.members() else {
+                panic!("demo#S must have exactly one member");
+            };
+            assert_eq!(member.name, "x");
+            let id = &member.target;
             let list = &model.shapes[id];
             assert_eq!(list.keyword(), "list");
             assert_eq!(list.members()[0].target, "smithy.api#String");
