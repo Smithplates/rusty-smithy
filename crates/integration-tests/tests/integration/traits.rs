@@ -640,6 +640,45 @@ fn member_collisions_preserve_independent_trait_origins(
     );
 }
 
+#[test_case("[A B] {}", false; "ambiguous inherited target")]
+#[test_case("[A] { x: Integer }", true; "resolved inherited target with rejected override")]
+fn member_conflicts_require_resolved_targets(child: &str, has_resolved_x: bool) {
+    let source = format!(
+        "{HEADER}@mixin structure A {{ x: String, @required sibling: String }}\n\
+         @mixin structure B {{ x: Integer }}\n\
+         structure Child with {child}\n\
+         apply Child$x {{ @required @recommended }}\n\
+         apply Child$sibling @recommended"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let pair = (
+        "smithy.api#recommended".into(),
+        "smithy.api#required".into(),
+    );
+    let mut expected = vec![
+        DiagnosticKind::MixinConflict("example.traits#Child$x".into()),
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Child$sibling".into(),
+            pairs: vec![pair.clone()],
+        },
+    ];
+    if has_resolved_x {
+        expected.push(DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Child$x".into(),
+            pairs: vec![pair],
+        });
+    }
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|finding| finding.kind)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
 #[test_case("Second", "example.traits#Second"; "distinct rejected target IDs")]
 #[test_case("example.traits#First", "example.traits#First"; "same rejected target ID")]
 fn rejected_targets_leave_shape_conflicts_intact(child_target: &str, canonical: &str) {

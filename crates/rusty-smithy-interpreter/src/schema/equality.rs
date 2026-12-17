@@ -35,11 +35,15 @@ impl Model {
         cache: &mut ValidationCache<'a>,
         shape: &Schema<'a>,
         items: &[Value],
+        include: impl Fn(&Value) -> bool,
     ) -> Option<usize> {
         let member = cache.member(self, shape, "member")?;
         let target = self.schema(&member.definition.target)?;
         let mut seen = BTreeSet::new();
         items.iter().position(|item| {
+            if !include(item) {
+                return false;
+            }
             let value = if matches!(
                 target.kind,
                 "bigInteger"
