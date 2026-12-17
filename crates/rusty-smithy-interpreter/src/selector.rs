@@ -1570,6 +1570,12 @@ impl Graph<'_> {
             if states.is_empty() {
                 break;
             }
+            if matches!(evidence, Evidence::MixinPossible | Evidence::Possible)
+                && step.is_filter()
+                && (index == 0 || !steps[index - 1].is_filter())
+            {
+                self.retain_compatible_member_ids(states, &steps[index..]);
+            }
             let goal = if index + 1 == steps.len() {
                 final_goal
             } else {
@@ -1626,6 +1632,30 @@ impl Graph<'_> {
             }
         }
         layers
+    }
+
+    fn retain_compatible_member_ids(&self, states: &mut States, steps: &[Step<'_>]) {
+        let filters: Vec<_> = steps
+            .iter()
+            .take_while(|step| step.is_filter())
+            .filter_map(|step| match step {
+                Step::Attribute(attr) if attr.reads_identity() => Some(attr),
+                _ => None,
+            })
+            .collect();
+        if filters.len() > 1
+            && let Some(anchor) = filters
+                .iter()
+                .filter(|attr| attr.is_identity_equality())
+                .min_by_key(|attr| attr.insensitive)
+        {
+            states.retain(|&(i, _)| match &self.nodes[i].id {
+                graph::VertexId::InheritedMember(owner) => {
+                    anchor.shares_member_identity(owner, &filters)
+                }
+                _ => true,
+            });
+        }
     }
 
     fn error_paths(

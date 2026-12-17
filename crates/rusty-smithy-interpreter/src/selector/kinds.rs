@@ -12,6 +12,7 @@ pub(super) struct Kind {
     pub name: &'static str,
     pub owner: Option<&'static str>,
     pub has_members: bool,
+    pub is_map_key: bool,
 }
 
 impl Kind {
@@ -45,17 +46,26 @@ static KINDS: LazyLock<Vec<Kind>> = LazyLock::new(|| {
             name: kind,
             owner: None,
             has_members: false,
+            is_map_key: false,
         };
         if is_kind(kind, "aggregateType") || graph::requires_members(kind) {
             kinds.push(Kind {
                 has_members: true,
                 ..shape
             });
-            kinds.push(Kind {
+            let member = Kind {
                 name: "member",
                 owner: Some(kind),
                 has_members: false,
-            });
+                is_map_key: false,
+            };
+            kinds.push(member);
+            if kind == "map" {
+                kinds.push(Kind {
+                    is_map_key: true,
+                    ..member
+                });
+            }
         }
         if !graph::requires_members(kind) {
             kinds.push(shape);

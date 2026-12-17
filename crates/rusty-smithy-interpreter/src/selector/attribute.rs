@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use rusty_smithy_ast::lexical::{is_valid_identifier, is_valid_number};
+use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, is_valid_number};
 
 use super::graph::{Graph, SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
@@ -139,6 +139,33 @@ fn trait_id<'a>(map: Option<&Traits>, name: &'a str) -> Cow<'a, str> {
     }
 }
 
+fn inherited_member_name<'a>(owner: &str, id: &'a str, insensitive: bool) -> Option<&'a str> {
+    let (root, member) = id.split_once('$')?;
+    ((root == owner || (insensitive && root.eq_ignore_ascii_case(owner)))
+        && is_valid_identifier(member))
+    .then_some(member)
+}
+
+fn can_match_member_fragment(prefix: &str, expected: &str, operator: &str) -> bool {
+    let can_start_name = |value: &str| {
+        !value.starts_with(|ch: char| ch.is_ascii_digit()) && identifier_prefix(value) == value
+    };
+    if operator == "^=" {
+        return expected.strip_prefix(prefix).is_some_and(can_start_name);
+    }
+    if let Some((root, name)) = expected.split_once('$') {
+        return prefix
+            .strip_suffix('$')
+            .is_some_and(|owner| owner.ends_with(root))
+            && if operator == "$=" {
+                is_valid_identifier(name)
+            } else {
+                can_start_name(name)
+            };
+    }
+    identifier_prefix(expected) == expected
+}
+
 impl<'a> Part<'a> {
     fn project(self, path: &[Segment<'_>]) -> Projection<'a> {
         let mut parts = Projection {
@@ -177,7 +204,11 @@ impl<'a> Part<'a> {
                 out.push(Self::UnknownLength(0));
             }
             (Self::UnknownText(minimum), Length) => out.push(Self::UnknownLength(minimum)),
-            (Self::PartialId(_), Length) => out.push(Self::UnknownLength(0)),
+            // A member ID contains the known owner, '$', and a nonempty name.
+            (Self::PartialId(Some(owner)), Length) => {
+                out.push(Self::UnknownLength(owner.encode_utf16().count() + 2));
+            }
+            (Self::PartialId(None), Length) => out.push(Self::UnknownLength(0)),
             (Self::PartialId(Some(_)), Name("member")) => out.push(Self::UnknownMemberName),
             (Self::UnknownMemberName, Length) => out.push(Self::UnknownLength(1)),
             (Self::PartialId(None), Name("namespace" | "name")) => {
@@ -497,7 +528,54 @@ impl Attribute<'_> {
     }
 
     pub(super) fn reads_open_vertex(&self) -> bool {
-        matches!(self.path.first(), Some(Segment::Name("trait" | "id")))
+        self.reads_traits() || self.reads_identity()
+    }
+
+    pub(super) fn reads_identity(&self) -> bool {
+        matches!(self.path.first(), Some(Segment::Name("id")))
+    }
+
+    pub(super) fn is_identity_equality(&self) -> bool {
+        use Segment::Name;
+        self.operator == "="
+            && matches!(
+                self.path.as_slice(),
+                [Name("id")] | [Name("id"), Name("member")]
+            )
+    }
+
+    pub(super) fn shares_member_identity(&self, owner: &str, filters: &[&Self]) -> bool {
+        self.values.iter().any(|&expected| {
+            let member = if self.path.len() == 1 {
+                inherited_member_name(owner, expected, self.insensitive)
+            } else {
+                is_valid_identifier(expected).then_some(expected)
+            };
+            member.is_some_and(|member| {
+                let id = format!("{owner}${member}");
+                filters.iter().all(|attr| {
+                    // A folded equality does not fix the spelling for a
+                    // case-sensitive filter.
+                    (self.insensitive && !attr.insensitive) || attr.matches_known_id(&id)
+                })
+            })
+        })
+    }
+
+    fn matches_known_id(&self, id: &str) -> bool {
+        let [Segment::Name("id"), path @ ..] = self.path.as_slice() else {
+            return false;
+        };
+        let parts = Part::Id(id).project(path);
+        if self.operator == "?=" {
+            self.values.contains(&if parts.required.is_empty() {
+                "false"
+            } else {
+                "true"
+            })
+        } else {
+            self.matches_parts(&parts.required) == Some(true)
+        }
     }
 
     fn has_unknown_parts(&self, graph: &Graph<'_>, index: usize, path: &[Segment<'_>]) -> bool {
@@ -660,12 +738,7 @@ impl Attribute<'_> {
                     self.unknown_scalar_match(|text| text.encode_utf16().count() >= *minimum)
                 }
                 Part::UnknownMemberName => self.unknown_scalar_match(is_valid_identifier),
-                Part::PartialId(Some(owner)) => self.unknown_scalar_match(|text| {
-                    text.split_once('$').is_some_and(|(root, name)| {
-                        (root == *owner || (self.insensitive && root.eq_ignore_ascii_case(owner)))
-                            && is_valid_identifier(name)
-                    })
-                }),
+                Part::PartialId(Some(owner)) => self.inherited_id_match(owner),
                 Part::UnknownInteger => self.unknown_scalar_match(|text| {
                     text.parse::<i32>()
                         .is_ok_and(|value| value.to_string() == text)
@@ -689,6 +762,35 @@ impl Attribute<'_> {
             .then_some(true),
             "^=" | "$=" | "*=" => self.compare("").then_some(true),
             _ => None,
+        }
+    }
+
+    fn inherited_id_match(&self, owner: &str) -> Option<bool> {
+        match self.operator {
+            "^=" | "$=" | "*=" => {
+                let mut prefix = format!("{owner}$");
+                if self.compare("") || (self.operator != "$=" && self.compare(&prefix)) {
+                    return Some(true);
+                }
+                if self.insensitive {
+                    prefix.make_ascii_lowercase();
+                }
+                let possible = self.values.iter().any(|&value| {
+                    let folded;
+                    let expected = if self.insensitive {
+                        folded = value.to_lowercase();
+                        folded.as_str()
+                    } else {
+                        value
+                    };
+                    can_match_member_fragment(&prefix, expected, self.operator)
+                });
+                (!possible).then_some(false)
+            }
+            "<" | "<=" | ">" | ">=" => Some(false),
+            _ => self.unknown_scalar_match(|text| {
+                inherited_member_name(owner, text, self.insensitive).is_some()
+            }),
         }
     }
 
