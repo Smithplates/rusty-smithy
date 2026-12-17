@@ -239,7 +239,7 @@ impl Attribute<'_> {
         }
         let map = vertex.traits.as_deref();
         match path {
-            [Name(name), ..] => graph.may_inherit_trait(index, &trait_id(map, name)),
+            [Name(name), ..] => vertex.may_inherit(&trait_id(map, name)),
             // A projected key must be available through the same optional
             // trait edge. A provisional value cannot change an existing key.
             [Keys, rest @ ..] => graph.possible_traits(index, false).any(|i| {
@@ -281,7 +281,7 @@ impl Attribute<'_> {
             let id = trait_id(Some(traits), id);
             return match traits.get(id.as_ref()) {
                 Some(_) => Some(true),
-                None if graph.may_inherit_trait(index, &id) => None,
+                None if vertex.may_inherit(&id) => None,
                 None => Some(false),
             };
         }

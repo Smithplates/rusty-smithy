@@ -949,7 +949,13 @@ pub(super) fn inherit_shape_traits<'a>(
                 let exports = |id: &str| include(id) && exported(id);
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
                 provisional.inherit(parent, sources, exports, |id| values.contains_key(id));
-                provisional.inherit_exports(parent, values, sources, local, exported);
+                provisional.inherit_exports(
+                    parent,
+                    values.keys().map(String::as_str),
+                    sources,
+                    local,
+                    exported,
+                );
                 for name in operation::ELISION_MARKERS {
                     if exports(name) && values.contains_key(name) {
                         let _ = providers.insert(name, parent);
@@ -1692,9 +1698,12 @@ impl<'a> Inheritance<'a> {
                         // String enum members supply a value even before inference.
                         |id| (id == ENUM_VALUE && is_string_enum) || values.contains_key(id),
                     );
-                    provisional.inherit_exports(&parent_member, values, sources, &excluded, |id| {
-                        id != IDX
-                    });
+                    let keys = values
+                        .keys()
+                        .map(String::as_str)
+                        .chain(is_string_enum.then_some(ENUM_VALUE));
+                    provisional
+                        .inherit_exports(&parent_member, keys, sources, &excluded, |id| id != IDX);
                 } else if sources.uncertain_member_suppliers.contains(*parent) {
                     provisional.missing_parent(|_| true);
                 }
@@ -1722,10 +1731,10 @@ impl ProvisionalTraits {
 
     // A later open parent can replace any earlier value except a settled
     // absence or a non-exported trait. Known exports settle their own keys.
-    fn inherit_exports(
+    fn inherit_exports<'a>(
         &mut self,
         parent: &str,
-        values: &Traits,
+        keys: impl Iterator<Item = &'a str>,
         sources: &ValidationSources,
         local: &HashSet<String>,
         exported: impl Fn(&str) -> bool,
@@ -1740,12 +1749,10 @@ impl ProvisionalTraits {
         }
         if let Some(settled) = &mut self.settled {
             settled.extend(
-                values
-                    .keys()
-                    .filter(|id| {
-                        exported(id) && parent_settled.is_none_or(|known| known.contains(*id))
-                    })
-                    .cloned(),
+                keys.filter(|id| {
+                    exported(id) && parent_settled.is_none_or(|known| known.contains(*id))
+                })
+                .map(str::to_owned),
             );
         }
     }

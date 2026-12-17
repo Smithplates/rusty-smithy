@@ -25,6 +25,9 @@ const NO_INPUT_DOC_EDGE: &str =
     "operation:not(-[input]-> -[trait]-> [id=smithy.api#documentation])";
 const NO_NEW_PARENT_DOC: &str = "operation:not(-[input]-> -[mixin]-> [trait|documentation=new])";
 const OPEN_INPUT: &str = "structure Input with [Missing] {}\n@mark operation S { input: Input }";
+const NO_INPUT_REQUIRED: &str = "operation:not(-[input]-> [trait|required])";
+const ENUM_A: &str = "enum:test(> member [trait|enumValue=A])";
+const LATE_ENUM: &str = "@mixin enum Known { A }\n@mark enum S with [Missing, Known] {}";
 const DOC_OPERATION: &str = "structure Input with [Missing] {}\n@documentation(\"local\") @mark operation S { input: Input }";
 const NO_REVERSE_DOC: &str =
     "operation:not(-[trait]-> [id=smithy.api#documentation] <-[trait]- [id=example#Input])";
@@ -423,6 +426,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:not(:root([id=smithy.api#documentation]) <-[trait]- [id=example#Missing])", OPEN_INPUT, true; "reverse edge reaches unresolved supplier")]
 #[test_case("operation:not(:root([id=smithy.api#mixin]) <-[trait]- [id=example#Input])", OPEN_INPUT, false; "reverse marker edge respects settled absence")]
 #[test_case(NO_INPUT_STRING, OPEN_INPUT, false; "prelude string is not an inheritable trait")]
+#[test_case(NO_INPUT_REQUIRED, OPEN_INPUT, false; "required cannot target input structure")]
+#[test_case("operation:not(-[input]-> [trait|smithy.api#required ?= true])", OPEN_INPUT, false; "required value cannot target structure")]
+#[test_case("operation:not(-[input]-> [trait|(keys)=smithy.api#required])", OPEN_INPUT, false; "required key cannot project on structure")]
+#[test_case("operation:not(-[input]-> -[trait]-> [id=smithy.api#required])", OPEN_INPUT, false; "required forward edge excludes structure")]
+#[test_case("operation:not(:root([id=smithy.api#required]) <-[trait]- [id=example#Input])", OPEN_INPUT, false; "required reverse edge excludes structure")]
+#[test_case("operation:not(-[input]-> -[mixin]-> [trait|required])", OPEN_INPUT, false; "required excludes missing structure mixin")]
+#[test_case("structure:not(> [id='example#S$x'] [trait|required])", "@mark structure S with [Missing] { x: String }", true; "required can reach structure member")]
+#[test_case("structure:not(:root([id=smithy.api#required]) <-[trait]- [id='example#S$x'])", "@mark structure S with [Missing] { x: String }", true; "required reverse edge reaches structure member")]
+#[test_case("union:not(> [id='example#S$x'] [trait|required])", "@mark union S with [Missing] { x: String }", false; "required excludes union member")]
 #[test_case("operation:not(-[input]-> [trait|smithy.api#String ?= true])", OPEN_INPUT, false; "qualified nontrait cannot supply named value")]
 #[test_case("operation:not(-[input]-> [trait|example#Input])", OPEN_INPUT, false; "local nontrait cannot supply named key")]
 #[test_case("operation:not(-[input]-> [trait|(keys)=smithy.api#String])", OPEN_INPUT, false; "nontrait key cannot project")]
@@ -506,12 +518,35 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member >)", "@mark structure S with [Missing] {}", false; "failed aggregate mixin can supply a member target")]
 #[test_case("structure:test(> member > operation)", "@mark structure S with [Missing] {}", true; "failed aggregate mixin cannot supply an operation target")]
 #[test_case("enum:test(> member >)", "@mark enum S with [Missing] { X }", true; "failed enum mixin cannot supply a member target")]
+#[test_case(ENUM_A, LATE_ENUM, false; "later inferred enum value wins")]
+#[test_case("enum:not(> member [trait|enumValue=B])", LATE_ENUM, false; "later inferred enum excludes other values")]
+#[test_case(ENUM_A, "@mixin enum Known { A = \"A\"\n}\n@mark enum S with [Missing, Known] {}", false; "later explicit enum value wins")]
+#[test_case(ENUM_A, "@mixin enum Known { A }\n@mark enum S with [Known, Missing] {}", true; "earlier inferred enum remains provisional")]
+#[test_case(ENUM_A, "@mixin enum Known { A }\n@mixin enum Mid with [Missing, Known] {}\n@mark enum S with [Mid] {}", false; "later inferred enum settles through intermediate mixin")]
+#[test_case(ENUM_A, "@mixin enum Known { A }\n@mixin enum Mid with [Known, Missing] {}\n@mark enum S with [Mid] {}", true; "open intermediate mixin keeps inferred enum provisional")]
 fn incomplete_relationship_preserves_independent_errors(
     selector: &str,
     body: &str,
     rejected: bool,
 ) {
     check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test_case(":is(operation, string)", false; "union excludes structure")]
+#[test_case(":not(aggregateType)", false; "negated category excludes structure")]
+#[test_case(":test(string, member > string)", false; "predicate excludes incompatible starts")]
+#[test_case("operation -[input]-> structure", true; "traversal constrains output not starting kind")]
+#[test_case("structure:test(> member)", true; "predicate traversal can reach another kind")]
+#[test_case("structure[trait|example#custom]", true; "self dependent trait remains possible without recursive evaluation")]
+#[test_case("structure:not([trait|documentation])", true; "negated unknown attribute remains possible")]
+fn optional_trait_target_kinds(rule: &str, rejected: bool) {
+    let body = format!("@trait(selector: \"{rule}\") structure custom {{}}\n{OPEN_INPUT}");
+    check_incomplete_relationship(
+        "operation:not(-[input]-> [trait|example#custom])",
+        &body,
+        None,
+        rejected,
+    );
 }
 
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
@@ -1005,6 +1040,9 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("enum > member :not(>)", "enum E { @mark X }", None; "enum member has no outgoing target")]
 #[test_case("[trait|enum]", "@mark enum E { X }", None; "enum exposes synthetic trait")]
 #[test_case("[trait|smithy.api#enum|(values)|value=x]", "@mark enum E { X = \"x\"\n}", None; "qualified enum projects explicit value")]
+#[test_case(ENUM_A, "@mixin enum Missing { A = \"Z\"\n}\n@mixin enum Known { A }\n@mark enum S with [Missing, Known] {}", None; "resolved inferred enum overrides explicit value")]
+#[test_case(ENUM_A, "@mixin enum Missing { A = \"Z\"\n}\n@mixin enum Known { A }\n@mark enum S with [Known, Missing] {}", Some("example#S"); "resolved explicit enum overrides inferred value")]
+#[test_case(NO_INPUT_REQUIRED, "@mixin structure Base { @required x: String }\nstructure Input with [Base] {}\n@mark operation S { input: Input }", None; "required on inherited member does not apply to input")]
 #[test_case("[trait|(length)=1]", "@mark enum E { X }", Some("example#E"); "synthetic trait contributes to count")]
 #[test_case("[trait|(keys)=smithy.synthetic#enum][trait|(length)=2]", "@mark enum E { X }", None; "synthetic key counted once")]
 #[test_case("[trait|enum]", "@mark intEnum E { X = 1\n}", Some("example#E"); "integer enum has no synthetic trait")]
@@ -1324,6 +1362,7 @@ fn provisional_documentation(selector: &str, parents: &str, local: &str, rejecte
 #[test_case(NO_REVERSE_DOC, DOC_OPERATION, "", false; "plain input has no reverse documentation edge")]
 #[test_case(NO_REVERSE_DOC, DOC_OPERATION, "@documentation(\"doc\")", true; "documented input has reverse documentation edge")]
 #[test_case(NO_INPUT_STRING, OPEN_INPUT, "", false; "plain input cannot inherit prelude string")]
+#[test_case(NO_INPUT_REQUIRED, OPEN_INPUT, "", false; "plain structure has no required trait")]
 #[test_case(NO_PARENT_DOC, MID, "", false; "plain parent attribute")]
 #[test_case(NO_PARENT_DOC, MID, "@documentation(\"doc\")", true; "documented parent attribute")]
 #[test_case(NO_PARENT_DOC_EDGE, MID, "", false; "plain parent edge")]

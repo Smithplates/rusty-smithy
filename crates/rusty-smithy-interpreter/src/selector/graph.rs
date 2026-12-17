@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::rc::Rc;
 
 use crate::{
     ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits, prelude,
@@ -102,6 +103,7 @@ pub(super) struct Vertex<'a> {
     pub kind: &'static str,
     pub traits: Option<Cow<'a, Traits>>,
     settled_traits: Option<&'a HashSet<String>>,
+    eligible_traits: Option<Rc<HashSet<String>>>,
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
@@ -111,14 +113,16 @@ pub(super) struct Vertex<'a> {
 
 impl Vertex<'_> {
     pub(super) fn has_open_traits(&self) -> bool {
-        self.settled_traits.is_some() || self.requires_trait(crate::mixins::MIXIN)
+        self.eligible_traits.is_some()
     }
 
     pub(super) fn may_inherit(&self, id: &str) -> bool {
-        self.settled_traits.as_ref().map_or_else(
-            || self.requires_trait(crate::mixins::MIXIN),
-            |settled| !settled.contains(id),
-        )
+        self.eligible_traits
+            .as_ref()
+            .is_some_and(|ids| ids.contains(id))
+            && self
+                .settled_traits
+                .is_none_or(|settled| !settled.contains(id))
     }
 
     pub(super) fn requires_trait(&self, id: &str) -> bool {
@@ -246,20 +250,56 @@ impl<'a> Graph<'a> {
             }
         }
         graph.link_declared(recovery.map(|r| r.missing_members));
+        graph.index_eligible_traits();
         graph
+    }
+
+    // Parse each definition once and share the allowed keys across open
+    // vertices of the same kind, distinguishing members by container.
+    fn index_eligible_traits(&mut self) {
+        if self.open_trait_sources.is_empty() {
+            return;
+        }
+        let mut groups = BTreeMap::<_, (Vec<usize>, HashSet<String>)>::new();
+        for &i in &self.open_trait_sources {
+            let node = &self.nodes[i];
+            let owner = node
+                .neighbors(true, &["member"])
+                .next()
+                .map(|j| self.nodes[j].kind);
+            let (indices, _) = groups.entry((node.kind, owner)).or_default();
+            indices.push(i);
+        }
+        for &i in &self.trait_definitions {
+            let node = &self.nodes[i];
+            let VertexId::Known(id) = &node.id else {
+                continue;
+            };
+            let rule = node
+                .traits
+                .as_deref()
+                .and_then(super::constraint)
+                .and_then(|s| super::parser::parse(s).ok());
+            for (&(kind, owner), (_, keys)) in &mut groups {
+                if rule
+                    .as_ref()
+                    .is_none_or(|rule| rule.permits_output(kind, owner))
+                {
+                    let _ = keys.insert(id.clone());
+                }
+            }
+        }
+        for (indices, keys) in groups.into_values() {
+            let keys = Rc::new(keys);
+            for i in indices {
+                self.nodes[i].eligible_traits = Some(Rc::clone(&keys));
+            }
+        }
     }
 
     fn is_trait_definition(&self, index: usize) -> bool {
         // Definitions are collected in vertex order.
         self.trait_definitions.binary_search(&index).is_ok()
-    }
-
-    pub(super) fn may_inherit_trait(&self, source: usize, id: &str) -> bool {
-        self.nodes[source].may_inherit(id)
-            && self
-                .ids
-                .get(id)
-                .is_some_and(|&i| self.is_trait_definition(i))
     }
 
     // Probe only the opposite endpoint set, without materializing every
@@ -297,6 +337,7 @@ impl<'a> Graph<'a> {
             kind,
             traits: traits.map(Cow::Borrowed),
             settled_traits: None,
+            eligible_traits: None,
             required_trait: None,
             version: None,
             unresolved_member: false,

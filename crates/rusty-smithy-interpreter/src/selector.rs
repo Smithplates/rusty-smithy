@@ -371,6 +371,26 @@ enum Step<'a> {
 }
 
 impl Step<'_> {
+    fn kind_filter(&self, kind: &str) -> Option<bool> {
+        match self {
+            Self::Type(name) => Some(is_kind(kind, name)),
+            Self::Test(arg) | Self::In(arg) => arg.steps.kind_test(kind),
+            Self::Not(arg) => arg.steps.kind_test(kind).map(|matched| !matched),
+            Self::Union(arms) => {
+                let mut result = Some(false);
+                for arm in arms {
+                    match arm.kind_test(kind) {
+                        Some(true) => return Some(true),
+                        None => result = None,
+                        Some(false) => {}
+                    }
+                }
+                result
+            }
+            _ => None,
+        }
+    }
+
     fn is_filter(&self) -> bool {
         matches!(
             self,
@@ -412,6 +432,52 @@ impl ErrorFlow {
 }
 
 impl Selector<'_> {
+    // Inspect only syntax, never applications: a selector can read its own
+    // trait. Filters constrain the same vertex, traversal changes it.
+    fn permits_output(&self, kind: &str, owner: Option<&str>) -> bool {
+        let mut kind = kind;
+        for step in self.steps.iter().rev() {
+            match step {
+                Step::Union(arms) => return arms.iter().any(|arm| arm.permits_output(kind, owner)),
+                Step::Root(_, arg, _) => return arg.permits_output(kind, owner),
+                Step::Neighbor(false, labels) if kind == "member" => {
+                    let Some(parent) = owner else { return true };
+                    if !labels.is_empty() && !labels.contains(&"member") {
+                        return false;
+                    }
+                    kind = parent;
+                }
+                Step::TopDown(_) => return is_kind(kind, "serviceType"),
+                step if step.is_filter() => {
+                    if step.kind_filter(kind) == Some(false) {
+                        return false;
+                    }
+                }
+                _ => break,
+            }
+        }
+        true
+    }
+
+    // A predicate tests its input, not the kind reached after a traversal.
+    fn kind_test(&self, kind: &str) -> Option<bool> {
+        if let [step] = self.steps.as_slice() {
+            return step.kind_filter(kind);
+        }
+        let mut result = Some(true);
+        for step in &self.steps {
+            if !step.is_filter() {
+                return None;
+            }
+            match step.kind_filter(kind) {
+                Some(false) => return Some(false),
+                None => result = None,
+                Some(true) => {}
+            }
+        }
+        result
+    }
+
     fn any_step(&self, test: fn(&Step<'_>) -> bool) -> bool {
         self.steps.iter().any(|step| {
             test(step)
