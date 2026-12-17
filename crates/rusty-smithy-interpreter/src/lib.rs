@@ -606,7 +606,8 @@ fn prepare_mixin_roots(
     order: &[&str],
     parents: &mixins::Parents<'_>,
 ) -> PreparedRoots {
-    let prepare = |declarations: &Declarations<'_>| {
+    let mut round = 0;
+    loop {
         let mut roots = PreparedRoots {
             syntax: vec![Vec::new(); files.len()],
             ..PreparedRoots::default()
@@ -652,22 +653,21 @@ fn prepare_mixin_roots(
             &roots.exclusions,
             &mut roots.sources,
             |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+            operation::is_relationship_trait,
         );
-        roots
-    };
-    let prepared = prepare(declarations);
-    // Forward references initially see all candidate slots. If a parent was
-    // rejected, lower root values again against the surviving names.
-    if mixins::prune_members(
-        order,
-        parents,
-        declarations,
-        &prepared.traits,
-        &prepared.exclusions,
-    ) {
-        prepare(declarations)
-    } else {
-        prepared
+        if !mixins::reconcile_members(
+            order,
+            parents,
+            declarations,
+            &roots.traits,
+            &roots.exclusions,
+            round,
+        ) {
+            return roots;
+        }
+        // Marker payloads and cached relationship values may name removed slots.
+        relationships.invalidate();
+        round += 1;
     }
 }
 
@@ -705,14 +705,11 @@ fn assemble_model<'d, E>(
     );
     let mut resolver = target::Resolver::new(&declarations, folded_ids);
     let mut io_uses = operation::IoUses::default();
-    for (file_index, (&(source, document), state)) in files.iter().zip(&file_state).enumerate() {
+    for (file_index, ((&(source, document), state), findings)) in
+        files.iter().zip(&file_state).zip(&mut syntax).enumerate()
+    {
         let file = state.resolver(file_index, source, &declarations, &traits, &relationships);
-        file.resolve_shapes(
-            document,
-            &mut resolver,
-            &mut io_uses,
-            &mut syntax[file_index],
-        );
+        file.resolve_shapes(document, &mut resolver, &mut io_uses, findings);
     }
     // Target conflicts can reject annotations in any file. Settle the slots
     // before merging those annotations with independent member applies.
@@ -752,6 +749,16 @@ fn assemble_model<'d, E>(
         expansion.locate_member_trait_diagnostics(&declarations, &rejected, &mut syntax);
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
+    expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
+    mixins::inherit_shape_traits(
+        &mut model.traits,
+        &order,
+        &parents,
+        &exclusions,
+        &mut sources,
+        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+        |id| !operation::is_relationship_trait(id),
+    );
     let case_conflicts = validate_expansion(
         &mut model,
         &mut ordered,
@@ -788,14 +795,7 @@ fn validate_relationships<'a, E>(
         emit,
     )?;
     model.check_indexes(
-        |id| {
-            expansion
-                .member_range(id, declarations, rejected)
-                .unwrap_or_else(|| {
-                    let root = id.split_once('$').map_or(id, |(root, _)| root);
-                    declarations[root].name_range()
-                })
-        },
+        |id| expansion.target_range(id, declarations, rejected),
         &sources.indexes,
         case_conflicts,
         &sources.defaults.incomplete_mixins,
@@ -817,7 +817,6 @@ fn validate_expansion<'a, E>(
     sources: &mut ValidationSources,
     emit: &mut Emit<'_, E>,
 ) -> Result<aggregate::MemberCaseConflicts<'a>, E> {
-    expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
     let (traits, _) = remaining.finish(sources);
     model.traits.extend(traits);
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);

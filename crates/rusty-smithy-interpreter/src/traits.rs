@@ -184,6 +184,12 @@ impl<'a> Relationships<'a> {
             .map(|(id, _)| id.as_str())
     }
 
+    pub(super) fn invalidate(&self) {
+        for candidate in self.candidates.values() {
+            candidate.effective.borrow_mut().clear();
+        }
+    }
+
     pub(super) fn value(
         &self,
         target: &str,
