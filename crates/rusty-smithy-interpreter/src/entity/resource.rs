@@ -261,7 +261,9 @@ impl Model {
                 }
             }
         }
-        for name in unused {
+        // A dropped binding can resolve to a prelude shape in the reduced model.
+        // The remaining bindings cannot prove a property is unused in that case.
+        for name in unused.into_iter().filter(|_| !is_partial(id)) {
             report(
                 id,
                 Relationship {

@@ -110,7 +110,9 @@ fn targets(target: &Target) -> impl Iterator<Item = &Target> {
 
 // Keep rejected references out of the graph, but compare their qualified
 // identities before mixin recovery or empty targets erase the difference.
-type RejectedMembers = BTreeMap<String, BTreeSet<Vec<String>>>;
+type RejectedTargets = BTreeSet<Vec<String>>;
+type RejectedMembers = BTreeMap<String, RejectedTargets>;
+type ComparisonTarget<'a> = (&'a str, Option<&'a RejectedTargets>);
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Rejections {
@@ -119,6 +121,20 @@ pub(super) struct Rejections {
 }
 
 impl Rejections {
+    fn comparison_target<'a>(&'a self, member: &'a ResolvedMember) -> ComparisonTarget<'a> {
+        let rejected = self.members.get(&member.name);
+        // A single known ID can match an explicit target without restoring an edge.
+        if member.target.is_empty()
+            && let Some(ids) = rejected
+            && ids.len() == 1
+            && let Some([id]) = ids.first().map(Vec::as_slice)
+            && id.contains('#')
+        {
+            return (id, None);
+        }
+        (&member.target, rejected)
+    }
+
     pub(super) fn record_member(
         &mut self,
         name: &str,
@@ -370,8 +386,13 @@ pub(super) fn compare(
     (rejected, rejections): (&HashSet<String>, &HashMap<String, Rejections>),
 ) -> Vec<Diagnostic> {
     let mut findings = Vec::new();
+    if candidates.is_empty() {
+        return findings;
+    }
     let mut cases = HashMap::new();
     let declarations = composition.declarations;
+    let cyclic = mixins::cyclic_parent_ids(parents);
+    let empty = Rejections::default();
     for Candidate {
         id,
         source,
@@ -383,7 +404,7 @@ pub(super) fn compare(
     } in candidates
     {
         let first = &declarations[&id];
-        let edges = mixins::distinct(&raw);
+        let edges = mixins::distinct(&raw, |parent| cyclic.contains(parent));
         let same_parents = parents
             .get(id.as_str())
             .into_iter()
@@ -418,10 +439,11 @@ pub(super) fn compare(
             incompatible |= inheritance.has_conflict;
             origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
         }
-        incompatible |=
-            rejections.get(&id).unwrap_or(&Rejections::default()) != &candidate_rejections;
         let canonical = &model.shapes[&id];
-        if incompatible || !canonical.is_equivalent(&definition) {
+        let rejections = rejections.get(&id).unwrap_or(&empty);
+        if incompatible
+            || !canonical.is_equivalent(&definition, (rejections, &candidate_rejections))
+        {
             let names = cases.entry(id.clone()).or_insert_with(|| {
                 let mut names = HashMap::new();
                 for field in canonical.members() {
@@ -544,18 +566,11 @@ impl ResolvedShape {
         }
     }
 
-    fn is_equivalent(&self, other: &Self) -> bool {
-        fn sorted_targets(shape: &ResolvedShape) -> Vec<(&str, &str)> {
-            let mut targets: Vec<_> = shape
-                .members()
-                .iter()
-                .map(|m| (m.name.as_str(), m.target.as_str()))
-                .collect();
-            targets.sort_unstable();
-            targets
+    fn is_equivalent(&self, other: &Self, (left, right): (&Rejections, &Rejections)) -> bool {
+        if left.errors != right.errors {
+            return false;
         }
-
-        if self == other {
+        if self == other && left == right {
             return true;
         }
         // Compare without reordering the first declaration's vectors.
@@ -571,6 +586,21 @@ impl ResolvedShape {
         {
             return false;
         }
-        sorted_targets(self) == sorted_targets(other)
+        let left_members = sorted_targets(self, left);
+        let right_members = sorted_targets(other, right);
+        left_members == right_members
     }
+}
+
+fn sorted_targets<'a>(
+    shape: &'a ResolvedShape,
+    rejections: &'a Rejections,
+) -> Vec<(&'a str, ComparisonTarget<'a>)> {
+    let mut targets: Vec<_> = shape
+        .members()
+        .iter()
+        .map(|member| (member.name.as_str(), rejections.comparison_target(member)))
+        .collect();
+    targets.sort_unstable();
+    targets
 }

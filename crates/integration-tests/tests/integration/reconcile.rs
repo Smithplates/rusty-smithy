@@ -190,6 +190,78 @@ fn partial_witness_rename(reverse: bool) {
     assert_eq!(rename.kind, Kind::InvalidRename("example#O".into()));
 }
 
+#[test_case(false; "resource operation first")]
+#[test_case(true; "resource operation last")]
+fn partial_witness_does_not_rebind_lifecycle_to_prelude(reverse: bool) {
+    let doc = |body| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let resource = doc(
+        "resource R {properties: {label: smithy.api#String}, read: String }\n\
+         structure I {label: smithy.api#String}",
+    );
+    let bound = doc("@readonly operation String {output: I }\noperation P {}");
+    let other = doc("operation P {input: I }");
+    let mut files = [
+        ("resource", &resource),
+        ("bound", &bound),
+        ("other", &other),
+    ];
+    drop(assemble(&files[..2]).unwrap());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#P".into()));
+}
+
+#[test_case(false, "Integer"; "same explicit target last")]
+#[test_case(true, "Integer"; "same explicit target first")]
+#[test_case(false, "String"; "different explicit target last")]
+#[test_case(true, "String"; "different explicit target first")]
+fn rejected_identifier_elision_matches_known_target(reverse: bool, target: &str) {
+    let resource = format!("{HEADER}resource R {{identifiers: {{id: Integer}}}}");
+    let base = parse_document(&resource).unwrap();
+    let elided = parse_document(&format!("{HEADER}structure S for R {{$id}}")).unwrap();
+    let explicit = parse_document(&format!("{HEADER}structure S {{id: {target}}}")).unwrap();
+    let mut files = [
+        ("elided", &elided),
+        ("explicit", &explicit),
+        ("base", &base),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let (invalid, conflicts) = report
+        .diagnostics
+        .split_last()
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(
+        invalid.kind,
+        Kind::InvalidRelationship {
+            property: "identifiers",
+            target: "smithy.api#Integer".into(),
+        }
+    );
+    assert_eq!(invalid.primary.source, "base");
+    assert_eq!(&resource[invalid.primary.span.clone()], "Integer");
+    if target == "Integer" {
+        assert!(conflicts.is_empty(), "{report:?}");
+        assert_eq!(
+            assemble(&files).unwrap_err().message,
+            invalid.kind.to_string()
+        );
+    } else {
+        let [conflict] = conflicts else {
+            panic!("{report:?}")
+        };
+        assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
+    }
+}
+
 #[test_case(false, true; "distinct private elisions forward")]
 #[test_case(true, true; "distinct private elisions reverse")]
 #[test_case(false, false; "same private target explicit last")]
@@ -1645,6 +1717,27 @@ fn checks_compatible_mixin_documents(reverse: bool, independent: bool) {
         .count();
     assert_eq!(cycles, usize::from(independent), "{report:?}");
     assert_eq!(report.diagnostics.len(), 2 + cycles);
+}
+
+#[test_case(false; "cyclic parent and first declaration together")]
+#[test_case(true; "cyclic parent and repeated declaration together")]
+fn repeating_a_cyclic_mixin_excludes_its_parent(reverse: bool) {
+    let with_parent = format!(
+        "{HEADER}@mixin structure A with [B] {{}}\n@mixin structure B with [A] {{x: String}}"
+    );
+    let repeat = parse_document(&format!("{HEADER}@mixin structure A with [B] {{}}")).unwrap();
+    let base = parse_document(&with_parent).unwrap();
+    let mut files = [("base", &base), ("repeat", &repeat)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [cycle] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(cycle.kind, Kind::MixinCycle("example#A".into()));
+    assert_eq!(cycle.primary.source, "base");
+    assert_eq!(&with_parent[cycle.primary.span.clone()], "A");
 }
 
 #[test_case("", false; "cycle on repeat")]
