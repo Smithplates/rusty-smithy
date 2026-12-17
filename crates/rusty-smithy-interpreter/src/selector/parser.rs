@@ -37,6 +37,24 @@ impl Effect {
 }
 
 impl Step<'_> {
+    // A traversal, even inside a predicate, can observe a different endpoint.
+    fn local_error_reads(&self) -> Option<usize> {
+        match self {
+            Self::Type(_) => Some(0),
+            Self::Attribute(attr) => Some(usize::from(attr.observes_error())),
+            Self::Local(_) => Some(1),
+            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => {
+                arg.steps.steps.iter().map(Self::local_error_reads).sum()
+            }
+            Self::Union(arms) => arms
+                .iter()
+                .flat_map(|arm| &arm.steps)
+                .map(Self::local_error_reads)
+                .sum(),
+            _ => None,
+        }
+    }
+
     fn effect(&self) -> Effect {
         match self {
             Self::Not(arg) if arg.steps.needs_error_choices(false) => Effect::Exclusion,
@@ -237,9 +255,32 @@ impl<'a> Parser<'a> {
         Predicate::new(selector)
     }
 
+    fn group_local_errors(steps: Vec<Step<'a>>) -> Vec<Step<'a>> {
+        if matches!(steps.as_slice(), [step] if !matches!(step, Step::Union(_))) {
+            return steps;
+        }
+        let mut result = Vec::with_capacity(steps.len());
+        let mut steps = steps.into_iter().peekable();
+        while steps.peek().is_some() {
+            let start = result.len();
+            let mut reads = 0;
+            while let Some(count) = steps.peek().and_then(Step::local_error_reads) {
+                reads += count;
+                result.extend(steps.next());
+            }
+            // Collapse only repeated reads. Nested groups reuse the outer choice.
+            if reads > 1 {
+                let group = result.split_off(start);
+                result.push(Step::Local(group));
+            }
+            result.extend(steps.next());
+        }
+        result
+    }
+
     fn selector(position: usize, steps: Vec<Step<'a>>) -> Selector<'a> {
         Selector {
-            steps,
+            steps: Self::group_local_errors(steps),
             continuations: super::Cache::default(),
             error_continuations: super::ErrorCache {
                 position,

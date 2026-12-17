@@ -355,6 +355,7 @@ struct Group<'a> {
 enum Step<'a> {
     Type(&'a str),
     Attribute(attribute::Attribute<'a>),
+    Local(Vec<Step<'a>>),
     Neighbor(bool, Vec<&'a str>),
     Closure,
     Union(Vec<Selector<'a>>),
@@ -366,11 +367,56 @@ enum Step<'a> {
     TopDown(Vec<Predicate<'a>>),
 }
 
+// A true alternative decides a union; a false filter decides a sequence.
+fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> Option<bool> {
+    let mut result = Some(!decisive);
+    for value in results {
+        if value == Some(decisive) {
+            return value;
+        }
+        if value.is_none() {
+            result = None;
+        }
+    }
+    result
+}
+
+fn optional_error_result(check: impl Fn(Option<&'static str>) -> Option<bool>) -> Option<bool> {
+    let absent = check(None)?;
+    crate::operation::ERROR_CLASSES
+        .into_iter()
+        .all(|value| check(Some(value)) == Some(absent))
+        .then_some(absent)
+}
+
 impl Step<'_> {
+    fn local_match(&self, node: &graph::Vertex<'_>, error: Option<&str>) -> Option<bool> {
+        let sequence = |steps: &[Step<'_>]| {
+            local_result(
+                steps.iter().map(|step| step.local_match(node, error)),
+                false,
+            )
+        };
+        match self {
+            Self::Type(name) => Some(is_kind(node.kind, name)),
+            Self::Attribute(attr) => attr.matches(node, error),
+            Self::Local(steps) => sequence(steps),
+            Self::Test(arg) | Self::In(arg) => sequence(&arg.steps.steps),
+            Self::Not(arg) => sequence(&arg.steps.steps).map(|matched| !matched),
+            Self::Union(arms) => local_result(arms.iter().map(|arm| sequence(&arm.steps)), true),
+            _ => None,
+        }
+    }
+
     fn is_filter(&self) -> bool {
         matches!(
             self,
-            Self::Type(_) | Self::Attribute(_) | Self::Test(_) | Self::Not(_) | Self::In(_)
+            Self::Type(_)
+                | Self::Attribute(_)
+                | Self::Local(_)
+                | Self::Test(_)
+                | Self::Not(_)
+                | Self::In(_)
         )
     }
 
@@ -386,6 +432,7 @@ impl Step<'_> {
     fn reads_error_value(&self) -> bool {
         match self {
             Self::Attribute(attr) => attr.reads_error_value(),
+            Self::Local(steps) => steps.iter().any(Self::reads_error_value),
             Self::TopDown(args) => args.iter().any(|arg| arg.steps.reads_error_value()),
             Self::Test(arg) | Self::Not(arg) | Self::In(arg) => arg.steps.reads_error_value(),
             Self::Union(args) => args.iter().any(Selector::reads_error_value),
@@ -432,7 +479,7 @@ impl Selector<'_> {
         for (index, step) in self.steps.iter().enumerate() {
             match step {
                 Step::Root(..) => return !preserve_input,
-                Step::Type(_) | Step::Attribute(_) => {
+                Step::Type(_) | Step::Attribute(_) | Step::Local(_) => {
                     gates.push(graph.error_filter((i, None), step));
                 }
                 Step::Test(arg) | Step::Not(arg) | Step::In(arg) => {
@@ -1736,8 +1783,12 @@ impl Graph<'_> {
     fn error_filter(&self, state: ErrorState, step: &Step<'_>) -> Option<bool> {
         let node = &self.nodes[state.0];
         match step {
-            Step::Type(name) => Some(is_kind(node.kind, name)),
-            Step::Attribute(attr) => attr.matches(node, state.1),
+            Step::Attribute(_) | Step::Local(_)
+                if node.traits.is_none() && node.required_trait.is_none() =>
+            {
+                optional_error_result(|class| step.local_match(node, class))
+            }
+            Step::Type(_) | Step::Attribute(_) | Step::Local(_) => step.local_match(node, state.1),
             Step::Test(arg) => arg.check(self, state, Goal::Exists),
             Step::Not(arg) => arg.check(self, state, Goal::Exists).map(|value| !value),
             Step::In(arg) => arg.check(self, state, Goal::Contains(state.0)),
@@ -1756,8 +1807,9 @@ impl Graph<'_> {
             return self.error_filter((i, None), step) == Some(true);
         }
         match step {
-            Step::Type(name) => is_kind(self.nodes[i].kind, name),
-            Step::Attribute(attr) => attr.matches(&self.nodes[i], None) == Some(true),
+            Step::Type(_) | Step::Attribute(_) | Step::Local(_) => {
+                step.local_match(&self.nodes[i], None) == Some(true)
+            }
             Step::Test(arg) => arg.test(self, i, false),
             Step::Not(arg) => !arg.test(self, i, false),
             Step::In(arg) => arg.test(self, i, true),
@@ -1795,7 +1847,7 @@ impl Graph<'_> {
             Step::Type(name) => {
                 Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
             }
-            Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
+            Step::Attribute(_) | Step::Local(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
                 Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i));
             }
             Step::Neighbor(reverse, labels) => {

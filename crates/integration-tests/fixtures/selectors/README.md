@@ -129,6 +129,12 @@ therefore covers both values. Neither scalar has a `foo` field, so
 on resolved client and server errors. Other traits may contribute fields
 to `(values)`. Recovery does not carry a value assumption across an edge.
 
+For unresolved member targets, Rust also considers absence of `@error`.
+Java `4a9450b` accepts `:not([trait|error=client][trait|error=server])`
+and `:is([trait|error ?= false], [trait|error=client, server])` on a plain
+structure and on client and server errors. Rust checks the whole local
+sequence or union under each of those three choices before combining results.
+
 Java `4a9450b` also accepts the error union with a third `>` arm on both
 resolved values. Rust evaluates local prefixes with the same choice until
 traversal. For example, `[trait|error=client] < operation` and

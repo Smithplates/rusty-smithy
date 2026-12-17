@@ -360,6 +360,12 @@ impl Attribute<'_> {
         (!possible).then_some(false)
     }
 
+    pub(super) fn observes_error(&self) -> bool {
+        use Segment::Name;
+        matches!(self.path.as_slice(), [Name("trait"), ..])
+            && (!matches!(self.path.get(1), Some(Name(_))) || self.selects_error())
+    }
+
     fn selects_error(&self) -> bool {
         use Segment::Name;
         matches!(
@@ -405,7 +411,7 @@ impl Attribute<'_> {
             [Name("id"), rest @ ..] => (Some(id), rest),
             [Name("trait"), rest @ ..] => {
                 let traits = vertex.traits.as_deref().map_or(
-                    Part::PartialTraits(vertex.required_trait.zip(error)),
+                    Part::PartialTraits(error.map(|value| (crate::operation::ERROR, value))),
                     Part::Traits,
                 );
                 (Some(traits), rest)
@@ -417,20 +423,8 @@ impl Attribute<'_> {
             _ => return Some(false),
         };
         let incomplete = matches!(first, Some(Part::PartialTraits(_)));
-        if incomplete && self.selects_error() {
-            if vertex.required_trait.is_some() {
-                return self.matches_path(first, path, None);
-            }
-            let absent = self.matches_parts(&[], None)?;
-            return crate::operation::ERROR_CLASSES
-                .into_iter()
-                .all(|value| {
-                    let traits = Part::PartialTraits(Some((crate::operation::ERROR, value)));
-                    self.matches_path(Some(traits), path, None) == Some(absent)
-                })
-                .then_some(absent);
-        }
-        self.matches_path(first, path, incomplete.then_some(Part::OptionalTraits))
+        let optional = (incomplete && !self.selects_error()).then_some(Part::OptionalTraits);
+        self.matches_path(first, path, optional)
     }
 
     fn matches_path<'a>(

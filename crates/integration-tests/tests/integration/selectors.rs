@@ -14,6 +14,7 @@ const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
 const MISSING_INPUT: &str = "@mark operation S { input: Missing }";
+const MISSING_DATA: &str = "@mark structure S { x: Missing }";
 const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
@@ -178,6 +179,17 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not([trait|error|(length) = 6]))", "@mark structure S { x: Missing }", true; "optional error may have six characters")]
 #[test_case("structure:test(> member > [trait|smithy.api#error|field ?= false])", "@mark structure S { x: Missing }", false; "optional error has no nested field")]
 #[test_case("structure:test(> member > :not([trait|error=other, server]))", "@mark structure S { x: Missing }", true; "optional error preserves legal alternatives")]
+#[test_case("structure:test(> member > :not([trait|error=client][trait|error=server]))", MISSING_DATA, false; "local error choice cannot be both classes")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client, server]))", MISSING_DATA, false; "local error choice covers absence and both classes")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client]))", MISSING_DATA, true; "local error choice still permits server")]
+#[test_case("structure:test(> member > :not(:test([trait|error=client]) :in([trait|smithy.api#error=SERVER i])))", MISSING_DATA, false; "local error choice survives nested test and membership")]
+#[test_case("structure:test(> member > :test(:not([trait|error]), [trait|error=client], [trait|error=server]))", MISSING_DATA, false; "local error choice exhaustive test alternatives")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|error|(length) = 6]))", MISSING_DATA, false; "local error choice absence has no length")]
+#[test_case("structure:test(> member > :not([trait|error=client][trait|error=CLIENT i]))", MISSING_DATA, true; "local error choice can satisfy compatible filters")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error][trait|documentation]))", MISSING_DATA, true; "local error choice does not establish unrelated presence")]
+#[test_case("structure:test(> member > :not([trait|error=client] < member [trait|error=server]))", MISSING_DATA, false; "local error choice stops at known member")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|(keys)=smithy.api#error]))", MISSING_DATA, false; "local error choice present key is projected")]
+#[test_case("structure:test(> member > :not([trait|error=client][trait|error=server] < member))", MISSING_DATA, false; "local error choice contradiction blocks traversal")]
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
 #[test_case("resource:not(-[put]-> [trait|(length)=0])", "@mark resource S { put: Missing }", false; "missing put need not have zero traits")]
@@ -670,6 +682,7 @@ fn separate_errors_cannot_complete_each_others_union(selector: &str) {
 #[test_case(":root(member > :is([trait|error=client], [trait|error=server] < member)) member", "operation Go { errors: [Missing] }", true; "shared member root misses client")]
 #[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server]) < member", "operation Go { errors: [Missing] }", false; "error union retains shared endpoint for reverse traversal")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
+#[test_case("member:test(> :not([trait|error=client] :root(member > [id|name=Other][trait|error=server])))", "structure Second { y: Other }", true; "local error choice does not constrain another endpoint")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]
 #[test_case("service -[operation]-> operation < member", "service Api { operations: [Missing] }", true; "incompatible roles cannot share a missing vertex")]
 fn shared_missing_target(selector: &str, relationship: &str, rejected: bool) {
