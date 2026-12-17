@@ -915,10 +915,7 @@ impl<'a> Parser<'a> {
                     identifier_end = None;
                     continue;
                 }
-                Kind::Hash
-                    if delimiters.last() == Some(&Kind::RightBracket)
-                        && identifier_end != Some(token.span.start) =>
-                {
+                Kind::Hash if identifier_end != Some(token.span.start) => {
                     tag_body_start =
                         tagged_literal_name(&self.source[token.span.start..]).map(|name| {
                             let body =
@@ -927,25 +924,23 @@ impl<'a> Parser<'a> {
                         });
                 }
                 Kind::UnterminatedTextBlock
-                    if tag_body_start == Some(token.span.start)
+                    if delimiters.last() == Some(&Kind::RightBracket)
+                        && tag_body_start == Some(token.span.start)
                         && self.can_split_array_string(token.span.start + 2) =>
                 {
                     // An unterminated tagged block can be an empty tag followed
                     // by another array value. Leave complete blocks opaque.
                     offset = token.span.start + 2;
                 }
-                Kind::Quoted if self.source[token.span.start..].starts_with("\"\"\"") => {
-                    // Ordinary array strings are already separate tokens.
-                    // Only a tag can reinterpret them as a malformed block.
-                    if delimiters.last() != Some(&Kind::RightBracket)
-                        || (tag_body_start == Some(token.span.start)
-                            && !self.can_split_array_string(offset))
-                    {
-                        // Keep an apparent malformed block opaque otherwise.
-                        let (_, len) =
-                            crate::lexer::scan_text_block(&self.source[token.span.start..]);
-                        offset = token.span.start + len;
-                    }
+                Kind::Quoted
+                    if tag_body_start == Some(token.span.start)
+                        && self.source[token.span.start..].starts_with("\"\"\"")
+                        && (delimiters.last() != Some(&Kind::RightBracket)
+                            || !self.can_split_array_string(offset)) =>
+                {
+                    // Only a tag can reinterpret a quoted token as a malformed block.
+                    let (_, len) = crate::lexer::scan_text_block(&self.source[token.span.start..]);
+                    offset = token.span.start + len;
                 }
                 _ => {}
             }

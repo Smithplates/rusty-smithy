@@ -89,6 +89,21 @@ fn later_version_enables_earlier_tagged_controls(version: &str) {
     assert!(model.shapes.contains_key("demo#ReadRequest"));
 }
 
+#[test]
+fn later_version_enables_tagged_object_values() {
+    let source = "$x:{a:#re\"ok\" b:\"c\"}\n$version:\"2.1\"";
+    let doc = parse_document(source).unwrap();
+    assert_eq!(doc.effective_version, Version::V2_1);
+    let StatementKind::Control { value, .. } = &doc.statements[0].kind else {
+        panic!("missing control");
+    };
+    let NodeKind::Object(entries) = &value.kind else {
+        panic!("expected object");
+    };
+    assert_eq!(entries[0].1.string_value(), Some("ok"));
+    assert_eq!(entries[1].1.string_value(), Some("c"));
+}
+
 #[test_case("$version: \"2.0\""; "explicit minor")]
 #[test_case("// $version: \"2.1\""; "version in comment")]
 #[test_case("$other: \"$version: \\\"2.1\\\"\""; "version in string")]
@@ -181,6 +196,11 @@ const HIDDEN_VERSION_IN_AMBIGUOUS_BLOCK: &str =
     "$x:#re\"ok\"\n$x:[! \"\"\"\nabc\"]\n$version:\"2.1\"\n\"\"\"]\n";
 const INVALID_ARRAY_STRING: &str = r#"$x:[#re"ok""\q"]"#;
 const INVALID_OBJECT_STRING: &str = r#"$x:{a:#re"ok" b:"\q"}"#;
+const ADJACENT_OBJECT_STRINGS: &str = "$x:{a:#re\"ok\" b:\"\"\"c\":1}\n";
+const OBJECT_STRINGS_BEFORE_HIDDEN_LEGACY: &str =
+    "$x:{a:#re\"ok\" b:\"\"\"c\":1 d:\"\"\"\n}\n$version:\"2.0\"\n\"\"\"}\n";
+const OBJECT_STRINGS_BEFORE_HIDDEN_LATEST: &str =
+    "$x:{a:#re\"ok\" b:\"\"\"c\":1 d:\"\"\"\n}\n$version:\"2.1\"\n\"\"\"}";
 const INVALID_ARRAY_WITH_HIDDEN_VERSION: &str =
     "$x:[#re\"ok\" \"\\q\" \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]";
 const SPLIT_MULTILINE_TAG: &str = "$x:[#re\"\"\"\nabc\" !]";
@@ -235,6 +255,8 @@ fn ordinary_control_syntax_error_matches_early_version(
 #[test_case("$x:[#re\"ok\" String#other \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unregistered tag name remains a qualified shape ID")]
 #[test_case("$x:[#re\"ok\" a.b.c}", "$version:\"2.1\"\n"; "mismatched delimiter after malformed dotted namespace")]
 #[test_case("$x:[#re\"ok\" a.b.c\t#re\"\"\"\n]\n$version:\"2.1\"\n\"\"\"]", "$version:\"2.0\"\n"; "hidden declaration in block after malformed dotted namespace")]
+#[test_case(OBJECT_STRINGS_BEFORE_HIDDEN_LATEST, ""; "ordinary object block cannot supply a version")]
+#[test_case(OBJECT_STRINGS_BEFORE_HIDDEN_LATEST, "$version:\"2.0\"\n"; "ordinary object block cannot override real legacy version")]
 fn ordinary_control_recovery_requires_a_real_boundary(control: &str, tail: &str) {
     let error = parse_document(&format!("{control}\n{tail}")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
@@ -304,6 +326,10 @@ fn ordinary_control_recovery_bounds_container_depth(depth: usize, message: &str,
 #[test_case("$x:[#re\"ok\" \"\"\"abc\":0]\n", "2", 19..20, "expected node value"; "colon after adjacent ordinary strings with bare major")]
 #[test_case("$x:[#re\"ok\" \"\"\"abc\":0]\n", "2.1", 19..20, "expected node value"; "colon after adjacent ordinary strings with explicit minor")]
 #[test_case("$x:#re\"ok\"\n$x:[\"\"\"abc\":0]\n", "2.1", 12..13, "duplicate control key"; "duplicate before colon after adjacent ordinary strings")]
+#[test_case(ADJACENT_OBJECT_STRINGS, "2", 18..21, "expected whitespace or } after object value"; "adjacent object strings with early and late bare major")]
+#[test_case(ADJACENT_OBJECT_STRINGS, "2.1", 18..21, "expected whitespace or } after object value"; "adjacent object strings with early and late explicit minor")]
+#[test_case(OBJECT_STRINGS_BEFORE_HIDDEN_LEGACY, "2.1", 18..21, "expected whitespace or } after object value"; "adjacent object strings before ordinary block hiding legacy version")]
+#[test_case("$x:{a:#re\"ok\" b:\"\"\"c\":1 d:#re\"\"\"bad\"\n}\n$version:\"2.0\"\n\"\"\"}\n", "2.1", 18..21, "expected whitespace or } after object value"; "adjacent object strings before malformed tagged block hiding legacy version")]
 fn diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
