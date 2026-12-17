@@ -11,6 +11,7 @@ use rusty_smithy_ast::{
 
 mod diagnostic;
 mod metadata;
+pub mod prelude;
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -157,7 +158,20 @@ type Declarations<'a> = BTreeMap<String, (&'a str, &'a Range<usize>)>;
 
 struct ImportBinding<'a> {
     target: &'a SpannedText,
-    is_resolved: bool,
+    kind: Option<RootKind>,
+}
+
+#[derive(Clone, Copy)]
+enum RootKind {
+    Data,
+    Trait,
+}
+
+fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Option<RootKind> {
+    if declarations.contains_key(id) {
+        return Some(RootKind::Data);
+    }
+    prelude::lookup(id).and_then(|shape| shape.root_kind_from(namespace))
 }
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
@@ -167,7 +181,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
-                Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
+                Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
                     let _ = entry.insert((source, &shape.name.span));
                     continue;
                 }
@@ -188,7 +202,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut resolved = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
-        let imports = resolve_imports(source, document, &declarations, emit)?;
+        let imports = resolve_imports(source, document, namespace, &declarations, emit)?;
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
@@ -220,7 +234,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 }
             };
             // Metadata can reference members of the first accepted definition.
-            if !is_prelude_id(&id) {
+            if !prelude::is_reserved_declaration(&id) {
                 let _ = resolved.entry(id).or_insert(shape);
             }
         }
@@ -256,6 +270,7 @@ fn shapes(document: &Document) -> impl Iterator<Item = &Shape> {
 fn resolve_imports<'a, E>(
     source: &str,
     document: &'a Document,
+    namespace: &str,
     declarations: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<BTreeMap<&'a str, ImportBinding<'a>>, E> {
@@ -279,12 +294,12 @@ fn resolve_imports<'a, E>(
                 })?;
             }
             Entry::Vacant(entry) => {
-                let is_resolved = declarations.contains_key(id) || is_prelude_id(id);
+                let kind = lookup_root(id, namespace, declarations);
                 let _ = entry.insert(ImportBinding {
                     target: import,
-                    is_resolved,
+                    kind,
                 });
-                if !is_resolved {
+                if kind.is_none() {
                     emit(Diagnostic {
                         kind: DiagnosticKind::UnknownImport(id.to_owned()),
                         primary: SourceRange::new(source, &import.span),
@@ -305,71 +320,52 @@ fn resolve_target<E>(
     target: &Target,
     emit: &mut Emit<'_, E>,
 ) -> Result<String, E> {
-    let (id, text, import) = match target {
-        Target::Absolute(text) => {
-            let id = text.value.clone();
-            if declarations.contains_key(&id) || is_prelude_id(&id) {
-                return Ok(id);
-            }
-            (id, text, None)
-        }
+    let (text, import, id, resolved) = match target {
+        Target::Absolute(text) => (
+            text,
+            None,
+            text.value.clone(),
+            lookup_root(&text.value, namespace, declarations),
+        ),
         Target::Relative(text) => {
-            let name = &text.value;
-            if let Some(binding) = imports.get(name.as_str()) {
-                let id = binding.target.value.clone();
-                if binding.is_resolved {
-                    return Ok(id);
-                }
-                (id, text, Some(binding.target))
+            let name = text.value.as_str();
+            if let Some(binding) = imports.get(name) {
+                (
+                    text,
+                    Some(binding),
+                    binding.target.value.clone(),
+                    binding.kind,
+                )
             } else {
-                let local_id = format!("{namespace}#{name}");
-                if declarations.contains_key(&local_id) {
-                    return Ok(local_id);
+                let local = format!("{namespace}#{name}");
+                if declarations.contains_key(&local) {
+                    return Ok(local);
                 }
-                if is_prelude_name(name) {
-                    return Ok(format!("smithy.api#{name}"));
-                }
-                (local_id, text, None)
+                let kind = prelude::by_name(name).and_then(|shape| shape.root_kind_from(namespace));
+                let id = if kind.is_some() {
+                    format!("smithy.api#{name}")
+                } else {
+                    local
+                };
+                (text, None, id, kind)
             }
         }
     };
+    let kind = match resolved {
+        Some(RootKind::Data) => return Ok(id),
+        Some(RootKind::Trait) => DiagnosticKind::TraitTarget(id.clone()),
+        None => DiagnosticKind::UnknownTarget(id.clone()),
+    };
     emit(Diagnostic {
-        kind: DiagnosticKind::UnknownTarget(id.clone()),
+        kind,
         primary: SourceRange::new(source, &text.span),
-        related: import.map(|import| SourceRange::new(source, &import.span)),
+        related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
     })?;
     Ok(id)
 }
 
-/// Whether an absolute ID names a built-in shape in the supported prelude.
+/// Whether an absolute root ID exactly matches a prelude shape, including private shapes.
 #[must_use]
 pub fn is_prelude_id(id: &str) -> bool {
-    id.strip_prefix("smithy.api#").is_some_and(is_prelude_name)
-}
-
-fn is_prelude_name(name: &str) -> bool {
-    matches!(
-        name,
-        "BigDecimal"
-            | "BigInteger"
-            | "Blob"
-            | "Boolean"
-            | "Byte"
-            | "Document"
-            | "Double"
-            | "Float"
-            | "Integer"
-            | "Long"
-            | "Short"
-            | "String"
-            | "Timestamp"
-            | "PrimitiveBoolean"
-            | "PrimitiveByte"
-            | "PrimitiveDouble"
-            | "PrimitiveFloat"
-            | "PrimitiveInteger"
-            | "PrimitiveLong"
-            | "PrimitiveShort"
-            | "Unit"
-    )
+    prelude::lookup(id).is_some()
 }
