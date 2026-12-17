@@ -34,6 +34,7 @@ on separate lines before each body:
 | `list` output with one explicit identifier and a list of property structures | Model accepted | Model accepted |
 | `properties: {used: String unused: String}` with only `used` in operation output | `ResourceOperationInputOutput` at the resource | Invalid resource field at the second `String` |
 | Only `@notProperty @property(name: "title") label: String` for `title: String` | `ResourceOperationInputOutput` (unused) on ordinary output; accepted on an explicitly marked list element | Same |
+| `create: O` with `@nestedProperties items: Items` on either side and `title` on the list element | `title` is unused unless a sibling supplies it or `collectionOperations: [O]` also binds the operation | Same |
 | Excluded alias naming an unknown property alongside real `title: String` on ordinary output | Accepted | Reject the undeclared alias separately from usage |
 | `@required @resourceIdentifier("missing") alias: String` and `title: Integer` for `title: String` | `ResourceOperationInputOutput` for `title` | Reject both the undeclared identifier and wrong target |
 | Two integer members mapped to `title: String` | Two target errors and one property conflict | Same |
