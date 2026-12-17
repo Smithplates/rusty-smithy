@@ -38,40 +38,31 @@ enum Seed {
 
 type Fixed = BTreeMap<Seed, Rc<Matches>>;
 type Cache = RefCell<Fixed>;
+type SeedUnions = (Vec<Seed>, Vec<Seed>);
 
 #[derive(Default)]
 struct ErrorCache {
     position: usize,
     roots: Fixed,
-    intersections: BTreeMap<(Seed, Seed), (Seed, Rc<Matches>)>,
+    intersections: BTreeMap<SeedUnions, (Seed, Rc<Matches>)>,
 }
 
 impl ErrorCache {
-    fn intersect(
-        &mut self,
-        left: Seed,
-        a: &Matches,
-        right: Seed,
-        b: &Matches,
-    ) -> Option<(Seed, Rc<Matches>)> {
-        let key = (left.min(right), left.max(right));
-        let index = self.intersections.len();
-        // Bound graph-sized results per selector. Keep stable identities
-        // for downstream continuations even when the cache fills.
-        if index >= 8 {
-            return self.intersections.get(&key).cloned();
+    // Intersect the two unions once per distinct combination of seeds.
+    fn intersect(&mut self, a: &Fixed, b: &Fixed) -> (Seed, Rc<Matches>) {
+        let mut key = (a.keys().copied().collect(), b.keys().copied().collect());
+        if key.0 > key.1 {
+            std::mem::swap(&mut key.0, &mut key.1);
         }
-        Some(
-            self.intersections
-                .entry(key)
-                .or_insert_with(|| {
-                    (
-                        Seed::Intersection(self.position, index),
-                        Rc::new(a.intersection(b).copied().collect()),
-                    )
-                })
-                .clone(),
-        )
+        let index = self.intersections.len();
+        self.intersections
+            .entry(key)
+            .or_insert_with(|| {
+                let mut shared = union_outputs(a.values().cloned());
+                Rc::make_mut(&mut shared).retain(|i| b.values().any(|set| set.contains(i)));
+                (Seed::Intersection(self.position, index), shared)
+            })
+            .clone()
     }
 }
 
@@ -119,16 +110,10 @@ impl Output {
                 true
             }
         });
-        for (&left, a) in &self.fixed {
-            for (&right, b) in &other.fixed {
-                let Some((key, shared)) = cache.intersect(left, a, right, b) else {
-                    let mut local = self.collect();
-                    Rc::make_mut(&mut local).retain(|&i| Goal::Contains(i).satisfied(&other));
-                    return Self { local, fixed };
-                };
-                if !shared.is_empty() {
-                    drop(fixed.insert(key, shared));
-                }
+        if !self.fixed.is_empty() && !other.fixed.is_empty() {
+            let (key, shared) = cache.intersect(&self.fixed, &other.fixed);
+            if !shared.is_empty() {
+                drop(fixed.insert(key, shared));
             }
         }
         let mut local = std::mem::take(&mut self.local);
@@ -150,9 +135,37 @@ impl Output {
 
 #[derive(Default)]
 struct RecursiveCache {
-    closures: Cache,
     filtered: Cache,
+    ordinary: FrontierCache,
+    definite: FrontierCache,
+    possible: FrontierCache,
+    possible_steps: RefCell<ErrorCache>,
+}
+
+#[derive(Default)]
+struct FrontierCache {
+    fixed: Cache,
     local: RefCell<Frontiers>,
+}
+
+impl FrontierCache {
+    fn search(
+        &self,
+        starts: Rc<Matches>,
+        goal: Goal,
+        vertices: usize,
+        advance: impl Fn(Rc<Matches>, Goal) -> Output,
+    ) -> Output {
+        if let Some(output) = self.local.borrow().completed.get(&starts) {
+            return output.clone();
+        }
+        let output = Graph::frontier(&advance, Rc::clone(&starts), Some(&self.fixed), goal);
+        // Successful predicate searches can stop before the full closure.
+        if !goal.satisfied(&output) {
+            self.local.borrow_mut().remember(starts, &output, vertices);
+        }
+        output
+    }
 }
 
 #[derive(Default)]
@@ -234,7 +247,7 @@ enum Step<'a> {
     Not(Predicate<'a>),
     In(Predicate<'a>),
     Root(usize, Selector<'a>, RootCache),
-    Recursive(Selector<'a>, RecursiveCache),
+    Recursive(Selector<'a>, Box<RecursiveCache>),
     TopDown(Vec<Predicate<'a>>),
 }
 
@@ -382,11 +395,22 @@ type ErrorState = (usize, Option<&'static str>);
 type States = BTreeSet<ErrorState>;
 type Results = BTreeMap<ErrorState, Output>;
 
+// Local recursive filters preserve the assumed value. Give each assumption
+// its own range above the ordinary vertices in the shared frontier algorithm.
+fn frontier_index(vertices: usize, (i, value): ErrorState) -> usize {
+    i + vertices
+        * match value {
+            Some("client") => 1,
+            Some(_) => 2,
+            None => 0,
+        }
+}
+
 // Build the reachable states forward, then feed final outputs back through
 // the same branches. Union arms share both their input and their suffix.
 enum Layer {
     Paths(Vec<(ErrorState, Vec<ErrorState>)>),
-    Choices(States, Evidence),
+    Choices(States, Evidence, usize),
     Union(Vec<Vec<Self>>),
     Root(Seed, States, States),
 }
@@ -434,14 +458,27 @@ impl Layer {
                     }
                     combined
                 }
-                Self::Choices(states, evidence) => states
+                Self::Choices(states, evidence, vertices) => states
                     .iter()
                     .map(|&state| {
                         if let Some(output) = outputs.get(&state) {
                             return (state, output.clone());
                         }
-                        let client = outputs[&(state.0, Some("client"))].clone();
-                        let server = outputs[&(state.0, Some("server"))].clone();
+                        let branch = |value| {
+                            let choice = (state.0, Some(value));
+                            let mut output = outputs[&choice].clone();
+                            // Discharge only the assumption introduced here.
+                            // A fresh traversal can return to the same vertex.
+                            let assumed = frontier_index(*vertices, choice);
+                            if *evidence == Evidence::Definite && output.local.contains(&assumed) {
+                                let local = Rc::make_mut(&mut output.local);
+                                let _ = local.remove(&assumed);
+                                let _ = local.insert(state.0);
+                            }
+                            output
+                        };
+                        let client = branch("client");
+                        let server = branch("server");
                         let output = match evidence {
                             Evidence::Definite => client.common(server, goal, cache),
                             Evidence::Possible => Output::union([client, server].into_iter()),
@@ -756,8 +793,7 @@ impl Graph<'_> {
     // Advance only the local frontier. Each reached fixed seed contributes
     // its whole closure, including any other seeds reached through gates.
     fn frontier(
-        &self,
-        arg: &Selector<'_>,
+        advance: &impl Fn(Rc<Matches>, Goal) -> Output,
         mut current: Rc<Matches>,
         cache: Option<&Cache>,
         goal: Goal,
@@ -770,7 +806,7 @@ impl Graph<'_> {
         let mut visited = Matches::new();
         let starts = Rc::clone(&current);
         while !current.is_empty() {
-            let output = self.evaluate(arg, current, goal);
+            let output = advance(current, goal);
             if goal.satisfied(&output) {
                 return output;
             }
@@ -780,7 +816,8 @@ impl Graph<'_> {
                     if let Some(cache) = cache {
                         let mut closures = cache.borrow_mut();
                         let closure = closures.entry(root).or_insert_with(|| {
-                            let reached = self.frontier(arg, Rc::clone(&seed), None, Goal::Set);
+                            let reached =
+                                Self::frontier(advance, Rc::clone(&seed), None, Goal::Set);
                             union_outputs([seed, reached.local].into_iter())
                         });
                         let _ = entry.insert(Rc::clone(closure));
@@ -863,19 +900,29 @@ impl Graph<'_> {
         for steps in sections {
             layers.extend(self.error_layers(&mut states, steps, evidence, &cache.roots, goal));
         }
+        Self::resolve_states(states, &layers, goal, cache, |state| state.0)
+    }
+
+    fn resolve_states(
+        states: States,
+        layers: &[Layer],
+        goal: Goal,
+        cache: &mut ErrorCache,
+        index: impl Fn(ErrorState) -> usize,
+    ) -> Results {
         let outputs = states
             .into_iter()
             .map(|state| {
                 (
                     state,
                     Output {
-                        local: Rc::new(Matches::from([state.0])),
+                        local: Rc::new(Matches::from([index(state)])),
                         fixed: Fixed::new(),
                     },
                 )
             })
             .collect();
-        Layer::resolve(&layers, &outputs, goal, cache)
+        Layer::resolve(layers, &outputs, goal, cache)
     }
 
     fn error_layers(
@@ -937,7 +984,7 @@ impl Graph<'_> {
                         let _ = states.insert((i, value));
                     }
                 }
-                layers.push(Layer::Choices(inputs, evidence));
+                layers.push(Layer::Choices(inputs, evidence, self.nodes.len()));
             }
             let inputs = std::mem::take(states);
             if let Step::Union(args) = step
@@ -973,15 +1020,28 @@ impl Graph<'_> {
                     .error_filter(state, step)
                     .unwrap_or(evidence == Evidence::Possible);
                 matched.then_some(state).into_iter().collect()
+            } else if let Step::TopDown(args) = step {
+                self.top_down(args, &Matches::from([state.0]), Some(evidence))
+                    .into_iter()
+                    .map(|i| (i, None))
+                    .collect()
             } else {
                 // Traversal starts a fresh choice. Group recursive fixed
                 // outputs by seed so each suffix runs once, not per input.
-                let output = self.advance_graph(step, Rc::new(Matches::from([state.0])), Goal::Set);
+                let output = if let Step::Recursive(arg, cache) = step {
+                    self.error_frontier(arg, cache, state, evidence)
+                } else {
+                    self.advance_graph(step, Rc::new(Matches::from([state.0])), Goal::Set)
+                };
                 for (root, seed) in output.fixed {
                     let (sources, _) = roots.entry(root).or_insert_with(|| (States::new(), seed));
                     let _ = sources.insert(state);
                 }
-                output.local.iter().map(|&j| (j, None)).collect()
+                output
+                    .local
+                    .iter()
+                    .map(|&j| self.frontier_state(j))
+                    .collect()
             };
             states.extend(path.iter().copied());
             paths.push((state, path));
@@ -993,12 +1053,48 @@ impl Graph<'_> {
         for (root, (sources, seed)) in roots {
             let mut seeds = States::new();
             if !fixed.contains_key(&root) {
-                seeds.extend(seed.iter().map(|&i| (i, None)));
+                seeds.extend(seed.iter().map(|&i| self.frontier_state(i)));
                 states.extend(seeds.iter().copied());
             }
             arms.push(vec![Layer::Root(root, sources, seeds)]);
         }
         Layer::Union(arms)
+    }
+
+    fn frontier_state(&self, index: usize) -> ErrorState {
+        let count = self.nodes.len();
+        (
+            index % count,
+            [None, Some("client"), Some("server")][index / count],
+        )
+    }
+
+    fn error_frontier(
+        &self,
+        arg: &Selector<'_>,
+        cache: &RecursiveCache,
+        start: ErrorState,
+        evidence: Evidence,
+    ) -> Output {
+        let (frontier, steps) = match evidence {
+            Evidence::Definite => (&cache.definite, &arg.error_continuations),
+            Evidence::Possible => (&cache.possible, &cache.possible_steps),
+        };
+        let advance = |current: Rc<Matches>, goal| {
+            let mut states = current.iter().map(|&i| self.frontier_state(i)).collect();
+            let mut steps = steps.borrow_mut();
+            let layers = self.error_layers(&mut states, &arg.steps, evidence, &steps.roots, goal);
+            let outputs = Self::resolve_states(states, &layers, goal, &mut steps, |state| {
+                frontier_index(self.nodes.len(), state)
+            });
+            Output::union(outputs.into_values())
+        };
+        frontier.search(
+            Rc::new(Matches::from([frontier_index(self.nodes.len(), start)])),
+            Goal::Set,
+            self.nodes.len(),
+            advance,
+        )
     }
 
     fn error_filter(&self, state: ErrorState, step: &Step<'_>) -> Option<bool> {
@@ -1105,40 +1201,13 @@ impl Graph<'_> {
                 current = Rc::default();
             }
             Step::Recursive(arg, cache) => {
-                if let Some(output) = cache.local.borrow().completed.get(&current) {
-                    return output.clone();
-                }
-                let output = self.frontier(arg, Rc::clone(&current), Some(&cache.closures), goal);
-                // Successful predicate searches can stop before the full closure.
-                if !goal.satisfied(&output) {
-                    cache
-                        .local
-                        .borrow_mut()
-                        .remember(current, &output, self.nodes.len());
-                }
-                return output;
+                return cache
+                    .ordinary
+                    .search(current, goal, self.nodes.len(), |starts, goal| {
+                        self.evaluate(arg, starts, goal)
+                    });
             }
-            Step::TopDown(args) => {
-                let mut output = Matches::new();
-                let mut expanded = BTreeSet::new();
-                let share = current.len() > 1;
-                for &start in current.iter() {
-                    let mut walk = Walk::new(start);
-                    while let Some(i) = walk.top_down(
-                        self,
-                        args,
-                        |arg, i| arg.test(self, i, false),
-                        |i, matched| {
-                            !share
-                                || !self.independent_subtrees()[i]
-                                || expanded.insert((i, matched))
-                        },
-                    ) {
-                        let _ = output.insert(i);
-                    }
-                }
-                current = Rc::new(output);
-            }
+            Step::TopDown(args) => current = Rc::new(self.top_down(args, &current, None)),
         }
         Output {
             local: current,
@@ -1176,6 +1245,36 @@ impl Graph<'_> {
             );
         }
         result
+    }
+
+    fn top_down(
+        &self,
+        args: &[Predicate<'_>],
+        current: &Matches,
+        evidence: Option<Evidence>,
+    ) -> Matches {
+        let mut output = Matches::new();
+        let mut expanded = BTreeSet::new();
+        let share = current.len() > 1;
+        for &start in current {
+            let mut walk = Walk::new(start);
+            while let Some(i) = walk.top_down(
+                self,
+                args,
+                |arg, i, exclude| match evidence {
+                    None => arg.test(self, i, false),
+                    Some(mode) => arg
+                        .check(self, (i, None), Goal::Exists)
+                        .unwrap_or((mode == Evidence::Possible) != exclude),
+                },
+                |i, matched| {
+                    !share || !self.independent_subtrees()[i] || expanded.insert((i, matched))
+                },
+            ) {
+                let _ = output.insert(i);
+            }
+        }
+        output
     }
 
     fn walk_closure(&self, start: usize) -> impl Iterator<Item = usize> + '_ {
@@ -1226,7 +1325,7 @@ impl<'g> Walk<'g> {
         &mut self,
         graph: &'g Graph<'_>,
         args: &'a [Predicate<'a>],
-        mut test: impl FnMut(&'a Predicate<'a>, usize) -> bool,
+        mut test: impl FnMut(&'a Predicate<'a>, usize, bool) -> bool,
         mut should_expand: impl FnMut(usize, bool) -> bool,
     ) -> Option<usize> {
         while let Some((i, inherited)) = self.next() {
@@ -1234,8 +1333,8 @@ impl<'g> Walk<'g> {
             if !is_kind(node.kind, "serviceType") {
                 continue;
             }
-            let matched =
-                (inherited || test(&args[0], i)) && !args.get(1).is_some_and(|arg| test(arg, i));
+            let matched = (inherited || test(&args[0], i, false))
+                && !args.get(1).is_some_and(|arg| test(arg, i, true));
             if !should_expand(i, matched) {
                 continue;
             }

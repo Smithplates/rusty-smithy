@@ -285,7 +285,7 @@ impl<'a> Frame<'a> {
                 let i = walk.top_down(
                     context.graph,
                     args,
-                    |arg, j| context.test(j, arg, Check::Exists),
+                    |arg, j, _| context.test(j, arg, Check::Exists),
                     |_, _| true,
                 )?;
                 Some((i, self.tail))
@@ -590,7 +590,12 @@ impl<'a> Context<'a> {
                     && path.steps.iter().all(Step::is_simple_filter) =>
             {
                 let start = Rc::new(Matches::from([i]));
-                let output = graph.frontier(arg, start, Some(&cache.closures), Goal::Set);
+                let output =
+                    cache
+                        .ordinary
+                        .search(start, Goal::Set, graph.nodes.len(), |starts, goal| {
+                            graph.evaluate(arg, starts, goal)
+                        });
                 // Independent filters commute with binding reads. Keep full
                 // closures for cycle detection and recheck bindings on emission.
                 let mut filtered = cache.filtered.borrow_mut();
