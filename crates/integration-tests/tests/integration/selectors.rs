@@ -219,6 +219,9 @@ fn rejects_prelude_target(body: &str) {
 #[test_case("[trait|example#mark]"; "custom trait")]
 #[test_case("[id=example#mark] <-[trait]-"; "explicit trait edge")]
 #[test_case("[trait|(keys)|namespace=example]"; "trait keys projection")]
+#[test_case("string:test(:root([id=smithy.api#required][trait|documentation *= 'as required']))"; "prelude root documentation")]
+#[test_case("string:test(:root([id=smithy.api#http] > member[id|member=method][trait|documentation = 'The HTTP method of the operation.']))"; "prelude member documentation")]
+#[test_case("string:test(:root([id=smithy.api#required] -[trait]-> [id=smithy.api#documentation]))"; "prelude documentation edge")]
 #[test_case("[id=example#T] :recursive(>) string"; "recursive result")]
 #[test_case(&format!("{}string{}", ":test(".repeat(63), ")".repeat(63)); "deep valid predicate")]
 fn custom_selector_matches_root(selector: &str) {
