@@ -14,11 +14,10 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, MetadataValue as Value,
-    Model, ResolvedMember, Traits, defaults,
+    Model, ResolvedMember, Traits, ValidationSources, defaults,
     metadata::{self, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
-    traits::Origins,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -39,6 +38,7 @@ pub(super) struct ValidationCache<'a> {
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: BTreeMap<&'a str, EnumValues<usize>>,
     // Effective trait nodes are immutable during a pass.
+    incomplete_arrays: HashSet<*const Value>,
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
@@ -375,12 +375,12 @@ impl Model {
 
     pub(super) fn check_trait_values<E>(
         &self,
-        origins: &Origins,
+        sources: &ValidationSources,
         enums: BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
-        for (target, traits) in origins {
+        for (target, traits) in &sources.origins {
             for (id, origin) in traits {
                 // Resolution and mixin expansion report their own findings.
                 if !origin.is_inherited && self.is_applicable_trait(id) {
@@ -391,6 +391,13 @@ impl Model {
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
         let mut cache = ValidationCache {
             enums,
+            // Mark retained nodes before visiting any consumers of their constraints.
+            incomplete_arrays: sources
+                .incomplete_arrays
+                .iter()
+                .filter_map(|(target, id)| self.traits.get(target)?.get(id))
+                .map(std::ptr::from_ref)
+                .collect(),
             ..ValidationCache::default()
         };
         for (target, id, origin) in ordered {
@@ -804,6 +811,9 @@ fn constraint_error<'a>(
             }
             if kind == "string"
                 && let Some(definition) = effective(ENUM)
+                && !cache
+                    .incomplete_arrays
+                    .contains(&std::ptr::from_ref(definition))
                 && let Some(index) = cache.legacy_enum(definition)
                 && !index.wires.contains(text.as_str())
                 && cache.is_valid_prelude_trait(ENUM, definition)
@@ -826,9 +836,13 @@ fn constraint_error<'a>(
         _ => None,
     };
     if let Some(length) = length {
-        return cache
-            .bounds(LENGTH, None, effective(LENGTH)?)?
-            .value_error(LENGTH, &length.to_string());
+        // A partial array establishes only a lower bound on the merged length.
+        let exact = !cache.incomplete_arrays.contains(&std::ptr::from_ref(value));
+        return cache.bounds(LENGTH, None, effective(LENGTH)?)?.value_error(
+            LENGTH,
+            &length.to_string(),
+            exact,
+        );
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -847,7 +861,7 @@ fn constraint_error<'a>(
     }
     cache
         .bounds(RANGE, Some(kind), bounds)?
-        .value_error(RANGE, node_text(value)?)
+        .value_error(RANGE, node_text(value)?, true)
 }
 
 fn node_text(value: &Value) -> Option<&str> {
@@ -951,14 +965,14 @@ impl<'a> Bounds<'a> {
         None
     }
 
-    fn value_error(&self, constraint: &str, actual: &str) -> Option<String> {
+    fn value_error(&self, constraint: &str, actual: &str, exact: bool) -> Option<String> {
         if self.has_malformed_limit || self.error.is_some() {
             return None;
         }
         let mut number = None;
         for (name, invalid, limit) in [
-            ("min", Ordering::Less, &self.min),
-            ("max", Ordering::Greater, &self.max),
+            ("min", Ordering::Less, self.min.as_ref().filter(|_| exact)),
+            ("max", Ordering::Greater, self.max.as_ref()),
         ] {
             let Some(limit) = limit else { continue };
             if match actual {
