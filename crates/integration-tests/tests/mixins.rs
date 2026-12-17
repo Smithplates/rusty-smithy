@@ -13,6 +13,77 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("Broken$x", true; "lost inherited privacy restores a consumer member")]
+#[test_case("consumer#C$y", false; "circular inherited privacy terminates conservatively")]
+fn dependent_privacy_rechecks_member_visibility(reference: &str, restored: bool) {
+    let provider = parse_document(&format!(
+        "{HEADER}structure Plain {{ x: String }}\nstructure Broken with [Plain] {{}}\n\
+         @private @mixin(localTraits: [documentation]) @documentation({reference}) structure Base {{}}\n\
+         @mixin structure M with [Base] {{ y: String }}"
+    )).unwrap();
+    let consumer = parse_document(
+        "namespace consumer\nstructure C with [example#M] {}\n@default(C$y) string N",
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("provider", &provider), ("consumer", &consumer)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.primary.source == "consumer"
+                && d.kind == Kind::UnknownTraitValueTarget("consumer#C$y".into())),
+        !restored,
+        "{report:?}"
+    );
+}
+
+#[test_case("structure A { x: String }", false; "dependent marker loses its local trait")]
+#[test_case("@mixin structure A { x: String }", true; "valid local trait retains dependent marker")]
+fn dependent_marker_uses_final_member_names(base: &str, known: bool) {
+    let source = format!(
+        "{HEADER}{base}\nstructure B with [A] {{}}\n\
+         @mixin(localTraits: [documentation]) @documentation(B$x) structure M {{ y: String }}\n\
+         structure C with [M] {{}}\n@default(C$y) string N\nstructure S {{ z: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::UnknownTraitValueTarget("example#C$y".into())),
+        !known
+    );
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::DefaultMismatch("example#S$z".into())),
+        known
+    );
+}
+
+#[test_case("@mixin @T string M"; "early lookup from a mixin")]
+#[test_case("@mixin string M"; "no early lookup")]
+fn rejected_members_do_not_mark_trait_definitions(marker: &str) {
+    let source = format!(
+        "{HEADER}@T string Early\nstructure A {{ x: String }}\nstructure B with [A] {{}}\n\
+         @trait(selector: B$x) structure T {{}}\n{marker}\nstructure Use {{ field: T }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("model", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let first = &report.diagnostics[0];
+    assert_eq!(first.kind, Kind::NotATrait("example#T".into()));
+    assert_eq!(assemble(&files).unwrap_err().span, first.primary.span);
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, Kind::TraitTarget(_)))
+    );
+}
+
 #[test_case("structure B with [A] {}", "B$x", "", false; "invalid marker removes member")]
 #[test_case("@mixin structure Mid with [A] {}\nstructure B with [Mid] {}", "B$x", "", false; "invalid transitive parent")]
 #[test_case("structure B with [A] {}\n@mixin string Base", "B$x", "with [Base]", false; "early root reference")]
