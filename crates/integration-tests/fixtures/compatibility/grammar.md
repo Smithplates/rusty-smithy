@@ -41,8 +41,9 @@ The three **2.1** rows require version
   by resolved edges, not Java suffixes. Omitted headers select 2.0.
 - A [later version][controls] applies to earlier controls. A [text block](../traits)
   can contain an apparent `$version` line. Rust checks the declaration again
-  after each retry. Each grammar gets its own limit of 64 retries per
-  statement and 64 document retries.
+  after each retry. A successful strict replay must parse the same declaration
+  found during discovery. Each pass gets its own limit of 64 retries per statement
+  and 64 document retries.
 - [Named-aggregate parity][java-aggregates]: Java normalizes maps to `key`
   first, so the shared fixture declares `key` first.
 - `EnumShapeMembers` uses `1*` in the ABNF. Rust 2.0 accepts empty local enum

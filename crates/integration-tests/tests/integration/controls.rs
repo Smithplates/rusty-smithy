@@ -170,6 +170,10 @@ const AMBIGUOUS_CONTROL: &str = "$x:[#re\"\"\"\nabc\"]\n";
 const BLOCK_DUPLICATE: &str = "$x:[\"\"\"\n\" \"\"\" #hex\"zz\"]\n";
 const DUPLICATE_OBJECT_KEY: &str = "$x:{a:#re\"ok\" a:1}\n";
 const DUPLICATE_EMPTY_ARRAY: &str = "$x:#re\"ok\"\n$x:[\"\"\"\"] !\n";
+const MALFORMED_DUPLICATE_OBJECT: &str = "$x:{a:#re\"ok\" a:[\"\"\"\" !]}\n";
+const MALFORMED_DUPLICATE_CONTROL: &str = "$x:#re\"ok\"\n$x:[\"\"\"\" !]\n";
+const HIDDEN_VERSION_AFTER_EMPTY_STRINGS: &str =
+    "$x:#re\"ok\"\n$x:[\"\"\"\" ! \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]\n";
 
 #[test_case(DUPLICATE_OBJECT_KEY, "2.1", 14..15, "duplicate object key"; "object key with explicit minor")]
 #[test_case(DUPLICATE_OBJECT_KEY, "2", 14..15, "duplicate object key"; "object key with bare major")]
@@ -177,6 +181,11 @@ const DUPLICATE_EMPTY_ARRAY: &str = "$x:#re\"ok\"\n$x:[\"\"\"\"] !\n";
 #[test_case(DUPLICATE_EMPTY_ARRAY, "2", 12..13, "duplicate control key"; "adjacent empty strings with bare major")]
 #[test_case("$x:{a:#re\"ok\" a:[!]} !\n", "2.1", 14..15, "duplicate object key"; "malformed value after duplicate object key")]
 #[test_case("$x:#re\"ok\"\n$x:[\"\"\"\n$version:\"2.0\"\n\"\"\"] !\n", "2.1", 12..13, "duplicate control key"; "hidden legacy version before explicit minor")]
+#[test_case(MALFORMED_DUPLICATE_OBJECT, "2.1", 14..15, "duplicate object key"; "malformed object child with explicit minor")]
+#[test_case(MALFORMED_DUPLICATE_OBJECT, "2", 14..15, "duplicate object key"; "malformed object child with bare major")]
+#[test_case(MALFORMED_DUPLICATE_CONTROL, "2.1", 12..13, "duplicate control key"; "malformed array with explicit minor")]
+#[test_case(MALFORMED_DUPLICATE_CONTROL, "2", 12..13, "duplicate control key"; "malformed array with bare major")]
+#[test_case(HIDDEN_VERSION_AFTER_EMPTY_STRINGS, "2", 12..13, "duplicate control key"; "only real declaration after malformed array")]
 fn duplicate_diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
@@ -200,6 +209,9 @@ fn duplicate_diagnostic_survives_control_value_recovery(
 #[test_case(DUPLICATE_EMPTY_ARRAY, ""; "adjacent empty strings with omitted version")]
 #[test_case("$x:#re\"ok\"\n$x:[\"\"\"\n$version:\"2.1\"\n\"\"\"] !\n", ""; "duplicate control with hidden latest version")]
 #[test_case("$x:{a:#re\"ok\" a:\"\"\"\n$version:\"2.1\"\n\"\"\"}\n", ""; "duplicate object key with hidden latest version")]
+#[test_case(HIDDEN_VERSION_AFTER_EMPTY_STRINGS, ""; "hidden latest version after adjacent empty strings")]
+#[test_case("$x:#re\"ok\"\n$x:[! \"\"\"\"\"\n]\n$version:\"2.1\"\n\"\"\"]\n", ""; "hidden latest version in block adjacent to empty string")]
+#[test_case(MALFORMED_DUPLICATE_CONTROL, "$version:\"2.0\"\n"; "malformed array with legacy version")]
 fn duplicate_recovery_cannot_enable_latest_syntax(controls: &str, declaration: &str) {
     let error = parse_document(&format!("{controls}{declaration}")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
@@ -245,6 +257,59 @@ fn ambiguous_block_with_valid_hex_keeps_the_decoded_value(version: &str) {
         items.last().and_then(|item| item.string_value()),
         Some("YQ==")
     );
+}
+
+#[test_case("2.1"; "explicit minor")]
+#[test_case("2"; "bare major")]
+fn successful_strict_replay_survives_discovery_retry_limit(version: &str) {
+    use std::fmt::Write as _;
+
+    let mut controls = "$x:[#hex\"\"\"\nzz\" \"\"\"\n] // \"\"\"]\n".to_owned();
+    for i in 0..7 {
+        writeln!(controls, "$a{i}:[#re\"\"\"\nfoo\" \"\"\"\n] // \"\"\"]").unwrap();
+    }
+    let declaration = format!("$version:\"{version}\"\n");
+    let early = parse_document(&format!("{declaration}{controls}")).unwrap();
+    let late = parse_document(&format!("{controls}{declaration}")).unwrap();
+    assert_eq!(late.effective_version, Version::V2_1);
+    assert_eq!(early.statements.len(), 9);
+    assert_eq!(late.statements.len(), early.statements.len());
+    let StatementKind::Version(version) = &late.statements[8].kind else {
+        panic!("expected late version declaration");
+    };
+    assert_eq!(version.span.start, controls.len() + "$version:".len());
+    for (early_control, late_control) in early.statements[1..].iter().zip(&late.statements[..8]) {
+        let (
+            StatementKind::Control {
+                key: early_key,
+                value: early_value,
+            },
+            StatementKind::Control {
+                key: late_key,
+                value: late_value,
+            },
+        ) = (&early_control.kind, &late_control.kind)
+        else {
+            panic!("expected control values");
+        };
+        let (NodeKind::Array(early_items), NodeKind::Array(late_items)) =
+            (&early_value.kind, &late_value.kind)
+        else {
+            panic!("expected control arrays");
+        };
+        assert_eq!(early_key.value, late_key.value);
+        assert!(
+            late_items
+                .iter()
+                .any(|item| item.string_value().is_some_and(|text| !text.is_empty()))
+        );
+        assert!(
+            early_items
+                .iter()
+                .map(|item| item.string_value())
+                .eq(late_items.iter().map(|item| item.string_value()))
+        );
+    }
 }
 
 #[test_case("", "#", "tagged string literals require Smithy 2.1"; "omitted version")]

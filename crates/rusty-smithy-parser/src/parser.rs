@@ -67,7 +67,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         && let Some(version) = discovered_version
         && version.version == Some(Version::V2_1)
     {
-        // Once discovery finds a real declaration, diagnose in its grammar
+        // Once discovery finds a real declaration, retry in its grammar
         // without recovery changing which block alternatives can parse.
         let strict = Parser {
             effective_version: Version::V2_1,
@@ -75,7 +75,9 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             ..Parser::new(source)
         };
         let (replay, replay_version) = parse_with_retries(strict);
-        if replay.is_err() && version.matches_replay(replay_version) {
+        // An error can precede the declaration, but a successful replay
+        // must have parsed the same declaration that discovery found.
+        if replay_version == Some(version) || (replay.is_err() && replay_version.is_none()) {
             return replay;
         }
     }
@@ -884,9 +886,16 @@ impl<'a> Parser<'a> {
                     offset = member.span.end;
                 }
                 Kind::Quoted if self.source[token.span.start..].starts_with("\"\"\"") => {
-                    // Treat even a malformed block opener as opaque during recovery.
-                    let (_, len) = crate::lexer::scan_text_block(&self.source[token.span.start..]);
-                    offset = token.span.start + len;
+                    // In an array the lexer's empty string can be followed by
+                    // another empty string or by a real text block.
+                    if delimiters.last() != Some(&Kind::RightBracket)
+                        || !self.source[offset..].starts_with("\"\"")
+                    {
+                        // Keep an apparent malformed block opaque otherwise.
+                        let (_, len) =
+                            crate::lexer::scan_text_block(&self.source[token.span.start..]);
+                        offset = token.span.start + len;
+                    }
                 }
                 _ => {}
             }
