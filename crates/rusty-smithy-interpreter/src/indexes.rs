@@ -1,12 +1,13 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model, ResolvedShape,
-    SourceRange, Traits, aggregate::MemberCaseConflicts, metadata::parse_exact_decimal_i32,
+    SourceRange, Traits, ValidationSources, aggregate::MemberCaseConflicts,
+    metadata::parse_exact_decimal_i32,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -72,7 +73,7 @@ impl Model {
     pub fn validate_indexes(&self) -> Result<(), Kind> {
         self.visit_index_errors(
             &MemberCaseConflicts::new(),
-            &HashSet::new(),
+            &ValidationSources::default(),
             &mut |_, kind| Err(kind),
         )
     }
@@ -80,12 +81,12 @@ impl Model {
     pub(super) fn check_indexes<E>(
         &self,
         location: impl Fn(&str) -> SourceRange,
-        locations: &IndexLocations,
+        sources: &ValidationSources,
         case_conflicts: &MemberCaseConflicts<'_>,
-        incomplete_mixins: &HashSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_index_errors(case_conflicts, incomplete_mixins, &mut |id, kind| {
+        let locations = &sources.indexes;
+        self.visit_index_errors(case_conflicts, sources, &mut |id, kind| {
             let locations = match kind {
                 Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => locations.get(INDEXED),
                 Kind::MissingIndex(_) => None,
@@ -106,7 +107,7 @@ impl Model {
     fn visit_index_errors<E>(
         &self,
         case_conflicts: &MemberCaseConflicts<'_>,
-        incomplete_mixins: &HashSet<String>,
+        sources: &ValidationSources,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
@@ -137,7 +138,7 @@ impl Model {
             let is_structure = matches!(shape, Some(ResolvedShape::Structure(_)));
             let eligible = (is_structure || matches!(shape, Some(ResolvedShape::Union(_))))
                 && !self.is_mixin(id);
-            let has_complete_members = !incomplete_mixins.contains(id);
+            let has_complete_members = !sources.defaults.incomplete_mixins.contains(id);
             let check_continuity =
                 eligible && has_complete_members && !case_conflicts.contains_key(id);
             if !check_continuity && applications.is_empty() {
@@ -151,6 +152,8 @@ impl Model {
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
+                    // A rejected spelling leaves no value to invalidate continuity below.
+                    invalid |= sources.failed_indexes.contains(key.as_str());
                     if check_continuity
                         && let Some(shape) = shape
                         && let Some(kind) = self.eligible_member_target_kind(id, shape, member)

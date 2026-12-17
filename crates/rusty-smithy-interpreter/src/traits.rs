@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use rusty_smithy_ast::{
     Document, EnumKind, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
 };
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
@@ -321,7 +322,7 @@ impl Applications {
         applications: impl IntoIterator<Item = Application>,
         mut is_trait: impl FnMut(&str) -> bool,
         declarations: &Declarations<'_>,
-        defaults: &mut defaults::Sources,
+        sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for Application {
@@ -344,36 +345,40 @@ impl Applications {
                         .entry(target)
                         .or_insert((file_index, location));
                 } else {
-                    defaults.record_failure(&id, target);
+                    sources.defaults.record_failure(&id, target);
                 }
                 continue;
             };
             // Numeric trait equality can discard the original spelling.
-            let invalid = if id == defaults::ID {
-                defaults::check_number(&target, &value).map(|kind| (defaults::ID, kind))
-            } else if id == ENUM_VALUE {
-                let member_shape = target
-                    .split_once('$')
-                    .and_then(|(root, _)| declarations.get(root))
-                    .map(|declaration| &declaration.shape.kind);
-                match member_shape {
-                    Some(ShapeKind::Enum {
-                        kind: EnumKind::Integer,
-                        ..
-                    }) => enums::integer_value(&target, Some(&value)).err(),
-                    Some(ShapeKind::Enum {
-                        kind: EnumKind::String,
-                        ..
-                    }) => None,
-                    _ => Some(Kind::InvalidEnumValueTarget(target.clone())),
-                }
-                .map(|kind| (ENUM_VALUE, kind))
-            } else {
-                None
-            };
-            if let Some((trait_id, kind)) = invalid {
-                if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
-                    defaults.record_failure(trait_id, target);
+            let invalid =
+                if id == IDX && matches!(&value, Value::Number(text) if !is_valid_number(text)) {
+                    Some(Kind::IndexRange(target.clone()))
+                } else if id == defaults::ID {
+                    defaults::check_number(&target, &value)
+                } else if id == ENUM_VALUE {
+                    let member_shape = target
+                        .split_once('$')
+                        .and_then(|(root, _)| declarations.get(root))
+                        .map(|declaration| &declaration.shape.kind);
+                    match member_shape {
+                        Some(ShapeKind::Enum {
+                            kind: EnumKind::Integer,
+                            ..
+                        }) => enums::integer_value(&target, Some(&value)).err(),
+                        Some(ShapeKind::Enum {
+                            kind: EnumKind::String,
+                            ..
+                        }) => None,
+                        _ => Some(Kind::InvalidEnumValueTarget(target.clone())),
+                    }
+                } else {
+                    None
+                };
+            if let Some(kind) = invalid {
+                if id == IDX {
+                    let _ = sources.failed_indexes.insert(target);
+                } else if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
+                    sources.defaults.record_failure(&id, target);
                 }
                 diagnostics.push(Diagnostic {
                     kind,
@@ -425,6 +430,7 @@ impl Applications {
             defaults,
             enum_values,
             indexes,
+            ..
         } = sources;
         let traits = self
             .values
