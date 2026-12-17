@@ -132,6 +132,17 @@ impl<'a, 'd> MapKeys<'a, 'd> {
         }
     }
 
+    fn local_kind(self, target: &str, syntax: Option<&Target>) -> Option<&'static str> {
+        let Self::Local(declarations, file) = self else {
+            return None;
+        };
+        let declaration = declarations.get(target)?;
+        (declaration.has_kind_conflict
+            && matches!(syntax, Some(Target::Absolute(_) | Target::Relative(_))))
+        .then(|| declaration.in_file(file).map(|shape| shape.kind.keyword()))
+        .flatten()
+    }
+
     fn target_kind(
         self,
         target: &str,
@@ -206,6 +217,22 @@ impl Origin<'_> {
         }
     }
 
+    fn default_range(
+        &self,
+        source: &str,
+        shape: &ResolvedShape,
+        index: usize,
+    ) -> Option<SourceRange> {
+        let Self::Named(origin) = self else {
+            return None;
+        };
+        origin
+            .local_member(shape, index)?
+            .default
+            .as_ref()
+            .map(|node| SourceRange::new(source, &node.span))
+    }
+
     fn span(
         &self,
         resolved: &ResolvedShape,
@@ -261,7 +288,7 @@ impl Model {
                 return Err(kind);
             }
         }
-        if let Some(id) = self.invalid_recursions(|_| false).first() {
+        if let Some(id) = self.invalid_recursions(|_| false, |_| false).first() {
             return Err(DiagnosticKind::InvalidRecursion((*id).to_owned()));
         }
         Ok(())
@@ -275,10 +302,13 @@ impl Model {
         incomplete: Option<&BTreeSet<String>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<MemberCaseConflicts<'a>, E> {
-        let recursive = self.invalid_recursions(|id| {
-            defaults.incomplete_mixins.contains(id)
-                || incomplete.is_some_and(|ids| ids.contains(id))
-        });
+        let recursive = self.invalid_recursions(
+            |id| {
+                defaults.incomplete_mixins.contains(id)
+                    || incomplete.is_some_and(|ids| ids.contains(id))
+            },
+            |id| defaults.has_unproven_relationships(id, incomplete),
+        );
         let mut case_conflicts = MemberCaseConflicts::new();
         for (source, aggregate) in aggregates {
             self.check_aggregate(
@@ -360,9 +390,13 @@ impl Model {
                                 None
                             }
                         }
-                        DiagnosticKind::InvalidDefaultTarget(target) => {
-                            defaults.locations.get(target).cloned()
-                        }
+                        DiagnosticKind::InvalidDefaultTarget(target) => Self::default_origin(
+                            map_keys,
+                            defaults,
+                            (source, origin, shape),
+                            position,
+                            target,
+                        ),
                         _ => None,
                     },
                     kind,
@@ -391,9 +425,13 @@ impl Model {
             let related = match &kind {
                 // Resolution and cross-declaration comparison already link these spans.
                 DiagnosticKind::MemberCaseConflict(..) => continue,
-                DiagnosticKind::InvalidDefaultTarget(target) => {
-                    defaults.locations.get(target).cloned()
-                }
+                DiagnosticKind::InvalidDefaultTarget(target) => Self::default_origin(
+                    map_keys,
+                    defaults,
+                    (source, &origin, definition),
+                    position,
+                    target,
+                ),
                 _ => None,
             };
             findings.push(Diagnostic {
@@ -441,6 +479,7 @@ impl Model {
         let mut reported_enum_defaults = HashSet::new();
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
+            let syntax = origin.and_then(|o| o.member_target(shape, i));
             let name = member.name.as_str();
             let earlier = earlier_member_name(&mut names, name);
             if is_enum && target != UNIT {
@@ -467,17 +506,17 @@ impl Model {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if !matches!(map_keys, MapKeys::Skip)
                 && shape.is_map_key(name)
-                && let Some(non_string) = self.non_string_target(
-                    namespace,
-                    target,
-                    origin.and_then(|o| o.member_target(shape, i)),
-                    map_keys,
-                )
+                && let Some(non_string) =
+                    self.non_string_target(namespace, target, syntax, map_keys)
             {
                 DiagnosticKind::InvalidMapKey(non_string.to_owned())
             } else if !matches!(origin, Some(Origin::Inline { .. }))
                 && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
-                && self.forbids_aggregate_default(shape, namespace, Some(target))
+                && (!matches!(shape, ResolvedShape::Structure(_))
+                    || map_keys.local_kind(target, syntax).map_or_else(
+                        || self.is_invalid_structure_default_target(namespace, target),
+                        is_invalid_structure_default_kind,
+                    ))
                 && (!is_enum || reported_enum_defaults.insert(name))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
@@ -497,6 +536,25 @@ impl Model {
             }
         }
         errors
+    }
+
+    fn default_origin(
+        scope: MapKeys<'_, '_>,
+        defaults: &crate::defaults::Sources,
+        (source, origin, shape): (&str, &Origin<'_>, &ResolvedShape),
+        position: Position,
+        id: &str,
+    ) -> Option<SourceRange> {
+        if let Position::Member(index) = position
+            && let Some(member) = shape.members().get(index)
+            && scope
+                .local_kind(&member.target, origin.member_target(shape, index))
+                .is_some()
+            && let Some(site) = origin.default_range(source, shape, index)
+        {
+            return Some(site);
+        }
+        defaults.locations.get(id).cloned()
     }
 
     fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
@@ -555,10 +613,7 @@ impl Model {
         target: &str,
     ) -> bool {
         self.member_target_kind(namespace, target)
-            .is_some_and(|kind| {
-                !matches!(kind, "list" | "map" | "enum" | "intEnum")
-                    && SimpleType::from_keyword(kind).is_none()
-            })
+            .is_some_and(is_invalid_structure_default_kind)
     }
 
     pub(super) fn is_string_target(&self, namespace: &str, target: &str) -> bool {
@@ -587,7 +642,11 @@ impl Model {
             .map(|_| target)
     }
 
-    fn invalid_recursions(&self, is_incomplete: impl Fn(&str) -> bool) -> BTreeSet<&str> {
+    fn invalid_recursions(
+        &self,
+        is_incomplete: impl Fn(&str) -> bool,
+        is_unproven: impl Fn(&str) -> bool,
+    ) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
         let mut pending_unions = BTreeSet::new();
@@ -595,11 +654,19 @@ impl Model {
         let mut terminating = Vec::new();
         'shapes: for (id, shape) in &self.shapes {
             let id = id.as_str();
+            if is_unproven(id) {
+                continue;
+            }
             let mut names = HashMap::new();
             let mut accepted_fields = shape
                 .members()
                 .iter()
                 .filter(|field| earlier_member_name(&mut names, &field.name).is_none());
+            let target = |field: &crate::ResolvedMember| {
+                (self.shapes.contains_key(&field.target) && !is_unproven(&field.target))
+                    .then(|| self.eligible_member_target_kind(id, shape, field))
+                    .flatten()
+            };
             match shape {
                 ResolvedShape::List(_) | ResolvedShape::Map(_) => {
                     let name = if matches!(shape, ResolvedShape::List(_)) {
@@ -608,10 +675,7 @@ impl Model {
                         "value"
                     };
                     if let Some(field) = accepted_fields.find(|m| m.name == name)
-                        && matches!(
-                            self.user_data_target(&field.target),
-                            Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
-                        )
+                        && matches!(target(field), Some("list" | "map"))
                     {
                         edges.entry(id).or_default().push(&field.target);
                     }
@@ -622,11 +686,11 @@ impl Model {
                         if !is_required(self.traits.get(&format!("{id}${}", field.name))) {
                             continue;
                         }
-                        match self.user_data_target(&field.target) {
-                            Some(ResolvedShape::Structure(_)) => {
+                        match target(field) {
+                            Some("structure") => {
                                 edges.entry(id).or_default().push(&field.target);
                             }
-                            Some(ResolvedShape::Union(_)) => {}
+                            Some("union") => {}
                             _ => continue,
                         }
                         count += 1;
@@ -644,10 +708,7 @@ impl Model {
                 }
                 ResolvedShape::Union(_) => {
                     for field in accepted_fields {
-                        if !matches!(
-                            self.user_data_target(&field.target),
-                            Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
-                        ) {
+                        if !matches!(target(field), Some("union" | "structure")) {
                             terminating.push(id);
                             continue 'shapes;
                         }
@@ -691,6 +752,10 @@ impl Model {
         add_cycles(&edges, &mut invalid, |_| true);
         invalid
     }
+}
+
+fn is_invalid_structure_default_kind(kind: &str) -> bool {
+    !matches!(kind, "list" | "map" | "enum" | "intEnum") && SimpleType::from_keyword(kind).is_none()
 }
 
 fn earlier_member_name<'a>(names: &mut HashMap<String, &'a str>, name: &'a str) -> Option<&'a str> {

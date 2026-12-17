@@ -35,6 +35,7 @@ pub(super) struct Resolver<'a: 'p, 'd, 'p> {
     cyclic_parents: HashSet<&'p str>,
     repeats: Vec<Candidate<'a>>,
     has_repeats: bool,
+    alternate_files: HashSet<usize>,
     rejections: HashMap<String, Rejections>,
     parents: &'d mixins::Parents<'p>,
     pub(super) candidates: crate::binding::Candidates<'p>,
@@ -103,6 +104,14 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             cyclic_parents: mixins::cyclic_parent_ids(parents),
             repeats: Vec::new(),
             has_repeats: declarations.values().any(|d| !d.repeats.is_empty()),
+            alternate_files: if use_local {
+                declarations
+                    .values()
+                    .flat_map(|d| d.repeats.keys().copied())
+                    .collect()
+            } else {
+                HashSet::new()
+            },
             rejections: HashMap::new(),
             parents,
             candidates: HashSet::new(),
@@ -216,8 +225,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         shape: &Shape,
         raw: &[String],
     ) -> (HashSet<&'a str>, bool) {
-        let edges = mixins::distinct(raw, |p| self.cyclic_parents.contains(p));
-        mixins::inherited_names(&edges, self.declarations, |parent, kind| {
+        let status = |parent: &str, kind: &str| {
             mixins::parent_status(
                 id,
                 shape.kind.keyword(),
@@ -226,7 +234,51 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 file.traits.get(parent),
                 self.exclusions,
             )
-        })
+        };
+        if let Some(index) = file
+            .local_file
+            .filter(|file| self.alternate_files.contains(file))
+        {
+            let mut names = HashSet::new();
+            let mut unknown = false;
+            let mut seen = HashSet::from([id.to_owned()]);
+            let mut pending = raw.to_vec();
+            while let Some(parent) = pending.pop() {
+                if !seen.insert(parent.clone()) || self.cyclic_parents.contains(parent.as_str()) {
+                    continue;
+                }
+                let Some(base) = self.declarations.get(&parent) else {
+                    unknown |= !crate::is_prelude_id(&parent);
+                    continue;
+                };
+                let definition = base.shape_for(Some(index));
+                match status(&parent, definition.kind.keyword()) {
+                    mixins::ParentStatus::Rejected => {}
+                    mixins::ParentStatus::Unresolved => unknown = true,
+                    mixins::ParentStatus::Accepted => {
+                        if base.in_file(index).is_some() {
+                            names.extend(
+                                definition
+                                    .kind
+                                    .members()
+                                    .iter()
+                                    .map(|m| m.name.value.as_str()),
+                            );
+                            pending
+                                .extend(file.state.scope().parents(definition, self.declarations));
+                        } else {
+                            unknown |= base.has_unknown_ancestor;
+                            names.extend(base.inherited.iter().copied());
+                            names.extend(base.members.keys().copied());
+                        }
+                    }
+                }
+            }
+            (names, unknown)
+        } else {
+            let edges = mixins::distinct(raw, |p| self.cyclic_parents.contains(p));
+            mixins::inherited_names(&edges, self.declarations, status)
+        }
     }
 
     fn resolve_members(
@@ -243,9 +295,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let mut aggregate = Aggregate::default();
         let indexed = is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
         let is_mixed = !shape.mixins.is_empty() && indexed;
-        let repeat_names = parents
-            .filter(|_| is_mixed && !members.is_empty())
-            .map(|raw| self.repeat_names(file, id, shape, raw));
+        let repeat_names = self.occurrence_names(file, id, shape, parents, is_mixed);
         let unknown = is_mixed
             && repeat_names.as_ref().map_or_else(
                 || self.declarations[id].has_unknown_ancestor,
@@ -339,6 +389,24 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             });
         }
         (fields, aggregate, rejections)
+    }
+
+    fn occurrence_names(
+        &self,
+        file: &FileResolver<'_, 'a>,
+        id: &str,
+        shape: &Shape,
+        parents: Option<&[String]>,
+        is_mixed: bool,
+    ) -> Option<(HashSet<&'a str>, bool)> {
+        if !is_mixed || shape.kind.members().is_empty() {
+            return None;
+        }
+        if self.alternate_files.contains(&file.file_index) {
+            let raw = file.state.scope().parents(shape, self.declarations);
+            return Some(self.repeat_names(file, id, shape, &raw));
+        }
+        parents.map(|raw| self.repeat_names(file, id, shape, raw))
     }
 
     fn reserve(
