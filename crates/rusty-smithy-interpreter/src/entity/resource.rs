@@ -39,6 +39,7 @@ impl IdentifierBindings<'_> {
 struct PropertyChecks<'a, 'r> {
     unused: &'a mut BTreeSet<&'r str>,
     errors: Vec<String>,
+    is_partial: &'a dyn Fn(&str) -> bool,
 }
 
 // Prefer the relationship that checks field targets over one that only checks
@@ -185,15 +186,21 @@ impl Model {
                 }
                 continue;
             };
-            let partial_input = is_partial(&op.input);
+            let partial_operation = is_partial(target);
+            let partial_input = is_partial(&op.input) || partial_operation;
             if partial_input || is_partial(&op.output) {
                 unused.clear();
             }
             let mut checks = PropertyChecks {
                 unused: &mut unused,
                 errors: Vec::new(),
+                is_partial: &is_partial,
             };
-            let input = self.identifier_bindings(resource, &op.input, false, &mut checks.errors);
+            let input = if is_partial(&op.input) {
+                IdentifierBindings::default()
+            } else {
+                self.identifier_bindings(resource, &op.input, false, &mut checks.errors)
+            };
             // Create carries instance properties. Lifecycle edges precede ordinary
             // edges, so list inference takes precedence over collectionOperations.
             let mode = |elements| {
@@ -212,16 +219,19 @@ impl Model {
                     mode(true),
                     io == &op.output,
                     &mut carriers,
-                    &mut checks.errors,
+                    &mut checks,
                 );
             }
             let mut checked_bindings = BTreeSet::new();
             for edge in edges {
                 let role = edge.role;
                 let collection = matches!(role, "create" | "list" | "collectionOperations");
-                let invalid_binding = checked_bindings.insert(collection)
+                let invalid_binding = !(partial_input && op.input == crate::UNIT)
+                    && checked_bindings.insert(collection)
                     && input.violates_binding(resource, inherited, collection, partial_input);
-                if invalid_binding || !self.has_lifecycle_traits(role, target) {
+                if invalid_binding
+                    || (!partial_operation && !self.has_lifecycle_traits(role, target))
+                {
                     report(
                         id,
                         edge,
@@ -251,7 +261,9 @@ impl Model {
                 }
             }
         }
-        for name in unused {
+        // A dropped binding can resolve to a prelude shape in the reduced model.
+        // The remaining bindings cannot prove a property is unused in that case.
+        for name in unused.into_iter().filter(|_| !is_partial(id)) {
             report(
                 id,
                 Relationship {
@@ -329,30 +341,37 @@ impl Model {
         elements: Option<Relationship<'a>>,
         output: bool,
         carriers: &mut BTreeMap<&'a str, Sources<'a>>,
-        errors: &mut Vec<String>,
+        checks: &mut PropertyChecks<'_, '_>,
     ) {
+        if (checks.is_partial)(io) {
+            return;
+        }
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(io) else {
             return;
         };
         let list_output = output && elements.is_some_and(|edge| edge.role == "list");
         let mut nested = None;
         let mut ambiguous = false;
+        let mut partial_elements = false;
         let mut candidates = Vec::new();
         for (member, traits) in self.members_with_traits(io, shape) {
             let marked = traits.is_some_and(|t| t.contains_key("smithy.api#nestedProperties"));
             if marked && nested.replace(member.target.as_str()).is_some() {
-                errors.push(member.name.clone());
+                checks.errors.push(member.name.clone());
                 ambiguous = true;
             }
             if (marked || list_output)
                 && let Some(ResolvedShape::List(items)) = self.shapes.get(&member.target)
-                && let Some(item) = items.first()
-                && matches!(
-                    self.shapes.get(&item.target),
-                    Some(ResolvedShape::Structure(_))
-                )
             {
-                candidates.push((marked, item.target.as_str()));
+                partial_elements |= (checks.is_partial)(&member.target);
+                if let Some(item) = items.first()
+                    && matches!(
+                        self.shapes.get(&item.target),
+                        Some(ResolvedShape::Structure(_))
+                    )
+                {
+                    candidates.push((marked, item.target.as_str()));
+                }
             }
         }
         let mut add = |target: &'a str, source, edge| {
@@ -376,7 +395,10 @@ impl Model {
             add(target, source, edge);
         }
         if let Some(edge) = elements {
-            if let Some((_, target)) = candidates.iter().find(|(marked, _)| *marked) {
+            if partial_elements {
+                // A lost list item can change which structure supplies properties.
+                checks.unused.clear();
+            } else if let Some((_, target)) = candidates.iter().find(|(marked, _)| *marked) {
                 add(target, PropertySource::Element, edge);
             } else if nested.is_none()
                 && let [(_, target)] = candidates.as_slice()
@@ -394,6 +416,10 @@ impl Model {
         sources: &Sources<'_>,
         input: Option<&IdentifierBindings<'_>>,
     ) {
+        if (checks.is_partial)(id) {
+            checks.unused.clear();
+            return;
+        }
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(id) else {
             checks.errors.push(id.into());
             return;

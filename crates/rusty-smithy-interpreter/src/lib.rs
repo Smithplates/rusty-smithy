@@ -684,11 +684,11 @@ struct ValidationSources {
     inherited: BTreeMap<String, std::collections::BTreeSet<String>>,
     missing_members: BTreeMap<String, String>,
     origins: traits::Origins,
-    incomplete_arrays: HashMap<String, HashSet<String>>,
+    incomplete_arrays: traits::IncompleteArrays,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
-    failed_indexes: HashSet<String>,
+    disputed: HashMap<String, HashSet<&'static str>>,
     conflicting_indexes: indexes::Conflicts,
     conflicting_policies: indexes::Conflicts,
 }
@@ -698,10 +698,24 @@ impl ValidationSources {
         let failed = match id {
             defaults::ID => &mut self.defaults.unresolved,
             ENUM_VALUE => &mut self.defaults.failed_enum_values,
-            indexes::IDX => &mut self.failed_indexes,
-            _ => return,
+            _ => {
+                self.dispute_index_trait(id, target);
+                return;
+            }
         };
         let _ = failed.insert(target);
+    }
+
+    fn dispute_index_trait(&mut self, id: &str, target: String) {
+        if let Some(id) = indexes::TRACKED.into_iter().find(|&key| key == id) {
+            let _ = self.disputed.entry(target).or_default().insert(id);
+        }
+    }
+
+    fn is_disputed(&self, target: &str, id: &str) -> bool {
+        self.disputed
+            .get(target)
+            .is_some_and(|ids| ids.contains(id))
     }
 }
 
@@ -837,7 +851,7 @@ fn assemble_pass<'d, E>(
         order: &order,
     };
     let ResolvedTargets {
-        resolution: (mut model, mut ordered, entities, candidates),
+        resolution: (mut model, mut ordered, entities, candidates, rejections),
         mut expansion,
         rejected,
         roots,
@@ -873,7 +887,7 @@ fn assemble_pass<'d, E>(
             relationships: &relationships,
             exclusions: &exclusions,
         },
-        &rejected,
+        (&rejected, &rejections),
     );
     expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
@@ -1009,7 +1023,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
             roots.sources.missing_members = std::mem::take(&mut resolver.missing_members);
             let mut resolution = resolver.finish();
-            let model = &mut resolution.0;
+            let (model, _, _, _, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
             let expansion = mixins::expand(
                 model,
@@ -1018,7 +1032,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &roots.exclusions,
                 declarations,
                 self.relationships,
-                &mut rejected,
+                (&mut rejected, rejections),
             );
             let changed = binding::update_markers(parents, &expansion, model);
             if !changed.is_empty() {
