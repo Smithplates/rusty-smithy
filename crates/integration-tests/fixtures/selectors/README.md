@@ -45,9 +45,10 @@ spell the exponent differently. Numeric ordering is exact; interchange
 retains the original number lexeme.
 
 During error recovery, Rust defers a trait-target error if the selector
-matches after adding an unresolved entity or operation edge with its known
-role, or an anonymous member edge for a failed mixin expansion. Recovery
-does not supply missing attributes or start selectors at placeholder shapes.
+matches after restoring an unresolved relationship with its known target
+category, or adding anonymous member or service relationships for a failed
+mixin expansion. Recovery does not supply missing attributes or start
+selectors at placeholder shapes.
 
 ## Function property syntax
 
