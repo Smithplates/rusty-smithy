@@ -257,6 +257,7 @@ pub(super) struct Inheritance<'a> {
 }
 
 pub(super) struct Expansion<'a> {
+    private_bindings: HashMap<SourceRange, HashSet<String>>,
     pub(super) members: Vec<(&'a str, Inheritance<'a>)>,
     pub(super) incomplete: HashSet<String>,
     pub(super) diagnostics: Vec<Diagnostic>,
@@ -292,6 +293,20 @@ fn member_origin<'a>(
 }
 
 impl<'a> Expansion<'a> {
+    // A resource and a mixin can supply the same inaccessible target.
+    // Wait for repeated declarations before filtering either set of findings.
+    pub(super) fn prefer_resource_diagnostics(&mut self, comparisons: &mut Vec<Diagnostic>) {
+        if self.private_bindings.is_empty() {
+            return;
+        }
+        let keep = |d: &Diagnostic| {
+            !matches!(&d.kind, Kind::PrivateTarget(target)
+                if self.private_bindings.get(&d.primary).is_some_and(|ids| ids.contains(target)))
+        };
+        self.diagnostics.retain(keep);
+        comparisons.retain(keep);
+    }
+
     pub(super) fn locate_member_trait_diagnostics(
         &mut self,
         declarations: &Declarations<'a>,
@@ -299,10 +314,12 @@ impl<'a> Expansion<'a> {
         syntax: &mut [Diagnostic],
     ) {
         for diagnostic in syntax {
-            // A resource and a mixin can supply the same inaccessible target.
-            if matches!(diagnostic.kind, Kind::PrivateTarget(_)) {
-                self.diagnostics
-                    .retain(|d| d.primary != diagnostic.primary || d.kind != diagnostic.kind);
+            if let Kind::PrivateTarget(target) = &diagnostic.kind {
+                let _ = self
+                    .private_bindings
+                    .entry(diagnostic.primary.clone())
+                    .or_default()
+                    .insert(target.clone());
             }
             if let Kind::NotATrait(id) = &diagnostic.kind
                 && diagnostic.related.is_none()
@@ -400,6 +417,7 @@ pub(super) fn expand<'a>(
         members.push((id, inheritance));
     }
     Expansion {
+        private_bindings: HashMap::new(),
         members,
         incomplete: incomplete.into_iter().map(str::to_owned).collect(),
         diagnostics,
