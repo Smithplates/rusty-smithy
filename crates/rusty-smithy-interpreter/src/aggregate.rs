@@ -291,7 +291,7 @@ impl Model {
     ) -> Vec<(Position, DiagnosticKind)> {
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
-        if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+        if self.forbids_aggregate_default(shape, namespace, None)
             && self
                 .traits
                 .get(id)
@@ -352,8 +352,7 @@ impl Model {
                 DiagnosticKind::InvalidMapKey(non_string.to_owned())
             } else if !matches!(origin, Some(Origin::Inline { .. }))
                 && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
-                && (!matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(namespace, target))
+                && self.forbids_aggregate_default(shape, namespace, Some(target))
                 && (!is_enum || reported_enum_defaults.insert(name))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
@@ -408,6 +407,21 @@ impl Model {
         (!matches!(kind, "service" | "resource")
             && (!shape.is_map_key(name) || is_string_kind(kind)))
         .then_some(kind)
+    }
+
+    pub(super) fn forbids_aggregate_default(
+        &self,
+        shape: &ResolvedShape,
+        namespace: &str,
+        member_target: Option<&str>,
+    ) -> bool {
+        match member_target {
+            None => matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_)),
+            Some(target) => {
+                !matches!(shape, ResolvedShape::Structure(_))
+                    || self.is_invalid_structure_default_target(namespace, target)
+            }
+        }
     }
 
     pub(super) fn is_invalid_structure_default_target(

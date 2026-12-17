@@ -52,11 +52,32 @@ fn wire_index((index, is_decimal): (i32, bool)) -> Option<u16> {
     u16::try_from(index).ok().filter(|&n| n != 0 && !is_decimal)
 }
 
-pub(super) fn classify_application(
-    id: &str,
-    target: &str,
-    value: &MetadataValue,
-) -> (bool, Option<Kind>) {
+impl ValidationSources {
+    // Discarded values can establish eligibility, never a policy or an index.
+    pub(super) fn check_discarded_index(
+        &mut self,
+        id: &str,
+        target: &str,
+        value: &MetadataValue,
+        location: &SourceRange,
+    ) -> Option<Kind> {
+        let conflicts = match id {
+            IDX => &mut self.conflicting_indexes,
+            INDEXED => &mut self.conflicting_policies,
+            _ => return None,
+        };
+        let (constructible, error) = classify_application(id, target, value);
+        if constructible {
+            conflicts
+                .entry(target.into())
+                .or_default()
+                .push(location.clone());
+        }
+        error
+    }
+}
+
+fn classify_application(id: &str, target: &str, value: &MetadataValue) -> (bool, Option<Kind>) {
     match id {
         IDX => {
             let parsed = parse_idx(value);
