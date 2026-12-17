@@ -20,7 +20,7 @@ impl Step<'_> {
         matches!(
             self,
             Self::Get(_) | Self::Union(_) | Self::Recursive(..) | Self::Root(..) | Self::TopDown(_)
-        ) && self.uses_variables()
+        ) && (self.uses_variables() || self.reads_error_value())
     }
 
     pub(super) fn uses_variables(&self) -> bool {
@@ -254,11 +254,40 @@ impl Coverage {
 struct Capture {
     definite: Rc<Matches>,
     possible: Option<Rc<Candidates>>,
-    // A conditional overwrite does not change where the name was introduced.
-    introduced_under: Option<Choices>,
+    // Paths reaching a store on each input, including empty assignments.
+    // Distinct inputs cannot establish a common write. None means definite.
+    introduced_under: Option<Rc<Candidates>>,
 }
 
 impl Capture {
+    fn introduction(
+        i: usize,
+        previous: Option<&Self>,
+        choices: &Choices,
+    ) -> Option<Rc<Candidates>> {
+        if choices.unconditional() {
+            return None;
+        }
+        let mut coverage = match previous {
+            Some(capture) => Rc::clone(capture.introduced_under.as_ref()?),
+            None => Rc::default(),
+        };
+        let _ = record_candidate(
+            Rc::make_mut(&mut coverage),
+            i,
+            &Conditions::retained(choices),
+        );
+        (!coverage[&i].unconditional()).then_some(coverage)
+    }
+
+    fn is_established(&self, choices: &Conditions) -> bool {
+        self.introduced_under.as_ref().is_none_or(|inputs| {
+            inputs
+                .values()
+                .any(|guard| choices.without(guard).0.is_empty())
+        })
+    }
+
     fn from_candidates(values: Candidates) -> Self {
         let definite: Matches = values
             .iter()
@@ -315,7 +344,11 @@ impl Hash for Snapshot<'_> {
             let values = &capture.definite;
             (name, values.len(), values.first(), values.last()).hash(state);
             capture.possible.as_ref().map(|set| set.len()).hash(state);
-            capture.introduced_under.hash(state);
+            capture
+                .introduced_under
+                .as_ref()
+                .map(|set| set.len())
+                .hash(state);
         }
     }
 }
@@ -356,10 +389,10 @@ impl<'a> Effects<'a> {
                 if self.sets.insert(Rc::as_ptr(set).cast()) {
                     self.size += set.len();
                 }
-                if let Some(extra) = &capture.possible
-                    && self.sets.insert(Rc::as_ptr(extra).cast())
-                {
-                    self.size += extra.len();
+                for extra in capture.possible.iter().chain(&capture.introduced_under) {
+                    if self.sets.insert(Rc::as_ptr(extra).cast()) {
+                        self.size += extra.len();
+                    }
                 }
             }
         }
@@ -880,15 +913,9 @@ impl<'a> Context<'a> {
         });
     }
 
-    fn store(&mut self, name: &'a str, mut values: Capture) {
+    fn store(&mut self, i: usize, name: &'a str, mut values: Capture) {
         let previous = self.bindings.captures.get(name);
-        values.introduced_under = if self.bindings.choices.unconditional() {
-            None
-        } else if let Some(previous) = previous {
-            previous.introduced_under.clone()
-        } else {
-            Some(Conditions::retained(&self.bindings.choices))
-        };
+        values.introduced_under = Capture::introduction(i, previous, &self.bindings.choices);
         if previous != Some(&values) {
             drop(
                 Rc::make_mut(&mut self.bindings)
@@ -1061,20 +1088,17 @@ impl<'a> Context<'a> {
             if !negated {
                 return matched;
             }
-            // Ordinary paths establish visible names, but can read a stale
-            // capture when complementary guards both overwrite it.
+            // Ordinary paths can read a stale capture or miss a name
+            // established by complementary writes.
             if ctx.possible(i, &selector.steps, before) {
                 return true;
             }
-            if !ctx.bindings.captures.is_empty() {
-                // Ordinary evaluation may create a name before a conditional
-                // overwrite. Only names exclusive to the probe stay private.
-                let mut probe = ctx.probe(before, None);
-                drop(probe.witnesses(i, std::slice::from_ref(arg), check));
-                for (&name, value) in &probe.bindings.captures {
-                    if ctx.bindings.captures.contains_key(name) {
-                        ctx.store(name, value.clone());
-                    }
+            let mut probe = ctx.probe(before, None);
+            drop(probe.witnesses(i, std::slice::from_ref(arg), check));
+            for (&name, value) in &probe.bindings.captures {
+                if ctx.bindings.captures.contains_key(name) || value.is_established(&before.choices)
+                {
+                    ctx.store(i, name, value.clone());
                 }
             }
             false
@@ -1155,11 +1179,7 @@ impl<'a> Context<'a> {
         if count > before.captures.len() {
             let bindings = Rc::make_mut(&mut self.bindings);
             bindings.captures.retain(|name, capture| {
-                before.captures.contains_key(name)
-                    || capture
-                        .introduced_under
-                        .as_ref()
-                        .is_none_or(|guard| bindings.choices.without(guard).0.is_empty())
+                before.captures.contains_key(name) || capture.is_established(&bindings.choices)
             });
             if bindings.captures.len() != count {
                 self.writes += 1;
@@ -1349,7 +1369,7 @@ impl<'a> Context<'a> {
                     Step::Store(name, arg) => {
                         let values = self.binding(i, name, arg);
                         // Nested captures may have changed the binding during evaluation.
-                        self.store(name, values);
+                        self.store(i, name, values);
                         true
                     }
                     Step::Type(_)
