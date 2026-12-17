@@ -22,6 +22,7 @@ on separate lines unless noted. `/` separates files.
 | `structure S { x: T }` with `use b#T` / same with `use c#T`, both strings defined | `Model` error, members differ | `IncompatibleShape` with both names |
 | `structure S { z: String a: Integer }` / reversed members | `Model` error | Merge, first order |
 | `map S { value: Integer key: String }` / reversed members | Merge | Merge, first order |
+| `operation O { errors: [A B] }` / reversed errors | Merge, identical JSON in both orders | Merge, first error order |
 | `@documentation("a") string S` / same with `"b"` | Conflicting trait | `TraitConflict` |
 | `string Foo` / `string foo`, or `structure S { x: String X: String }` | `ShapeIdConflict` on each ID | One error linking both names |
 | `string Foo` twice in one file | Note | `DuplicateShape` |
@@ -57,6 +58,10 @@ always rejects the model. Further graph errors are supplementary.
   merge traits across files. For each kind with a conflict in a document,
   take all its declarations of that kind together. This prevents a unique
   resource or mixin from closing a cycle through an edge its file removed.
+  If a service reaches an omitted declaration, that pass cannot establish
+  that a rename target is unreachable. For `S` renaming `O`'s input `Item`
+  alongside an unrelated `P` / `P` with output `Item`, both orders report
+  only the conflict on `P`, as does Java.
 - In input order, pack documents with disjoint claims into one pass. Prefer
   uncovered documents next, then fill with compatible earlier files. Stop
   when all documents have participated or after eight passes. Disjoint

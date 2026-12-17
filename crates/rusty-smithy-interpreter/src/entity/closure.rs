@@ -155,6 +155,7 @@ impl Model {
         &'a self,
         root: &'a str,
         service: &ResolvedService,
+        omitted: Option<&BTreeSet<String>>,
         reported: &mut BTreeSet<(&'a str, &'a str)>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
@@ -162,6 +163,7 @@ impl Model {
         let seen = self.service_closure(vec![root], None);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
+        let mut truncated = false;
         for &id in &seen {
             let contextual = service
                 .rename
@@ -184,6 +186,7 @@ impl Model {
                 )?;
             }
             let Some(shape) = self.shapes.get(id) else {
+                truncated |= omitted.is_some_and(|ids| ids.contains(id));
                 continue;
             };
             if let Some(entity) = shape.entity() {
@@ -200,8 +203,9 @@ impl Model {
                 }
             }
         }
+        // A witness that stops at an omitted definition cannot prove absence.
         for (id, name) in &service.rename {
-            if !seen.contains(id.as_str())
+            if (!truncated && !seen.contains(id.as_str()))
                 || name == local_name(id)
                 || matches!(
                     self.shapes.get(id),
