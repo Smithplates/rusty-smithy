@@ -30,7 +30,11 @@ impl Parser<'_> {
             && !self.split_empty_string(position, choices)
             && self.current.kind == Kind::Quoted
         {
-            return Err(invalid_block_opening(start));
+            self.defer_control_error(invalid_block_opening(start))?;
+            // Skip the malformed block as one value to reach a later version.
+            let (_, len) = crate::lexer::scan_text_block(&self.source[start..]);
+            self.current.span.end = start + len;
+            return Ok(NodeKind::String(String::new()));
         }
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));

@@ -29,13 +29,14 @@ metadata blocks=["^\\d+$","w6nwn5iACg==","gcH7",-0.001]"#,
     assert_eq!(model(&doc), model(&ordinary));
 }
 
-#[test_case("2.1", "hex", " "; "hex and following string")]
-#[test_case("2", "hex", "\t"; "bare major hex and following string")]
-#[test_case("2.1", "b", "\t"; "binary and following string")]
-#[test_case("2", "b", " "; "bare major binary and following string")]
-fn preserves_qualified_ids_before_separate_strings(version: &str, name: &str, space: &str) {
+#[test_case("2.1", "hex", " \"hello\""; "hex and following string")]
+#[test_case("2", "hex", "\t\"hello\""; "bare major hex and following string")]
+#[test_case("2.1", "b", "\t\"hello\""; "binary and following string")]
+#[test_case("2", "b", " \"hello\""; "bare major binary and following string")]
+#[test_case("2.1", "re", " \"\"\"\nhello\"\"\""; "regex and following block")]
+fn preserves_qualified_ids_before_separate_strings(version: &str, name: &str, body: &str) {
     let source = format!(
-        "$version: \"{version}\"\nmetadata x = [demo#{name}{space}\"hello\"]\nnamespace demo\nstring {name}"
+        "$version: \"{version}\"\nmetadata x = [demo#{name}{body}]\nnamespace demo\nstring {name}"
     );
     let doc = parse_document(&source).unwrap();
     let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
@@ -69,6 +70,24 @@ fn spaced_tag_after_identifier_decodes_raw_only_escapes(tagged: &str, expected: 
     assert_eq!(items[0].kind, NodeKind::ShapeId("String".into()));
     assert_eq!(&source[items[1].span.clone()], tagged);
     assert_eq!(items[1].kind, NodeKind::String(expected.into()));
+}
+
+#[test_case("String", &NodeKind::ShapeId("String".into()); "after identifier")]
+#[test_case("1e2", &NodeKind::Number("1e2".into()); "after exponent")]
+fn spaced_tag_splits_unterminated_block(prefix: &str, first: &NodeKind) {
+    let source = format!("$version:\"2.1\"\nmetadata x=[{prefix}#re \"\"\"\nnext\"]");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
+        panic!("expected metadata");
+    };
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(&items[0].kind, first);
+    assert_eq!(&source[items[1].span.clone()], "#re \"\"");
+    assert_eq!(items[1].kind, NodeKind::String(String::new()));
+    assert_eq!(items[2].kind, NodeKind::String("\nnext".into()));
 }
 
 #[test_case("2.1", "e2#hex", " ", "61"; "spaced valid hex")]

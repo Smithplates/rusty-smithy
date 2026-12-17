@@ -83,13 +83,19 @@ pub(super) fn adjacent_tag(rest: &str, after_keyword: bool) -> bool {
     if after_keyword || body.starts_with('"') {
         return true;
     }
-    // Prefer the qualified ID unless the spaced body needs raw decoding.
+    // Prefer the qualified ID unless the body needs raw decoding or
+    // a failed block can split into an empty tag and another value.
     let quoted = body.trim_start_matches([' ', '\t']);
     let token = next_token(quoted, 0, true);
     let text = &quoted[token.span];
-    matches!(token.kind, Kind::Quoted | Kind::TextBlock)
-        && text.contains('\\')
-        && crate::literal::decode_string(text).is_none()
+    match token.kind {
+        Kind::Quoted | Kind::TextBlock => {
+            text.contains('\\') && crate::literal::decode_string(text).is_none()
+        }
+        Kind::UnterminatedTextBlock => true,
+        Kind::Invalid => has_text_block_opening(text),
+        _ => false,
+    }
 }
 
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
@@ -155,7 +161,7 @@ fn scan_non_trivia(rest: &str, allow_tags: bool) -> (Kind, usize) {
         Some('[') => (Kind::LeftBracket, 1),
         Some(']') => (Kind::RightBracket, 1),
         Some('=') => (Kind::Equals, 1),
-        Some('"') if has_text_block_opening(rest) => scan_string(rest, "\"\"\"", Kind::TextBlock),
+        Some('"') if has_text_block_opening(rest) => scan_text_block(rest),
         Some('"') => scan_string(rest, "\"", Kind::Quoted),
         Some(ch) => (Kind::Invalid, ch.len_utf8()),
         None => (Kind::Eof, 0),
@@ -177,6 +183,10 @@ fn has_text_block_opening(rest: &str) -> bool {
         let opening = body.trim_start_matches([' ', '\t']);
         opening.starts_with('\n') || opening.starts_with("\r\n")
     })
+}
+
+pub(super) fn scan_text_block(rest: &str) -> (Kind, usize) {
+    scan_string(rest, "\"\"\"", Kind::TextBlock)
 }
 
 fn scan_string(rest: &str, delimiter: &str, kind: Kind) -> (Kind, usize) {

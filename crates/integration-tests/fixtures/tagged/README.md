@@ -29,7 +29,12 @@ Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-s
   Without exponent digits, Rust reads `[1e#re"x"]` as three adjacent
   values: `1`, the ID `e`, and `"x"`. Java rejects `1e` as an invalid number.
   Both require digits after an exponent sign.
+- In `[String#re """\nnext"]` (`\n` denotes LF), Rust reads `String`, an
+  empty tag and a quoted string. The same split works after `1e2`. Java
+  scans a raw block to EOF and throws in both cases.
 - Both reject paired triple quotes without a newline, such as `[#re"""a"""]`.
+  For `$extra: #re"""abc"""` before `$version:"2.1"`, Rust points to the
+  opening quotes; Java reports the `#` at 1:9.
   Write `[#re"", "a", ""]` for three strings instead.
 - Java combines `#hex "a b"` into `"qw=="` and rejects `#hex "ff,00"`.
   Rust requires adjacent `HexPair` digits and accepts commas as `WS` between pairs.

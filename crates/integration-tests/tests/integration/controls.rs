@@ -128,6 +128,17 @@ fn late_version_preserves_the_following_syntax_error(controls: &str) {
     assert_eq!(error.message, "expected node value");
 }
 
+#[test_case("$version:\"2.1\"", "\"\"\"", "raw text block must start with a newline"; "explicit minor")]
+#[test_case("$version:\"2\"", "\"\"\"", "raw text block must start with a newline"; "bare major")]
+#[test_case("$version:\"2.0\"", "#", "tagged string literals require Smithy 2.1"; "legacy")]
+#[test_case("", "#", "tagged string literals require Smithy 2.1"; "omitted")]
+fn malformed_block_before_version(tail: &str, span: &str, message: &str) {
+    let source = format!("$extra: #re\"\"\"abc\"\"\"\n{tail}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], span);
+}
+
 #[test_case("zz", "2.1", "\"zz\"", "expected hexadecimal byte pairs"; "invalid preceding hex")]
 #[test_case("61", "2.2", "\"2.2\"", "unsupported Smithy version"; "unsupported later version")]
 #[test_case("zz", "2.0", "#", "tagged string literals require Smithy 2.1"; "legacy invalid hex")]
