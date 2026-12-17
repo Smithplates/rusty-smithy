@@ -313,8 +313,15 @@ impl Operand<'_> {
 impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
-        if self.operator == "!=" && matches!(lhs.parts.as_slice(), [Part::PositiveLength]) {
-            // A single count cannot equal two distinct alternatives.
+        if self.operator == "!="
+            && let [
+                unknown @ (Part::PartialId(_)
+                | Part::UnknownText
+                | Part::UnknownLength
+                | Part::PositiveLength),
+            ] = lhs.parts.as_slice()
+        {
+            // A required value cannot equal two distinct alternatives.
             let mut first = None;
             return values.any(|rhs| {
                 rhs.parts.iter().any(|part| {
@@ -325,7 +332,7 @@ impl Comparison<'_> {
                         return previous != &text;
                     }
                     first = Some(text.into_owned());
-                    compare(&Part::PositiveLength, part, "!=", self.insensitive)
+                    compare(unknown, part, "!=", self.insensitive)
                 })
             });
         }
