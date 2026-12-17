@@ -922,11 +922,17 @@ fn assemble_pass<'d, E>(
         |id| !operation::is_relationship_trait(id),
     ));
     let selected = graph.as_ref().and_then(|checks| checks.selected);
-    if selected.is_none() {
-        expansion
-            .local_mixins
-            .check_enum_occurrences(&declarations, &model, &mut sources, emit)?;
+    for (_, aggregate) in &mut ordered {
+        aggregate.align_members(&model.shapes);
     }
+    let checked = check_expanded_enums(
+        &mut model,
+        &ordered,
+        &mut expansion,
+        &mut sources,
+        (&declarations, &rejected, selected),
+        emit,
+    )?;
     let private_bindings = std::mem::take(&mut expansion.private_bindings);
     let local_mixins = std::mem::take(&mut expansion.local_mixins);
     let comparisons = reconcile::compare(
@@ -943,14 +949,12 @@ fn assemble_pass<'d, E>(
             local_mixins: &local_mixins,
         },
         &rejected,
-        (&sources.defaults, selected),
+        ((&sources.defaults, &checked), selected),
     );
-    expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
     let checks = validate_expansion(
-        &mut model,
-        &mut ordered,
-        &mut expansion,
-        &mut sources,
+        &model,
+        &ordered,
+        (&expansion, &sources, checked),
         (&declarations, &rejected, selected),
         graph.as_ref().map(|checks| &*checks.incomplete),
         emit,
@@ -1203,33 +1207,48 @@ fn validate_relationships<'a, E>(
     model.check_conflicts(location, sources, emit)
 }
 
-fn validate_expansion<'a, E>(
+fn check_expanded_enums<'a, E>(
     model: &mut Model,
-    ordered: &'a mut [(&str, aggregate::Aggregate<'_>)],
+    ordered: &'a [(&str, aggregate::Aggregate<'_>)],
     expansion: &mut mixins::Expansion<'_>,
     sources: &mut ValidationSources,
     (declarations, rejected, selected): (&Declarations<'_>, &HashSet<String>, Option<&[bool]>),
-    incomplete: Option<&BTreeSet<String>>,
     emit: &mut Emit<'_, E>,
-) -> Result<ExpansionChecks<'a>, E> {
+) -> Result<BTreeMap<&'a str, EnumValues<usize>>, E> {
+    if selected.is_none() {
+        expansion
+            .local_mixins
+            .check_enum_occurrences(declarations, model, sources, emit)?;
+    }
+    expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
     for (id, inheritance) in expansion.members.drain(..) {
         model.inherit_member_traits(id, &inheritance, sources);
     }
-    for (_, aggregate) in &mut *ordered {
-        aggregate.align_members(&model.shapes);
-    }
-    let defaults = &sources.defaults;
     model.infer_enum_values(sources);
-    let checked = model.check_enums(
+    model.check_enums(
         ordered,
         sources,
         |id| expansion.member_range(id, declarations, rejected),
         emit,
-    )?;
+    )
+}
+
+fn validate_expansion<'a, E>(
+    model: &Model,
+    ordered: &'a [(&str, aggregate::Aggregate<'_>)],
+    (expansion, sources, checked): (
+        &mixins::Expansion<'_>,
+        &ValidationSources,
+        BTreeMap<&'a str, EnumValues<usize>>,
+    ),
+    (declarations, rejected, selected): (&Declarations<'_>, &HashSet<String>, Option<&[bool]>),
+    incomplete: Option<&BTreeSet<String>>,
+    emit: &mut Emit<'_, E>,
+) -> Result<ExpansionChecks<'a>, E> {
     let case_conflicts = model.check_aggregates(
         ordered,
-        defaults,
+        (&sources.defaults, &checked),
         (declarations, selected, rejected),
         incomplete,
         &mut |mut d| {

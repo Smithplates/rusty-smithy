@@ -14,12 +14,14 @@ use crate::{
 
 pub(super) const ID: &str = "smithy.api#default";
 
+pub(super) type Checks<'a, 'id> = (&'a Sources, &'a BTreeMap<&'id str, EnumValues<usize>>);
+
 #[derive(Default)]
 pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
-    local: Option<HashMap<usize, HashMap<String, Vec<LocalDefault>>>>,
+    local: Option<HashMap<String, BTreeMap<usize, Vec<LocalDefault>>>>,
     pub(super) enum_wires: LocalWires,
     pub(super) contested_members: HashSet<String>,
 }
@@ -49,9 +51,9 @@ impl Sources {
     ) {
         if let Some(local) = &mut self.local {
             local
-                .entry(file)
-                .or_default()
                 .entry(id.into())
+                .or_default()
+                .entry(file)
                 .or_default()
                 .push(LocalDefault {
                     value: value.clone(),
@@ -61,20 +63,24 @@ impl Sources {
         }
     }
 
-    pub(super) fn local(&self, file: usize, id: &str) -> &[LocalDefault] {
+    pub(super) fn applications(&self, id: &str) -> impl Iterator<Item = (usize, &LocalDefault)> {
         self.local
             .as_ref()
-            .and_then(|local| local.get(&file))
             .and_then(|members| members.get(id))
-            .map_or(&[], Vec::as_slice)
+            .into_iter()
+            .flatten()
+            .flat_map(|(&file, applications)| applications.iter().map(move |local| (file, local)))
     }
 
     fn checked_at(&self, id: &str, origin: &traits::Origin) -> Option<bool> {
-        self.local(origin.order.0, id).iter().find_map(|local| {
-            (local.location == origin.first)
-                .then(|| local.invalid.get())
-                .flatten()
-        })
+        self.local
+            .as_ref()?
+            .get(id)?
+            .get(&origin.order.0)?
+            .iter()
+            .find(|local| local.location == origin.first)?
+            .invalid
+            .get()
     }
 
     fn checked_default(&self, id: &str, origins: Option<&traits::Origins>) -> Option<bool> {
@@ -371,65 +377,58 @@ pub(super) fn check_local_values<E>(
     definition: &ResolvedShape,
     origin: &Origin<'_>,
     scope: TargetKinds<'_, '_>,
-    defaults: &Sources,
+    (defaults, enum_values): Checks<'_, '_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     if !defaults.tracks_locals() {
         return Ok(());
     }
-    let Some(file) = scope.file_index() else {
-        return Ok(());
-    };
-    let check =
-        |id: &str, target: &str, local_kind: Option<&str>, is_member, emit: &mut Emit<'_, E>| {
-            let applications = scope.local_defaults(defaults, id);
-            if !applications.is_empty() {
-                let values = defaults.wires_at(target, file);
-                let Some(keyword) = local_kind.or_else(|| values.is_some().then_some("enum"))
-                else {
-                    return Ok(());
-                };
-                if values.is_none() && matches!(keyword, "enum" | "intEnum") {
-                    return Ok(());
-                }
-                let aggregate_reports_target = if is_member {
-                    is_invalid_structure_default_kind(keyword)
-                } else {
-                    matches!(keyword, "structure" | "union")
-                };
-                for local in applications {
-                    local.check(
-                        id,
-                        target,
-                        (keyword, values),
-                        aggregate_reports_target,
-                        emit,
-                    )?;
-                }
+    let check = |id: &str, target: Option<&str>, emit: &mut Emit<'_, E>| {
+        let target_id = target.unwrap_or(root);
+        if !scope.uses_occurrence_default(id, target_id, defaults) {
+            return Ok(());
+        }
+        for (file, local) in scope.default_applications(defaults, id) {
+            let kind = scope.default_target_kind(model, target_id, file);
+            if forbids_occurrence_default(definition, target.is_some(), kind) {
+                local.invalid.set(Some(true));
+                continue;
             }
-            Ok(())
-        };
-    check(root, root, scope.contested_kind(root), false, emit)?;
-    let ResolvedShape::Structure(members) = definition else {
-        return Ok(());
+            let Some(keyword) = kind else { continue };
+            let values = defaults
+                .wires_at(target_id, file)
+                .or_else(|| enum_values.get(target_id));
+            if values.is_some() || !matches!(keyword, "enum" | "intEnum") {
+                local.check(id, target_id, (keyword, values), emit)?;
+            }
+        }
+        Ok(())
     };
+    check(root, None, emit)?;
     let mut names = HashSet::new();
-    for (index, member) in members.iter().enumerate() {
+    for (index, member) in definition.members().iter().enumerate() {
         let id = format!("{root}${}", member.name);
-        if scope.has_local_member_target(&id, origin.member_target(definition, index))
+        if (!matches!(definition, ResolvedShape::Structure(_))
+            || scope.has_local_member_target(&id, origin.member_target(definition, index)))
             && names.insert(member.name.to_ascii_lowercase())
         {
-            let kind = scope.member_default_kind(
-                &id,
-                &member.target,
-                origin.member_target(definition, index),
-                model,
-                Some(defaults),
-            );
-            check(&id, &member.target, kind, true, emit)?;
+            check(&id, Some(&member.target), emit)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn forbids_occurrence_default(
+    owner: &ResolvedShape,
+    is_member: bool,
+    target_kind: Option<&str>,
+) -> bool {
+    if is_member {
+        !matches!(owner, ResolvedShape::Structure(_))
+            || target_kind.is_some_and(is_invalid_structure_default_kind)
+    } else {
+        matches!(owner, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+    }
 }
 
 impl LocalDefault {
@@ -438,13 +437,8 @@ impl LocalDefault {
         id: &str,
         target: &str,
         (keyword, values): (&str, Option<&EnumValues<usize>>),
-        aggregate_reports_target: bool,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        if aggregate_reports_target {
-            self.invalid.set(Some(true));
-            return Ok(());
-        }
         let finding = if matches!(keyword, "operation" | "service" | "resource") {
             Some(Kind::InvalidDefaultTarget(id.to_owned()))
         } else {
