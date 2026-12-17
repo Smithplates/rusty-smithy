@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-chrono = { version = "0.4.45", default-features = false }
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+rusty-smithy-parser = { path = "../rusty-smithy-parser" }
 
 [lints]
 workspace = true

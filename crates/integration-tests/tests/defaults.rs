@@ -1,8 +1,8 @@
 //! Smithy 2.0 defaults through the public parser, assembler and interchange APIs.
 
-use rusty_smithy_ast::{NodeKind, StatementKind};
+use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue, Model, assemble, assemble_with_diagnostics,
+    DiagnosticKind as Kind, MetadataValue, Model, Severity, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -11,6 +11,25 @@ use test_case::test_case;
 const DATA: &str = include_str!("../fixtures/defaults/data.smithy");
 const JSON: &str = include_str!("../fixtures/defaults/expected/model.json");
 const JAVA_IDL: &str = include_str!("../fixtures/defaults/expected/idl/example.smithy");
+
+#[test_case("header", true; "catalog wire value")]
+#[test_case("HEADER", false; "catalog member name")]
+fn checks_catalog_enum_default(value: &str, valid: bool) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace smithy.api\nstructure KeySetting {{ location: HttpApiKeyLocations = \"{value}\"\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("auth", &doc)]);
+    if valid {
+        let model = report.model.unwrap();
+        assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    } else {
+        assert!(matches!(
+            report.diagnostics[0].kind,
+            Kind::InvalidDefaultValue(_)
+        ));
+    }
+}
 
 #[test]
 fn preserves_assignment_and_omission() {
@@ -54,6 +73,93 @@ fn matches_java_blob_warning_without_losing_model() {
         from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
         assembled
     );
+}
+
+#[test]
+fn reports_blob_warning_before_inherited_mismatch() {
+    let source = "$version: \"2.0\"\nnamespace demo\n@default(\"AA==\") blob B\n\
+                  structure S { a: B = \"!\"\n}";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("blob", &doc)]);
+    assert!(report.model.is_none());
+    let [warning, mismatch] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected a warning and a mismatch: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(warning.kind, Kind::InvalidBlobEncoding("demo#S$a".into()));
+    assert_eq!(warning.severity(), Severity::Warning);
+    assert_eq!(mismatch.kind, Kind::DefaultMismatch("demo#S$a".into()));
+    assert_eq!(mismatch.severity(), Severity::Error);
+    assert_eq!(warning.primary, mismatch.primary);
+    assert_eq!(&source[warning.primary.span.clone()], "\"!\"");
+    assert!(warning.related.is_none());
+    assert_eq!(
+        &source[mismatch.related.as_ref().unwrap().span.clone()],
+        "@default(\"AA==\")"
+    );
+
+    let valid = model(&source.replace("\"!\"", "null"));
+    assert_eq!(
+        assemble(&[("blob", &doc)]).unwrap_err().span,
+        warning.primary.span
+    );
+    let json = to_json_ast(&valid).unwrap();
+    let invalid = json.replace(
+        "\"smithy.api#default\":null",
+        "\"smithy.api#default\":\"!\"",
+    );
+    assert!(
+        from_json_ast(&invalid)
+            .unwrap_err()
+            .contains(&mismatch.kind.to_string())
+    );
+}
+
+#[test_case("a: D = Missing\n}"; "assignment")]
+#[test_case("@default(Missing) a: D }"; "annotation")]
+#[test_case("a: D }\napply S$a @default(Missing)"; "apply")]
+fn unresolved_member_default_does_not_report_missing_override(body: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace demo\n@default(\"demo#Missing\") string D\n\
+         structure S {{ {body}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("defaults", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected only the unresolved value: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownTraitValueTarget("demo#Missing".into())
+    );
+    assert_eq!(&source[error.primary.span.clone()], "Missing");
+}
+
+#[test]
+fn checks_effective_override_after_failed_default_application() {
+    let source = "$version: \"2.0\"\nnamespace demo\n@default(\"demo#Missing\") string D\n\
+                  structure S { @default(Missing) a: D = \"different\"\n}";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("defaults", &doc)]);
+    assert!(report.model.is_none());
+    let [error, mismatch] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected resolution and mismatch findings: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownTraitValueTarget("demo#Missing".into())
+    );
+    assert_eq!(mismatch.kind, Kind::DefaultMismatch("demo#S$a".into()));
+    assert_eq!(&source[mismatch.primary.span.clone()], "\"different\"");
 }
 
 #[test_case(DATA; "assignments and apply")]
@@ -132,8 +238,18 @@ fn locates_mixed_default_mismatch(local: &str, application: &str, primary: &str)
 #[test_case("BigInteger", "922337203685477580812345"; "arbitrary integer")]
 #[test_case("BigDecimal", "1.25e50"; "decimal")]
 #[test_case("Float", "\"NaN\""; "special float")]
+#[test_case("Float", "3.4028235e38"; "maximum finite float")]
+#[test_case("Double", "1.7976931348623157e308"; "maximum finite double")]
+#[test_case("Double", "\"Infinity\""; "positive infinity")]
+#[test_case("Double", "\"-Infinity\""; "negative infinity")]
 #[test_case("Timestamp", "\"2020-01-01T00:00:00Z\""; "timestamp")]
 #[test_case("Timestamp", "0.123"; "epoch")]
+#[test_case("Timestamp", "\"2016-12-31T23:59:60Z\""; "actual leap second")]
+#[test_case("Timestamp", "\"0001-01-01T00:00:00Z\""; "minimum timestamp string")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.999Z\""; "maximum timestamp string")]
+#[test_case("Timestamp", "-62135596800"; "minimum epoch")]
+#[test_case("Timestamp", "253402300799999e-3"; "maximum epoch in exponent form")]
+#[test_case("Timestamp", "1e-999999999999999999999999999999999999999"; "tiny epoch with wide exponent")]
 #[test_case("Blob", "\"AA==\""; "blob")]
 #[test_case("Blob", "\"AA\""; "unpadded blob")]
 #[test_case("Document", "{}"; "document object")]
@@ -148,6 +264,390 @@ fn equivalent_to_annotation(target: &str, value: &str) {
     let annotated = model(&format!("{header} {{ @default({value}) field: {target} }}"));
     assert_eq!(assigned, annotated);
     assert!(assigned.traits["a#S$field"].contains_key("smithy.api#default"));
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assigned).unwrap()).unwrap(),
+        assigned
+    );
+}
+
+#[test_case("operation Op {}\nstructure S { field: Op = null\n}", "Op", &Kind::InvalidMemberTarget("a#Op".into()), None; "operation null override")]
+#[test_case("operation Op {}\nstructure S { field: Op = 1\n}", "Op", &Kind::InvalidMemberTarget("a#Op".into()), None; "operation non-null default")]
+#[test_case("structure Request {}\noperation Run { input: Request }\nstructure S { field: Request = null\n}\napply Request @input", "Request", &Kind::InvalidMemberTarget("a#Request".into()), None; "applied dedicated input")]
+#[test_case("@trait integer Count\nstructure S { field: Count = false\n}", "Count", &Kind::TraitTarget("a#Count".into()), None; "trait definition")]
+#[test_case("use b#Count\noperation Run { input := { field: Count\n} }", "Count", &Kind::TraitTarget("b#Count".into()), Some("b#Count"); "inline imported trait inheritance")]
+#[test_case("structure S { field: smithy.api#HttpApiKeyLocations = \"HEADER\"\n}", "smithy.api#HttpApiKeyLocations", &Kind::UnknownTarget("smithy.api#HttpApiKeyLocations".into()), None; "private catalog enum")]
+#[test_case("structure S { field: smithy.api#TraitDiffRule = null\n}", "smithy.api#TraitDiffRule", &Kind::UnknownTarget("smithy.api#TraitDiffRule".into()), None; "private catalog structure")]
+fn rejected_member_target_reports_only_resolution(
+    body: &str,
+    target: &str,
+    kind: &Kind,
+    import: Option<&str>,
+) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let library =
+        parse_document("$version: \"2.0\"\nnamespace b\n@trait @default(3) integer Count").unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc), ("library", &library)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(&error.kind, kind);
+    assert_eq!(error.primary.source, "invalid");
+    assert_eq!(&source[error.primary.span.clone()], target);
+    assert_eq!(
+        error.related.as_ref().map(|range| {
+            assert_eq!(range.source, "invalid");
+            &source[range.span.clone()]
+        }),
+        import
+    );
+}
+
+#[test]
+fn checks_eligible_defaults_after_target_diagnostics_in_source_order() {
+    let source = "$version: \"2.0\"\nnamespace a\n@trait integer Count\n\
+                  structure S {\n z: Integer = false\n rejected: Count = false\n a: Boolean = 1\n}";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none());
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            (Kind::TraitTarget("a#Count".into()), "Count"),
+            (Kind::InvalidDefaultValue("a#S$z".into()), "false"),
+            (Kind::InvalidDefaultValue("a#S$a".into()), "1"),
+        ]
+    );
+}
+
+#[test_case("Timestamp", "\"2000-01-01T12:15:60Z\""; "misplaced leap second")]
+#[test_case("Timestamp", "\"2000-01-01T23:59:60Z\""; "nonexistent leap second")]
+#[test_case("Timestamp", "\"0000-01-01T00:00:00Z\""; "year zero")]
+#[test_case("Timestamp", "\"2000-01-01T12:00:00.1234567891Z\""; "tenth timestamp fractional digit")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.9990000000Z\""; "excess trailing zero in timestamp at maximum")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.999000001Z\""; "string above maximum at supported precision")]
+#[test_case("Timestamp", "-62135596800.0000000000000000001"; "epoch below minimum")]
+#[test_case("Timestamp", "253402300799.9990000000000000001"; "epoch above maximum")]
+#[test_case("Timestamp", "253402300800"; "year 10000 epoch")]
+#[test_case("Timestamp", "1e999999999999999999999999999999999999999"; "epoch overflow with wide exponent")]
+#[test_case("Float", "1e40"; "float overflow")]
+#[test_case("Double", "1e400"; "double overflow")]
+#[test_case("Double", "-1e400"; "negative double overflow")]
+fn rejects_out_of_range_scalar_defaults(target: &str, value: &str) {
+    let source =
+        format!("$version: \"2.0\"\nnamespace a\nstructure S {{ field: {target} = {value}\n}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none(), "accepted {value}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(&source[error.primary.span.clone()], value);
+
+    let zero = model(&format!(
+        "namespace a\nstructure S {{ field: {target} = 0\n}}"
+    ));
+    let json = to_json_ast(&zero).unwrap();
+    let invalid = json.replace(
+        "\"smithy.api#default\":0",
+        &format!("\"smithy.api#default\":{value}"),
+    );
+    assert!(from_json_ast(&invalid).unwrap_err().contains("a#S$field"));
+}
+
+#[test_case("2000-01-01t12:00:00.123456789Z"; "nine fractional digits")]
+#[test_case("9999-12-31T23:59:59.999000000Z"; "maximum with nine fractional digits")]
+fn preserves_plain_timestamp_precision(value: &str) {
+    let assembled = model(&format!(
+        "$version: \"2.0\"\nnamespace a\nstructure S {{ field: Timestamp = \"{value}\"\n}}"
+    ));
+    assert_eq!(
+        assembled.traits["a#S$field"]["smithy.api#default"],
+        MetadataValue::String(value.into())
+    );
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+    assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
+}
+
+#[test_case("Integer", "+1"; "integer leading plus")]
+#[test_case("Integer", "01"; "integer leading zero")]
+#[test_case("Timestamp", "oops"; "nonnumeric timestamp")]
+#[test_case("BigDecimal", "oops"; "nonnumeric big decimal")]
+#[test_case("Code", "01"; "intEnum leading zero matches variant")]
+fn rejects_malformed_public_ast_default_numbers(target: &str, spelling: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nintEnum Code {{ ONE = 1\n}}\n\
+         structure S {{ field: {target} = 1\n}}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected S");
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure S");
+    };
+    let default = members[0].default.as_mut().unwrap();
+    let span = default.span.clone();
+    default.kind = NodeKind::Number(spelling.into());
+
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none(), "accepted {spelling:?}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(error.primary.source, "invalid");
+    assert_eq!(error.primary.span, span);
+    assert!(error.related.is_none());
+    assert_eq!(assemble(&[("invalid", &doc)]).unwrap_err().span, span);
+}
+
+#[test_case("Integer", true; "integer malformed apply first")]
+#[test_case("Integer", false; "integer malformed apply last")]
+#[test_case("Code", true; "intEnum malformed apply first")]
+#[test_case("Code", false; "intEnum malformed apply last")]
+fn rejects_malformed_default_applied_before_or_after_equal_assignment(
+    target: &str,
+    apply_first: bool,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nintEnum Code {{ ONE = 1\n}}\n\
+         structure S {{ field: {target} = 1\n}}"
+    );
+    let definition = parse_document(&source).unwrap();
+    let application = "namespace a\napply S$field @default(1)";
+    let mut applied = parse_document(application).unwrap();
+    let StatementKind::Apply { traits, .. } = &mut applied.statements.last_mut().unwrap().kind
+    else {
+        panic!("expected apply");
+    };
+    traits[0].value.as_mut().unwrap().kind = NodeKind::Number("01".into());
+    let mut files = [("apply", &applied), ("definition", &definition)];
+    if !apply_first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected one malformed application: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(error.primary.source, "apply");
+    assert_eq!(&application[error.primary.span.clone()], "@default(1)");
+    assert!(error.related.is_none());
+}
+
+#[test_case(false; "malformed assignment with equal annotation")]
+#[test_case(true; "malformed annotation with mismatching assignment")]
+fn validates_both_default_applications_on_one_member(malformed_annotation: bool) {
+    let source = "$version: \"2.0\"\nnamespace a\n@default(0) integer Count\n\
+                  structure S { @default(1) field: Count = 1\n}";
+    let mut doc = parse_document(source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected S");
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure S");
+    };
+    let field = &mut members[0];
+    let expected = if malformed_annotation {
+        field.annotations.traits[0].value.as_mut().unwrap().kind = NodeKind::Number("01".into());
+        ["@default(1)", "1"]
+    } else {
+        field.default.as_mut().unwrap().kind = NodeKind::Number("01".into());
+        ["1", "@default(1)"]
+    };
+    let report = assemble_with_diagnostics(&[("definition", &doc)]);
+    assert!(report.model.is_none());
+    let [invalid, mismatch] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected a malformed application and mismatch: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(invalid.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(mismatch.kind, Kind::DefaultMismatch("a#S$field".into()));
+    assert_eq!(&source[invalid.primary.span.clone()], expected[0]);
+    assert_eq!(&source[mismatch.primary.span.clone()], expected[1]);
+}
+
+#[test_case("enum E { MISSING = Missing\n}", "\"a#Missing\"", false; "unresolved string assignment")]
+#[test_case("enum E { @enumValue(Missing) MISSING }", "false", true; "unresolved string annotation with wrong type")]
+#[test_case("intEnum E { MISSING = Missing\n}", "1", false; "unresolved integer assignment")]
+#[test_case("intEnum E { MISSING }\napply E$MISSING @enumValue(Missing)", "1.0", true; "unresolved integer apply with decimal default")]
+#[test_case("enum E { MISSING = Missing\n}\napply E$MISSING @enumValue(\"different\")", "\"a#Missing\"", true; "resolved replacement restores membership check")]
+fn checks_only_provable_enum_default_errors(definition: &str, default: &str, invalid: bool) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n{definition}\nstructure S {{ field: E = {default}\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("definition", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report.diagnostics.len(),
+        1 + usize::from(invalid),
+        "{:?}",
+        report.diagnostics
+    );
+    let unresolved = &report.diagnostics[0];
+    assert_eq!(
+        unresolved.kind,
+        Kind::UnknownTraitValueTarget("a#Missing".into())
+    );
+    assert_eq!(&source[unresolved.primary.span.clone()], "Missing");
+    if invalid {
+        let error = &report.diagnostics[1];
+        assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+        assert_eq!(&source[error.primary.span.clone()], default);
+    }
+}
+
+#[test_case(true; "enum applications first")]
+#[test_case(false; "enum applications last")]
+fn unresolved_enum_value_does_not_invalidate_root_or_inline_default(apply_first: bool) {
+    let definition = parse_document(
+        "$version: \"2.0\"\nnamespace a\n@default(\"a#Missing\") enum E { MISSING }\n\
+         operation Run { input := { field: E = \"a#Missing\"\n} }",
+    )
+    .unwrap();
+    let application = "namespace a\napply E$MISSING @enumValue(Missing)";
+    let applied = parse_document(application).unwrap();
+    let mut files = [("apply", &applied), ("definition", &definition)];
+    if !apply_first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected only the unresolved value: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownTraitValueTarget("a#Missing".into())
+    );
+    assert_eq!(error.primary.source, "apply");
+    assert_eq!(&application[error.primary.span.clone()], "Missing");
+}
+
+#[test_case("intEnum E { A }", "A", "signed 32-bit integer", "1", false; "missing intEnum value")]
+#[test_case("intEnum E { A }", "A", "signed 32-bit integer", "\"1\"", true; "missing intEnum value with wrong default type")]
+#[test_case("enum E { @enumValue(1) A }", "@enumValue(1)", "nonempty string", "\"a\"", false; "wrong string enum value type")]
+#[test_case("enum E { A = \"\"\n}", "\"\"", "nonempty string", "\"a\"", false; "empty enum wire value")]
+#[test_case("enum E { A }\napply E$A @enumValue(1)", "@enumValue(1)", "nonempty string", "false", true; "invalid applied enum value with wrong default type")]
+#[test_case("intEnum E { A = false\n}\napply E$A @enumValue(1)", "false", "signed 32-bit integer", "2", true; "replacement restores membership")]
+fn checks_enum_defaults_after_effective_value_error(
+    definition: &str,
+    span: &str,
+    expected: &'static str,
+    default: &str,
+    invalid: bool,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@default({default})\n{definition}\n\
+         operation Run {{ input := {{ field: E = {default}\n}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("definition", &doc)]);
+    assert!(report.model.is_none());
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    let mut expected = vec![(Kind::InvalidEnumValue("a#E$A".into(), expected), span)];
+    if invalid {
+        expected.extend([
+            (
+                Kind::InvalidDefaultValue("a#E".into()),
+                source.lines().nth(2).unwrap(),
+            ),
+            (
+                Kind::InvalidDefaultValue("a#RunInput$field".into()),
+                default,
+            ),
+        ]);
+    }
+    assert_eq!(findings, expected);
+}
+
+#[test]
+fn checks_enum_membership_after_duplicate_wire_value() {
+    let doc = parse_document(
+        "$version: \"2.0\"\nnamespace a\nintEnum E { A = 1\n B = 1\n}\n\
+         structure S { field: E = 2\n}",
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("definition", &doc)]);
+    assert!(report.model.is_none());
+    let kinds: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| error.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::DuplicateEnumValue("a#E$B".into()),
+            Kind::InvalidDefaultValue("a#S$field".into()),
+        ]
+    );
+}
+
+#[test_case("A B = Missing\n", "\"missing\"", Kind::InvalidDefaultValue("a#RunInput$field".into()), "\"missing\""; "rejected duplicate cannot hide an invalid default")]
+#[test_case("A = Missing\nB = \"replacement\"\n", "\"replacement\"", Kind::UnknownTraitValueTarget("a#Missing".into()), "Missing"; "rejected duplicate cannot complete an enum")]
+fn inline_default_uses_only_first_enum_member(
+    members: &str,
+    default: &str,
+    expected: Kind,
+    token: &str,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nenum E {{ {members}}}\n\
+         operation Run {{ input := {{ field: E = {default}\n}} }}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected enum shape");
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum members");
+    };
+    members[1].name.value = "A".into();
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none());
+    let collision = (
+        Kind::MemberCaseConflict("a#E$A".into(), "a#E$A".into()),
+        "B",
+    );
+    let finding = (expected, token);
+    let expected = if matches!(finding.0, Kind::UnknownTraitValueTarget(_)) {
+        [finding, collision]
+    } else {
+        [collision, finding]
+    };
+    let actual: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]
@@ -158,6 +658,8 @@ fn equivalent_to_annotation(target: &str, value: &str) {
 #[test_case("structure S { field: Double = \"1\"\n}"; "quoted number")]
 #[test_case("structure S { field: Timestamp = \"bad\"\n}"; "timestamp")]
 #[test_case("structure S { field: Timestamp = \"2020-01-01T00:00:00+01:00\"\n}"; "timestamp offset")]
+#[test_case("@default(\"2000-01-01T12:00:00.1234567891Z\") timestamp T"; "overprecision on root timestamp")]
+#[test_case("timestamp T\noperation Run { output := { value: T } }\napply RunOutput$value @default(\"2000-01-01T12:00:00.1234567891Z\")"; "overprecision on applied timestamp response")]
 #[test_case("structure S { field: Document = [1]\n}"; "nonempty document")]
 #[test_case("@default(null) string A"; "null root")]
 #[test_case("@default([1]) list L { member: Integer }"; "nonempty list")]

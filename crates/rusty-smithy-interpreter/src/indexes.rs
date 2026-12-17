@@ -1,11 +1,11 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model,
     ResolvedShape, SourceRange, Traits, aggregate::MemberCaseConflicts,
-    metadata::parse_exact_decimal_i32, traits::Locations,
+    metadata::parse_exact_decimal_i32,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -72,7 +72,7 @@ impl Model {
     pub fn validate_indexes(&self) -> Result<(), Kind> {
         self.visit_index_errors(
             &MemberCaseConflicts::new(),
-            &BTreeSet::new(),
+            &HashSet::new(),
             &mut |_, kind| Err(kind),
         )
     }
@@ -80,18 +80,16 @@ impl Model {
     pub(super) fn check_indexes<E>(
         &self,
         declarations: &Declarations<'_>,
-        locations: &Locations,
+        locations: &IndexLocations,
         case_conflicts: &MemberCaseConflicts<'_>,
-        incomplete_mixins: &BTreeSet<&str>,
+        incomplete_mixins: &HashSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_index_errors(case_conflicts, incomplete_mixins, &mut |id, kind| {
             let locations = match kind {
-                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => {
-                    locations.indexes.get(INDEXED)
-                }
+                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => locations.get(INDEXED),
                 Kind::MissingIndex(_) => None,
-                _ => locations.indexes.get(IDX),
+                _ => locations.get(IDX),
             };
             let primary = locations
                 .and_then(|ranges| ranges.get(id))
@@ -102,6 +100,7 @@ impl Model {
                     let (source, text) = declaration
                         .member_locations
                         .get(name)
+                        .or_else(|| declaration.inherited.get(name))
                         .copied()
                         .unwrap_or((declaration.source, &declaration.shape.name));
                     SourceRange::new(source, &text.span)
@@ -117,7 +116,7 @@ impl Model {
     fn visit_index_errors<E>(
         &self,
         case_conflicts: &MemberCaseConflicts<'_>,
-        incomplete_mixins: &BTreeSet<&str>,
+        incomplete_mixins: &HashSet<String>,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();

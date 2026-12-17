@@ -109,7 +109,10 @@ impl Model {
             } else if let ResolvedShape::Operation(op) = shape {
                 pending.extend(op.relationships().filter_map(|(role, target)| {
                     ((target != UNIT || role == "errors")
-                        && (!check_targets || self.check_operation_target(role, target).is_ok()))
+                        && (!check_targets
+                            || self
+                                .check_operation_target(crate::mixins::namespace(id), role, target)
+                                .is_ok()))
                     .then_some(target)
                 }));
             } else if !matches!(shape, ResolvedShape::Enum(..)) {

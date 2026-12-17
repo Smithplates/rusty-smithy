@@ -39,15 +39,19 @@ fn indexed(source: &str, digits: &str) -> Document {
         panic!("expected shape")
     };
     let kind = match &mut shape.kind {
-        ShapeKind::Operation(properties) => match &mut properties[0].kind {
+        ShapeKind::Operation { properties, .. } => match &mut properties[0].kind {
             Property::Input(OperationIo::Inline(shape))
             | Property::Output(OperationIo::Inline(shape)) => &mut shape.kind,
             _ => panic!("expected inline structure"),
         },
         kind => kind,
     };
-    let ShapeKind::Structure { members, .. } = kind else {
-        panic!("expected structure")
+    let (ShapeKind::Structure { members, .. }
+    | ShapeKind::List { members, .. }
+    | ShapeKind::Map { members, .. }
+    | ShapeKind::Union { members, .. }) = kind
+    else {
+        panic!("expected aggregate")
     };
     members[0].index = Some(SpannedText {
         value: digits.into(),
@@ -1184,6 +1188,38 @@ fn missing_index_points_at_effective_member(mixins: &str, local: &str, expected_
     assert_eq!(error.primary.span, start..start + "name".len());
 }
 
+#[test_case("", true; "rejected local index does not cover the inherited member")]
+#[test_case("apply Request$x @idx(1)", false; "apply indexes the recovered inherited member")]
+fn rejects_index_on_failed_mixin_override(apply: &str, missing_index: bool) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
+         @indexed service Api {{ operations: [Read] }}\n\
+         operation Read {{ input: Request }}\n\
+         @mixin structure Fields {{ x: String }}\n\
+         structure Request with [Fields] {{ @idx(0) x: Missing }}\n{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let (first, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(
+        first.kind,
+        DiagnosticKind::UnknownTarget("example#Missing".into())
+    );
+    assert_eq!(&source[first.primary.span.clone()], "Missing");
+    if missing_index {
+        let [diagnostic] = rest else {
+            panic!("{rest:?}");
+        };
+        assert_eq!(
+            diagnostic.kind,
+            DiagnosticKind::MissingIndex("example#Request$x".into())
+        );
+    } else {
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+}
+
 #[test]
 fn locates_all_missing_indexes_in_wide_inline_input() {
     let count = 2048;
@@ -1298,28 +1334,78 @@ fn json_checks_indexes_after_mixin_and_apply_expansion(
     }
 }
 
-#[test]
-fn reports_unknown_trait_before_index_overflow() {
+#[test_case("structure Record", "name: Missing", ""; "structure")]
+#[test_case("list L", "member: Missing", ""; "list")]
+#[test_case("map M", "key: Missing value: String", ""; "map")]
+#[test_case("union U", "name: Missing", ""; "union")]
+#[test_case("operation O { input :=", "name: Missing", " }"; "inline input")]
+fn reports_unknown_trait_before_index_overflow(shape: &str, members: &str, suffix: &str) {
+    assert_trait_error_before_index_overflow_and_unknown_target(
+        shape,
+        members,
+        suffix,
+        "@missing",
+        "missing",
+        &DiagnosticKind::UnknownTrait("example#missing".into()),
+    );
+}
+
+#[test_case(
+    "@documentation(\"first\") @documentation(\"second\")",
+    "@documentation(\"second\")",
+    &DiagnosticKind::TraitConflict {
+        target: "example#Record$name".into(),
+        trait_id: "smithy.api#documentation".into(),
+    };
+    "deferred trait conflict"
+)]
+fn reports_trait_conflict_before_index_overflow(
+    annotations: &str,
+    trait_error_span: &str,
+    trait_error: &DiagnosticKind,
+) {
+    assert_trait_error_before_index_overflow_and_unknown_target(
+        "structure Record",
+        "name: Missing",
+        "",
+        annotations,
+        trait_error_span,
+        trait_error,
+    );
+}
+
+fn assert_trait_error_before_index_overflow_and_unknown_target(
+    shape: &str,
+    members: &str,
+    suffix: &str,
+    annotations: &str,
+    trait_error_span: &str,
+    trait_error: &DiagnosticKind,
+) {
     let digits = "2147483648";
-    let source = SHORT.replace("@required\n    1.", &format!("@missing {digits}."));
+    let source = format!(
+        "$version: \"2.1\"\nnamespace example\n{shape} {{ {annotations} {digits}. {members} }}{suffix}"
+    );
     let doc = indexed(&source, digits);
     let files = [("doc", &doc)];
 
     let error = assemble(&files).unwrap_err();
-    assert_eq!(error.message, "unknown trait example#missing");
-    assert_eq!(&source[error.span], "missing");
+    assert_eq!(error.message, trait_error.to_string());
+    assert_eq!(&source[error.span], trait_error_span);
 
     let report = assemble_with_diagnostics(&files);
-    let [unknown, overflow] = report.diagnostics.as_slice() else {
-        panic!("expected unknown trait and overflow")
+    let [annotation, overflow, target] = report.diagnostics.as_slice() else {
+        panic!("expected trait error, overflow and unknown target")
     };
-    assert_eq!(
-        unknown.kind,
-        DiagnosticKind::UnknownTrait("example#missing".into())
-    );
-    assert_eq!(&source[unknown.primary.span.clone()], "missing");
+    assert_eq!(&annotation.kind, trait_error);
+    assert_eq!(&source[annotation.primary.span.clone()], trait_error_span);
     assert_eq!(overflow.kind, DiagnosticKind::InvalidMemberIndex);
     assert_eq!(&source[overflow.primary.span.clone()], digits);
+    assert_eq!(
+        target.kind,
+        DiagnosticKind::UnknownTarget("example#Missing".into())
+    );
+    assert_eq!(&source[target.primary.span.clone()], "Missing");
 }
 
 #[test]
