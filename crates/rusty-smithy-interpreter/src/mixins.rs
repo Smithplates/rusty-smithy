@@ -604,7 +604,7 @@ impl Composition<'_, '_> {
             .map(|_| MixinRejections::new(model.shapes[id].members()));
 
         let Ok(inheritance) = model.inherit(
-            id,
+            (id, declarations[id].is_first(file, shape)),
             edges,
             exclusions,
             (
@@ -1245,7 +1245,7 @@ impl Model {
                 operation.validate_unique_errors(id)?;
             }
             let inheritance = self.inherit(
-                id,
+                (id, false),
                 edges,
                 &exclusions,
                 (|_, _| false, |_| None),
@@ -1359,27 +1359,6 @@ impl Model {
         Ok(())
     }
 
-    fn parent_definition<'m>(
-        &'m self,
-        parent: &str,
-        local: Option<&'m ResolvedShape>,
-    ) -> Option<&'m ResolvedShape> {
-        let Some(local) = local else {
-            return self.shapes.get(parent);
-        };
-        // Replay sees only the first effective parent. Use its error order
-        // without masking file-local differences needed for diagnostics.
-        if let ResolvedShape::Operation(_) = local
-            && let Some(first) = self.shapes.get(parent)
-        {
-            let empty = Rejections::default();
-            if first.is_equivalent(local, (&empty, &empty)) {
-                return Some(first);
-            }
-        }
-        Some(local)
-    }
-
     fn parent_shape<'m>(
         &self,
         id: &str,
@@ -1420,7 +1399,7 @@ impl Model {
 
     fn inherit<'a, 'm, E>(
         &mut self,
-        id: &str,
+        (id, prefer_first): (&str, bool),
         parents: &[Parent<'a>],
         exclusions: &Exclusions,
         (is_directly_private, local_parent): (
@@ -1450,7 +1429,7 @@ impl Model {
         let mut private_elisions = HashSet::new();
         for (position, edge) in parents.iter().enumerate().filter(|(_, edge)| !edge.cyclic) {
             let parent = edge.id;
-            let base = self.parent_definition(parent, local_parent(parent));
+            let base = self.parent_definition(parent, local_parent(parent), prefer_first);
             let base =
                 match self.parent_shape(id, local, (parent, base), exclusions, &mut inheritance) {
                     Ok(Some(base)) => base,
@@ -1574,6 +1553,30 @@ impl Model {
                 }
             }
         }
+    }
+
+    fn parent_definition<'m>(
+        &'m self,
+        parent: &str,
+        local: Option<&'m ResolvedShape>,
+        prefer_first: bool,
+    ) -> Option<&'m ResolvedShape> {
+        let first = self.shapes.get(parent);
+        let Some(local) = local else {
+            return first;
+        };
+        // Replay sees the first effective parent. Preserve its order without
+        // replacing different local definitions or reordering candidate checks.
+        if prefer_first
+            && (!local.members().is_empty() || matches!(local, ResolvedShape::Operation(_)))
+            && let Some(first) = first
+        {
+            let empty = Rejections::default();
+            if first.is_equivalent(local, (&empty, &empty)) {
+                return Some(first);
+            }
+        }
+        Some(local)
     }
 
     pub(super) fn inherit_member_traits(

@@ -1,19 +1,94 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
-use rusty_smithy_ast::EnumKind;
+use rusty_smithy_ast::{EnumKind, Shape, ShapeKind, Target};
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
     ValidationSources,
     aggregate::{Aggregate, Origin},
+    metadata,
 };
 
 /// Absolute trait ID used by both enum kinds.
 pub const ENUM_VALUE: &str = "smithy.api#enumValue";
 /// Implicit target of enum members.
 pub const UNIT: &str = "smithy.api#Unit";
+
+#[derive(Default)]
+pub(super) struct LocalWires {
+    // An application with no co-located declaration can supplement any occurrence.
+    applications: HashMap<Option<usize>, HashMap<String, Option<MetadataValue>>>,
+}
+
+impl LocalWires {
+    pub(super) fn record(&mut self, file: Option<usize>, id: &str, value: Option<&MetadataValue>) {
+        let _ = self
+            .applications
+            .entry(file)
+            .or_default()
+            .entry(id.to_owned())
+            .and_modify(|previous| {
+                if !previous
+                    .as_ref()
+                    .zip(value)
+                    .is_some_and(|(a, b)| metadata::are_equal(a, b))
+                {
+                    *previous = None;
+                }
+            })
+            .or_insert_with(|| value.cloned());
+    }
+
+    pub(super) fn check_occurrence(
+        &self,
+        root: &str,
+        file: usize,
+        shape: &Shape,
+    ) -> Option<EnumValues<()>> {
+        let ShapeKind::Enum { kind, members, .. } = &shape.kind else {
+            return None;
+        };
+        let mut values = EnumValues::new(*kind);
+        // Declared wires are independent of competing declarations. A mixin
+        // may contribute additional wires, so do not reject missing membership
+        // when the local declarations alone cannot settle it.
+        values.incomplete = !shape.mixins.is_empty();
+        let mut names = HashSet::new();
+        for member in members {
+            if !names.insert(&member.name.value) {
+                continue;
+            }
+            if !matches!(member.target, Target::EnumValue(_)) {
+                values.incomplete = true;
+                continue;
+            }
+            let id = format!("{root}${}", member.name.value);
+            let local = self
+                .applications
+                .get(&Some(file))
+                .and_then(|wires| wires.get(&id));
+            let shared = self
+                .applications
+                .get(&None)
+                .and_then(|wires| wires.get(&id));
+            let inferred;
+            let value = match (local, shared) {
+                (Some(Some(a)), Some(Some(b))) if metadata::are_equal(a, b) => Some(a),
+                (Some(_), Some(_)) => None,
+                (Some(value), None) | (None, Some(value)) => value.as_ref(),
+                (None, None) => {
+                    inferred = (*kind == EnumKind::String)
+                        .then(|| MetadataValue::String(member.name.value.clone()));
+                    inferred.as_ref()
+                }
+            };
+            drop(values.check(&id, value, ()));
+        }
+        Some(values)
+    }
+}
 
 fn integer_value(id: &str, value: Option<&MetadataValue>) -> Result<i32, DiagnosticKind> {
     let invalid = || DiagnosticKind::InvalidEnumValue(id.into(), "signed 32-bit integer");
