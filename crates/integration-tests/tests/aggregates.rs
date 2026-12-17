@@ -227,7 +227,26 @@ fn checks_default_target_visibility_before_type(namespace: &str, expected: &Diag
         (DiagnosticKind::InvalidRecursion("a#Loop".into()), "Loop"),
     ]; "independent cycle still reported"
 )]
-fn avoids_cascading_trait_target_diagnostics(body: &str, expected: &[(DiagnosticKind, &str)]) {
+#[test_case(
+    "operation O { input := { @required back: A } }\nstructure A { @required field: OInput }\nunion Loop { next: Loop }",
+    &[
+        (DiagnosticKind::InvalidMemberTarget("a#OInput".into()), "OInput"),
+        (DiagnosticKind::InvalidRecursion("a#Loop".into()), "Loop"),
+    ]; "inline input edge excluded and independent cycle retained"
+)]
+#[test_case(
+    "operation O { input := {} }\nmap M { key: OInput, value: String }",
+    &[(DiagnosticKind::InvalidMemberTarget("a#OInput".into()), "OInput")]; "inline input map key"
+)]
+#[test_case(
+    "operation O {}\nmap M { key: O, value: String }",
+    &[(DiagnosticKind::InvalidMemberTarget("a#O".into()), "O")]; "operation map key"
+)]
+#[test_case(
+    "operation O { output: Result }\nstructure Result {}\napply Result @output\nstructure S { @default(null) field: Result }",
+    &[(DiagnosticKind::InvalidMemberTarget("a#Result".into()), "Result")]; "applied output structure member default"
+)]
+fn avoids_cascading_member_target_diagnostics(body: &str, expected: &[(DiagnosticKind, &str)]) {
     let source = format!("namespace a\n{body}");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("a", &doc)]);

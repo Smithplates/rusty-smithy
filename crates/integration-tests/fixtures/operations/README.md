@@ -42,6 +42,8 @@ separate lines, then the indicated body:
 | `operation Read { input := { bad: MissingMember } output: MissingOutput }` | Both targets unresolved | Both unresolved in source order; strict assembly returns `MissingMember` |
 | `operation O { input := @Missing @input("bad") {} }` | Unresolved trait, invalid annotation value, and conflict at the synthetic marker's unknown location | Unresolved trait first; conflict at the explicit annotation, related to `input` |
 | `operation O { input := {} }` and `apply OInput @input("bad")` in separate files | Conflict at the explicit `apply` annotation in both file orders | Same primary location, with the generated `input` keyword as the related span; likewise for `output` |
+| `operation O { input := { @required back: A } }` then `structure A { @required field: OInput }` | `OperationInputOutputMisuse` and two `ShapeRecursion` errors | `InvalidMemberTarget` at `OInput`; rejected member edges do not contribute to recursion |
+| `operation O { input := {} }` then `map M { key: OInput, value: String }` | `Target`: map key must target a string | `InvalidMemberTarget` at `OInput`; aggregate validation skips the rejected target |
 
 Rust checks dedicated I/O reuse and direction, but does not emit Java's
 advisory operation naming warnings.
