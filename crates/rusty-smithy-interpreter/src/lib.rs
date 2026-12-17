@@ -330,7 +330,7 @@ type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
 struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
-    inherited: BTreeMap<&'a str, (&'a str, &'a SpannedText)>,
+    member_locations: BTreeMap<&'a str, (&'a str, &'a SpannedText)>,
 }
 
 struct ImportBinding<'a> {
@@ -373,7 +373,12 @@ fn index_declarations<'a, E>(
                     let _ = entry.insert(Declaration {
                         source,
                         shape,
-                        inherited: BTreeMap::new(),
+                        member_locations: shape
+                            .kind
+                            .members()
+                            .iter()
+                            .map(|member| (member.name.value.as_str(), (source, &member.name)))
+                            .collect(),
                     });
                     continue;
                 }
