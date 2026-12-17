@@ -575,6 +575,12 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) :in(:is(${a} [trait|error=client], $x(*))) [var|x]", false; "other vertex cannot stop membership")]
 #[test_case("operation $a(-[error]->) :test(:in(:is([var|a|trait|error=client], $x(*)))) :not([var|x] [var|a|trait|error=client])", false; "nested membership stops before client store")]
 #[test_case("operation $a(-[error]->) :in(:is([var|a|trait|error=client], ${a}))", true; "server needs a witness at the original vertex")]
+#[test_case("operation $a(-[error]->) :not($x(*) [var|a|trait|error=client] $x(integer) integer) [var|x]", true; "failed negation clears newly created binding for client")]
+#[test_case("operation $a(-[error]->) :not($x(*) [var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=client])", false; "new binding loses client witness")]
+#[test_case("operation $a(-[error]->) :not($x(*) [var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=server])", true; "new binding retains server witness")]
+#[test_case("operation $a(-[error]->) :not($x(integer) [var|a|trait|error=server] $x(*) integer) [var|x ?= false]", true; "failed negation fills newly created empty binding for server")]
+#[test_case("operation $a(-[error]->) :not($x(*) [var|a|trait|error=other] $x(integer) integer) [var|x]", false; "impossible overwrite keeps new binding")]
+#[test_case("operation $a(-[error]->) :not($x(*) $y(*) [var|a|trait|error=client] $x(integer) integer) [var|y]", false; "conditional clear preserves sibling binding")]
 fn conditional_endpoint(selector: &str, rejected: bool) {
     check_incomplete_relationship(selector, MISSING_ERROR, None, rejected);
 }
@@ -854,7 +860,8 @@ fn projected_missing_error_count(assertion: &str, rejected: bool) {
 #[test_case(":is([trait|error=client], [trait|error=server] < operation) :is([trait|error=server] < operation, operation) $seen(*)", true; "streamed suffix cannot switch error values")]
 #[test_case(":test([trait|error=client] < operation, [trait|error=server] -[trait]->) $seen(*)", false; "streamed existence permits different witnesses")]
 #[test_case(":not(:not(< operation)) $seen(*)", false; "streamed double negation finds operation")]
-#[test_case(":is(*, [trait|error=client], [trait|error=server] < operation) :is(< operation, operation) $seen(:not([var|seen]))", false; "guaranteed traversal is not emitted twice by recovery")]
+#[test_case(":is(*, [trait|error=client], [trait|error=server] < operation) :is(< operation, operation) $seen(:not([var|seen]))", true; "each resolution toggles newly created binding twice")]
+#[test_case(":is(*, [trait|error=other] < operation) :is(< operation, operation) $seen(:not([var|seen]))", false; "impossible traversal cannot repeat guaranteed write")]
 #[test_case(":is([trait|error=client], [var|e|trait|error=server]) $seen(*)", false; "local alternatives share a captured alias")]
 #[test_case(":test([trait|error=client], [var|e|trait|error=server]) $seen(*)", false; "test alternatives share a captured alias")]
 #[test_case(":not([trait|error=client]) $seen(*)", true; "streaming negation needs a definite miss")]
@@ -864,7 +871,8 @@ fn projected_missing_error_count(assertion: &str, rejected: bool) {
 #[test_case(":is(:is(*, *), integer) $seen(:not([var|seen]))", true; "nested local emissions both run downstream writes")]
 #[test_case(":is(:is([trait|error=client], integer), [trait|error=server]) $seen(*)", false; "nested arms complete local coverage")]
 #[test_case(":test([trait|error=client], [trait|error=server], $seen(*))", true; "complete test coverage stops before later writes")]
-#[test_case(":not(:is([trait|error=client], < operation $seen(*) integer))", false; "uncertain negation still runs traversal writes")]
+#[test_case(":not(:is([trait|error=client], < operation $seen(*) integer))", true; "client short circuits before traversal write")]
+#[test_case(":not(:is([trait|error=other], < operation $seen(*) integer))", false; "both resolutions reach traversal write after impossible arm")]
 fn streamed_error_effects(steps: &str, rejected: bool) {
     check_incomplete_relationship(
         &format!("operation $e(-[error]->) :not(${{e}} {steps} integer) [var|seen]"),
@@ -1991,11 +1999,11 @@ fn terminal_neighbor(count: usize, selector: &str) {
 }
 
 fn nested_selector(depth: usize, prefix: &str, step: &str) -> String {
-    format!(
-        "{}{step}{}",
-        format!(":recursive({prefix}").repeat(depth),
-        ")".repeat(depth)
-    )
+    nested_steps(depth, &format!(":recursive({prefix}"), step)
+}
+
+fn nested_steps(depth: usize, prefix: &str, step: &str) -> String {
+    format!("{}{step}{}", prefix.repeat(depth), ")".repeat(depth))
 }
 
 #[test_case(16, ""; "depth sixteen")]
@@ -2082,30 +2090,37 @@ fn overlapping_closures_across_many_starts(selector: &str) {
     check_marked_selector(selector, &body, None);
 }
 
-#[test]
-fn nested_predicates_share_failed_reads() {
-    let nested = format!("{}integer{}", ":test(${x} ".repeat(40), ")".repeat(40));
-    check_marked_selector(
-        &format!("structure $x(> member) {nested}"),
-        "@mark structure A { a: String, b: String }",
-        Some("example#A"),
+#[test_case(40, false; "resolved depth 40")]
+#[test_case(14, true; "missing depth 14")]
+#[test_case(18, true; "missing depth 18")]
+#[test_case(40, true; "missing depth 40")]
+fn nested_predicates_share_failed_reads(depth: usize, missing: bool) {
+    let nested = nested_steps(depth, ":test(${x} ", "integer");
+    check_nested_reads(&nested, missing, true);
+}
+
+#[test_case(14, false; "depth fourteen")]
+#[test_case(20, false; "depth twenty")]
+#[test_case(32, false; "depth thirty two")]
+#[test_case(32, true; "missing error preserves last write")]
+fn nested_failed_predicates_restore_last_member(depth: usize, missing: bool) {
+    let nested = nested_steps(depth, ":test(${x} $s(*) ", "integer");
+    check_nested_reads(
+        &format!(":not({nested}) [var|s|id|member=b]"),
+        missing,
+        false,
     );
 }
 
-#[test_case(14; "depth fourteen")]
-#[test_case(20; "depth twenty")]
-#[test_case(32; "depth thirty two")]
-fn nested_failed_predicates_restore_last_member(depth: usize) {
-    let nested = format!(
-        "{}integer{}",
-        ":test(${x} $s(*) ".repeat(depth),
-        ")".repeat(depth)
-    );
-    check_marked_selector(
-        &format!("structure $x(> member) :not({nested}) [var|s|id|member=b]"),
-        "@mark structure A { a: String, b: String }",
-        None,
-    );
+fn check_nested_reads(tail: &str, missing: bool, rejected: bool) {
+    let selector = format!("structure $x(> member) {tail}");
+    let body = "@mark structure S { a: String, b: String }";
+    if missing {
+        let body = format!("{body}\noperation Other {{ errors: [Missing] }}");
+        check_incomplete_relationship(&selector, &body, None, rejected);
+    } else {
+        check_marked_selector(&selector, body, rejected.then_some("example#S"));
+    }
 }
 
 #[test_case(64; "sixty four members")]

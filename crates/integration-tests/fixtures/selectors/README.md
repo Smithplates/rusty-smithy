@@ -445,6 +445,11 @@ after `operation $a(-[error]->)`:
 With the same prefix, Java `4a9450b` rejects
 `$x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) [var|x]`
 only for client. The nested predicate clears `x` before failing.
+Moving the first store inside the negation has the same outcome:
+`:not($x(*) [var|a|trait|error=client] $x(integer) integer) [var|x]`.
+The failed predicate creates `x` for both resolutions, then clears it
+only for client.
+
 `:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
 server. A different output vertex cannot stop the membership check.
 
