@@ -527,7 +527,7 @@ fn check_effective_shapes<E>(
     origins: &traits::Origins,
     declarations: &Declarations<'_>,
     entities: &BTreeMap<String, entity::Locations>,
-    entity_graphs: Vec<reconcile::Candidate<'_>>,
+    entity_graphs: Vec<Vec<reconcile::Candidate<'_>>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<selector::Rejected, E> {
     model.check_enums(ordered, origins, emit)?;

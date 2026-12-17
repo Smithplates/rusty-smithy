@@ -30,7 +30,7 @@ impl Model {
         &self,
         declarations: &Declarations<'_>,
         origins: &Origins,
-        alternatives: &[crate::reconcile::Candidate<'_>],
+        alternatives: &[Vec<crate::reconcile::Candidate<'_>>],
         rejected: &mut crate::selector::Rejected,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
@@ -87,27 +87,25 @@ impl Model {
 
     fn visit_index_errors<E>(
         &self,
-        alternatives: &[crate::reconcile::Candidate<'_>],
+        alternatives: &[Vec<crate::reconcile::Candidate<'_>>],
         include_unindexed_target: impl Fn(&str) -> bool,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeSet::new();
         // Include every reachable binding, but validate each member only once.
-        let mut entities = BTreeMap::<_, Vec<_>>::new();
-        for candidate in alternatives {
-            if let Some(entity) = candidate.definition.entity() {
-                entities
-                    .entry(candidate.id.as_str())
-                    .or_default()
-                    .push(entity);
-            }
+        let mut definitions = BTreeMap::<_, Vec<_>>::new();
+        for candidate in alternatives.iter().flatten() {
+            definitions
+                .entry(candidate.id.as_str())
+                .or_default()
+                .push(&candidate.definition);
         }
         for (id, traits) in &self.traits {
             if let Some(value) = traits.get(INDEXED) {
                 if !is_valid_indexed_value(value) {
                     emit(id, Kind::InvalidIndexedValue(id.clone()))?;
                 } else if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
-                    candidates.extend(self.service_closure(id, &entities));
+                    candidates.extend(self.service_closure(id, &definitions));
                 } else {
                     emit(id, Kind::IndexedTarget(id.clone()))?;
                 }
