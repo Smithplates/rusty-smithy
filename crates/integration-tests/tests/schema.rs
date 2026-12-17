@@ -540,7 +540,11 @@ fn disputed_constraints_preserve_independent_type_checks(
 #[test_case(true, "@trait @range(min:Missing,max:128) byte t\n@t(1) string S", "apply t @range(min:2)", "128 does not fit byte"; "partial range last")]
 #[test_case(false, "@mixin structure M { @length(min:Missing,max:-1) v: String }\n@trait structure t with [M] {}\n@t(v:\"x\") string S", "apply M$v @length(min:2)", "max must be nonnegative"; "partial inherited length first")]
 #[test_case(true, "@mixin structure M { @length(min:Missing,max:-1) v: String }\n@trait structure t with [M] {}\n@t(v:\"x\") string S", "apply M$v @length(min:2)", "max must be nonnegative"; "partial inherited length last")]
-fn disputed_partial_bounds(apply_first: bool, definition: &str, application: &str, expected: &str) {
+#[test_case(false, "@trait structure t { a: String b: Integer }\n@t(a:Missing,b:false) string S", r#"apply S @t(a:"ok",b:1)"#, "$.b: expected integer"; "partial user trait first")]
+#[test_case(true, "@trait structure t { a: String b: Integer }\n@t(a:Missing,b:false) string S", r#"apply S @t(a:"ok",b:1)"#, "$.b: expected integer"; "partial user trait last")]
+#[test_case(false, "@trait(conflicts:[Missing,42]) structure t {}", r#"apply t @trait(conflicts:["example.schema#x","example.schema#y"])"#, "$.conflicts[1]: expected string"; "partial relationship first")]
+#[test_case(true, "@trait(conflicts:[Missing,42]) structure t {}", r#"apply t @trait(conflicts:["example.schema#x","example.schema#y"])"#, "$.conflicts[1]: expected string"; "partial relationship last")]
+fn disputed_partial_values(apply_first: bool, definition: &str, application: &str, expected: &str) {
     let report = assemble_schema_pair(apply_first, definition, application);
     let [first, second, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
@@ -623,8 +627,6 @@ fn disputed_schema_inputs(
 #[test_case(true, "@mixin structure M { @required a: String }\n@trait structure t with [M] {}", "apply M$a @required(Missing)", "{}", None; "partial required first")]
 #[test_case(false, "@mixin structure M { @required a: String }\n@trait structure t with [M] { @required a: String }", "apply M$a @required(Missing)", "{}", Some("missing required member a"); "local marker overrides partial last")]
 #[test_case(true, "@mixin structure M { @required a: String }\n@trait structure t with [M] { @required a: String }", "apply M$a @required(Missing)", "{}", Some("missing required member a"); "local marker overrides partial first")]
-#[test_case(false, "@mixin @range(min:2) integer M\n@trait integer t with [M]", "apply M @mixin(localTraits:[Missing])", "1", None; "partial exclusions last")]
-#[test_case(true, "@mixin @range(min:2) integer M\n@trait integer t with [M]", "apply M @mixin(localTraits:[Missing])", "1", None; "partial exclusions first")]
 #[test_case(false, "@trait @range(min:2) byte t", "apply t @range(min:Missing)", "1", None; "unknown minimum last")]
 #[test_case(true, "@trait @range(min:2) byte t", "apply t @range(min:Missing)", "1", None; "unknown minimum first")]
 fn partial_schema_markers(
@@ -653,6 +655,102 @@ fn partial_schema_markers(
             "{report:?}"
         );
     }
+}
+
+#[test_case(false; "partial exclusions last")]
+#[test_case(true; "partial exclusions first")]
+fn conflicting_partial_exclusions_defer_range(apply_first: bool) {
+    let report = assemble_schema_pair(
+        apply_first,
+        "@mixin @range(min:2) integer M\n@trait integer t with [M]\n@t(1) string S",
+        "apply M @mixin(localTraits:[Missing])",
+    );
+    let [first, second] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    let (missing, conflict) = if apply_first {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(matches!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    assert!(matches!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict { .. }
+    ));
+}
+
+#[test_case("5", "1"; "decreasing maximum")]
+#[test_case("1", "5"; "increasing maximum")]
+fn partial_ranges_conflict(first: &str, second: &str) {
+    let report = assemble_schema_pair(
+        false,
+        &format!("@trait @range(min:Missing,max:{first}) integer t"),
+        &format!("apply t @range(min:Missing,max:{second})"),
+    );
+    let [a, conflict, b] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(a.kind, DiagnosticKind::UnknownTraitValueTarget(_)));
+    assert!(matches!(b.kind, DiagnosticKind::UnknownTraitValueTarget(_)));
+    assert!(matches!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict { .. }
+    ));
+    assert_eq!(conflict.related.as_ref().unwrap().source, "schema");
+}
+
+#[test_case(""; "lazy marker")]
+#[test_case("@mixin"; "early marker")]
+fn partial_relationship_checks_resolved_elements(extra: &str) {
+    let report = assemble_schema_pair(
+        false,
+        &format!("{extra} @trait(conflicts:[Missing,42]) structure t {{}}"),
+        "",
+    );
+    let [missing, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget(_)
+    ));
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { reason, .. }
+        if reason.contains("$.conflicts[1]: expected string")),
+        "{report:?}"
+    );
+}
+
+#[test_case("1e0", false; "numeric equality")]
+#[test_case("1", true; "integer and decimal differ")]
+#[test_case("2", true; "later settled sibling differs")]
+#[test_case("1,2", true; "nested array length differs")]
+fn nested_partial_evidence(last: &str, conflict: bool) {
+    let report = assemble_schema_pair(
+        false,
+        "@trait document t\n@t(v:[{a:Missing,b:Missing}]) string S",
+        &format!("apply S @t(v:[{{a:Missing,b:[1.0]}}])\napply S @t(v:[{{a:Missing,b:[{last}]}}])"),
+    );
+    let mut findings = report
+        .diagnostics
+        .iter()
+        .filter(|d| !matches!(d.kind, DiagnosticKind::UnknownTraitValueTarget(_)));
+    assert_eq!(
+        findings.next().map(|d| {
+            assert!(
+                matches!(d.kind, DiagnosticKind::TraitConflict { .. }),
+                "{report:?}"
+            );
+            d.related.as_ref().unwrap().source.as_str()
+        }),
+        conflict.then_some("apply"),
+        "{report:?}"
+    );
+    assert!(findings.next().is_none());
 }
 
 fn assemble_schema_pair(apply_first: bool, definition: &str, application: &str) -> AssemblyReport {

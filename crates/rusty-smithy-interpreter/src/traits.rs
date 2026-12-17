@@ -15,7 +15,7 @@ use crate::{
     metadata::{self, GapStep, LoweredNode},
     mixins::{MIXIN, Parents},
     operation, prelude,
-    schema::CONSTRAINTS,
+    schema::{CONSTRAINTS, GapNodes},
     shape_id,
 };
 
@@ -53,7 +53,7 @@ fn forbidden_trait_definition_kind(target: &str, declarations: &Declarations<'_>
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, Origin)>>,
     arrays: HashMap<String, HashMap<String, ArrayEvidence>>,
-    incomplete: HashMap<String, HashMap<String, Vec<TraitEvidence>>>,
+    incomplete: HashMap<String, HashMap<String, PartialEvidence>>,
     mixin_locations: MixinLocations,
 }
 
@@ -77,28 +77,71 @@ impl TraitEvidence {
     }
 }
 
-// Compare only settled fields. A placeholder is neither null nor a known value.
-fn contradicts_object(node: &LoweredNode, complete: &Value) -> bool {
-    let Value::Object(fields) = &node.value else {
-        return false;
-    };
-    let Value::Object(other) = complete else {
-        return true;
-    };
-    if fields.keys().ne(other.keys()) {
-        return true;
+#[derive(Default)]
+struct PartialEvidence {
+    applications: Vec<TraitEvidence>,
+    settled: Settled,
+}
+
+// A gap contributes nothing. Remember the first witness at each known path,
+// including container shape, so each new application needs just one traversal.
+#[derive(Default)]
+struct Settled(Option<(Witness, Observation)>);
+
+#[derive(Clone, Copy)]
+enum Witness {
+    Retained,
+    Partial(usize),
+}
+
+enum Observation {
+    Object(Vec<(String, Settled)>),
+    Array(Vec<Settled>),
+    Scalar(Value),
+}
+
+impl Settled {
+    fn observe(&mut self, value: &Value, gaps: &GapNodes, source: Witness) -> Option<Witness> {
+        if gaps.is_missing(value) {
+            return None;
+        }
+        let (first, known) = self.0.get_or_insert_with(|| {
+            let observation = match value {
+                Value::Object(fields) => Observation::Object(
+                    fields
+                        .keys()
+                        .map(|k| (k.clone(), Self::default()))
+                        .collect(),
+                ),
+                Value::Array(items) => {
+                    Observation::Array(items.iter().map(|_| Self::default()).collect())
+                }
+                _ => Observation::Scalar(value.clone()),
+            };
+            (source, observation)
+        });
+        let mut conflict = None;
+        match (known, value) {
+            (Observation::Object(keys), Value::Object(fields)) if keys.len() == fields.len() => {
+                for ((key, child), (name, item)) in keys.iter_mut().zip(fields) {
+                    if key != name {
+                        return Some(*first);
+                    }
+                    conflict = conflict.or(child.observe(item, gaps, source));
+                }
+            }
+            (Observation::Array(children), Value::Array(items))
+                if children.len() == items.len() =>
+            {
+                for (child, item) in children.iter_mut().zip(items) {
+                    conflict = conflict.or(child.observe(item, gaps, source));
+                }
+            }
+            (Observation::Scalar(previous), _) if metadata::are_equal(previous, value) => {}
+            _ => return Some(*first),
+        }
+        conflict
     }
-    let unresolved: HashSet<_> = node
-        .gaps
-        .iter()
-        .filter_map(|path| match path.first() {
-            Some(GapStep::Field(name)) => Some(name),
-            _ => None,
-        })
-        .collect();
-    fields.iter().any(|(name, value)| {
-        !unresolved.contains(name) && !metadata::are_equal(value, &other[name])
-    })
 }
 
 struct ArrayEvidence {
@@ -427,28 +470,55 @@ fn check_before_merge(
 }
 
 impl Applications {
-    fn partial_conflict(&self, application: &Application) -> Option<&Origin> {
+    fn partial_conflict(&mut self, application: &Application) -> Option<&Origin> {
         let Application {
-            target, id, value, ..
+            target,
+            id,
+            value,
+            kind,
+            ..
         } = application;
-        if !CONSTRAINTS.contains(&id.as_str()) {
-            return None;
-        }
         let retained = self.values.get(target).and_then(|ids| ids.get(id));
-        match (value, retained) {
-            (ApplicationValue::Partial(node), Some((previous, origin)))
-                if !node.malformed && contradicts_object(node, previous) =>
-            {
-                Some(origin)
+        let (evidence, witness) = match value {
+            ApplicationValue::Partial(node) if !node.malformed => {
+                if matches!(*kind, "list" | "set") && matches!(node.value, Value::Array(_)) {
+                    return None;
+                }
+                let evidence = self
+                    .incomplete
+                    .entry(target.clone())
+                    .or_default()
+                    .entry(id.clone())
+                    .or_default();
+                if evidence.settled.0.is_none()
+                    && let Some((previous, _)) = retained
+                {
+                    let _ =
+                        evidence
+                            .settled
+                            .observe(previous, &GapNodes::default(), Witness::Retained);
+                }
+                let witness = evidence.settled.observe(
+                    &node.value,
+                    &GapNodes::new(&node.value, &node.gaps),
+                    Witness::Partial(evidence.applications.len()),
+                )?;
+                (evidence, witness)
             }
-            (ApplicationValue::Complete(value), None) => self
-                .incomplete
-                .get(target)?
-                .get(id)?
-                .iter()
-                .find(|partial| contradicts_object(&partial.node, value))
-                .map(|partial| &partial.origin),
-            _ => None,
+            ApplicationValue::Complete(value) if retained.is_none() => {
+                let evidence = self.incomplete.get_mut(target)?.get_mut(id)?;
+                let witness = std::mem::take(&mut evidence.settled).observe(
+                    value,
+                    &GapNodes::default(),
+                    Witness::Retained,
+                )?;
+                (evidence, witness)
+            }
+            _ => return None,
+        };
+        match witness {
+            Witness::Retained => Some(&retained?.1),
+            Witness::Partial(index) => Some(&evidence.applications[index].origin),
         }
     }
 
@@ -473,9 +543,6 @@ impl Applications {
             kind,
             ..
         } = application;
-        if id == MIXIN || operation::is_relationship_trait(id) {
-            return;
-        }
         let partial = match std::mem::replace(value, ApplicationValue::Failed) {
             ApplicationValue::Partial(node) => Some(node),
             other => {
@@ -525,7 +592,7 @@ impl Applications {
                 .entry(id.clone())
                 .or_default();
             if !node.malformed {
-                evidence.push(TraitEvidence {
+                evidence.applications.push(TraitEvidence {
                     node,
                     origin: Origin::new(location.clone(), file_index),
                 });
@@ -738,20 +805,19 @@ impl Applications {
     ) -> (BTreeMap<String, Traits>, MixinLocations) {
         for (target, ids) in self.incomplete {
             for (id, evidence) in ids {
-                if (id == ENUM_VALUE || !CONSTRAINTS.contains(&id.as_str()))
-                    && self
+                if (id != ENUM_VALUE && CONSTRAINTS.contains(&id.as_str()))
+                    || !self
                         .values
                         .get(&target)
                         .is_some_and(|values| values.contains_key(&id))
                 {
-                    continue;
+                    let _ = sources
+                        .incomplete_traits
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(id.clone());
                 }
-                let _ = sources
-                    .incomplete_traits
-                    .entry(target.clone())
-                    .or_default()
-                    .insert(id.clone());
-                for node in evidence {
+                for node in evidence.applications {
                     sources.evidence.push((target.clone(), id.clone(), node));
                 }
             }
