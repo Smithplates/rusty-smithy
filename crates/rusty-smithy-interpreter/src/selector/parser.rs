@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, number_prefix};
 use rusty_smithy_ast::{Lifecycle, SimpleType};
 
@@ -116,7 +118,7 @@ impl<'a> Parser<'a> {
             "not" | "in" | "recursive" | "root" if arguments.len() != 1 => None,
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
-            "recursive" => Some(Step::Recursive(arguments.pop()?)),
+            "recursive" => Some(Step::Recursive(arguments.pop()?, OnceCell::new())),
             "root" => Some(Step::Root(arguments.pop()?)),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
@@ -284,6 +286,12 @@ impl<'a> Parser<'a> {
         }
         text.get(..text.len() - self.0.len())
     }
+
+    fn is_trait_id(&mut self) -> bool {
+        self.shape_id().is_some()
+            && (!self.take("$") || self.identifier().is_some())
+            && self.0.is_empty()
+    }
 }
 
 fn validate_root(path: &[Segment<'_>]) -> Option<()> {
@@ -297,14 +305,7 @@ fn validate_root(path: &[Segment<'_>]) -> Option<()> {
     };
     match path {
         [Key("trait"), Segment::First, ..] => None,
-        [Key("trait"), Key(name), ..] => {
-            let mut parser = Parser(name);
-            let root = parser.shape_id()?;
-            if root.contains('#') && parser.take("$") {
-                let _ = parser.identifier()?;
-            }
-            parser.0.is_empty().then_some(())
-        }
+        [Key("trait"), Key(name), ..] => Parser(name).is_trait_id().then_some(()),
         [Key("service")] | [Key("trait"), ..] => Some(()),
         [Key("service"), Key("version"), tail @ ..] => scalar(tail),
         [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {

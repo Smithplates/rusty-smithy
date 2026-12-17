@@ -81,6 +81,10 @@ Further probes on the same Java pin:
 | 2.0 | `x: Integer = 1` / `x: Integer` | Conflict; annotation instead of assignment merges | Merge both spellings as `default` applications |
 | 2.0 | Reordered service operations / changed resource `read` to `list` | Merge / conflict | Same |
 | 2.0 | Empty service or resource / same shape with `operations: [Missing]` or `read: Missing` | `SyntacticShapeIdTarget` at `Missing` and a definition conflict in both orders | `UnknownTarget` at `Missing` and `IncompatibleShape` in both orders |
+| 2.0 | Map with a `key`/`value` mixin and two local `key` members | Duplicate-member syntax error | Same for IDL; assembly also rejects the malformed public AST before mixin expansion can hide the duplicate |
+| 2.0 | Empty service / service with `rename: {"a#Missing": "Alias"}` | Definition conflict in both orders | Also `InvalidRename` at the rename key |
+| 2.0 | `resource R {}` / `resource R {resources: [C]}` with `C` containing `R` | Definition conflict in both orders | Also `ResourceCycle` at the containment reference |
+| 2.0 | Empty operation / operation that targets another operation's dedicated `@input` | Definition conflict in both orders | Also `ReusedOperationIo` linking the two owners' references |
 | 2.0 | Omitted / empty service `version`; distinct nonempty versions | Merge without a version; conflict | Same |
 | 2.1 | `{String: [T]}` with `use b#T` / `{smithy.api#String: [b#T]}` | Shared synthetic map and list | Same graph |
 | 2.1 | `[T]` with imports from different namespaces | Conflict | Conflict |

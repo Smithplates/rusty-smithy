@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use rusty_smithy_ast::{
     OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
@@ -136,6 +136,16 @@ impl Model {
 }
 
 impl ResolvedOperation {
+    pub(crate) fn effective_relationships(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("input", self.input.as_str()),
+            ("output", self.output.as_str()),
+        ]
+        .into_iter()
+        .filter(|&(_, id)| id != UNIT)
+        .chain(self.errors.iter().map(|id| ("error", id.as_str())))
+    }
+
     pub(super) fn validate_mixin_io(
         &self,
         id: &str,
@@ -150,15 +160,15 @@ impl ResolvedOperation {
     }
 }
 
-pub(super) type IoUses = BTreeMap<String, SourceRange>;
+pub(super) type IoUses<'a> = BTreeMap<String, (SourceRange, BTreeSet<&'a str>)>;
 
-pub(super) fn resolve<E>(
+pub(super) fn resolve<'a, E>(
     properties: &[OperationProperty],
     source: &str,
     scope: Scope<'_>,
     declarations: &Declarations<'_>,
     traits: &BTreeMap<String, Traits>,
-    mut used: Option<&mut IoUses>,
+    (owner, used): (&'a str, &mut IoUses<'a>),
     emit: &mut Emit<'_, E>,
 ) -> Result<ResolvedOperation, E> {
     let mut operation = ResolvedOperation::default();
@@ -181,17 +191,21 @@ pub(super) fn resolve<E>(
                     .map(|binding| SourceRange::new(source, &binding.span))
                     .or_else(|| definition.map(|d| SourceRange::new(d.source, &d.shape.name.span))),
             })?;
-        } else if is_io(values)
-            && let Some(used) = used.as_deref_mut()
-        {
-            if let Some(first) = used.get(&id) {
-                emit(Diagnostic {
-                    kind: DiagnosticKind::ReusedOperationIo(id.clone()),
-                    primary: location(),
-                    related: Some(first.clone()),
-                })?;
-            } else {
-                drop(used.insert(id.clone(), location()));
+        } else if is_io(values) {
+            match used.entry(id.clone()) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert((location(), BTreeSet::from([owner])));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (first, owners) = entry.get_mut();
+                    if owners.insert(owner) {
+                        emit(Diagnostic {
+                            kind: DiagnosticKind::ReusedOperationIo(id.clone()),
+                            primary: location(),
+                            related: Some(first.clone()),
+                        })?;
+                    }
+                }
             }
         }
         Ok::<_, E>(id)
