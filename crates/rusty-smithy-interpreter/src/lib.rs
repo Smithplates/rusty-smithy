@@ -187,8 +187,15 @@ type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
 
 struct Declaration<'a> {
     file_index: usize,
+    source: &'a str,
     shape: &'a Shape,
     members: HashSet<&'a str>,
+}
+
+impl Declaration<'_> {
+    fn name_range(&self) -> SourceRange {
+        SourceRange::new(self.source, &self.shape.name.span)
+    }
 }
 
 struct ImportBinding<'a> {
@@ -229,21 +236,13 @@ fn index_declarations<'a, E>(
                     };
                     let _ = entry.insert(Declaration {
                         file_index,
+                        source,
                         shape,
                         members,
                     });
                     continue;
                 }
-                Entry::Occupied(entry) => {
-                    let original = entry.get();
-                    (
-                        entry.key().clone(),
-                        Some(SourceRange::new(
-                            files[original.file_index].0,
-                            &original.shape.name.span,
-                        )),
-                    )
-                }
+                Entry::Occupied(entry) => (entry.key().clone(), Some(entry.get().name_range())),
                 Entry::Vacant(entry) => (entry.into_key(), None),
             };
             emit(Diagnostic {

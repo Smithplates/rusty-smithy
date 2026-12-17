@@ -115,7 +115,7 @@ impl File<'_> {
                 diagnostics.push(Diagnostic {
                     kind: Kind::NotATrait(id.clone()),
                     primary: SourceRange::new(source, &annotation.id.span),
-                    related,
+                    related: related.or_else(|| Some(declaration.name_range())),
                 });
                 let kind = match &declaration.shape.kind {
                     ShapeKind::Structure { .. } => "structure",

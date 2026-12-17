@@ -786,17 +786,26 @@ fn external_apply_cannot_find_a_member_of_a_rejected_declaration(accepted: &str)
     assert_eq!(&source[import.span.clone()], "defs#S");
 }
 
-#[test_case("string Data", "example.traits#Data", None; "local non trait")]
-#[test_case("use defs#Data", "defs#Data", Some("defs#Data"); "imported non trait")]
+#[test_case("string Data", "Data", "example.traits#Data", ("caller", "Data"); "local non trait points to declaration")]
+#[test_case("", "defs#Data", "defs#Data", ("defs", "Data"); "absolute non trait points to cross-file declaration")]
+#[test_case("use defs#Data", "Data", "defs#Data", ("caller", "defs#Data"); "imported non trait points to import")]
 fn incompatible_non_traits_report_each_use_without_conflicts(
-    declaration: &str,
+    prefix: &str,
+    reference: &str,
     id: &str,
-    binding: Option<&str>,
+    (related_source, related_text): (&str, &str),
 ) {
-    let source = format!("{HEADER}{declaration}\n@Data(1) @Data(2) string S");
+    let source = format!("{HEADER}{prefix}\n@{reference}(1) @{reference}(2) string S");
+    let defs_source = "$version: \"2.0\"\nnamespace defs\nstring Data";
     let caller = parse_document(&source).unwrap();
-    let defs = parse_document("$version: \"2.0\"\nnamespace defs\nstring Data").unwrap();
+    let defs = parse_document(defs_source).unwrap();
     let files = [("caller", &caller), ("defs", &defs)];
+    let related_start = if related_source == "caller" {
+        source.find(related_text)
+    } else {
+        defs_source.find(related_text)
+    }
+    .unwrap();
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
     let actual: Vec<_> = report
@@ -805,18 +814,17 @@ fn incompatible_non_traits_report_each_use_without_conflicts(
         .map(|d| {
             assert_eq!(d.kind, DiagnosticKind::NotATrait(id.into()));
             assert_eq!(d.primary.source, "caller");
+            let related = d.related.as_ref().expect("non-trait provenance");
+            assert_eq!(related.source, related_source);
             assert_eq!(
-                d.related.as_ref().map(|range| {
-                    assert_eq!(range.source, "caller");
-                    &source[range.span.clone()]
-                }),
-                binding
+                related.span,
+                related_start..related_start + related_text.len()
             );
             d.primary.span.clone()
         })
         .collect();
     let expected: Vec<_> = source
-        .match_indices("@Data")
+        .match_indices(&format!("@{reference}"))
         .map(|(start, text)| start + 1..start + text.len())
         .collect();
     assert_eq!(actual, expected);
