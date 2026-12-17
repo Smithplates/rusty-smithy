@@ -248,6 +248,19 @@ fn missing_operation() -> (Kind, &'static str) {
     (Kind::UnknownTarget("example#Missing".into()), "Missing")
 }
 
+#[test_case(""; "no declared operations")]
+#[test_case("operation Read {}\noperation Write {}"; "multiple declared operations")]
+fn missing_operation_still_has_a_known_role(operations: &str) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service:test(-[operation]-> operation)") structure mark {{}}
+@mark service Api {{ operations: [Missing] }}
+{operations}"#
+    );
+    check_errors(&source, &[missing_operation()]);
+}
+
 #[test]
 fn selector_retry_cannot_break_a_matching_application() {
     let source = r#"$version: "2.0"

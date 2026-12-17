@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::{EntityRef, Model, ResolvedShape, Traits, UNIT, prelude};
 
@@ -117,8 +117,9 @@ impl<'a> Graph<'a> {
         }
     }
 
-    pub(super) fn with_missing_edges(&self, unavailable: &BTreeSet<&str>) -> Option<Self> {
+    pub(super) fn with_missing_edges(&self, recovery: super::Recovery<'_>) -> Option<Self> {
         static NO_TRAITS: Traits = Traits::new();
+        let unavailable = recovery.unavailable;
         if self.missing.is_empty() && unavailable.is_empty() {
             return None;
         }
@@ -127,6 +128,9 @@ impl<'a> Graph<'a> {
         // Starting shapes, lookup by ID, and the resolved model stay unchanged.
         let mut missing_targets = BTreeMap::new();
         for &(owner, label, target) in &self.missing {
+            if label == "operation" && self.nodes[owner].kind == "service" && !recovery.service {
+                continue;
+            }
             let kind = match label {
                 "input" | "output" | "error" => "structure",
                 "resource" => "resource",
@@ -183,13 +187,7 @@ impl<'a> Graph<'a> {
                     "collectionOperations" => "collectionOperation",
                     lifecycle => lifecycle,
                 };
-                // Service operation recovery requires a verified replacement.
-                // A placeholder would bypass the unique-candidate and error checks.
-                if label == "operation" && matches!(entity, EntityRef::Service(_)) {
-                    self.edge(source, label, target);
-                } else {
-                    self.relationship(source, label, target);
-                }
+                self.relationship(source, label, target);
             }
             return;
         }

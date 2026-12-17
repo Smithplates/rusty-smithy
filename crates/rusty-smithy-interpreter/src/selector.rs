@@ -370,12 +370,12 @@ impl Model {
             Ok(())
         };
         if !recovery.service {
-            return self.visit_selectors(Some(recovery.unavailable), report);
+            return self.visit_selectors(Some(recovery), report);
         }
 
         let mut original = Vec::new();
         let mut failed = BTreeSet::new();
-        self.visit_selectors(Some(recovery.unavailable), |target, id, kind| {
+        self.visit_selectors(Some(recovery), |target, id, kind| {
             if matches!(kind, DiagnosticKind::InvalidTraitTarget { .. }) {
                 let _ = failed.insert((target, id));
             }
@@ -413,7 +413,7 @@ impl Model {
 
     fn visit_selectors<'a, E>(
         &'a self,
-        unavailable: Option<&BTreeSet<&str>>,
+        recovery: Option<Recovery<'_>>,
         mut report: impl FnMut(&'a str, &'a str, DiagnosticKind) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.traits.is_empty() {
@@ -474,7 +474,7 @@ impl Model {
                     // relationships are present. Each graph needs its own caches.
                     let rescued = recovered.get_or_init(|| {
                         let graph = incomplete
-                            .get_or_init(|| graph.with_missing_edges(unavailable?))
+                            .get_or_init(|| graph.with_missing_edges(recovery?))
                             .as_ref()?;
                         let steps = parser::parse(selector).ok()?;
                         Some(graph.targets(&steps, &applications))

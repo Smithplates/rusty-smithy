@@ -46,7 +46,11 @@ events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
 `InvalidRelationship`. Both edits previously caused a second Rust error on
 `@rank(5)` because the service could no longer reach `Branch`.
 
-Assembly retries selectors only when the broken direct service
+A selector that only requires the operation role can use a placeholder
+when the unresolved service binding is the sole blocking error. This
+does not require a declared operation or bind any real operation.
+
+Assembly retries selectors against a concrete operation only when the broken direct service
 operation is the sole `Error` or `Danger` reported before selector validation.
 That service must have no other direct operation, and exactly one operation
 must be an eligible target. Assembly copies the model, replaces the invalid
