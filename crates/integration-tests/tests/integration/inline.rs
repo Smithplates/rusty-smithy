@@ -979,10 +979,10 @@ fn reconciles_nested_collections_after_resolution(reverse: bool) {
 #[test_case(true, "[[X]]", true; "extra list first")]
 fn compares_rejected_inline_targets(reverse: bool, other: &str, conflict: bool) {
     let file = |target: &str| {
-        fixture(
-            &format!("$version: \"2.1\"\nnamespace example\nstructure S {{ x: {target} }}"),
-            &[target],
-        )
+        parse_document(&format!(
+            "$version: \"2.1\"\nnamespace example\nstructure S {{ x: {target} }}"
+        ))
+        .unwrap()
     };
     let a = file("[X]");
     let b = file(other);
