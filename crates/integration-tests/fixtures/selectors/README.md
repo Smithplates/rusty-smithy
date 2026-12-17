@@ -162,3 +162,12 @@ before siblings.
 does `[@var|s: @{id|bogus} ?= false]`. Rust reports `InvalidTraitSelector`
 at definition time, even for an unset variable. Each scoped operand starts
 on one element, so `[@var|s|id: @{(first)|name}=A]` is invalid too.
+
+Rust rejects `[@: @{var|missing|(first)} {=} @{var|unset}]`: `(first)`
+consumes even an empty projection, so the left operand is absent. Pinned
+Java accepts it. Its [path lookup](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/selector/AttributeValue.java#L62-L75)
+stops at the empty projection before applying `(first)`.
+
+Adding `service Other { resources: [R] }` to the shared `Get` example
+above removes `TraitTarget` in both implementations. The second service
+reaches `Get` through `R` first. The duplicate binding error remains.

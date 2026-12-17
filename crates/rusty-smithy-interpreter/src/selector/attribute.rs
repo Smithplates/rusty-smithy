@@ -152,7 +152,7 @@ impl<'a> Resolved<'a> {
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
         for &segment in path {
-            if parts.is_empty() {
+            if parts.is_empty() && !projected {
                 break;
             }
             if projected && matches!(segment, Segment::First) {

@@ -357,6 +357,8 @@ fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
 #[test_case("structure $x(> member) :test(${x} $s(*) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", true; "write invalidates read continuation")]
 #[test_case("structure $x(> member) :test(${x} :test($s(*)) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", true; "nested write invalidates read continuation")]
 #[test_case("structure $x(> member) :test(${x} ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", true; "failed suffix writes require replay")]
+#[test_case("structure $x(> member) :test(${x} $s(*) > string :test([var|s|id|member=b]))", "@mark structure A { a: String, b: String }", true; "shared predicate input sees next binding generation")]
+#[test_case("structure $x(> member) :test(${x} > string :test(:is([var|s], $s(*) integer)))", "@mark structure A { a: String, b: String }", true; "failed predicate writes are visible on retry")]
 #[test_case("service :test(:topdown(*, $s(*) integer) operation) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", false; "topdown resumes after rejected parent")]
 #[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", true; "failed predicate on A cannot hide B")]
 #[test_case("structure $s(*) > member > string:test(${s} [id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", true; "shared string predicate retries for B")]
@@ -364,19 +366,27 @@ fn selector_review_boundaries(selector: &str, body: &str, accepted: bool) {
     check_marked_selector(selector, body, accepted);
 }
 
-#[test_case("resource"; "simple qualification")]
-#[test_case("$s(*) resource"; "qualification with capture")]
-fn topdown_first_visit_fixes_qualification(qualifier: &str) {
+#[test_case("resource", ""; "simple qualification")]
+#[test_case("$s(*) resource", ""; "qualification with capture")]
+#[test_case("resource", "service Other { resources: [R] }"; "second start reaches shared operation through qualified resource")]
+fn topdown_first_visit_fixes_qualification(qualifier: &str, other: &str) {
     let text = format!(
         "$version: \"2.0\"\nnamespace example\n@trait(selector: \"service :topdown({qualifier}) operation\") structure mark {{}}\n\
-         service Api {{ operations: [Get] resources: [R] }}\nresource R {{ operations: [Get] }}\n@mark operation Get {{}}"
+         service Api {{ operations: [Get] resources: [R] }}\n{other}\nresource R {{ operations: [Get] }}\n@mark operation Get {{}}"
     );
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
-    let [binding, selector] = report.diagnostics.as_slice() else {
+    let [binding, rest @ ..] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
     };
     assert!(matches!(&binding.kind, DiagnosticKind::MultipleBindings(id) if id == "example#Get"));
+    if !other.is_empty() {
+        assert!(rest.is_empty(), "{report:?}");
+        return;
+    }
+    let [selector] = rest else {
+        panic!("{report:?}");
+    };
     assert!(
         matches!(&selector.kind, DiagnosticKind::InvalidTraitTarget { target, .. } if target == "example#Get")
     );
@@ -412,6 +422,9 @@ fn topdown_first_visit_fixes_qualification(qualifier: &str) {
 #[test_case("structure $s(*) :test(:root(string $s(*))) :in(${s})", true; "root cannot overwrite outer capture")]
 #[test_case("structure $s(*) [@var|s: @{id|name}=A && @{var|s|id|name}=A]", true; "captured shapes retain variables")]
 #[test_case("structure [@: @{var|missing} {=} @{var|unset}]", true; "unset variables are empty projections")]
+#[test_case("structure [@: @{var|missing|(first)} {=} @{var|unset}]", false; "first consumes an empty capture")]
+#[test_case("structure [@: @{var|missing|id|(first)} {=} @{var|unset}]", false; "first consumes an empty projected property")]
+#[test_case("structure $s(*) [@: @{var|s|id|member|(first)} {=} @{var|unset}]", false; "first after all projected properties disappear")]
 #[test_case("structure $ s ( * ) $ { s }", true; "variable whitespace")]
 #[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", false; "root output cannot reuse predicate result across bindings")]
 fn variable_selectors(selector: &str, accepted: bool) {
@@ -569,6 +582,26 @@ fn cached_root_membership_across_many_applications(selector: &str) {
     let document = parse_document(&text).unwrap();
     let model = assemble(&[("test", &document)]).unwrap();
     assert_eq!(model.shapes.len(), 2049);
+}
+
+#[test]
+fn nested_predicates_share_failed_reads() {
+    let nested = format!("{}integer{}", ":test(${x} ".repeat(40), ")".repeat(40));
+    check_marked_selector(
+        &format!("structure $x(> member) {nested}"),
+        "@mark structure A { a: String, b: String }",
+        false,
+    );
+}
+
+#[test_case(":topdown(*)"; "every resource qualifies")]
+#[test_case(":topdown([id|name=R9999])"; "late ancestor qualifies already visited descendants")]
+fn topdown_shares_deep_resource_subtrees(selector: &str) {
+    let mut body = String::from("@mark resource R0 {}\n");
+    for i in 1..=9999 {
+        writeln!(body, "resource R{i} {{ resources: [R{}] }}", i - 1).unwrap();
+    }
+    check_marked_selector(selector, &body, true);
 }
 
 #[test]

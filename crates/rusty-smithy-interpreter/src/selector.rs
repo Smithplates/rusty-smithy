@@ -60,7 +60,8 @@ impl Step<'_> {
 // Nested predicates can revisit the same vertex along many paths.
 struct Predicate<'a> {
     steps: Selector<'a>,
-    results: RefCell<BTreeMap<usize, bool>>,
+    // Keep only the latest binding generation for each input.
+    results: RefCell<BTreeMap<usize, (usize, bool)>>,
 }
 
 impl<'a> Predicate<'a> {
@@ -72,10 +73,23 @@ impl<'a> Predicate<'a> {
     }
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
-        *self.results.borrow_mut().entry(i).or_insert_with(|| {
+        self.cached(i, 0, || {
             let output = graph.select(&self.steps, Cow::Owned(Matches::from([i])));
-            Self::accepts(&output, i, membership)
+            (Self::accepts(&output, i, membership), true)
         })
+    }
+
+    fn cached(&self, i: usize, generation: usize, evaluate: impl FnOnce() -> (bool, bool)) -> bool {
+        if let Some(&(previous, result)) = self.results.borrow().get(&i)
+            && previous == generation
+        {
+            return result;
+        }
+        let (result, reusable) = evaluate();
+        if reusable {
+            let _ = self.results.borrow_mut().insert(i, (generation, result));
+        }
+        result
     }
 
     fn accepts(output: &Matches, i: usize, membership: bool) -> bool {
@@ -193,11 +207,20 @@ impl Graph<'_> {
                 }
                 Step::TopDown(args) => {
                     let mut output = Matches::new();
+                    let mut expanded = BTreeSet::new();
+                    let share = current.len() > 1;
                     for &start in current.iter() {
                         let mut walk = Walk::new(start);
-                        while let Some(i) =
-                            walk.top_down(self, args, |arg, i| arg.test(self, i, false))
-                        {
+                        while let Some(i) = walk.top_down(
+                            self,
+                            args,
+                            |arg, i| arg.test(self, i, false),
+                            |i, matched| {
+                                !share
+                                    || !self.independent_subtrees()[i]
+                                    || expanded.insert((i, matched))
+                            },
+                        ) {
                             let _ = output.insert(i);
                         }
                     }
@@ -265,6 +288,7 @@ impl<'g> Walk<'g> {
         graph: &'g Graph<'_>,
         args: &'a [Predicate<'a>],
         mut test: impl FnMut(&'a Predicate<'a>, usize) -> bool,
+        mut should_expand: impl FnMut(usize, bool) -> bool,
     ) -> Option<usize> {
         while let Some((i, inherited)) = self.next() {
             let node = &graph.nodes[i];
@@ -273,6 +297,9 @@ impl<'g> Walk<'g> {
             }
             let matched =
                 (inherited || test(&args[0], i)) && !args.get(1).is_some_and(|arg| test(arg, i));
+            if !should_expand(i, matched) {
+                continue;
+            }
             let resources = node.neighbors(false, &["resource"]);
             let operations = node.neighbors(false, &["operation"]);
             if node.kind == "resource" {

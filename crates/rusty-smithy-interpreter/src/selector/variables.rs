@@ -101,9 +101,12 @@ impl<'a> Frame<'a> {
                 Some((queue.pop_front()?, Path { steps, receiver }))
             }
             Source::TopDown(args, walk) => {
-                let i = walk.top_down(context.graph, args, |arg, j| {
-                    context.test(j, &arg.steps, false)
-                })?;
+                let i = walk.top_down(
+                    context.graph,
+                    args,
+                    |arg, j| context.test(j, arg, false),
+                    |_, _| true,
+                )?;
                 Some((i, self.tail))
             }
         }
@@ -129,6 +132,7 @@ pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) 
     let mut result = Matches::new();
     for &start in starts {
         context.bindings.clear();
+        context.writes += 1;
         context.collect(start, steps, &mut result);
         if matches!(steps.first(), Some(Step::Root(..))) {
             break;
@@ -161,8 +165,8 @@ impl<'a> Context<'a> {
         });
     }
 
-    fn test(&mut self, i: usize, steps: &'a [Step<'a>], membership: bool) -> bool {
-        let values: &Matches = match steps {
+    fn test(&mut self, i: usize, arg: &'a Predicate<'a>, membership: bool) -> bool {
+        let values: &Matches = match arg.steps.as_slice() {
             [Step::Get(name)] => {
                 let Some(values) = self.bindings.get(name) else {
                     return false;
@@ -170,7 +174,13 @@ impl<'a> Context<'a> {
                 values
             }
             [Step::Root(arg, results)] => self.graph.root(arg, results),
-            _ => return self.run(i, steps, &mut |j| !membership || i == j),
+            _ => {
+                let generation = self.writes;
+                return arg.cached(i, generation, || {
+                    let matched = self.run(i, &arg.steps, &mut |j| !membership || i == j);
+                    (matched, self.writes == generation)
+                });
+            }
         };
         Predicate::accepts(values, i, membership)
     }
@@ -219,9 +229,9 @@ impl<'a> Context<'a> {
                     }
                     Step::Type(name) => is_kind(graph.nodes[i].kind, name),
                     Step::Attribute(attr) => attr.matches(&graph.nodes[i], Some(self)),
-                    Step::Test(args) => args.iter().any(|arg| self.test(i, &arg.steps, false)),
-                    Step::Not(arg) => !self.test(i, &arg.steps, false),
-                    Step::In(arg) => self.test(i, &arg.steps, true),
+                    Step::Test(args) => args.iter().any(|arg| self.test(i, arg, false)),
+                    Step::Not(arg) => !self.test(i, arg, false),
+                    Step::In(arg) => self.test(i, arg, true),
                     _ => {
                         let owner = &mut pending[path.receiver.unwrap_or(0)];
                         if owner.should_expand(self.writes, step, tail.len(), i)
