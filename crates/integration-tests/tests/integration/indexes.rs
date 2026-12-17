@@ -197,7 +197,7 @@ fn explicit_protocol_indexes(source: &str) -> String {
         .replace("5. ", "@smithy.protocols#idx(5) ")
 }
 
-#[test_case("resources: [A]", r#", "resources": [{"target": "example#A"}]"#, &[DiagnosticKind::ResourceCycle("example#A".into()), DiagnosticKind::MultipleBindings("example#A".into()), DiagnosticKind::MissingIndex("example#Request$x".into())]; "cycle precedes missing index")]
+#[test_case("resources: [A]", r#", "resources": [{"target": "example#A"}]"#, &[DiagnosticKind::ResourceCycle("example#A".into()), DiagnosticKind::MissingIndex("example#Request$x".into())]; "cycle precedes missing index without a duplicate binding cascade")]
 #[test_case("", "", &[DiagnosticKind::MissingIndex("example#Request$x".into())]; "acyclic closure still requires index")]
 fn checks_containment_before_index_continuity(
     back_edge: &str,
