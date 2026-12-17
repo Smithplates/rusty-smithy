@@ -623,6 +623,8 @@ fn disputed_partial_values(apply_first: bool, definition: &str, application: &st
     );
 }
 
+#[test_case(false, r#"@trait @documentation("ok") string t"#, "apply t @documentation(false)", "\"x\"", &["expected string"]; "malformed prelude last")]
+#[test_case(true, r#"@trait @documentation("ok") string t"#, "apply t @documentation(false)", "\"x\"", &["expected string"]; "malformed prelude first")]
 #[test_case(false, "@trait structure t {}", "apply t @trait(false)", "{}", &["expected structure"]; "invalid relationship last")]
 #[test_case(true, "@trait structure t {}", "apply t @trait(false)", "{}", &["expected structure"]; "invalid relationship first")]
 #[test_case(false, "@trait structure t {}", r#"apply t @trait(conflicts:["example.schema#x",42])"#, "{}", &["$.conflicts[1]: expected string"]; "complete relationship array last")]

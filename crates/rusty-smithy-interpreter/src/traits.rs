@@ -836,22 +836,14 @@ impl Applications {
                         }
                         diagnostics.push(entry.get().1.conflict(&target, entry.key(), &location));
                         sources.dispute_trait(entry.key(), target.clone());
-                        let id = entry.key().as_str();
-                        if application.is_user_trait_reference
-                            || matches!(kind, "list" | "set")
-                            || matches!(id, IDX | INDEXED)
-                            || operation::is_relationship_trait(id)
-                            || CONSTRAINTS.contains(&id)
-                        {
-                            let id = id.to_owned();
-                            self.record_rejected(
-                                target,
-                                id,
-                                TraitEvidence::rejected(value, location, file_index),
-                                sources,
-                                diagnostics,
-                            );
-                        }
+                        let id = entry.key().clone();
+                        self.record_rejected(
+                            target,
+                            id,
+                            TraitEvidence::rejected(value, location, file_index),
+                            sources,
+                            diagnostics,
+                        );
                     }
                 }
             }

@@ -371,16 +371,16 @@ fn disputed_exemption_defers_only_affected_member(name: &str, inherited: bool, a
         "namespace example\nuse smithy.protocols#idx\n{shapes} @idx(1) y: String, z: String }}"
     );
     let apply = format!("namespace example\napply {target} @{name}(7)");
-    let mut errors = protocol_diagnostics(apply_first, &declaration, &apply);
-    if apply_first {
-        let malformed = errors.pop().unwrap();
-        assert_eq!(malformed.kind, malformed_exemption(target, name));
-        assert_eq!(malformed.primary.source, "apply");
-        assert_eq!(&apply[malformed.primary.span], format!("@{name}(7)"));
-    }
-    let [conflict, missing] = errors.as_slice() else {
+    let errors = protocol_diagnostics(apply_first, &declaration, &apply);
+    let [conflict, missing, malformed] = errors.as_slice() else {
         panic!("{errors:?}")
     };
+    assert_eq!(malformed.kind, malformed_exemption(target, name));
+    assert_eq!(malformed.primary.source, "apply");
+    assert_eq!(
+        &apply[malformed.primary.span.clone()],
+        format!("@{name}(7)")
+    );
     assert_eq!(
         conflict.kind,
         DiagnosticKind::TraitConflict {
