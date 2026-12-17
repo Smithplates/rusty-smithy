@@ -406,7 +406,7 @@ impl Model {
         }
         let kind = self.member_target_kind(namespace, target)?;
         (!matches!(kind, "service" | "resource")
-            && (!shape.is_map_key(name) || matches!(kind, "string" | "enum")))
+            && (!shape.is_map_key(name) || is_string_kind(kind)))
         .then_some(kind)
     }
 
