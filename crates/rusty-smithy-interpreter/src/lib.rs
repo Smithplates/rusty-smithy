@@ -273,8 +273,9 @@ impl std::error::Error for AssemblyError {}
 /// Relative member targets resolve through file-local imports, the current
 /// namespace, and the supported prelude, in that order.
 /// Bare metadata references resolve in `smithy.api`.
-/// Stops on the first finding, even an unused missing import. For warning
-/// recovery and structured locations use [`assemble_with_diagnostics`].
+/// Stops on the first finding, even an unused missing import. See
+/// [`assemble_with_diagnostics`] for pass order, warning recovery and structured
+/// locations.
 ///
 /// # Errors
 ///
@@ -286,9 +287,12 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, imports, mixin dependencies, traits, shape
-/// resolution, mixin expansion, enum values, indexes, aggregates, defaults, trait
-/// values, entities, declared trait conflicts, then metadata.
+/// Findings follow declaration indexing, imports, mixin dependencies, trait
+/// collection, mixin parent selection, trait definitions, shape resolution,
+/// mixin expansion and enum values. Resource identifier and property targets
+/// are checked next, before indexes, aggregates, defaults and trait values.
+/// Remaining entity checks follow trait values, then declared trait conflicts
+/// and metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
