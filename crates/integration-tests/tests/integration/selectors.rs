@@ -282,6 +282,14 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(:test(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])", MISSING_ERROR, false; "nested test complements traversal")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client] :not(:root(operation -[error]-> [trait|error=server])), [trait|error=server]))", MISSING_ERROR, false; "client rules out possible server through root")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation -[error]-> [trait|error=server]), [trait|error=server]))", MISSING_ERROR, false; "client rules out possible server through reverse traversal")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation :recursive(-[error]-> [trait|error=server]) structure), [trait|error=server]))", MISSING_ERROR, false; "client rules out possible recursive server")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation :recursive(-[error]-> [trait|error=client]) structure), [trait|error=server]))", MISSING_ERROR, true; "client cannot rule out recursive client")]
+#[test_case("operation:test(-[error]-> :not(< operation :recursive(:test(-[error]-> [trait|documentation][trait|error=client])) operation))", MISSING_ERROR, true; "possible recursive test keeps conditional documentation")]
+#[test_case("operation:test(-[error]-> :not(< operation :recursive(:topdown(-[error]-> [trait|documentation][trait|error=client])) operation))", MISSING_ERROR, true; "possible recursive topdown keeps conditional documentation")]
+#[test_case("operation:test(-[error]-> :not(< operation :recursive(:test(-[error]-> [trait|documentation][trait|error=client])) service))", MISSING_ERROR, false; "possible recursive test still requires suffix")]
+#[test_case("operation:test(-[error]-> :not(< operation :recursive(:topdown(-[error]-> [trait|documentation][trait|error=other])) operation))", MISSING_ERROR, false; "possible recursive topdown rejects impossible value")]
+#[test_case("operation:test([id|name=A] :test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))", "@mark operation A {}\n@mark operation S { errors: [Missing] }", true; "passing gate cannot supply a failing gate")]
+#[test_case("operation:test([id|name=Z] :test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))", "@mark operation S { errors: [Missing] }\n@mark operation Z {}", true; "failing gate cannot hide a passing gate")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation -[error]-> [trait|error=client]), [trait|error=server]))", MISSING_ERROR, true; "client cannot rule out itself on return")]
 #[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [trait|error=server])", MISSING_ERROR, false; "double negation retains client witness")]
 #[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [trait|error=client])", MISSING_ERROR, true; "double negation cannot manufacture server witness")]
@@ -416,6 +424,7 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
 #[test_case("operation:test(:test(-[error]-> [id|name=A][trait|error=client]), :test(-[error]-> [id|name=B][trait|error=server]))"; "nested tests need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :not(:root(operation -[error]-> [id|name=B][trait|error=server])), [trait|error=server]))"; "client cannot rule out independent possible server")]
+#[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :not(< operation :recursive(-[error]-> [id|name=B][trait|error=server]) structure), [trait|error=server]))"; "client cannot rule out independent recursive server")]
 #[test_case("operation:test(-[error]-> [id|name=A] :not(< operation -[error]-> [id|name=B][trait|error=client] < operation -[error]-> [id|name=A][trait|error=server]))"; "independent client and server remain possible together")]
 #[test_case("operation:test(:not(:not(-[error]-> [id|name=A][trait|error=client])), -[error]-> [id|name=B][trait|error=server])"; "double negation needs same error")]
 #[test_case("operation:test(:topdown(-[error]-> [id|name=A][trait|error=client]), -[error]-> [id|name=B][trait|error=server])"; "topdown needs same error")]
@@ -1096,12 +1105,18 @@ fn missing_error_predicates_share_root(predicate: &str) {
     check_distinct_errors(1024, &format!("operation:test(-[error]-> {predicate})"));
 }
 
-#[test_case(256; "projected roots 256")]
-#[test_case(1024; "projected roots 1024")]
-fn shared_projected_witnesses(count: usize) {
+#[test_case(256, ""; "projected roots 256")]
+#[test_case(1024, ""; "projected roots 1024")]
+#[test_case(256, "operation "; "gated projections 256")]
+#[test_case(512, "operation "; "gated projections 512")]
+#[test_case(1024, "operation "; "gated projections 1024")]
+#[test_case(1024, "operation [id|namespace=example] "; "multiple projection gates")]
+fn shared_projected_witnesses(count: usize, gate: &str) {
     check_distinct_errors(
         count,
-        "operation:test(:test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))",
+        &format!(
+            "operation:test({gate}:test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))"
+        ),
     );
 }
 
