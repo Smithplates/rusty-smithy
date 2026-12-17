@@ -13,6 +13,7 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const MISSING_INPUT: &str = "@mark operation S { input: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
@@ -178,6 +179,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
 #[test_case("operation:test(-[error]-> [trait|error])", "@mark operation S { errors: [Missing] }", false; "missing error guarantees trait presence")]
 #[test_case("operation:test(-[error]-> [@: 0 < @{trait|(length)}])", "@mark operation S { errors: [Missing] }", false; "scoped error count has a lower bound on the right")]
+#[test_case("operation:test(-[error]-> [@: 0 <= @{trait|(values)|(length)|(first)}])", MISSING_ERROR, false; "scoped first length on right is nonnegative")]
+#[test_case("operation:test(-[error]-> [@: 0 != @{trait|(values)|(length)|(first)}])", MISSING_ERROR, true; "scoped first length on right may be zero")]
 #[test_case("operation:test(-[error]-> [@: 1 != @{trait|(length)}])", "@mark operation S { errors: [Missing] }", true; "scoped error count might equal one")]
 #[test_case("operation:test(-[error]-> [trait|(length) >= 1])", "@mark operation S { errors: [Missing] }", false; "missing error guarantees one or more traits")]
 #[test_case("operation:test(-[error]-> :not([trait|(length) >= 1]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot negate trait minimum")]
@@ -292,6 +295,22 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|documentation|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "unknown trait field is not known absent")]
 #[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", false; "both legal error values match")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(first) = client, server])", "@mark operation S { errors: [Missing] }", true; "another trait value may precede error")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first)])", MISSING_ERROR, false; "first projected length exists for error")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) >= 0])", MISSING_ERROR, false; "first projected length is nonnegative")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(length)|(first) < 0]))", MISSING_ERROR, false; "first projected length cannot be negative")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) > 0])", MISSING_ERROR, true; "first projected length can be zero")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(length)|(first) = 0]))", MISSING_ERROR, true; "first projected length may equal zero")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) = 6])", MISSING_ERROR, true; "first projected length need not belong to error")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) >= '0.0'])", MISSING_ERROR, false; "quoted decimal is a numeric lower bound")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(length)|(first) = '0.0']))", MISSING_ERROR, false; "length text never includes a decimal point")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(length)|(first) >= 1])", MISSING_ERROR, false; "first projected digit count is positive")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(first)|(length)])", MISSING_ERROR, true; "first value need not have a length")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(first)|(first) ?= false])", MISSING_ERROR, false; "first consumes the value projection")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(first)|(values)|(first) ?= false])", MISSING_ERROR, true; "first value may supply another projection")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name|missing ?= false])", MISSING_INPUT, false; "optional first key name has no fields")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name ?= false])", MISSING_INPUT, true; "optional first key may have a name")]
+#[test_case("operation:test(-[input]-> [trait|(values)|(length)|(first)])", MISSING_INPUT, true; "optional projected lengths may be empty")]
+#[test_case("operation:test(-[input]-> [trait|(values)|(length)|(first) >= 0])", MISSING_INPUT, true; "numeric bound does not guarantee an optional length")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first) = smithy.api#error])", "@mark operation S { errors: [Missing] }", true; "another trait key may precede error")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)])", "@mark operation S { errors: [Missing] }", false; "error guarantees a first trait key")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name|missing ?= false])", MISSING_ERROR, false; "first trait key name has no fields")]
@@ -336,6 +355,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:not(-[mixin]-> [trait|smithy.api#mixin])", "@mark structure S with [Missing] {}", true; "missing direct mixin defeats negated marker")]
 #[test_case("structure:test(-[mixin]-> -[trait]-> [id=smithy.api#mixin])", "@mark structure S with [Missing] {}", false; "missing direct mixin exposes marker edge")]
 #[test_case("structure:not(-[mixin]-> -[trait]-> [id=smithy.api#mixin])", "@mark structure S with [Missing] {}", true; "missing direct mixin defeats negated marker edge")]
+#[test_case("structure:test(-[mixin]-> [trait|error ?= false])", "@mark structure S with [Missing] {}", true; "required mixin marker does not prove error absent")]
 #[test_case("structure:test(-[mixin]-> [trait|(length) >= 1])", "@mark structure S with [Missing] {}", false; "missing direct mixin has a trait minimum")]
 #[test_case("structure:test(-[mixin]-> [trait|(length) = 1])", "@mark structure S with [Missing] {}", true; "missing direct mixin has no exact trait count")]
 #[test_case("structure:test(-[mixin]-> [trait|mixin|localTraits])", "@mark structure S with [Missing] {}", true; "missing direct mixin need not configure local traits")]
@@ -387,6 +407,12 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("map:test(> [id|member=key] > string)", "@mark map S { key: Missing, value: String }", false; "missing map key is string like")]
 #[test_case("map:test(> [id|member=key] > enum)", "@mark map S { key: Missing, value: String }", false; "missing map key could be an enum")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|name|missing ?= false])", MISSING_ERROR, false; "trait key name has no fields")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|member ?= false])", MISSING_ERROR, false; "trait keys have no member")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|member ?= true])", MISSING_ERROR, true; "trait keys cannot supply a member")]
+#[test_case("operation:not(-[error]-> [trait|(keys)|member ?= false])", MISSING_ERROR, true; "cannot negate absent trait key member")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|name|missing ?= false])", MISSING_INPUT, false; "optional trait key name has no fields")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|member ?= false])", MISSING_INPUT, false; "optional trait keys have no member")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|name ?= false])", "@mark operation S { input: Missing }", true; "optional trait keys may have names")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|namespace|(values) ?= false])", MISSING_ERROR, false; "trait key namespace has no values")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|name|missing ?= true])", MISSING_ERROR, true; "trait key name cannot supply a field")]
 #[test_case("map:test(> [id|member=key] > :not(string))", "@mark map S { key: Missing, value: String }", true; "missing map key cannot be nonstring")]
@@ -492,6 +518,27 @@ fn conditional_capture(assertion: &str, rejected: bool) {
     );
 }
 
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} ?= true]", false; "first projected length is guaranteed")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} = 6]", true; "first projected length can belong to another trait")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)} ?= false]", true; "a leading null is possible but not guaranteed")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)|(first)} ?= false]", false; "first consumes the projection")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)|(values)|(first)} ?= false]", true; "another projection can follow first")]
+#[test_case("input", MISSING_INPUT, "[@: @{trait|(keys)|(first)|name|missing} ?= false]", false; "optional key name cannot have fields")]
+#[test_case("input", MISSING_INPUT, "[@: @{trait|(keys)|(first)|name} ?= false]", true; "optional key name is not known absent")]
+#[test_case("input", MISSING_INPUT, "[@: @{trait|(keys)|(first)|name} ?= true, false]", false; "both presence alternatives cover optional key name")]
+#[test_case("input", MISSING_INPUT, "[@trait|(keys)|(first): @{member} ?= false]", true; "an optional key cannot guarantee a scoped witness")]
+#[test_case("error", MISSING_ERROR, "[@trait|(keys)|(first): @{member} ?= false && @{name} ?= true]", false; "every possible first key satisfies the conjunction")]
+#[test_case("error", MISSING_ERROR, ":not([@trait|(keys): @{name} ?= true && @{member} ?= true])", false; "no possible key satisfies the conjunction")]
+#[test_case("error", MISSING_ERROR, ":not([@trait: x = @{documentation} && @{error|missing} ?= false])", true; "optional right operand leaves the conjunction possible")]
+fn scoped_incomplete_traits(edge: &str, body: &str, filter: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("operation:test(-[{edge}]-> {filter})"),
+        body,
+        None,
+        rejected,
+    );
+}
+
 #[test_case(PINNED_TOPDOWN, None, None; "resolved membership agrees with topdown")]
 #[test_case(PINNED_NEGATION, None, None; "resolved membership agrees with negation")]
 #[test_case(RETURNED_OPERATION, None, None; "resolved operation revisits same error")]
@@ -591,6 +638,9 @@ fn negated_error_capture(assertion: &str, rejected: bool) {
 #[test_case("[@: @{var|e|trait|(values)} {=} @{var|e|trait|error}]", true; "extra trait values prevent complete set equality")]
 #[test_case("[var|e|trait|(keys)|(first)]", false; "required trait supplies a first captured key")]
 #[test_case("[var|e|trait|(keys)|(first) = smithy.api#error]", true; "first captured key need not be error")]
+#[test_case("[@var|e: @{trait|(keys)|(first)|name|missing} ?= false]", false; "possible captured trait key name has no fields")]
+#[test_case("[@var|e|trait|(keys)|(first): @{member} ?= false && @{name} ?= true]", false; "first captured key has a name and no member")]
+#[test_case("[@var|e: @{trait|(values)|(first)|(first)} ?= false]", false; "first consumes captured trait values")]
 #[test_case("[var|e|trait|(values)|(length) = 6]", false; "projected trait values include the required error")]
 #[test_case("[var|e|trait|(values)|(first)|(length) = 6]", true; "an unknown trait may precede the error")]
 #[test_case("[var|e|trait|error != client, server]", false; "projected error differs from one alternative")]
@@ -1622,6 +1672,8 @@ fn scoped_operands(assertion: &str, accepted: bool) {
 #[test_case("@{b|(values)} {<} @{a|(values)} i", false; "null prevents subset")]
 #[test_case("@{a|(values)} {<<} @{b|(values)} i", true; "extra null prevents reverse subset")]
 #[test_case("@{b|(values)} {!=} @{b|(values)}", true; "null prevents case sensitive equality")]
+#[test_case("@{b|(values)|(first)} ?= false", true; "first observes leading null as absent")]
+#[test_case("@{b|(values)|(length)|(first)} = 1", true; "projected lengths filter null before first")]
 fn scoped_null_membership(assertion: &str, accepted: bool) {
     check_document_selector(
         r#"{a:["x"],b:[null,"X"],onlyNull:[null]}"#,
@@ -1841,17 +1893,23 @@ fn recursive_membership_misses_fixed_and_local_results() {
     );
 }
 
-#[test_case(128, ":not(blob)"; "unrelated error 128")]
-#[test_case(256, ":not(blob)"; "unrelated error 256")]
-#[test_case(512, ":not(blob)"; "unrelated error 512")]
-#[test_case(512, ":test(:in(:not(blob)))"; "nested independent predicates")]
-#[test_case(512, ":not([trait|error=client])"; "choice never reached")]
-fn recursive_chain_with_missing_error(count: usize, filter: &str) {
+const CHAIN: &str = "structure :recursive(> :not([trait|error=client]))";
+
+#[test_case(128, "structure :recursive(> :not(blob))"; "unrelated error 128")]
+#[test_case(256, "structure :recursive(> :not(blob))"; "unrelated error 256")]
+#[test_case(512, "structure :recursive(> :not(blob))"; "unrelated error 512")]
+#[test_case(512, "structure :recursive(> :test(:in(:not(blob))))"; "nested independent predicates")]
+#[test_case(512, CHAIN; "choice never reached")]
+#[test_case(512, &format!(":root({CHAIN})"); "root chain")]
+#[test_case(512, &format!(":is({CHAIN}, blob)"); "union chain")]
+#[test_case(512, &format!(":is(:root({CHAIN}), blob) structure"); "fixed chain with suffix")]
+#[test_case(512, &format!(":is({CHAIN}, :root(blob)) structure"); "local chain with suffix")]
+fn recursive_chain_with_missing_error(count: usize, selector: &str) {
     let mut body = String::from("operation Bad { errors: [Missing] }\n@mark structure S0 {}\n");
     for index in 1..count {
         writeln!(body, "structure S{index} {{ tail: S{} }}", index - 1).unwrap();
     }
-    check_unknown_targets(&format!("structure :recursive(> {filter})"), &body, 1);
+    check_unknown_targets(selector, &body, 1);
 }
 
 #[test_case("structure ~> [id=example#End]"; "all structure starts")]
