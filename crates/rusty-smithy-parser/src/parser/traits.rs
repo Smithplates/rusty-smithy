@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use rusty_smithy_ast::{Annotations, SpannedText, Statement, StatementKind, Trait};
 
-use super::{Kind, ParseError, Parser};
+use super::{Kind, ParseError, Parser, node::BlockChoices};
 
 const DOCUMENTATION_INDENT: [char; 3] = [' ', '\t', ','];
 
@@ -25,7 +25,10 @@ impl Parser<'_> {
         });
     }
 
-    pub(super) fn parse_annotations(&mut self) -> Result<Annotations, ParseError> {
+    pub(super) fn parse_annotations(
+        &mut self,
+        choices: &mut BlockChoices,
+    ) -> Result<Annotations, ParseError> {
         let documentation = if self.adjacent_documentation.take() == Some(self.current.span.start) {
             self.dangling_documentation.pop().map(|span| {
                 let value = self.source[span.clone()]
@@ -46,20 +49,20 @@ impl Parser<'_> {
         };
         Ok(Annotations {
             documentation,
-            traits: self.parse_traits()?,
+            traits: self.parse_traits(choices)?,
         })
     }
 
-    fn parse_traits(&mut self) -> Result<Vec<Trait>, ParseError> {
+    fn parse_traits(&mut self, choices: &mut BlockChoices) -> Result<Vec<Trait>, ParseError> {
         let mut traits = Vec::new();
         while self.current.kind == Kind::At {
-            traits.push(self.parse_trait()?);
+            traits.push(self.parse_trait(choices)?);
             self.skip_whitespace();
         }
         Ok(traits)
     }
 
-    fn parse_trait(&mut self) -> Result<Trait, ParseError> {
+    fn parse_trait(&mut self, choices: &mut BlockChoices) -> Result<Trait, ParseError> {
         let start = self.expect(Kind::At, "expected @ before trait")?.start;
         let id = self.parse_root_or_member_id("expected trait ID")?;
         let _ = self.advance();
@@ -69,7 +72,7 @@ impl Parser<'_> {
             let value = if self.current.kind == Kind::RightParen {
                 None
             } else {
-                Some(self.parse_trait_value()?)
+                Some(self.parse_trait_value(choices)?)
             };
             self.skip_whitespace();
             let _ = self.expect(Kind::RightParen, "expected ) after trait value")?;
@@ -94,22 +97,24 @@ impl Parser<'_> {
         }
         self.skip_whitespace();
         let is_block = self.current.kind == Kind::LeftBrace;
-        let traits = if is_block {
-            let _ = self.advance();
-            self.skip_whitespace();
-            let traits = self.parse_traits()?;
-            let _ = self.expect(Kind::RightBrace, "expected } after apply traits")?;
-            traits
-        } else {
-            vec![self.parse_trait()?]
-        };
-        Ok(Statement {
-            span: start..self.current.span.start,
-            kind: StatementKind::Apply {
-                target: self.name(target),
-                is_block,
-                traits,
-            },
+        self.with_block_choices(|parser, choices| {
+            let traits = if is_block {
+                let _ = parser.advance();
+                parser.skip_whitespace();
+                let traits = parser.parse_traits(choices)?;
+                let _ = parser.expect(Kind::RightBrace, "expected } after apply traits")?;
+                traits
+            } else {
+                vec![parser.parse_trait(choices)?]
+            };
+            Ok(Statement {
+                span: start..parser.current.span.start,
+                kind: StatementKind::Apply {
+                    target: parser.name(target.clone()),
+                    is_block,
+                    traits,
+                },
+            })
         })
     }
 }
