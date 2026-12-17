@@ -131,15 +131,13 @@ pub(super) struct Graph<'a> {
     pub nodes: Vec<Vertex<'a>>,
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
+    pub has_missing_errors: bool,
     pub string_targets: Vec<usize>,
     missing: Vec<MissingEdge<'a>>,
 }
 
 impl<'a> Graph<'a> {
-    pub(super) fn new(
-        model: &'a Model,
-        missing_members: Option<&'a BTreeMap<String, String>>,
-    ) -> Self {
+    pub(super) fn new(model: &'a Model, recovery: Option<&'a super::Recovery<'_>>) -> Self {
         let mut graph = Self::default();
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
@@ -185,7 +183,21 @@ impl<'a> Graph<'a> {
                 graph.nodes[index].traits = Some(Cow::Owned(view));
             }
         }
-        graph.link_declared(missing_members);
+        if let Some(recovery) = recovery {
+            for (owner, errors) in recovery.missing_errors {
+                if let Some(&source) = graph.ids.get(owner) {
+                    for target in errors {
+                        graph.missing.push(MissingEdge {
+                            owner: source,
+                            label: "error",
+                            target,
+                            kind: TargetKind::Error,
+                        });
+                    }
+                }
+            }
+        }
+        graph.link_declared(recovery.map(|r| r.missing_members));
         graph
     }
 
@@ -334,6 +346,7 @@ impl<'a> Graph<'a> {
                 // Operation and service errors require @error, but the
                 // relationship says nothing about its client/server value.
                 self.push(id, "structure", None);
+                self.has_missing_errors = true;
                 self.nodes[dest].required_trait = Some(crate::operation::ERROR);
                 let _ = self.edge(dest, "trait", crate::operation::ERROR);
                 return dest;
@@ -368,8 +381,8 @@ impl<'a> Graph<'a> {
             if let EntityRef::Service(service) = entity {
                 self.nodes[source].version = Some(service.version.as_deref().unwrap_or_default());
             }
-            for (property, target) in entity.relationships() {
-                let label = match property {
+            for edge in entity.relationships() {
+                let label = match edge.role {
                     "errors" => "error",
                     "operations" => "operation",
                     "resources" => "resource",
@@ -378,13 +391,14 @@ impl<'a> Graph<'a> {
                     "collectionOperations" => "collectionOperation",
                     lifecycle => lifecycle,
                 };
-                self.relationship(source, label, target, target_kind(label));
+                self.relationship(source, label, edge.target, target_kind(label));
             }
             return;
         }
         match shape {
             ResolvedShape::Operation(op) => {
-                for (label, target) in op.effective_relationships() {
+                for (role, target) in op.relationships().filter(|&(_, id)| id != crate::UNIT) {
+                    let label = if role == "errors" { "error" } else { role };
                     self.relationship(source, label, target, target_kind(label));
                 }
             }

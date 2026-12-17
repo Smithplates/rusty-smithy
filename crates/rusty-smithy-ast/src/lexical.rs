@@ -37,6 +37,12 @@ pub fn is_valid_number(value: &str) -> bool {
 /// Array values can be adjacent, so the exponent scan preserves trailing IDs.
 #[must_use]
 pub fn number_prefix(rest: &str) -> (usize, bool) {
+    number_prefix_with_tags(rest, |_| false)
+}
+
+/// Scan a number before a possible adjacent tagged literal in the active IDL version.
+#[must_use]
+pub fn number_prefix_with_tags(rest: &str, starts_tag: impl FnOnce(&str) -> bool) -> (usize, bool) {
     let is_digit = |ch: char| ch.is_ascii_digit();
     let magnitude = rest.strip_prefix('-').unwrap_or(rest);
     let mut tail = magnitude.trim_start_matches(is_digit);
@@ -54,7 +60,7 @@ pub fn number_prefix(rest: &str) -> (usize, bool) {
         let digits = signed_digits.unwrap_or(exponent);
         let after = digits.trim_start_matches(is_digit);
         let has_digits = digits.len() != after.len();
-        if signed_digits.is_some() || !starts_adjacent_id(after, has_digits) {
+        if signed_digits.is_some() || starts_tag(after) || !starts_adjacent_id(after, has_digits) {
             tail = after;
             valid &= has_digits;
         }

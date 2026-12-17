@@ -106,6 +106,12 @@ impl<'a> Parser<'a> {
             }
             self.skip_space();
         }
+        if steps.len() > 1 {
+            steps.retain(|step| !matches!(step, Step::Type("*")));
+            if steps.is_empty() {
+                steps.push(Step::Type("*"));
+            }
+        }
         (!steps.is_empty()).then(|| Selector {
             steps,
             continuations: super::Cache::default(),
