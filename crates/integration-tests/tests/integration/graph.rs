@@ -1021,6 +1021,40 @@ structure Response {{ {output} }}
     check_errors(&source, &errors);
 }
 
+#[test_case(":test(-[property]-> dataType)"; "rejected placeholder cannot support a direct test")]
+#[test_case(":not(-[property]-> dataType)"; "rejected placeholder still defeats negation")]
+#[test_case(":not(:not(-[property]-> dataType))"; "double negation requires an eligible property")]
+fn declared_operation_evidence_rejects_unused_property_placeholders(predicate: &str) {
+    let selector =
+        format!("service:test(-[operation]-> operation) -[resource]-> resource{predicate}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+@mark resource R {{ properties: {{ unused: T, alsoUnused: T }} }}
+"#
+    );
+    check_errors(
+        &source,
+        &[
+            missing_operation(),
+            (Kind::UnknownTarget("example#T".into()), "T"),
+            (Kind::UnknownTarget("example#T".into()), "T"),
+            (Kind::InvalidResourceField("alsoUnused".into()), "T"),
+            (Kind::InvalidResourceField("unused".into()), "T"),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#R".into(),
+                    trait_id: "example#mark".into(),
+                    selector,
+                },
+                "@mark",
+            ),
+        ],
+    );
+}
+
 #[test_case("", "-[resource]-> resource:not(-[identifier]-> *)", true; "child omits parent identifier")]
 #[test_case(
     "", ":is(-[resource]-> resource, :not(-[resource]-> resource) :root(resource[id|name=Child]))",

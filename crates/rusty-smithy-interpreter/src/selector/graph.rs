@@ -321,10 +321,14 @@ impl<'a> Graph<'a> {
                 .filter(|(key, _)| !rejected.contains(key.as_str()))
                 .map(|(_, target)| target)
                 .collect();
-            for key in rejected {
-                let target = &resource.properties[key];
-                if !supported.contains(target) {
-                    mark_uncertain(self.ids[id], "property", self.ids.get(target).copied());
+            let owner = self.ids[id];
+            // Unresolved targets are linked placeholders outside the ID index.
+            for &(label, dest) in self.nodes[owner].edges(false) {
+                if label == "property"
+                    && let VertexId::Known(target) = &self.nodes[dest].id
+                    && !supported.contains(target)
+                {
+                    mark_uncertain(owner, label, Some(dest));
                 }
             }
         }

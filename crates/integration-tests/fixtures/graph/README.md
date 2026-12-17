@@ -162,6 +162,11 @@ field still supports `-[property]-> string`. With `Missing` defined, pinned
 Java reports the unused field for direct and double-negated traversal, and
 reports `TraitTarget` for single negation.
 
+If both fields are unused and `T` is unresolved, the shared placeholder
+cannot support direct or double-negated traversal but still defeats single
+negation. Rust reports `InvalidTraitTarget` for all three selectors during
+recovery. Pinned Java reports unresolved references without `TraitTarget`.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`
