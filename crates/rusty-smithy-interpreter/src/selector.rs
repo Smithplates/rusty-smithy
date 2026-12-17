@@ -552,7 +552,7 @@ fn optional_error_result(check: impl Fn(ErrorValue) -> Option<bool>) -> Option<b
         .then_some(absent)
 }
 
-impl Step<'_> {
+impl<'a> Step<'a> {
     fn is_filter(&self) -> bool {
         matches!(
             self,
@@ -592,15 +592,29 @@ impl Step<'_> {
     }
 
     fn reads_error_value(&self) -> bool {
+        self.observes_error(attribute::Attribute::reads_error_value)
+    }
+
+    fn observes_error(&self, reads: impl Fn(&attribute::Attribute<'a>) -> bool + Copy) -> bool {
+        let sequence = |steps: &[Self]| steps.iter().any(|step| step.observes_error(reads));
         match self {
-            Self::Attribute(attr) => attr.reads_error_value(),
-            Self::Local(steps) => steps.iter().any(Self::reads_error_value),
-            Self::TopDown(args) => args.iter().any(|arg| arg.steps.reads_error_value()),
-            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => arg.steps.reads_error_value(),
-            Self::Union(args) => args.iter().any(Selector::reads_error_value),
-            Self::Root(_, arg, _) | Self::Recursive(arg, _) => arg.reads_error_value(),
+            Self::Attribute(attr) => reads(attr),
+            Self::Local(steps) => sequence(steps),
+            Self::TopDown(args) => args.iter().any(|arg| sequence(&arg.steps.steps)),
+            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => sequence(&arg.steps.steps),
+            Self::Union(args) => args.iter().any(|arg| sequence(&arg.steps)),
+            Self::Root(_, arg, _) | Self::Recursive(arg, _) => sequence(&arg.steps),
             _ => false,
         }
+    }
+
+    fn needs_optional_layers(&self, following_reads: impl FnOnce() -> usize) -> bool {
+        let reads = match self {
+            Self::Recursive(arg, _) => arg.recursive_exit_reads(following_reads()),
+            Self::Root(..) | Self::Union(_) => following_reads(),
+            _ => return false,
+        };
+        reads != 0 && self.observes_error(attribute::Attribute::observes_error)
     }
 }
 
@@ -745,6 +759,11 @@ impl Selector<'_> {
     fn error_flow(&self) -> ErrorFlow {
         ErrorFlow::of(&self.steps)
     }
+
+    fn recursive_exit_reads(&self, suffix_reads: usize) -> usize {
+        // An exit can feed either the next iteration or the enclosing suffix.
+        (Step::input_reads(&self.steps, 0) + suffix_reads).min(2)
+    }
 }
 
 // Negation needs a definite miss. If no guaranteed witness exists,
@@ -813,7 +832,13 @@ enum Layer {
 
 // One forward construction per selector position and starting frontier.
 // The table lives only while building the current layer graph.
-type Plans = BTreeMap<(usize, Rc<States>), Rc<Recursion>>;
+type Plans = BTreeMap<(usize, Rc<States>, usize), Rc<Recursion>>;
+
+#[derive(Clone, Copy)]
+struct Continuation {
+    goal: Goal,
+    reads: usize,
+}
 
 struct Recursion {
     inputs: Rc<States>,
@@ -1301,8 +1326,11 @@ impl Graph<'_> {
             }
             // Value-independent recursion distributes over all starts.
             // Expand a converged frontier once, then split at its suffix.
-            let suffix = &steps[index..];
-            if self.has_missing_errors && step.needs_error_layers() {
+            let (suffix, tail) = (&steps[index..], &steps[index + 1..]);
+            if self.has_missing_errors && step.needs_error_layers()
+                || self.has_optional_errors
+                    && step.needs_optional_layers(|| Step::input_reads(tail, 0))
+            {
                 let output = self.error_suffix(&current, suffix, goal, selector);
                 current = output.local;
                 fixed.extend(output.fixed);
@@ -1315,7 +1343,7 @@ impl Graph<'_> {
                 .filter(|&&i| {
                     union && self.nodes[i].required_trait.is_some()
                         || self.has_unassigned_optional_error((i, ErrorValue::Unassigned))
-                            && *optional.get_or_init(|| Step::shares_input_choice(suffix))
+                            && *optional.get_or_init(|| Step::input_reads(suffix, 0) > 1)
                 })
                 .copied()
                 .collect();
@@ -1329,7 +1357,6 @@ impl Graph<'_> {
                     break;
                 }
             }
-            let tail = &steps[index + 1..];
             if tail.is_empty() {
                 let output = self.advance_graph(step, current, goal);
                 current = output.local;
@@ -1562,8 +1589,15 @@ impl Graph<'_> {
     ) -> Output {
         let starts = states.clone();
         let mut plans = Plans::new();
-        let layers =
-            self.error_layers(&mut states, steps, evidence, &cache.roots, goal, &mut plans);
+        let continuation = Continuation { goal, reads: 0 };
+        let layers = self.error_layers(
+            &mut states,
+            steps,
+            evidence,
+            &cache.roots,
+            continuation,
+            &mut plans,
+        );
         // Track guaranteed inputs through the shared suffix once. A later
         // split or nested union must not turn them into per-choice queries.
         if !plans.is_empty() {
@@ -1611,12 +1645,11 @@ impl Graph<'_> {
         states: &mut States,
         evidence: Evidence,
         layers: &mut Vec<Layer>,
-        suffix: &[Step<'_>],
+        input_reads: impl Fn() -> usize,
     ) {
         let optional = OnceCell::new();
         let splits_optional = |state| {
-            self.has_unassigned_optional_error(state)
-                && *optional.get_or_init(|| Step::shares_input_choice(suffix))
+            self.has_unassigned_optional_error(state) && *optional.get_or_init(|| input_reads() > 1)
         };
         if states
             .iter()
@@ -1641,12 +1674,14 @@ impl Graph<'_> {
         inputs: States,
         arg: &Selector<'_>,
         evidence: Evidence,
+        reads: usize,
         plans: &mut Plans,
     ) -> Rc<Recursion> {
         let inputs = Rc::new(inputs);
         let key = (
             arg.error_continuations.borrow().position,
             Rc::clone(&inputs),
+            reads,
         );
         if let Some(plan) = plans.get(&key) {
             return Rc::clone(plan);
@@ -1660,11 +1695,14 @@ impl Graph<'_> {
                 &arg.steps,
                 evidence,
                 &RootAnswers::new(),
-                Goal::Set,
+                Continuation {
+                    goal: Goal::Set,
+                    reads,
+                },
                 plans,
             );
             // Stopping here and continuing must use the same choice.
-            self.split_errors(&mut pending, evidence, &mut round, &[]);
+            self.split_errors(&mut pending, evidence, &mut round, || reads);
             rounds.push(round);
             pending.retain(|state| ends.insert(*state) && !inputs.contains(state));
         }
@@ -1685,7 +1723,7 @@ impl Graph<'_> {
         steps: &[Step<'_>],
         evidence: Evidence,
         fixed: &RootAnswers,
-        final_goal: Goal,
+        continuation: Continuation,
         plans: &mut Plans,
     ) -> Vec<Layer> {
         let mut layers = Vec::new();
@@ -1693,17 +1731,36 @@ impl Graph<'_> {
             if states.is_empty() {
                 break;
             }
-            let goal = if index + 1 == steps.len() {
-                final_goal
+            let tail = &steps[index + 1..];
+            let goal = if tail.is_empty() {
+                continuation.goal
             } else {
                 Goal::Set
+            };
+            let following_reads = || {
+                if self.has_optional_errors {
+                    Step::input_reads(tail, continuation.reads)
+                } else {
+                    0
+                }
+            };
+            let following = || Continuation {
+                goal,
+                reads: following_reads(),
             };
             // A positive closure has a witness iff its first step does.
             // Keep each choice's witness and shared roots in the same layers.
             if let Step::Recursive(arg, _) = step
                 && matches!(goal, Goal::Exists)
             {
-                layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal, plans));
+                layers.extend(self.error_layers(
+                    states,
+                    &arg.steps,
+                    evidence,
+                    fixed,
+                    following(),
+                    plans,
+                ));
                 continue;
             }
             if let Step::Root(root, arg, _) = step {
@@ -1716,30 +1773,44 @@ impl Graph<'_> {
                     // Share the entire continuation under this evidence instead.
                     states.extend((0..self.root_count).map(|i| (i, ErrorValue::Unassigned)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
-                    layers.extend(
-                        self.error_layers(states, &arg.steps, evidence, fixed, goal, plans),
-                    );
+                    layers.extend(self.error_layers(
+                        states,
+                        &arg.steps,
+                        evidence,
+                        fixed,
+                        following(),
+                        plans,
+                    ));
                 }
                 continue;
             }
-            self.split_errors(states, evidence, &mut layers, &steps[index..]);
+            self.split_errors(states, evidence, &mut layers, || {
+                Step::input_reads(&steps[index..], continuation.reads)
+            });
             let inputs = std::mem::take(states);
             // Possible paths need the same pinned transitions and suffix
             // as definite ones. A vertex-only frontier loses their guards.
             if let Step::Recursive(arg, _) = step
-                && arg.needs_error_choices(false)
+                && (arg.needs_error_choices(false)
+                    || self.has_optional_errors && step.needs_optional_layers(following_reads))
             {
-                let plan = self.recursive_plan(inputs, arg, evidence, plans);
+                let reads = if self.has_optional_errors {
+                    arg.recursive_exit_reads(following_reads())
+                } else {
+                    0
+                };
+                let plan = self.recursive_plan(inputs, arg, evidence, reads, plans);
                 states.extend(plan.ends.iter().copied());
                 layers.push(Layer::Recursive(plan, OnceCell::new()));
             } else if let Step::Union(args) = step
                 && !args.is_empty()
             {
                 let mut arms = Vec::new();
+                let following = following();
                 for arg in args {
                     let mut arm = inputs.clone();
                     arms.push(
-                        self.error_layers(&mut arm, &arg.steps, evidence, fixed, goal, plans),
+                        self.error_layers(&mut arm, &arg.steps, evidence, fixed, following, plans),
                     );
                     states.append(&mut arm);
                 }
@@ -1889,7 +1960,7 @@ impl Graph<'_> {
                 &arg.steps,
                 evidence,
                 &steps.roots,
-                goal,
+                Continuation { goal, reads: 0 },
                 &mut Plans::new(),
             );
             Self::resolve_states(states, &layers, goal, &mut steps, |state| {
@@ -1971,17 +2042,21 @@ impl Graph<'_> {
                 .all(|value| self.error_filter((i, value), step) == Some(true));
         }
         let state = (i, ErrorValue::Unassigned);
-        if self.nodes[i].traits.is_none()
-            || matches!(step, Step::Type(_) | Step::Attribute(_) | Step::Local(_))
-        {
+        if self.nodes[i].traits.is_none() {
             // Negating an unknown predicate cannot prove a placeholder matches.
             return self.error_filter(state, step) == Some(true);
         }
         match step {
+            Step::Local(steps) if !step.has_guarded_filter() => {
+                steps.iter().all(|step| self.matches_filter(step, i))
+            }
+            Step::Union(arms) => arms
+                .iter()
+                .any(|arm| arm.steps.iter().all(|step| self.matches_filter(step, i))),
             Step::Test(arg) => arg.test(self, i, false),
             Step::Not(arg) => !arg.test(self, i, false),
             Step::In(arg) => arg.test(self, i, true),
-            _ => false,
+            _ => self.error_filter(state, step) == Some(true),
         }
     }
 
