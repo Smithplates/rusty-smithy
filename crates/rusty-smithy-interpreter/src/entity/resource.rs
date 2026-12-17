@@ -56,10 +56,30 @@ impl Model {
         Ok(())
     }
 
+    // A shared child must bind every parent identifier, but each operation
+    // needs only one check regardless of the number of parents.
+    pub(super) fn parent_identifiers(&self) -> BTreeMap<&str, BTreeSet<&str>> {
+        let mut inherited = BTreeMap::<_, BTreeSet<_>>::new();
+        for (id, shape) in &self.shapes {
+            if let ResolvedShape::Resource(parent) = shape
+                && !self.is_mixin(id)
+            {
+                for child in &parent.resources {
+                    inherited
+                        .entry(child.as_str())
+                        .or_default()
+                        .extend(parent.identifiers.keys().map(String::as_str));
+                }
+            }
+        }
+        inherited
+    }
+
     pub(super) fn check_resource<E>(
         &self,
         id: &str,
         resource: &ResolvedResource,
+        inherited: Option<&BTreeSet<&str>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let identifiers: BTreeSet<_> = resource
@@ -91,34 +111,16 @@ impl Model {
                         )?;
                     }
                 }
-                for edge in nested.bindings() {
-                    if let Some(ResolvedShape::Operation(operation)) = self.shapes.get(edge.target)
-                        && let Ok(bindings) =
-                            self.identifier_bindings(nested, &operation.input, false)
-                        && !resource
-                            .identifiers
-                            .keys()
-                            .all(|name| bindings.contains_key(name.as_str()))
-                    {
-                        report(
-                            child,
-                            edge,
-                            DiagnosticKind::InvalidRelationship {
-                                property: edge.role,
-                                target: edge.target.into(),
-                            },
-                        )?;
-                    }
-                }
             }
         }
-        self.check_operation_bindings(id, resource, report)
+        self.check_operation_bindings(id, resource, inherited, report)
     }
 
     fn check_operation_bindings<E>(
         &self,
         id: &str,
         resource: &ResolvedResource,
+        inherited: Option<&BTreeSet<&str>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
@@ -137,6 +139,9 @@ impl Model {
                 }
             };
             if (bindings.len() == resource.identifiers.len()) == collection
+                || (collection
+                    && inherited
+                        .is_some_and(|names| names.iter().any(|name| !bindings.contains_key(name))))
                 || !self.has_lifecycle_traits(role, target)
             {
                 report(
@@ -201,6 +206,9 @@ impl Model {
                     // Already reported by check_explicit_identifiers.
                     return Err(None);
                 };
+                if name.is_empty() {
+                    return Err(None);
+                }
                 if (!inferred && !resource.identifiers.contains_key(name))
                     || !required
                     || !self.is_string_target(namespace(structure), &member.target)

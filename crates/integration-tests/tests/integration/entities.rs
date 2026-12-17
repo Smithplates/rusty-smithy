@@ -609,11 +609,16 @@ fn detects_reconvergence_after_independent_paths_join(fork: &str, other: &str) {
     );
 }
 
-#[test_case(100, 1; "forks above one diamond")]
-#[test_case(0, 100; "chain of diamonds")]
-#[test_case(3, 4; "forks above multiple diamonds")]
-fn reports_each_duplicate_resource_binding_once(forks: usize, diamonds: usize) {
+#[test_case(100, 1, false; "forks above one diamond")]
+#[test_case(0, 100, false; "chain of diamonds")]
+#[test_case(3, 4, false; "forks above multiple diamonds")]
+#[test_case(0, 100, true; "service above chain of diamonds")]
+#[test_case(0, 1, true; "service and containment share a diamond")]
+fn reports_each_duplicate_resource_binding_once(forks: usize, diamonds: usize, service: bool) {
     let mut source = HEADER.to_owned();
+    if service {
+        source.push_str("service S {resources: [R0]}\n");
+    }
     for i in 0..forks + diamonds {
         writeln!(source, "resource R{i} {{resources: [R{} A{i}]}}", i + 1).unwrap();
         if i < forks {
@@ -634,6 +639,87 @@ fn reports_each_duplicate_resource_binding_once(forks: usize, diamonds: usize) {
         );
         assert_eq!(&source[diagnostic.primary.span.clone()], name);
     }
+}
+
+#[test_case("resource A {resources:[B]}\nresource B {}", "ns#B"; "direct and nested resource")]
+#[test_case("resource A {resources:[C]}\nresource B {resources:[C]}\nresource C {}", "ns#C"; "distinct service roots share resource")]
+fn detects_service_only_resource_diamonds(resources: &str, target: &str) {
+    let source = format!("{HEADER}service S {{resources:[A B]}}\n{resources}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("service", &doc)]);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::MultipleBindings(target.into())
+    );
+}
+
+#[test_case("operations", "id: String"; "instance operation misses inherited identifier")]
+#[test_case("collectionOperations", "id: String local: String"; "collection operation misses inherited identifier")]
+fn shared_child_reports_one_invalid_operation(role: &'static str, identifiers: &str) {
+    let mut source = format!(
+        "{HEADER}resource Child {{identifiers: {{{identifiers}}} {role}: [Op]}}\noperation Op {{}}\n"
+    );
+    for index in 0..100 {
+        writeln!(
+            source,
+            "resource Parent{index} {{identifiers: {{id: String}} resources: [Child]}}"
+        )
+        .unwrap();
+    }
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("parents", &doc)]);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::InvalidRelationship {
+            property: role,
+            target: "ns#Op".into(),
+        }
+    );
+}
+
+#[test_case("A B", 1; "two operation owners")]
+#[test_case("A B C", 2; "three operation owners")]
+fn repeated_service_closures_report_each_conflicting_owner_once(owners: &str, expected: usize) {
+    let mut source = format!("{HEADER}operation Op {{}}\n");
+    for owner in owners.split_whitespace() {
+        writeln!(source, "resource {owner} {{operations: [Op]}}").unwrap();
+    }
+    for index in 0..100 {
+        writeln!(source, "service S{index} {{resources: [{owners}]}}").unwrap();
+    }
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("services", &doc)]);
+    assert_eq!(report.diagnostics.len(), expected);
+    for diagnostic in report.diagnostics {
+        assert_eq!(
+            diagnostic.kind,
+            DiagnosticKind::MultipleBindings("ns#Op".into())
+        );
+        assert_eq!(&source[diagnostic.primary.span], "Op");
+    }
+}
+
+#[test_case("\"\""; "empty identifier")]
+#[test_case("42"; "non-string identifier")]
+fn invalid_explicit_name_reports_only_the_member(value: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} operations: [Op]}}\noperation Op {{input := {{@required @resourceIdentifier({value}) alias: String}}}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    let [schema, binding] = report.diagnostics.as_slice() else {
+        panic!("expected schema and binding diagnostics: {report:?}");
+    };
+    assert!(
+        matches!(&schema.kind, DiagnosticKind::InvalidTraitValue { trait_id, .. }
+        if trait_id == "smithy.api#resourceIdentifier")
+    );
+    assert_eq!(
+        binding.kind,
+        DiagnosticKind::InvalidResourceField("alias".into())
+    );
 }
 
 #[test_case(1500, ""; "linear tail")]

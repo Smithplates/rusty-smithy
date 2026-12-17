@@ -15,7 +15,17 @@ impl Model {
         let mut active = BTreeSet::new();
         let mut done = BTreeSet::new();
         let mut order = Vec::new();
+        let mut incoming: BTreeMap<_, Rc<BTreeSet<_>>> = BTreeMap::new();
         for (root, shape) in &self.shapes {
+            // Include service forks here so that service closure validation
+            // need not report the same resource edges a second time.
+            if let ResolvedShape::Service(service) = shape
+                && service.resources.len() > 1
+            {
+                for child in &service.resources {
+                    let _ = Rc::make_mut(incoming.entry(child).or_default()).insert(root);
+                }
+            }
             if !matches!(shape, ResolvedShape::Resource(_)) || done.contains(root) {
                 continue;
             }
@@ -50,7 +60,6 @@ impl Model {
         }
         // Propagate the outermost forks in parent-first order. Two paths
         // collide only if they share a fork. Linear tails reuse the same set.
-        let mut incoming = BTreeMap::new();
         for id in order.into_iter().rev() {
             let _ = done.remove(id);
             let ResolvedShape::Resource(resource) = &self.shapes[id] else {
@@ -142,10 +151,11 @@ impl Model {
         seen
     }
 
-    pub(super) fn check_service<E>(
-        &self,
-        root: &str,
+    pub(super) fn check_service<'a, E>(
+        &'a self,
+        root: &'a str,
         service: &ResolvedService,
+        reported: &mut BTreeSet<(&'a str, &'a str)>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         // Keep rejected edges when collecting the remaining entity diagnostics.
@@ -179,12 +189,11 @@ impl Model {
             if let Some(entity) = shape.entity() {
                 for edge in entity.relationships() {
                     let target = edge.target;
-                    if matches!(
-                        self.shapes.get(target),
-                        Some(ResolvedShape::Operation(_) | ResolvedShape::Resource(_))
-                    ) && bindings
-                        .insert(target, id)
-                        .is_some_and(|previous| previous != id)
+                    if matches!(self.shapes.get(target), Some(ResolvedShape::Operation(_)))
+                        && bindings
+                            .insert(target, id)
+                            .is_some_and(|previous| previous != id)
+                        && reported.insert((id, target))
                     {
                         report(id, edge, DiagnosticKind::MultipleBindings(target.into()))?;
                     }
