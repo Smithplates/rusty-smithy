@@ -14,7 +14,7 @@ fn is_filtered_closure(steps: &[Step<'_>]) -> bool {
 }
 
 #[derive(PartialEq, Eq)]
-enum Effect {
+pub(super) enum Effect {
     Filter,
     Exclusion,
     Traversal,
@@ -37,7 +37,7 @@ impl Effect {
 }
 
 impl Step<'_> {
-    fn effect(&self) -> Effect {
+    pub(super) fn effect(&self) -> Effect {
         match self {
             Self::Not(arg) if arg.steps.needs_error_choices(false) => Effect::Exclusion,
             Self::Union(arms) => Effect::of(arms.iter().flat_map(|arm| &arm.steps)),

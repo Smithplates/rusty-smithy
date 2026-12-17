@@ -11,6 +11,7 @@ use crate::{
 };
 use choices::Witness;
 use graph::Graph;
+use parser::Effect;
 
 mod attribute;
 mod choices;
@@ -466,6 +467,32 @@ impl Step<'_> {
         )
     }
 
+    fn preserves_input(&self) -> bool {
+        self.effect() != Effect::Traversal
+    }
+
+    fn has_error_guard(&self) -> bool {
+        match self {
+            Self::Test(arg) | Self::In(arg) | Self::Not(arg) => {
+                arg.steps.needs_error_choices(false)
+            }
+            Self::Union(arms) => arms
+                .iter()
+                .flat_map(|arm| &arm.steps)
+                .any(Self::has_error_guard),
+            _ => false,
+        }
+    }
+
+    fn joins_error_guard(&self, tail: &[Self]) -> bool {
+        self.preserves_input()
+            && self.has_error_guard()
+            && tail
+                .iter()
+                .take_while(|step| step.preserves_input())
+                .any(Self::has_error_guard)
+    }
+
     fn needs_error_layers(&self) -> bool {
         match self {
             Self::Union(args) => ErrorFlow::union(args).needs_layers(),
@@ -638,6 +665,36 @@ impl Evidence {
             Self::Definite => Self::Possible,
             Self::Possible => Self::Definite,
         }
+    }
+
+    fn for_steps<'s>(
+        self,
+        steps: &'s [Step<'_>],
+        in_alternative: bool,
+    ) -> impl Iterator<Item = Self> + 's {
+        steps
+            .chunk_by(move |left, right| {
+                self == Self::Ordinary && left.preserves_input() && right.preserves_input()
+            })
+            .flat_map(move |group| {
+                // Ordinary exclusion can admit an uncertain match. When
+                // alternatives contribute a shared output, a conjunction
+                // must keep every endpoint choice until its guards agree.
+                let joined = group.len() > 1
+                    && (in_alternative || group.iter().any(|step| matches!(step, Step::Union(_))))
+                    && group
+                        .iter()
+                        .filter(|step| step.has_error_guard())
+                        .nth(1)
+                        .is_some();
+                group.iter().map(move |step| {
+                    if joined && step.effect() == Effect::Exclusion {
+                        Self::Definite
+                    } else {
+                        self
+                    }
+                })
+            })
     }
 }
 
@@ -1161,7 +1218,9 @@ impl Graph<'_> {
             }
             // Value-independent recursion distributes over all starts.
             // Expand a converged frontier once, then split at its suffix.
-            let layered = self.has_missing_errors && step.needs_error_layers();
+            let tail = &steps[index + 1..];
+            let layered = self.has_missing_errors
+                && (step.needs_error_layers() || step.joins_error_guard(tail));
             if layered || (self.has_missing_errors && matches!(step, Step::Union(_))) {
                 let recover =
                     |starts: &Matches| self.error_suffix(starts, &steps[index..], goal, selector);
@@ -1187,7 +1246,6 @@ impl Graph<'_> {
                     }
                 }
             }
-            let tail = &steps[index + 1..];
             if tail.is_empty() {
                 let output = self.advance_graph(step, current, goal);
                 current = output.local;
@@ -1417,8 +1475,14 @@ impl Graph<'_> {
     ) -> Output {
         let starts = states.clone();
         let mut plans = Plans::new();
-        let layers =
-            self.error_layers(&mut states, steps, evidence, &cache.roots, goal, &mut plans);
+        let layers = self.error_layers(
+            &mut states,
+            steps,
+            evidence,
+            &cache.roots,
+            (goal, false),
+            &mut plans,
+        );
         // Track guaranteed inputs through the shared suffix once. A later
         // split or nested union must not turn them into per-choice queries.
         if !plans.is_empty() {
@@ -1499,7 +1563,7 @@ impl Graph<'_> {
                 &arg.steps,
                 evidence,
                 &RootAnswers::new(),
-                Goal::Set,
+                (Goal::Set, false),
                 plans,
             );
             // Stopping here and continuing must use the same choice.
@@ -1524,11 +1588,12 @@ impl Graph<'_> {
         steps: &[Step<'_>],
         evidence: Evidence,
         fixed: &RootAnswers,
-        final_goal: Goal,
+        (final_goal, in_alternative): (Goal, bool),
         plans: &mut Plans,
     ) -> Vec<Layer> {
         let mut layers = Vec::new();
-        for (index, step) in steps.iter().enumerate() {
+        let modes = evidence.for_steps(steps, in_alternative);
+        for ((index, step), mode) in steps.iter().enumerate().zip(modes) {
             if states.is_empty() {
                 break;
             }
@@ -1542,7 +1607,14 @@ impl Graph<'_> {
             if let Step::Recursive(arg, _) = step
                 && matches!(goal, Goal::Exists)
             {
-                layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal, plans));
+                layers.extend(self.error_layers(
+                    states,
+                    &arg.steps,
+                    evidence,
+                    fixed,
+                    (goal, in_alternative),
+                    plans,
+                ));
                 continue;
             }
             if let Step::Root(root, arg, _) = step {
@@ -1555,9 +1627,14 @@ impl Graph<'_> {
                     // Share the entire continuation under this evidence instead.
                     states.extend((0..self.root_count).map(|i| (i, None)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
-                    layers.extend(
-                        self.error_layers(states, &arg.steps, evidence, fixed, goal, plans),
-                    );
+                    layers.extend(self.error_layers(
+                        states,
+                        &arg.steps,
+                        evidence,
+                        fixed,
+                        (goal, in_alternative),
+                        plans,
+                    ));
                 }
                 continue;
             }
@@ -1577,14 +1654,19 @@ impl Graph<'_> {
                 let mut arms = Vec::new();
                 for arg in args {
                     let mut arm = inputs.clone();
-                    arms.push(
-                        self.error_layers(&mut arm, &arg.steps, evidence, fixed, goal, plans),
-                    );
+                    arms.push(self.error_layers(
+                        &mut arm,
+                        &arg.steps,
+                        mode,
+                        fixed,
+                        (goal, true),
+                        plans,
+                    ));
                     states.append(&mut arm);
                 }
                 layers.push(Layer::Union(arms));
             } else {
-                layers.push(self.error_paths(inputs, states, step, evidence, fixed));
+                layers.push(self.error_paths(inputs, states, step, mode, fixed));
             }
         }
         layers
@@ -1598,13 +1680,7 @@ impl Graph<'_> {
         evidence: Evidence,
         fixed: &RootAnswers,
     ) -> Layer {
-        let guarded = match step {
-            Step::TopDown(_) => true,
-            Step::Test(arg) | Step::In(arg) | Step::Not(arg) => {
-                arg.steps.needs_error_choices(false)
-            }
-            _ => false,
-        };
+        let guarded = matches!(step, Step::TopDown(_)) || step.has_error_guard();
         if guarded {
             let filters = inputs
                 .into_iter()
@@ -1734,7 +1810,7 @@ impl Graph<'_> {
                 &arg.steps,
                 evidence,
                 &steps.roots,
-                goal,
+                (goal, false),
                 &mut Plans::new(),
             );
             Self::resolve_states(states, &layers, goal, &mut steps, |state| {

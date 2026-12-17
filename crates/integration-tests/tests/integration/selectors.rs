@@ -21,6 +21,9 @@ const REVERSED_GATE: &str =
 const INDEPENDENT_GATE: &str = "operation:not(:not(-[error]-> [id|name=A][trait|error=client]) :test(-[error]-> [id|name=B][trait|error=client]))";
 const TOPDOWN_EXCLUSION: &str =
     "operation:topdown(:not(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])";
+const CONTRADICTORY_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server]):not(-[error]-> [trait|error=server]))";
+const COMPLEMENTARY_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]), :test(-[error]-> [trait|error=server]):not(-[error]-> [trait|error=client]))";
+const INDEPENDENT_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [id|name=A][trait|error=client]):not(-[error]-> [id|name=B][trait|error=client]), :test(-[error]-> [id|name=A][trait|error=server]))";
 const SPLIT_TOPDOWN: &str = "operation:topdown(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
 const SPLIT_TEST: &str = "operation:test(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
 const SPLIT_IN: &str = "operation:in(:is([id|name=A] -[error]-> [trait|error=client] <-[error]- [id|name=A], [id|name=B] -[error]-> [trait|error=server] <-[error]- [id|name=B]))";
@@ -632,6 +635,36 @@ fn possible_gated_exclusions(selector: &str) {
 #[test_case("service:test(:topdown(:test(-[error]-> [trait|error=client], operation :root(service -[error]-> [trait|error=server]))) operation)", "@mark service S { operations: [O], errors: [Missing] }\noperation O {}", false; "local admission complements inherited inclusion")]
 fn incomplete_conditional_filters(selector: &str, body: &str, rejected: bool) {
     check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test_case(CONTRADICTORY_FILTER_ARMS, "@mark operation S { errors: [Missing] }", 1, Some("example#S"); "contradictory arms cannot qualify the operation")]
+#[test_case("operation:is(:not(-[error]-> [trait|error=client]):test(-[error]-> [trait|error=client]), :not(-[error]-> [trait|error=server]):test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "reversed contradictory arms cannot qualify the operation")]
+#[test_case("operation:is(:in(-[error]-> [trait|error=client] <-[error]-):test(:not(-[error]-> [trait|error=client])), :in(-[error]-> [trait|error=server] <-[error]-):test(:not(-[error]-> [trait|error=server])))", MISSING_ERROR, 1, Some("example#S"); "wrapped negation conflicts with the membership guard")]
+#[test_case("operation:is(:is(:test(-[error]-> [trait|error=client]), service):not(-[error]-> [trait|error=client]), :is(:test(-[error]-> [trait|error=server]), service):not(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "input preserving alternatives retain their neighboring exclusions")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, MISSING_ERROR, 1, None; "compatible arms cover both choices")]
+#[test_case("operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client][trait|documentation]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "possible documentation prevents a definite client witness")]
+#[test_case("operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server][trait|documentation]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, None; "opposite endpoint value rules out possible documentation")]
+#[test_case(INDEPENDENT_FILTER_ARMS, "@mark operation S { errors: [A, B] }", 2, Some("example#S"); "independent exclusion leaves the both clients gap")]
+#[test_case(&format!("operation:is({INDEPENDENT_FILTER_ARMS}, :test(-[error]-> [id|name=B][trait|error=client]))"), "@mark operation S { errors: [A, B] }", 2, None; "an independent arm covers the remaining gap")]
+fn negation_in_guarded_filter_arms(
+    selector: &str,
+    body: &str,
+    unresolved: usize,
+    rejected: Option<&str>,
+) {
+    check_guarded_selection(selector, body, unresolved, rejected);
+}
+
+#[test_case(CONTRADICTORY_FILTER_ARMS, "client", Some("example#S"); "client does not satisfy conflicting gates")]
+#[test_case(CONTRADICTORY_FILTER_ARMS, "server", Some("example#S"); "server does not satisfy conflicting gates")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, "client", None; "client satisfies its compatible arm")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, "server", None; "server satisfies its compatible arm")]
+fn resolved_negation_in_guarded_filter_arms(selector: &str, value: &str, rejected: Option<&str>) {
+    check_marked_selector(
+        selector,
+        &format!("@mark operation S {{ errors: [E] }}\n@error(\"{value}\") structure E {{}}"),
+        rejected,
+    );
 }
 
 #[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z", None; "split topdown starts converge on the same output")]
