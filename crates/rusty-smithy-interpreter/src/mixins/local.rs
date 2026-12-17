@@ -32,31 +32,38 @@ type Occurrence = (String, usize);
 pub(crate) struct Occurrences {
     roots: HashMap<String, HashMap<usize, usize>>,
     incompatible: HashSet<String>,
-    members: HashMap<String, BTreeMap<usize, bool>>,
+    members: HashMap<String, BTreeMap<usize, MemberSite>>,
     rejected: HashMap<String, HashSet<usize>>,
     contested: HashSet<String>,
 }
 
-impl Occurrences {
-    pub(crate) fn needs_default_checks(&self) -> bool {
-        !self.incompatible.is_empty() || !self.contested.is_empty()
-    }
+struct MemberSite {
+    target: String,
+    target_group: Option<usize>,
+    owner_group: usize,
+    rejected: bool,
+}
 
+#[derive(Clone, Copy)]
+pub(crate) enum DefaultOwner {
+    Selected(usize),
+    Ambiguous,
+    Missing,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum DefaultGroup {
+    Indexed(usize, Option<usize>),
+    Unindexed(usize),
+}
+
+impl Occurrences {
     pub(crate) fn is_incompatible(&self, root: &str) -> bool {
         self.incompatible.contains(root)
     }
 
     pub(crate) fn affects_default(&self, id: &str, target: &str) -> bool {
         self.contested.contains(id) || self.is_incompatible(target)
-    }
-
-    pub(crate) fn are_compatible(&self, root: &str, first: usize, second: usize) -> bool {
-        first == second
-            || self.roots.get(root).is_some_and(|groups| {
-                groups
-                    .get(&first)
-                    .is_some_and(|group| groups.get(&second) == Some(group))
-            })
     }
 
     pub(crate) fn is_rejected(&self, member: &str, file: usize) -> Option<bool> {
@@ -77,21 +84,62 @@ impl Occurrences {
         })
     }
 
-    pub(crate) fn external_owner(&self, id: &str, canonical: usize) -> Option<usize> {
-        let Some(members) = self.members.get(id) else {
-            return Some(canonical);
-        };
-        if members.get(&canonical) == Some(&false) {
-            return Some(canonical);
+    fn member_group(
+        &self,
+        site: &MemberSite,
+        application: Option<usize>,
+    ) -> (usize, Option<usize>) {
+        let target = application
+            .and_then(|file| self.roots.get(&site.target)?.get(&file).copied())
+            .or(site.target_group);
+        (site.owner_group, target)
+    }
+
+    pub(crate) fn default_group(
+        &self,
+        id: &str,
+        owner: usize,
+        application: Option<usize>,
+    ) -> DefaultGroup {
+        if let Some(site) = self.members.get(id).and_then(|members| members.get(&owner)) {
+            let (owner, target) = self.member_group(site, application);
+            return DefaultGroup::Indexed(owner, target);
         }
-        let mut eligible = members.iter().filter(|&(_, rejected)| !rejected);
-        let Some((&owner, _)) = eligible.next() else {
-            return members.contains_key(&canonical).then_some(canonical);
+        self.roots
+            .get(id)
+            .and_then(|groups| groups.get(&owner))
+            .map_or(DefaultGroup::Unindexed(owner), |&group| {
+                DefaultGroup::Indexed(group, None)
+            })
+    }
+
+    pub(crate) fn external_default_owner(
+        &self,
+        id: &str,
+        file: usize,
+        canonical: usize,
+    ) -> DefaultOwner {
+        let Some(members) = self.members.get(id) else {
+            return DefaultOwner::Selected(canonical);
         };
-        let (root, _) = id.split_once('$')?;
-        eligible
-            .all(|(&file, _)| self.are_compatible(root, owner, file))
-            .then_some(owner)
+        let mut eligible = members.iter().filter(|(_, site)| !site.rejected);
+        let Some((&owner, site)) = eligible.next() else {
+            return if members.contains_key(&canonical) {
+                DefaultOwner::Selected(canonical)
+            } else {
+                DefaultOwner::Missing
+            };
+        };
+        let group = self.member_group(site, Some(file));
+        if eligible.any(|(_, candidate)| self.member_group(candidate, Some(file)) != group) {
+            return DefaultOwner::Ambiguous;
+        }
+        DefaultOwner::Selected(
+            members
+                .get(&canonical)
+                .filter(|site| !site.rejected)
+                .map_or(owner, |_| canonical),
+        )
     }
 }
 
@@ -363,27 +411,12 @@ impl<'d> LocalMixins<'d> {
         result
     }
 
-    pub(crate) fn settle_root_defaults(
-        &self,
-        declarations: &Declarations<'_>,
-        defaults: &mut defaults::Sources,
-    ) {
+    pub(crate) fn settle_defaults(&self, defaults: &mut defaults::Sources) {
         for scope in &self.default_parents {
             let (id, file) = &scope.owner;
-            let owner = (*file, &declarations[id]);
-            defaults.inherit_occurrence_default(
-                id,
-                owner,
-                (&scope.parents, scope.incomplete),
-                declarations,
-            );
+            defaults.inherit_occurrence_default(id, *file, (&scope.parents, scope.incomplete));
             for (member, parents) in &scope.members {
-                defaults.inherit_occurrence_default(
-                    member,
-                    owner,
-                    (parents, scope.incomplete),
-                    declarations,
-                );
+                defaults.inherit_occurrence_default(member, *file, (parents, scope.incomplete));
             }
         }
     }
@@ -395,7 +428,6 @@ impl<'d> LocalMixins<'d> {
     ) -> Occurrences {
         let mut index = Occurrences::default();
         let mut keys = HashMap::new();
-        let mut member_targets = HashMap::new();
         for &(root, file, ref parents) in order {
             let provider = &self.providers[root][&file];
             let key = DefinitionKey {
@@ -432,19 +464,44 @@ impl<'d> LocalMixins<'d> {
             for member in provider.definition.members() {
                 let id = format!("{root}${}", member.name);
                 let rejected = provider.rejections.has_rejected_member(&member.name);
-                let target = (member.target.as_str(), rejected);
-                if *member_targets.entry(id.clone()).or_insert(target) != target {
-                    let _ = index.contested.insert(id.clone());
-                }
-                let _ = index.members.entry(id).or_default().insert(file, rejected);
+                drop(index.members.entry(id).or_default().insert(
+                    file,
+                    MemberSite {
+                        target: member.target.clone(),
+                        target_group: None,
+                        owner_group: group,
+                        rejected,
+                    },
+                ));
             }
         }
-        index
-            .contested
-            .extend(index.members.iter().filter_map(|(id, files)| {
-                let (root, _) = id.split_once('$')?;
-                (files.len() != index.roots[root].len()).then(|| id.clone())
-            }));
+        for (id, files) in &mut index.members {
+            for (&file, site) in &mut *files {
+                site.target_group = parent_file(&site.target, file).and_then(|target_file| {
+                    index.roots.get(&site.target)?.get(&target_file).copied()
+                });
+            }
+            let (root, _) = id.split_once('$').expect("indexed member ID");
+            if files.len() != index.roots[root].len()
+                || files.values().next().is_some_and(|first| {
+                    files.values().any(|site| {
+                        (
+                            site.owner_group,
+                            site.target_group,
+                            &site.target,
+                            site.rejected,
+                        ) != (
+                            first.owner_group,
+                            first.target_group,
+                            &first.target,
+                            first.rejected,
+                        )
+                    })
+                })
+            {
+                let _ = index.contested.insert(id.clone());
+            }
+        }
         index
     }
 

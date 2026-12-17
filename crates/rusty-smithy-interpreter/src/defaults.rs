@@ -12,6 +12,7 @@ use crate::{
     enums::LocalWires,
     metadata, mixins, prelude, traits,
 };
+use mixins::{DefaultGroup, DefaultOwner};
 
 pub(super) const ID: &str = "smithy.api#default";
 
@@ -22,7 +23,7 @@ pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
-    local: Option<HashMap<String, BTreeMap<usize, Vec<LocalDefault>>>>,
+    local: Option<HashMap<String, LocalApplications>>,
     pub(super) enum_wires: LocalWires,
     pub(super) occurrences: Rc<mixins::Occurrences>,
     checked_defaults: RefCell<HashSet<String>>,
@@ -45,10 +46,54 @@ struct LocalDefault {
     checked: Cell<bool>,
 }
 
+#[derive(Default)]
+struct LocalApplications {
+    files: BTreeMap<usize, Vec<LocalDefault>>,
+    by_owner: HashMap<usize, Vec<usize>>,
+    shared: HashMap<DefaultGroup, (usize, usize)>,
+    ambiguous: HashSet<usize>,
+}
+
 impl Sources {
-    pub(super) fn track_locals(&mut self, occurrences: Rc<mixins::Occurrences>) {
-        self.local = Some(HashMap::new());
+    pub(super) fn track_locals(&mut self) {
+        let _ = self.local.get_or_insert_with(HashMap::new);
+    }
+
+    pub(super) fn attach_occurrences(&mut self, occurrences: Rc<mixins::Occurrences>) {
         self.occurrences = occurrences;
+    }
+
+    pub(super) fn settle_application_owners(&mut self, declarations: &Declarations<'_>) {
+        let Some(local) = &mut self.local else {
+            return;
+        };
+        for (id, applications) in local {
+            let root = id.split_once('$').map_or(id.as_str(), |(root, _)| root);
+            let Some(declaration) = declarations.get(root) else {
+                continue;
+            };
+            for (&file, values) in &applications.files {
+                let owner = if declaration.in_file(file).is_some() {
+                    DefaultOwner::Selected(file)
+                } else {
+                    self.occurrences
+                        .external_default_owner(id, file, declaration.file_index)
+                };
+                match owner {
+                    DefaultOwner::Selected(owner) => {
+                        applications.by_owner.entry(owner).or_default().push(file);
+                        if let Some(index) = values.iter().position(|local| local.complete) {
+                            let group = self.occurrences.default_group(id, owner, Some(file));
+                            let _ = applications.shared.entry(group).or_insert((file, index));
+                        }
+                    }
+                    DefaultOwner::Ambiguous => {
+                        let _ = applications.ambiguous.insert(file);
+                    }
+                    DefaultOwner::Missing => {}
+                }
+            }
+        }
     }
 
     pub(super) fn record_local(
@@ -63,6 +108,7 @@ impl Sources {
             local
                 .entry(id.into())
                 .or_default()
+                .files
                 .entry(file)
                 .or_default()
                 .push(LocalDefault {
@@ -77,49 +123,36 @@ impl Sources {
     fn applications<'a>(
         &'a self,
         id: &str,
-        occurrence: DeclarationSite<'_, '_>,
+        file: usize,
     ) -> impl Iterator<Item = (usize, &'a LocalDefault)> {
-        let (file, declaration) = occurrence;
-        self.applications_with_owner(id, declaration)
-            .filter(move |&(_, owner, _)| owner == file)
-            .map(|(application, _, local)| (application, local))
+        self.locals(id).into_iter().flat_map(move |applications| {
+            applications
+                .by_owner
+                .get(&file)
+                .into_iter()
+                .flatten()
+                .flat_map(|&file| {
+                    applications.files[&file]
+                        .iter()
+                        .map(move |local| (file, local))
+                })
+        })
     }
 
-    fn applications_with_owner<'a>(
-        &'a self,
-        id: &str,
-        declaration: &Declaration<'_>,
-    ) -> impl Iterator<Item = (usize, usize, &'a LocalDefault)> {
-        let external_owner = self.occurrences.external_owner(id, declaration.file_index);
-        self.local
-            .as_ref()
-            .and_then(|members| members.get(id))
-            .into_iter()
-            .flatten()
-            .filter_map(move |(&file, applications)| {
-                let owner = if declaration.in_file(file).is_some() {
-                    file
-                } else {
-                    external_owner?
-                };
-                Some((file, owner, applications))
-            })
-            .flat_map(|(file, owner, applications)| {
-                applications.iter().map(move |local| (file, owner, local))
-            })
+    fn direct_default(&self, id: &str, occurrence: usize) -> Option<&LocalDefault> {
+        let applications = self.locals(id)?;
+        let group = self.occurrences.default_group(id, occurrence, None);
+        let &(file, index) = applications.shared.get(&group)?;
+        applications.files.get(&file)?.get(index)
     }
 
-    fn direct_default(
-        &self,
-        id: &str,
-        occurrence: DeclarationSite<'_, '_>,
-    ) -> Option<&LocalDefault> {
-        let root = id.split_once('$').map_or(id, |(root, _)| root);
-        self.applications_with_owner(id, occurrence.1)
-            .find(|&(_, owner, local)| {
-                local.complete && self.occurrences.are_compatible(root, owner, occurrence.0)
-            })
-            .map(|(_, _, local)| local)
+    fn locals(&self, id: &str) -> Option<&LocalApplications> {
+        self.local.as_ref()?.get(id)
+    }
+
+    fn has_ambiguous_application(&self, id: &str) -> bool {
+        self.locals(id)
+            .is_some_and(|applications| !applications.ambiguous.is_empty())
     }
 
     fn inherited_at(&self, id: &str, file: usize) -> Option<&InheritedDefault> {
@@ -129,14 +162,14 @@ impl Sources {
     pub(super) fn inherit_occurrence_default(
         &mut self,
         id: &str,
-        owner: DeclarationSite<'_, '_>,
+        owner: usize,
         (parents, incomplete): (&[(String, usize)], bool),
-        declarations: &Declarations<'_>,
     ) {
         if self.local.is_none() {
             return;
         }
         let inherited = if incomplete
+            || self.has_ambiguous_application(id)
             || self
                 .applications(id, owner)
                 .any(|(_, local)| !local.complete)
@@ -147,17 +180,15 @@ impl Sources {
                 .iter()
                 .rev()
                 .find_map(|(parent, file)| {
-                    let root = parent
-                        .split_once('$')
-                        .map_or(parent.as_str(), |(root, _)| root);
-                    let site = (*file, &declarations[root]);
                     if let Some(value) = self
-                        .direct_default(parent, site)
+                        .direct_default(parent, *file)
                         .and_then(|local| local.value.as_ref())
                     {
                         return Some(InheritedDefault::Known(value.clone()));
                     }
-                    if self.applications(parent, site).next().is_some() {
+                    if self.has_ambiguous_application(parent)
+                        || self.applications(parent, *file).next().is_some()
+                    {
                         return Some(InheritedDefault::Unavailable);
                     }
                     match self.inherited_at(parent, *file) {
@@ -171,20 +202,20 @@ impl Sources {
             self.inherited
                 .entry(id.into())
                 .or_default()
-                .insert(owner.0, inherited),
+                .insert(owner, inherited),
         );
     }
 
     pub(super) fn was_checked(&self, id: &str, origin: &traits::Origin) -> bool {
-        self.local
-            .as_ref()
-            .and_then(|by_id| by_id.get(id))
-            .and_then(|by_file| by_file.get(&origin.order.0))
-            .is_some_and(|applications| {
-                applications
-                    .iter()
-                    .any(|local| local.location == origin.first && local.checked.get())
-            })
+        self.locals(id).is_some_and(|applications| {
+            let file = origin.order.0;
+            applications.ambiguous.contains(&file)
+                || applications.files.get(&file).is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|local| local.location == origin.first && local.checked.get())
+                })
+        })
     }
 
     fn wires_at(&self, target: &str, file: usize) -> Option<&EnumValues<usize>> {
@@ -215,8 +246,9 @@ impl Sources {
 
     fn is_default_known(&self, root: &str, id: &str) -> bool {
         // A successful local application takes precedence over provisional inheritance.
-        self.locations.contains_key(id)
-            || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
+        !self.has_ambiguous_application(id)
+            && (self.locations.contains_key(id)
+                || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id)))
     }
 }
 
@@ -565,7 +597,7 @@ impl Occurrence<'_, '_, '_> {
     ) -> Option<(&Value, Option<&SourceRange>)> {
         let (defaults, _) = self.checks;
         if let Some(site) = selected {
-            if let Some(local) = defaults.direct_default(target, site) {
+            if let Some(local) = defaults.direct_default(target, site.0) {
                 return Some((local.value.as_ref()?, Some(&local.location)));
             }
             if let Some(inherited) = defaults.inherited_at(target, site.0) {
@@ -661,9 +693,9 @@ impl Occurrence<'_, '_, '_> {
             }
             Ok(())
         };
-        let mut applications = defaults.applications(id, self.owner).peekable();
+        let mut applications = defaults.applications(id, self.owner.0).peekable();
         if applications.peek().is_none() && is_complete {
-            if !is_member && defaults.direct_default(id, self.owner).is_some() {
+            if defaults.direct_default(id, self.owner.0).is_some() {
                 // The compatible occurrence carrying the shared default checks it.
                 return Ok(());
             }
