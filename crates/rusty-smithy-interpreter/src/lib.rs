@@ -325,17 +325,18 @@ fn index_declarations<'a, E>(
             let id = format!("{namespace}#{}", shape.name.value);
             let (kind, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                    let collision = root_case_collision(entry.key(), &mut folded_ids)
-                        .map(|previous| (entry.key().clone(), previous));
-                    if collision.is_none() || !prelude::is_reserved_declaration(entry.key()) {
+                    let Some(previous) = root_case_collision(entry.key(), &mut folded_ids) else {
                         let _ = entry.insert((file_index, shape));
-                    }
-                    let Some((id, previous)) = collision else {
                         continue;
                     };
+                    let id = entry.into_key();
                     let related = declarations.get(&previous).map(|&(first, original)| {
                         SourceRange::new(files[first].0, &original.name.span)
                     });
+                    // Only a user collision has an earlier declaration; prelude aliases stay unbound.
+                    if related.is_some() {
+                        let _ = declarations.insert(id.clone(), (file_index, shape));
+                    }
                     (DiagnosticKind::ShapeCaseCollision(id, previous), related)
                 }
                 Entry::Occupied(entry) => {
