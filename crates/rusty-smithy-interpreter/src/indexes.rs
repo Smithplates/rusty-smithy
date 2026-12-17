@@ -12,6 +12,9 @@ use crate::{
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
 pub(super) const INDEXED: &str = "smithy.protocols#indexed";
+// Presence defers continuity or activation. Only constructible discarded
+// applications need a selector check after mixin expansion.
+pub(super) type Conflicts = BTreeMap<String, Vec<SourceRange>>;
 
 fn is_object_value(value: &MetadataValue) -> bool {
     matches!(value, MetadataValue::Object(_))
@@ -41,25 +44,84 @@ fn parse_idx(value: &MetadataValue) -> Option<(i32, bool)> {
     Some((index, is_decimal))
 }
 
+fn wire_index((index, is_decimal): (i32, bool)) -> Option<u16> {
+    // The provider accepts exact decimals; the integer trait definition does not.
+    u16::try_from(index).ok().filter(|&n| n != 0 && !is_decimal)
+}
+
+pub(super) fn classify_application(
+    id: &str,
+    target: &str,
+    value: &MetadataValue,
+) -> (bool, Option<Kind>) {
+    match id {
+        IDX => {
+            let parsed = parse_idx(value);
+            let error = parsed
+                .and_then(wire_index)
+                .is_none()
+                .then(|| Kind::IndexRange(target.into()));
+            (parsed.is_some(), error)
+        }
+        INDEXED if !is_object_value(value) => {
+            (false, Some(Kind::InvalidIndexedValue(target.into())))
+        }
+        _ => (true, None),
+    }
+}
+
+fn check_discarded_targets<E>(
+    conflicts: &Conflicts,
+    eligible: impl Fn(&str) -> bool,
+    error: fn(String) -> Kind,
+    emit: &mut Emit<'_, E>,
+) -> Result<(), E> {
+    for (id, ranges) in conflicts {
+        if !eligible(id) {
+            for primary in ranges {
+                emit(Diagnostic {
+                    kind: error(id.clone()),
+                    primary: primary.clone(),
+                    related: None,
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_index<E>(
     id: &str,
     value: &MetadataValue,
     eligible: bool,
     emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
 ) -> Result<Option<u16>, E> {
-    let Some((index, is_decimal)) = parse_idx(value) else {
+    let Some(parsed) = parse_idx(value) else {
         emit(id, Kind::IndexRange(id.into()))?;
         return Ok(None);
     };
     if !eligible {
         emit(id, Kind::IndexTarget(id.into()))?;
     }
-    // The provider accepts exact decimals; the integer trait definition does not.
-    let index = u16::try_from(index).ok().filter(|&n| n != 0 && !is_decimal);
+    let index = wire_index(parsed);
     if index.is_none() {
         emit(id, Kind::IndexRange(id.into()))?;
     }
     Ok(index.filter(|_| eligible))
+}
+
+fn ambiguous_names(
+    id: &str,
+    shape: Option<&ResolvedShape>,
+    conflicts: &MemberCaseConflicts<'_>,
+) -> BTreeSet<String> {
+    conflicts
+        .get(id)
+        .into_iter()
+        .flatten()
+        .filter_map(|&i| shape?.members().get(i))
+        .map(|member| member.name.to_ascii_lowercase())
+        .collect()
 }
 
 impl Model {
@@ -98,7 +160,29 @@ impl Model {
                 primary,
                 related: None,
             })
-        })
+        })?;
+        check_discarded_targets(
+            &sources.conflicting_indexes,
+            |id| {
+                id.split_once('$')
+                    .is_some_and(|(root, _)| self.is_index_container(root))
+            },
+            Kind::IndexTarget,
+            emit,
+        )?;
+        check_discarded_targets(
+            &sources.conflicting_policies,
+            |id| matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))),
+            Kind::IndexedTarget,
+            emit,
+        )
+    }
+
+    fn is_index_container(&self, id: &str) -> bool {
+        matches!(
+            self.shapes.get(id),
+            Some(ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+        ) && !self.is_mixin(id)
     }
 
     fn visit_index_errors<E>(
@@ -115,7 +199,9 @@ impl Model {
                 if !is_object_value(value) {
                     emit(id, Kind::InvalidIndexedValue(id.clone()))?;
                 } else if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
-                    indexed_services.push(id.as_str());
+                    if !sources.conflicting_policies.contains_key(id) {
+                        indexed_services.push(id.as_str());
+                    }
                 } else {
                     emit(id, Kind::IndexedTarget(id.clone()))?;
                 }
@@ -134,21 +220,22 @@ impl Model {
         for (id, mut applications) in candidates {
             let shape = self.shapes.get(id);
             let is_structure = matches!(shape, Some(ResolvedShape::Structure(_)));
-            let eligible = (is_structure || matches!(shape, Some(ResolvedShape::Union(_))))
-                && !self.is_mixin(id);
+            let eligible = self.is_index_container(id);
             let has_complete_members = !sources.defaults.incomplete_mixins.contains(id);
-            let check_continuity =
-                eligible && has_complete_members && !case_conflicts.contains_key(id);
+            let check_continuity = eligible && has_complete_members;
             if !check_continuity && applications.is_empty() {
                 continue;
             }
             let mut indexes = Vec::new();
             let mut missing = Vec::new();
-            let mut has_unknown_index = false;
+            let ambiguous = ambiguous_names(id, shape, case_conflicts);
+            let mut has_unknown_index = !ambiguous.is_empty();
             let mut members = shape.map(|shape| self.members_with_traits(id, shape));
             while let Some((key, member, traits)) =
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
+                let is_ambiguous =
+                    !ambiguous.is_empty() && ambiguous.contains(&member.name.to_ascii_lowercase());
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
                     // A failed application is not a missing index. Its correction
                     // could fill a gap, but cannot resolve errors on siblings.
@@ -157,6 +244,7 @@ impl Model {
                         continue;
                     }
                     if check_continuity
+                        && !is_ambiguous
                         && let Some(shape) = shape
                         && let Some(kind) = self
                             .eligible_member_target_kind(id, shape, member)
@@ -168,7 +256,12 @@ impl Model {
                     continue;
                 };
                 let _ = applications.remove(key.as_str());
-                if let Some(index) = check_index(&key, value, eligible, emit)? {
+                // Validate the retained application, but neither conflicting value
+                // establishes a position in the member sequence.
+                if let Some(index) = check_index(&key, value, eligible, emit)?
+                    && !is_ambiguous
+                    && !sources.conflicting_indexes.contains_key(key.as_str())
+                {
                     indexes.push((index, key));
                 } else {
                     has_unknown_index = true;

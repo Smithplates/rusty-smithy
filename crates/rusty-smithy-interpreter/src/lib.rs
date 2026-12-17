@@ -655,10 +655,13 @@ fn check_mixin_markers(
 struct ValidationSources {
     missing_members: BTreeMap<String, String>,
     origins: traits::Origins,
+    incomplete_arrays: HashMap<String, HashSet<String>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
     failed_indexes: HashSet<String>,
+    conflicting_indexes: indexes::Conflicts,
+    conflicting_policies: indexes::Conflicts,
 }
 
 impl ValidationSources {
@@ -1066,7 +1069,7 @@ fn validate_relationships<'a, E>(
         &checks.case_conflicts,
         emit,
     )?;
-    model.check_trait_values(&sources.origins, checks.enums, emit)?;
+    model.check_trait_values(sources, checks.enums, emit)?;
     entities.check(
         declarations,
         |report| model.check_resource_bindings(incomplete.as_deref(), report),
