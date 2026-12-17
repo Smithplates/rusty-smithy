@@ -17,6 +17,9 @@ pub(super) enum Kind {
     Dot,
     Hash,
     Dollar,
+    At,
+    LeftParen,
+    RightParen,
     Colon,
     LeftBrace,
     RightBrace,
@@ -25,23 +28,49 @@ pub(super) enum Kind {
     Equals,
     Quoted,
     TextBlock,
+    UnterminatedTextBlock,
     Number,
     Invalid,
     Eof,
 }
 
+impl Kind {
+    pub(super) fn is_whitespace(self) -> bool {
+        matches!(
+            self,
+            Self::Space | Self::Comma | Self::Newline | Self::Comment | Self::Documentation
+        )
+    }
+}
+
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
 pub(super) fn next_token(source: &str, offset: usize) -> Token {
     let rest = &source[offset..];
-    let (kind, len) = match rest.chars().next() {
-        Some(' ' | '\t') => (
+    let (kind, len) = scan_trivia(rest).unwrap_or_else(|| scan_non_trivia(rest));
+    Token {
+        kind,
+        span: offset..offset + len,
+    }
+}
+
+pub(super) fn after_trivia(mut rest: &str) -> &str {
+    while let Some((_, len)) = scan_trivia(rest) {
+        rest = &rest[len..];
+    }
+    rest
+}
+
+fn scan_trivia(rest: &str) -> Option<(Kind, usize)> {
+    Some(match rest.as_bytes().first() {
+        Some(b' ' | b'\t') => (
             Kind::Space,
             rest.find(|ch| !matches!(ch, ' ' | '\t'))
                 .unwrap_or(rest.len()),
         ),
-        Some('\n') => (Kind::Newline, 1),
-        Some('\r') if rest.starts_with("\r\n") => (Kind::Newline, 2),
-        Some('/') if rest.starts_with("//") => {
+        Some(b'\n') => (Kind::Newline, 1),
+        Some(b'\r') if rest.starts_with("\r\n") => (Kind::Newline, 2),
+        Some(b',') => (Kind::Comma, 1),
+        Some(b'/') if rest.starts_with("//") => {
             let kind = if rest.starts_with("///") {
                 Kind::Documentation
             } else {
@@ -49,6 +78,12 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
             };
             (kind, rest.find(is_disallowed_control).unwrap_or(rest.len()))
         }
+        _ => return None,
+    })
+}
+
+fn scan_non_trivia(rest: &str) -> (Kind, usize) {
+    match rest.chars().next() {
         Some('-' | '0'..='9') => scan_number(rest),
         Some(ch) if is_identifier_char(ch) => {
             let len = rest
@@ -61,10 +96,12 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
             };
             (kind, len)
         }
-        Some(',') => (Kind::Comma, 1),
         Some('.') => (Kind::Dot, 1),
         Some('#') => (Kind::Hash, 1),
         Some('$') => (Kind::Dollar, 1),
+        Some('@') => (Kind::At, 1),
+        Some('(') => (Kind::LeftParen, 1),
+        Some(')') => (Kind::RightParen, 1),
         Some(':') => (Kind::Colon, 1),
         Some('{') => (Kind::LeftBrace, 1),
         Some('}') => (Kind::RightBrace, 1),
@@ -75,10 +112,6 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
         Some('"') => scan_string(rest, "\"", Kind::Quoted),
         Some(ch) => (Kind::Invalid, ch.len_utf8()),
         None => (Kind::Eof, 0),
-    };
-    Token {
-        kind,
-        span: offset..offset + len,
     }
 }
 
@@ -139,21 +172,27 @@ fn has_text_block_opening(rest: &str) -> bool {
     })
 }
 
-fn scan_string(rest: &str, delimiter: &str, mut kind: Kind) -> (Kind, usize) {
+fn scan_string(rest: &str, delimiter: &str, kind: Kind) -> (Kind, usize) {
     let body = &rest[delimiter.len()..];
+    let mut token_kind = kind;
     let mut escaped = false;
     for (index, ch) in body.char_indices() {
         match ch {
             '"' if !escaped && body[index..].starts_with(delimiter) => {
-                return (kind, index + 2 * delimiter.len());
+                return (token_kind, index + 2 * delimiter.len());
             }
             '\n' | '\r' => {}
-            ch if is_disallowed_control(ch) => kind = Kind::Invalid,
+            ch if is_disallowed_control(ch) => token_kind = Kind::Invalid,
             _ => {}
         }
         escaped = ch == '\\' && !escaped;
     }
-    (Kind::Invalid, rest.len())
+    let unterminated = if kind == Kind::TextBlock {
+        Kind::UnterminatedTextBlock
+    } else {
+        Kind::Invalid
+    };
+    (unterminated, rest.len())
 }
 
 #[cfg(test)]
@@ -318,7 +357,7 @@ mod tests {
             ("\"\"\" \t\r\"\"\":", Kind::Quoted, "\"\""),
             ("\"\"\" \t\n\"\"\":", Kind::TextBlock, "\"\"\" \t\n\"\"\""),
             ("\"\"\"\n\0\"\"\":", Kind::Invalid, "\"\"\"\n\0\"\"\""),
-            ("\"\"\"\n\"\"", Kind::Invalid, "\"\"\"\n\"\""),
+            ("\"\"\"\n\"\"", Kind::UnterminatedTextBlock, "\"\"\"\n\"\""),
         ]);
     }
 }

@@ -137,8 +137,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, then each file's imports and member
-/// targets, then metadata. Each pass follows input and syntax order.
+/// Findings follow declaration indexing, then each file's imports and syntax
+/// traversal, then metadata. Each pass follows input and syntax order.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -176,7 +176,10 @@ fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Op
     prelude::lookup(id).and_then(|shape| shape.root_kind_from(namespace))
 }
 
-fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+fn collect_declarations<'a, E>(
+    files: &[(&'a str, &'a Document)],
+    emit: &mut Emit<'_, E>,
+) -> Result<Declarations<'a>, E> {
     let mut declarations = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
@@ -203,12 +206,44 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             })?;
         }
     }
+    Ok(declarations)
+}
 
+fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+    let declarations = collect_declarations(files, emit)?;
     let mut resolved = BTreeMap::new();
     for &(source, document) in files {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, namespace, &declarations, emit)?;
-        for shape in shapes(document) {
+        let mut dangling = document.dangling_documentation.as_slice();
+        let mut warn_before = |offset, emit: &mut Emit<'_, E>| {
+            while let Some((span, rest)) = dangling.split_first()
+                && span.start < offset
+            {
+                emit(Diagnostic {
+                    kind: DiagnosticKind::DanglingDocumentation,
+                    primary: SourceRange::new(source, span),
+                    related: None,
+                })?;
+                dangling = rest;
+            }
+            Ok(())
+        };
+        for statement in &document.statements {
+            let shape = match &statement.kind {
+                StatementKind::Apply { .. } => {
+                    warn_before(statement.span.start, emit)?;
+                    reject_traits(source, &statement.span, emit)?;
+                    continue;
+                }
+                StatementKind::Shape(shape) => shape,
+                _ => continue,
+            };
+            if let Some(span) = shape.annotations.first_span() {
+                warn_before(span.start, emit)?;
+                reject_traits(source, span, emit)?;
+            }
+            warn_before(shape.name.span.start, emit)?;
             let id = format!("{namespace}#{}", shape.name.value);
             if let Some(import) = imports.get(shape.name.value.as_str()) {
                 emit(Diagnostic {
@@ -222,6 +257,11 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 ShapeKind::Structure { members, .. } => {
                     let mut fields = Vec::with_capacity(members.len());
                     for member in members {
+                        if let Some(span) = member.annotations.first_span() {
+                            warn_before(span.start, emit)?;
+                            reject_traits(source, span, emit)?;
+                        }
+                        warn_before(member.name.span.start, emit)?;
                         let target = resolve_target(
                             source,
                             namespace,
@@ -242,11 +282,20 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 let _ = resolved.entry(id).or_insert(shape);
             }
         }
+        warn_before(usize::MAX, emit)?;
     }
     let metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(Model {
         shapes: resolved,
         metadata,
+    })
+}
+
+fn reject_traits<E>(source: &str, span: &Range<usize>, emit: &mut Emit<'_, E>) -> Result<(), E> {
+    emit(Diagnostic {
+        kind: DiagnosticKind::UnsupportedTraits,
+        primary: SourceRange::new(source, span),
+        related: None,
     })
 }
 

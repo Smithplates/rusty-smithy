@@ -12,6 +12,8 @@ pub struct Document {
     pub effective_version: Version,
     /// Statements and documentation comments in source order.
     pub statements: Vec<Statement>,
+    /// Standalone documentation groups with no eligible declaration.
+    pub dangling_documentation: Vec<Range<usize>>,
 }
 
 impl Document {
@@ -88,6 +90,15 @@ pub enum StatementKind {
     Use(SpannedText),
     /// A named shape declaration in this file's namespace.
     Shape(Shape),
+    /// Traits applied outside a declaration.
+    Apply {
+        /// Unresolved shape or member ID.
+        target: SpannedText,
+        /// Whether braces enclosed the annotations.
+        is_block: bool,
+        /// Applications in source order, including duplicates.
+        traits: Vec<Trait>,
+    },
     /// Raw documentation line, including `///` but excluding the line break.
     Documentation(String),
 }
@@ -140,9 +151,43 @@ pub enum NodeKind {
     Object(Vec<(SpannedText, Node)>),
 }
 
+/// Prefix of a shape or member declaration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Annotations {
+    /// Joined documentation, spanning the first `///` through the last line.
+    pub documentation: Option<SpannedText>,
+    /// Explicit annotations in source order.
+    pub traits: Vec<Trait>,
+}
+
+impl Annotations {
+    /// First attached documentation group or explicit annotation.
+    #[must_use]
+    pub fn first_span(&self) -> Option<&Range<usize>> {
+        self.documentation
+            .as_ref()
+            .map(|doc| &doc.span)
+            .or_else(|| self.traits.first().map(|t| &t.span))
+    }
+}
+
+/// One unresolved `@` annotation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trait {
+    /// Entire annotation, including parentheses when present.
+    pub span: Range<usize>,
+    /// Shape ID without `@`.
+    pub id: SpannedText,
+    /// `None` for both `@t` and `@t()`; explicit `null` is a node.
+    /// Shorthand objects span the first key through the last value.
+    pub value: Option<Node>,
+}
+
 /// A declaration whose full span is stored on the enclosing statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
+    /// Documentation and traits preceding the shape keyword.
+    pub annotations: Annotations,
     /// Local name without the namespace.
     pub name: SpannedText,
     /// Declared type and any explicit members.
@@ -244,7 +289,9 @@ impl SimpleType {
 /// A structure member before target resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
-    /// From the member name through the target, excluding trailing trivia.
+    /// Documentation and traits preceding the member name.
+    pub annotations: Annotations,
+    /// From the first explicit annotation or name through the target.
     pub span: Range<usize>,
     /// Name local to the structure.
     pub name: SpannedText,

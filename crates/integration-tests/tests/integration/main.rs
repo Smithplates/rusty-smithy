@@ -10,3 +10,4 @@ mod nodes;
 mod prelude;
 mod resolution;
 mod shapes;
+mod traits;

@@ -84,11 +84,7 @@ const RETAINED: &[&str] = &["/// café", "/// EOF"];
 #[test_case("\t", "///", RETAINED; "Java raw token exception inline")]
 #[test_case("\t", "//", &[]; "ordinary inline")]
 #[test_case("\r\n  ", "//", &[]; "ordinary indented")]
-fn retains_raw_triple_slash_tokens_without_attaching_traits(
-    gap: &str,
-    marker: &str,
-    expected: &[&str],
-) {
+fn retains_raw_triple_slash_tokens(gap: &str, marker: &str, expected: &[&str]) {
     let source = format!(
         "$version: \"2.0\"\r\nnamespace\tx{gap}{marker} café\r\n,,string\t__9{gap}{marker} EOF"
     );

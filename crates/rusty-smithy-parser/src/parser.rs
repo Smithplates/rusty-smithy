@@ -1,15 +1,18 @@
 mod node;
+mod traits;
 
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind, Target,
-    Version,
+    Annotations, Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement,
+    StatementKind, Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
+
+use self::node::NodeContext;
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -34,20 +37,20 @@ impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional controls and namespace
 /// statements, metadata, imports, scalar shapes, and structures with explicit targets.
-/// Imports and member targets remain unresolved.
+/// Imports, annotations, apply statements and member targets remain unresolved.
 ///
 /// # Errors
 ///
 /// Returns a located error for malformed or unsupported syntax, unsupported
 /// versions, duplicate names or more than 64 nested node containers.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
-    let mut parser = Parser {
-        source,
-        current: next_token(source, 0),
-        effective_version: Version::V2_0,
-    };
-    let mut statements = Vec::new();
-    parser.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
+    let mut parser = Parser::new(source);
+    parser.skip_whitespace();
+    let mut statements = parser
+        .documentation
+        .drain(..)
+        .map(documentation_statement)
+        .collect();
     parser.parse_controls(&mut statements)?;
     while parser.text() == "metadata" {
         statements.push(parser.parse_metadata()?);
@@ -69,6 +72,9 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             let first = parser.expect(Kind::Identifier, "expected namespace identifier")?;
             let id = parser.parse_absolute_root_id(first, "expected imported shape name")?;
             let _ = parser.advance();
+            if parser.current.kind == Kind::Dollar {
+                return Err(parser.error("expected a root shape ID"));
+            }
             statements.push(Statement {
                 span: start..id.end,
                 kind: StatementKind::Use(parser.name(id)),
@@ -77,12 +83,22 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         }
     }
     while parser.current.kind != Kind::Eof {
-        statements.push(parser.parse_shape(has_namespace)?);
+        let statement = if parser.text() == "apply" {
+            if !has_namespace {
+                return Err(parser.error("expected namespace before apply"));
+            }
+            parser.parse_apply()?
+        } else {
+            let annotations = parser.parse_annotations()?;
+            parser.parse_shape(has_namespace, annotations)?
+        };
+        statements.push(statement);
         parser.finish_statement(&mut statements)?;
     }
     Ok(Document {
         effective_version: parser.effective_version,
         statements,
+        dangling_documentation: parser.dangling_documentation,
     })
 }
 
@@ -97,9 +113,23 @@ struct Parser<'a> {
     source: &'a str,
     current: Token,
     effective_version: Version,
+    documentation: Vec<SpannedText>,
+    dangling_documentation: Vec<Range<usize>>,
+    adjacent_documentation: Option<usize>,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            current: next_token(source, 0),
+            effective_version: Version::V2_0,
+            documentation: Vec::new(),
+            dangling_documentation: Vec::new(),
+            adjacent_documentation: None,
+        }
+    }
+
     fn supports_2_1_syntax(&self) -> bool {
         match self.effective_version {
             Version::V2_0 => false,
@@ -147,17 +177,13 @@ impl Parser<'_> {
         }
     }
 
-    fn skip_whitespace(&mut self, mut save_documentation: impl FnMut(SpannedText)) {
-        loop {
-            match self.current.kind {
-                Kind::Space | Kind::Comma | Kind::Newline | Kind::Comment => {
-                    let _ = self.advance();
-                }
-                Kind::Documentation => {
-                    let span = self.advance();
-                    save_documentation(self.name(span));
-                }
-                _ => break,
+    fn skip_whitespace(&mut self) {
+        while self.current.kind.is_whitespace() {
+            let is_documentation = self.current.kind == Kind::Documentation;
+            let span = self.advance();
+            if is_documentation {
+                self.record_documentation(&span);
+                self.documentation.push(self.name(span));
             }
         }
     }
@@ -170,7 +196,8 @@ impl Parser<'_> {
         ) {
             return Err(self.error("expected a line break"));
         }
-        self.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
+        self.skip_whitespace();
+        statements.extend(self.documentation.drain(..).map(documentation_statement));
         Ok(())
     }
 
@@ -201,8 +228,32 @@ impl Parser<'_> {
         Ok(namespace.start..self.current.span.end)
     }
 
-    fn parse_shape(&mut self, has_namespace: bool) -> Result<Statement, ParseError> {
+    // Leaves the final identifier current for node validation and shorthand splitting.
+    fn parse_root_or_member_id(
+        &mut self,
+        missing_id: &'static str,
+    ) -> Result<Range<usize>, ParseError> {
+        self.require(Kind::Identifier, missing_id)?;
+        let start = self.current.span.start;
+        if self.source[self.current.span.end..].starts_with(['.', '#']) {
+            let first = self.advance();
+            let _ = self.parse_absolute_root_id(first, "expected shape name")?;
+        }
+        if self.source[self.current.span.end..].starts_with('$') {
+            let _ = self.advance();
+            let _ = self.advance();
+            self.require(Kind::Identifier, "expected member name after $")?;
+        }
+        Ok(start..self.current.span.end)
+    }
+
+    fn parse_shape(
+        &mut self,
+        has_namespace: bool,
+        annotations: Annotations,
+    ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
+            "apply" => return Err(self.error("cannot annotate an apply statement")),
             "$" => return Err(self.error("controls must precede metadata and namespace")),
             "namespace" => return Err(self.error("duplicate namespace")),
             "metadata" => return Err(self.error("expected metadata before namespace")),
@@ -217,7 +268,11 @@ impl Parser<'_> {
         if !has_namespace {
             return Err(self.error("expected namespace before shapes"));
         }
-        let start = self.advance().start;
+        let keyword = self.advance();
+        let start = annotations
+            .traits
+            .first()
+            .map_or(keyword.start, |t| t.span.start);
         let _ = self.expect(Kind::Space, "expected space after shape type")?;
         let name_span = self.expect(Kind::Identifier, "expected shape name")?;
         let (kind, end) = if let Some(scalar) = scalar {
@@ -228,6 +283,7 @@ impl Parser<'_> {
         Ok(Statement {
             span: start..end,
             kind: StatementKind::Shape(Shape {
+                annotations,
                 name: self.name(name_span),
                 kind,
             }),
@@ -235,17 +291,17 @@ impl Parser<'_> {
     }
 
     fn parse_structure(&mut self) -> Result<(ShapeKind, usize), ParseError> {
-        let mut documentation = Vec::new();
-        let mut save_documentation = |comment| documentation.push(comment);
-        self.skip_whitespace(&mut save_documentation);
+        let documentation_start = self.documentation.len();
+        self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for structure")?;
         let mut members = Vec::new();
         let mut member_names = HashSet::new();
         loop {
-            self.skip_whitespace(&mut save_documentation);
+            self.skip_whitespace();
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
+            let annotations = self.parse_annotations()?;
             if !self.supports_2_1_syntax() && self.is_member_index_prefix() {
                 return Err(self.error("member indexes require Smithy 2.1"));
             }
@@ -256,7 +312,7 @@ impl Parser<'_> {
                     message: "duplicate member name",
                 });
             }
-            members.push(self.parse_member(name)?);
+            members.push(self.parse_member(name, annotations)?);
         }
         let end = self
             .expect(Kind::RightBrace, "expected closing brace for structure")?
@@ -264,7 +320,7 @@ impl Parser<'_> {
         Ok((
             ShapeKind::Structure {
                 members,
-                documentation,
+                documentation: self.documentation.split_off(documentation_start),
             },
             end,
         ))
@@ -279,7 +335,11 @@ impl Parser<'_> {
                 .is_some_and(|tail| tail.starts_with([' ', '\t']))
     }
 
-    fn parse_member(&mut self, name: Range<usize>) -> Result<Member, ParseError> {
+    fn parse_member(
+        &mut self,
+        name: Range<usize>,
+        annotations: Annotations,
+    ) -> Result<Member, ParseError> {
         self.skip_space();
         let _ = self.expect(Kind::Colon, "expected colon after member name")?;
         self.skip_space();
@@ -298,8 +358,15 @@ impl Parser<'_> {
             let end = first.end;
             (Target::Relative(self.name(first)), end)
         };
+        if self.current.kind == Kind::Dollar {
+            return Err(self.error("expected a root shape ID"));
+        }
         Ok(Member {
-            span: name.start..end,
+            span: annotations
+                .traits
+                .first()
+                .map_or(name.start, |t| t.span.start)..end,
+            annotations,
             name: self.name(name),
             target,
         })
@@ -316,11 +383,15 @@ impl Parser<'_> {
             let kind = if key.value == "version" {
                 StatementKind::Version(self.parse_version()?)
             } else {
-                let requires_string = matches!(
+                let context = if matches!(
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
-                );
-                let value = self.parse_node(0, requires_string)?;
+                ) {
+                    NodeContext::OperationSuffix
+                } else {
+                    NodeContext::Ordinary
+                };
+                let value = self.parse_node(0, context)?;
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;
@@ -360,7 +431,7 @@ fn select_version(value: &str) -> Result<Version, &'static str> {
 mod tests {
     use test_case::test_case;
 
-    use super::{Parser, StatementKind, Version, next_token, parse_document};
+    use super::{Parser, StatementKind, Version, parse_document};
 
     #[test_case("", None; "empty document")]
     #[test_case("\t, // café", None; "trivia only")]
@@ -417,11 +488,7 @@ mod tests {
         message: &str,
     ) {
         let source = format!("{prefix}{token}\"unterminated");
-        let mut parser = Parser {
-            source: &source,
-            current: next_token(&source, 0),
-            effective_version: Version::V2_0,
-        };
+        let mut parser = Parser::new(&source);
         let error = parser.parse_controls(&mut Vec::new()).unwrap_err();
         assert_eq!(error.message, message);
         assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
@@ -469,7 +536,6 @@ mod tests {
             "string S\n|use| b#T",
             "string S\n|namespace| b",
             "string S\n|$|version:\"2\"",
-            "|@|required\nstring S",
             "string S |with| [M]",
             "structure S |with| [M] {}",
             "structure S |for| R {}",
@@ -484,7 +550,6 @@ mod tests {
     fn reports_malformed_member_spans() {
         for marked in [
             "|$|field }",
-            "|@|required a: T }",
             "|1|. a: T }",
             "a |T| }",
             "a|,|: T }",

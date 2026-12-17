@@ -105,7 +105,22 @@ the raw AST retains `///` tokens and their byte ranges even inline, before
 the [Smithy 2.0 rule](https://smithy.io/2.0/spec/idl.html#documentation-comment),
 only `///` at the first non-whitespace position on a line is eligible for
 attachment. Java clears or warns about unattached comments and turns attached
-lines into traits. Rust defers trait attachment to #24.
+lines into traits. Rust attaches consecutive lines immediately before
+the first annotation or declaration. Keep their normalized text separate
+from explicit annotations. Unattached groups produce assembly warnings.
+See the [Java comparison](crates/integration-tests/fixtures/traits).
+
+Keep `apply` in statement order, including its unresolved member suffix
+and block form. `@t` and `@t()` both omit the value; their spans preserve
+the spelling. `@t(null)` supplies a null node. Shorthand uses the object
+parser and counts as one container. Shorthand pairs may touch; a colon
+after a valid key suffix separates it from a keyword or number
+(`@t(x:truey:false)`, `@t(x:1E2:true)`). Pinned Java rejects both.
+An unterminated text block in a shorthand value can split into `""` and a
+multiline quoted key followed by a colon. A closed text block takes precedence.
+Pinned Java rejects the adjacent form and accepts it with a space before the key.
+Until #25, assembly rejects attached documentation, explicit annotations
+and `apply` rather than losing them.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers

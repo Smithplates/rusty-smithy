@@ -13,7 +13,10 @@ a trailing newline. Controls precede metadata and namespace. Keys are unique
 after decoding. `Document::operation_input_suffix()` and `operation_output_suffix()`
 read `$operationInputSuffix` and `$operationOutputSuffix` per file, defaulting
 to `Input` and `Output`. Unknown controls remain in the syntax tree only.
-Inline operations, traits, mixins, defaults and member-qualified
+The parser retains shape and member annotations, leading documentation and
+single or block `apply` statements. Assembly rejects these until trait
+resolution is implemented. Unattached documentation groups produce warnings.
+Inline operations, mixins, defaults and member-qualified
 structure targets are unsupported. Statements, imports and structure
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
