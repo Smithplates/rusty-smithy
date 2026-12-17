@@ -24,7 +24,7 @@ Rust 2.1 acceptance.
 | `NamespaceStatement`, `UseSection`, `UseStatement` | [Namespace and ordered import ranges][headers] | [Empty component, unqualified or member import][parser] |
 | `ShapeStatements`, `ShapeOrApplyStatement`, `ShapeStatement`, `Shape` | [Declaration, singular apply and block apply order][traits] | [Annotated apply or late import][traits] |
 | `SimpleShape`, `SimpleTypeName` | [Each keyword through JSON reload][shapes] | [Uppercase keyword spans and `expected supported shape type` in `parses_simple_shape_keywords`][shapes] |
-| `Mixins` | [Parent spelling and effective diamond order][mixins] | [Empty list rejected at `]`][parser], [wrong kind, missing marker or cycle][mixins] |
+| `Mixins` | [Parent spelling and effective diamond order][mixins] | [Empty list rejected at `]`][mixins], [wrong kind, missing marker or cycle][mixins] |
 | `EnumShape`, `EnumTypeName`, `EnumShapeMembers`, `EnumShapeMember` | [String and integer value spelling and order][enums]; [empty local body with inherited members][mixins] | [Empty body without mixins rejected at `}`; invalid assignments][enums] |
 | `ValueAssignment` | [Assignment vs omitted default][defaults] | [Missing value or invalid placement][defaults] |
 | `AggregateShape`, `AggregateTypeName`, `ShapeMembers`, `ShapeMember`, `ExplicitShapeMember` | 2.0 `ShapeId` targets: [structure spans][shapes], [union reload][aggregates], [Rust-only value-first map order through IDL and JSON][aggregates] | [Malformed aggregate members][aggregates], [duplicate at end of wide structure][shapes] |
