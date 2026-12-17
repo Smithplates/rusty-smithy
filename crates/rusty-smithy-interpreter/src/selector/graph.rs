@@ -6,7 +6,7 @@ use crate::{
     shape_id::ShapeId,
 };
 
-use super::is_kind;
+use super::{Evidence, is_kind};
 
 pub(super) const SYNTHETIC_ENUM: &str = "smithy.synthetic#enum";
 
@@ -113,17 +113,6 @@ impl Vertex<'_> {
             &self.forward
         }
     }
-
-    pub(super) fn neighbors<'a>(
-        &'a self,
-        reverse: bool,
-        labels: &'a [&str],
-    ) -> impl Iterator<Item = usize> + 'a {
-        self.edges(reverse)
-            .iter()
-            .filter(move |(label, _)| is_selected_label(label, labels))
-            .map(|&(_, index)| index)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -133,6 +122,7 @@ pub(super) struct Graph<'a> {
     pub root_count: usize,
     pub has_missing_errors: bool,
     pub string_targets: Vec<usize>,
+    pub uncertain_edges: BTreeSet<(usize, &'static str, usize)>,
     declared_operations: Vec<(usize, usize)>,
     missing: Vec<MissingEdge<'a>>,
 }
@@ -174,8 +164,8 @@ impl<'a> Graph<'a> {
             // Java exposes the synthetic key only for string enums whose
             // effective members all have string values. It has no model edge.
             if graph.nodes[index].kind == "enum"
-                && let Some(items) = graph.nodes[index]
-                    .neighbors(false, &["member"])
+                && let Some(items) = graph
+                    .neighbors(index, false, &["member"], Evidence::Definite)
                     .map(|i| enum_definition(&graph.nodes[i]))
                     .collect::<Option<Vec<_>>>()
             {
@@ -219,11 +209,10 @@ impl<'a> Graph<'a> {
         for (id, shape) in &model.shapes {
             let mut strip = |role, target: &str| {
                 if let Some(&dest) = self.ids.get(target) {
-                    valid.get_or_insert_with(|| self.clone()).unlink(
-                        self.ids[id],
-                        relationship_label(role),
-                        dest,
-                    );
+                    let _ = valid
+                        .get_or_insert_with(|| self.clone())
+                        .uncertain_edges
+                        .insert((self.ids[id], relationship_label(role), dest));
                 }
             };
             if let Some(entity) = shape.entity() {
@@ -250,10 +239,35 @@ impl<'a> Graph<'a> {
         }
         let valid = valid?;
         let mut independent = self.clone();
-        for &(owner, dest) in &self.declared_operations {
-            independent.unlink(owner, "operation", dest);
-        }
+        independent.uncertain_edges.extend(
+            self.declared_operations
+                .iter()
+                .map(|&(owner, dest)| (owner, "operation", dest)),
+        );
         Some([valid, independent])
+    }
+
+    pub(super) fn neighbors<'b>(
+        &'b self,
+        index: usize,
+        reverse: bool,
+        labels: &'b [&str],
+        evidence: Evidence,
+    ) -> impl Iterator<Item = usize> + 'b {
+        self.nodes[index]
+            .edges(reverse)
+            .iter()
+            .filter(move |&&(label, next)| {
+                is_selected_label(label, labels)
+                    && (evidence == Evidence::Possible
+                        || self.uncertain_edges.is_empty()
+                        || !self.uncertain_edges.contains(&if reverse {
+                            (next, label, index)
+                        } else {
+                            (index, label, next)
+                        }))
+            })
+            .map(|&(_, next)| next)
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
@@ -289,15 +303,6 @@ impl<'a> Graph<'a> {
     fn link(&mut self, source: usize, label: &'static str, dest: usize) {
         self.nodes[source].forward.push((label, dest));
         self.nodes[dest].reverse.push((label, source));
-    }
-
-    fn unlink(&mut self, source: usize, label: &'static str, dest: usize) {
-        self.nodes[source]
-            .forward
-            .retain(|&edge| edge != (label, dest));
-        self.nodes[dest]
-            .reverse
-            .retain(|&edge| edge != (label, source));
     }
 
     fn relationship(

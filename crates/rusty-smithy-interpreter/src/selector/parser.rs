@@ -1,5 +1,3 @@
-use std::cell::OnceCell;
-
 use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, number_prefix};
 use rusty_smithy_ast::{Lifecycle, SimpleType};
 
@@ -115,7 +113,7 @@ impl<'a> Parser<'a> {
         }
         (!steps.is_empty()).then(|| Selector {
             steps,
-            continuations: super::Cache::default(),
+            continuations: Default::default(),
             error_continuations: super::ErrorCache {
                 position,
                 ..super::ErrorCache::default()
@@ -147,7 +145,11 @@ impl<'a> Parser<'a> {
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?, Box::default())),
-            "root" => Some(Step::Root(self.0.len(), arguments.pop()?, OnceCell::new())),
+            "root" => Some(Step::Root(
+                self.0.len(),
+                arguments.pop()?,
+                Default::default(),
+            )),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }
