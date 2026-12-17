@@ -2,17 +2,23 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use rusty_smithy_parser::is_valid_number;
+use chrono::Datelike as _;
+use rusty_smithy_ast::EnumKind;
+use rusty_smithy_parser::{is_valid_number, parse_rfc3339_timestamp};
 
 mod equality;
 
 use crate::{
-    Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ShapeId, Traits, defaults, metadata, metadata::NumberParts, prelude,
+    Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedMember,
+    ShapeId, Traits, defaults,
+    enums::EnumMembership,
+    metadata::{self, NodeStep, NumberParts},
+    prelude,
     traits::Origins,
 };
 
@@ -27,13 +33,210 @@ type CompiledPattern = Result<regress::Regex, regress::Error>;
 
 #[derive(Default)]
 pub(super) struct ValidationCache<'a> {
-    patterns: HashMap<&'a str, Rc<CompiledPattern>>,
-    // Key by trait node identity; the model is immutable during a pass.
-    pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
-    enum_values: HashMap<*const Value, HashSet<&'a str>>,
     prelude_definitions: HashMap<(&'static str, *const Value), bool>,
+    patterns: HashMap<&'a str, Rc<CompiledPattern>>,
+    pub(super) enums: EnumMembership<'a>,
+    // Effective trait nodes are immutable during a pass.
+    pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
+    legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<(&'static str, *const Value), Option<Bounds<'a>>>,
-    member_names: HashMap<&'a str, HashSet<&'a str>>,
+    members: HashMap<&'a str, Rc<MemberIndex<'a>>>,
+}
+
+#[derive(Clone, Copy)]
+struct SchemaMember<'a> {
+    definition: &'a ResolvedMember,
+    traits: &'a Traits,
+    position: usize,
+    required: bool,
+}
+
+#[derive(Default)]
+struct MemberIndex<'a> {
+    by_name: HashMap<&'a str, (SchemaMember<'a>, Vec<SchemaMember<'a>>)>,
+    required: Vec<SchemaMember<'a>>,
+}
+
+impl<'a> MemberIndex<'a> {
+    fn named(&self, name: &str) -> Option<impl Iterator<Item = SchemaMember<'a>> + '_> {
+        let (first, rest) = self.by_name.get(name)?;
+        Some(std::iter::once(*first).chain(rest.iter().copied()))
+    }
+}
+
+#[derive(Default)]
+struct LegacyEnum<'a> {
+    wires: HashSet<&'a str>,
+    errors: Vec<(usize, LegacyEnumError<'a>)>,
+}
+
+enum LegacyEnumError<'a> {
+    DuplicateWire(&'a str),
+    DuplicateName(&'a str),
+    MissingName,
+}
+
+impl LegacyEnumError<'_> {
+    fn reason(&self, position: usize) -> String {
+        match self {
+            Self::DuplicateWire(wire) => {
+                format!("$[{position}].value: duplicate wire value {wire:?}")
+            }
+            Self::DuplicateName(name) => format!("$[{position}].name: duplicate name {name:?}"),
+            Self::MissingName => format!("$[{position}].name: missing name in a named enum"),
+        }
+    }
+}
+
+impl<'a> ValidationCache<'a> {
+    fn compile_pattern(&mut self, node: &'a Value, pattern: &'a str) -> &CompiledPattern {
+        self.pattern_nodes
+            .entry(std::ptr::from_ref(node))
+            .or_insert_with(|| {
+                Rc::clone(self.patterns.entry(pattern).or_insert_with(|| {
+                    Rc::new(regress::Regex::from_unicode(
+                        pattern.encode_utf16().map(u32::from),
+                        "",
+                    ))
+                }))
+            })
+    }
+
+    fn legacy_enum(&mut self, definition: &'a Value) -> Option<&LegacyEnum<'a>> {
+        let Value::Array(items) = definition else {
+            return None;
+        };
+        Some(
+            self.legacy_enums
+                .entry(std::ptr::from_ref(definition))
+                .or_insert_with(|| {
+                    let mut index = LegacyEnum::default();
+                    let mut names = HashSet::new();
+                    let mut unnamed = Vec::new();
+                    for (position, item) in items.iter().enumerate() {
+                        let Value::Object(fields) = item else {
+                            continue;
+                        };
+                        if let Some(Value::String(wire)) = fields.get("value")
+                            && !index.wires.insert(wire)
+                        {
+                            index
+                                .errors
+                                .push((position, LegacyEnumError::DuplicateWire(wire)));
+                        }
+                        match fields.get("name") {
+                            Some(Value::String(name)) if !names.insert(name) => {
+                                index
+                                    .errors
+                                    .push((position, LegacyEnumError::DuplicateName(name)));
+                            }
+                            None => unnamed.push(position),
+                            // Field types are checked by the prelude schema.
+                            Some(_) => {}
+                        }
+                    }
+                    if !names.is_empty() {
+                        index.errors.extend(
+                            unnamed
+                                .into_iter()
+                                .map(|position| (position, LegacyEnumError::MissingName)),
+                        );
+                    }
+                    index
+                }),
+        )
+    }
+
+    fn member_index(&mut self, model: &'a Model, shape: &Schema<'a>) -> &Rc<MemberIndex<'a>> {
+        self.members.entry(shape.id).or_insert_with(|| {
+            let mut index = MemberIndex::default();
+            index.by_name.reserve(shape.members.len());
+            for (position, member) in shape.members.iter().enumerate() {
+                let name = member.name.as_str();
+                let traits = model.schema_traits(&format!("{}${name}", shape.id));
+                let required =
+                    shape.kind == "structure" && traits.contains_key("smithy.api#required");
+                let entry = SchemaMember {
+                    definition: member,
+                    traits,
+                    position,
+                    required,
+                };
+                if required {
+                    index.required.push(entry);
+                }
+                match index.by_name.entry(name) {
+                    Entry::Vacant(slot) => {
+                        let _ = slot.insert((entry, Vec::new()));
+                    }
+                    // Direct validation of constructed structures visits every declaration.
+                    Entry::Occupied(mut slot) if shape.kind == "structure" => {
+                        slot.get_mut().1.push(entry);
+                    }
+                    Entry::Occupied(_) => {}
+                }
+            }
+            Rc::new(index)
+        })
+    }
+
+    fn member(
+        &mut self,
+        model: &'a Model,
+        shape: &Schema<'a>,
+        name: &str,
+    ) -> Option<SchemaMember<'a>> {
+        self.member_index(model, shape).named(name)?.next()
+    }
+
+    fn bounds(&mut self, constraint: &'static str, definition: &'a Value) -> Option<&Bounds<'a>> {
+        self.bounds
+            .entry((constraint, std::ptr::from_ref(definition)))
+            .or_insert_with(|| Bounds::read(constraint, definition))
+            .as_ref()
+    }
+
+    fn is_valid_prelude_trait(&mut self, id: &'static str, value: &'a Value) -> bool {
+        // Leave malformed definitions and unknown field warnings to trait validation.
+        static PRELUDE: Model = Model {
+            shapes: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            traits: BTreeMap::new(),
+        };
+        let key = (id, std::ptr::from_ref(value));
+        if let Some(&valid) = self.prelude_definitions.get(&key) {
+            return valid;
+        }
+        let valid = PRELUDE
+            .visit_trait_value(id, id, value, self, reject_invalid_trait)
+            .is_ok();
+        let _ = self.prelude_definitions.insert(key, valid);
+        valid
+    }
+
+    fn id_ref_error(
+        &mut self,
+        model: &'a Model,
+        text: &str,
+        config: &BTreeMap<String, Value>,
+    ) -> Option<String> {
+        let id = ShapeId::split(text);
+        if !id.is_absolute() {
+            return Some(format!("expected absolute shape ID, found {text:?}"));
+        }
+        if config.get("failWhenMissing") == Some(&Value::Boolean(true))
+            && !model.schema(id.root).is_some_and(|shape| {
+                id.member
+                    .is_none_or(|name| self.member(model, &shape, name).is_some())
+            })
+        {
+            return Some(match config.get("errorMessage") {
+                Some(Value::String(message)) => message.clone(),
+                _ => format!("shape ID {text:?} does not exist"),
+            });
+        }
+        None
+    }
 }
 
 struct Catalog {
@@ -91,6 +294,10 @@ fn decode(text: &str) -> Traits {
     fields.into_iter().map(|(k, v)| (k, node(v))).collect()
 }
 
+pub(super) fn prelude_traits(id: &str) -> Option<&'static Traits> {
+    CATALOG.traits.get(id)
+}
+
 struct Schema<'a> {
     id: &'a str,
     kind: &'static str,
@@ -103,7 +310,7 @@ impl Model {
         static EMPTY: Traits = Traits::new();
         self.traits
             .get(id)
-            .or_else(|| CATALOG.traits.get(id))
+            .or_else(|| prelude_traits(id))
             .unwrap_or(&EMPTY)
     }
 
@@ -122,12 +329,21 @@ impl Model {
         })
     }
 
-    pub(super) fn matches_enum(&self, id: &str, members: &[ResolvedMember], value: &Value) -> bool {
-        members.iter().any(|member| {
-            self.schema_traits(&format!("{id}${}", member.name))
-                .get(ENUM_VALUE)
-                .is_some_and(|variant| metadata::are_equal(variant, value))
-        })
+    fn constraint_target_kind<'a>(
+        &'a self,
+        id: &str,
+        cache: &mut ValidationCache<'a>,
+    ) -> Option<&'static str> {
+        let id = ShapeId::split(id);
+        let target = match id.member {
+            Some(name) => cache
+                .member(self, &self.schema(id.root)?, name)?
+                .definition
+                .target
+                .as_str(),
+            None => id.root,
+        };
+        Some(self.schema(target)?.kind)
     }
 
     /// Check resolved trait applications, ignoring unknown structure field warnings.
@@ -148,13 +364,17 @@ impl Model {
     pub(super) fn check_trait_values<E>(
         &self,
         origins: &Origins,
+        invalid_mixins: &BTreeSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
         for (target, traits) in origins {
             for (id, origin) in traits {
-                // Invalid trait references already have a resolution diagnostic.
-                if self.is_trait(id) && !self.is_mixin(id) {
+                // Resolution and mixin expansion report their own findings.
+                if self.is_trait(id)
+                    && !self.is_mixin(id)
+                    && !(id == crate::mixins::MIXIN && invalid_mixins.contains(target))
+                {
                     ordered.push((target, id, origin));
                 }
             }
@@ -188,9 +408,7 @@ impl Model {
         mut report: impl FnMut(Option<usize>, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         // The protocol pass checks index values and the indexed marker's node type.
-        if id == crate::indexes::IDX
-            || id == crate::indexes::INDEXED && !crate::indexes::is_valid_indexed_value(value)
-        {
+        if id == crate::indexes::IDX || !crate::indexes::is_constructible_trait(id, value) {
             return Ok(());
         }
         let mut visitor = Visitor {
@@ -198,15 +416,23 @@ impl Model {
             target,
             id,
             index: None,
+            depth_issues: 0,
             report: &mut report,
             cache,
         };
-        if matches!(id, LENGTH | RANGE)
-            && let Value::Object(bounds) = value
-            && !bounds.contains_key("min")
-            && !bounds.contains_key("max")
-        {
-            visitor.invalid(format!("$: {id} requires min or max"))?;
+        if let Some(constraint) = match id {
+            LENGTH => Some(LENGTH),
+            RANGE => Some(RANGE),
+            _ => None,
+        } {
+            let kind = (constraint == RANGE)
+                .then(|| self.constraint_target_kind(target, visitor.cache))
+                .flatten();
+            if let Some(bounds) = visitor.cache.bounds(constraint, value)
+                && let Some(reason) = bounds.definition_error(constraint, kind)
+            {
+                visitor.invalid(format!("$: {reason}"))?;
+            }
         }
         if id == PATTERN
             && let Value::String(pattern) = value
@@ -215,14 +441,22 @@ impl Model {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
             visitor.invalid(reason)?;
         }
-        visitor.visit(id, value, "$", 0, None)
-    }
-}
-
-fn reject_invalid_trait(_: Option<usize>, kind: Kind) -> Result<(), Kind> {
-    match kind {
-        Kind::UnknownTraitField(..) => Ok(()),
-        _ => Err(kind),
+        visitor.visit(id, value, "$", 0, None)?;
+        if id == ENUM
+            && let Some(index) = visitor.cache.legacy_enum(value)
+        {
+            for (position, error) in &index.errors {
+                (visitor.report)(
+                    Some(*position),
+                    Kind::InvalidTraitValue {
+                        target: target.into(),
+                        trait_id: id.into(),
+                        reason: error.reason(*position),
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -231,6 +465,7 @@ struct Visitor<'model, 'a, E> {
     target: &'a str,
     id: &'a str,
     index: Option<usize>,
+    depth_issues: usize,
     report: &'a mut dyn FnMut(Option<usize>, Kind) -> Result<(), E>,
     cache: &'a mut ValidationCache<'model>,
 }
@@ -247,6 +482,11 @@ impl<'model, E> Visitor<'model, '_, E> {
         )
     }
 
+    fn report_node_issue(&mut self, path: &str, issue: metadata::NodeIssue<'_>) -> Result<(), E> {
+        self.depth_issues += usize::from(matches!(issue, metadata::NodeIssue::Depth));
+        self.invalid(node_issue_reason(path, issue))
+    }
+
     fn visit(
         &mut self,
         id: &str,
@@ -258,14 +498,31 @@ impl<'model, E> Visitor<'model, '_, E> {
         let Some(shape) = self.model.schema(id) else {
             return Ok(());
         };
-        if depth > rusty_smithy_ast::MAX_NODE_DEPTH {
-            return self.invalid(format!("{path}: excessive node nesting"));
+        if shape.kind == "document" {
+            return self.visit_open_node(value, path, depth);
+        }
+        if let Some(issue) = value.node_issue(depth) {
+            return self.report_node_issue(path, issue);
         }
         let valid = match (shape.kind, value) {
             ("list", _) => matches!(value, Value::Array(_)),
             ("map" | "structure" | "union", _) => matches!(value, Value::Object(_)),
-            ("enum" | "intEnum", _) => self.model.matches_enum(id, shape.members, value),
-            ("document", _) => return Ok(()),
+            ("enum" | "intEnum", _) => {
+                let kind = if shape.kind == "enum" {
+                    EnumKind::String
+                } else {
+                    EnumKind::Integer
+                };
+                self.cache
+                    .enums
+                    .contains(self.model, shape.id, kind, shape.members, value)
+            }
+            ("timestamp", Value::String(text)) => parse_timestamp(text).is_some(),
+            ("timestamp", Value::Number(text)) => {
+                // Inclusive Smithy timestamp bounds, from year 0001 to the last millisecond of 9999.
+                !metadata::compare_numbers(text, "-62135596800").is_lt()
+                    && !metadata::compare_numbers(text, "253402300799.999").is_gt()
+            }
             ("bigInteger" | "bigDecimal", Value::String(text)) => {
                 is_valid_number(text)
                     && (shape.kind == "bigDecimal" || !text.contains(['.', 'e', 'E']))
@@ -275,28 +532,27 @@ impl<'model, E> Visitor<'model, '_, E> {
         if !valid {
             return self.invalid(format!("{path}: expected {} value for {id}", shape.kind));
         }
-        if let Some(error) = constraint_error(
-            self.model,
-            self.cache,
-            shape.kind,
-            value,
-            shape.traits,
-            member,
-        ) {
-            let reason = error.into_reason();
-            self.invalid(format!("{path}: {reason}"))?;
+        let effective = |id| {
+            member
+                .and_then(|traits| traits.get(id))
+                .or_else(|| shape.traits.get(id))
+        };
+        if let Some(reason) = constraint_error(self.model, self.cache, shape.kind, value, effective)
+        {
+            self.invalid(format!("{path}: {}", reason.into_reason()))?;
         }
         match value {
             Value::Array(items) => {
+                let depth_issues = self.depth_issues;
                 for (i, item) in items.iter().enumerate() {
                     if depth == 0 {
                         self.index = Some(i);
                     }
                     self.collection(&shape, "member", item, &format!("{path}[{i}]"), depth)?;
                 }
-                if (shape.traits.contains_key(UNIQUE_ITEMS)
-                    || member.is_some_and(|traits| traits.contains_key(UNIQUE_ITEMS)))
-                    && let Some(index) = self.model.duplicate_item(&shape, items)
+                if self.depth_issues == depth_issues
+                    && effective(UNIQUE_ITEMS).is_some()
+                    && let Some(index) = self.model.duplicate_item(self.cache, &shape, items)
                 {
                     if depth == 0 {
                         self.index = Some(index);
@@ -323,9 +579,20 @@ impl<'model, E> Visitor<'model, '_, E> {
         Ok(())
     }
 
+    fn visit_open_node(&mut self, value: &Value, path: &str, depth: usize) -> Result<(), E> {
+        value.visit_node_issues(depth, &mut Vec::new(), &mut |steps, issue| {
+            if depth == 0
+                && let Some(NodeStep::Index(index)) = steps.first()
+            {
+                self.index = Some(*index);
+            }
+            self.report_node_issue(&node_path(path, steps), issue)
+        })
+    }
+
     fn collection(
         &mut self,
-        shape: &Schema<'_>,
+        shape: &Schema<'model>,
         name: &str,
         value: &Value,
         path: &str,
@@ -338,70 +605,134 @@ impl<'model, E> Visitor<'model, '_, E> {
                 self.invalid(format!("{path}: null in non-sparse {}", shape.kind))
             };
         }
-        if let Some(member) = shape.members.iter().find(|m| m.name == name) {
-            let traits = self.model.schema_traits(&format!("{}${name}", shape.id));
-            self.visit(&member.target, value, path, depth + 1, Some(traits))?;
+        if let Some(member) = self.cache.member(self.model, shape, name) {
+            self.visit_member(member, value, path, depth)?;
         }
         Ok(())
     }
 
+    fn visit_member(
+        &mut self,
+        member: SchemaMember<'model>,
+        value: &Value,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), E> {
+        self.visit(
+            &member.definition.target,
+            value,
+            path,
+            depth + 1,
+            Some(member.traits),
+        )
+    }
+
     fn object(
         &mut self,
-        shape: &Schema<'_>,
+        shape: &Schema<'model>,
         entries: &BTreeMap<String, Value>,
         path: &str,
         depth: usize,
     ) -> Result<(), E> {
-        let union = shape.kind == "union";
-        if union && entries.len() != 1 {
-            return self.invalid(format!("{path}: union requires exactly one member"));
+        if shape.kind == "union" {
+            let Some((name, value)) = entries.first_key_value().filter(|_| entries.len() == 1)
+            else {
+                return self.invalid(format!("{path}: union requires exactly one member"));
+            };
+            let path = node_path(path, &[NodeStep::Field(name)]);
+            let Some(member) = self.cache.member(self.model, shape, name) else {
+                return self.invalid(format!("{path}: unknown union member"));
+            };
+            return self.visit_member(member, value, &path, depth);
         }
-        let mut recognized = 0;
-        for member in shape.members {
-            let name = &member.name;
-            let traits = self.model.schema_traits(&format!("{}${name}", shape.id));
-            let required = traits.contains_key("smithy.api#required");
-            let supplied = entries.get(name);
-            recognized += usize::from(supplied.is_some());
+        let index = self.cache.member_index(self.model, shape);
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for (name, value) in entries {
+            if let Some(members) = index.named(name) {
+                known.extend(members.map(|member| (member, Some(value))));
+            } else {
+                unknown.push((name, value));
+            }
+        }
+        known.extend(index.required.iter().filter_map(|&member| {
+            (!entries.contains_key(&member.definition.name)).then_some((member, None))
+        }));
+        known.sort_unstable_by_key(|(member, _)| member.position);
+        for (member, supplied) in known {
+            let name = &member.definition.name;
             match supplied {
-                None if required => {
+                None => {
                     self.invalid(format!("{path}: missing required member {name}"))?;
                 }
-                Some(Value::Null) if required || union => {
-                    self.invalid(format!("{path}.{name}: unexpected null"))?;
+                Some(Value::Null) if member.required => {
+                    let field = node_path(path, &[NodeStep::Field(name)]);
+                    self.invalid(format!("{field}: unexpected null"))?;
                 }
-                Some(value) => self.visit(
-                    &member.target,
+                Some(value) => self.visit_member(
+                    member,
                     value,
-                    &format!("{path}.{name}"),
-                    depth + 1,
-                    Some(traits),
+                    &node_path(path, &[NodeStep::Field(name)]),
+                    depth,
                 )?,
-                None => {}
             }
         }
-        if recognized == entries.len() {
-            return Ok(());
-        }
-        let names: BTreeSet<_> = shape.members.iter().map(|member| &member.name).collect();
-        for name in entries.keys() {
-            if !names.contains(name) {
-                if union {
-                    self.invalid(format!("{path}.{name}: unknown union member"))?;
-                } else {
-                    (self.report)(
-                        self.index,
-                        Kind::UnknownTraitField(
-                            self.target.into(),
-                            self.id.into(),
-                            format!("{path}.{name}"),
-                        ),
-                    )?;
-                }
-            }
+        for (name, value) in unknown {
+            let path = node_path(path, &[NodeStep::Field(name)]);
+            self.visit_open_node(value, &path, depth + 1)?;
+            (self.report)(
+                self.index,
+                Kind::UnknownTraitField(self.target.into(), self.id.into(), path),
+            )?;
         }
         Ok(())
     }
+}
+
+fn reject_invalid_trait(_: Option<usize>, kind: Kind) -> Result<(), Kind> {
+    match kind {
+        Kind::UnknownTraitField(..) => Ok(()),
+        _ => Err(kind),
+    }
+}
+
+fn node_path(path: &str, steps: &[NodeStep<'_>]) -> String {
+    let mut path = path.to_owned();
+    for step in steps {
+        match step {
+            NodeStep::Field(name) if rusty_smithy_ast::is_valid_identifier(name) => {
+                write!(path, ".{name}")
+            }
+            NodeStep::Field(name) => write!(path, "[{name:?}]"),
+            NodeStep::Index(index) => write!(path, "[{index}]"),
+        }
+        .expect("writing to String cannot fail");
+    }
+    path
+}
+
+fn node_issue_reason(path: &str, issue: metadata::NodeIssue<'_>) -> String {
+    match issue {
+        metadata::NodeIssue::Depth => format!("{path}: excessive node nesting"),
+        metadata::NodeIssue::Number(text) => format!("{path}: invalid number {text:?}"),
+    }
+}
+
+fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    if !text.ends_with(['Z', 'z']) {
+        return None;
+    }
+    parse_rfc3339_timestamp(text).filter(|date| {
+        (1..=9999).contains(&date.year())
+            && (date.timestamp() != 253_402_300_799 || timestamp_fraction(text) <= "999")
+    })
+}
+
+fn timestamp_fraction(text: &str) -> &str {
+    // Keep all significant fractional digits; the parsed date only carries nanoseconds.
+    text.trim_end_matches(['Z', 'z'])
+        .split_once('.')
+        .map_or("", |(_, digits)| digits.trim_end_matches('0'))
 }
 
 pub(super) enum ConstraintError<'a> {
@@ -435,35 +766,29 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
     cache: &mut ValidationCache<'a>,
     kind: &str,
     value: &'value Value,
-    target: &'a Traits,
-    member: Option<&'a Traits>,
+    effective: impl Fn(&'static str) -> Option<&'a Value>,
 ) -> Option<ConstraintError<'value>> {
-    let effective = |id: &str| {
-        member
-            .and_then(|traits| traits.get(id))
-            .or_else(|| target.get(id))
-    };
     let length = match (kind, value) {
-        ("blob", Value::String(text)) => match base64_len(text) {
+        ("blob", Value::String(text)) => match defaults::base64_len(text) {
             Some(length) => Some(length),
             None => return Some(ConstraintError::InvalidBlobEncoding),
         },
         ("string" | "enum", Value::String(text)) => {
-            if kind == "string"
-                && let Some(definitions) = effective(ENUM)
-                && let Some(values) = cache.enum_wire_values(definitions)
-                && !values.contains(text.as_str())
-                && cache.is_valid_prelude_trait(ENUM, definitions)
-            {
-                return Some(ConstraintError::Violation(format!(
-                    "expected a wire value from {ENUM}"
-                )));
-            }
             if let Some(definition @ Value::Object(config)) = effective(ID_REF)
                 && cache.is_valid_prelude_trait(ID_REF, definition)
                 && let Some(reason) = cache.id_ref_error(model, text, config)
             {
                 return Some(ConstraintError::Violation(reason));
+            }
+            if kind == "string"
+                && let Some(definition) = effective(ENUM)
+                && let Some(index) = cache.legacy_enum(definition)
+                && !index.wires.contains(text.as_str())
+                && cache.is_valid_prelude_trait(ENUM, definition)
+            {
+                return Some(ConstraintError::Violation(format!(
+                    "{text:?} is not a member of {ENUM}"
+                )));
             }
             if let Some(node @ Value::String(pattern)) = effective(PATTERN)
                 && let Ok(regex) = cache.compile_pattern(node, pattern)
@@ -483,7 +808,9 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
         _ => None,
     };
     if let Some(length) = length {
-        return cache.bound_error(LENGTH, effective(LENGTH)?, length.to_string().into());
+        return cache
+            .bounds(LENGTH, effective(LENGTH)?)?
+            .value_error(LENGTH, length.to_string().into());
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -500,119 +827,124 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
     ) {
         return None;
     }
-    cache.bound_error(RANGE, bounds, node_text(value)?.into())
+    cache
+        .bounds(RANGE, bounds)?
+        .value_error(RANGE, node_text(value)?.into())
 }
 
-// The Java decoder allows omitted padding but rejects partial or extra padding.
-fn base64_len(text: &str) -> Option<usize> {
-    let data = text.trim_end_matches('=');
-    let padding = text.len() - data.len();
-    (matches!((data.len() % 4, padding), (0, 0) | (2, 0 | 2) | (3, 0 | 1))
-        && data
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
-    .then(|| data.len() / 4 * 3 + data.len() % 4 * 3 / 4)
+fn node_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::Number(text) | Value::String(text) => Some(text),
+        _ => None,
+    }
 }
 
-impl<'a> ValidationCache<'a> {
-    fn compile_pattern(&mut self, node: &'a Value, pattern: &'a str) -> &CompiledPattern {
-        self.pattern_nodes
-            .entry(std::ptr::from_ref(node))
-            .or_insert_with(|| {
-                Rc::clone(self.patterns.entry(pattern).or_insert_with(|| {
-                    Rc::new(regress::Regex::from_unicode(
-                        pattern.encode_utf16().map(u32::from),
-                        "",
-                    ))
-                }))
-            })
+struct Bound<'a> {
+    text: &'a str,
+    number: NumberParts<'a>,
+}
+
+impl<'a> Bound<'a> {
+    fn read(constraint: &str, value: &'a Value) -> Option<Self> {
+        if constraint == LENGTH && !defaults::is_scalar_value("long", value) {
+            return None;
+        }
+        let text = node_text(value).filter(|s| is_valid_number(s))?;
+        Some(Self {
+            text,
+            number: NumberParts::split(text),
+        })
     }
 
-    fn enum_wire_values(&mut self, definitions: &'a Value) -> Option<&HashSet<&'a str>> {
-        let Value::Array(items) = definitions else {
+    fn fits_range_target(&self, kind: &str) -> bool {
+        match kind {
+            "byte" | "short" | "integer" | "long" | "bigInteger" => {
+                defaults::is_integer_value(kind, self.text)
+            }
+            "intEnum" => defaults::is_integer_value("integer", self.text),
+            "float" | "double" => {
+                let max = if kind == "float" {
+                    f64::from(f32::MAX)
+                } else {
+                    f64::MAX
+                };
+                // Compare before rounding the bound to the target floating-point type.
+                self.number
+                    .compare_magnitude(&NumberParts::split(&format!("{max:.0}")))
+                    != Ordering::Greater
+            }
+            _ => true,
+        }
+    }
+}
+
+struct Bounds<'a> {
+    min: Option<Bound<'a>>,
+    max: Option<Bound<'a>>,
+    has_malformed_limit: bool,
+}
+
+impl<'a> Bounds<'a> {
+    fn read(constraint: &str, definition: &'a Value) -> Option<Self> {
+        let Value::Object(bounds) = definition else {
             return None;
         };
-        Some(
-            self.enum_values
-                .entry(std::ptr::from_ref(definitions))
-                .or_insert_with(|| {
-                    items
-                        .iter()
-                        .filter_map(|item| {
-                            let Value::Object(fields) = item else {
-                                return None;
-                            };
-                            let Value::String(value) = fields.get("value")? else {
-                                return None;
-                            };
-                            Some(value.as_str())
-                        })
-                        .collect()
-                }),
-        )
+        let [min, max] =
+            ["min", "max"].map(|name| bounds.get(name).map(|value| Bound::read(constraint, value)));
+        Some(Self {
+            has_malformed_limit: matches!(min, Some(None)) || matches!(max, Some(None)),
+            min: min.flatten(),
+            max: max.flatten(),
+        })
     }
 
-    fn is_valid_prelude_trait(&mut self, id: &'static str, value: &'a Value) -> bool {
-        // Leave malformed definitions and unknown field warnings to trait validation.
-        static PRELUDE: Model = Model {
-            shapes: BTreeMap::new(),
-            metadata: BTreeMap::new(),
-            traits: BTreeMap::new(),
-        };
-        let key = (id, std::ptr::from_ref(value));
-        if let Some(&valid) = self.prelude_definitions.get(&key) {
-            return valid;
+    fn definition_error(&self, constraint: &str, kind: Option<&str>) -> Option<String> {
+        if !self.has_malformed_limit && self.min.is_none() && self.max.is_none() {
+            return Some(format!("{constraint} requires min or max"));
         }
-        let valid = PRELUDE
-            .visit_trait_value(id, id, value, self, reject_invalid_trait)
-            .is_ok();
-        let _ = self.prelude_definitions.insert(key, valid);
-        valid
-    }
-
-    fn id_ref_error(
-        &mut self,
-        model: &'a Model,
-        text: &str,
-        config: &BTreeMap<String, Value>,
-    ) -> Option<String> {
-        let id = ShapeId::split(text);
-        if !id.is_absolute() {
-            return Some(format!("expected absolute shape ID, found {text:?}"));
+        // The prelude diagnoses malformed nodes. Still check the usable peer.
+        for (name, limit) in [("min", &self.min), ("max", &self.max)] {
+            let Some(limit) = limit else { continue };
+            let text = limit.text;
+            if constraint == LENGTH && limit.number.compare(&NumberParts::split("0")).is_lt() {
+                return Some(format!(
+                    "{constraint} {name} must be nonnegative, found {text}"
+                ));
+            }
+            if let Some(kind) = kind
+                && !limit.fits_range_target(kind)
+            {
+                return Some(format!("{constraint} {name} {text} does not fit {kind}"));
+            }
         }
-        if config.get("failWhenMissing") == Some(&Value::Boolean(true))
-            && !id.exists_in_model(model, &mut self.member_names)
+        if let (Some(min), Some(max)) = (&self.min, &self.max)
+            && min.number.compare(&max.number).is_gt()
         {
-            return Some(match config.get("errorMessage") {
-                Some(Value::String(message)) => message.clone(),
-                _ => format!("shape ID {text:?} does not exist"),
-            });
+            return Some(format!(
+                "{constraint} min {} exceeds max {}",
+                min.text, max.text
+            ));
         }
         None
     }
 
-    fn bound_error<'value>(
-        &mut self,
+    fn value_error<'value>(
+        &self,
         constraint: &'static str,
-        definition: &'a Value,
         actual: Cow<'value, str>,
     ) -> Option<ConstraintError<'value>>
     where
         'a: 'value,
     {
-        let bounds = self
-            .bounds
-            .entry((constraint, std::ptr::from_ref(definition)))
-            .or_insert_with(|| Bounds::read(constraint, definition))
-            .as_ref()?;
+        if self.has_malformed_limit {
+            return None;
+        }
         let mut number = None;
         for (name, invalid, limit) in [
-            ("min", Ordering::Less, &bounds.min),
-            ("max", Ordering::Greater, &bounds.max),
+            ("min", Ordering::Less, &self.min),
+            ("max", Ordering::Greater, &self.max),
         ] {
-            let Some(limit) = limit else {
-                continue;
-            };
+            let Some(limit) = limit else { continue };
             if match actual.as_ref() {
                 "NaN" => {
                     return Some(ConstraintError::Violation(format!(
@@ -640,45 +972,73 @@ impl<'a> ValidationCache<'a> {
     }
 }
 
-fn node_text(value: &Value) -> Option<&str> {
-    match value {
-        Value::Number(text) | Value::String(text) => Some(text),
-        _ => None,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
 
-struct Bound<'a> {
-    text: &'a str,
-    number: NumberParts<'a>,
-}
+    use super::{Kind, ValidationCache, Value};
+    use crate::assemble;
+    use rusty_smithy_ast::MAX_NODE_DEPTH;
+    use rusty_smithy_parser::parse_document;
 
-struct Bounds<'a> {
-    min: Option<Bound<'a>>,
-    max: Option<Bound<'a>>,
-}
-
-impl<'a> Bounds<'a> {
-    fn read(constraint: &str, definition: &'a Value) -> Option<Self> {
-        let Value::Object(bounds) = definition else {
-            return None;
-        };
-        // A malformed constraint belongs to trait validation, even if its other bound is usable.
-        let read_bound = |name| {
-            let Some(value) = bounds.get(name) else {
-                return Some(None);
-            };
-            if constraint == LENGTH && !defaults::is_scalar_value("long", value) {
-                return None;
-            }
-            let text = node_text(value).filter(|s| is_valid_number(s))?;
-            Some(Some(Bound {
-                text,
-                number: NumberParts::split(text),
-            }))
-        };
-        Some(Self {
-            min: read_bound("min")?,
-            max: read_bound("max")?,
-        })
+    #[test]
+    fn depth_findings_skip_only_containing_list_uniqueness() {
+        let doc = parse_document(
+            "$version: \"2.0\"\nnamespace example\n\
+             structure Row { child: Row }\n\
+             @uniqueItems list Rows { member: Row }\n\
+             @trait structure t { deep: Rows, later: Rows }\n@t string S",
+        )
+        .unwrap();
+        let model = assemble(&[("depth", &doc)]).unwrap();
+        let leaf = Value::Object(
+            [
+                ("child".into(), Value::Object(BTreeMap::new())),
+                ("extra".into(), Value::Array(vec![])),
+            ]
+            .into(),
+        );
+        let item = (3..MAX_NODE_DEPTH).fold(leaf, |child, _| {
+            Value::Object([("child".into(), child)].into())
+        });
+        let empty = Value::Object(BTreeMap::new());
+        let value = Value::Object(
+            [
+                ("deep".into(), Value::Array(vec![item.clone(), item])),
+                ("later".into(), Value::Array(vec![empty.clone(), empty])),
+            ]
+            .into(),
+        );
+        let mut findings = Vec::new();
+        model
+            .visit_trait_value(
+                "example#S",
+                "example#t",
+                &value,
+                &mut ValidationCache::default(),
+                |_, kind| {
+                    findings.push(match kind {
+                        Kind::InvalidTraitValue { reason, .. } => reason,
+                        Kind::UnknownTraitField(_, _, path) => format!("warning: {path}"),
+                        other => panic!("{other:?}"),
+                    });
+                    Ok::<_, std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+        let first = format!("$.deep[0]{}", ".child".repeat(MAX_NODE_DEPTH - 3));
+        let second = format!("$.deep[1]{}", ".child".repeat(MAX_NODE_DEPTH - 3));
+        assert_eq!(
+            findings,
+            [
+                format!("{first}.child: excessive node nesting"),
+                format!("{first}.extra: excessive node nesting"),
+                format!("warning: {first}.extra"),
+                format!("{second}.child: excessive node nesting"),
+                format!("{second}.extra: excessive node nesting"),
+                format!("warning: {second}.extra"),
+                "$.later[1]: duplicate item".into(),
+            ]
+        );
     }
 }

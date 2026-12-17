@@ -19,15 +19,20 @@ second key.
 In separate Java probes, `operation Read { input := {}, output := {} }`
 after the fixture headers and namespace generated `ReadRequest` and
 `ReadResponse` with overrides, `ReadInput` and `ReadOutput` without.
+Bare suffixes `String` and `Blob` generated `ReadString` and `ReadBlob`.
+Rust uses the same suffix text while retaining the shape ID nodes.
 The [operation fixtures](../operations) exercise both forms through assembly.
 
 Deliberate differences:
 
-- Java accepts `$operationInputSuffix: String` and generates `ReadString`.
-  Rust distinguishes shape IDs from literal strings and rejects this value.
 - Java warns on unknown controls and reports `DANGER` for `Missing` in
   `$unknown: [Missing]`. Rust follows the [control rule](https://smithy.io/2.0/spec/idl.html#control-section):
   parse the node but ignore its contents during assembly.
 - Java rejects `metadata a = #hex "01"` under `"2.0"` but produces `"AQ=="`
   under `"2"` and `"2.1"`. Rust selects 2.0 for `"2"` and omitted versions,
   rejects tagged literals in both, and rejects explicit `"2.1"` at the version.
+- Under `"2.0"`, Java reports the member-index version gate for malformed
+  prefixes such as `-1. name`, `0. name` and `1.name`. Rust reports
+  `expected member name` and reserves the gate for the IDL
+  [`MemberIndex`](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-MemberIndex)
+  prefix: a nonzero digit, optional further digits, a dot, then space or tab.

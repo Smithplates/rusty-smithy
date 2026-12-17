@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
+use rusty_smithy_ast::{Document, MAX_NODE_DEPTH, Node, NodeKind, SpannedText, StatementKind};
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
 
@@ -20,6 +21,17 @@ pub enum MetadataValue {
     Array(Vec<Self>),
     /// Values keyed by literal name.
     Object(BTreeMap<String, Self>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum NodeIssue<'a> {
+    Depth,
+    Number(&'a str),
+}
+
+pub(super) enum NodeStep<'a> {
+    Field(&'a str),
+    Index(usize),
 }
 
 pub(super) fn assemble_metadata<E>(
@@ -61,6 +73,58 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
+    /// Validate number spellings and container nesting throughout a resolved node.
+    ///
+    /// # Errors
+    /// Returns the first invalid number or container beyond the nesting limit.
+    pub fn validate_node(&self) -> Result<(), String> {
+        self.visit_node_issues(0, &mut Vec::new(), &mut |_, issue| {
+            Err(match issue {
+                NodeIssue::Depth => DiagnosticKind::NodeDepthExceeded.to_string(),
+                NodeIssue::Number(text) => format!("invalid node number: {text}"),
+            })
+        })
+    }
+
+    pub(super) fn node_issue(&self, depth: usize) -> Option<NodeIssue<'_>> {
+        match self {
+            Self::Array(_) | Self::Object(_) if depth >= MAX_NODE_DEPTH => Some(NodeIssue::Depth),
+            Self::Number(text) if !is_valid_number(text) => Some(NodeIssue::Number(text)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn visit_node_issues<'a, E>(
+        &'a self,
+        depth: usize,
+        path: &mut Vec<NodeStep<'a>>,
+        report: &mut impl FnMut(&[NodeStep<'a>], NodeIssue<'a>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(issue) = self.node_issue(depth) {
+            return report(path, issue);
+        }
+        let mut visit_child = |step, child: &'a Self| {
+            path.push(step);
+            let result = child.visit_node_issues(depth + 1, path, report);
+            let _ = path.pop();
+            result
+        };
+        match self {
+            Self::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    visit_child(NodeStep::Index(index), child)?;
+                }
+            }
+            Self::Object(fields) => {
+                for (name, child) in fields {
+                    visit_child(NodeStep::Field(name), child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Concatenate arrays or retain equal values. Return `false` on conflict
     /// and leave the original value unchanged.
     pub fn merge(&mut self, other: Self) -> bool {
@@ -81,49 +145,100 @@ pub(super) fn resolve_node<E>(
     shapes: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<MetadataValue>, E> {
-    let mut valid = true;
-    let value = lower_node(node, &mut |value, span| {
-        let (id, _) = ShapeId::split(value).resolve(scope, shapes);
-        if !ShapeId::split(&id).exists(shapes) {
-            valid = false;
-            let kind = match scope {
+    let mut resolver = NodeResolver {
+        source,
+        scope,
+        shapes,
+        emit,
+        valid: true,
+    };
+    let value = resolver.lower_node(node, 0)?;
+    Ok(resolver.valid.then_some(value))
+}
+
+struct NodeResolver<'a, 'e, E> {
+    source: &'a str,
+    scope: Scope<'a>,
+    shapes: &'a Declarations<'a>,
+    emit: &'a mut Emit<'e, E>,
+    valid: bool,
+}
+
+impl<E> NodeResolver<'_, '_, E> {
+    fn lower_node(&mut self, node: &Node, depth: usize) -> Result<MetadataValue, E> {
+        Ok(match &node.kind {
+            NodeKind::Array(_) | NodeKind::Object(_) if depth >= MAX_NODE_DEPTH => {
+                self.reject(DiagnosticKind::NodeDepthExceeded, &node.span, None)?;
+                MetadataValue::Null
+            }
+            NodeKind::String(value) => MetadataValue::String(value.clone()),
+            NodeKind::Number(value) => MetadataValue::Number(value.clone()),
+            NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
+            NodeKind::Null => MetadataValue::Null,
+            NodeKind::ShapeId(value) => MetadataValue::String(self.resolve_id(value, node)?),
+            NodeKind::Array(values) => MetadataValue::Array(
+                values
+                    .iter()
+                    .map(|value| self.lower_node(value, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            ),
+            NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries, depth)?),
+        })
+    }
+
+    fn resolve_id(&mut self, value: &str, node: &Node) -> Result<String, E> {
+        let (id, _) = ShapeId::split(value).resolve(self.scope, self.shapes);
+        if !ShapeId::split(&id).exists(self.shapes) {
+            let kind = match self.scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
                 Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
             };
-            emit(Diagnostic {
-                kind,
-                primary: SourceRange::new(source, span),
-                related: None,
-            })?;
+            self.reject(kind, &node.span, None)?;
         }
-        Ok::<_, E>(id)
-    })?;
-    Ok(valid.then_some(value))
-}
+        Ok(id)
+    }
 
-fn lower_node<E>(
-    node: &Node,
-    resolve: &mut impl FnMut(&str, &std::ops::Range<usize>) -> Result<String, E>,
-) -> Result<MetadataValue, E> {
-    Ok(match &node.kind {
-        NodeKind::String(value) => MetadataValue::String(value.clone()),
-        NodeKind::Number(value) => MetadataValue::Number(value.clone()),
-        NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
-        NodeKind::Null => MetadataValue::Null,
-        NodeKind::ShapeId(value) => MetadataValue::String(resolve(value, &node.span)?),
-        NodeKind::Array(values) => MetadataValue::Array(
-            values
-                .iter()
-                .map(|value| lower_node(value, resolve))
-                .collect::<Result<_, _>>()?,
-        ),
-        NodeKind::Object(entries) => MetadataValue::Object(
-            entries
-                .iter()
-                .map(|(key, value)| Ok((key.value.clone(), lower_node(value, resolve)?)))
-                .collect::<Result<_, E>>()?,
-        ),
-    })
+    fn lower_object(
+        &mut self,
+        entries: &[(SpannedText, Node)],
+        depth: usize,
+    ) -> Result<BTreeMap<String, MetadataValue>, E> {
+        let mut first_keys = BTreeMap::new();
+        let mut fields = BTreeMap::new();
+        for (key, value) in entries {
+            if matches!(self.scope, Scope::File { .. }) {
+                match first_keys.entry(key.value.as_str()) {
+                    Entry::Vacant(first) => {
+                        let _ = first.insert(&key.span);
+                    }
+                    Entry::Occupied(first) => {
+                        self.reject(
+                            DiagnosticKind::DuplicateTraitObjectKey(key.value.clone()),
+                            &key.span,
+                            Some(*first.get()),
+                        )?;
+                        continue;
+                    }
+                }
+            }
+            drop(fields.insert(key.value.clone(), self.lower_node(value, depth + 1)?));
+        }
+        Ok(fields)
+    }
+
+    fn reject(
+        &mut self,
+        kind: DiagnosticKind,
+        span: &std::ops::Range<usize>,
+        first: Option<&std::ops::Range<usize>>,
+    ) -> Result<(), E> {
+        self.valid = false;
+        (self.emit)(Diagnostic {
+            kind,
+            primary: SourceRange::new(self.source, span),
+            related: first.map(|span| SourceRange::new(self.source, span)),
+        })
+    }
 }
 
 pub(super) fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
@@ -188,9 +303,9 @@ impl<'a> NumberParts<'a> {
         let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
         let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
         let mut digits = [whole, fraction].concat();
-        let end = digits.trim_end_matches('0').len();
-        let trailing_zeros = digits.len() - end;
-        digits.truncate(end);
+        let trimmed_len = digits.trim_end_matches('0').len();
+        let trailing_zeros = digits.len() - trimmed_len;
+        digits.truncate(trimmed_len);
         let leading_zeros = digits.len() - digits.trim_start_matches('0').len();
         drop(digits.drain(..leading_zeros));
         Self {
@@ -208,9 +323,41 @@ impl<'a> NumberParts<'a> {
     }
 }
 
+pub(super) fn parse_exact_decimal_i32(number: &str) -> Option<i32> {
+    let parts = NumberParts::split(number);
+    if parts.digits.is_empty() {
+        return Some(0);
+    }
+    let exponent = if parts.exponent.is_empty() {
+        0
+    } else {
+        parts.exponent.parse::<i128>().ok()? * i128::from(parts.exponent_sign)
+    };
+    let power = u32::try_from(exponent.checked_add(parts.power_offset)?).ok()?;
+    let magnitude = parts
+        .digits
+        .parse::<u32>()
+        .ok()?
+        .checked_mul(10_u32.checked_pow(power)?)?;
+    let magnitude = i64::from(magnitude);
+    i32::try_from(if parts.is_negative {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()
+}
+
 fn compare_number_nodes(left: &str, right: &str) -> Ordering {
     if left == right {
         return Ordering::Equal;
+    }
+    // Only valid lexemes can coalesce by numeric value.
+    match (is_valid_number(left), is_valid_number(right)) {
+        (false, false) => return left.cmp(right),
+        (false, true) => return Ordering::Less,
+        (true, false) => return Ordering::Greater,
+        (true, true) => {}
     }
     let left = NumberParts::split(left);
     let right = NumberParts::split(right);
@@ -239,18 +386,24 @@ impl NumberParts<'_> {
         if a != b || a == 0 {
             return a.cmp(&b);
         }
-        // Compare decimal point positions, then significant digits.
-        let offset = self.power_offset + self.digits.len() as i128
-            - other.power_offset
-            - other.digits.len() as i128;
-        let magnitude = self
-            .compare_powers(other, offset)
-            .then_with(|| self.digits.cmp(&other.digits));
+        let magnitude = self.compare_magnitude(other);
         if self.is_negative {
             magnitude.reverse()
         } else {
             magnitude
         }
+    }
+
+    pub(super) fn compare_magnitude(&self, other: &Self) -> Ordering {
+        if self.digits.is_empty() || other.digits.is_empty() {
+            return other.digits.is_empty().cmp(&self.digits.is_empty());
+        }
+        // Compare decimal point positions, then significant digits.
+        let offset = self.power_offset + self.digits.len() as i128
+            - other.power_offset
+            - other.digits.len() as i128;
+        self.compare_powers(other, offset)
+            .then_with(|| self.digits.cmp(&other.digits))
     }
 
     fn compare_powers(&self, other: &Self, offset: i128) -> Ordering {

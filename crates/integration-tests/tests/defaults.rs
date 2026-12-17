@@ -711,6 +711,26 @@ fn matches_java(source: &str) {
     );
 }
 
+#[test_case("2020-01-01T23:59:60Z"; "unrecorded leap second")]
+#[test_case("2020-01-01t23:59:60Z"; "lowercase separator")]
+fn preserves_timestamp_default_interchange(timestamp: &str) {
+    let assembled = model(&format!(
+        "namespace example\n@default(\"{timestamp}\") timestamp S"
+    ));
+    assert_eq!(
+        assembled.traits["example#S"]["smithy.api#default"],
+        MetadataValue::String(timestamp.into())
+    );
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+    assert_eq!(
+        model(&to_idl(&assembled).unwrap()["example.smithy"]),
+        assembled
+    );
+}
+
 #[test_case(0, "missing"; "missing inherited value")]
 #[test_case(1, "4"; "disagrees with root")]
 #[test_case(2, "\"3\""; "wrong scalar")]
@@ -739,6 +759,34 @@ fn matches_java_errors(index: usize, token: &str) {
         Kind::InvalidDefaultValue(_) => assert!(error.related.is_none()),
         other => panic!("{other:?}"),
     }
+}
+
+#[test_case("value: N", "", "value"; "local member after inherited slot")]
+#[test_case("", "", "S"; "inherited member falls back to shape")]
+#[test_case("", "apply S$value @default(2)", "@default(2)"; "explicit application on inherited member")]
+fn locates_mixed_default_mismatch(local: &str, application: &str, primary: &str) {
+    let inherited = if local.is_empty() {
+        "value: N"
+    } else {
+        "base: String"
+    };
+    let source = format!(
+        "namespace example\n@default(1) integer N\n\
+         @mixin structure M {{ {inherited} }}\nstructure S with [M] {{ {local} }}\n{application}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed-default", &doc)]);
+    let diagnostic = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == Kind::DefaultMismatch("example#S$value".into()))
+        .unwrap();
+    assert!(report.model.is_none());
+    assert_eq!(&source[diagnostic.primary.span.clone()], primary);
+    assert_eq!(
+        &source[diagnostic.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
 }
 
 #[test_case("String", "S"; "resolved reference")]
@@ -773,6 +821,8 @@ fn equivalent_to_annotation(target: &str, value: &str) {
 #[test_case("structure S { field: Double = \"1\"\n}"; "quoted number")]
 #[test_case("structure S { field: Timestamp = \"bad\"\n}"; "timestamp")]
 #[test_case("structure S { field: Timestamp = \"2020-01-01T00:00:00+01:00\"\n}"; "timestamp offset")]
+#[test_case("@default(\"2020-01-01T00:00:00z\") timestamp S"; "timestamp lowercase utc")]
+#[test_case("@default(\"2020-01-01 00:00:00Z\") timestamp S"; "timestamp space separator")]
 #[test_case("structure S { field: Document = [1]\n}"; "nonempty document")]
 #[test_case("@default(null) string A"; "null root")]
 #[test_case("@default([1]) list L { member: Integer }"; "nonempty list")]
@@ -797,6 +847,7 @@ fn rejects_invalid_defaults(body: &str) {
     let doc = parse_document(&format!("$version: \"2.0\"\nnamespace a\n{body}")).unwrap();
     let report = assemble_with_diagnostics(&[("invalid", &doc)]);
     assert!(report.model.is_none());
+    assert_eq!(report.diagnostics.len(), 1, "{:?}", report.diagnostics);
     assert!(matches!(
         report.diagnostics[0].kind,
         Kind::InvalidDefaultTarget(_) | Kind::InvalidDefaultValue(_) | Kind::DefaultMismatch(_)
@@ -821,6 +872,36 @@ fn checks_effective_enum_values_after_apply(role: &str, suffix: &str) {
         MetadataValue::String("ready".into())
     );
     assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
+}
+
+#[test_case("+1", false; "leading plus")]
+#[test_case("01", false; "leading zero")]
+#[test_case("-00", false; "negative leading zero")]
+#[test_case("1.0", false; "decimal")]
+#[test_case("1e0", false; "exponent")]
+#[test_case("-2147483649", false; "underflow")]
+#[test_case("2147483648", false; "overflow")]
+#[test_case("2", false; "undeclared value")]
+#[test_case("-2147483648", true; "minimum")]
+#[test_case("2147483647", true; "maximum")]
+#[test_case("-0", true; "signed zero")]
+fn validates_constructed_int_enum_default(number: &str, valid: bool) {
+    let mut assembled = model(
+        "namespace a\n@default(1) intEnum Code {\n\
+         MIN = -2147483648\n ZERO = 0\n ONE = 1\n MAX = 2147483647\n}",
+    );
+    *assembled
+        .traits
+        .get_mut("a#Code")
+        .unwrap()
+        .get_mut("smithy.api#default")
+        .unwrap() = MetadataValue::Number(number.into());
+    let expected = if valid {
+        Ok(())
+    } else {
+        Err(Kind::InvalidDefaultValue("a#Code".into()))
+    };
+    assert_eq!(assembled.validate_defaults(), expected);
 }
 
 #[test_case("list L { member: String = null\n}", "="; "list assignment")]
