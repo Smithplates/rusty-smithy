@@ -124,9 +124,10 @@ impl Model {
 
     fn default_finding(&self, id: &str, target: &str, value: &Value) -> Option<Kind> {
         let shape = self.shapes.get(target);
+        let catalog = prelude::lookup(target);
         let keyword = shape
             .map(ResolvedShape::keyword)
-            .or_else(|| prelude::lookup(target).map(|shape| shape.kind))?;
+            .or_else(|| catalog.map(|shape| shape.kind))?;
         if keyword == "operation" {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
@@ -142,6 +143,14 @@ impl Model {
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
             (Value::Boolean(_), _) => matches!(keyword, "boolean" | "document"),
             (Value::String(text), _) => match keyword {
+                // Pinned catalog enum members carry one unescaped string trait.
+                "enum" => catalog?.members.iter().any(|member| {
+                    member
+                        .traits
+                        .strip_prefix(r#"{"smithy.api#enumValue":""#)
+                        .and_then(|value| value.strip_suffix(r#""}"#))
+                        == Some(text)
+                }),
                 "blob" if !is_base64(text) => {
                     return Some(Kind::InvalidBlobEncoding(id.to_owned()));
                 }

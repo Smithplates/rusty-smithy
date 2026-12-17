@@ -121,6 +121,10 @@ fn matches_java_errors(name: &str, first: &str, event: &str) {
 #[test_case("structure S { @required next: S }", "S", "invalid shape recursion in a#S"; "required structure cycle")]
 #[test_case("union U { next: S }\nstructure S { @required exit: String @required loop: U }", "U", "invalid shape recursion in a#U"; "structure requires every target")]
 #[test_case("union U { item: String Item: Integer }", "Item", "case-insensitive member ID collision: a#U$Item"; "case only union collision")]
+#[test_case("structure S { item: String Item: Integer }", "Item", "case-insensitive member ID collision: a#S$Item"; "case only structure collision")]
+#[test_case("list Rows { member: String }\nunion rows { alt: String }", "rows", "case-insensitive shape ID collision: a#rows and a#Rows"; "case only root collision")]
+#[test_case("structure A { @required item: Empty }\nunion Empty {}", "Empty", "union a#Empty requires at least one member"; "empty union is not recursive")]
+#[test_case("string PreLUDE\nlist L { member: Prelude }", "Prelude", "unknown target"; "references keep exact casing")]
 #[test_case("union U { next: String }\napply U$Next @documentation(\"text\")", "U$Next", "unknown apply target a#U$Next"; "apply keeps exact casing")]
 #[test_case("union U { @default(\"x\") next: String }", "next", "smithy.api#default cannot apply to a#U$next"; "union member default")]
 #[test_case("union U { next: String }\napply U$next @default(\"x\")", "next", "smithy.api#default cannot apply to a#U$next"; "union member default via apply")]
@@ -135,22 +139,24 @@ fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
     assert!(error.message.contains(reason), "{error}");
 }
 
-#[test_case("union U { next: S }\nstructure S { next: U }"; "optional structure exit")]
-#[test_case("union U { next: S stop: Unit }\nstructure S { @required left: U @required right: U }"; "union exit satisfies both required members")]
-#[test_case("union U { next: S }\nstructure S { @required next: L }\nlist L { member: U }"; "empty collection exit")]
-#[test_case("@default([])\nlist L { member: String }\n@default({})\nmap M { key: String value: String }\nstructure S { @default([]) values: L }"; "legal collection defaults")]
-#[test_case("union U { Item: String }\napply U$Item @documentation(\"text\")"; "spelled union member and apply")]
-fn reloads_valid_aggregate(body: &str) {
-    let model = load([("a".into(), format!("namespace a\n{body}"))]);
+#[test_case("a", "union U { next: S }\nstructure S { next: U }"; "optional structure exit")]
+#[test_case("a", "union U { next: S stop: Unit }\nstructure S { @required left: U @required right: U }"; "union exit satisfies both required members")]
+#[test_case("a", "union U { next: S }\nstructure S { @required next: L }\nlist L { member: U }"; "empty collection exit")]
+#[test_case("a", "@default([])\nlist L { member: String }\n@default({})\nmap M { key: String value: String }\nstructure S { @default([]) values: L }"; "legal collection defaults")]
+#[test_case("a", "union U { Item: String }\napply U$Item @documentation(\"text\")"; "spelled union member and apply")]
+#[test_case("smithy.api", "map Counts { key: Severity value: Integer }"; "private catalog enum key in its namespace")]
+#[test_case("smithy.api", r#"structure Report { @default("ERROR") reason: Severity }"#; "catalog enum default")]
+fn reloads_valid_aggregate(namespace: &str, body: &str) {
+    let model = load([("a".into(), format!("namespace {namespace}\n{body}"))]);
     assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
     assert_eq!(load(to_idl(&model).unwrap()), model);
 }
 
-#[test_case("smithy.api", &DiagnosticKind::InvalidMapKey("smithy.api#TraitDiffRule".into()); "visible private structure")]
-#[test_case("example", &DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into()); "invisible private structure")]
-fn checks_map_key_visibility_before_type(namespace: &str, expected: &DiagnosticKind) {
-    let source =
-        format!("namespace {namespace}\nmap M {{ key: smithy.api#TraitDiffRule value: String }}");
+#[test_case("smithy.api", "TraitDiffRule", &DiagnosticKind::InvalidMapKey("smithy.api#TraitDiffRule".into()); "visible private structure")]
+#[test_case("example", "TraitDiffRule", &DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into()); "invisible private structure")]
+#[test_case("example", "Severity", &DiagnosticKind::UnknownTarget("smithy.api#Severity".into()); "invisible private enum")]
+fn checks_map_key_visibility_before_type(namespace: &str, key: &str, expected: &DiagnosticKind) {
+    let source = format!("namespace {namespace}\nmap M {{ key: smithy.api#{key} value: String }}");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("map", &doc)]);
     assert_eq!(report.diagnostics.len(), 1);
@@ -176,12 +182,59 @@ fn rejects_aggregate_syntax(body: &str, token: &str) {
 #[test_case(r#""type":"list","member":{"target":"a#S"}"#, "invalid shape recursion"; "list cycle")]
 #[test_case(r#""type":"list","member":{"target":"smithy.api#String"},"extra":{"target":"smithy.api#Integer"}"#, "unexpected member"; "unexpected direct field")]
 #[test_case(r#""type":"union","members":{"item":{"target":"smithy.api#String"},"Item":{"target":"smithy.api#Integer"}}"#, "case-insensitive member ID collision: a#S$Item"; "case only union collision")]
+#[test_case(r#""type":"structure","members":{"item":{"target":"smithy.api#String"},"Item":{"target":"smithy.api#Integer"}}"#, "case-insensitive member ID collision: a#S$Item"; "case only structure collision")]
 #[test_case(r#""type":"union","members":{"next":{"target":"smithy.api#String","traits":{"smithy.api#default":"x"}}}"#, "smithy.api#default cannot apply to a#S$next"; "union member default")]
 #[test_case(r#""type":"map","key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#String","traits":{"smithy.api#default":null}}"#, "smithy.api#default cannot apply to a#S$value"; "map value default")]
 fn rejects_invalid_json(fields: &str, reason: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{"a#S":{{{fields}}}}}}}"#);
     let error = from_json_ast(&json).unwrap_err();
     assert!(error.contains(reason), "{error}");
+}
+
+#[test_case(
+    r#""a#Rows":{"type":"list","member":{"target":"smithy.api#String"}},
+       "a#rows":{"type":"union","members":{"alt":{"target":"smithy.api#String"}}}"#,
+    "case-insensitive shape ID collision: a#rows and a#Rows"; "case only root collision"
+)]
+#[test_case(
+    r#""Smithy.Api#string":{"type":"string"}"#,
+    "case-insensitive shape ID collision: Smithy.Api#string and smithy.api#String"; "prelude root alias"
+)]
+#[test_case(
+    r#""a#A":{"type":"structure","members":{"item":{"target":"a#Empty","traits":{"smithy.api#required":{}}}}},
+       "a#Empty":{"type":"union","members":{}}"#,
+    "union a#Empty requires at least one member"; "empty union is not recursive"
+)]
+fn rejects_invalid_json_shape_sets(shapes: &str, reason: &str) {
+    let json = format!(r#"{{"smithy":"2.0","shapes":{{{shapes}}}}}"#);
+    let error = from_json_ast(&json).unwrap_err();
+    assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn rejects_case_only_roots_across_files() {
+    let upper = parse_document("namespace Example\nlist Rows { member: String }").unwrap();
+    let lower_source = "namespace example\nunion Rows { alt: String }";
+    let lower = parse_document(lower_source).unwrap();
+    let report = assemble_with_diagnostics(&[("upper", &upper), ("lower", &lower)]);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(diagnostic.primary.source, "lower");
+    assert_eq!(&lower_source[diagnostic.primary.span.clone()], "Rows");
+    assert_eq!(diagnostic.related.as_ref().unwrap().source, "upper");
+    assert!(report.model.is_none());
+}
+
+#[test]
+fn rejects_case_only_prelude_root_in_idl() {
+    let doc = parse_document("namespace Smithy.Api\nstring string").unwrap();
+    let error = assemble(&[("alias", &doc)]).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("Smithy.Api#string and smithy.api#String")
+    );
 }
 
 #[test]

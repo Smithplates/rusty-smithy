@@ -12,6 +12,25 @@ const DATA: &str = include_str!("../fixtures/defaults/data.smithy");
 const JSON: &str = include_str!("../fixtures/defaults/expected/model.json");
 const JAVA_IDL: &str = include_str!("../fixtures/defaults/expected/idl/example.smithy");
 
+#[test_case("header", true; "catalog wire value")]
+#[test_case("HEADER", false; "catalog member name")]
+fn checks_catalog_enum_default(value: &str, valid: bool) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace smithy.api\nstructure KeySetting {{ location: HttpApiKeyLocations = \"{value}\"\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("auth", &doc)]);
+    if valid {
+        let model = report.model.unwrap();
+        assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    } else {
+        assert!(matches!(
+            report.diagnostics[0].kind,
+            Kind::InvalidDefaultValue(_)
+        ));
+    }
+}
+
 #[test]
 fn preserves_assignment_and_omission() {
     let input =

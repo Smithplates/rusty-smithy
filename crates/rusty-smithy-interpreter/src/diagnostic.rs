@@ -70,6 +70,8 @@ pub enum DiagnosticKind {
     DanglingDocumentation,
     /// Repeated absolute declaration or collision with a built-in shape.
     DuplicateShape(String),
+    /// Two absolute root IDs differing only in ASCII case.
+    ShapeCaseCollision(String, String),
     /// Later import and earlier import with the same local name.
     ConflictingImports(String, String),
     /// Declaration and import with the same local name.
@@ -97,7 +99,11 @@ pub enum DiagnosticKind {
     UnexpectedMember(String),
     /// A union has no alternatives.
     EmptyUnion(String),
-    /// A union or enum member ID differs from another only in ASCII case.
+    /// An enum or intEnum has no members.
+    EmptyEnum(String),
+    /// An enum or intEnum member targets a shape other than `smithy.api#Unit`.
+    InvalidEnumTarget(String),
+    /// A member ID differs from another only in ASCII case.
     MemberCaseCollision(String),
     /// The default trait cannot apply to this shape or member.
     InvalidDefaultTarget(String),
@@ -162,6 +168,9 @@ impl fmt::Display for DiagnosticKind {
         match self {
             Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
             Self::DuplicateShape(id) => write!(f, "duplicate shape ID {id}"),
+            Self::ShapeCaseCollision(id, previous) => {
+                write!(f, "case-insensitive shape ID collision: {id} and {previous}")
+            }
             Self::ConflictingImports(id, previous) => {
                 write!(f, "import {id} conflicts with earlier import {previous}")
             }
@@ -184,6 +193,8 @@ impl fmt::Display for DiagnosticKind {
             Self::MissingMember(id) => write!(f, "missing member {id}"),
             Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),
             Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
+            Self::EmptyEnum(id) => write!(f, "expected enum member in {id}"),
+            Self::InvalidEnumTarget(id) => write!(f, "expected {} target for {id}", crate::UNIT),
             Self::MemberCaseCollision(id) => write!(f, "case-insensitive member ID collision: {id}"),
             Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),

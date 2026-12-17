@@ -7,8 +7,8 @@ mod json;
 use std::collections::HashSet;
 
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape, UNIT,
-    is_prelude_id, prelude,
+    ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape, is_prelude_id,
+    prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -44,30 +44,15 @@ fn validate_model(model: &Model) -> Result<(), String> {
         {
             return Err(format!("invalid user shape ID: {id}"));
         }
-        if let ResolvedShape::Enum(kind, members) = shape {
-            if members.is_empty() {
-                return Err(format!("expected enum member in {id}"));
-            }
-            let mut values = EnumValues::new(*kind);
-            for member in members {
-                let member_id = format!("{id}${}", member.name);
-                if member.target != UNIT {
-                    return Err(format!("expected {UNIT} target for {member_id}"));
-                }
-                let value = model
-                    .traits
-                    .get(&member_id)
-                    .and_then(|traits| traits.get(ENUM_VALUE));
-                values
-                    .check(&member_id, value, ())
-                    .map_err(|(kind, _)| kind.to_string())?;
-            }
-        }
         for member in shape.members() {
             if !is_valid_identifier(&member.name)
                 || !member_ids.insert((id.as_str(), member.name.as_str()))
             {
                 return Err(format!("invalid or repeated member {id}${}", member.name));
+            }
+            if matches!(shape, ResolvedShape::Enum(..)) {
+                // Aggregate validation requires enum members to target Unit.
+                continue;
             }
             if model.is_operation_or_io(&member.target) {
                 return Err(format!(
@@ -94,6 +79,21 @@ fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_aggregates()
         .map_err(|error| error.to_string())?;
+    for (id, shape) in &model.shapes {
+        if let ResolvedShape::Enum(kind, members) = shape {
+            let mut values = EnumValues::new(*kind);
+            for member in members {
+                let member_id = format!("{id}${}", member.name);
+                let value = model
+                    .traits
+                    .get(&member_id)
+                    .and_then(|traits| traits.get(ENUM_VALUE));
+                values
+                    .check(&member_id, value, ())
+                    .map_err(|(kind, _)| kind.to_string())?;
+            }
+        }
+    }
     for (target, traits) in &model.traits {
         let exists = match target.split_once('$') {
             Some(member) => member_ids.contains(&member),

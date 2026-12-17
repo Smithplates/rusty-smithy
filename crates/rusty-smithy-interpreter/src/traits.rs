@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::{
     Document, EnumKind, Member, Node, NodeKind, ShapeKind, SpannedText, StatementKind, Target,
@@ -15,6 +15,7 @@ use crate::{
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
     pending: Vec<(String, SourceRange)>,
+    failed_enum_values: HashSet<String>,
 }
 
 struct File<'a> {
@@ -40,6 +41,16 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
         }),
         span: index.span.clone(),
     })
+}
+
+fn assignment(member: &Member) -> Option<(&'static str, &Node)> {
+    match &member.target {
+        Target::EnumValue(value) => value.as_ref().map(|node| (ENUM_VALUE, node)),
+        _ => member
+            .default
+            .as_ref()
+            .map(|node| (crate::defaults::ID, node)),
+    }
 }
 
 impl Applications {
@@ -118,6 +129,9 @@ impl Applications {
             let value = if let Some(node) = &annotation.value {
                 let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
                 else {
+                    if id == ENUM_VALUE {
+                        let _ = self.failed_enum_values.insert(target.to_owned());
+                    }
                     continue;
                 };
                 value
@@ -137,14 +151,13 @@ impl Applications {
                 related: None,
             })?;
         }
-        let assignment = member.and_then(|m| match &m.target {
-            Target::EnumValue(value) => value.as_ref().map(|node| (ENUM_VALUE, node)),
-            _ => m.default.as_ref().map(|node| (crate::defaults::ID, node)),
-        });
-        if let Some((id, node)) = assignment
-            && let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
-        {
-            insert(id.into(), value, SourceRange::new(source, &node.span), emit)?;
+        if let Some((id, node)) = member.and_then(assignment) {
+            if let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)? {
+                let location = SourceRange::new(source, &node.span);
+                insert(id.into(), value, location, emit)?;
+            } else if id == ENUM_VALUE {
+                let _ = self.failed_enum_values.insert(target.to_owned());
+            }
         }
         Ok(())
     }
@@ -206,8 +219,7 @@ impl Applications {
                         for member in shape.kind.members() {
                             if member.annotations.first_span().is_some()
                                 || member.index.is_some()
-                                || member.default.is_some()
-                                || matches!(member.target, Target::EnumValue(Some(_)))
+                                || assignment(member).is_some()
                             {
                                 self.attach(
                                     &file,
@@ -263,10 +275,14 @@ impl Applications {
                     let id = format!("{root}${}", name.value);
                     let traits = self.values.entry(id.clone()).or_default();
                     let name_location = || SourceRange::new(source, &name.span);
-                    if *kind == EnumKind::String {
-                        let _ = traits.entry(ENUM_VALUE.into()).or_insert_with(|| {
-                            (Value::String(name.value.clone()), name_location())
-                        });
+                    if let Entry::Vacant(entry) = traits.entry(ENUM_VALUE.into()) {
+                        if self.failed_enum_values.contains(&id) {
+                            continue;
+                        }
+                        if *kind == EnumKind::String {
+                            let _ =
+                                entry.insert((Value::String(name.value.clone()), name_location()));
+                        }
                     }
                     let application = traits.get(ENUM_VALUE);
                     let location =
