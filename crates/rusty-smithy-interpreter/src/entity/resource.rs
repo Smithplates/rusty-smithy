@@ -290,6 +290,10 @@ impl Model {
         let mut ambiguous = false;
         let mut candidates = Vec::new();
         for (member, traits) in self.members_with_traits(io, shape) {
+            let marked = traits.is_some_and(|t| t.contains_key("smithy.api#nestedProperties"));
+            if !marked && !list_output {
+                continue;
+            }
             let target = if collection {
                 if let Some(ResolvedShape::List(items)) = self.shapes.get(&member.target)
                     && let Some(item) = items.first()
@@ -303,14 +307,16 @@ impl Model {
                 } else {
                     None
                 }
+            } else if matches!(
+                self.shapes.get(&member.target),
+                Some(ResolvedShape::List(_))
+            ) {
+                // Only a collection binding can supply properties from list elements.
+                None
             } else {
                 Some(&member.target)
             };
-            let marked = traits.is_some_and(|t| t.contains_key("smithy.api#nestedProperties"));
-            if !marked {
-                continue;
-            }
-            if nested.replace(target).is_some() {
+            if marked && nested.replace(target).is_some() {
                 checks.errors.push(member.name.clone());
                 ambiguous = true;
             }
@@ -321,10 +327,10 @@ impl Model {
         let (target, source) = match (nested, candidates.as_slice()) {
             (Some(Some(target)), _) if collection => (target, PropertySource::Element),
             (Some(Some(target)), _) => (target, PropertySource::Structure),
-            // A collection marker without a list element suppresses inference.
-            (None, _) if !collection => {
+            (None | Some(None), _) if !collection => {
                 return self.bind_fields(resource, io, checks, PropertySource::Structure, bindings);
             }
+            // A collection marker without a list element suppresses inference.
             (None, [target]) if list_output => (*target, PropertySource::InferredElement),
             _ => return,
         };
