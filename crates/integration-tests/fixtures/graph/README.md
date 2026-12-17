@@ -49,6 +49,9 @@ events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
 A selector that only requires the operation role can use a placeholder
 when the unresolved service binding is the sole blocking error. This
 does not require a declared operation or bind any real operation.
+When multiple operation references share a missing ID, their placeholder
+retains every owner. A resource operation also listed by a service cannot
+match `operation:not(<-[operation]- service)` during recovery.
 
 Assembly retries selectors against a concrete operation only when the broken direct service
 operation is the sole `Error` or `Danger` reported before selector validation.

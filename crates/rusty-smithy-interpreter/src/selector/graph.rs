@@ -156,9 +156,12 @@ impl<'a> Graph<'a> {
         // Only a traversal of an incomplete relationship can reach a placeholder.
         // Starting shapes, lookup by ID, and the resolved model stay unchanged.
         let mut data_requirements = BTreeMap::new();
+        let mut operation_uses = BTreeMap::new();
         for &(_, label, target) in &self.missing {
             let kind = target_kind(label);
-            if kind != "dataType" && is_kind(kind, "dataType") {
+            if kind == "operation" {
+                *operation_uses.entry(target).or_insert(0_usize) += 1;
+            } else if kind != "dataType" && is_kind(kind, "dataType") {
                 let requirement = data_requirements.entry(target).or_insert(Some(kind));
                 if *requirement != Some(kind) {
                     *requirement = None;
@@ -167,7 +170,13 @@ impl<'a> Graph<'a> {
         }
         let mut missing_targets = BTreeMap::new();
         for &(owner, label, target) in &self.missing {
-            if label == "operation" && self.nodes[owner].kind == "service" && !recovery.service {
+            // Keep every owner of a shared operation, even when concrete
+            // repair is blocked. Dropping one changes reverse predicates.
+            if label == "operation"
+                && self.nodes[owner].kind == "service"
+                && !recovery.service
+                && operation_uses[target] == 1
+            {
                 continue;
             }
             let target = if target.is_empty() {

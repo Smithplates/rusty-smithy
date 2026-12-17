@@ -248,6 +248,33 @@ fn missing_operation() -> (Kind, &'static str) {
     (Kind::UnknownTarget("example#Missing".into()), "Missing")
 }
 
+#[test_case("operations: [Missing]", "resource:test(-[operation]-> operation:not(<-[operation]- service))", true; "shared operation cannot lack its service")]
+#[test_case("operations: [Missing]", "resource:test(-[operation]-> operation:test(<-[operation]- service))", false; "shared operation retains its service")]
+#[test_case("put: Missing", "service -[operation]-> operation <-[put]- resource", false; "service reaches resource through shared lifecycle operation")]
+#[test_case("resources: [Missing]", "service -[operation]-> operation <-[resource]- resource", true; "resource role cannot share the operation")]
+fn shared_service_endpoint(binding: &str, selector: &str, rejected: bool) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}")
+structure mark {{}}
+service Api {{ operations: [Missing] }}
+@mark resource R {{ {binding} }}"#
+    );
+    let mut expected = vec![missing_operation(), missing_operation()];
+    if rejected {
+        expected.push((
+            Kind::InvalidTraitTarget {
+                target: "example#R".into(),
+                trait_id: "example#mark".into(),
+                selector: selector.into(),
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &expected);
+}
+
 #[test_case(""; "no declared operations")]
 #[test_case("operation Read {}\noperation Write {}"; "multiple declared operations")]
 fn missing_operation_still_has_a_known_role(operations: &str) {
