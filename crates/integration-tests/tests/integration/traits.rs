@@ -254,12 +254,18 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
     assert_eq!(flag.kind, NodeKind::Boolean(false));
 }
 
-#[test_case("\n", ""; "LF")]
-#[test_case("\r\n", " \t"; "CRLF with opening whitespace")]
-fn parses_adjacent_empty_string_and_multiline_key(line_break: &str, space: &str) {
+#[test_case("\n", "", "false", &NodeKind::Boolean(false); "LF")]
+#[test_case("\r\n", " \t", "false", &NodeKind::Boolean(false); "CRLF with opening whitespace")]
+#[test_case("\n", "", "\"\"\"\nfoo: // text\"\"\"", &NodeKind::String("foo: // text".into()); "comment-like block before shape statement")]
+fn parses_adjacent_empty_string_and_multiline_key(
+    line_break: &str,
+    space: &str,
+    raw: &str,
+    expected: &NodeKind,
+) {
     let key = format!("{space}{line_break}y");
     let quoted_key = format!("\"{key}\"");
-    let source = format!("{HEADER}@t(x:\"\"{quoted_key}:false) string S");
+    let source = format!("{HEADER}@t(x:\"\"{quoted_key}:{raw})\nstring S");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements[2].kind else {
         panic!("expected S");
@@ -276,7 +282,7 @@ fn parses_adjacent_empty_string_and_multiline_key(line_break: &str, space: &str)
     assert_eq!(&source[value.span.clone()], "\"\"");
     assert_eq!(second.value, key.replace("\r\n", "\n"));
     assert_eq!(&source[second.span.clone()], quoted_key);
-    assert_eq!(flag.kind, NodeKind::Boolean(false));
+    assert_eq!(&flag.kind, expected);
 }
 
 #[test]

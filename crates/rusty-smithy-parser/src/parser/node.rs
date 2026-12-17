@@ -258,22 +258,21 @@ impl Parser<'_> {
         while offset < closer {
             offset = self.source.len() - after_trivia(&self.source[offset..]).len();
             if offset > closer {
-                // Trivia can occur on either side of a colon or between
-                // elements. Preserve any viable continuation of this container.
-                return !matches!(
-                    token(offset).kind,
-                    Kind::Colon
-                        | Kind::RightParen
-                        | Kind::RightBracket
-                        | Kind::RightBrace
-                        | Kind::LeftBracket
-                        | Kind::LeftBrace
-                        | Kind::Quoted
-                        | Kind::TextBlock
-                        | Kind::Identifier
-                        | Kind::Number
-                        | Kind::Hash
-                );
+                let next = token(offset);
+                if context == NodeContext::TraitShorthand
+                    && nested == 0
+                    && matches!(next.kind, Kind::Identifier | Kind::Quoted)
+                {
+                    // The next statement's shape keyword is neither a
+                    // key nor a value followed by another pair or `)`.
+                    return !self.is_followed_by_colon(next.span.end)
+                        && !self.shorthand_boundary(next.span.end)
+                        && !matches!(
+                            token(next.span.end).kind,
+                            Kind::Hash | Kind::Dot | Kind::Dollar
+                        );
+                }
+                return matches!(next.kind, Kind::Eof | Kind::At | Kind::Invalid);
             }
             if offset >= closer {
                 break;
