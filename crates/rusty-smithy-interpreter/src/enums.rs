@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::EnumKind;
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember, ResolvedShape,
@@ -24,7 +25,7 @@ fn wire_value(kind: EnumKind, value: &MetadataValue) -> Option<WireValue<'_>> {
         (EnumKind::String, MetadataValue::String(text)) if !text.is_empty() => {
             Some(WireValue::String(text))
         }
-        (EnumKind::Integer, MetadataValue::Number(text)) => {
+        (EnumKind::Integer, MetadataValue::Number(text)) if is_valid_number(text) => {
             text.parse().ok().map(WireValue::Integer)
         }
         _ => None,

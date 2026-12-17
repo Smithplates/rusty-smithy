@@ -231,6 +231,36 @@ fn checks_effective_enum_values_after_apply(role: &str, suffix: &str) {
     assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
 }
 
+#[test_case("+1", false; "leading plus")]
+#[test_case("01", false; "leading zero")]
+#[test_case("-00", false; "negative leading zero")]
+#[test_case("1.0", false; "decimal")]
+#[test_case("1e0", false; "exponent")]
+#[test_case("-2147483649", false; "underflow")]
+#[test_case("2147483648", false; "overflow")]
+#[test_case("2", false; "undeclared value")]
+#[test_case("-2147483648", true; "minimum")]
+#[test_case("2147483647", true; "maximum")]
+#[test_case("-0", true; "signed zero")]
+fn validates_constructed_int_enum_default(number: &str, valid: bool) {
+    let mut assembled = model(
+        "namespace a\n@default(1) intEnum Code {\n\
+         MIN = -2147483648\n ZERO = 0\n ONE = 1\n MAX = 2147483647\n}",
+    );
+    *assembled
+        .traits
+        .get_mut("a#Code")
+        .unwrap()
+        .get_mut("smithy.api#default")
+        .unwrap() = MetadataValue::Number(number.into());
+    let expected = if valid {
+        Ok(())
+    } else {
+        Err(Kind::InvalidDefaultValue("a#Code".into()))
+    };
+    assert_eq!(assembled.validate_defaults(), expected);
+}
+
 #[test_case("list L { member: String = null\n}", "="; "list assignment")]
 #[test_case("map M { key: String = null\n value: String }", "="; "map assignment")]
 #[test_case("union U { a: String = null\n}", "="; "union assignment")]
