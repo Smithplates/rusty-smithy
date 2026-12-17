@@ -110,6 +110,10 @@ pub(super) struct Vertex<'a> {
 }
 
 impl Vertex<'_> {
+    pub(super) fn requires_error(&self) -> bool {
+        self.required_trait == Some(crate::operation::ERROR)
+    }
+
     pub(super) fn edges(&self, reverse: bool) -> &[(&'static str, usize)] {
         if reverse {
             &self.reverse
@@ -145,6 +149,7 @@ pub(super) struct Graph<'a> {
     independent: OnceCell<Vec<bool>>,
     pub root_count: usize,
     pub has_missing_errors: bool,
+    pub has_required_traits: bool,
     pub string_targets: Vec<usize>,
     blocked_operations: BTreeSet<usize>,
     missing: Vec<MissingEdge<'a>>,
@@ -380,6 +385,10 @@ impl<'a> Graph<'a> {
             let dest = *missing_targets
                 .entry((target, kind))
                 .or_insert_with(|| self.placeholder(VertexId::Known(target.into()), kind));
+            // A compatible member reference may have created this vertex first.
+            if label == "mixin" && self.nodes[dest].required_trait.is_none() {
+                self.require_trait(dest, crate::mixins::MIXIN);
+            }
             self.link(owner, label, dest);
         }
     }
@@ -418,6 +427,12 @@ impl<'a> Graph<'a> {
         (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
+    fn require_trait(&mut self, index: usize, id: &'static str) {
+        self.has_required_traits = true;
+        self.nodes[index].required_trait = Some(id);
+        let _ = self.edge(index, "trait", id);
+    }
+
     fn placeholder(&mut self, id: VertexId, kind: TargetKind) -> usize {
         let dest = self.nodes.len();
         let kind = match kind {
@@ -427,8 +442,7 @@ impl<'a> Graph<'a> {
                 // relationship says nothing about its client/server value.
                 self.push(id, "structure", None);
                 self.has_missing_errors = true;
-                self.nodes[dest].required_trait = Some(crate::operation::ERROR);
-                let _ = self.edge(dest, "trait", crate::operation::ERROR);
+                self.require_trait(dest, crate::operation::ERROR);
                 return dest;
             }
             TargetKind::StringFamily => {

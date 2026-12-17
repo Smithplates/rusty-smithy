@@ -115,7 +115,18 @@ pub(super) fn choices(
 }
 
 impl<'a> Scope<'a> {
-    fn error_value(self, vertex: &'a Vertex<'a>) -> Part<'a> {
+    fn required_value(self, vertex: &'a Vertex<'a>, segment: Segment<'_>) -> Part<'a> {
+        if let Key(name) = segment
+            && let Some(id) = vertex.required_trait
+            && id != name
+            && id.strip_prefix("smithy.api#") != Some(name)
+        {
+            return Part::Unavailable;
+        }
+        if !vertex.requires_error() {
+            // @mixin is guaranteed, but its localTraits field is optional.
+            return Part::PartialObject;
+        }
         // Only aliases of the same endpoint share a choice. Retain
         // guaranteed lengths for other errors without branching again.
         let identity = std::ptr::from_ref(vertex).cast();
@@ -143,6 +154,7 @@ enum Part<'a> {
     PositiveLength,
     Traits(&'a Traits),
     RequiredTrait(&'a str, &'a Vertex<'a>, Scope<'a>),
+    PartialObject,
     Node(&'a Value),
     Length(usize),
 }
@@ -211,24 +223,24 @@ impl Part<'_> {
                 Self::RequiredTrait(..) | Self::UnknownLength | Self::PositiveLength,
                 Segment::Length,
             ) => out.push(Self::PositiveLength),
-            (Self::PartialId(_) | Self::UnknownText(None), Segment::Length) => {
+            (
+                Self::PartialId(_) | Self::UnknownText(None) | Self::PartialObject,
+                Segment::Length,
+            ) => {
                 out.push(Self::UnknownLength);
+            }
+            (Self::PartialObject, Key(_) | Segment::Keys | Segment::Values) => {
+                out.push(Self::Unavailable);
             }
             (Self::RequiredTrait(id, ..), Segment::Keys) => {
                 // A first key exists, but additional keys can sort before this ID.
                 out.extend([Self::PartialId(None), Self::Unavailable, Self::Id(id)]);
             }
-            (Self::RequiredTrait(id, vertex, scope), Key(_) | Segment::Values) => {
+            (Self::RequiredTrait(_, vertex, scope), Key(_) | Segment::Values) => {
                 if matches!(segment, Segment::Values) {
                     out.push(Self::Unavailable);
-                } else if let Key(name) = segment
-                    && id != name
-                    && id.strip_prefix("smithy.api#") != Some(name)
-                {
-                    out.push(Self::Unavailable);
-                    return;
                 }
-                out.push(scope.error_value(vertex));
+                out.push(scope.required_value(vertex, segment));
             }
             (Self::PartialId(Some(_)), Key("member"))
             | (Self::PartialId(None), Key("namespace" | "name")) => {

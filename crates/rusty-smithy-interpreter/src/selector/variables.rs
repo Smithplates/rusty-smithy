@@ -513,7 +513,7 @@ impl<'a> Context<'a> {
             }
             // Keep the entire pure suffix together: a captured error must
             // satisfy every local filter under the same assumption.
-            let negated = graph.has_missing_errors && matches!(check, Check::Negated);
+            let negated = graph.has_required_traits && matches!(check, Check::Negated);
             let mut end = selector.stream_len;
             if negated {
                 while end > 0 && !selector.steps[end - 1].uses_variables() {
@@ -588,8 +588,9 @@ impl<'a> Context<'a> {
             }
             if step.is_single_filter() {
                 let choice = node
-                    .required_trait
-                    .and_then(|_| self.choice(std::ptr::from_ref(node).cast()));
+                    .requires_error()
+                    .then(|| self.choice(std::ptr::from_ref(node).cast()))
+                    .flatten();
                 return graph
                     .error_filter((i, choice), step)
                     .unwrap_or(evidence == Evidence::Possible);
@@ -604,7 +605,8 @@ impl<'a> Context<'a> {
             Step::Test(args) => {
                 let mut coverage = Coverage::default();
                 args.iter().any(|arg| {
-                    if self.probe.is_none() && graph.has_missing_errors && arg.selector.is_local() {
+                    if self.probe.is_none() && graph.has_required_traits && arg.selector.is_local()
+                    {
                         coverage.include(self, node, &arg.selector) != Arm::Miss
                     } else {
                         self.test(i, arg, Check::Exists)
@@ -612,13 +614,13 @@ impl<'a> Context<'a> {
                 })
             }
             Step::Not(arg) | Step::In(arg)
-                if graph.has_missing_errors && arg.selector.is_local() =>
+                if graph.has_required_traits && arg.selector.is_local() =>
             {
                 alternatives(Some(self), |scope| step.local_match(node, scope)) == Some(true)
             }
             Step::Not(arg) => {
                 let possible = self.probe.is_none()
-                    && graph.has_missing_errors
+                    && graph.has_required_traits
                     && alternatives(Some(self), |scope| arg.selector.local_match(node, scope))
                         != Some(false);
                 !self.test(i, arg, Check::Negated) && !possible
@@ -731,7 +733,7 @@ impl<'a> Context<'a> {
             }
             Step::Union(args)
                 if self.probe.is_none()
-                    && graph.nodes[i].required_trait.is_some()
+                    && graph.nodes[i].requires_error()
                     && !step.uses_variables()
                     && !step.is_local() =>
             {

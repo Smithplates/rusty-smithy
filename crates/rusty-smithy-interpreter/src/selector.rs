@@ -809,7 +809,7 @@ impl Graph<'_> {
                 }
                 let errors: Matches = current
                     .range(self.root_count..)
-                    .filter(|&&i| self.nodes[i].required_trait.is_some())
+                    .filter(|&&i| self.nodes[i].requires_error())
                     .copied()
                     .collect();
                 if !errors.is_empty() {
@@ -1122,8 +1122,7 @@ impl Graph<'_> {
     }
 
     fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {
-        let fresh =
-            |(i, value): ErrorState| value.is_none() && self.nodes[i].required_trait.is_some();
+        let fresh = |(i, value): ErrorState| value.is_none() && self.nodes[i].requires_error();
         if states.iter().copied().any(fresh) {
             let inputs = std::mem::take(states);
             for &state in &inputs {
@@ -1373,10 +1372,13 @@ impl Graph<'_> {
     }
 
     fn matches_filter(&self, step: &Step<'_>, i: usize) -> bool {
-        if self.nodes[i].required_trait.is_some() {
+        if self.nodes[i].requires_error() {
             return ["client", "server"]
                 .into_iter()
                 .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
+        }
+        if self.nodes[i].required_trait.is_some() {
+            return self.error_filter((i, None), step) == Some(true);
         }
         match step {
             Step::Attribute(attr) => attr.matches(&self.nodes[i], None),
