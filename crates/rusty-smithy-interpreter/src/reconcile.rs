@@ -134,7 +134,7 @@ impl Rejections {
         self.members.contains_key(name)
     }
 
-    fn rejected_members(&self, id: &str) -> HashSet<String> {
+    pub(super) fn rejected_members(&self, id: &str) -> HashSet<String> {
         self.members
             .keys()
             .map(|name| format!("{id}${name}"))

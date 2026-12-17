@@ -190,6 +190,9 @@ Rust likewise checks consecutive ID filters against one candidate name
 when an equality supplies it. An unnamed member's ID includes its known
 owner, `$`, and a nonempty name. Rust uses that prefix and UTF-16 length
 bound during recovery.
+A case-insensitive equality can leave the member's spelling uncertain
+without changing its length. Sensitive fragments can still rule out
+incompatible letters or an incorrect spelling of the known owner.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
 Rust retains the named `member` slot on missing list mixins and `key`
@@ -200,6 +203,9 @@ traits; selectors requiring an empty structure still can.
 Java rejects `member:test(> integer)` as a trait selector on a string map
 key and accepts it on an integer map value. Rust preserves the distinction
 when probing optional trait attributes and edges on missing map slots.
+Java also rejects `member:not(> string)` on both string and enum map keys.
+Rust treats a missing map key's target as necessarily string-family
+while leaving its concrete subtype open.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
@@ -319,6 +325,15 @@ Repeating the client exclusion accepts server. Negating the two opposite
 exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
 missing error; Rust also rejects exclusions that leave no legal value on
 the same endpoint.
+An arm that tests for a client and then excludes that client has no
+witness. Pairing it with the corresponding server arm cannot qualify the
+operation. Java rejects either resolved value; Rust also rejects the
+application when the shared error is missing.
+The same contradiction survives wrapping in `:is` or continuing through a
+shared `:root`. An exhaustive positive test still admits an ordinary uncertain
+exclusion in Rust. Inserting an identity `:is(operation)` or reversing the
+filters does not change that result. Java `4a9450b` accepts the resolved
+server control and rejects the client control in each case.
 For `operation:not(:not(-[error]-> [trait|error=client])
 :test(-[error]-> [trait|error=client]))`, all four assignments of two resolved
 errors match in Java `4a9450b`. Rust also matches when both errors are missing:

@@ -166,6 +166,25 @@ fn can_match_member_fragment(prefix: &str, expected: &str, operator: &str) -> bo
     identifier_prefix(expected) == expected
 }
 
+fn matches_folded_fragment(text: &str, fixed: usize, expected: &str, operator: &str) -> bool {
+    let (text, expected) = (text.as_bytes(), expected.as_bytes());
+    let Some(last) = text.len().checked_sub(expected.len()) else {
+        return false;
+    };
+    let matches_at = |start: usize| {
+        let exact = fixed.saturating_sub(start).min(expected.len());
+        let prefix = &text[start..start + expected.len()];
+        prefix[..exact] == expected[..exact]
+            && prefix[exact..].eq_ignore_ascii_case(&expected[exact..])
+    };
+    match operator {
+        "^=" => matches_at(0),
+        "$=" => matches_at(last),
+        "*=" => (0..=last).any(matches_at),
+        _ => false,
+    }
+}
+
 impl<'a> Part<'a> {
     fn project(self, path: &[Segment<'_>]) -> Projection<'a> {
         let mut parts = Projection {
@@ -553,13 +572,36 @@ impl Attribute<'_> {
             };
             member.is_some_and(|member| {
                 let id = format!("{owner}${member}");
-                filters.iter().all(|attr| {
-                    // A folded equality does not fix the spelling for a
-                    // case-sensitive filter.
-                    (self.insensitive && !attr.insensitive) || attr.matches_known_id(&id)
-                })
+                filters
+                    .iter()
+                    .all(|attr| attr.matches_member_candidate(&id, member, self.insensitive))
             })
         })
+    }
+
+    fn matches_member_candidate(&self, id: &str, member: &str, folded: bool) -> bool {
+        use Segment::Name;
+
+        if folded && !self.insensitive {
+            let text = match self.path.as_slice() {
+                [Name("id")] => Some((id, id.len() - member.len())),
+                [Name("id"), Name("member")] => Some((member, 0)),
+                _ => None,
+            };
+            if let Some((text, fixed)) = text {
+                if matches!(self.operator, "^=" | "$=" | "*=") {
+                    return self.values.iter().any(|expected| {
+                        matches_folded_fragment(text, fixed, expected, self.operator)
+                    });
+                }
+                // A sensitive inequality can use a different spelling of
+                // the same member. Lengths and the owner do not change.
+                if self.operator == "!=" && member.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+                    return true;
+                }
+            }
+        }
+        self.matches_known_id(id)
     }
 
     fn matches_known_id(&self, id: &str) -> bool {

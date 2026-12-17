@@ -112,6 +112,9 @@ struct Row {
     same: bool,
     other: u64,
     guaranteed: u64,
+    // At least one actual output has a kind in this mask. No individual
+    // kind in the mask is guaranteed, or necessarily the starting vertex.
+    one_of: u64,
 }
 
 impl Row {
@@ -120,6 +123,7 @@ impl Row {
             same: result != Some(false),
             other: 0,
             guaranteed: if result == Some(true) { 1 << i } else { 0 },
+            one_of: 0,
         }
     }
 
@@ -129,7 +133,7 @@ impl Row {
         } else {
             FAMILY[i] | *PRELUDE
         };
-        if self.guaranteed & known != 0 {
+        if self.guaranteed & known != 0 || (!membership && self.one_of != 0) {
             Some(true)
         } else {
             (!self.same && (membership || self.other == 0)).then_some(false)
@@ -140,6 +144,30 @@ impl Row {
         self.same |= other.same;
         self.other |= other.other;
         self.guaranteed |= other.guaranteed;
+        self.require_one_of(other.one_of);
+    }
+
+    fn require_one_of(&mut self, choices: u64) {
+        let rank = |mask: u64| (mask.count_ones(), mask);
+        if choices != 0 && (self.one_of == 0 || rank(choices) < rank(self.one_of)) {
+            self.one_of = choices;
+        }
+    }
+
+    fn advance_choices(self, next: &[Self]) -> u64 {
+        let mut choices = self.one_of;
+        let mut result = 0;
+        while choices != 0 {
+            let i = choices.trailing_zeros() as usize;
+            let step = next[i];
+            let witnesses = (step.guaranteed & (FAMILY[i] | *PRELUDE)) | step.one_of;
+            if witnesses == 0 {
+                return 0;
+            }
+            result |= witnesses;
+            choices &= choices - 1;
+        }
+        result
     }
 
     fn ends(self, start: usize) -> u64 {
@@ -167,14 +195,16 @@ impl Row {
             if self.guaranteed & (1 << i) != 0 {
                 // An optional intermediate kind can guarantee its own family
                 // if present, but cannot unconditionally trigger another root.
-                result.guaranteed |= if known & (1 << i) != 0 {
-                    step.guaranteed
+                if known & (1 << i) != 0 {
+                    result.guaranteed |= step.guaranteed;
+                    result.require_one_of(step.one_of);
                 } else {
-                    step.guaranteed & FAMILY[i]
-                };
+                    result.guaranteed |= step.guaranteed & FAMILY[i];
+                }
             }
             via &= via - 1;
         }
+        result.require_one_of(self.advance_choices(next));
         result
     }
 }
@@ -236,6 +266,7 @@ fn transitions(step: &Step<'_>) -> Vec<Row> {
                 same: true,
                 other: all,
                 guaranteed: all,
+                one_of: 0,
             };
             (0..KINDS.len()).map(|i| root.then(i, &rows)).collect()
         }
@@ -246,6 +277,9 @@ fn transitions(step: &Step<'_>) -> Vec<Row> {
             for (i, row) in rows.iter_mut().enumerate() {
                 row.same = false;
                 row.guaranteed &= !(1 << i);
+                if row.one_of & (1 << i) != 0 {
+                    row.one_of = 0;
+                }
             }
             rows
         }
@@ -284,6 +318,9 @@ fn top_down(args: &[Predicate<'_>]) -> Vec<Row> {
         row.same &= allowed & (1 << i) != 0;
         row.other &= allowed;
         row.guaranteed &= allowed;
+        if row.one_of & !allowed != 0 {
+            row.one_of = 0;
+        }
     }
     let inherited = closure(children);
     for (i, row) in starts.iter_mut().enumerate() {
@@ -305,6 +342,11 @@ fn neighbors(reverse: bool, labels: &[&str]) -> Vec<Row> {
             rows[from].other |= 1 << to;
             if label == "member" {
                 rows[from].guaranteed |= 1 << to;
+            }
+            if !reverse && label.is_empty() && KINDS[from].is_map_key {
+                // A map key targets a string or enum. Model their union
+                // as required without making either concrete kind definite.
+                rows[from].one_of |= 1 << to;
             }
         }
         if label == "resource" && labels.contains(&"bound") {
