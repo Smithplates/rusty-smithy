@@ -13,6 +13,40 @@ fn is_filtered_closure(steps: &[Step<'_>]) -> bool {
     matches!(traversals.next(), Some(Step::Recursive(..))) && traversals.next().is_none()
 }
 
+#[derive(PartialEq, Eq)]
+enum Effect {
+    Filter,
+    Exclusion,
+    Traversal,
+}
+
+impl Effect {
+    // Both sequences and alternatives preserve the input only if every
+    // constituent does. A traversal anywhere prevents lifting exclusions.
+    fn of<'s, 'a: 's>(steps: impl IntoIterator<Item = &'s Step<'a>>) -> Self {
+        let mut effect = Self::Filter;
+        for step in steps {
+            match step.effect() {
+                Self::Traversal => return Self::Traversal,
+                Self::Exclusion => effect = Self::Exclusion,
+                Self::Filter => {}
+            }
+        }
+        effect
+    }
+}
+
+impl Step<'_> {
+    fn effect(&self) -> Effect {
+        match self {
+            Self::Not(arg) if arg.steps.needs_error_choices(false) => Effect::Exclusion,
+            Self::Union(arms) => Effect::of(arms.iter().flat_map(|arm| &arm.steps)),
+            _ if self.is_filter() => Effect::Filter,
+            _ => Effect::Traversal,
+        }
+    }
+}
+
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
     let mut parser = Parser(text);
     match parser.sequence(0) {
@@ -98,6 +132,18 @@ impl<'a> Parser<'a> {
                 Step::Type(name)
             };
             match step {
+                // Existence and membership coincide when the only possible
+                // result is the input. Expose the whole conjunction, gates
+                // included, before combining it with surrounding exclusions.
+                Step::Test(arg) | Step::In(arg)
+                    if Effect::of(&arg.steps.steps) == Effect::Exclusion =>
+                {
+                    steps.extend(arg.steps.steps);
+                }
+                // A positive closure of filters is just one application.
+                Step::Recursive(arg, _) if Effect::of(&arg.steps) != Effect::Traversal => {
+                    steps.extend(arg.steps);
+                }
                 // Restricting either endpoint of a transitive relation to a
                 // filter preserves transitivity, even on a long acyclic path.
                 Step::Recursive(arg, _) if is_filtered_closure(&arg.steps) => {
@@ -122,7 +168,7 @@ impl<'a> Parser<'a> {
     fn combine_exclusions(steps: Vec<Step<'a>>) -> Vec<Step<'a>> {
         if steps
             .iter()
-            .filter(|s| matches!(s, Step::Not(_)))
+            .filter(|s| s.effect() == Effect::Exclusion)
             .nth(1)
             .is_none()
         {
@@ -132,19 +178,54 @@ impl<'a> Parser<'a> {
         let mut exclusions = Vec::new();
         let mut steps = steps.into_iter().peekable();
         while let Some(step) = steps.next() {
-            match step {
-                Step::Not(arg) if arg.steps.needs_error_choices(false) => {
-                    exclusions.push(arg.steps);
-                }
-                _ => result.push(step),
+            if step.effect() == Effect::Exclusion {
+                exclusions.push(step);
+            } else {
+                result.push(step);
             }
-            if !exclusions.is_empty() && !steps.peek().is_some_and(Step::is_filter) {
-                let position = exclusions[0].error_continuations.borrow().position;
-                let predicate = Self::alternatives(position, std::mem::take(&mut exclusions));
-                result.push(Step::Not(predicate));
+            if !exclusions.is_empty()
+                && steps.peek().is_none_or(|s| s.effect() == Effect::Traversal)
+            {
+                if exclusions.len() == 1 {
+                    result.append(&mut exclusions);
+                } else {
+                    Self::append_exclusions(&mut result, exclusions.drain(..));
+                }
             }
         }
         result
+    }
+
+    fn append_exclusions(result: &mut Vec<Step<'a>>, steps: impl Iterator<Item = Step<'a>>) {
+        let mut excluded = Vec::new();
+        for step in steps {
+            match step {
+                Step::Not(arg) => excluded.push(arg.steps),
+                // A local union fails only when every arm misses. Keep that
+                // conjunction intact rather than distributing paths.
+                Step::Union(arms) if !arms.is_empty() => {
+                    let position = arms[0].error_continuations.borrow().position;
+                    let misses = arms.into_iter().map(Self::miss).collect();
+                    excluded.push(Self::selector(position, misses));
+                }
+                other => result.push(other),
+            }
+        }
+        if let Some(first) = excluded.first() {
+            let position = first.error_continuations.borrow().position;
+            result.push(Step::Not(Self::alternatives(position, excluded)));
+        }
+    }
+
+    fn miss(mut arm: Selector<'a>) -> Step<'a> {
+        // Double negation is existence, not a reason to collapse several
+        // independent endpoint witnesses into a single possible match.
+        if matches!(arm.steps.as_slice(), [Step::Not(_)])
+            && let Some(Step::Not(arg)) = arm.steps.pop()
+        {
+            return Step::Test(arg);
+        }
+        Step::Not(Predicate::new(arm))
     }
 
     fn alternatives(position: usize, mut arms: Vec<Selector<'a>>) -> Predicate<'a> {
