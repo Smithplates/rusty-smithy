@@ -11,7 +11,7 @@ use crate::{
 pub(super) enum Binding<'a> {
     Unbound,
     Invalid,
-    Resource(String, &'a Range<usize>),
+    Resource(String, &'a Range<usize>, Option<usize>),
 }
 
 pub(super) enum Elision {
@@ -32,6 +32,8 @@ pub(super) struct MarkerRounds<'a> {
     varying_elisions: HashSet<(&'a str, &'a str)>,
     checkpoint_candidates: Candidates<'a>,
     varying_candidates: Candidates<'a>,
+    checkpoint_markers: mixins::MarkerEdges<'a>,
+    varying_markers: mixins::MarkerEdges<'a>,
     contributions: HashMap<(&'a str, &'a str), HashSet<&'a str>>,
 }
 
@@ -51,6 +53,7 @@ impl<'a> MarkerRounds<'a> {
         model: &Model,
         declarations: &crate::Declarations<'a>,
         candidates: Candidates<'a>,
+        marker_edges: mixins::MarkerEdges<'a>,
     ) -> MarkerStep {
         let mut changed = false;
         for (&id, edges) in &mut *parents {
@@ -90,8 +93,12 @@ impl<'a> MarkerRounds<'a> {
             self.varying_elisions.clear();
             self.checkpoint_candidates = candidates;
             self.varying_candidates.clear();
+            self.checkpoint_markers = marker_edges;
+            self.varying_markers.clear();
             self.contributions.clear();
         } else {
+            self.varying_markers
+                .extend(self.checkpoint_markers.symmetric_difference(&marker_edges));
             self.varying_candidates.extend(
                 self.checkpoint_candidates
                     .symmetric_difference(&candidates)
@@ -114,11 +121,16 @@ impl<'a> MarkerRounds<'a> {
         MarkerStep::Retry
     }
 
-    fn elision_providers(&self) -> HashSet<(&'a str, &'a str)> {
+    // Trace the same member back through the providers of changing conflicts.
+    fn elision_providers(
+        &self,
+        consumers: &mut HashMap<&'a str, Vec<&'a str>>,
+    ) -> HashSet<(&'a str, &'a str)> {
         let mut providers = self.varying_elisions.clone();
         let mut pending: Vec<_> = providers.iter().copied().collect();
         while let Some((id, name)) = pending.pop() {
             for &parent in self.contributions.get(&(id, name)).into_iter().flatten() {
+                consumers.entry(parent).or_default().push(id);
                 if providers.insert((parent, name)) {
                     pending.push((parent, name));
                 }
@@ -129,15 +141,16 @@ impl<'a> MarkerRounds<'a> {
 
     // Follow providers to consumers. Ordinary member references do not decide
     // whether a resource field can supply an elided target.
-    pub(super) fn unstable_root(&self, expansion: &mixins::Expansion<'a>) -> &str {
+    pub(super) fn unstable_root(&self) -> &str {
         let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
-        let mut consumers = expansion.inheritance_consumers();
-        let providers = self.elision_providers();
+        let mut consumers = HashMap::<_, Vec<_>>::new();
+        for &(parent, child, _) in &self.varying_markers {
+            consumers.entry(parent).or_default().push(child);
+        }
+        let providers = self.elision_providers(&mut consumers);
         for (id, name, target) in &self.varying_candidates {
-            if providers.contains(&(id.as_str(), name))
-                && let Some(dependents) = consumers.get_mut(target)
-            {
-                dependents.push(id);
+            if providers.contains(&(id.as_str(), name)) {
+                consumers.entry(target).or_default().push(id);
             }
         }
         let mut downstream = HashSet::new();
@@ -175,14 +188,18 @@ impl FileResolver<'_, '_> {
         let definition = self.declarations.get(&id);
         let kind = if self.has_trait(&id, mixins::MIXIN) {
             Kind::MixinTarget(id)
-        } else if definition.is_some_and(|d| {
-            matches!(
-                d.in_file(self.file_index).unwrap_or(d.shape).kind,
-                ShapeKind::Resource(_)
-            )
-        }) {
+        } else if let Some(resource) = definition
+            .filter(|d| matches!(d.shape_for(self.local_file).kind, ShapeKind::Resource(_)))
+        {
             if !self.is_private_from(&id, self.state.namespace) {
-                return Binding::Resource(id, &text.span);
+                let resource_file = self.local_file.map(|file| {
+                    if resource.in_file(file).is_some() {
+                        file
+                    } else {
+                        resource.file_index
+                    }
+                });
+                return Binding::Resource(id, &text.span, resource_file);
             }
             Kind::PrivateResource(id)
         } else if exists {
@@ -197,7 +214,7 @@ impl FileResolver<'_, '_> {
             kind,
             primary: SourceRange::new(self.source, &text.span),
             related: definition
-                .map(crate::Declaration::name_range)
+                .map(|d| d.name_range_from(self.local_file.map(|file| (file, self.source))))
                 .or_else(|| import.map(|i| SourceRange::new(self.source, &i.span))),
         });
         Binding::Invalid
@@ -209,11 +226,17 @@ impl FileResolver<'_, '_> {
 
     // Resource fields may refer forward. Check their declared kinds and effective
     // relationship traits without requiring the target's members to be resolved.
-    fn eligible_field(&self, owner: &str, target: &str, identifier: bool) -> bool {
+    fn eligible_field(
+        &self,
+        owner: &str,
+        target: &str,
+        file: Option<usize>,
+        identifier: bool,
+    ) -> bool {
         let kind = self
             .declarations
             .get(target)
-            .map(|d| d.shape.kind.keyword())
+            .map(|d| d.shape_for(file).kind.keyword())
             .or_else(|| {
                 prelude::lookup(target)
                     .filter(|s| s.is_public && !s.is_trait)
@@ -221,7 +244,7 @@ impl FileResolver<'_, '_> {
             });
         kind.is_some_and(|kind| {
             (if identifier {
-                matches!(kind, "string" | "enum")
+                crate::aggregate::is_string_kind(kind)
             } else {
                 target != UNIT && !matches!(kind, "operation" | "service" | "resource")
             }) && !self.has_trait(target, mixins::MIXIN)
@@ -251,7 +274,7 @@ impl FileResolver<'_, '_> {
         match binding {
             Binding::Invalid => return Elision::Failed(Vec::new()),
             Binding::Unbound => {}
-            Binding::Resource(id, reference) => {
+            Binding::Resource(id, reference, file) => {
                 let Some(ResolvedShape::Resource(ResolvedResource {
                     identifiers,
                     properties,
@@ -263,9 +286,9 @@ impl FileResolver<'_, '_> {
                 related = Some(SourceRange::new(self.source, reference));
                 let identifier = identifiers.get(name);
                 let property = properties.get(name);
-                let key = identifier.filter(|t| self.eligible_field(id, t, true));
-                let value =
-                    property.filter(|t| Some(*t) != key && self.eligible_field(id, t, false));
+                let key = identifier.filter(|t| self.eligible_field(id, t, *file, true));
+                let value = property
+                    .filter(|t| Some(*t) != key && self.eligible_field(id, t, *file, false));
                 let mut visible = key.into_iter().chain(value).filter(|target| {
                     if self.is_private_from(target, self.state.namespace) {
                         report(Kind::PrivateTarget((*target).clone()), related.clone());

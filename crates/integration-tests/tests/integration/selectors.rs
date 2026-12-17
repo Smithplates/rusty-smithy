@@ -25,6 +25,9 @@ const NO_INPUT_DOC_EDGE: &str =
     "operation:not(-[input]-> -[trait]-> [id=smithy.api#documentation])";
 const NO_NEW_PARENT_DOC: &str = "operation:not(-[input]-> -[mixin]-> [trait|documentation=new])";
 const OPEN_INPUT: &str = "structure Input with [Missing] {}\n@mark operation S { input: Input }";
+const DATA_PRESENT: &str = "operation:test(-[input]-> [trait|example#data ?= true])";
+const NO_NEW_MEMBER_DOC: &str = "structure:not(> member [trait|documentation=new])";
+const HIDDEN_DOC: &str = "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
@@ -292,6 +295,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case(&format!("operation:test(-[error]-> {}:is([trait|error=client], [trait|error=server]){})", ":test(".repeat(55), ")".repeat(55)), "@mark operation S { errors: [Missing] }", false; "deep local tests share one error choice")]
 #[test_case("operation:not(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive error union")]
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, false; "parallel traversals cover one error")]
+#[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server])", MISSING_ERROR, false; "variadic test covers one error")]
+#[test_case("operation:not(:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, true; "cannot negate exhaustive variadic test")]
+#[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=client])", MISSING_ERROR, true; "variadic client alone remains conditional")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [trait|error=client]) < operation, -[error]-> [trait|error=server] < operation))", MISSING_ERROR, false; "recursive client completes membership")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [trait|error=client]) < operation, -[error]-> [trait|error=server]))", MISSING_ERROR, true; "recursive membership needs common witness")]
+#[test_case("operation:in(:is(:recursive(:is(operation, -[error]-> [trait|error=client])) < operation, -[error]-> [trait|error=server] < operation))", MISSING_ERROR, false; "cyclic recursive client completes membership")]
+#[test_case("operation:in(-[error]-> :is([trait|error=server] < operation, [trait|error=client] < operation -[input]-> :is(:recursive(:is(< operation, operation -[error]-> [trait|error=client])) < operation, < operation -[error]-> [trait|error=server] < operation)))", "structure I {}\n@mark operation S { input: I, errors: [Missing] }", false; "pending witness propagates through recursive cycle")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [trait|error=client]), :root(operation -[error]-> [trait|error=server])))", MISSING_ERROR, false; "root alternatives cover one error")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [trait|error=client]), :root(operation -[error]-> [trait|error=client])))", MISSING_ERROR, true; "root client alone remains conditional")]
 #[test_case("operation:not(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, true; "cannot negate exhaustive parallel traversals")]
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], > [trait|error=server] < operation))", MISSING_ERROR, false; "parallel traversals have different witnesses")]
 #[test_case("operation:in(:is(-[error]-> [trait|error=client], > [trait|error=server] < operation))", MISSING_ERROR, true; "parallel membership needs common witness")]
@@ -373,8 +385,17 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case(NO_INPUT_DOC_EDGE, OPEN_INPUT, true; "ordinary input can inherit documentation edge")]
 #[test_case(NO_INPUT_DOC, INPUT_CHAIN, true; "ordinary input can inherit transitive documentation")]
 #[test_case(NO_INPUT_DOC_EDGE, INPUT_CHAIN, true; "ordinary input can inherit transitive trait edge")]
-#[test_case(NO_INPUT_DOC, "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }", false; "local only documentation cannot reach ordinary input")]
-#[test_case(NO_INPUT_DOC_EDGE, "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }", false; "local only documentation edge cannot reach ordinary input")]
+#[test_case(NO_INPUT_DOC, HIDDEN_DOC, false; "local only documentation cannot reach ordinary input")]
+#[test_case(NO_INPUT_DOC_EDGE, HIDDEN_DOC, false; "local only documentation edge cannot reach ordinary input")]
+#[test_case(NO_NEW_MEMBER_DOC, "@mixin structure Earlier { @documentation(\"old\") x: String }\n@mixin structure Mid with [Earlier, Missing] {}\n@mark structure S with [Mid] {}", true; "existing slot passes provisional documentation through parent")]
+#[test_case(NO_NEW_MEMBER_DOC, "@mixin structure Earlier { @documentation(\"old\") x: String }\n@mixin structure Mid with [Earlier, Missing] { @documentation(\"local\") x: String }\n@mark structure S with [Mid] {}", false; "existing slot passes settled documentation through parent")]
+#[test_case("operation:test(-[input]-> [trait|documentation ?= true])", "@mixin @documentation(\"old\") structure Earlier {}\nstructure Input with [Earlier, Missing] {}\n@mark operation S { input: Input }", false; "nonnullable provisional trait retains named presence")]
+#[test_case("operation:not(-[input]-> [trait|(keys)=smithy.api#documentation])", HIDDEN_DOC, false; "excluded documentation key stays absent")]
+#[test_case("operation:not(-[input]-> [trait|(keys)=smithy.api#mixin])", OPEN_INPUT, false; "ordinary input never inherits marker key")]
+#[test_case("operation:not(-[input]-> [trait|(keys)=smithy.api#MIXIN i])", OPEN_INPUT, false; "case insensitive marker key stays absent")]
+#[test_case("operation:not(-[input]-> [trait|(keys)=smithy.api#mixin, smithy.api#documentation])", OPEN_INPUT, true; "another queried key may be inherited")]
+#[test_case("operation:not(-[input]-> [trait|(keys)=smithy.api#documentation])", OPEN_INPUT, true; "documentation key remains possible")]
+#[test_case("operation:not(-[input]-> [trait|(keys)|name=mixin])", OPEN_INPUT, false; "ordinary input cannot project absent marker name")]
 #[test_case("operation:not(-[input]-> [trait|mixin])", OPEN_INPUT, false; "ordinary input never inherits marker")]
 #[test_case("operation:not(-[input]-> -[trait]-> [id=smithy.api#mixin])", OPEN_INPUT, false; "ordinary input never inherits marker edge")]
 #[test_case("operation:not(-[input]-> [trait|documentation=new])", "@documentation(\"old\") structure Input with [Missing] {}\n@mark operation S { input: Input }", false; "ordinary input local documentation wins")]
@@ -445,6 +466,9 @@ fn incomplete_relationship_preserves_independent_errors(
 
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
+#[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [id|name=A][trait|error=client]) < operation, -[error]-> [id|name=B][trait|error=server] < operation))"; "recursive membership needs same error")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [id|name=A][trait|error=client]), :root(operation -[error]-> [id|name=B][trait|error=server])))"; "root alternatives need same error")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client] < operation, [id|name=B][trait|error=server] < operation))"; "distinct prefixes reach same operation")]
 #[test_case("operation:in(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server] < operation) :is(< operation, operation))"; "membership suffix cannot combine independent errors")]
 fn separate_errors_cannot_complete_each_others_union(selector: &str) {
@@ -1106,6 +1130,7 @@ fn cached_root_membership_across_many_applications(selector: &str) {
 #[test_case(512, ":is(:is(:root(string), blob), integer)"; "error root unrelated 512")]
 #[test_case(2048, ":is(:is(:root(string), blob), integer)"; "error root unrelated 2048")]
 #[test_case(2048, &format!("{ERROR_ROOT} :is(< operation, operation) :root(string)"); "error root shared continuation")]
+#[test_case(512, ":is(:root(operation -[error]-> [trait|error=client] :root(string)), :root(operation -[error]-> [trait|error=server] :root(string)))"; "replayed roots retain conditional membership")]
 #[test_case(512, ":root(:is(string, :root(blob)) :recursive(:is(string, operation -[error]-> [trait|error=client])) string)"; "cached rooted union retains first emissions")]
 fn membership_with_missing_error(count: usize, selector: &str) {
     let mut body = String::from("operation O { errors: [Missing] }\n");
@@ -1150,6 +1175,71 @@ fn check_distinct_errors(count: usize, selector: &str) {
         .unwrap();
     }
     check_unknown_targets(selector, &body, count);
+}
+
+#[test_case(DATA_PRESENT, "Earlier, Missing", "", true; "later document may be null")]
+#[test_case(DATA_PRESENT, "Missing, Earlier", "", false; "later nonnull document wins")]
+#[test_case(DATA_PRESENT, "Earlier, Missing", "@data(\"local\")", false; "local nonnull document wins")]
+#[test_case("operation:test(-[input]-> [trait|example#data ?= false])", "Earlier, Missing", "@data(null)", false; "local null document wins")]
+#[test_case("operation:test(-[input]-> [trait|example#data])", "Earlier, Missing", "", false; "provisional document key still exists")]
+#[test_case("operation:test(-[input]-> [trait|(keys)=example#data])", "Earlier, Missing", "", false; "provisional document key projects")]
+#[test_case("operation:not(-[input]-> [trait|example#data ?= false])", "Earlier, Missing", "", true; "cannot negate possible null")]
+fn provisional_document_presence(selector: &str, parents: &str, local: &str, rejected: bool) {
+    let body = format!(
+        "@trait document data\n@mixin @data(\"old\") structure Earlier {{}}\n{local} structure Input with [{parents}] {{}}\n@mark operation S {{ input: Input }}"
+    );
+    check_incomplete_relationship(selector, &body, None, rejected);
+}
+
+#[test_case("Earlier, Missing", "", true; "later missing member may replace documentation")]
+#[test_case("Missing, Earlier", "", false; "later known member settles documentation")]
+#[test_case("Earlier, Missing", "@documentation(\"local\") x: String", false; "local member settles documentation")]
+#[test_case("Earlier, Missing", "x: String", true; "bare restatement does not settle documentation")]
+#[test_case("Earlier, Mid", "", true; "later open parent may supply member")]
+#[test_case("Mid, Earlier", "", false; "earlier open parent cannot override member")]
+fn provisional_member_documentation(parents: &str, local: &str, rejected: bool) {
+    let mid = if parents.contains("Mid") {
+        "@mixin structure Mid with [Missing] {}"
+    } else {
+        ""
+    };
+    let body = format!(
+        "@mixin structure Earlier {{ @documentation(\"old\") x: String }}\n{mid}\n@mark structure S with [{parents}] {{ {local} }}"
+    );
+    check_incomplete_relationship(NO_NEW_MEMBER_DOC, &body, None, rejected);
+}
+
+#[test_case(DATA_PRESENT, "Earlier, Later", true; "later null removes named value")]
+#[test_case(DATA_PRESENT, "Later, Earlier", false; "later nonnull restores named value")]
+#[test_case("operation:test(-[input]-> [trait|(keys)=example#data])", "Earlier, Later", false; "later null retains projected key")]
+#[test_case(NO_NEW_MEMBER_DOC, "Earlier, Later", true; "later documented slot wins")]
+#[test_case(NO_NEW_MEMBER_DOC, "Later, Earlier", false; "reversed documented slot wins")]
+fn resolved_trait_order(selector: &str, parents: &str, rejected: bool) {
+    let target = if selector == NO_NEW_MEMBER_DOC {
+        format!("@mark structure S with [{parents}] {{}}")
+    } else {
+        format!("structure Input with [{parents}] {{}}\n@mark operation S {{ input: Input }}")
+    };
+    let body = format!(
+        "@trait document data\n@mixin @data(\"old\") structure Earlier {{ @documentation(\"old\") x: String }}\n@mixin @data(null) structure Later {{ @documentation(\"new\") x: String }}\n{target}"
+    );
+    check_marked_selector(selector, &body, rejected.then_some("example#S"));
+}
+
+#[test_case(NO_INPUT_DOC, "smithy.api#String"; "absolute prelude cannot supply trait")]
+#[test_case(NO_INPUT_DOC_EDGE, "String"; "relative prelude cannot supply edge")]
+fn prelude_parent_cannot_export_traits(selector: &str, parent: &str) {
+    let text = marked_selector_source(selector, &OPEN_INPUT.replace("Missing", parent));
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::UnknownTarget("smithy.api#String".into())
+    );
+    assert_eq!(&text[error.primary.span.clone()], parent);
 }
 
 #[test_case(NO_NEW_PARENT_DOC, "Earlier, Missing", "", true; "later missing mixin may override earlier value")]

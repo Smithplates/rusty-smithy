@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use rusty_smithy_ast::lexical::is_valid_number;
 
-use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
+use super::graph::{Graph, SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
 
 pub(super) struct Attribute<'a> {
@@ -29,7 +29,7 @@ enum Part<'a> {
     PositiveLength,
     Traits(&'a Vertex<'a>, &'a Traits),
     // The key is present even if a later mixin replaces its value.
-    Provisional,
+    Provisional(&'a str),
     PartialTraits(Option<&'a str>, Option<&'a str>),
     PartialObject,
     Node(&'a Value),
@@ -48,6 +48,18 @@ fn trait_id<'a>(map: &Traits, name: &'a str) -> Cow<'a, str> {
 }
 
 impl<'a> Part<'a> {
+    fn project(self, path: &[Segment<'_>]) -> Vec<Self> {
+        let mut parts = vec![self];
+        for key in path {
+            let mut next = Vec::new();
+            for value in parts {
+                value.descend(key, &mut next);
+            }
+            parts = next;
+        }
+        parts
+    }
+
     fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>) {
         use Segment::{Keys, Length, Name, Values};
 
@@ -122,11 +134,11 @@ impl<'a> Part<'a> {
             (Self::Node(Value::Array(items)), Length) => out.push(Self::Length(items.len())),
             (Self::Traits(vertex, map), Name(name)) => {
                 let id = trait_id(map, name);
-                if let Some(value) = map
-                    .get(id.as_ref())
-                    .filter(|value| !matches!(value, Value::Null))
+                if let Some((id, value)) = map
+                    .get_key_value(id.as_ref())
+                    .filter(|(_, value)| !matches!(value, Value::Null))
                 {
-                    out.push(Self::trait_part(vertex, &id, value));
+                    out.push(Self::trait_part(vertex, id, value));
                 }
             }
             (Self::Node(Value::Object(map)), Name(name)) => {
@@ -141,9 +153,9 @@ impl<'a> Part<'a> {
         }
     }
 
-    fn trait_part(vertex: &Vertex<'_>, id: &str, value: &'a Value) -> Self {
+    fn trait_part(vertex: &Vertex<'_>, id: &'a str, value: &'a Value) -> Self {
         if vertex.may_inherit(id) {
-            Self::Provisional
+            Self::Provisional(id)
         } else {
             Self::Node(value)
         }
@@ -198,9 +210,10 @@ impl Attribute<'_> {
         matches!(self.path.first(), Some(Segment::Name("trait")))
     }
 
-    fn has_unknown_parts(&self, vertex: &Vertex<'_>, path: &[Segment<'_>]) -> bool {
+    fn has_unknown_parts(&self, graph: &Graph<'_>, index: usize, path: &[Segment<'_>]) -> bool {
         use Segment::{Keys, Length, Name};
 
+        let vertex = &graph.nodes[index];
         if !self.reads_traits()
             || (vertex.requires_trait(crate::operation::ERROR) && self.selects_error())
         {
@@ -219,18 +232,43 @@ impl Attribute<'_> {
         {
             return false;
         }
-        match (vertex.traits.as_deref(), path.first()) {
+        match (vertex.traits.as_deref(), path) {
             (None, _) => true,
-            (Some(map), Some(Name(name))) => {
+            (Some(map), [Name(name), ..]) => {
                 vertex.has_open_traits() && vertex.may_inherit(&trait_id(map, name))
+            }
+            // A projected key must be available through the same optional
+            // trait edge. A provisional value cannot change an existing key.
+            (Some(map), [Keys, rest @ ..]) => {
+                vertex.has_open_traits()
+                    && graph.possible_traits(index).any(|i| {
+                        let VertexId::Known(id) = &graph.nodes[i].id else {
+                            return false;
+                        };
+                        if map.contains_key(id) {
+                            return false;
+                        }
+                        let parts = Part::Id(id).project(rest);
+                        if matches!(self.operator, "" | "?=") {
+                            !parts.is_empty()
+                        } else {
+                            self.matches_parts(&parts)
+                        }
+                    })
             }
             _ => vertex.has_open_traits(),
         }
     }
 
-    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
+    pub(super) fn matches(
+        &self,
+        graph: &Graph<'_>,
+        index: usize,
+        error: Option<&str>,
+    ) -> Option<bool> {
         use Segment::Name;
 
+        let vertex = &graph.nodes[index];
         let id = match &vertex.id {
             VertexId::Known(id) => Part::Id(id),
             VertexId::InheritedMember(owner) => Part::PartialId(Some(owner)),
@@ -264,18 +302,16 @@ impl Attribute<'_> {
             }
             _ => return Some(false),
         };
-        let mut parts: Vec<_> = first.into_iter().collect();
-        for key in path {
-            let mut next = Vec::new();
-            for value in parts {
-                value.descend(key, &mut next);
-            }
-            parts = next;
-        }
-        let incomplete = self.has_unknown_parts(vertex, path);
+        let parts = first.map_or_else(Vec::new, |value| value.project(path));
+        let incomplete = self.has_unknown_parts(graph, index, path);
         // Incomplete trait maps cannot establish absence of an optional trait.
         if incomplete && self.operator == "?=" {
-            if !parts.is_empty() {
+            // A document application keeps its key even if a later parent
+            // supplies null, which removes the named value from the path.
+            let nullable = matches!((path, parts.as_slice()),
+                ([Name(_)], [Part::Provisional(id)])
+                if graph.ids.get(*id).is_some_and(|&i| graph.nodes[i].kind == "document"));
+            if !parts.is_empty() && !nullable {
                 return Some(self.values.contains(&"true"));
             }
             return (self.values.contains(&"true") && self.values.contains(&"false"))
@@ -290,7 +326,16 @@ impl Attribute<'_> {
         {
             return self.minimum_length_match(*minimum);
         }
-        let matched = match self.operator {
+        let matched = self.matches_parts(&parts);
+        // Other traits can supply additional keys, values and fields.
+        if !matched && incomplete {
+            return None;
+        }
+        Some(matched)
+    }
+
+    fn matches_parts(&self, parts: &[Part<'_>]) -> bool {
+        match self.operator {
             "" => !parts.is_empty(),
             "?=" => self
                 .values
@@ -305,7 +350,7 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) | Part::Provisional => false,
+                Part::Node(Value::Null) | Part::Provisional(_) => false,
                 Part::PartialId(_) | Part::UnknownText | Part::UnknownLength => {
                     self.operator == "!="
                         && self.values.first().is_some_and(|first| self.compare(first))
@@ -313,12 +358,7 @@ impl Attribute<'_> {
                 Part::Length(n) => self.compare(&n.to_string()),
                 _ => self.compare(""),
             }),
-        };
-        // Other traits can supply additional keys, values and fields.
-        if !matched && incomplete {
-            return None;
         }
-        Some(matched)
     }
 
     fn compare(&self, text: &str) -> bool {
