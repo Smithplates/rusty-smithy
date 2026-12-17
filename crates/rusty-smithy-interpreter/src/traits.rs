@@ -238,11 +238,11 @@ impl Applications {
                             None,
                             emit,
                         )?;
-                        if let Some(marker) = marker {
+                        if let Some(io) = marker {
                             let span = shape.name.span.clone();
                             let annotation = Trait {
                                 id: SpannedText {
-                                    value: marker.into(),
+                                    value: io.marker.into(),
                                     span: span.clone(),
                                 },
                                 span,

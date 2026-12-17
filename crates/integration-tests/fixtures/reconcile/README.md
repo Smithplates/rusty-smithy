@@ -25,7 +25,10 @@ on separate lines unless noted. `/` separates files.
 | `@documentation("a") string S` / same with `"b"` | Conflicting trait | `TraitConflict` |
 | `string Foo` / `string foo`, or `structure S { x: String X: String }` | `ShapeIdConflict` on each ID | One error linking both names |
 | `string Foo` twice in one file | Note | `DuplicateShape` |
+| `operation O { input := {} output := {} }` repeated | One operation and one marked structure per role | Same; compatible generated definitions merge traits |
+| Repeated `O` with different targets for the same inline input member | `Model` conflict on `OInput` | `IncompatibleShape` on `OInput` |
 | `operation O { input := {} }` / `structure OInput {}` | Note | `DuplicateShape` |
+| Custom suffixes make the input and output of two declarations of `O` share a name | Merges the generated definitions; `Model` conflict on `O` | `DuplicateShape` on the generated ID |
 | `string New` in `smithy.api` | Accepted | `ReservedNamespace` |
 | `string String` in `smithy.protocols` | Accepted | Accepted |
 | `enum E { X }` / `enum E { X = "y"` then newline and `}` | Conflicting definitions | Merge `enumValue` before inference, as with `@enumValue("y")` |
@@ -34,9 +37,12 @@ on separate lines unless noted. `/` separates files.
 compares the same members and targets, and treats traits as external applications.
 Rust therefore ignores member order for comparison and treats enum assignments
 as [trait applications](https://smithy.io/2.0/spec/idl.html#enum-shapes).
-Same-file and generated-name uniqueness and reserving the exact prelude
-namespace are local assembly policies. Public and private built-in IDs retain
-their duplicate diagnostics; rejected definitions cannot extend prelude visibility.
+[Inline I/O](https://smithy.io/2.0/spec/idl.html#inline-input-output-shapes)
+defines ordinary structures with generated names and role traits. Rust permits
+cross-file repeats from the same operation and role. Same-file uniqueness,
+other generated-name collisions and reserving the exact prelude namespace are
+local assembly policies. Public and private built-in IDs retain their duplicate
+diagnostics; rejected definitions cannot extend prelude visibility.
 
 ## Effective definitions
 
@@ -65,15 +71,24 @@ Further probes on the same Java pin:
 | 2.0 | `[M]` / `[M M]` | Merge | Merge |
 | 2.0 | Reversed mixins | Merge for two empty parents, conflict for distinct inherited slots | Require the same first-use order because later parents override earlier ones |
 | 2.0 | `S with [M] {}` / `S with [M] { X: String }` when `M` has `x: String` | `Model` conflict at the shape in either order, even without `@mixin` | `ShapeIdConflict` with both member spans for a valid mixin; `NotAMixin` without the marker. Both also report `IncompatibleShape`. |
+| 2.0 | `structure S {}` / `structure S with [M] { $x }` with `@mixin structure M { x: String }` | `Model` conflict in both orders | `IncompatibleShape` in both orders; `$x` resolves using its own `with` clause |
+| 2.0 | `structure S {}` / `structure S with [M] {}` with unmarked `structure M { x: String }` | `Model` conflict in both orders | `NotAMixin` at the `with` target and `IncompatibleShape` in both orders |
 | 2.0 | `x: Integer = 1` / `@default(1) x: Integer` | Merge | Merge |
 | 2.0 | `x: Integer = 1` / `x: Integer` | Conflict; annotation instead of assignment merges | Merge both spellings as `default` applications |
 | 2.0 | Reordered service operations / changed resource `read` to `list` | Merge / conflict | Same |
+| 2.0 | Omitted / empty service `version`; distinct nonempty versions | Merge without a version; conflict | Same |
 | 2.1 | `{String: [T]}` with `use b#T` / `{smithy.api#String: [b#T]}` | Shared synthetic map and list | Same graph |
 | 2.1 | `[T]` with imports from different namespaces | Conflict | Conflict |
 | 2.1 | `1. x: String` / `@smithy.protocols#idx(1) x: String` | Merge; `2` conflicts | Same |
 
 The 2.1 cases reuse the [inline](../inline) and [index](../indexes) AST
 fixtures behind the public version gate.
+
+[Target elision](https://smithy.io/2.0/spec/idl.html#target-elision) uses the
+declaring shape's resource and mixins before definitions are compared. The
+[service specification](https://smithy.io/2.0/spec/service-types.html#service)
+makes `version` optional and leaves its format open. Rust follows the pinned
+Java normalization of empty versions and preserves inherited nonempty versions.
 
 ## Bound member targets
 
