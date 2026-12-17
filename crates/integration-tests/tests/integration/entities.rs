@@ -189,6 +189,10 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource R {identifiers: {k: String} properties: {title: String} list: All}\n@readonly operation All {input := {items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}", "resource field title"; "list input cannot infer property bindings")]
 #[test_case("resource Parent {identifiers: {x: String} resources: [Child]}\nresource Child {identifiers: {x: String y: String} collectionOperations: [All]}\noperation All {}", "invalid collectionOperations"; "collection omits parent identifier")]
 #[test_case("resource R {properties: {k: String} operations: [O]}\noperation O {output := {k: Integer}}", "resource field k"; "wrong property target")]
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate list output identifiers")]
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(42) id: String}}", "resource field id"; "malformed list output identifier")]
+#[test_case("resource R {identifiers: {id: String} collectionOperations: [All]}\noperation All {output := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate collection output identifiers")]
+#[test_case("resource R {identifiers: {id: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties data: Data @required id: String}}\nstructure Data {}\napply GetOutput$id @resourceIdentifier(42)", "resource field id"; "nested properties cannot hide malformed output identifier")]
 #[test_case("resource R {identifiers: {id: String} put: O}\n@idempotent operation O {input := {@required @resourceIdentifier(\"id\") a: String @required @resourceIdentifier(\"id\") b: String}}", "resource field id"; "duplicate explicit identifiers")]
 #[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required @resourceIdentifier(42) id: String}}", "resource field id"; "malformed identifier trait cannot fall back")]
 #[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required id: String}}\napply OInput$id @resourceIdentifier(42)", "resource field id"; "malformed applied identifier trait cannot fall back")]
@@ -215,6 +219,43 @@ fn rejects_invalid_graph(body: &str, reason: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
     let error = assemble(&[("api", &doc)]).unwrap_err();
     assert!(error.message.contains(reason), "{error}");
+}
+
+#[test_case("identifiers"; "identifiers")]
+#[test_case("properties"; "properties")]
+fn locates_each_invalid_resource_target(role: &str) {
+    let source = format!("{HEADER}operation O {{}}\nresource R {{{role}: {{z: O a: O}}}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let mut spans: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::InvalidRelationship { .. }))
+        .map(|d| d.primary.span.clone())
+        .collect();
+    spans.sort_by_key(|span| span.start);
+    let z = source.find("z: O").unwrap() + 3;
+    let a = source.find("a: O").unwrap() + 3;
+    assert_eq!(spans, [z..z + 1, a..a + 1]);
+}
+
+#[test_case("used: String unused: String"; "unused second")]
+#[test_case("unused: String used: String"; "unused first")]
+fn locates_unused_property_with_shared_target(fields: &str) {
+    let source = format!(
+        "{HEADER}resource R {{properties: {{{fields}}} operations: [O]}}\noperation O {{output := {{used: String}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::InvalidResourceField("unused".into())
+    );
+    let start = source.find("unused: ").unwrap() + "unused: ".len();
+    assert_eq!(finding.primary.span, start..start + "String".len());
 }
 
 #[test_case("structure Name {}", "structure name {}", false; "case insensitive structure collision")]
@@ -289,6 +330,7 @@ operation Get {{output := {{
 #[test_case("resource R {properties: {title: String Title: String} operations: [O]}\noperation O {output := {title: String @property(name: \"Title\") other: String}}"; "case distinct properties")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} put: O}\n@idempotent operation O {input := {@notProperty @required id: String @required @resourceIdentifier(\"id\") key: String title: String}}"; "explicit identifier with a valid target overrides implicit one")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} read: Get}\n@mixin structure Key {@required alias: String}\nstructure Input with [Key] {}\napply Input$alias @resourceIdentifier(\"id\")\n@readonly operation Get {input: Input output: Output}\nstructure Output {item: Item}\napply Output$item @nestedProperties\n@mixin structure Fields {@property(name: \"title\") label: String}\nstructure Item with [Fields] {}"; "effective member traits drive resource bindings")]
+#[test_case("resource R {identifiers: {id: String} properties: {title: String} list: All}\n@readonly operation All {output := {@required @resourceIdentifier(\"id\") key: String token: String items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}"; "list output identifier preserves element inference")]
 #[test_case("service S {operations: [O]}\noperation O {output: Data}\nstructure Data {item: Unit}\nstring Unit"; "implicit unit omitted")]
 fn round_trips_entities(body: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();

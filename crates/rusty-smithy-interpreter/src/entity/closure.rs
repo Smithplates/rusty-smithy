@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_ast::SimpleType;
 
-use super::{Report, ResolvedService};
+use super::{Relationship, Report, ResolvedService};
 use crate::{
     DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, defaults, metadata,
     prelude,
@@ -43,8 +43,7 @@ impl Model {
                     if active.contains(child) {
                         report(
                             id,
-                            "resources",
-                            child,
+                            Relationship::new("resources", child),
                             DiagnosticKind::ResourceCycle(child.clone()),
                         )?;
                     } else {
@@ -67,8 +66,7 @@ impl Model {
                             } else {
                                 report(
                                     id,
-                                    "resources",
-                                    child,
+                                    Relationship::new("resources", child),
                                     DiagnosticKind::MultipleBindings(child.clone()),
                                 )?;
                             }
@@ -97,15 +95,10 @@ impl Model {
                 continue;
             };
             if let Some(entity) = shape.entity() {
-                pending.extend(
-                    entity
-                        .relationships()
-                        .into_iter()
-                        .filter_map(|(role, target)| {
-                            (!check_targets || self.check_relationship(id, role, target).is_ok())
-                                .then_some(target)
-                        }),
-                );
+                pending.extend(entity.relationships().into_iter().filter_map(|edge| {
+                    (!check_targets || self.check_relationship(id, edge.role, edge.target).is_ok())
+                        .then_some(edge.target)
+                }));
             } else if let ResolvedShape::Operation(op) = shape {
                 let is_mixin = check_targets && self.is_mixin(id);
                 pending.extend(op.relationships().filter_map(|(role, target)| {
@@ -169,8 +162,7 @@ impl Model {
                 };
                 report(
                     root,
-                    "rename",
-                    subject,
+                    Relationship::new("rename", subject),
                     DiagnosticKind::ClosureCollision(id.into(), other.into()),
                 )?;
             }
@@ -178,7 +170,8 @@ impl Model {
                 continue;
             };
             if let Some(entity) = shape.entity() {
-                for (role, target) in entity.relationships() {
+                for edge in entity.relationships() {
+                    let target = edge.target;
                     if matches!(
                         self.shapes.get(target),
                         Some(ResolvedShape::Operation(_) | ResolvedShape::Resource(_))
@@ -186,12 +179,7 @@ impl Model {
                         .insert(target, id)
                         .is_some_and(|previous| previous != id)
                     {
-                        report(
-                            id,
-                            role,
-                            target,
-                            DiagnosticKind::MultipleBindings(target.into()),
-                        )?;
+                        report(id, edge, DiagnosticKind::MultipleBindings(target.into()))?;
                     }
                 }
             }
@@ -206,8 +194,7 @@ impl Model {
             {
                 report(
                     root,
-                    "rename",
-                    id,
+                    Relationship::new("rename", id),
                     DiagnosticKind::InvalidRename(id.clone()),
                 )?;
             }
