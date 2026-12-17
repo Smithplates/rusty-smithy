@@ -35,6 +35,7 @@ type Cache = RefCell<Fixed>;
 struct Selector<'a> {
     steps: Vec<Step<'a>>,
     continuations: Cache,
+    choices: RefCell<BTreeMap<(usize, &'static str), Choice>>,
 }
 
 #[derive(Clone, Default)]
@@ -148,6 +149,7 @@ impl Step<'_> {
 
 // Only paths that have not traversed an edge still use the assumed error
 // value. A traversal through an unknown filter cannot prove either polarity.
+#[derive(Clone)]
 struct Choice {
     local: Option<bool>,
     reached: Matches,
@@ -164,14 +166,9 @@ impl Choice {
             self.local
         }
     }
-
-    fn definite(mut self, i: usize) -> Matches {
-        if self.local == Some(true) {
-            let _ = self.reached.insert(i);
-        }
-        self.reached
-    }
 }
+
+type ErrorState = (usize, Option<&'static str>);
 
 struct ErrorChoice<'a, 'm> {
     graph: &'a Graph<'m>,
@@ -180,6 +177,15 @@ struct ErrorChoice<'a, 'm> {
 }
 
 impl ErrorChoice<'_, '_> {
+    fn select(&self, selector: &Selector<'_>) -> Choice {
+        selector
+            .choices
+            .borrow_mut()
+            .entry((self.i, self.value))
+            .or_insert_with(|| self.evaluate(&selector.steps))
+            .clone()
+    }
+
     fn evaluate(&self, steps: &[Step<'_>]) -> Choice {
         let mut result = Choice {
             local: Some(true),
@@ -224,14 +230,14 @@ impl ErrorChoice<'_, '_> {
         uncertain: &mut Matches,
     ) -> Option<bool> {
         let node = &self.graph.nodes[self.i];
-        let test = |arg: &Predicate<'_>, goal| self.evaluate(&arg.steps.steps).test(goal);
+        let test = |arg: &Predicate<'_>, goal| self.select(&arg.steps).test(goal);
         match step {
             Step::Type(name) => Some(is_kind(node.kind, name)),
             Step::Attribute(attr) => attr.matches(node, Some(self.value)),
             Step::Union(args) => {
                 let mut local = Some(false);
                 for arg in args {
-                    let arm = self.evaluate(&arg.steps);
+                    let arm = self.select(arg);
                     reached.extend(arm.reached);
                     uncertain.extend(arm.uncertain);
                     local = local_result([local, arm.local].into_iter(), true);
@@ -313,41 +319,63 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 impl Graph<'_> {
     // Steps distribute over unions. Run the local part through every stage,
     // and finish each reached root's continuation once, even across arms.
-    fn evaluate(&self, selector: &Selector<'_>, mut current: Rc<Matches>, goal: Goal) -> Output {
+    fn evaluate(&self, selector: &Selector<'_>, current: Rc<Matches>, goal: Goal) -> Output {
+        self.evaluate_steps(
+            &selector.steps,
+            current,
+            goal,
+            Some(&selector.continuations),
+        )
+    }
+
+    fn evaluate_steps(
+        &self,
+        steps: &[Step<'_>],
+        mut current: Rc<Matches>,
+        goal: Goal,
+        cache: Option<&Cache>,
+    ) -> Output {
         let mut fixed = Fixed::new();
-        for (index, step) in selector.steps.iter().enumerate() {
+        let mut recovered = Matches::new();
+        for (index, step) in steps.iter().enumerate() {
             if current.is_empty() {
                 break;
             }
-            // An existence predicate can have a different witness for each
-            // value. Check the suffix before intersecting union outputs.
-            if matches!(goal, Goal::Exists) && matches!(step, Step::Union(_)) {
-                for &i in current.range(self.root_count..) {
-                    if self.nodes[i].required_trait.is_some() {
-                        let [client, server] = self.error_outputs(i, &selector.steps[index..]);
-                        if !client.is_empty() && !server.is_empty() {
-                            return Output {
-                                local: Rc::new(client),
-                                fixed,
-                            };
-                        }
+            if matches!(step, Step::Union(_)) {
+                let errors: Vec<_> = current
+                    .range(self.root_count..)
+                    .filter(|&&i| self.nodes[i].required_trait.is_some())
+                    .copied()
+                    .collect();
+                if !errors.is_empty() {
+                    for i in &errors {
+                        let _ = Rc::make_mut(&mut current).remove(i);
+                    }
+                    recovered.extend(self.error_suffix(&errors, &steps[index..], goal));
+                    if goal.accepts(&recovered) || current.is_empty() {
+                        break;
                     }
                 }
             }
-            let tail = &selector.steps[index + 1..];
+            let tail = &steps[index + 1..];
             // A wildcard suffix needs only the existence of its input.
             if tail.is_empty()
                 || (matches!(goal, Goal::Exists)
                     && tail.iter().all(|step| matches!(step, Step::Type("*"))))
             {
-                let mut output = self.advance(step, current, goal);
-                output.fixed.extend(fixed);
-                return output;
+                let output = self.advance_graph(step, current, goal);
+                current = output.local;
+                fixed.extend(output.fixed);
+                break;
             }
-            let output = self.advance(step, current, Goal::Set);
+            let output = self.advance_graph(step, current, Goal::Set);
+            let Some(cache) = cache else {
+                current = output.collect();
+                continue;
+            };
             current = output.local;
             for (root, seed) in output.fixed {
-                let mut cache = selector.continuations.borrow_mut();
+                let mut cache = cache.borrow_mut();
                 let result = cache
                     .entry(root)
                     .or_insert_with(|| self.apply_steps(tail, seed));
@@ -363,7 +391,7 @@ impl Graph<'_> {
             }
         }
         Output {
-            local: current,
+            local: union_outputs([current, Rc::new(recovered)].into_iter()),
             fixed,
         }
     }
@@ -513,51 +541,98 @@ impl Graph<'_> {
         }
     }
 
-    fn apply_steps(&self, steps: &[Step<'_>], mut current: Rc<Matches>) -> Rc<Matches> {
+    fn apply_steps(&self, steps: &[Step<'_>], current: Rc<Matches>) -> Rc<Matches> {
+        self.evaluate_steps(steps, current, Goal::Set, None)
+            .collect()
+    }
+
+    // Build one layer per step, sharing paths that reach the same state.
+    // A local path keeps its value; a traversal starts a fresh choice.
+    fn error_suffix(&self, errors: &[usize], steps: &[Step<'_>], goal: Goal) -> Matches {
+        let mut states: BTreeSet<_> = errors.iter().map(|&i| (i, None)).collect();
+        let mut layers = Vec::new();
         for step in steps {
-            if current.is_empty() {
-                break;
+            let mut next = BTreeSet::new();
+            let mut layer = Vec::new();
+            for state in states {
+                let paths = self.error_paths(state, step);
+                next.extend(paths.iter().flatten().copied());
+                layer.push((state, paths));
             }
-            current = self.advance(step, current, Goal::Set).collect();
+            if next.is_empty() {
+                return Matches::new();
+            }
+            layers.push(layer);
+            states = next;
         }
-        current
+        // Only final outputs must agree. Existence permits distinct witnesses.
+        let mut outputs: BTreeMap<_, _> = states
+            .into_iter()
+            .map(|state| (state, Rc::new(Matches::from([state.0]))))
+            .collect();
+        for layer in layers.into_iter().rev() {
+            outputs = layer
+                .into_iter()
+                .map(|(state, paths)| {
+                    let mut alternatives = paths.into_iter().map(|path| {
+                        union_outputs(path.into_iter().map(|next| Rc::clone(&outputs[&next])))
+                    });
+                    let mut common = alternatives.next().unwrap_or_default();
+                    for other in alternatives {
+                        if !matches!(goal, Goal::Exists) || other.is_empty() {
+                            Rc::make_mut(&mut common).retain(|i| other.contains(i));
+                        }
+                    }
+                    (state, common)
+                })
+                .collect();
+        }
+        Rc::unwrap_or_clone(union_outputs(outputs.into_values()))
     }
 
-    fn error_outputs(&self, i: usize, steps: &[Step<'_>]) -> [Matches; 2] {
-        ["client", "server"].map(|value| {
-            ErrorChoice {
-                graph: self,
-                i,
-                value,
-            }
-            .evaluate(steps)
-            .definite(i)
-        })
+    fn error_paths(&self, (i, assumed): ErrorState, step: &Step<'_>) -> Vec<Vec<ErrorState>> {
+        if self.nodes[i].required_trait.is_none() {
+            let output = self.advance_graph(step, Rc::new(Matches::from([i])), Goal::Set);
+            return vec![output.collect().iter().map(|&j| (j, None)).collect()];
+        }
+        ["client", "server"]
+            .into_iter()
+            .filter(|&value| assumed.is_none_or(|v| v == value))
+            .map(|value| {
+                let mut reached = Matches::new();
+                let choice = ErrorChoice {
+                    graph: self,
+                    i,
+                    value,
+                };
+                let local = choice.advance(step, &mut reached, &mut Matches::new());
+                reached
+                    .into_iter()
+                    .map(|j| (j, None))
+                    .chain((local == Some(true)).then_some((i, Some(value))))
+                    .collect()
+            })
+            .collect()
     }
 
-    fn advance(&self, step: &Step<'_>, mut current: Rc<Matches>, goal: Goal) -> Output {
-        if matches!(
-            step,
-            Step::Attribute(_) | Step::Union(_) | Step::Test(_) | Step::Not(_) | Step::In(_)
-        ) && current
-            .range(self.root_count..)
-            .any(|&i| self.nodes[i].required_trait.is_some())
-        {
-            let mut retained = Matches::new();
-            Rc::make_mut(&mut current).retain(|&i| {
-                let node = &self.nodes[i];
-                if node.required_trait.is_none() {
-                    return true;
-                }
-                let [client, server] = self.error_outputs(i, std::slice::from_ref(step));
-                retained.extend(client.intersection(&server).copied());
-                false
+    fn matches_filter(&self, step: &Step<'_>, i: usize) -> bool {
+        if self.nodes[i].required_trait.is_some() {
+            return ["client", "server"].into_iter().all(|value| {
+                let choice = ErrorChoice {
+                    graph: self,
+                    i,
+                    value,
+                };
+                choice.advance(step, &mut Matches::new(), &mut Matches::new()) == Some(true)
             });
-            let mut output = self.advance_graph(step, current, goal);
-            Rc::make_mut(&mut output.local).extend(retained);
-            return output;
         }
-        self.advance_graph(step, current, goal)
+        match step {
+            Step::Attribute(attr) => attr.matches(&self.nodes[i], None) == Some(true),
+            Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false)),
+            Step::Not(arg) => !arg.test(self, i, false),
+            Step::In(arg) => arg.test(self, i, true),
+            _ => false,
+        }
     }
 
     fn has_neighbor(
@@ -590,9 +665,8 @@ impl Graph<'_> {
             Step::Type(name) => {
                 Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
             }
-            Step::Attribute(attr) => {
-                Rc::make_mut(&mut current)
-                    .retain(|&i| attr.matches(&self.nodes[i], None) == Some(true));
+            Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
+                Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i));
             }
             Step::Neighbor(reverse, labels) => {
                 let neighbors = current
@@ -623,12 +697,6 @@ impl Graph<'_> {
                 }
                 current = union_outputs(local.into_iter());
             }
-            Step::Test(args) => {
-                Rc::make_mut(&mut current)
-                    .retain(|&i| args.iter().any(|arg| arg.test(self, i, false)));
-            }
-            Step::Not(arg) => Rc::make_mut(&mut current).retain(|&i| !arg.test(self, i, false)),
-            Step::In(arg) => Rc::make_mut(&mut current).retain(|&i| arg.test(self, i, true)),
             Step::Root(root, arg, cache) => {
                 let seed = cache.get_or_init(|| self.all(arg));
                 if !seed.is_empty() {

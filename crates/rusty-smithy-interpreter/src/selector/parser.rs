@@ -109,6 +109,7 @@ impl<'a> Parser<'a> {
         (!steps.is_empty()).then(|| Selector {
             steps,
             continuations: super::Cache::default(),
+            choices: std::cell::RefCell::default(),
         })
     }
 
