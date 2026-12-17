@@ -290,6 +290,38 @@ fn rejects_mutated_enum_document(empty: bool, message: &str, token: &str) {
     assert_eq!(&source[error.span], token);
 }
 
+#[test_case("+1", 2; "leading plus")]
+#[test_case("01", 2; "leading zero")]
+#[test_case("-00", 2; "negative leading zero")]
+#[test_case("+1", 1; "invalid spelling before duplicate check")]
+fn rejects_invalid_integer_spelling_in_public_ast(spelling: &str, first: i32) {
+    let source = format!("{HEADER}intEnum E {{ A = {first}\nB = 3\n}}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape");
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum");
+    };
+    let Target::EnumValue(Some(value)) = &mut members[1].target else {
+        panic!("expected assignment");
+    };
+    value.kind = NodeKind::Number(spelling.into());
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none(), "{report:?}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::InvalidEnumValue("ns#E$B".into(), "signed 32-bit integer")
+    );
+    assert_eq!(error.primary.source, "edited");
+    assert_eq!(&source[error.primary.span.clone()], "3");
+    assert!(error.related.is_none());
+}
+
 #[test_case("union U { a: String }", None; "bare union")]
 #[test_case("union U { a: String }", Some(NodeKind::String("assigned".into())); "assigned union")]
 #[test_case("structure U { a: String }", None; "bare structure")]
