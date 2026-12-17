@@ -51,6 +51,141 @@ const INDIRECT_ERROR: &str = "@mixin operation A { errors:[Missing] }\n@mixin op
 const EXPLICIT_MEMBER: &str = "structure S with [M] {x:example#Missing}";
 const EXPLICIT_ERROR: &str = "operation S with [M] { errors:[example#Missing] }";
 
+#[test_case(false, ""; "private provider first")]
+#[test_case(true, ""; "private provider last")]
+#[test_case(false, "@input structure I {}\noperation X {input:I}\noperation Y {input:I}"; "independent reuse forward")]
+#[test_case(true, "@input structure I {}\noperation X {input:I}\noperation Y {input:I}"; "independent reuse reverse")]
+fn partial_witness_io(reverse: bool, extra: &str) {
+    let provider =
+        parse_document("namespace b\n@private @mixin structure Hide {}\nstructure P {}").unwrap();
+    let other = parse_document("namespace b\nstructure P {x:String}").unwrap();
+    let target = parse_document("namespace b\n@input structure T with [Hide] {}").unwrap();
+    let owners = parse_document(&format!(
+        "namespace a\noperation O {{input:b#T }}\noperation Q {{input:b#T }}\n{extra}"
+    ))
+    .unwrap();
+    let mut files = [
+        ("provider", &provider),
+        ("other", &other),
+        ("target", &target),
+        ("owners", &owners),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut expected = Vec::new();
+    if !extra.is_empty() {
+        expected.push(Kind::ReusedOperationIo("a#I".into()));
+    }
+    expected.extend([
+        Kind::UnknownTarget("b#T".into()),
+        Kind::UnknownTarget("b#T".into()),
+        Kind::IncompatibleShape("b#P".into()),
+    ]);
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
+#[test_case(false, "E"; "restated private error last")]
+#[test_case(true, "E"; "restated private error first")]
+#[test_case(false, "Other"; "additional accepted error last")]
+#[test_case(true, "Other"; "additional accepted error first")]
+fn bridged_operation_errors(reverse: bool, target: &str) {
+    let base = parse_document(
+        "namespace b\n@private @error(\"client\") structure E {}\n\
+         @error(\"client\") structure Other {}\n@mixin operation M { errors:[E] }",
+    )
+    .unwrap();
+    let bridge = parse_document("namespace a\n@mixin operation Bridge with [b#M] {}").unwrap();
+    let implicit = parse_document("namespace b\noperation S with [a#Bridge] {}").unwrap();
+    let explicit = parse_document(&format!(
+        "namespace b\noperation S with [a#Bridge] {{errors:[{target}] }}"
+    ))
+    .unwrap();
+    let mut files = [
+        ("base", &base),
+        ("bridge", &bridge),
+        ("implicit", &implicit),
+        ("explicit", &explicit),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut expected = vec![Kind::PrivateInheritedOperationError {
+        operation: "a#Bridge".into(),
+        target: "b#E".into(),
+    }];
+    if target != "E" {
+        expected.push(Kind::IncompatibleShape("b#S".into()));
+    }
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
+#[test_case(false, ""; "structure first")]
+#[test_case(true, ""; "union first")]
+#[test_case(false, "@mixin structure C with [C] {}"; "independent cycle first")]
+#[test_case(true, "@mixin structure C with [C] {}"; "independent cycle last")]
+fn kind_change_excludes_companion_edge(reverse: bool, extra: &str) {
+    let a = parse_document(&format!(
+        "{HEADER}@mixin structure A with [B] {{}}\n{extra}"
+    ))
+    .unwrap();
+    let b = parse_document(&format!(
+        "{HEADER}@mixin union A {{ x:String }}\n@mixin structure B with [A] {{}}"
+    ))
+    .unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut expected = Vec::new();
+    if !extra.is_empty() {
+        expected.push(Kind::MixinCycle("example#C".into()));
+    }
+    if reverse {
+        expected.push(Kind::MixinKind("example#A".into()));
+    }
+    expected.push(Kind::IncompatibleShape("example#A".into()));
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
+#[test_case(false, 1; "invalid key last")]
+#[test_case(true, 1; "invalid key first")]
+#[test_case(false, 10; "invalid key beyond witness budget")]
+#[test_case(true, 10; "valid key beyond witness budget")]
+fn repeated_map_keys(reverse: bool, count: usize) {
+    let valid = parse_document(&format!("{HEADER}map M {{key:String,value:String}}")).unwrap();
+    let text = format!("{HEADER}map M {{key:Integer,value:String}}");
+    let invalid = parse_document(&text).unwrap();
+    let mut files = vec![("valid", &valid); count];
+    files.push(("invalid", &invalid));
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (key, conflicts) = report.diagnostics.split_first().unwrap();
+    assert_eq!(key.kind, Kind::InvalidMapKey("smithy.api#Integer".into()));
+    assert_eq!(key.primary.source, "invalid");
+    assert_eq!(&text[key.primary.span.clone()], "Integer");
+    assert_eq!(conflicts.len(), if reverse { count } else { 1 });
+    assert!(
+        conflicts
+            .iter()
+            .all(|d| d.kind == Kind::IncompatibleShape("example#M".into()))
+    );
+}
+
 #[test_case(false, false; "identifier first")]
 #[test_case(true, false; "identifier last")]
 #[test_case(false, true; "nested list first")]

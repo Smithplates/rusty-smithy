@@ -167,8 +167,8 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
         let mut aggregate = aggregate;
-        // Only the indexed named definition is checked. Keep inline descendants
-        // of duplicates for diagnostics.
+        // Reconciliation checks repeats after composition. Keep their inline
+        // descendants in the ordinary aggregate traversal.
         if !first && is_indexed_declaration(self.declarations.get(&id), file.file_index, shape) {
             self.repeats.push(Candidate {
                 rejections,
