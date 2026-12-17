@@ -565,7 +565,14 @@ fn check_mixin_markers(
 ) -> mixins::Exclusions {
     let Ok(mut exclusions) = mixins::mixin_exclusions(
         traits,
-        &sources.defaults.unresolved,
+        |target, id| {
+            (id == defaults::ID && sources.defaults.unresolved.contains(target))
+                || (schema::CONSTRAINTS.contains(&id)
+                    && sources
+                        .incomplete_traits
+                        .get(target)
+                        .is_some_and(|traits| traits.contains_key(id)))
+        },
         |id| operation::is_operation(id, declarations),
         |id, kind| {
             let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
@@ -581,7 +588,9 @@ fn check_mixin_markers(
         },
     );
     for target in locations.into_keys() {
-        let _ = exclusions.entry(target).or_insert(None);
+        let _ = exclusions
+            .entry(target)
+            .or_insert(mixins::MixinMarker::Unresolved);
     }
     exclusions
 }
@@ -600,6 +609,20 @@ struct ValidationSources {
 }
 
 impl ValidationSources {
+    fn dispute_trait(&mut self, id: &str, target: String) {
+        if schema::CONSTRAINTS.contains(&id) {
+            // Retain the definition for diagnostics but mask its value in schema checks.
+            let _ = self
+                .incomplete_traits
+                .entry(target)
+                .or_default()
+                .entry(id.into())
+                .or_insert(None);
+        } else {
+            self.dispute_index_trait(id, target);
+        }
+    }
+
     fn record_failure(&mut self, id: &str, target: String) {
         let failed = match id {
             defaults::ID => &mut self.defaults.unresolved,
