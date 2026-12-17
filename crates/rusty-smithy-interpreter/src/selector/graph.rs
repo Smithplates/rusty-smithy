@@ -321,18 +321,14 @@ impl<'a> Graph<'a> {
                         );
                     }
                 }
-            } else if let ResolvedShape::Map(members) = shape {
-                for member in members {
-                    if shape.is_map_key(&member.name)
+            } else if has_member_targets(shape.keyword()) {
+                for member in shape.members() {
+                    if let Some(&dest) = self.ids.get(&member.target)
                         && model
                             .eligible_member_target_kind(id, shape, member)
                             .is_none()
                     {
-                        mark_uncertain(
-                            self.ids[&format!("{id}${}", member.name)],
-                            "",
-                            self.ids.get(&member.target).copied(),
-                        );
+                        mark_uncertain(self.ids[&format!("{id}${}", member.name)], "", Some(dest));
                     }
                 }
             }

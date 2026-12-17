@@ -188,6 +188,10 @@ impl<'a> Parser<'a> {
         }
         self.take(")").then_some(())?;
         match name {
+            "test" if arguments.len() > 1 && arguments.iter().all(|arg| arg.stream_len == 0) => {
+                let selector = Self::selector(vec![Step::Union(arguments)], self.0.len());
+                Some(Step::Test(vec![Predicate::new(selector)]))
+            }
             "test" => Some(Step::Test(
                 arguments.into_iter().map(Predicate::new).collect(),
             )),

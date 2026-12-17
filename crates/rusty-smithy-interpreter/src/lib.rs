@@ -1012,7 +1012,7 @@ fn assemble_pass<'d, E>(
         roots,
         &mut model,
         &declarations,
-        (&mut expansion, &rejected),
+        (&expansion, &rejected),
         &mut record,
     )?;
     drop(mixins::inherit_shape_traits(
@@ -1062,33 +1062,32 @@ fn assemble_pass<'d, E>(
         (&expansion, &rejected),
         &mut record,
     )?;
-    let retry = service.filter(|owner| {
-        !blocked && errors == 1
-            // Replacing a mixin binding would also change its expanded consumers.
-            && !parents.values().flatten().any(|parent| parent.id == owner)
+    // Replacing a mixin binding would also change its expanded consumers.
+    let repair = service.as_deref().filter(|&owner| {
+        !blocked && errors == 1 && !parents.values().flatten().any(|parent| parent.id == owner)
     });
-    finish_assembly(
+    check_selectors_and_metadata(
         &mut model,
         files,
         &declarations,
         &sources,
         &invalid,
-        retry.as_deref(),
+        repair,
         output,
     )?;
     Ok(model)
 }
 
-fn finish_assembly<E>(
+fn check_selectors_and_metadata<E>(
     model: &mut Model,
     files: &[(&str, &Document)],
     declarations: &Declarations<'_>,
     sources: &ValidationSources,
     invalid: &selector::Rejected,
-    retry: Option<&str>,
+    repair: Option<&str>,
     output: &mut Emit<'_, E>,
 ) -> Result<(), E> {
-    if let Some(owner) = retry {
+    if let Some(owner) = repair {
         // Metadata errors also block repair. Keep their diagnostics last.
         let mut metadata = Vec::new();
         model.metadata = metadata::assemble_metadata(files, declarations, &mut |d| {
@@ -1130,7 +1129,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         roots: PreparedRoots,
         model: &mut Model,
         declarations: &Declarations<'d>,
-        (expansion, rejected): (&mut mixins::Expansion<'a>, &HashSet<String>),
+        (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
         emit: &mut Emit<'_, E>,
     ) -> Result<(mixins::Exclusions, ValidationSources), E> {
         let PreparedRoots {

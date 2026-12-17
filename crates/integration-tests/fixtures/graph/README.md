@@ -50,12 +50,13 @@ A declared unresolved operation satisfies
 `service:test(-[operation]-> operation)` and defeats its negation even
 when other errors block concrete repair. The placeholder cannot supply
 an operation's input or output. A target that needs the declared service
-operation must still match without invalid entity, operation, or map-key
+operation must still match without invalid entity, operation, or aggregate member
 relationships. For a selector from `Api` through `Read` to a marked integer
 map key, pinned Java reports `TraitTarget` after the map key is changed to
 `String` and the missing operation is defined.
-An illegal `Unit` map key and relationships declared on a resource mixin
-also cannot supply this evidence.
+Illegal `Unit` targets on structure, list, or map members and relationships
+declared on a resource mixin also cannot supply this evidence. A union's
+`Unit` target remains valid, and enum members have no target edge.
 Targets that match without declared service operations keep their original
 result, even for another application of the same selector.
 Probing excluded edges under negation does not change the choices for an
