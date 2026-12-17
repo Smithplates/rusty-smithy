@@ -570,7 +570,7 @@ impl<'a> Context<'a> {
         &'b self,
         name: &str,
         scope: Scope<'b>,
-    ) -> impl Iterator<Item = Option<&'b Vertex<'a>>> {
+    ) -> impl Iterator<Item = (&'b Vertex<'a>, bool)> {
         self.bindings
             .captures
             .get(name)
@@ -587,15 +587,12 @@ impl<'a> Context<'a> {
                     if let Some(values) = &capture.possible
                         && !definite.contains(&i)
                     {
-                        let Some(hit) = values[&i].satisfied(|identity| scope.choice(identity))
-                        else {
-                            return Some(None);
+                        return match values[&i].satisfied(|identity| scope.choice(identity)) {
+                            Some(false) => None,
+                            matched => Some((node, matched == Some(true))),
                         };
-                        if !hit {
-                            return None;
-                        }
                     }
-                    Some(Some(node))
+                    Some((node, true))
                 })
             })
     }
