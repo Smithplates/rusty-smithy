@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use crate::{
     Declaration, Declarations, DiagnosticKind, Emit, Model, ResolvedShape, ValidationSources,
     aggregate::NamedOrigin,
-    enums::{ENUM_VALUE, LocalWires, Wire, Wires, wire_key},
+    enums::{ENUM_VALUE, Wire, Wires, wire_key},
     reconcile::{Candidate, MixinRejections, Rejections},
     traits::Relationships,
 };
@@ -273,25 +273,24 @@ impl<'d> LocalMixins<'d> {
     pub(crate) fn check_enum_occurrences<E>(
         &self,
         declarations: &Declarations<'_>,
-        wires: &mut LocalWires,
+        merged_model: &Model,
+        merged_sources: &mut ValidationSources,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let contested: HashSet<_> = self
-            .enum_order
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<HashSet<_>>()
+        let roots: HashSet<_> = self.enum_order.iter().map(|(id, _)| id.as_str()).collect();
+        let (contested, compatible): (HashSet<_>, HashSet<_>) = roots
             .into_iter()
-            .filter(|&id| self.is_contested_enum(id, &declarations[id]))
-            .collect();
+            .partition(|&id| self.is_contested_enum(id, &declarations[id]));
         if contested.is_empty() {
             return Ok(());
         }
+        let merged = self.merged_enum_wires(compatible, merged_model, merged_sources);
+        let wires = &mut merged_sources.defaults.enum_wires;
         let mut effective = HashMap::<&Occurrence, Wires>::new();
         for occurrence @ (id, file) in &self.enum_order {
             let provider = &self.providers[id][file];
             let scope = provider.enum_inheritance.as_ref().expect("scheduled enum");
-            // Reuse member-trait inheritance with only this occurrence's wire applications.
+            // Resolve inheritance against the selected parent occurrences.
             let mut model = Model::default();
             let mut sources = ValidationSources::default();
             for parent in &scope.parents {
@@ -312,9 +311,14 @@ impl<'d> LocalMixins<'d> {
             let ResolvedShape::Enum(kind, members) = &provider.definition else {
                 unreachable!("scheduled enum");
             };
+            let applications = merged.get(id.as_str());
             for member in members {
                 let id = format!("{id}${}", member.name);
-                if let Some(wire) = wires.application(*file, &id) {
+                let application = match applications {
+                    Some(wires) => wires.get(&id),
+                    None => wires.application(*file, &id),
+                };
+                if let Some(wire) = application {
                     let wire = match wire {
                         Wire::Known(value, _) if wire_key(*kind, &id, Some(value)).is_ok() => wire,
                         _ => &Wire::Unavailable,
@@ -354,6 +358,28 @@ impl<'d> LocalMixins<'d> {
             }
         }
         Ok(())
+    }
+
+    fn merged_enum_wires<'a>(
+        &self,
+        compatible: HashSet<&'a str>,
+        model: &Model,
+        sources: &ValidationSources,
+    ) -> HashMap<&'a str, Wires> {
+        compatible
+            .into_iter()
+            .filter(|id| {
+                self.providers[*id].values().all(|provider| {
+                    provider
+                        .enum_inheritance
+                        .as_ref()
+                        .is_some_and(|p| p.complete)
+                })
+            })
+            // Member inheritance has not run on the merged model yet. Share
+            // only these direct applications and inherit inside each occurrence.
+            .map(|id| (id, effective_wires(id, &model.shapes[id], model, sources)))
+            .collect()
     }
 
     fn is_contested_enum(&self, id: &str, declaration: &Declaration<'_>) -> bool {
