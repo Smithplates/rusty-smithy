@@ -160,7 +160,7 @@ impl<'a> Part<'a> {
             (Self::PartialId(_), Length) => out.push(Self::UnknownLength(0)),
             (Self::PartialId(Some(_)), Name("member"))
             | (Self::PartialId(None), Name("namespace" | "name")) => {
-                out.push(Self::UnknownText(0));
+                out.push(Self::UnknownText(1));
             }
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
                 Self::Id(owner).descend(key, out, possible);
@@ -630,9 +630,7 @@ impl Attribute<'_> {
         for part in parts {
             let matched = match part {
                 Part::UnknownLength(minimum) => self.length_bound_match(*minimum),
-                Part::UnknownText(minimum) if self.reads_traits() => {
-                    self.unknown_text_match(*minimum)
-                }
+                Part::UnknownText(minimum) => self.unknown_text_match(*minimum),
                 _ => Some(self.matches_value(part)),
             };
             match matched {
@@ -648,10 +646,9 @@ impl Attribute<'_> {
         let can_equal = |text: &str| text.encode_utf16().count() >= minimum;
         match self.operator {
             "=" => (!self.values.iter().any(|value| can_equal(value))).then_some(false),
-            "!=" => self
-                .values
-                .first()
-                .and_then(|first| (!can_equal(first) || self.compare(first)).then_some(true)),
+            "!=" => (self.values.iter().any(|text| !can_equal(text))
+                || self.values.first().is_some_and(|first| self.compare(first)))
+            .then_some(true),
             "^=" | "$=" | "*=" => self.compare("").then_some(true),
             _ => None,
         }
@@ -668,12 +665,8 @@ impl Attribute<'_> {
             Part::Id(s) | Part::Text(s) => self.compare(s),
             Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
             Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-            Part::Node(Value::Null)
-            | Part::Provisional(_)
-            | Part::EnumList(_)
-            | Part::EnumEntry(_)
-            | Part::EnumTags { .. } => false,
-            Part::PartialId(_) | Part::UnknownText(_) => {
+            Part::Node(Value::Null) | Part::Provisional(_) => false,
+            Part::PartialId(_) => {
                 self.operator == "!="
                     && self.values.first().is_some_and(|first| self.compare(first))
             }

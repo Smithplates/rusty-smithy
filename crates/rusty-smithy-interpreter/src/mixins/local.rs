@@ -14,8 +14,7 @@ use crate::{
 };
 
 use super::{
-    Exclusions, Inheritance, MemberSites, MixinMarker, Parent, Parents, elision_spans,
-    is_directly_private,
+    Exclusions, Inheritance, MemberSites, Parent, Parents, elision_spans, is_directly_private,
 };
 
 pub(in crate::mixins) struct Provider<'d> {
@@ -55,6 +54,8 @@ pub(crate) struct LocalMixins<'d> {
     enum_groups: HashMap<String, HashMap<usize, usize>>,
     enum_representatives: Vec<Occurrence>,
     enum_member_groups: HashMap<String, HashMap<String, Vec<usize>>>,
+    // Empty targets are unresolved; None marks differing resolved targets.
+    member_targets: HashMap<String, HashMap<String, Option<String>>>,
 }
 
 impl<'d> LocalMixins<'d> {
@@ -81,6 +82,18 @@ impl<'d> LocalMixins<'d> {
             .map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn contested_member_targets(&self) -> HashSet<String> {
+        self.member_targets
+            .iter()
+            .flat_map(|(root, members)| {
+                members
+                    .iter()
+                    .filter(|(_, target)| target.is_none())
+                    .map(move |(name, _)| format!("{root}${name}"))
+            })
+            .collect()
+    }
+
     pub(crate) fn enum_kind(&self, group: usize) -> EnumKind {
         let (id, file) = &self.enum_representatives[group];
         let ResolvedShape::Enum(kind, _) = self.providers[id][file].definition else {
@@ -98,7 +111,7 @@ impl<'d> LocalMixins<'d> {
         rejected: &HashMap<String, Rejections>,
     ) -> Self {
         let mut result = Self::default();
-        let mut pending = pending_occurrences(model, parents, declarations, candidates, exclusions);
+        let mut pending = pending_occurrences(parents, declarations, candidates);
         if pending.is_empty() {
             return result;
         }
@@ -116,7 +129,7 @@ impl<'d> LocalMixins<'d> {
             })
         };
         let node_id = |id: &str, file| format!("{file}:{id}");
-        // Schedule repeated mixins, enums and their ancestors by source occurrence.
+        // Schedule repeated declarations, their consumers and ancestors by source occurrence.
         let mut raw = BTreeMap::new();
         let mut nodes = HashMap::new();
         while let Some((id, file)) = pending.pop() {
@@ -187,6 +200,7 @@ impl<'d> LocalMixins<'d> {
             if provider.enum_inheritance.is_some() {
                 result.enum_order.push((id.into(), file));
             }
+            result.index_members(id, &provider);
             drop(
                 result
                     .providers
@@ -197,6 +211,26 @@ impl<'d> LocalMixins<'d> {
         }
         result.index_enum_groups();
         result
+    }
+
+    fn index_members(&mut self, id: &str, provider: &Provider<'_>) {
+        let targets = self.member_targets.entry(id.into()).or_default();
+        for member in provider.definition.members() {
+            let _ = targets
+                .entry(member.name.clone())
+                .and_modify(|target| {
+                    if !member.target.is_empty() {
+                        match target {
+                            Some(previous) if previous.is_empty() => {
+                                previous.clone_from(&member.target);
+                            }
+                            Some(previous) if *previous != member.target => *target = None,
+                            _ => {}
+                        }
+                    }
+                })
+                .or_insert_with(|| Some(member.target.clone()));
+        }
     }
 
     fn index_enum_groups(&mut self) {
@@ -505,31 +539,18 @@ impl<'d> LocalMixins<'d> {
 }
 
 fn pending_occurrences<'a>(
-    model: &Model,
     parents: &'a Parents<'_>,
     declarations: &Declarations<'_>,
     candidates: &'a [Candidate<'_>],
-    exclusions: &Exclusions,
 ) -> Vec<(&'a str, usize)> {
-    let alternates = candidates
+    let alternates = candidates.iter().map(|c| (c.id.as_str(), c.file_index));
+    let canonical = candidates
         .iter()
-        .filter(|c| {
-            matches!(exclusions.get(&c.id), Some(MixinMarker::Valid(_)))
-                || matches!(c.definition, ResolvedShape::Enum(..))
-        })
-        .map(|c| (c.id.as_str(), c.file_index));
-    let first_enums = candidates
-        .iter()
-        .filter(|c| matches!(model.shapes[&c.id], ResolvedShape::Enum(..)))
         .map(|c| (c.id.as_str(), declarations[&c.id].file_index));
-    let mut pending: Vec<_> = alternates.chain(first_enums).collect();
+    let mut pending: Vec<_> = alternates.chain(canonical).collect();
     if !pending.is_empty() {
-        // A unique enum can still select a noncanonical occurrence through a
-        // mixin. Include enum consumers so that their wires can follow it.
-        pending.extend(parents.keys().filter_map(|&id| {
-            matches!(model.shapes[id], ResolvedShape::Enum(..))
-                .then_some((id, declarations[id].file_index))
-        }));
+        // A unique consumer can still select a noncanonical mixin occurrence.
+        pending.extend(parents.keys().map(|&id| (id, declarations[id].file_index)));
     }
     pending
 }

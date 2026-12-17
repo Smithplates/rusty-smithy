@@ -143,6 +143,12 @@ For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 `trait|enum|(values)` and its `name` and `value` fields. Both fields have
 positive length, and the entry has at least two keys. Neither entry has
 documentation. Java rejects an empty wire value with `EnumShape`.
+The resolved map key also matches `[trait|enum|(values)|value != '']` and
+`[trait|enum|(values)|name|x ?= false]`. Rust preserves both facts when
+recovering a missing key; optional `documentation`, `deprecated` and `tags`
+remain uncertain.
+The synthetic list and entry compare as empty text, like resolved arrays
+and objects. Their `name` and `value` fields still compare as nonempty text.
 
 For `enum E with [Base] { Y }`, Java `4a9450b` accepts either enum alias
 on a resolved `@mixin enum Base { X }`. Negating that parent match or
@@ -152,6 +158,8 @@ has both the `@mixin` and synthetic enum keys. On `E`, Rust retains `Y`
 and any settled wire value, but the parent may supply more members. A
 complete enum has an exact array length. On legacy `@enum` strings the
 aliases still look up the ordinary trait.
+The missing mixin's enum containers still compare as empty text.
+Its documentation has no child properties, but its tags may have values.
 
 Java `4a9450b` follows the member edge of a resolved enum mixin in both
 directions and rejects empty `enum` and `intEnum` shapes. Rust uses an
@@ -280,6 +288,18 @@ Repeating the client exclusion accepts server. Negating the two opposite
 exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
 missing error; Rust also rejects exclusions that leave no legal value on
 the same endpoint.
+For `operation:not(:not(-[error]-> [trait|error=client])
+:test(-[error]-> [trait|error=client]))`, all four assignments of two resolved
+errors match in Java `4a9450b`. Rust also matches when both errors are missing:
+the prefix requires both errors to be server errors, so the client suffix
+cannot match. Java rejects `operation:topdown(:not(-[error]-> [trait|error=client]),
+-[error]-> [trait|error=server])` on a resolved client or server error.
+Rust rejects it even for a missing error because neither value survives
+both the inclusion and exclusion. Java reports only the unresolved
+reference on that model.
+The exclusion also rejects either value inherited through an operation
+mixin. A separate server arm complements the top-down guard and admits
+both values. Rust retains this match when the inherited error is missing.
 Wrapping the client exclusion in `:test` or `:in`, even nested across an
 `:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
 An alternative `operation` arm admits client; `service` does not. Traversing
