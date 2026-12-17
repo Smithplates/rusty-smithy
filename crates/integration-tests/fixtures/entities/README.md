@@ -16,7 +16,7 @@ The contextual rename disambiguates them. `Unavailable` is both a shared
 error and an explicit operation error. `Search` is collection-bound.
 
 Offline tests compare compact JSON byte for byte and reload Java and Rust
-IDL. Only the fixture reader changes Java's emitted 2.1 header to 2.0.
+IDL with their original headers.
 `../assembly/check.sh` also sends Rust IDL through Java.
 
 Additional Java probes used `$version: "2.0"` and `namespace example.weather`

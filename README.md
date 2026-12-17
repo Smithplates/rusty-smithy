@@ -11,9 +11,11 @@ and [implementation backlog](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/i
 Develop on [Forgejo](https://git.jacoby6000.com/JayKobe6k/rusty-smithy).
 GitHub mirrors Git branches and tags. Open issues and pull requests on Forgejo.
 
-Headers accept `"2"`, `"2.0"` or no directive, selecting the supported 2.0
-subset. A version text block must decode to exactly `2` or `2.0`, without
-a trailing newline. Controls precede metadata and namespace. Keys are unique
+`$version: "2.1"` and `"2"` select Smithy 2.1. Explicit `"2.0"` and an
+omitted directive select 2.0. `Document::effective_version` applies per file;
+`StatementKind::Version` retains the decoded declaration and its byte span.
+Version text blocks must decode to an accepted value without a trailing
+newline. Controls precede metadata and namespace. Keys are unique
 after decoding. `Document::operation_input_suffix()` and `operation_output_suffix()`
 read `$operationInputSuffix` and `$operationOutputSuffix` per file, defaulting
 to `Input` and `Output`. Unknown controls remain in the syntax tree only.
@@ -36,8 +38,7 @@ from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
 See the [Java comparison](crates/integration-tests/fixtures/enums).
 `with` clauses preserve mixin order. Assembly expands inherited members,
-traits and service relationships before validation. In 2.0, inline collections
-and member-qualified
+traits and service relationships before validation. Member-qualified
 aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
@@ -47,15 +48,17 @@ Load the [protocol model](crates/integration-tests/fixtures/protocol-index)
 as a separate document for `smithy.protocols#idx` and `#indexed`.
 Indexes belong on consuming members, including `$name`, never on mixins.
 Assembly checks effective indexes for gaps, duplicates and the 1–65535 range.
-Index shorthand remains behind the 2.1 gate.
+Smithy 2.1 accepts index shorthand such as `1. name: String`.
 
-The [inline collection preview](crates/integration-tests/fixtures/inline)
-exercises `[T]` and `{K: V}` through three levels behind the 2.1 gate.
-Public parsing remains gated until [#6](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/6).
-Assembly of inline targets supplied through the public AST adds
+Smithy 2.1 also supports [tagged literals](crates/integration-tests/fixtures/tagged)
+(`#re`, `#b`, `#hex`, `#timestamp`) and [inline collections](crates/integration-tests/fixtures/inline)
+(`[T]` and `{K: V}`) nested up to three levels. Assembly adds
 `smithy.api#synthetic` lists and maps to `Model::shapes`. Avoid `_Synthetic`
 names: assembly reserves generated IDs in the declaring namespace. The suffix
 is private. Use a named collection for shape-level traits.
+
+JSON AST input accepts `"2"`, `"2.0"` and `"2.1"`. Both writers emit
+explicit 2.0 definitions. See the [mixed-version checks](crates/integration-tests/fixtures/compatibility).
 
 ```smithy
 $version: "2.0"

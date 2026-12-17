@@ -29,8 +29,8 @@ preserves I/O changes made on the resolved consumer through mixin replay and
 both writers.
 
 The offline tests compare compact JSON byte for byte and reload both writers'
-IDL. Java emits 2.1 headers and can inline default-named I/O. The fixture
-loader changes only the header to 2.0. Rust emits explicit named references.
+IDL without rewriting headers. Java emits 2.1 headers and can inline
+default-named I/O. Rust emits explicit named references.
 
 Additional probes used `$version: "2.0"` and `namespace example.weather` on
 separate lines, then the indicated body:

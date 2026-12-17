@@ -111,10 +111,10 @@ model on `Danger` or `Error`. Only warning-only and clean reports carry a model.
 
 ## Compatibility and verification
 
-Accept absent version for supported syntax. Initially interpret `"2"` as the
-highest supported minor, 2.0. Diagnose unsupported versions explicitly.
-The live reference also describes 2.1: defer inline collections, member
-indexes and tagged literals. See the [delivery plan](PLAN.md).
+Select 2.0 for an absent directive or `"2.0"`. Select 2.1 for `"2.1"` or
+`"2"`, enabling inline collections, member indexes and tagged literals.
+Keep the decoded declaration separate from the effective file version.
+Diagnose unsupported versions explicitly. See the [delivery plan](PLAN.md).
 
 For 2.0 metadata, resolve IDs before comparing values. Check missing
 members as well as roots; Java can check only the root.
@@ -134,9 +134,9 @@ Keep an unsigned exponent with the ID when it would strand `.`, `#`,
 still denotes an incomplete exponent.
 
 Compare small fixtures against Java at `smithy-lang/smithy` commit
-`4a9450b5a32d46e16cec876c0c1c0ec0948d593a`. Use explicit `"2.0"` for parity:
+`4a9450b5a32d46e16cec876c0c1c0ec0948d593a`. Check
 Java's [version selection](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/Version.java#L63-L89)
-already knows 2.1.
+with the [four-header matrix](crates/integration-tests/fixtures/compatibility).
 
 For text blocks, follow the [IDL indentation rules](https://smithy.io/2.0/spec/idl.html#incidental-white-space-removal):
 interior lines containing only spaces and tabs do not set the common indent,

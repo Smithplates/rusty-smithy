@@ -8,9 +8,8 @@ quoted=["^\\d+\\\"$","iVBORw0KGgo=","iVBORw0KGgo=",1704067200.123]
 blocks=["^\\d+$","w6nwn5iACg==","gcH7",-0.001]
 ```
 
-The private parser tests compare each tag with an ordinary node. Public Rust
-rejects `"2.1"` at the header pending the compatibility gate. Bare `"2"` still
-selects 2.0. For each `metadata x=#…` case in `tests/integration/nodes.rs`
+Rust compares both versions with the ordinary metadata values above.
+For each `metadata x=#…` case in `tests/integration/nodes.rs`
 under explicit `"2.0"`, both loaders reject `#` at 2:12.
 
 Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-string-literals):

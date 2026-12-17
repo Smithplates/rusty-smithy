@@ -4,10 +4,9 @@ This indexes the [IDL grammar](https://smithy.io/2.0/spec/idl.html#smithy-idl-ab
 by production. Each row groups related rules and cites the checks they share.
 Links point to test sources. Run `cargo test --locked --workspace FILTER`
 with a test name from the source. For Java comparisons, use the
-[assembly runner](../assembly/check.sh) for assembly, lexical, trait and
-mixed-version fixtures, and the [named-aggregate runner][java-aggregates]
-for named aggregates. The three **preview** rows do not establish public
-Rust 2.1 acceptance.
+[assembly runner](../assembly/check.sh) and [named-aggregate checks][java-aggregates].
+The three **2.1** rows require version
+`2.1` or bare `2`.
 
 | Productions | Positive example and projection | Near miss and diagnostic |
 | --- | --- | --- |
@@ -20,7 +19,7 @@ Rust 2.1 acceptance.
 | `Number`, `DecimalPoint`, `DigitOneToNine`, `E`, `Exp`, `Frac`, `Int`, `Minus`, `Plus`, `Zero` | [Numeric spelling and adjacent IDs][nodes], [signed exponents and `0`/`-0` token spans][lexer] | [Leading zero, incomplete exponent][node-parser], [trailing dot][lexical] |
 | `QuotedText`, `QuotedChar`, `EscapedChar`, `UnicodeEscape`, `Hex`, `Escape` | [Quoted token ranges][lexer], [escapes and surrogate decoding][literal] | [Non-hex Unicode and invalid key escape spans and messages][lexical] |
 | `TextBlock`, `TextBlockContent`, `ThreeDquotes` | [CRLF normalization, indentation and raw range][lexical] | [Parser spans and messages for missing opening newline, two closing quotes and invalid escape][rust-block-errors]; [pinned Java opener and closer diagnostics][java-block-errors] |
-| **Preview:** `TaggedStringLiteral`, `RawQuotedText`, `RawQuotedChar`, `RawTextBlock`, `RawTextBlockContent` | [Tagged quoted strings and raw blocks vs ordinary values][tagged] | [Parser spans and messages for missing opening newline, two closing quotes, malformed raw quoted strings and invalid tag payloads][rust-raw-block-errors]; [pinned Java 2.1 opener and closer diagnostics][java-block-errors]; [2.0 rejection at `#`][nodes] |
+| **2.1:** `TaggedStringLiteral`, `RawQuotedText`, `RawQuotedChar`, `RawTextBlock`, `RawTextBlockContent` | [Tagged quoted strings and raw blocks vs ordinary values][tagged] | [Parser spans and messages for missing opening newline, two closing quotes, malformed raw quoted strings and invalid tag payloads][rust-raw-block-errors]; [pinned Java 2.1 opener and closer diagnostics][java-block-errors]; [2.0 rejection at `#`][nodes] |
 | `NamespaceStatement`, `UseSection`, `UseStatement` | [Namespace and ordered import ranges][headers] | [Empty component, unqualified or member import][parser] |
 | `ShapeStatements`, `ShapeOrApplyStatement`, `ShapeStatement`, `Shape` | [Declaration, singular apply and block apply order][traits] | [Annotated apply or late import][traits] |
 | `SimpleShape`, `SimpleTypeName` | [Each keyword through JSON reload][shapes] | [Uppercase keyword spans and `expected supported shape type` in `parses_simple_shape_keywords`][shapes] |
@@ -29,8 +28,8 @@ Rust 2.1 acceptance.
 | `ValueAssignment` | [Assignment vs omitted default][defaults] | [Missing value or invalid placement][defaults] |
 | `AggregateShape`, `AggregateTypeName`, `ShapeMembers`, `ShapeMember`, `ExplicitShapeMember` | 2.0 `ShapeId` targets: [structure spans][shapes], [union reload][aggregates], [Rust-only value-first map order through IDL and JSON][aggregates] | [Malformed aggregate members][aggregates], [duplicate at end of wide structure][shapes] |
 | `ForResource`, `ElidedShapeMember` | [Named and inline bindings with `$id` ranges][bindings] | [Detached `$`, member-qualified resource or redundant target][bindings] |
-| **Preview:** `MemberIndex` | [Digits, traits and elision ranges][parser] | [Zero, exponent, missing space and misplaced trait][parser], [public version gate][indexes] |
-| **Preview:** `MemberTarget`, `InlineListTarget`, `InlineMapTarget` | [Nested target spans][parser], [shared resolved edges from fixture ASTs][inline] | [Fourth level and invalid map syntax][parser], [public list and map gates][inline] |
+| **2.1:** `MemberIndex` | [Digits, traits and elision ranges][parser], [resolved indexes][indexes] | [Zero, exponent, missing space and misplaced trait][parser] |
+| **2.1:** `MemberTarget`, `InlineListTarget`, `InlineMapTarget` | [Nested target spans][parser], [shared resolved edges][inline] | [Fourth level and invalid map syntax][parser] |
 | `EntityShape`, `EntityTypeName` | [Resource key decoding, AST order and spans][entities]; [resolved service fields and model round trips][entities] | [Invalid entity properties and relationships][entities] |
 | `OperationShape`, `OperationBody`, `OperationProperty`, `OperationInput`, `OperationOutput`, `OperationErrors`, `InlineAggregateShape` | [Named output, inline input and ordered error references][operations] | [Split `:=`, duplicate property and member-qualified error][operations] |
 | `TraitStatements`, `Trait`, `TraitBody`, `TraitStructure`, `TraitNode` | [Documentation, omitted arguments, shorthand and full nodes][traits] | [Mixed arguments and missing close][traits] |
@@ -39,7 +38,7 @@ Rust 2.1 acceptance.
 ## Limits and differences
 
 - [File versions and synthetic IDs](README.md): compare generated targets
-  by resolved edges, not Java suffixes. Public Rust still rejects `2.1`.
+  by resolved edges, not Java suffixes. Omitted headers select 2.0.
 - [Named-aggregate parity][java-aggregates]: Java normalizes maps to `key`
   first, so the shared fixture declares `key` first.
 - `EnumShapeMembers` uses `1*` in the ABNF. Rust 2.0 accepts empty local enum

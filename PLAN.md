@@ -26,8 +26,8 @@ is the shared model interchange format.
    them. Keep model construction separate from the IDL syntax tree.
 3. **Exchange IDL.** Emit deterministic namespace files with absolute targets
    and separate metadata. Configure Java for alphabetical shape order. Pinned
-   Java emits a 2.1 header even for 2.0 inputs. Keep any fixture-only header
-   adaptation explicit and isolated; do not silently enable 2.1 in Rust.
+   Java emits a 2.1 header even for 2.0 inputs. Assert each writer's header
+   and reload the emitted files unchanged.
 4. **Exercise the matrix.** For both file orders and each format, run
    Rust → Java → Rust → Java and Java → Rust → Java → Rust. Each hop must
    consume the last output, compare against the baseline, then serialize.
@@ -46,9 +46,9 @@ is the shared model interchange format.
 `parse_document` handles optional version, namespace, imports, 13 simple
 types and explicit structure members. `assemble` indexes declarations and
 resolves root targets through file imports, namespace and a limited prelude.
-The existing two-file Java fixture verifies only that subset. Explicit
-`"2.1"` is rejected. `"2"` selects 2.0. Do not advertise 2.1 by changing
-the version check alone.
+The original two-file Java fixture verified only that subset. At baseline,
+`"2.1"` was rejected and `"2"` selected 2.0. See the current
+[version probes](crates/integration-tests/fixtures/compatibility).
 
 ## First increment: nodes and metadata (#5)
 

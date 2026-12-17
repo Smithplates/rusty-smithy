@@ -32,8 +32,7 @@ Deliberate differences:
   `DANGER SyntacticShapeIdTarget` at 2:24. Rust uses the source spelling
   `Missing` as the suffix and assembles successfully.
 - Java rejects `metadata a = #hex "01"` under `"2.0"` but produces `"AQ=="`
-  under `"2"` and `"2.1"`. Rust selects 2.0 for `"2"` and omitted versions,
-  rejects tagged literals in both, and rejects explicit `"2.1"` at the version.
+  under `"2"` and `"2.1"`. Rust agrees and selects 2.0 for omitted versions.
 - Under `"2.0"`, Java reports the member-index version gate for malformed
   prefixes such as `-1. name`, `0. name` and `1.name`. Rust reports
   `expected member name` and reserves the gate for the IDL

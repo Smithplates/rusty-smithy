@@ -14,8 +14,7 @@ bash check.sh --regenerate  # update expected/ before comparing
 cargo test --locked -p integration-tests --test aggregates
 ```
 
-The tests compare compact JSON byte for byte. For the known 2.0 fixture
-only, replace Java's emitted 2.1 IDL header with 2.0 before parsing.
+The tests compare compact JSON byte for byte and reload Java's 2.1 IDL.
 Rust preserves a `value`-first map through both writers; Java's map model
 orders `key` first. The shared fixture declares `key` first.
 

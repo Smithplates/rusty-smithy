@@ -68,8 +68,7 @@ to refresh all three outputs.
 - `elided.smithy` indexes a resource identifier shared with a mixin and
   a resource property on inline I/O. Java writes the input index as an
   `apply` on the consumer. Compare expanded models against explicit targets
-  and `@idx` applications. Until the 2.1 gate opens, Rust supplies shorthand
-  digits through the public AST and checks the syntax in parser preview tests.
+  and `@idx` applications. Rust parses the shorthand directly.
 - `elided-mixin.smithy` rejects an index on a mixin's own elided member.
   `elided-invalid.smithy` covers duplicate, missing and skipped indexes.
   Rust orders errors by shape ID, highlights missing indexes at `$name`

@@ -13,8 +13,8 @@ diff -ru composed third
 ```
 
 Both orders produced identical JSON and IDL. Offline tests compare the
-complete JSON and reload explicit Java IDL with its 2.1 header adapted to
-2.0. `for` is syntax only. `ItemId` resolves in the resource's namespace;
+complete JSON and reload explicit Java 2.1 IDL.
+`for` is syntax only. `ItemId` resolves in the resource's namespace;
 the consuming file imports only `Item`. The Java advisory about missing
 `@references` on `Key` is outside this comparison.
 

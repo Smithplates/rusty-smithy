@@ -12,31 +12,64 @@ so sorting by either member name or index changes the expected order.
 `1. $query` takes `Label` from the imported 2.0 resource `Query`; the
 resolved JSON stores the explicit target and index.
 
-Rust reads the JSON and emits JSON and explicit Smithy 2.0 declarations.
-Java reloads both and writes identical JSON and 2.1 IDL, then reloads its
-IDL. Compare resolved definitions and member order, not trait object key
-order. The Rust parser still rejects 2.1; this test never rewrites headers.
+Both implementations read the original inputs in both orders. Rust emits
+explicit Smithy 2.0 declarations. Java writes 2.1 inline syntax. Each hop
+reloads both formats without rewriting headers and compares the full model
+after matching the generated map and list by their incoming edges.
+
+Java preserves authored trait object key order (`min`, `max`), whereas
+Rust sorts those keys (`max`, `min`). When Java starts, first compare its
+output with `model.json`. Then require byte-identical repeated output from
+each writer over four alternating hops, separately for JSON and IDL.
 
 JSON retains generated IDs. Compare independently assembled inline targets
 by structure, not generated suffix. Java flattens dots to underscores in
 namespace tokens and rejects collisions. Rust escapes dots and underscores
 separately, so `a.b#Name` and `a_b#Name` remain distinct.
 
+`many_mixed_version_consumers_share_nested_collections` extends the pinned
+service with 1,024 bare-`2` structures in descending order. Both file orders
+must reuse the request map and its nested list. Rust reloads both formats
+and checks declaration order in the emitted IDL.
+
 ## File version selection
 
 `../assembly/check.sh` also runs the twelve named
 [version probes](../../tests/integration/versions.rs). Each uses CRLF after
 a Unicode comment. For each feature, compare the Rust byte range with the
-Java diagnostic location or check the Java JSON projection.
+Java diagnostic location or check both assembled models against the same projection.
 
 | Header | Pinned Java | Public Rust parser |
 | --- | --- | --- |
 | omitted | rejects each feature | selects 2.0; rejects each feature |
 | `2.0` | rejects each feature | rejects each feature |
-| `2.1` | accepts all three | rejects the version value |
-| `2` | accepts all three | selects 2.0; rejects each feature |
+| `2.1` | accepts all three | accepts all three |
+| `2` | accepts all three | selects 2.1; accepts all three |
 
 The probes check tagged bytes (`61` → `YQ==`), the synthetic list's
 resolved element target, and the effective `smithy.protocols#idx` value.
-Only the index probe loads the external protocol definitions. The last
-two rows track the outstanding [version gate](https://github.com/Jacoby6000/rusty-smithy/issues/39).
+Only the index probe loads the external protocol definitions.
+
+## Pinned Java loader fixtures
+
+From the Rust workspace, point `SMITHY_LOADER` at the
+[loader resources](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/test/resources/software/amazon/smithy/model/loader)
+in the pinned Java checkout:
+
+```sh
+export SMITHY_LOADER="$SMITHY_JAVA_ROOT/smithy-model/src/test/resources/software/amazon/smithy/model/loader"
+cargo test --locked -p integration-tests --test integration upstream_inline_collections -- --ignored
+```
+
+Seven cases compare the assembled IDL with the adjacent Java JSON and
+reload both Rust formats. The `-use` fixture omits `foo.example#Widget`;
+the test supplies the same string definition to both inputs.
+
+The broader loader corpus is not a 2.1 conformance suite. In particular:
+
+- The implicit 1.0 negatives for inline I/O, mixins and resource properties
+  pass under Rust's omitted-version policy (2.0). Explicit 1.0 and legacy
+  `set` declarations are outside the supported IDL versions.
+- `valid/2/member-indexes.smithy` and `valid/2.1/member-indexes.smithy`
+  declare a minimal `idx` trait. Rust also enforces protocol continuity
+  and range, rejecting the gap and oversized index respectively.

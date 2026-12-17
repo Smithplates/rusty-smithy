@@ -27,9 +27,8 @@ The emoji and private-use keys distinguish UTF-16 from UTF-8 ordering.
 Members are deliberately not alphabetical. The collision fixture checks Java can load both
 Rust files when the namespace is `metadata`.
 
-Pinned Java emits a 2.1 IDL header even for this 2.0 subset. Only the test
-reader substitutes 2.0 for that header; it never rewrites the body. JSON ASTs
-pass unchanged. Do not use this adaptation to infer general 2.1 support.
+Pinned Java emits a 2.1 IDL header even for this 2.0 subset. Tests check
+Java's 2.1 and Rust's 2.0 headers and reload both outputs unchanged.
 
 ## Shape IDs
 
