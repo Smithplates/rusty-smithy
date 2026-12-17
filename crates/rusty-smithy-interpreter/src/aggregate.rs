@@ -391,17 +391,20 @@ impl Model {
                 dependents.retain(|parent| is_blocked(parent));
                 !dependents.is_empty()
             });
-            add_cycles(&parents, &mut invalid);
-            invalid.retain(|id| pending_unions.contains(id));
+            add_cycles(&parents, &mut invalid, |id| pending_unions.contains(id));
         }
-        add_cycles(&edges, &mut invalid);
+        add_cycles(&edges, &mut invalid, |_| true);
         invalid
     }
 }
 
 // Iterative Kosaraju traversal. Only cyclic components are errors; a
 // required path leading into one does not make the prefix a cycle.
-fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet<&'a str>) {
+fn add_cycles<'a>(
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+    invalid: &mut BTreeSet<&'a str>,
+    should_report: impl Fn(&str) -> bool,
+) {
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut visited = HashSet::new();
     let mut finished = Vec::new();
@@ -451,7 +454,7 @@ fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet
             }
         }
         if component.len() > 1 || edges.get(root).is_some_and(|next| next.contains(&root)) {
-            invalid.extend(component.iter().copied());
+            invalid.extend(component.iter().copied().filter(|id| should_report(id)));
         }
     }
 }
