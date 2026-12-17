@@ -324,21 +324,30 @@ fn index_declarations<'a, E>(
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             let (kind, related) = match declarations.entry(id) {
-                Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                    let Some(previous) = root_case_collision(entry.key(), &mut folded_ids, true)
-                    else {
+                Entry::Vacant(entry) => {
+                    if let Some(builtin) = prelude::reserved_declaration(entry.key()) {
+                        let id = entry.into_key();
+                        let canonical = format!("smithy.api#{}", builtin.name);
+                        let kind = if id == canonical {
+                            DiagnosticKind::DuplicateShape(id)
+                        } else {
+                            DiagnosticKind::ShapeCaseCollision(id, canonical)
+                        };
+                        (kind, None)
+                    } else if let Some(previous) = root_case_collision(entry.key(), &mut folded_ids)
+                    {
+                        let id = entry.into_key();
+                        let (first, original) = declarations[&previous];
+                        let related = SourceRange::new(files[first].0, &original.name.span);
+                        let _ = declarations.insert(id.clone(), (file_index, shape));
+                        (
+                            DiagnosticKind::ShapeCaseCollision(id, previous),
+                            Some(related),
+                        )
+                    } else {
                         let _ = entry.insert((file_index, shape));
                         continue;
-                    };
-                    let id = entry.into_key();
-                    let related = declarations.get(&previous).map(|&(first, original)| {
-                        SourceRange::new(files[first].0, &original.name.span)
-                    });
-                    // Only a user collision has an earlier declaration; prelude aliases stay unbound.
-                    if related.is_some() {
-                        let _ = declarations.insert(id.clone(), (file_index, shape));
                     }
-                    (DiagnosticKind::ShapeCaseCollision(id, previous), related)
                 }
                 Entry::Occupied(entry) => {
                     let &(first, original) = entry.get();
@@ -347,7 +356,6 @@ fn index_declarations<'a, E>(
                         Some(SourceRange::new(files[first].0, &original.name.span)),
                     )
                 }
-                Entry::Vacant(entry) => (DiagnosticKind::DuplicateShape(entry.into_key()), None),
             };
             emit(Diagnostic {
                 kind,
