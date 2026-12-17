@@ -5,6 +5,11 @@ use crate::{
 
 pub(super) const ID: &str = "smithy.api#default";
 
+enum DefaultFinding<'a> {
+    Error(Kind),
+    Warning(schema::ConstraintError<'a>),
+}
+
 impl Model {
     /// Check default applications after resolving member targets and merging traits.
     ///
@@ -13,7 +18,10 @@ impl Model {
     pub fn validate_defaults(&self) -> Result<(), Kind> {
         let mut cache = schema::ValidationCache::default();
         for root in self.shapes.keys() {
-            self.visit_defaults(root, &mut cache, false, |_, _, kind| Err(kind))?;
+            self.visit_defaults(root, &mut cache, |_, _, finding| match finding {
+                DefaultFinding::Error(kind) => Err(kind),
+                DefaultFinding::Warning(_) => Ok(()),
+            })?;
         }
         Ok(())
     }
@@ -30,7 +38,16 @@ impl Model {
             let Origin::Named(shape) = origin else {
                 continue;
             };
-            self.visit_defaults(root, &mut cache, true, |index, id, kind| {
+            self.visit_defaults(root, &mut cache, |index, id, finding| {
+                let kind = match finding {
+                    DefaultFinding::Error(kind) => kind,
+                    DefaultFinding::Warning(schema::ConstraintError::InvalidBlobEncoding) => {
+                        Kind::InvalidBlobEncoding(id.to_owned())
+                    }
+                    DefaultFinding::Warning(error) => {
+                        Kind::ZeroDefaultOutOfRange(id.to_owned(), error.into_reason())
+                    }
+                };
                 let primary = location(id).unwrap_or_else(|| {
                     let span = index
                         .and_then(|i| origin.local_member(&self.shapes[root], i))
@@ -56,26 +73,25 @@ impl Model {
         &'a self,
         root: &str,
         cache: &mut schema::ValidationCache<'a>,
-        include_warnings: bool,
-        mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
+        mut report: impl FnMut(Option<usize>, &str, DefaultFinding<'a>) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         if let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value, cache, include_warnings)
+            && let Some(finding) = self.default_finding(root, root, value, cache)
         {
-            report(None, root, kind)?;
+            report(None, root, finding)?;
         }
         for (i, member) in shape.members().iter().enumerate() {
             let id = format!("{root}${}", member.name);
             let value = self.default_value(&id);
             let target = &member.target;
-            let error = if matches!(shape, ResolvedShape::Structure(_)) {
-                self.member_default_error(&id, target, value, cache, include_warnings)
+            let finding = if matches!(shape, ResolvedShape::Structure(_)) {
+                self.member_default_finding(&id, target, value, cache)
             } else {
-                value.map(|_| Kind::InvalidDefaultTarget(id.clone()))
+                value.map(|_| DefaultFinding::Error(Kind::InvalidDefaultTarget(id.clone())))
             };
-            if let Some(kind) = error {
-                report(Some(i), &id, kind)?;
+            if let Some(finding) = finding {
+                report(Some(i), &id, finding)?;
             }
         }
         Ok(())
@@ -85,32 +101,21 @@ impl Model {
         self.schema_traits(id).get(ID)
     }
 
-    fn member_default_error<'a>(
+    fn member_default_finding<'a>(
         &'a self,
         id: &str,
         target: &str,
-        value: Option<&Value>,
+        value: Option<&'a Value>,
         cache: &mut schema::ValidationCache<'a>,
-        include_warnings: bool,
-    ) -> Option<Kind> {
-        let finding = value
-            .and_then(|value| self.default_finding(id, target, value, cache, include_warnings));
-        if matches!(value, Some(Value::Null))
-            || matches!(
-                finding,
-                Some(
-                    Kind::InvalidDefaultTarget(_)
-                        | Kind::InvalidDefaultValue(_)
-                        | Kind::DefaultConstraint(..)
-                )
-            )
-        {
+    ) -> Option<DefaultFinding<'a>> {
+        let finding = value.and_then(|value| self.default_finding(id, target, value, cache));
+        if matches!(value, Some(Value::Null)) || matches!(finding, Some(DefaultFinding::Error(_))) {
             return finding;
         }
         if let Some(required) = self.default_value(target)
             && !value.is_some_and(|v| metadata::are_equal(v, required))
         {
-            return Some(Kind::DefaultMismatch(id.to_owned()));
+            return Some(DefaultFinding::Error(Kind::DefaultMismatch(id.to_owned())));
         }
         finding
     }
@@ -119,10 +124,9 @@ impl Model {
         &'a self,
         id: &str,
         target: &str,
-        value: &Value,
+        value: &'a Value,
         cache: &mut schema::ValidationCache<'a>,
-        include_warnings: bool,
-    ) -> Option<Kind> {
+    ) -> Option<DefaultFinding<'a>> {
         let shape = self.shapes.get(target);
         let keyword = shape
             .map(ResolvedShape::keyword)
@@ -131,7 +135,9 @@ impl Model {
             keyword,
             "structure" | "union" | "operation" | "service" | "resource"
         ) {
-            return Some(Kind::InvalidDefaultTarget(id.to_owned()));
+            return Some(DefaultFinding::Error(Kind::InvalidDefaultTarget(
+                id.to_owned(),
+            )));
         }
         let valid = match (value, shape) {
             (Value::Null, _) => id != target,
@@ -141,7 +147,9 @@ impl Model {
             _ => is_scalar_value(keyword, value),
         };
         if !valid {
-            return Some(Kind::InvalidDefaultValue(id.to_owned()));
+            return Some(DefaultFinding::Error(Kind::InvalidDefaultValue(
+                id.to_owned(),
+            )));
         }
         let member = (id != target).then(|| self.schema_traits(id));
         let error = schema::constraint_error(
@@ -152,16 +160,14 @@ impl Model {
             self.schema_traits(target),
             member,
         )?;
-        if matches!(error, schema::ConstraintError::InvalidBlobEncoding) {
-            return include_warnings.then(|| Kind::InvalidBlobEncoding(id.to_owned()));
-        }
-        match value {
-            Value::Number(number) if metadata::compare_numbers(number, "0").is_eq() => {
-                include_warnings
-                    .then(|| Kind::ZeroDefaultOutOfRange(id.to_owned(), error.into_reason()))
-            }
-            _ => Some(Kind::DefaultConstraint(id.to_owned(), error.into_reason())),
-        }
+        let finding = if matches!(error, schema::ConstraintError::InvalidBlobEncoding)
+            || matches!(value, Value::Number(number) if metadata::compare_numbers(number, "0").is_eq())
+        {
+            DefaultFinding::Warning(error)
+        } else {
+            DefaultFinding::Error(Kind::DefaultConstraint(id.to_owned(), error.into_reason()))
+        };
+        Some(finding)
     }
 }
 
