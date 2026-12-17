@@ -16,7 +16,7 @@ mod metadata;
 pub mod prelude;
 mod shape_id;
 mod traits;
-use shape_id::{Scope, ShapeId, root_case_collision};
+use shape_id::{Scope, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use enums::{ENUM_VALUE, EnumValues, UNIT};
@@ -302,15 +302,7 @@ fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Op
     if declarations.contains_key(id) {
         return Some(RootKind::Data);
     }
-    prelude::lookup(id)
-        .filter(|shape| shape.is_visible_from(namespace))
-        .map(|shape| {
-            if shape.is_trait {
-                RootKind::Trait
-            } else {
-                RootKind::Data
-            }
-        })
+    prelude::lookup(id).and_then(|shape| shape.root_kind_from(namespace))
 }
 
 fn index_declarations<'a, E>(
@@ -327,7 +319,9 @@ fn index_declarations<'a, E>(
                 Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
                     let collision = root_case_collision(entry.key(), &mut folded_ids)
                         .map(|previous| (entry.key().clone(), previous));
-                    let _ = entry.insert((file_index, shape));
+                    if collision.is_none() || !prelude::is_reserved_declaration(entry.key()) {
+                        let _ = entry.insert((file_index, shape));
+                    }
                     let Some((id, previous)) = collision else {
                         continue;
                     };
@@ -452,7 +446,6 @@ fn resolve_shapes<'a>(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let namespace = namespace(document);
-    let scope = Scope::File { namespace, imports };
     for shape in shapes(document) {
         let id = format!("{namespace}#{}", shape.name.value);
         if let Some(import) = imports.get(shape.name.value.as_str()) {
@@ -466,31 +459,40 @@ fn resolve_shapes<'a>(
         let mut fields = Vec::with_capacity(members.len());
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
         for member in members {
-            let (Target::Absolute(text) | Target::Relative(text)) = &member.target else {
-                // Preserve the member without fabricating a target after a syntax diagnostic.
-                fields.push(ResolvedMember {
-                    name: member.name.value.clone(),
-                    target: if is_enum { UNIT.into() } else { String::new() },
-                });
-                continue;
+            let (text, target, root, import) = match &member.target {
+                Target::Absolute(text) => (
+                    text,
+                    text.value.clone(),
+                    lookup_root(&text.value, namespace, declarations),
+                    None,
+                ),
+                Target::Relative(text) => {
+                    let (id, root, import) =
+                        resolve_relative_root(&text.value, namespace, imports, declarations);
+                    (text, id, root, import)
+                }
+                Target::EnumValue(_) => {
+                    // Preserve members after a syntax diagnostic without inventing a target.
+                    fields.push(ResolvedMember {
+                        name: member.name.value.clone(),
+                        target: if is_enum { UNIT.into() } else { String::new() },
+                    });
+                    continue;
+                }
             };
-            let (target, import) = ShapeId::split(&text.value).resolve(scope, declarations);
-            let root = import.map_or_else(
-                || lookup_root(&target, namespace, declarations),
-                |binding| binding.kind,
-            );
-            let is_trait =
-                matches!(root, Some(RootKind::Trait)) || trait_definitions.contains(&target);
-            if is_trait || root.is_none() {
-                let kind = if is_trait {
-                    DiagnosticKind::TraitTarget(target.clone())
-                } else {
-                    DiagnosticKind::UnknownTarget(target.clone())
-                };
+            let diagnostic = match root.filter(|_| !target.contains('$')) {
+                Some(RootKind::Trait) => Some(DiagnosticKind::TraitTarget(target.clone())),
+                Some(RootKind::Data) if trait_definitions.contains(&target) => {
+                    Some(DiagnosticKind::TraitTarget(target.clone()))
+                }
+                Some(RootKind::Data) => None,
+                None => Some(DiagnosticKind::UnknownTarget(target.clone())),
+            };
+            if let Some(kind) = diagnostic {
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, &text.span),
-                    related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
+                    related: import.map(|target| SourceRange::new(source, &target.span)),
                 });
             }
             fields.push(ResolvedMember {
@@ -545,37 +547,38 @@ fn resolve_imports<'a>(
         };
         let id = import.value.as_str();
         let name = id.split_once('#').map_or(id, |(_, name)| name);
-        if let Some(previous) = imports.get(name) {
-            diagnostics.push(Diagnostic {
-                kind: DiagnosticKind::ConflictingImports(
-                    id.to_owned(),
-                    previous.target.value.clone(),
-                ),
-                primary: SourceRange::new(source, &import.span),
-                related: Some(SourceRange::new(source, &previous.target.span)),
-            });
-            continue;
-        }
-        let kind = lookup_root(id, namespace, declarations);
-        let _ = imports.insert(
-            name,
-            ImportBinding {
-                target: import,
-                kind,
-            },
-        );
-        if kind.is_none() {
-            diagnostics.push(Diagnostic {
-                kind: DiagnosticKind::UnknownImport(id.to_owned()),
-                primary: SourceRange::new(source, &import.span),
-                related: None,
-            });
+        match imports.entry(name) {
+            Entry::Occupied(entry) => {
+                let previous = entry.get();
+                diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::ConflictingImports(
+                        id.to_owned(),
+                        previous.target.value.clone(),
+                    ),
+                    primary: SourceRange::new(source, &import.span),
+                    related: Some(SourceRange::new(source, &previous.target.span)),
+                });
+            }
+            Entry::Vacant(entry) => {
+                let kind = lookup_root(id, namespace, declarations);
+                let _ = entry.insert(ImportBinding {
+                    target: import,
+                    kind,
+                });
+                if kind.is_none() {
+                    diagnostics.push(Diagnostic {
+                        kind: DiagnosticKind::UnknownImport(id.to_owned()),
+                        primary: SourceRange::new(source, &import.span),
+                        related: None,
+                    });
+                }
+            }
         }
     }
     imports
 }
 
-/// Whether an absolute root ID is reserved by the prelude, including private shapes.
+/// Whether an absolute root ID exactly matches a prelude shape, including private shapes.
 #[must_use]
 pub fn is_prelude_id(id: &str) -> bool {
     prelude::lookup(id).is_some()

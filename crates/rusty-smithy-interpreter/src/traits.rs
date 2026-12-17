@@ -7,7 +7,7 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    MetadataValue as Value, Scope, SourceRange, Traits, metadata, namespace, prelude, shape_id,
 };
 
 #[derive(Default)]
@@ -122,9 +122,9 @@ impl Applications {
                     }
                 }
                 StatementKind::Apply { target, traits, .. } => {
-                    let (id, binding) = ShapeId::split(&target.value).resolve(scope, declarations);
-                    let kind = if !ShapeId::split(&id).exists(declarations, |shape| shape.is_public)
-                    {
+                    let (id, exists, import) =
+                        shape_id::resolve(&target.value, scope, declarations);
+                    let kind = if !exists {
                         Kind::UnknownApplyTarget(id)
                     } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                         Kind::ImmutablePrelude(id)
@@ -135,8 +135,7 @@ impl Applications {
                     diagnostics.push(Diagnostic {
                         kind,
                         primary: SourceRange::new(source, &target.span),
-                        related: binding
-                            .map(|import| SourceRange::new(source, &import.target.span)),
+                        related: import.map(|target| SourceRange::new(source, &target.span)),
                     });
                 }
                 _ => {}
@@ -294,8 +293,8 @@ impl File<'_> {
             })
             .map(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
-            let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
-            let related = binding.map(|import| SourceRange::new(source, &import.target.span));
+            let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
+            let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_user_trait_reference) = if let Some((_, shape)) = declarations.get(&id) {
                 // `apply` can provide `@trait` in any file. Verify after all applications.
                 diagnostics.push(Diagnostic {
@@ -305,11 +304,11 @@ impl File<'_> {
                 });
                 (shape.kind.keyword(), true)
             } else if let Some(shape) =
-                prelude::lookup(&id).filter(|shape| shape.is_public && shape.is_trait)
+                prelude::lookup(&id).filter(|shape| exists && shape.is_trait)
             {
                 (shape.kind, false)
             } else {
-                let kind = if ShapeId::split(&id).exists(declarations, |shape| shape.is_public) {
+                let kind = if exists {
                     Kind::NotATrait(id)
                 } else {
                     Kind::UnknownTrait(id)
