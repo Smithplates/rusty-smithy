@@ -2,7 +2,7 @@ use rusty_smithy_ast::SimpleType;
 use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, number_prefix};
 
 use super::{
-    Predicate, RecursiveCache, Selector, Step,
+    Predicate, Selector, Step,
     attribute::{Attribute, Comparison, Operand, Segment, Segment::Key},
 };
 
@@ -190,7 +190,7 @@ impl<'a> Parser<'a> {
             "not" | "in" | "recursive" | "root" if arguments.len() != 1 => None,
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
-            "recursive" => Some(Step::Recursive(arguments.pop()?, RecursiveCache::default())),
+            "recursive" => Some(Step::Recursive(arguments.pop()?, Box::default())),
             "root" => Some(Step::Root(
                 self.0.len(),
                 arguments.pop()?,
