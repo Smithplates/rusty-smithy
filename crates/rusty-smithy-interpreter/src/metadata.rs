@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::Arc;
 
 use rusty_smithy_ast::{Document, MAX_NODE_DEPTH, Node, NodeKind, SpannedText, StatementKind};
 use rusty_smithy_parser::is_valid_number;
@@ -34,8 +35,9 @@ pub(super) enum NodeStep<'a> {
     Index(usize),
 }
 
+#[derive(Clone)]
 pub(super) enum GapStep {
-    Field(String),
+    Field(Arc<str>),
     Index(usize),
 }
 
@@ -210,11 +212,7 @@ struct NodeResolver<'a, 'e, E> {
 }
 
 impl<E> NodeResolver<'_, '_, E> {
-    fn lower_node<'a>(
-        &mut self,
-        node: &'a Node,
-        path: &mut Vec<NodeStep<'a>>,
-    ) -> Result<MetadataValue, E> {
+    fn lower_node(&mut self, node: &Node, path: &mut Vec<GapStep>) -> Result<MetadataValue, E> {
         Ok(match &node.kind {
             _ if exceeds_node_depth(node, path.len()) => {
                 self.malformed = true;
@@ -230,22 +228,22 @@ impl<E> NodeResolver<'_, '_, E> {
                 values
                     .iter()
                     .enumerate()
-                    .map(|(i, value)| self.lower_child(value, NodeStep::Index(i), path))
+                    .map(|(i, value)| self.lower_child(value, GapStep::Index(i), path))
                     .collect::<Result<_, _>>()?,
             ),
             NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries, path)?),
         })
     }
 
-    fn lower_child<'a>(
+    fn lower_child(
         &mut self,
-        child: &'a Node,
-        step: NodeStep<'a>,
-        path: &mut Vec<NodeStep<'a>>,
+        child: &Node,
+        step: GapStep,
+        path: &mut Vec<GapStep>,
     ) -> Result<MetadataValue, E> {
         path.push(step);
         let result = self.lower_node(child, path);
-        let _ = path.pop();
+        drop(path.pop());
         result
     }
 
@@ -253,7 +251,7 @@ impl<E> NodeResolver<'_, '_, E> {
         &mut self,
         value: &str,
         node: &Node,
-        path: &[NodeStep<'_>],
+        path: &[GapStep],
     ) -> Result<MetadataValue, E> {
         let (id, exists, import) = shape_id::resolve(value, self.scope, self.shapes);
         if !exists {
@@ -262,23 +260,16 @@ impl<E> NodeResolver<'_, '_, E> {
                 Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id),
             };
             self.reject(kind, &node.span, import.map(|target| &target.span))?;
-            self.gaps.push(
-                path.iter()
-                    .map(|step| match *step {
-                        NodeStep::Field(name) => GapStep::Field(name.into()),
-                        NodeStep::Index(index) => GapStep::Index(index),
-                    })
-                    .collect(),
-            );
+            self.gaps.push(path.to_vec());
             return Ok(MetadataValue::Null);
         }
         Ok(MetadataValue::String(id))
     }
 
-    fn lower_object<'a>(
+    fn lower_object(
         &mut self,
-        entries: &'a [(SpannedText, Node)],
-        path: &mut Vec<NodeStep<'a>>,
+        entries: &[(SpannedText, Node)],
+        path: &mut Vec<GapStep>,
     ) -> Result<BTreeMap<String, MetadataValue>, E> {
         let mut first_keys = BTreeMap::new();
         let mut fields = BTreeMap::new();
@@ -295,7 +286,8 @@ impl<E> NodeResolver<'_, '_, E> {
                 )?;
                 continue;
             }
-            let value = self.lower_child(value, NodeStep::Field(&key.value), path)?;
+            let step = GapStep::Field(Arc::from(key.value.as_str()));
+            let value = self.lower_child(value, step, path)?;
             drop(fields.insert(key.value.clone(), value));
         }
         Ok(fields)
@@ -573,7 +565,36 @@ impl NumberParts<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::compare_number_nodes;
+    use super::{
+        Arc, Declarations, GapStep, Scope, StatementKind, compare_number_nodes, lower_node,
+    };
+
+    #[test]
+    fn sibling_gaps_share_ancestor_labels() {
+        let doc = rusty_smithy_parser::parse_document(
+            "$version: \"2.0\"\nmetadata test = { items: [example#A, example#B] }",
+        )
+        .unwrap();
+        let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
+            panic!("expected metadata");
+        };
+        let node = lower_node(
+            "test",
+            value,
+            Scope::Metadata,
+            &Declarations::new(),
+            &mut |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+        let [first, second] = node.gaps.as_slice() else {
+            panic!("expected two gaps");
+        };
+        assert!(matches!(
+            (first.as_slice(), second.as_slice()),
+            ([GapStep::Field(a), GapStep::Index(0)], [GapStep::Field(b), GapStep::Index(1)])
+                if Arc::ptr_eq(a, b)
+        ));
+    }
 
     #[test]
     fn compares_numbers_exactly() {
