@@ -1584,6 +1584,7 @@ fn projected_existence_operands(assertion: &str, accepted: bool) {
 #[test_case("@{a|(values)} = @{b|(values)}", true; "scalar comparison crosses projections")]
 #[test_case("@{b|(values)} != @{b|(values)}", true; "existential inequality")]
 #[test_case("@{a|(length)} = 1, @{b|(length)}", true; "computed rhs alternative")]
+#[test_case("@{a|(values)|(first)} *= 'other', @{b|(values)}, 'X' i", true; "substring combines literal and projected alternatives")]
 fn scoped_operands(assertion: &str, accepted: bool) {
     check_document_selector(
         r#"{a:["x","x"],b:["y","x"],c:["X"],d:["x","y"],empty:[]}"#,
@@ -1672,6 +1673,8 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
 #[test_case("*=", r#"["zABZ","zzz"]"#, r#"["abq","abc"]"#, false; "substring search does not match a lexicographic predecessor")]
 #[test_case("*=", r#"[null,""]"#, r#"["unmatched",""]"#, true; "empty needle can match empty text")]
 #[test_case("*=", "[null]", r#"["unmatched",""]"#, false; "empty needle cannot match null")]
+#[test_case("*=", r#"["ab","cd"]"#, r#"["bc","other"]"#, false; "substring cannot cross projected values")]
+#[test_case("*=", r#"["A\u212aÄ"]"#, r#"["other","kä"]"#, true; "singleton substring keeps unicode folding")]
 #[test_case(">=", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", true; "ordering uses an exact extreme")]
 #[test_case(">", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", false; "strict ordering rejects equal extrema")]
 fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accepted: bool) {
@@ -1679,6 +1682,34 @@ fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accept
         &format!("{{a:{left},b:{right}}}"),
         &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
         accepted,
+    );
+}
+
+#[test_case(32_768; "repeated prefix 32 kib")]
+#[test_case(65_536; "repeated prefix 64 kib")]
+#[test_case(131_072; "repeated prefix 128 kib")]
+fn disjoint_substrings_with_repeated_prefixes(size: usize) {
+    let prefix = "a".repeat(size);
+    check_document_selector(
+        &format!(r#"{{a:["{prefix}{prefix}","z"],b:["{prefix}b","{prefix}c"]}}"#),
+        "[@trait|example#info|x: @{a|(values)} *= @{b|(values)} i]",
+        false,
+    );
+}
+
+#[test_case(4_096; "singleton 4k patterns")]
+#[test_case(8_192; "singleton 8k patterns")]
+#[test_case(16_384; "singleton 16k patterns")]
+fn disjoint_substrings_with_singleton_source(size: usize) {
+    let left = "a".repeat(size * 32);
+    let mut right = String::new();
+    for index in 0..size {
+        write!(right, "\"a{index:06}a\",").unwrap();
+    }
+    check_document_selector(
+        &format!(r#"{{a:"{left}",b:[{right}]}}"#),
+        "[@trait|example#info|x: @{a} *= @{b|(values)} i]",
+        false,
     );
 }
 

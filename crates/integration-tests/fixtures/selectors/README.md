@@ -424,12 +424,14 @@ Java `4a9450b` confirms the fragment comparisons on resolved errors
 and inherited members.
 
 Concrete projected comparisons fold each value once. Prefix and suffix
-comparisons use ordered lookups; substring comparisons search suffixes
-against sorted needles with redundant extensions removed. Numeric
-ordering compares one left extreme against right values using exact
-number ordering.
+comparisons use ordered lookups. Substring comparisons build one
+Aho-Corasick automaton for the right alternatives and search each
+left value separately, including when the left side is a singleton.
+Numeric ordering compares one left extreme against right values
+using exact number ordering.
 
-Single-test timings, including assembly, from an unoptimized local build:
+Initial projection indexing timings, including assembly, from an
+unoptimized local build:
 
 | Disjoint operands per side | Comparison | Before | After |
 | --- | --- | ---: | ---: |
@@ -439,6 +441,20 @@ Single-test timings, including assembly, from an unoptimized local build:
 | 2,000 | Suffix | 0.63 s | 0.03 s |
 | 2,000 | Substring | 0.73 s | 0.02 s |
 | 2,000 | Numeric ordering | 12.68 s | 0.03 s |
+
+Substring scaling, including assembly, from the same unoptimized test
+profile. Repeated-prefix cases compare two `a…` needles ending in
+different letters against a haystack twice their shared prefix length.
+Singleton cases grow both the haystack and the number of disjoint needles.
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| 32 KiB shared prefix | 0.15 s | 0.23 s |
+| 64 KiB shared prefix | 0.39 s | 0.33 s |
+| 128 KiB shared prefix | 2.41 s | 0.77 s |
+| Singleton, 4,096 needles | 0.68 s | 0.08 s |
+| Singleton, 8,192 needles | 4.43 s | 0.09 s |
+| Singleton, 16,384 needles | 11.30 s | 0.18 s |
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}

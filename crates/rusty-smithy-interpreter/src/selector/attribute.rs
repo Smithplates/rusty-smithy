@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
+
 use rusty_smithy_ast::{
     is_valid_absolute_root_id, is_valid_identifier,
     lexical::{identifier_prefix, is_valid_number},
@@ -809,7 +811,9 @@ impl Comparison<'_> {
         lhs: &Resolved<'_>,
         mut values: impl Iterator<Item = Resolved<'a>>,
     ) -> bool {
-        if let [part] = lhs.parts.as_slice() {
+        if self.operator != "*="
+            && let [part] = lhs.parts.as_slice()
+        {
             let text = part.text(self.insensitive);
             return values.any(|rhs| {
                 rhs.parts
@@ -838,38 +842,42 @@ impl Comparison<'_> {
             "$=" => left.sort_unstable_by(|a, b| reverse_text_order(a, b)),
             _ => {}
         }
-        values.any(|rhs| {
-            let right = rhs
-                .parts
-                .iter()
-                .filter_map(|part| part.text(self.insensitive))
-                .collect::<Vec<_>>();
-            if unknown.iter().any(|part| {
-                right
+        let matches_right =
+            |parts: &[Part<'_>]| {
+                let right = parts
                     .iter()
-                    .any(|text| part.guarantees_fragment(text, self.operator, self.insensitive))
-            }) {
-                return true;
-            }
-            if left.is_empty() {
-                return false;
-            }
-            match self.operator {
-                "^=" => right.iter().any(|text| {
-                    left.get(left.partition_point(|candidate| candidate < text))
-                        .is_some_and(|candidate| candidate.starts_with(text.as_ref()))
-                }),
-                "$=" => {
-                    right.iter().any(|text| {
+                    .filter_map(|part| part.text(self.insensitive))
+                    .collect::<Vec<_>>();
+                if unknown.iter().any(|part| {
+                    right
+                        .iter()
+                        .any(|text| part.guarantees_fragment(text, self.operator, self.insensitive))
+                }) {
+                    return true;
+                }
+                if left.is_empty() {
+                    return false;
+                }
+                match self.operator {
+                    "^=" => right.iter().any(|text| {
+                        left.get(left.partition_point(|candidate| candidate < text))
+                            .is_some_and(|candidate| candidate.starts_with(text.as_ref()))
+                    }),
+                    "$=" => right.iter().any(|text| {
                         left.get(left.partition_point(|candidate| {
                             reverse_text_order(candidate, text).is_lt()
                         }))
                         .is_some_and(|candidate| candidate.ends_with(text.as_ref()))
-                    })
+                    }),
+                    _ => contains_any(&left, &right),
                 }
-                _ => contains_any(&left, right),
-            }
-        })
+            };
+        if self.operator == "*=" {
+            let parts = values.flat_map(|rhs| rhs.parts).collect::<Vec<_>>();
+            matches_right(&parts)
+        } else {
+            values.any(|rhs| matches_right(&rhs.parts))
+        }
     }
 }
 
@@ -877,38 +885,23 @@ fn reverse_text_order(left: &str, right: &str) -> Ordering {
     left.bytes().rev().cmp(right.bytes().rev())
 }
 
-fn contains_any(left: &[Cow<'_, str>], mut right: Vec<Cow<'_, str>>) -> bool {
-    right.sort_unstable();
-    // A shorter needle already covers every extension of that needle.
-    let mut needles = Vec::new();
-    for needle in right.iter().map(Cow::as_ref) {
-        if needles
-            .last()
-            .is_none_or(|prefix| !needle.starts_with(*prefix))
-        {
-            needles.push(needle);
-        }
-    }
-    match needles.as_slice() {
+fn contains_any(left: &[Cow<'_, str>], right: &[Cow<'_, str>]) -> bool {
+    match right {
         [] => false,
-        [needle] => left.iter().any(|text| text.contains(*needle)),
+        [needle] => left.iter().any(|text| text.contains(needle.as_ref())),
+        _ if right.iter().any(|needle| needle.is_empty()) => !left.is_empty(),
         _ => {
-            let minimum = needles.iter().map(|needle| needle.len()).min().unwrap_or(0);
-            left.iter().any(|text| {
-                let Some(last_start) = text.len().checked_sub(minimum) else {
-                    return false;
-                };
-                text.char_indices()
-                    .take_while(|(start, _)| *start <= last_start)
-                    .any(|(start, _)| {
-                        // Among prefix-free needles, only the greatest one
-                        // no larger than this suffix can be its prefix.
-                        let suffix = &text[start..];
-                        needles[..needles.partition_point(|needle| *needle <= suffix)]
-                            .last()
-                            .is_some_and(|needle| suffix.starts_with(*needle))
-                    })
-            })
+            let Ok(matcher) = AhoCorasick::builder()
+                .kind(Some(AhoCorasickKind::NoncontiguousNFA))
+                .prefilter(false)
+                .build(right.iter().map(|needle| needle.as_bytes()))
+            else {
+                // A pattern set beyond the automaton's size limit can still
+                // be searched in smaller batches without dropping matches.
+                let (first, second) = right.split_at(right.len() / 2);
+                return contains_any(left, first) || contains_any(left, second);
+            };
+            left.iter().any(|text| matcher.is_match(text.as_bytes()))
         }
     }
 }
