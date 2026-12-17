@@ -181,6 +181,12 @@ defined, pinned Java reports `SingleOperationBinding` without `TraitTarget`
 for a selector that requires both owners. Rust reports `InvalidTraitTarget`
 for that selector during recovery with `Missing` unresolved.
 
+A rejected operation binding in one service closure does not remove valid
+evidence through a resource shared with another closure. Renaming the
+conflicting service does not change either direct or double-negated matches
+from the other service. With `Missing` defined, pinned Java reports
+`SingleOperationBinding` only in the conflicting closure for both names.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`

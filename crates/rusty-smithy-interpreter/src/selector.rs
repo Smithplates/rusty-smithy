@@ -9,7 +9,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
     ValidationSources, defaults, indexes,
 };
-use graph::Graph;
+use graph::{EvidenceGraphs, Graph};
 
 mod attribute;
 mod graph;
@@ -1180,7 +1180,7 @@ fn is_kind(kind: &str, selector: &str) -> bool {
     }
 }
 
-impl Graph<'_> {
+impl<'a> Graph<'a> {
     // Steps distribute over unions. Run the local part through every stage,
     // and finish each reached root's continuation once, even across arms.
     fn evaluate(
@@ -1302,7 +1302,7 @@ impl Graph<'_> {
 
     fn possible_targets(
         &self,
-        (model, evidence): (&Model, &OnceCell<Option<[Self; 2]>>),
+        (model, evidence): (&Model, &OnceCell<Option<EvidenceGraphs<'a>>>),
         selector: &str,
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
@@ -1314,12 +1314,18 @@ impl Graph<'_> {
         if !matches.is_empty()
             && let Some(graphs) = evidence.get_or_init(|| self.evidence_graphs(model))
         {
-            let supported = graphs.each_ref().map(|graph| {
-                let steps = parser::parse(selector).ok()?;
-                Some(graph.typed_targets(selector, &steps, applications))
-            });
-            Rc::make_mut(&mut matches)
-                .retain(|index| supported.iter().flatten().any(|set| set.contains(index)));
+            let mut supported = Matches::new();
+            for graph in graphs.views() {
+                let Ok(steps) = parser::parse(selector) else {
+                    break;
+                };
+                let targets = graph.typed_targets(selector, &steps, applications);
+                supported.extend(matches.intersection(&targets).copied());
+                if supported.len() == matches.len() {
+                    break;
+                }
+            }
+            Rc::make_mut(&mut matches).retain(|index| supported.contains(index));
         }
         matches
     }
