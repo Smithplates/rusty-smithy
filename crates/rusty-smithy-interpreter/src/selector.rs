@@ -2030,6 +2030,13 @@ impl Model {
                 .origins
                 .get(target)
                 .and_then(|values| values.get(id));
+            // Aggregate validation checked this application against its local
+            // target kind. The merged graph may contain a conflicting kind.
+            if id == defaults::ID
+                && site.is_some_and(|origin| sources.defaults.checked_at(target, origin).is_some())
+            {
+                return Ok(());
+            }
             let primary = site
                 .filter(|site| !site.is_inherited)
                 .map(|site| site.first.clone())
