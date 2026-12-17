@@ -1905,6 +1905,12 @@ impl Graph<'_> {
                 choices.all(|choice| choice == Some(true))
             };
         }
+        if self.vertex(i).traits.is_none() {
+            // Negating an unknown predicate cannot prove a placeholder matches.
+            return self
+                .error_filter((i, None), step, evidence)
+                .unwrap_or_else(|| evidence.allows_unknown_errors());
+        }
         match step {
             Step::Type(name) => is_kind(self.vertex(i).kind, name),
             Step::Attribute(attr) => attr.matches(self.vertex(i), None) == Some(true),
