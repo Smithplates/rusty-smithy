@@ -129,7 +129,7 @@ fn compares_tag_disambiguation(version: &str, case: &str, expected: &str) {
     let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap())
         .join(format!("ambiguity-{case}-{version}"));
     let result = java_diagnostics(&work, &source);
-    let model = load_idl(&vec![("probe.smithy".into(), source)], Origin::Input);
+    let model = load_idl(&[("probe.smithy".into(), source)], Origin::Input);
     if case == "control" {
         assert!(model.shapes.contains_key("demo#ReadRequest"));
         assert!(result.status.success(), "{result:?}");

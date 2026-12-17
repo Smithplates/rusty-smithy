@@ -71,7 +71,7 @@ pub(super) enum Origin {
 const RUST_HEADER: &str = "$version: \"2.0\"\n";
 const JAVA_HEADER: &str = "$version: \"2.1\"\n";
 
-pub(super) fn load_idl(files: &Files, origin: Origin) -> Model {
+pub(super) fn load_idl(files: &[(String, String)], origin: Origin) -> Model {
     let documents: Vec<_> =
         files
             .iter()
@@ -207,7 +207,7 @@ fn relationships_match_java(directory: &str, expected: &str, names: [&str; 2]) {
         r#"{"target":"example.types#BadRequest"},{"target":"example.types#Failure"}"#,
         r#"{"target":"example.types#Failure"},{"target":"example.types#BadRequest"}"#,
     );
-    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(&source_order);
+    Output::from_model(&load_idl(&files, Origin::Input)).verify(&source_order);
 }
 
 #[test_case("fixtures/operations", OPERATIONS; "operations")]
@@ -244,7 +244,7 @@ fn effective_entities_match_java(names: [&str; 2]) {
             fs::read_to_string(format!("{ENTITY_MIXINS}/{name}")).unwrap(),
         )
     });
-    let model = load_idl(&files.into(), Origin::Input);
+    let model = load_idl(&files, Origin::Input);
     let java = Output::read(&Path::new(ENTITY_MIXINS).join("expected"));
     assert_eq!(model, from_json_ast(&java.json).unwrap());
     assert_eq!(model, load_idl(&java.idl, java.origin));
@@ -278,12 +278,12 @@ fn effective_traits_match_java() {
             fs::read_to_string(format!("{FIXTURES}/traits/{name}")).unwrap(),
         )
     });
-    Output::from_model(&load_idl(&inputs.into(), Origin::Input)).verify(TRAITS);
+    Output::from_model(&load_idl(&inputs, Origin::Input)).verify(TRAITS);
 }
 
 fn colliding_namespace() -> Output {
     let source = include_str!("../../fixtures/assembly/metadata-namespace.smithy");
-    let model = load_idl(&vec![("input.smithy".into(), source.into())], Origin::Input);
+    let model = load_idl(&[("input.smithy".into(), source.into())], Origin::Input);
     Output::from_model(&model)
 }
 
@@ -525,7 +525,7 @@ fn upstream_protocol_difference(version: &str, first: &DiagnosticKind) {
     assert_eq!(&report.diagnostics[0].kind, first);
 }
 
-fn check_model_roundtrip(files: &Files, expected: &Model) {
+fn check_model_roundtrip(files: &[(String, String)], expected: &Model) {
     let model = load_idl(files, Origin::Input);
     let output = Output::from_model(&model);
     assert_eq!(from_json_ast(&output.json).unwrap(), model);
