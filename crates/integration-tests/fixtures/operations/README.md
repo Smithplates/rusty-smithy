@@ -13,7 +13,9 @@ Both orders produced identical JSON. `Read` uses custom suffixes and an
 imported enum-keyed map and list of unions. The other file applies `@required` to a generated
 member and uses default suffixes for `Write`. Named I/O has no implicit
 traits. `Empty` has two Unit targets. Both deduplicate error IDs. Java sorts
-them on output; Rust writers retain effective order, including inherited errors.
+them on output. Rust writers emit only locally declared errors in declaration
+order, including explicit restatements. Reload restores effective order by
+taking the first occurrence across mixins in `with` order, then local errors.
 
 The offline tests compare compact JSON byte for byte and reload both writers'
 IDL. Java emits 2.1 headers and can inline default-named I/O. The fixture

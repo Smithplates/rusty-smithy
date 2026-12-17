@@ -71,7 +71,10 @@ explicit enum value keeps its inherited value.
 The AST retains the original `with` list. The resolved model keeps distinct
 direct parents in first occurrence order alongside effective members and
 traits. Selectors traverse these edges. Both writers omit inherited members
-and traits, emit member overrides as `apply`, and keep effective bindings.
+and traits and emit member overrides as `apply`. They serialize only locally
+declared service and operation bindings, including explicit restatements.
+Replay restores effective operation errors in first occurrence order across
+parents in `with` order, then local errors.
 
 Resolve resource fields in their declaring file before resolving aggregate
 targets. For `$name`, compare identifier and property targets by absolute ID.

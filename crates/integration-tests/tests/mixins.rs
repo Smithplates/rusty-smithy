@@ -702,15 +702,24 @@ fn edited_ast_duplicate_local_member_is_rejected(mixins: &str, target: &str) {
     assert_eq!(assemble(&files).unwrap_err().span, duplicate.primary.span);
 }
 
-#[test_case(false; "IDL writer")]
-#[test_case(true; "JSON writer")]
-fn writers_reject_duplicate_constructed_operation_errors(json: bool) {
+#[test_case(false, false; "IDL effective errors")]
+#[test_case(true, false; "JSON effective errors")]
+#[test_case(false, true; "IDL introduced errors")]
+#[test_case(true, true; "JSON introduced errors")]
+fn writers_reject_duplicate_constructed_operation_errors(json: bool, introduced: bool) {
+    let parents = if introduced { " with [Base]" } else { "" };
     let doc = parse_document(&format!(
-        "{HEADER}@error(\"client\") structure E {{}}\noperation O {{ errors: [E] }}"
+        "{HEADER}@error(\"client\") structure E {{}}\n@mixin operation Base {{ errors: [E] }}\n\
+         operation O{parents} {{ errors: [E] }}"
     ))
     .unwrap();
     let mut model = assemble(&[("model", &doc)]).unwrap();
-    let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+    let bindings = if introduced {
+        &mut model.introduced_bindings
+    } else {
+        &mut model.shapes
+    };
+    let ResolvedShape::Operation(operation) = bindings.get_mut("example#O").unwrap() else {
         panic!("expected operation");
     };
     operation.errors.push("example#E".into());
