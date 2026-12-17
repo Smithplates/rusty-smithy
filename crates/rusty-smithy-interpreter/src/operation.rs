@@ -11,6 +11,7 @@ use crate::{
 
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
+pub(super) const ERROR: &str = "smithy.api#error";
 
 /// Absolute operation relationships, independent of inline or named syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +78,7 @@ pub(super) fn validate_target(
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
     let has = |id: &str| traits.is_some_and(|values| values.contains_key(id));
-    let error = has("smithy.api#error");
+    let error = has(ERROR);
     if is_structure
         && !has("smithy.api#trait")
         && !has("smithy.api#mixin")

@@ -26,6 +26,7 @@ enum Part<'a> {
     UnknownText,
     UnknownLength,
     Traits(&'a Traits),
+    RequiredTrait(&'a str),
     Node(&'a Value),
     Length(usize),
 }
@@ -46,8 +47,11 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::PartialId(_) | Self::UnknownText, Length) => out.push(Self::UnknownLength),
+            (Self::PartialId(_) | Self::UnknownText | Self::RequiredTrait(_), Length) => {
+                out.push(Self::UnknownLength);
+            }
             (Self::PartialId(Some(_)), Name("member"))
+            | (Self::RequiredTrait(_), Values)
             | (Self::PartialId(None), Name("namespace" | "name")) => out.push(Self::UnknownText),
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
                 Self::Id(owner).descend(key, out);
@@ -67,6 +71,12 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
+            (Self::RequiredTrait(id), Keys) => out.push(Self::Id(id)),
+            (Self::RequiredTrait(id), Name(name))
+                if id == *name || id.strip_prefix("smithy.api#") == Some(*name) =>
+            {
+                out.push(Self::UnknownText);
+            }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
             }
@@ -106,12 +116,16 @@ impl Attribute<'_> {
             VertexId::Anonymous => Part::PartialId(None),
         };
         if let [Name("trait"), Name(id)] = self.path.as_slice()
+            && vertex.required_trait.is_none()
             && self.operator.is_empty()
         {
             return trait_value(vertex.traits, id).is_some();
         }
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
+            [Name("trait"), rest @ ..] if vertex.required_trait.is_some() => {
+                (vertex.required_trait.map(Part::RequiredTrait), rest)
+            }
             [Name("trait"), rest @ ..] if matches!(id, Part::Id(_)) => {
                 (Some(Part::Traits(vertex.traits)), rest)
             }
