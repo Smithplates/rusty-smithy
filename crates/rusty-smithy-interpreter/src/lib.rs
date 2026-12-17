@@ -375,8 +375,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut model = resolver.model;
     let ordered = resolver.ordered;
     reconcile::check_generated(roots, &ordered, emit)?;
-    let failures = mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
-    reconcile::check_definitions(repeated, &model, &mixins, &declarations, &failures, emit)?;
+    let expansion = mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
+    reconcile::check_definitions(repeated, &model, &mixins, &declarations, expansion, emit)?;
     model.check_enums(&ordered, &origins, emit)?;
     model.check_indexes(&declarations, &origins, emit)?;
     model.check_aggregates(&ordered, emit)?;
