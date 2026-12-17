@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Model, ResolvedShape, SourceRange,
+    MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
     aggregate::{Aggregate, Origin},
-    metadata, prelude, schema,
+    metadata, mixins, prelude, schema,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -15,6 +15,18 @@ pub(super) const ID: &str = "smithy.api#default";
 enum DefaultFinding<'a> {
     Error(Kind),
     Warning(schema::ConstraintError<'a>),
+}
+
+impl DefaultFinding<'_> {
+    fn into_kind(self, id: &str) -> Kind {
+        match self {
+            Self::Error(kind) => kind,
+            Self::Warning(schema::ConstraintError::InvalidBlobEncoding) => {
+                Kind::InvalidBlobEncoding(id.to_owned())
+            }
+            Self::Warning(error) => Kind::ZeroDefaultOutOfRange(id.to_owned(), error.into_reason()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -28,6 +40,11 @@ impl Sources {
     fn is_default_known(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
         !cache.constraint_status(id).is_unavailable(ID)
             && (self.locations.contains_key(id) || !self.unresolved.contains(id))
+    }
+
+    fn can_check_value(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
+        // The retained local application can prove a root error even after a conflict.
+        self.locations.contains_key(id) || self.is_default_known(id, cache)
     }
 }
 
@@ -52,31 +69,73 @@ impl Model {
     pub(super) fn check_defaults<E>(
         &self,
         ordered: &[(&str, Aggregate<'_>)],
-        sources: &crate::ValidationSources,
+        sources: &ValidationSources,
         enum_values: &BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let defaults = &sources.defaults;
         let mut cache = schema::ValidationCache::for_assembly(sources);
+        let mut discarded = HashMap::new();
+        for (id, key, evidence) in &sources.evidence {
+            if key == ID {
+                let root = id.split_once('$').map_or(id.as_str(), |(root, _)| root);
+                discarded
+                    .entry(root)
+                    .or_insert_with(Vec::new)
+                    .push((id, evidence));
+            }
+        }
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
+            if let Some(mut values) = discarded.remove(root.as_str()) {
+                let shape = &self.shapes[root];
+                let members: HashMap<_, _> = shape
+                    .members()
+                    .iter()
+                    .map(|member| (member.name.as_str(), member.target.as_str()))
+                    .collect();
+                values.sort_unstable_by_key(|(_, evidence)| evidence.origin.order);
+                for (id, evidence) in values {
+                    let member = if let Some((_, name)) = id.split_once('$') {
+                        let Some(&target) = members.get(name) else {
+                            continue;
+                        };
+                        Some(target)
+                    } else {
+                        None
+                    };
+                    let finding =
+                        if self.forbids_aggregate_default(shape, mixins::namespace(root), member) {
+                            Some(DefaultFinding::Error(Kind::InvalidDefaultTarget(
+                                id.clone(),
+                            )))
+                        } else {
+                            self.default_finding(
+                                id,
+                                member.unwrap_or(root),
+                                evidence.node.known_root(),
+                                enum_values,
+                                &mut cache,
+                            )
+                        };
+                    if let Some(finding) = finding {
+                        emit(Diagnostic {
+                            kind: finding.into_kind(id),
+                            primary: evidence.origin.first.clone(),
+                            related: None,
+                        })?;
+                    }
+                }
+            }
             self.visit_defaults(
                 root,
                 defaults,
                 enum_values,
                 &mut cache,
                 |index, id, finding| {
-                    let kind = match finding {
-                        DefaultFinding::Error(kind) => kind,
-                        DefaultFinding::Warning(schema::ConstraintError::InvalidBlobEncoding) => {
-                            Kind::InvalidBlobEncoding(id.to_owned())
-                        }
-                        DefaultFinding::Warning(error) => {
-                            Kind::ZeroDefaultOutOfRange(id.to_owned(), error.into_reason())
-                        }
-                    };
+                    let kind = finding.into_kind(id);
                     let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                         let span = origin.member_name_span(&self.shapes[root], index);
                         SourceRange::new(source, span)
@@ -112,17 +171,17 @@ impl Model {
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         // Aggregate validation owns forbidden aggregate and member locations.
-        if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+        let namespace = mixins::namespace(root);
+        if !self.forbids_aggregate_default(shape, namespace, None)
             && let Some(value) = self.default_value(root)
-            && sources.is_default_known(root, cache)
-            && let Some(kind) = self.default_finding(root, root, value, enum_values, cache)
+            && sources.can_check_value(root, cache)
+            && let Some(kind) = self.default_finding(root, root, Some(value), enum_values, cache)
         {
             report(None, root, kind)?;
         }
         let ResolvedShape::Structure(members) = shape else {
             return Ok(());
         };
-        let namespace = root.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut names = HashSet::new();
         for (i, member) in members.iter().enumerate() {
             if !names.insert(member.name.to_ascii_lowercase())
@@ -133,15 +192,11 @@ impl Model {
             }
             let id = format!("{root}${}", member.name);
             let value = self.default_value(&id);
-            // An invalid parent can hide an inherited default, so absence is uncertain.
-            if !sources.is_default_known(&id, cache)
-                || (value.is_none() && sources.incomplete_mixins.contains(root))
-            {
-                continue;
-            }
-            let finding = value.and_then(|value| {
-                self.default_finding(&id, &member.target, value, enum_values, cache)
-            });
+            let finding = value
+                .filter(|_| sources.can_check_value(&id, cache))
+                .and_then(|value| {
+                    self.default_finding(&id, &member.target, Some(value), enum_values, cache)
+                });
             // Blob warnings precede a mismatch; zero warnings yield to it.
             let deferred = match finding {
                 Some(
@@ -156,10 +211,12 @@ impl Model {
                     continue;
                 }
             };
-            let mismatch = sources
-                .is_default_known(&member.target, cache)
-                .then(|| self.member_default_mismatch(&id, &member.target, value))
-                .flatten();
+            // An invalid parent can hide an inherited default, so absence is uncertain.
+            let mismatch = (sources.is_default_known(&id, cache)
+                && (value.is_some() || !sources.incomplete_mixins.contains(root))
+                && sources.is_default_known(&member.target, cache))
+            .then(|| self.member_default_mismatch(&id, &member.target, value))
+            .flatten();
             if let Some(kind) = mismatch.map(DefaultFinding::Error).or(deferred) {
                 report(Some(i), &id, kind)?;
             }
@@ -192,7 +249,7 @@ impl Model {
         &'a self,
         id: &str,
         target: &str,
-        value: &'a Value,
+        value: Option<&'a Value>,
         enum_values: &BTreeMap<&str, EnumValues<T>>,
         cache: &mut schema::ValidationCache<'a>,
     ) -> Option<DefaultFinding<'a>> {
@@ -206,6 +263,7 @@ impl Model {
                 id.to_owned(),
             )));
         }
+        let value = value?;
         if let Some(kind) = check_number(id, value) {
             return Some(DefaultFinding::Error(kind));
         }
@@ -228,7 +286,12 @@ impl Model {
                 id.to_owned(),
             )));
         }
-        let member = (id != target).then(|| (self.schema_traits(id), cache.constraint_status(id)));
+        let status = cache.constraint_status(id);
+        // Disputed defaults can still prove a root error, but have no effective value.
+        if status.is_unavailable(ID) {
+            return None;
+        }
+        let member = (id != target).then(|| (self.schema_traits(id), status));
         let target = (self.schema_traits(target), cache.constraint_status(target));
         let error = schema::constraint_error(self, cache, keyword, value, |key| {
             schema::effective_constraint(key, member, target)
