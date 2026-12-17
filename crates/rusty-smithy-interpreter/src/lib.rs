@@ -636,30 +636,33 @@ fn check_mixin_markers(
                     .is_some_and(|ids| ids.contains(id)))
     };
     // Only the retained marker supplies exclusions.
-    for (target, id, evidence) in &sources.evidence {
+    let is_operation = |id: &str| operation::is_operation(id, declarations);
+    sources.evidence.retain(|(target, id, evidence)| {
         if id == mixins::MIXIN
-            && let Some(config @ MetadataValue::Object(_)) = evidence.node.known_root()
-            && let Err(reason) = mixins::local_traits(
+            && let Some(config) = evidence.node.known_root()
+            && let Err(kind) = mixins::configuration(
+                target,
                 config,
                 &schema::GapNodes::new(config, &evidence.node.gaps),
-                |key| has_trait(traits, target, key) || is_incomplete(target, key),
+                |key| {
+                    key == mixins::MIXIN
+                        || has_trait(traits, target, key)
+                        || is_incomplete(target, key)
+                },
+                is_operation,
             )
         {
             files[evidence.origin.order.0].push(Diagnostic {
-                kind: DiagnosticKind::InvalidMixinTrait {
-                    target: target.clone(),
-                    reason,
-                },
+                kind,
                 primary: evidence.origin.first.clone(),
                 related: None,
             });
+            return false;
         }
-    }
-    let Ok(mut exclusions) = mixins::mixin_exclusions(
-        traits,
-        is_incomplete,
-        |id| operation::is_operation(id, declarations),
-        |id, kind| {
+        true
+    });
+    let Ok(mut exclusions) =
+        mixins::mixin_exclusions(traits, is_incomplete, is_operation, |id, kind| {
             let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
             if let Some(origins) = sources.origins.get_mut(id) {
                 drop(origins.remove(mixins::MIXIN));
@@ -670,8 +673,7 @@ fn check_mixin_markers(
                 related: None,
             });
             Ok::<_, Infallible>(())
-        },
-    );
+        });
     for target in locations.into_keys() {
         let _ = exclusions
             .entry(target)
@@ -850,7 +852,7 @@ fn assemble_pass<'d, E>(
     files: &[(&'d str, &'d Document)],
     (mut declarations, folded_ids): reconcile::Index<'d>,
     omitted: &'d BTreeSet<String>,
-    mut graph: Option<reconcile::EntityChecks<'_>>,
+    mut graph: Option<reconcile::GraphChecks<'_>>,
     blocked: bool,
     output: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
@@ -900,6 +902,7 @@ fn assemble_pass<'d, E>(
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id| !operation::is_relationship_trait(id),
     );
+    let selected = graph.as_ref().and_then(|checks| checks.selected);
     let mut comparisons = reconcile::compare(
         candidates,
         &mut model,
@@ -912,7 +915,7 @@ fn assemble_pass<'d, E>(
             rejections: &rejections,
         },
         &rejected,
-        &sources.defaults,
+        (&sources.defaults, selected),
     );
     expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
@@ -921,7 +924,7 @@ fn assemble_pass<'d, E>(
         &mut ordered,
         &mut expansion,
         &mut sources,
-        (&declarations, &rejected),
+        (&declarations, &rejected, selected),
         &mut record,
     )?;
     comparisons.into_iter().try_for_each(&mut record)?;
@@ -1122,7 +1125,7 @@ fn validate_relationships<'a, E>(
     (entities, parents, graph): (
         &entity::Locations,
         &mixins::Parents<'_>,
-        Option<reconcile::EntityChecks<'_>>,
+        Option<reconcile::GraphChecks<'_>>,
     ),
     sources: &ValidationSources,
     checks: ExpansionChecks<'_>,
@@ -1145,10 +1148,12 @@ fn validate_relationships<'a, E>(
         },
         emit,
     )?;
-    let (incomplete, mut graph) = graph.unzip();
+    let (incomplete, mut findings) = graph
+        .map(|checks| (checks.incomplete, checks.entities))
+        .unzip();
     let mut collect = |d, emit: &mut Emit<'_, E>| {
-        if let Some(graph) = &mut graph {
-            graph.push(d);
+        if let Some(findings) = &mut findings {
+            findings.push(d);
             Ok(())
         } else {
             emit(d)
@@ -1160,7 +1165,13 @@ fn validate_relationships<'a, E>(
         &mut |d| collect(d, emit),
     )?;
     let location = |id: &str| expansion.target_range(id, declarations, rejected);
-    model.check_indexes(location, sources, &checks.case_conflicts, emit)?;
+    model.check_indexes(
+        location,
+        sources,
+        &checks.case_conflicts,
+        incomplete.as_deref(),
+        emit,
+    )?;
     model.check_trait_values(sources, checks.enums, emit)?;
     entities.check(
         declarations,
@@ -1168,7 +1179,7 @@ fn validate_relationships<'a, E>(
         &mut |d| collect(d, emit),
     )?;
     model.check_conflicts(location, sources, emit)?;
-    Ok(service.filter(|_| graph.is_none_or(|events| events.is_empty())))
+    Ok(service.filter(|_| findings.is_none_or(|events| events.is_empty())))
 }
 
 fn validate_expansion<'a, E>(
@@ -1176,7 +1187,7 @@ fn validate_expansion<'a, E>(
     ordered: &'a mut [(&str, aggregate::Aggregate<'_>)],
     expansion: &mut mixins::Expansion<'_>,
     sources: &mut ValidationSources,
-    (declarations, rejected): (&Declarations<'_>, &HashSet<String>),
+    (declarations, rejected, selected): (&Declarations<'_>, &HashSet<String>, Option<&[bool]>),
     emit: &mut Emit<'_, E>,
 ) -> Result<ExpansionChecks<'a>, E> {
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
@@ -1189,7 +1200,7 @@ fn validate_expansion<'a, E>(
     let defaults = &sources.defaults;
     model.infer_enum_values(sources);
     let checked = model.check_enums(ordered, sources, emit)?;
-    let case_conflicts = model.check_aggregates(ordered, defaults, &mut |mut d| {
+    let case_conflicts = model.check_aggregates(ordered, defaults, selected, &mut |mut d| {
         if let DiagnosticKind::MemberCaseConflict(id, previous) = &d.kind
             && id != previous
         {
@@ -1204,7 +1215,7 @@ fn validate_expansion<'a, E>(
         }
         emit(d)
     })?;
-    model.check_defaults(ordered, defaults, &checked, emit)?;
+    model.check_defaults(ordered, sources, &checked, emit)?;
     Ok(ExpansionChecks {
         case_conflicts,
         enums: checked,

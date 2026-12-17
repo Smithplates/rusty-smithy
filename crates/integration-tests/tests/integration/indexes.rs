@@ -20,6 +20,52 @@ const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.jso
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
+#[test_case(false, ""; "private mixin provider first")]
+#[test_case(true, ""; "private mixin provider last")]
+#[test_case(false, "output:b#U"; "independent path provider first")]
+#[test_case(true, "output:b#U"; "independent path provider last")]
+fn requires_an_eligible_index_path(reverse: bool, output: &str) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let provider =
+        parse_document("namespace b\n@private @mixin structure Hide {}\nstructure P {}").unwrap();
+    let other = parse_document("namespace b\nstructure P {x:String}").unwrap();
+    let source = "namespace b\nstructure T with [Hide] {u:U}\nstructure U {x:String}";
+    let target = parse_document(source).unwrap();
+    let service = parse_document(&format!(
+        "namespace a\n@smithy.protocols#indexed service S {{operations:[O]}}\n\
+         operation O {{input:b#T {output}}}"
+    ))
+    .unwrap();
+    let mut files = [
+        ("provider", &provider),
+        ("other", &other),
+        ("target", &target),
+        ("service", &service),
+        ("protocol", &protocol),
+    ];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (local, indexes) = report.diagnostics.split_at(2);
+    assert_eq!(local[0].kind, DiagnosticKind::UnknownTarget("b#T".into()));
+    assert_eq!(
+        local[1].kind,
+        DiagnosticKind::IncompatibleShape("b#P".into())
+    );
+    assert_eq!(assemble(&files).unwrap_err(), local[0].clone().into());
+    if output.is_empty() {
+        assert!(indexes.is_empty(), "{report:?}");
+    } else {
+        let [missing] = indexes else {
+            panic!("{report:?}")
+        };
+        assert_eq!(missing.kind, DiagnosticKind::MissingIndex("b#U$x".into()));
+        assert_eq!(missing.primary.source, "target");
+        assert_eq!(&source[missing.primary.span.clone()], "x");
+    }
+}
+
 #[test_case(false, false; "disconnected input last")]
 #[test_case(true, false; "disconnected input first")]
 #[test_case(false, true; "reachable member last")]
@@ -556,6 +602,44 @@ fn conflicting_index_is_unknown_for_continuity(apply_first: bool, value: &str) {
             format!("@idx({value})")
         );
     }
+}
+
+#[test_case(false, "string S", true; "partial indexed object last")]
+#[test_case(true, "string S", true; "partial indexed object first")]
+#[test_case(false, "service S { operations: [Read] }\noperation Read { input: R }\nstructure R { x: String }", false; "partial policy last stays inactive")]
+#[test_case(true, "service S { operations: [Read] }\noperation Read { input: R }\nstructure R { x: String }", false; "partial policy first stays inactive")]
+fn partial_indexed_object_checks_eligibility(apply_first: bool, body: &str, misplaced: bool) {
+    let application =
+        "namespace example\nuse smithy.protocols#indexed\napply S @indexed(extra:Missing)";
+    let findings = protocol_diagnostics(
+        apply_first,
+        &format!("namespace example\n{body}"),
+        application,
+    );
+    assert_eq!(findings.len(), 2 + usize::from(misplaced), "{findings:?}");
+    assert_eq!(
+        findings[0].kind,
+        DiagnosticKind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    if misplaced {
+        assert_eq!(
+            findings[1].kind,
+            DiagnosticKind::IndexedTarget("example#S".into())
+        );
+        assert_eq!(findings[1].primary.source, "apply");
+        assert_eq!(
+            &application[findings[1].primary.span.clone()],
+            "@indexed(extra:Missing)"
+        );
+    }
+    assert_eq!(
+        findings.last().unwrap().kind,
+        DiagnosticKind::UnknownTraitField(
+            "example#S".into(),
+            "smithy.protocols#indexed".into(),
+            "$.extra".into()
+        )
+    );
 }
 
 #[test_case(false, true, "[Missing]"; "indexed wrong root declaration first")]
