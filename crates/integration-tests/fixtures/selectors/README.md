@@ -186,6 +186,11 @@ same endpoint fail, including across roots. Exclusions on independent
 endpoints can both hold. Repeating an exclusion after a union does not
 change the union's positive guards. The resolved controls agree with
 Java `4a9450b`.
+An identity `:is(operation)` after a rooted exclusion preserves the same
+evidence as the rooted exclusion alone. Recursive selectors can revisit
+the same guarded roots; reapplying a condition does not add a new
+requirement. A guarded root also shares its continuation when its exits
+select different shapes.
 For `operation:not(:not(-[error]-> [trait|error=client])
 :test(-[error]-> [trait|error=client]))`, all four assignments of two resolved
 errors match in Java `4a9450b`. Rust also matches when both errors are missing:
