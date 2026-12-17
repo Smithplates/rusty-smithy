@@ -827,17 +827,7 @@ impl<'a> Graph<'a> {
         let mut traversal = self.traversal(context);
         if self.has_scopes() && self.nodes[origin].kind == "service" {
             traversal.scope = Scope::Established(self.root_scope(origin));
-        } else if !reverse && let Scope::Provisional(scope) = traversal.scope {
-            traversal.scope = if self.scope_edges(scope).is_empty() {
-                Scope::Unscoped
-            } else {
-                Scope::Established(scope)
-            };
         }
-        let scoped_rejections = match traversal.scope {
-            Scope::Established(scope) if scope != 0 => Some(self.scope_edges(scope)),
-            _ => None,
-        };
         self.nodes[origin]
             .edges(reverse)
             .iter()
@@ -849,9 +839,27 @@ impl<'a> Graph<'a> {
                 };
                 if !is_selected_label(label, labels)
                     || kind.is_some_and(|kind| !is_kind(self.nodes[next].kind, kind))
-                    || (!evidence.include_excluded_edges
-                        && (self.uncertain_edges.contains(&edge)
-                            || scoped_rejections.is_some_and(|set| set.contains(&edge))))
+                    || (!evidence.include_excluded_edges && self.uncertain_edges.contains(&edge))
+                {
+                    return None;
+                }
+                // Pin a resource scope only when an outgoing edge can use it.
+                let (scope, scoped_rejections) = match traversal.scope {
+                    Scope::Provisional(id) if !reverse => {
+                        let rejected = self.scope_edges(id);
+                        if rejected.is_empty() {
+                            (Scope::Unscoped, None)
+                        } else {
+                            (Scope::Established(id), Some(rejected))
+                        }
+                    }
+                    Scope::Established(id) if id != 0 => {
+                        (traversal.scope, Some(self.scope_edges(id)))
+                    }
+                    _ => (traversal.scope, None),
+                };
+                if !evidence.include_excluded_edges
+                    && scoped_rejections.is_some_and(|set| set.contains(&edge))
                 {
                     return None;
                 }
@@ -868,6 +876,7 @@ impl<'a> Graph<'a> {
                         .then_some(next);
                 }
                 let mut next_traversal = traversal.clone();
+                next_traversal.scope = scope;
                 if reverse {
                     let scope = self.root_scope(next);
                     self.service_checks
@@ -1290,6 +1299,15 @@ mod tests {
             BTreeSet::from([valid.ids["example#S"]])
         );
         assert_eq!(initialized(), 0);
+        assert_eq!(
+            *select("-[operation]-> operation <-[operation]- service", &[]),
+            BTreeSet::from([valid.ids["example#S"]])
+        );
+        assert_eq!(
+            initialized(),
+            0,
+            "unfiltered starts have no eligible resource operation edges"
+        );
         assert_eq!(
             *select(
                 "resource[id|name=R000] -[resource]-> resource[id|name=R001]",
