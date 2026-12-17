@@ -59,7 +59,7 @@ traits and local traits override both. Never inherit `mixin` or the listed
 Recheck marker dependencies when inherited names or trait eligibility change.
 Losing inherited privacy can restore a name. Allow removals only after a
 state repeats or changes outlast every possible acyclic dependency path.
-Unreferenced mixins need only their markers and listed local traits early;
+Mixins need only relationship markers and listed local traits early;
 lower unrelated applications in file order.
 
 Resolve shape traits before checking operation relationships. Check enum

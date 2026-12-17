@@ -16,17 +16,14 @@ use crate::{
 pub(super) type MixinLocations = BTreeMap<String, (usize, SourceRange)>;
 pub(super) type EarlyRoots<'a> = HashMap<&'a str, EarlyTraits>;
 
-pub(super) enum EarlyTraits {
-    All,
-    Marker(HashSet<String>),
+#[derive(Default)]
+pub(super) struct EarlyTraits {
+    local: HashSet<String>,
 }
 
 impl EarlyTraits {
     fn includes(&self, id: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Marker(local) => matches!(id, MIXIN | TRAIT_ID) || local.contains(id),
-        }
+        id == MIXIN || operation::is_relationship_trait(id) || self.local.contains(id)
     }
 }
 
@@ -129,27 +126,16 @@ impl<'a> Relationships<'a> {
         parents: &Parents<'b>,
         declarations: &Declarations<'_>,
     ) -> EarlyRoots<'b> {
-        let mut roots: EarlyRoots<'_> = parents.keys().map(|&id| (id, EarlyTraits::All)).collect();
-        let referenced: HashSet<_> = parents.values().flatten().map(|edge| edge.id).collect();
+        let mut roots: EarlyRoots<'_> = parents
+            .keys()
+            .map(|&id| (id, EarlyTraits::default()))
+            .collect();
         for (id, traits) in &self.candidates {
-            if roots.contains_key(id.as_str()) {
-                continue;
+            // Any application may supply the first resolvable marker.
+            for (marker, scope) in traits.matching(MIXIN, declarations) {
+                let needed = &mut roots.entry(id).or_default().local;
+                collect_local_traits(marker, scope, declarations, needed);
             }
-            let mut markers = traits.matching(MIXIN, declarations).peekable();
-            if markers.peek().is_none() {
-                continue;
-            }
-            let selection = if referenced.contains(id.as_str()) {
-                EarlyTraits::All
-            } else {
-                // Any application may supply the first resolvable marker.
-                let mut needed = HashSet::new();
-                for (marker, scope) in markers {
-                    collect_local_traits(marker, scope, declarations, &mut needed);
-                }
-                EarlyTraits::Marker(needed)
-            };
-            drop(roots.insert(id, selection));
         }
         roots
     }
@@ -278,9 +264,7 @@ impl Applications {
             |root| match root {
                 Ok(RootApplication { id, shape, traits }) => {
                     let selection = early.get(id.as_str());
-                    if selection.is_some() == preparing
-                        || matches!(selection, Some(EarlyTraits::Marker(_)))
-                    {
+                    if !preparing || selection.is_some() {
                         let start = applications.len();
                         File {
                             selection: selection.map(|traits| (traits, preparing)),

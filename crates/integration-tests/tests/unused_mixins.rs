@@ -55,3 +55,20 @@ fn unused_marker_rejects_failed_local_trait_before_later_errors() {
     assert_eq!(failure.primary.source, "later");
     assert_eq!(assemble(&files).unwrap_err().source, "root");
 }
+
+#[test_case("", "base"; "composed mixin inherits deferred application")]
+#[test_case("@tags([\"local\"])", "local"; "composed mixin overrides deferred application")]
+fn composed_mixin_keeps_deferred_precedence(annotation: &str, expected: &str) {
+    let doc = parse_document(&format!(
+        "namespace example\n@mixin @tags([\"base\"]) @private structure Base {{}}\n\
+         @mixin {annotation} structure T with [Base] {{}}"
+    ))
+    .unwrap();
+    let model = assemble(&[("model", &doc)]).unwrap();
+    let traits = &model.traits["example#T"];
+    assert!(traits.contains_key("smithy.api#private"));
+    assert_eq!(
+        traits["smithy.api#tags"],
+        Value::Array(vec![Value::String(expected.into())])
+    );
+}
