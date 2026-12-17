@@ -276,6 +276,7 @@ mod tests {
     #[test_case("", "\n", "foo"; "ordinary empty string before block")]
     #[test_case("#re", "\n", "foo: bar"; "key-like block after empty regex")]
     #[test_case("", "\n", "foo: bar"; "key-like block after empty string")]
+    #[test_case("#re", "\n", ")"; "closing parenthesis inside block")]
     fn adjacent_multiline_key_with_block_value(tag: &str, newline: &str, body: &str) {
         let empty = format!("{tag}\"\"");
         let block = format!("\"\"\"{newline}{body}{newline}\"\"\"");
@@ -307,10 +308,11 @@ mod tests {
         assert_eq!(&source[next.span.clone()], quoted);
     }
 
-    #[test]
-    fn multiline_array_string_before_block() {
-        let source = "metadata x=[#re\"\"\"\nnext\" \"\"\"\n!\n\"\"\"]";
-        let NodeKind::Array(values) = preview_metadata(source).unwrap().kind else {
+    #[test_case("!"; "punctuation")]
+    #[test_case("]"; "closing bracket")]
+    fn multiline_array_string_before_block(body: &str) {
+        let source = format!("metadata x=[#re\"\"\"\nnext\" \"\"\"\n{body}\n\"\"\"]");
+        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
             panic!("expected array");
         };
         let [empty, next, block] = values.as_slice() else {
@@ -318,7 +320,7 @@ mod tests {
         };
         assert_eq!(empty.kind, NodeKind::String(String::new()));
         assert_eq!(next.kind, NodeKind::String("\nnext".into()));
-        assert_eq!(block.kind, NodeKind::String("!\n".into()));
+        assert_eq!(block.kind, NodeKind::String(format!("{body}\n")));
     }
 
     #[test_case(r#"#re"""next""#, "\"\"\"", "raw text block must start with a newline"; "no colon after adjacent string")]

@@ -299,10 +299,11 @@ fn complete_shorthand_blocks_with_key_like_content() {
     assert_eq!(b.kind, NodeKind::String("foo: !\n".into()));
 }
 
-#[test]
-fn prefers_complete_shorthand_text_block() {
+#[test_case("", 1; "end of trait")]
+#[test_case("\nz:\"\"\"w\":0", 3; "adjacent empty string and key after block")]
+fn prefers_complete_shorthand_text_block(suffix: &str, count: usize) {
     let block = "\"\"\"\ny\":false\n\"\"\"";
-    let source = format!("{HEADER}@t(x:{block}) string S");
+    let source = format!("{HEADER}@t(x:{block}{suffix}) string S");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements[2].kind else {
         panic!("expected S");
@@ -311,9 +312,8 @@ fn prefers_complete_shorthand_text_block() {
     else {
         panic!("expected shorthand");
     };
-    let [(key, value)] = entries.as_slice() else {
-        panic!("expected one pair");
-    };
+    assert_eq!(entries.len(), count);
+    let (key, value) = &entries[0];
     assert_eq!(key.value, "x");
     assert_eq!(value.kind, NodeKind::String("y\":false\n".into()));
     assert_eq!(&source[value.span.clone()], block);

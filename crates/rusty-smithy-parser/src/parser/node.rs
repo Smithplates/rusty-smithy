@@ -217,7 +217,7 @@ impl Parser<'_> {
                 || self.source[next.span.end..].starts_with("\"\"")
                 || self.is_followed_by_colon(next.span.end)
                 || (self.current.kind == Kind::TextBlock
-                    && !self.starts_later_block(Kind::RightBracket))
+                    && !self.starts_later_block(&self.source[next.span.end..]))
             {
                 return false;
             }
@@ -230,33 +230,29 @@ impl Parser<'_> {
     }
 
     fn adjacent_key(&self, end: usize) -> bool {
-        if !self.is_followed_by_colon(end) {
+        let Some(rest) = after_trivia(&self.source[end..]).strip_prefix(':') else {
             return false;
-        }
+        };
         self.current.kind != Kind::TextBlock
             || !self.shorthand_boundary(self.current.span.end)
-            || self.starts_later_block(Kind::RightParen)
+            || self.starts_later_block(rest)
     }
 
-    // The apparent closing delimiter may open the next value. Prefer the
-    // original block if its continuation closes the container or consumes
-    // the next delimiter as part of another token. Never reparse a subtree.
-    fn starts_later_block(&self, closing: Kind) -> bool {
-        let mut offset = self.current.span.end;
+    // Only reinterpret a closing delimiter if the next value starts
+    // exactly there. Punctuation inside its block is not a boundary.
+    fn starts_later_block(&self, rest: &str) -> bool {
+        let start = self.source.len() - after_trivia(rest).len();
+        if start + 3 != self.current.span.end {
+            return false;
+        }
         let token = |start| next_token(self.source, start, self.supports_2_1_syntax());
-        let block = token(offset - 3);
+        let block = token(start);
         if block.kind != Kind::TextBlock {
             return false;
         }
-        let delimiter = block.span.end - 3;
-        while offset < delimiter {
-            let next = token(offset);
-            if next.kind == closing || next.span.end > delimiter {
-                return false;
-            }
-            offset = next.span.end;
-        }
-        token(delimiter).kind != Kind::TextBlock
+        // Preserve successive complete blocks when the apparent closer
+        // is itself another block opener.
+        token(block.span.end - 3).kind != Kind::TextBlock
     }
 
     fn shorthand_boundary(&self, end: usize) -> bool {
