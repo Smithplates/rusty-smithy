@@ -580,11 +580,13 @@ impl FileResolver<'_, '_> {
     ) -> Vec<ResolvedMember> {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
+        let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
         for member in members {
             let (Target::Absolute(text) | Target::Relative(text)) = &member.target else {
+                // Preserve the member without fabricating a target after a syntax diagnostic.
                 fields.push(ResolvedMember {
                     name: member.name.value.clone(),
-                    target: UNIT.into(),
+                    target: if is_enum { UNIT.into() } else { String::new() },
                 });
                 continue;
             };

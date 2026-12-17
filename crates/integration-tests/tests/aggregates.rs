@@ -144,6 +144,10 @@ fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
     &["Loop"]; "acyclic required wrapper"
 )]
 #[test_case(
+    "union Wrapper { only: Loop }\nunion Loop { next: Loop }",
+    &["Loop"]; "acyclic union wrapper"
+)]
+#[test_case(
     "union First { again: First onward: Bridge }\nstructure Bridge { @required next: Last }\nunion Last { again: Last }",
     &["First", "Last"]; "acyclic bridge between cycles"
 )]
@@ -197,6 +201,44 @@ fn checks_default_target_visibility_before_type(namespace: &str, expected: &Diag
     assert!(report.model.is_none());
     assert_eq!(report.diagnostics.len(), 1);
     assert_eq!(&report.diagnostics[0].kind, expected);
+}
+
+#[test_case(
+    "@trait union U { next: S }\nstructure S { @required next: U }",
+    &[(DiagnosticKind::TraitTarget("a#U".into()), "U")]; "required union structure cycle"
+)]
+#[test_case(
+    "list L { member: M }\nmap M { key: String value: L }\napply L @trait",
+    &[(DiagnosticKind::TraitTarget("a#L".into()), "L")]; "collection cycle through applied trait"
+)]
+#[test_case(
+    "@trait structure T {}\nstructure S { @default(null) field: T }",
+    &[(DiagnosticKind::TraitTarget("a#T".into()), "T")]; "structure member default"
+)]
+#[test_case(
+    "@trait union U { next: S }\nstructure S { @required next: U }\nunion Loop { next: Loop }",
+    &[
+        (DiagnosticKind::TraitTarget("a#U".into()), "U"),
+        (DiagnosticKind::InvalidRecursion("a#Loop".into()), "Loop"),
+    ]; "independent cycle still reported"
+)]
+fn avoids_cascading_trait_target_diagnostics(body: &str, expected: &[(DiagnosticKind, &str)]) {
+    let source = format!("namespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("a", &doc)]);
+    assert!(report.model.is_none());
+    let actual: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (&diagnostic.kind, &source[diagnostic.primary.span.clone()]))
+        .collect();
+    assert_eq!(
+        actual,
+        expected
+            .iter()
+            .map(|(kind, token)| (kind, *token))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test_case("list L { member: String member: String }", "member"; "repeated member")]
