@@ -36,6 +36,7 @@ const CUSTOM_OPERATION: &str = "@trait structure custom {}\nstructure Input with
 const DATA_PRESENT: &str = "operation:test(-[input]-> [trait|example#data ?= true])";
 const NO_NEW_MEMBER_DOC: &str = "structure:not(> member [trait|documentation=new])";
 const HIDDEN_DOC: &str = "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }";
+const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
@@ -194,6 +195,17 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
 #[test_case("resource:not(-[put]-> [trait|(length)=0])", "@mark resource S { put: Missing }", false; "missing put need not have zero traits")]
+#[test_case("resource:test(-[put]-> [trait|(length) >= 0])", MISSING_PUT, false; "missing put trait count is nonnegative")]
+#[test_case("resource:test(-[put]-> [trait|(length) != -1])", MISSING_PUT, false; "missing put trait count excludes negative text")]
+#[test_case("resource:test(-[put]-> [trait|(length) > -0.1])", MISSING_PUT, false; "trait count exceeds negative fraction")]
+#[test_case("resource:not(-[put]-> [trait|(length) >= 0])", MISSING_PUT, true; "cannot negate nonnegative trait count")]
+#[test_case("resource:not(-[put]-> [trait|(length) != -1])", MISSING_PUT, true; "cannot negate impossible trait count inequality")]
+#[test_case("resource:test(-[put]-> [trait|(length) > 0])", MISSING_PUT, true; "missing put need not have traits")]
+#[test_case("resource:test(-[put]-> [trait|(length) != 0])", MISSING_PUT, true; "zero remains a possible count")]
+#[test_case("resource:test(-[put]-> [trait|(length) != 0, 1])", MISSING_PUT, false; "distinct inequalities include zero")]
+#[test_case("resource:test(-[put]-> [trait|(length) = 0])", MISSING_PUT, true; "zero is not an exact count")]
+#[test_case("resource:test(-[put]-> [trait|(length)|(length) >= 1])", MISSING_PUT, false; "zero count still has a digit")]
+#[test_case("resource:test(-[put]-> [trait|documentation|(length) >= 0])", MISSING_PUT, true; "optional trait has no guaranteed length")]
 #[test_case("resource:not(-[put]-> [trait|documentation ?= false])", "@mark resource S { put: Missing }", false; "missing put need not lack documentation")]
 #[test_case("resource:test(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", true; "missing put cannot supply a destination trait")]
 #[test_case("resource:is(:not(-[put]->), :test(-[read]->))", "@mark resource S { put: Missing, read: Get }\n@readonly operation Get {}", false; "resolved read provides a positive alternative to negated put")]
@@ -369,6 +381,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(values)=client])", "@mark operation S { errors: [Missing] }", true; "projected error value remains uncertain")]
 #[test_case("operation:not(-[error]-> [trait|error!=other])", "@mark operation S { errors: [Missing] }", true; "both legal values differ from other")]
 #[test_case("operation:not(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", false; "client is not guaranteed under negation")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "sequential negations cannot exclude both values")]
+#[test_case("operation:not(-[error]-> [trait|error=server]) [id|name=S] :not(-[error]-> [trait|error=client])", MISSING_ERROR, true; "local filter retains reverse order exclusions")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):test(operation):not(:test(-[error]-> [trait|error=server]))", MISSING_ERROR, true; "nested test retains opposite exclusion")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(:root(operation -[error]-> [trait|error=server]))", MISSING_ERROR, true; "root and direct negations share endpoint")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client])", MISSING_ERROR, false; "repeated exclusion still allows server")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|documentation][trait|error=server])", MISSING_ERROR, false; "optional guard need not exclude server")]
+#[test_case("operation:not(:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]))", MISSING_ERROR, false; "outer negation reverses exhaustive exclusions")]
+#[test_case("operation:not(:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client]))", MISSING_ERROR, true; "outer negation cannot guarantee client")]
+#[test_case("operation:not(-[error]-> [trait|error=client]) :test(-[error]-> [trait|error=client])", MISSING_ERROR, true; "positive predicate cannot contradict exclusion")]
+#[test_case("operation:is(operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]), service)", MISSING_ERROR, true; "layered arm preserves exclusions")]
 #[test_case(":root(:is(operation:not(-[error]-> [trait|error=client]), blob > :is(blob, integer)))", MISSING_ERROR, false; "layered sibling preserves ordinary negation")]
 #[test_case(":is(blob > :is(blob, integer), operation:not(-[error]-> [trait|error=client, server]))", MISSING_ERROR, true; "layered sibling cannot negate guaranteed error")]
 #[test_case(":root(:is(operation:test(-[error]-> :not([trait|error=client])), blob > :is(blob, integer)))", MISSING_ERROR, true; "layered sibling keeps endpoint choice pinned")]
@@ -704,6 +726,7 @@ fn recursive_error_suffix(body: &str, value: &str, rejected: bool) {
     check_incomplete_relationship(&selector, MISSING_ERROR, None, rejected);
 }
 
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [id|name=B][trait|error=server])"; "one overlapping endpoint defeats exclusions")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
@@ -1546,6 +1569,24 @@ fn shared_projected_witnesses(count: usize, gate: &str) {
             "operation:test({gate}:test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))"
         ),
     );
+}
+
+#[test_case(2; "independent endpoints admit opposite exclusions")]
+#[test_case(128; "many independent exclusions avoid assignment enumeration")]
+fn independent_error_exclusions(count: usize) {
+    let mut selector = String::from("operation");
+    let mut body = String::from("@mark operation S { errors: [");
+    for i in 0..count {
+        let value = if i % 2 == 0 { "client" } else { "server" };
+        write!(
+            selector,
+            ":not(-[error]-> [id|name=E{i}][trait|error={value}])"
+        )
+        .unwrap();
+        write!(body, " E{i}").unwrap();
+    }
+    body.push_str("] }");
+    check_unknown_targets(&selector, &body, count);
 }
 
 fn check_distinct_errors(count: usize, selector: &str) {

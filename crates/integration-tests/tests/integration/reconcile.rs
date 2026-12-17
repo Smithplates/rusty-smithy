@@ -570,6 +570,115 @@ fn enum_defaults_use_effective_inherited_wires(reverse: bool, member: bool, valu
     );
 }
 
+#[test_case(false, false, false, "wire"; "valid root forward")]
+#[test_case(true, false, false, "wire"; "valid root reverse")]
+#[test_case(false, false, false, "A"; "invalid root forward")]
+#[test_case(true, false, false, "A"; "invalid root reverse")]
+#[test_case(false, true, false, "wire"; "valid member forward")]
+#[test_case(true, true, false, "wire"; "valid member reverse")]
+#[test_case(false, true, false, "A"; "invalid member forward")]
+#[test_case(true, true, false, "A"; "invalid member reverse")]
+#[test_case(false, false, true, "wire"; "valid root through transitive mixin forward")]
+#[test_case(true, false, true, "wire"; "valid root through transitive mixin reverse")]
+#[test_case(false, false, true, "A"; "invalid root through transitive mixin forward")]
+#[test_case(true, false, true, "A"; "invalid root through transitive mixin reverse")]
+#[test_case(false, true, true, "wire"; "valid member through transitive mixin forward")]
+#[test_case(true, true, true, "wire"; "valid member through transitive mixin reverse")]
+#[test_case(false, true, true, "A"; "invalid member through transitive mixin forward")]
+#[test_case(true, true, true, "A"; "invalid member through transitive mixin reverse")]
+fn enum_defaults_inherit_merged_compatible_wires(
+    reverse: bool,
+    member: bool,
+    transitive: bool,
+    value: &str,
+) {
+    let provider = if transitive { "Bridge" } else { "Base" };
+    let (applied, other, id) = enum_default_sources(
+        &format!("enum Key with [{provider}] {{}}"),
+        "string Key",
+        member,
+        value,
+    );
+    let bridge = if transitive {
+        "@mixin enum Bridge with [Base] {}\n"
+    } else {
+        ""
+    };
+    let base = parse_document(&format!("{HEADER}@mixin enum Base {{ A }}")).unwrap();
+    let annotated = parse_document(&format!("{HEADER}{bridge}{applied}")).unwrap();
+    let conflict = parse_document(&format!("{HEADER}{other}")).unwrap();
+    let wire = parse_document(&format!("{HEADER}@mixin enum Base {{ A = \"wire\"\n}}")).unwrap();
+    let mut files = [
+        ("base", &base),
+        ("annotated", &annotated),
+        ("conflict", &conflict),
+        ("wire", &wire),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let control: Vec<_> = files
+        .iter()
+        .copied()
+        .filter(|(source, _)| *source != "conflict")
+        .collect();
+    let control = assemble_with_diagnostics(&control);
+    if value == "wire" {
+        assert!(control.diagnostics.is_empty(), "{control:?}");
+    } else {
+        let [diagnostic] = control.diagnostics.as_slice() else {
+            panic!("{control:?}");
+        };
+        assert_eq!(diagnostic.kind, Kind::InvalidDefaultValue(id.into()));
+        assert_eq!(diagnostic.primary.source, "annotated");
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, local): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#Key".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(local, control.diagnostics);
+}
+
+#[test_case(false, false, "A"; "valid isolated root forward")]
+#[test_case(true, false, "A"; "valid isolated root reverse")]
+#[test_case(false, true, "wire"; "invalid isolated member forward")]
+#[test_case(true, true, "wire"; "invalid isolated member reverse")]
+fn enum_defaults_isolate_incompatible_provider_wires(reverse: bool, member: bool, value: &str) {
+    let (applied, other, id) =
+        enum_default_sources("enum Key with [Bridge] {}", "string Key", member, value);
+    let annotated = parse_document(&format!(
+        "{HEADER}@mixin enum Base {{ A }}\n@mixin enum Bridge with [Base] {{}}\n{applied}"
+    ))
+    .unwrap();
+    let wire = parse_document(&format!("{HEADER}@mixin enum Base {{ A = \"wire\"\n B }}")).unwrap();
+    let conflict = parse_document(&format!("{HEADER}{other}")).unwrap();
+    let control = assemble_with_diagnostics(&[("annotated", &annotated)]);
+    if value == "A" {
+        assert!(control.diagnostics.is_empty(), "{control:?}");
+    } else {
+        let [diagnostic] = control.diagnostics.as_slice() else {
+            panic!("{control:?}");
+        };
+        assert_eq!(diagnostic.kind, Kind::InvalidDefaultValue(id.into()));
+    }
+    let mut files = [
+        ("annotated", &annotated),
+        ("conflict", &conflict),
+        ("wire", &wire),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, local): (Vec<_>, Vec<_>) = report.diagnostics.into_iter().partition(|d| {
+        matches!(&d.kind, Kind::IncompatibleShape(id) if id == "example#Base" || id == "example#Key")
+    });
+    assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+    assert_eq!(local, control.diagnostics);
+}
+
 fn enum_default_sources(
     applied: &str,
     plain: &str,

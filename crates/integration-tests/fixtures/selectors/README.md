@@ -176,7 +176,10 @@ endpoints by shape ID, and adds anonymous edges after failed mixin expansion.
 Inherited members retain the consumer's namespace and shape name and the
 supplier's unresolved target ID. For both `$x` and `apply S$x`, Java
 `4a9450b` reports the unresolved target on both the mixin and consumer.
-Rust reports it once at the original reference. A recovery
+Rust reports it once at the original reference. For an unresolved `put`,
+the operation may have zero traits. Its count still satisfies `>= 0` and
+`!= -1`. Java `4a9450b` accepts both checks on an `@idempotent` operation
+and reports an unresolved reference when `Put` is missing. A recovery
 match must survive a concrete data kind where the graph has unknown data
 targets. Applications on unresolved members can also match through these
 concrete kinds directly. Recovery tries one kind at a time across generic
@@ -219,6 +222,12 @@ Java `4a9450b` accepts `operation:test(:is(-[error]-> [trait|error=client],
 -[error]-> [trait|error=server]))` and rejects its `:not` counterpart
 for both resolved values. Rust also combines these traversals when they
 reach the same unresolved error.
+Java `4a9450b` rejects consecutive `:not` filters excluding client and
+server on both resolved values, just like one exclusion of `client, server`.
+Repeating the client exclusion accepts server. Negating the two opposite
+exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
+missing error; Rust also rejects exclusions that leave no legal value on
+the same endpoint.
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the
 negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->

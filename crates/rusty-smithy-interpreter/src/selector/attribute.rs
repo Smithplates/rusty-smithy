@@ -25,8 +25,7 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText,
-    UnknownLength,
-    PositiveLength,
+    UnknownLength(usize),
     Traits(&'a Vertex<'a>, &'a Traits),
     // The key is present even if a later mixin replaces its value.
     Provisional(&'a str),
@@ -70,20 +69,14 @@ impl<'a> Part<'a> {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Length) => out.push(Self::Length(n.to_string().len())),
-            (
-                Self::PartialTraits(Some(_), _) | Self::UnknownLength | Self::PositiveLength,
-                Length,
-            ) => {
-                out.push(Self::PositiveLength);
+            (Self::UnknownLength(minimum), Length) => {
+                out.push(Self::UnknownLength(minimum.to_string().len()));
             }
-            (
-                Self::PartialTraits(None, _)
-                | Self::PartialObject
-                | Self::PartialId(_)
-                | Self::UnknownText,
-                Length,
-            ) => {
-                out.push(Self::UnknownLength);
+            (Self::PartialTraits(required, _), Length) => {
+                out.push(Self::UnknownLength(usize::from(required.is_some())));
+            }
+            (Self::PartialObject | Self::PartialId(_) | Self::UnknownText, Length) => {
+                out.push(Self::UnknownLength(0));
             }
             (Self::PartialId(Some(_)), Name("member"))
             | (Self::PartialId(None), Name("namespace" | "name")) => {
@@ -165,16 +158,18 @@ impl<'a> Part<'a> {
 }
 
 impl Attribute<'_> {
-    fn minimum_length_match(&self, minimum: usize) -> Option<bool> {
-        let minimum = minimum.to_string();
+    fn length_bound_match(&self, minimum: usize) -> Option<bool> {
         let possible = |value: &&str| {
-            (*value == "0" && minimum == "0")
+            (minimum == 0 && *value == "0")
                 || matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
-                    && (value.len(), *value) >= (minimum.len(), minimum.as_str())
+                    && value
+                        .parse::<usize>()
+                        .map_or(true, |length| length >= minimum)
         };
+        // The lower bound can prove an inequality, not an exact count.
         match self.operator {
-            ">" | ">=" => self.compare(&minimum).then_some(true),
-            "<" | "<=" => (!self.compare(&minimum)).then_some(false),
+            ">" | ">=" => self.compare(&minimum.to_string()).then_some(true),
+            "<" | "<=" => (!self.compare(&minimum.to_string())).then_some(false),
             "=" => (!self.values.iter().any(possible)).then_some(false),
             "!=" => self
                 .values
@@ -317,14 +312,14 @@ impl Attribute<'_> {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
-        if let [Part::PositiveLength] = parts.as_slice() {
-            return self.minimum_length_match(1);
+        if let [Part::UnknownLength(minimum)] = parts.as_slice() {
+            return self.length_bound_match(*minimum);
         }
         if incomplete
             && matches!(path.first(), Some(Segment::Length))
             && let [Part::Length(minimum)] = parts.as_slice()
         {
-            return self.minimum_length_match(*minimum);
+            return self.length_bound_match(*minimum);
         }
         let matched = self.matches_parts(&parts);
         // Other traits can supply additional keys, values and fields.
@@ -351,7 +346,7 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) | Part::Provisional(_) => false,
-                Part::PartialId(_) | Part::UnknownText | Part::UnknownLength => {
+                Part::PartialId(_) | Part::UnknownText => {
                     self.operator == "!="
                         && self.values.first().is_some_and(|first| self.compare(first))
                 }
