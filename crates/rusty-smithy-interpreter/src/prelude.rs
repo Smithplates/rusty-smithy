@@ -1,5 +1,7 @@
 //! Offline Smithy 2.0 prelude. See `prelude/README.md` for provenance.
 
+use crate::MetadataValue;
+
 /// A root definition, including private schema dependencies.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape {
@@ -15,6 +17,21 @@ pub struct Shape {
     pub traits: &'static str,
     /// Members in declaration order.
     pub members: &'static [Member],
+}
+
+impl Shape {
+    // These are the only nonempty trait sets on public prelude scalars.
+    pub(super) fn primitive_default(self) -> Option<MetadataValue> {
+        match self.traits {
+            r#"{"smithy.api#default":false}"# => Some(MetadataValue::Boolean(false)),
+            r#"{"smithy.api#default":0}"# => Some(MetadataValue::Number("0".into())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_visible_from(&self, namespace: &str) -> bool {
+        self.is_public || namespace == "smithy.api"
+    }
 }
 
 /// A member of a prelude definition.
@@ -43,8 +60,8 @@ pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
     SHAPES.get(index)
 }
 
-/// Whether a prelude root can be used as a data target in this subset.
+/// Whether a prelude root can be used as a data target from the given namespace.
 #[must_use]
-pub fn is_member_target(id: &str) -> bool {
-    lookup(id).is_some_and(|shape| shape.is_public && !shape.is_trait)
+pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
+    lookup(id).is_some_and(|shape| shape.is_visible_from(namespace) && !shape.is_trait)
 }

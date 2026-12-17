@@ -6,6 +6,7 @@ mod json;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use rusty_smithy_ast::is_valid_absolute_root_id;
 use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation,
     ResolvedShape, UNIT, is_prelude_id, prelude,
@@ -91,14 +92,11 @@ fn entity_fields(entity: EntityRef<'_>) -> Fields<'_> {
     fields
 }
 
-fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
-    let Some((namespace, name)) = id.split_once('#') else {
+fn validate_names<'a>(id: &'a str, shape: &ResolvedShape) -> Result<&'a str, String> {
+    let Some((namespace, _)) = id.split_once('#') else {
         return Err(format!("expected absolute shape ID: {id}"));
     };
-    if !namespace.split('.').all(is_valid_identifier)
-        || !is_valid_identifier(name)
-        || is_prelude_id(id)
-    {
+    if !is_valid_absolute_root_id(id) || is_prelude_id(id) {
         return Err(format!("invalid user shape ID: {id}"));
     }
     if let ResolvedShape::Service(service) = shape
@@ -118,7 +116,7 @@ fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
     {
         return Err(format!("invalid resource field name in {id}"));
     }
-    Ok(())
+    Ok(namespace)
 }
 
 fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
@@ -130,7 +128,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
-        validate_names(id, shape)?;
+        let namespace = validate_names(id, shape)?;
         if let ResolvedShape::Enum(kind, members) = shape {
             if members.is_empty() {
                 return Err(format!("expected enum member in {id}"));
@@ -180,7 +178,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
                 ));
             }
             if !model.shapes.contains_key(&member.target)
-                && !prelude::is_member_target(&member.target)
+                && !prelude::is_member_target_from(&member.target, namespace)
             {
                 return Err(format!(
                     "unknown target {} for {id}${}",

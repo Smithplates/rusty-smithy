@@ -10,6 +10,11 @@ member changes as `apply` entries. For these 2.0 inputs, change only the
 generated IDL version header from 2.1 to 2.0 before parsing. Compare effective
 models: Rust retains mixin declarations but writes flattened consumers.
 
+Both implementations reject malformed `localTraits` arrays and trait IDs.
+Rust also requires listed traits to be applied directly to the mixin, as
+required by the [specification](https://smithy.io/2.0/spec/type-refinement-traits.html#mixin-trait).
+Pinned Java accepts valid trait IDs that are absent from the mixin.
+
 From this directory with JDK 25 and `root` set to the compiled Java checkout:
 
 ```sh

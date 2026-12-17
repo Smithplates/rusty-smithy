@@ -4,7 +4,7 @@ use rusty_smithy_ast::EnumKind;
 
 use crate::{
     Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
-    aggregate::Origin,
+    aggregate::{Aggregate, Origin},
 };
 
 /// Absolute trait ID used by both enum kinds.
@@ -30,24 +30,22 @@ impl Model {
 
     pub(super) fn check_enums<E>(
         &self,
-        ordered: &[(String, &str, Origin<'_>)],
+        ordered: &[(&str, Aggregate<'_>)],
         locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for (root, source, origin) in ordered {
-            let resolved = &self.shapes[root];
-            let (Origin::Named(shape), ResolvedShape::Enum(kind, members)) = (origin, resolved)
-            else {
+        for (source, aggregate) in ordered {
+            let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
-            // Mixed enums may need a local name scan to locate an effective member.
+            let resolved = &self.shapes[root];
+            let ResolvedShape::Enum(kind, members) = resolved else {
+                continue;
+            };
             let locate = |index: usize| {
                 let id = format!("{root}${}", members[index].name);
                 locations.get(&id).cloned().unwrap_or_else(|| {
-                    let span = origin
-                        .local_member(resolved, index)
-                        .map_or(&shape.name.span, |m| &m.name.span);
-                    SourceRange::new(source, span)
+                    SourceRange::new(source, origin.member_name_span(resolved, Some(index)))
                 })
             };
             let mut values = EnumValues::new(*kind);
