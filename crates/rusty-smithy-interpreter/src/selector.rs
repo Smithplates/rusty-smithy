@@ -39,6 +39,7 @@ struct Selector<'a> {
     // distribute over sets and can share rooted continuations.
     stream_len: usize,
     continuations: Cache,
+    error_continuations: Cache,
     choices: RefCell<BTreeMap<(usize, &'static str), Choice>>,
 }
 
@@ -196,6 +197,14 @@ fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> 
 }
 
 impl Step<'_> {
+    fn needs_error_layers(&self) -> bool {
+        match self {
+            Self::Union(args) => args.iter().any(|arg| arg.error_flow().branches),
+            Self::Root(_, arg, _) => arg.error_flow().branches,
+            _ => false,
+        }
+    }
+
     fn is_simple_filter(&self) -> bool {
         matches!(self, Self::Type(_) | Self::Attribute(_))
     }
@@ -268,6 +277,43 @@ impl Selector<'_> {
     }
 }
 
+// Root starts on resolved vertices. A nested union only needs its enclosing
+// suffix if a traversal can bring an unresolved error to that union.
+#[derive(Default)]
+struct ErrorFlow {
+    reaches_error: bool,
+    branches: bool,
+}
+
+impl Selector<'_> {
+    fn error_flow(&self) -> ErrorFlow {
+        let mut flow = ErrorFlow::default();
+        for step in &self.steps {
+            match step {
+                Step::Neighbor(reverse, labels) => {
+                    flow.reaches_error =
+                        !reverse && (labels.is_empty() || labels.contains(&"error"));
+                }
+                Step::Closure | Step::Recursive(..) | Step::TopDown(_) => flow.reaches_error = true,
+                Step::Root(_, arg, _) => flow = arg.error_flow(),
+                Step::Union(args) => {
+                    flow.branches = flow.reaches_error;
+                    for arg in args {
+                        let arm = arg.error_flow();
+                        flow.branches |= arm.branches;
+                        flow.reaches_error |= arm.reaches_error;
+                    }
+                }
+                _ => {}
+            }
+            if flow.branches {
+                break;
+            }
+        }
+        flow
+    }
+}
+
 // Only paths that have not traversed an edge still use the assumed error
 // value. A traversal through an unknown filter cannot prove either polarity.
 #[derive(Clone)]
@@ -303,7 +349,7 @@ enum Layer {
 }
 
 impl Layer {
-    fn resolve(layers: &[Self], suffix: &Results, goal: Goal) -> Results {
+    fn resolve(layers: &[Self], suffix: &Results, goal: Goal, cache: &mut Fixed) -> Results {
         let mut resolved = None;
         for layer in layers.iter().rev() {
             let outputs = resolved.as_ref().unwrap_or(suffix);
@@ -318,9 +364,10 @@ impl Layer {
                     })
                     .collect(),
                 Self::Root(root, inputs, seeds) => {
-                    let shared =
-                        Output::union(seeds.iter().map(|state| outputs[state].clone())).collect();
-                    let fixed = Fixed::from([(*root, shared)]);
+                    let shared = cache.entry(*root).or_insert_with(|| {
+                        Output::union(seeds.iter().map(|state| outputs[state].clone())).collect()
+                    });
+                    let fixed = Fixed::from([(*root, Rc::clone(shared))]);
                     inputs
                         .iter()
                         .map(|&state| {
@@ -337,7 +384,7 @@ impl Layer {
                 Self::Union(arms) => {
                     let mut combined = Results::new();
                     for arm in arms {
-                        for (state, set) in Self::resolve(arm, outputs, goal) {
+                        for (state, set) in Self::resolve(arm, outputs, goal, cache) {
                             let previous = combined.entry(state).or_default();
                             *previous = Output::union([std::mem::take(previous), set].into_iter());
                         }
@@ -534,7 +581,7 @@ impl Graph<'_> {
             &selector.steps[selector.stream_len..],
             current,
             goal,
-            Some(&selector.continuations),
+            Some(selector),
         )
     }
 
@@ -543,7 +590,7 @@ impl Graph<'_> {
         steps: &[Step<'_>],
         mut current: Rc<Matches>,
         goal: Goal,
-        cache: Option<&Cache>,
+        selector: Option<&Selector<'_>>,
     ) -> Output {
         let mut fixed = Fixed::new();
         let mut recovered = Output::default();
@@ -551,28 +598,25 @@ impl Graph<'_> {
             if current.is_empty() {
                 break;
             }
-            if self.has_missing_errors
-                && let Step::Union(args) = step
-            {
-                if args
-                    .iter()
-                    .any(|arg| arg.steps.iter().any(|s| matches!(s, Step::Union(_))))
-                {
-                    let output = self.error_suffix(current.iter().copied(), &steps[index..], goal);
+            if self.has_missing_errors && matches!(step, Step::Union(_) | Step::Root(..)) {
+                let recover =
+                    |starts: &Matches| self.error_suffix(starts, &steps[index..], goal, selector);
+                if step.needs_error_layers() {
+                    let output = recover(&current);
                     current = output.local;
                     fixed.extend(output.fixed);
                     break;
                 }
-                let errors: Vec<_> = current
+                let errors: Matches = current
                     .range(self.root_count..)
                     .filter(|&&i| self.nodes[i].required_trait.is_some())
                     .copied()
                     .collect();
-                if !errors.is_empty() {
+                if matches!(step, Step::Union(_)) && !errors.is_empty() {
                     for i in &errors {
                         let _ = Rc::make_mut(&mut current).remove(i);
                     }
-                    let output = self.error_suffix(errors.into_iter(), &steps[index..], goal);
+                    let output = recover(&errors);
                     recovered = Output::union([recovered, output].into_iter());
                     if goal.satisfied(&recovered) || current.is_empty() {
                         break;
@@ -587,13 +631,13 @@ impl Graph<'_> {
                 break;
             }
             let output = self.advance_graph(step, current, Goal::Set);
-            let Some(cache) = cache else {
+            let Some(selector) = selector else {
                 current = output.collect();
                 continue;
             };
             current = output.local;
             for (root, seed) in output.fixed {
-                let mut cache = cache.borrow_mut();
+                let mut cache = selector.continuations.borrow_mut();
                 let result = cache
                     .entry(root)
                     .or_insert_with(|| self.apply_steps(tail, seed));
@@ -774,12 +818,16 @@ impl Graph<'_> {
     // A local path keeps its value; a traversal starts a fresh choice.
     fn error_suffix(
         &self,
-        errors: impl Iterator<Item = usize>,
+        starts: &Matches,
         steps: &[Step<'_>],
         goal: Goal,
+        selector: Option<&Selector<'_>>,
     ) -> Output {
-        let states = errors.map(|i| (i, None)).collect();
-        Output::union(self.error_results(states, [steps], goal).into_values())
+        let states = starts.iter().map(|&i| (i, None)).collect();
+        Output::union(
+            self.error_results(states, [steps], goal, selector)
+                .into_values(),
+        )
     }
 
     fn error_results<'a>(
@@ -787,10 +835,14 @@ impl Graph<'_> {
         mut states: States,
         sections: impl IntoIterator<Item = &'a [Step<'a>]>,
         goal: Goal,
+        selector: Option<&Selector<'_>>,
     ) -> Results {
+        let mut cache = selector.map(|s| s.error_continuations.borrow_mut());
+        let mut temporary = Fixed::new();
+        let cache = cache.as_deref_mut().unwrap_or(&mut temporary);
         let mut layers = Vec::new();
         for steps in sections {
-            layers.extend(self.error_layers(&mut states, steps));
+            layers.extend(self.error_layers(&mut states, steps, cache));
         }
         let outputs = states
             .into_iter()
@@ -804,20 +856,28 @@ impl Graph<'_> {
                 )
             })
             .collect();
-        Layer::resolve(&layers, &outputs, goal)
+        Layer::resolve(&layers, &outputs, goal, cache)
     }
 
-    fn error_layers(&self, states: &mut States, steps: &[Step<'_>]) -> Vec<Layer> {
+    fn error_layers(&self, states: &mut States, steps: &[Step<'_>], fixed: &Fixed) -> Vec<Layer> {
         let mut layers = Vec::new();
         for step in steps {
             if states.is_empty() {
                 break;
             }
             if let Step::Root(root, arg, cache) = step {
-                let seeds = cache.seeds.get_or_init(|| self.all(arg));
                 let inputs = std::mem::take(states);
-                states.extend(seeds.iter().map(|&i| (i, None)));
-                layers.push(Layer::Root(*root, inputs, states.clone()));
+                if fixed.contains_key(root) {
+                    layers.push(Layer::Root(*root, inputs, States::new()));
+                } else if arg.stream_len == 0 && arg.error_flow().branches {
+                    states.extend((0..self.root_count).map(|i| (i, None)));
+                    layers.push(Layer::Root(*root, inputs, states.clone()));
+                    layers.extend(self.error_layers(states, &arg.steps, fixed));
+                } else {
+                    let seeds = cache.seeds.get_or_init(|| self.all(arg));
+                    states.extend(seeds.iter().map(|&i| (i, None)));
+                    layers.push(Layer::Root(*root, inputs, states.clone()));
+                }
                 continue;
             }
             if states
@@ -841,7 +901,7 @@ impl Graph<'_> {
                 let mut arms = Vec::new();
                 for arg in args {
                     let mut arm = inputs.clone();
-                    arms.push(self.error_layers(&mut arm, &arg.steps));
+                    arms.push(self.error_layers(&mut arm, &arg.steps, fixed));
                     states.append(&mut arm);
                 }
                 layers.push(Layer::Union(arms));

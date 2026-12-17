@@ -150,7 +150,7 @@ impl<'a> ErrorUnion<'a> {
             let i = self.input;
             let choices = [(i, Some("client")), (i, Some("server"))];
             let sections = std::iter::once(arg.steps.as_slice()).chain(self.suffix.iter().copied());
-            let mut results = graph.error_results(choices.into(), sections, Goal::Set);
+            let mut results = graph.error_results(choices.into(), sections, Goal::Set, None);
             let [client, server] =
                 choices.map(|state| results.remove(&state).unwrap_or_default().collect());
             let [left, right] = &mut self.covered;

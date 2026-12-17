@@ -10,6 +10,9 @@ const INVALID: &str = include_str!("../../fixtures/selectors/invalid.smithy");
 const BOUND: &str = include_str!("../../fixtures/selectors/bound.smithy");
 const RESTATED: &str = include_str!("../../fixtures/selectors/restated.smithy");
 const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S }";
+const ERROR_ROOT: &str =
+    ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
+const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
 const NESTED_MEMBERSHIP: &str = "operation:in(:is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(< operation, operation))";
 const NESTED_SET: &str = "operation :is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(< operation, operation)";
 
@@ -205,6 +208,11 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server] < operation) :is(< operation, operation)", "@mark operation S { errors: [Missing] }", false; "set suffix converges on the operation")]
 #[test_case(NESTED_MEMBERSHIP, "@mark operation S { errors: [Missing] }", false; "nested membership converges after outer union")]
 #[test_case(NESTED_SET, "@mark operation S { errors: [Missing] }", false; "nested set converges after outer union")]
+#[test_case(&format!("{ERROR_ROOT} :is(< operation, operation)"), MISSING_ERROR, false; "error root converges after suffix")]
+#[test_case(&format!(":is(:is({ERROR_ROOT}, blob), integer) :is(< operation, operation)"), MISSING_ERROR, false; "error root converges after nested unions")]
+#[test_case(&format!("operation:in({ERROR_ROOT} :is(< operation, operation))"), MISSING_ERROR, false; "error root membership converges")]
+#[test_case(&format!("{ERROR_ROOT} operation"), MISSING_ERROR, true; "error root misses client")]
+#[test_case(&format!("operation:in(:is({ERROR_ROOT}, blob) < operation)"), MISSING_ERROR, true; "error root membership misses server")]
 #[test_case("operation :is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(structure, operation)", "@mark operation S { errors: [Missing] }", true; "nested set needs a common result")]
 #[test_case("operation -[error]-> :is([trait|error=client] :root(operation), [trait|error=server] < operation)", "@mark operation S { errors: [Missing] }", false; "root and local choices converge")]
 #[test_case("operation -[error]-> :is([trait|error=client] :root(operation), [trait|error=server] :root(blob))", "@mark operation S { errors: [Missing] }", true; "disjoint roots do not converge")]
@@ -1088,6 +1096,8 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("structure :not(:is(*, *) $s(integer) :test($s(*)) integer) [var|s]", "@mark structure A {}", None; "successful predicate restores capture after reset")]
 #[test_case("structure :not(:is(*, *) $s(integer) :test($s(*) integer)) [var|s]", "@mark structure A {}", None; "failed predicate restores capture after reset")]
 #[test_case(NESTED_SET, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "nested set resolved client")]
+#[test_case(&format!("{ERROR_ROOT} :is(< operation, operation)"), "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "error root resolved client")]
+#[test_case(&format!("{ERROR_ROOT} :is(< operation, operation)"), "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "error root resolved server")]
 #[test_case(NESTED_SET, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "nested set resolved server")]
 #[test_case(NESTED_MEMBERSHIP, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "nested membership resolved client")]
 #[test_case(NESTED_MEMBERSHIP, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "nested membership resolved server")]
@@ -1407,6 +1417,17 @@ fn cached_root_membership_across_many_applications(selector: &str) {
     check_marked_selector(selector, &body, None);
 }
 
+#[test_case(512, ":is(:is(:root(string), blob), integer)"; "error root unrelated 512")]
+#[test_case(2048, ":is(:is(:root(string), blob), integer)"; "error root unrelated 2048")]
+#[test_case(2048, &format!("{ERROR_ROOT} :is(< operation, operation) :root(string)"); "error root shared continuation")]
+fn membership_with_missing_error(count: usize, selector: &str) {
+    let mut body = String::from("operation O { errors: [Missing] }\n");
+    for index in 0..count {
+        writeln!(body, "@mark string S{index}").unwrap();
+    }
+    check_unknown_targets(&format!("string:in({selector})"), &body, 1);
+}
+
 #[test_case(256, ":is(:root(operation), blob)"; "union 256")]
 #[test_case(512, ":is(:root(operation), blob)"; "union 512")]
 #[test_case(512, ":is(:root(operation), structure)"; "mixed root 512")]
@@ -1422,7 +1443,11 @@ fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
         )
         .unwrap();
     }
-    let text = marked_selector_source(&format!("operation -[error]-> {suffix}"), &body);
+    check_unknown_targets(&format!("operation -[error]-> {suffix}"), &body, count);
+}
+
+fn check_unknown_targets(selector: &str, body: &str, count: usize) {
+    let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
     assert_eq!(report.diagnostics.len(), count);
