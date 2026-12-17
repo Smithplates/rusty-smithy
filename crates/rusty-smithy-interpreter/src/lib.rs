@@ -942,7 +942,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             if let Some(diagnostic) = unstable {
                 expansion.diagnostics.insert(0, diagnostic);
             } else if let step @ (binding::MarkerStep::Retry | binding::MarkerStep::Unstable) =
-                markers.advance(parents, &expansion, model, candidates)
+                markers.advance(parents, &expansion, model, declarations, candidates)
             {
                 if matches!(step, binding::MarkerStep::Unstable) {
                     let id = markers.unstable_root(&expansion);
