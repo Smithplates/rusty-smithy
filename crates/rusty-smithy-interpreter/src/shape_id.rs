@@ -45,6 +45,10 @@ impl<'a> ShapeId<'a> {
         Self { root, member }
     }
 
+    pub(super) fn is_root(&self) -> bool {
+        self.member.is_none()
+    }
+
     pub(super) fn resolve<'s>(
         &self,
         scope: Scope<'s>,

@@ -220,6 +220,35 @@ fn rejects_invalid_collection_default(empty: &str, invalid: &str) {
     assert_eq!(&input[error.span], invalid);
 }
 
+#[test_case("structure S { field: [Missing] = [\"x\"]\n}", &["[Missing]"], false; "rejected inline list skips its default")]
+#[test_case("list L { member: Missing }\nstructure S { field: L = [\"x\"]\n}", &[], true; "resolved named list still checks its default")]
+fn checks_defaults_only_on_resolved_collection_targets(
+    body: &str,
+    targets: &[&str],
+    checks_default: bool,
+) {
+    let input = format!("$version: \"2.1\"\nnamespace example\n{body}");
+    let doc = fixture(&input, targets);
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let mut expected = vec![(
+        DiagnosticKind::UnknownTarget("example#Missing".into()),
+        "Missing",
+    )];
+    if checks_default {
+        expected.push((
+            DiagnosticKind::InvalidDefaultValue("example#S$field".into()),
+            "[\"x\"]",
+        ));
+    }
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &input[error.primary.span]))
+        .collect();
+    assert_eq!(findings, expected);
+}
+
 // Fixtures use exactly one space after a map colon and no other internal gaps.
 fn fixture_target(start: usize, text: &str) -> Target {
     let span = start..start + text.len();
@@ -349,6 +378,44 @@ fn unresolved_map_leaves_keep_independent_locations() {
     );
     assert_eq!(&input[key.primary.span.clone()], "Missing");
     assert_eq!(&input[value.primary.span.clone()], "Absent");
+}
+
+#[test_case("use api#T\n", "T$missing", "missing", Some("api#T"); "imported missing member")]
+#[test_case("", "api#T$missing", "missing", None; "absolute missing member")]
+#[test_case("use api#T\n", "T$member", "member", Some("api#T"); "imported existing member")]
+#[test_case("", "api#T$member", "member", None; "absolute existing member")]
+fn rejects_member_ids_as_inline_leaves(
+    import: &str,
+    leaf: &str,
+    member: &str,
+    related: Option<&str>,
+) {
+    let target = format!("[{leaf}]");
+    let input = format!("// café\nnamespace example\n{import}structure S {{ field: {target} }}");
+    let doc = fixture(&input, &[&target]);
+    let types = parse_document("namespace api\nlist T { member: String }").unwrap();
+    let files = [("input", &doc), ("api", &types)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::UnknownTarget(format!("api#T${member}"))
+    );
+    assert_eq!(error.primary.source, "input");
+    assert_eq!(&input[error.primary.span.clone()], leaf);
+    assert_eq!(
+        error.related.as_ref().map(|range| {
+            assert_eq!(range.source, "input");
+            &input[range.span.clone()]
+        }),
+        related
+    );
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.message, error.kind.to_string());
+    assert_eq!(strict.span, error.primary.span);
 }
 
 #[test_case("{Integer: Missing}", "Integer"; "invalid key with unresolved value")]

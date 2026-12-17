@@ -39,6 +39,9 @@ The local `names` override keeps its slot and shares the list used by `groups`.
 Java reports `Model` at `depth.smithy:3:38` (fourth opener) and `Target`
 at `key.smithy:3:27` (map opener). Rust's preview parser rejects the fourth
 opener; assembly locates invalid keys at the key target itself.
+For `field: [Missing] = ["x"]`, both report only the unresolved leaf. With
+`list L { member: Missing }` and `field: L = ["x"]`, Rust also checks the
+default because `L` resolves. Java reports only the unresolved leaf.
 Java's `SyntheticShapeValidator` warns on the reserved prefix. Rust documents
 the recommendation and errors on actual collisions, with both source ranges.
 Generated shapes and members are outside Rust's `apply` lookup, so attempts
