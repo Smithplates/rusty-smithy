@@ -173,7 +173,7 @@ impl Model {
             if let Some(other) = names.insert(contextual.to_ascii_lowercase(), id)
                 && (service.rename.contains_key(id)
                     || service.rename.contains_key(other)
-                    || !self.compatible(id, other))
+                    || !self.may_be_compatible(id, other, incomplete))
             {
                 let subject = if service.rename.contains_key(other) {
                     other
@@ -223,9 +223,19 @@ impl Model {
     }
 
     // Only simple shapes and lists of compatible shapes get the name exception.
-    fn compatible<'a>(&'a self, mut left: &'a str, mut right: &'a str) -> bool {
+    fn may_be_compatible<'a>(
+        &'a self,
+        mut left: &'a str,
+        mut right: &'a str,
+        incomplete: Option<&BTreeSet<String>>,
+    ) -> bool {
         let mut visited = BTreeSet::new();
         while visited.insert((left, right)) {
+            // A witness can lose either the shape or a list's member edge.
+            // Only a complete comparison can disprove the name exception.
+            if incomplete.is_some_and(|ids| ids.contains(left) || ids.contains(right)) {
+                return true;
+            }
             match (self.shapes.get(left), self.shapes.get(right)) {
                 (Some(ResolvedShape::List(a)), Some(ResolvedShape::List(b))) => {
                     if !self.has_equivalent_traits(left, right)
