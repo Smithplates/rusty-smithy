@@ -291,10 +291,16 @@ impl<'a> Parser<'a> {
         if !self.take("(") {
             let start = self.0;
             let name = self.literal()?;
-            if trait_key && !Parser(name).is_trait_id() {
-                self.0 = start;
-                return None;
-            }
+            let name = if trait_key {
+                if !Parser(name).is_trait_id() {
+                    self.0 = start;
+                    return None;
+                }
+                // Canonicalize only trait-map keys, never node properties.
+                name.strip_prefix("smithy.api#").unwrap_or(name)
+            } else {
+                name
+            };
             return Some(Key(name));
         }
         self.skip_space();

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use aho_corasick::{AhoCorasick, AhoCorasickKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 
 use rusty_smithy_ast::{
     is_valid_absolute_root_id, is_valid_identifier,
@@ -903,6 +903,9 @@ fn contains_any(left: &[Cow<'_, str>], right: &[Cow<'_, str>]) -> bool {
         _ => {
             let Ok(matcher) = AhoCorasick::builder()
                 .kind(Some(AhoCorasickKind::NoncontiguousNFA))
+                // We only need existence. Leftmost matching stops suffix
+                // output propagation at terminal states.
+                .match_kind(MatchKind::LeftmostLongest)
                 .prefilter(false)
                 .build(right.iter().map(|needle| needle.as_bytes()))
             else {

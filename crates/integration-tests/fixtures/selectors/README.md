@@ -410,6 +410,8 @@ Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals
 itself as a set. Nulls can prevent equality, but a projection can never
 be a proper subset of itself.
+Relative trait keys and their `smithy.api#` spellings refer to the same
+path, even if the trait is optional. Object field names stay literal.
 Java `4a9450b` confirms these cases in resolved models.
 
 An identical required numeric scalar matches `<=` and `>=` but cannot
@@ -445,7 +447,9 @@ Aho-Corasick automaton for the right alternatives and search each
 left value separately, including when the left side is a singleton.
 Repeated right operand paths are removed before expansion, and equal
 needles are coalesced after case folding. Empty needles still match
-present text, including empty text.
+present text, including empty text. The matcher only checks existence,
+so it uses leftmost matching to avoid copying suffix output lists into
+terminal states.
 Numeric ordering compares one left extreme against right values
 using exact number ordering.
 
@@ -486,6 +490,17 @@ Duplicate-heavy substring timings from the same test profile:
 | 512-element projection repeated 64 times | 0.49 s | 0.03 s |
 | 512-element projection repeated 128 times | 0.90 s | 0.02 s |
 | 512-element projection repeated 512 times | Not rerun | 0.01 s |
+
+Overlapping-suffix timings and peak RSS include assembly. Each case
+uses 256 short `a…` needles plus one long needle.
+
+| Long needle | Before | After | Peak RSS before → after |
+| --- | ---: | ---: | ---: |
+| 32 KiB of `b` | 0.053 s | 0.057 s | 16,316 → 16,268 KiB |
+| 8 KiB of `a` | 0.183 s | 0.093 s | 31,204 → 15,232 KiB |
+| 16 KiB of `a` | 0.301 s | 0.119 s | 47,736 → 15,116 KiB |
+| 32 KiB of `a` | 0.536 s | 0.181 s | 81,180 → 15,884 KiB |
+| `z` followed by 32 KiB of `a` | 9.759 s | 0.198 s | 81,656 → 15,756 KiB |
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}

@@ -697,6 +697,11 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} ^= '\u{212a}.extra#_'])", false; "absolute key prefix is invalid before case folding")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} ^= '\u{212a}.extra#_' i])", true; "folded absolute key prefix can be completed")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(length)} != @{trait|(length)}])", false; "same unknown scalar cannot differ from itself")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|documentation} != @{trait|smithy.api#documentation}])", false; "relative and qualified optional trait are identical")]
+#[test_case("error", MISSING_ERROR, ":not([@trait: @{smithy.api#documentation} != @{documentation}])", false; "trait aliases are identical within trait scope")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|documentation} = @{trait|smithy.api#documentation}]", true; "identical trait aliases do not guarantee presence")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|documentation} != @{trait|example#documentation}])", true; "same trait name in another namespace can differ")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|documentation} != @{trait|Smithy.api#documentation} i])", true; "folding does not alias a different trait namespace")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {!=} @{trait|(keys)}])", false; "same nonnull key projection equals itself")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<<} @{trait|(keys)}])", false; "same key projection cannot be a proper subset")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)} {<<} @{trait|(values)}])", false; "same nullable projection cannot be a proper subset")]
@@ -1721,6 +1726,7 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
 #[test_case("^=", r#"["ABZ","zzz"]"#, r#"["a","abq"]"#, true; "prefix search finds a matching left value")]
 #[test_case("$=", r#"["zBÄ🙂","zzz"]"#, r#"["ä🙂","qBÄ🙂"]"#, true; "suffix search folds Unicode before reversing")]
 #[test_case("*=", r#"["zABZ","zzz"]"#, r#"["a","abq"]"#, true; "substring search keeps the shorter covering needle")]
+#[test_case("*=", r#"["longpathab"]"#, r#"["longpathabx","ab"]"#, true; "substring search finds a suffix before a longer needle completes")]
 #[test_case("*=", r#"["zABZ","zzz"]"#, r#"["abq","abc"]"#, false; "substring search does not match a lexicographic predecessor")]
 #[test_case("*=", r#"[null,""]"#, r#"["unmatched",""]"#, true; "empty needle can match empty text")]
 #[test_case("*=", "[null]", r#"["unmatched",""]"#, false; "empty needle cannot match null")]
@@ -1792,6 +1798,35 @@ fn duplicate_substring_projection_operands(repetitions: usize) {
     check_document_selector(
         &format!(r#"{{a:"haystack",b:[{right}]}}"#),
         &format!("[@trait|example#info|x: @{{a}} *= {alternatives}'not a match' i]"),
+        false,
+    );
+}
+
+#[test_case("'documentation'", "'smithy.api#documentation'", true; "object fields with trait-like names remain distinct")]
+#[test_case("'documentation'", "'smithy.api#nullField'", false; "trait-like null field still cannot witness inequality")]
+fn scoped_trait_aliases_leave_object_keys_literal(left: &str, right: &str, accepted: bool) {
+    check_document_selector(
+        r#"{documentation:"plain","smithy.api#documentation":"qualified","smithy.api#nullField":null}"#,
+        &format!("[@trait|example#info|x: @{{{left}}} != @{{{right}}}]"),
+        accepted,
+    );
+}
+
+#[test_case(32_768, "b", false; "disjoint 32 kib")]
+#[test_case(8_192, "a", false; "nested suffixes 8 kib")]
+#[test_case(16_384, "a", false; "nested suffixes 16 kib")]
+#[test_case(32_768, "a", false; "nested suffixes 32 kib")]
+#[test_case(32_768, "a", true; "nested suffixes after a distinct prefix 32 kib")]
+fn overlapping_substring_needles(size: usize, fill: &str, distinct_prefix: bool) {
+    let mut right = String::new();
+    for length in 1..=256 {
+        write!(right, "\"{}\",", "a".repeat(length)).unwrap();
+    }
+    let prefix = if distinct_prefix { "z" } else { "" };
+    write!(right, "\"{prefix}{}\"", fill.repeat(size)).unwrap();
+    check_document_selector(
+        &format!(r#"{{a:"xyz",b:[{right}]}}"#),
+        "[@trait|example#info|x: @{a} *= @{b|(values)}]",
         false,
     );
 }
