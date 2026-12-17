@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::mem::discriminant;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 
@@ -1051,6 +1052,77 @@ impl<'a> Resolved<'a> {
     }
 }
 
+#[derive(Default)]
+struct CommonText<'a> {
+    candidates: Vec<String>,
+    unbounded: Vec<Part<'a>>,
+}
+
+impl<'a> CommonText<'a> {
+    // Summarize unbounded alternatives until a literal or finite domain supplies candidates.
+    fn excludes_common_text(
+        &mut self,
+        part: Part<'a>,
+        text: Option<&str>,
+        insensitive: bool,
+    ) -> bool {
+        if self.candidates.is_empty() {
+            if let Some(text) = text {
+                self.candidates.push(text.to_owned());
+            } else if let Some(values) = part.finite_values() {
+                self.candidates.extend(
+                    values.filter_map(|value| value.text(insensitive).map(Cow::into_owned)),
+                );
+            } else {
+                return self.excludes_unbounded(part, insensitive);
+            }
+            return self.unbounded.drain(..).any(|previous| {
+                self.candidates
+                    .retain(|text| previous.text_equals(text, insensitive) != Some(false));
+                self.candidates.is_empty()
+            });
+        }
+        self.candidates.retain(|candidate| {
+            text.map_or_else(
+                || part.text_equals(candidate, insensitive) != Some(false),
+                |text| candidate == text,
+            )
+        });
+        self.candidates.is_empty()
+    }
+
+    fn excludes_unbounded(&mut self, part: Part<'a>, insensitive: bool) -> bool {
+        let kind = discriminant(&part);
+        let mut same_kind = None;
+        for previous in &mut self.unbounded {
+            if previous.text_equality(part, insensitive) == Some(false) {
+                return true;
+            }
+            if discriminant(previous) == kind {
+                same_kind = Some(previous);
+            }
+        }
+        let Some(previous) = same_kind else {
+            self.unbounded.push(part);
+            return false;
+        };
+        // Compatible members already have the same owner under the comparison's case rules.
+        match (previous, part) {
+            (Part::UnknownLength(bound), Part::UnknownLength(other)) => {
+                *bound = (*bound).max(other);
+            }
+            (
+                Part::PartialId(Root { exclude_error }),
+                Part::PartialId(Root {
+                    exclude_error: other,
+                }),
+            ) => *exclude_error |= other,
+            _ => {}
+        }
+        false
+    }
+}
+
 struct ProjectionIndex<'a> {
     texts: HashSet<Cow<'a, str>>,
     has_null: bool,
@@ -1508,22 +1580,15 @@ impl Comparison<'_> {
             return self.matches_fragments(lhs, values);
         }
         if self.operator == "!=" {
-            let has_required_value = lhs
-                .parts
-                .iter()
-                .any(|part| part.has_unknown_text() && !part.is_nullable());
-            if lhs.projection != Projection::Absent || has_required_value {
-                return self.matches_inequality(lhs, values, has_required_value);
-            }
+            return self.matches_inequality(lhs, values);
         }
-        if self.operator == "=" && lhs.projection != Projection::Absent {
+        if lhs.projection != Projection::Absent {
             let left = lhs.index(self.insensitive);
-            return values.any(|rhs| {
-                rhs.parts
-                    .iter()
-                    .filter_map(|part| part.text(self.insensitive))
-                    .any(|text| left.texts.contains(&text))
-            });
+            return !left.texts.is_empty()
+                && values.flat_map(|rhs| rhs.parts).any(|part| {
+                    part.text(self.insensitive)
+                        .is_some_and(|text| left.texts.contains(&text))
+                });
         }
         values.any(|rhs| {
             lhs.parts.iter().any(|a| {
@@ -1537,47 +1602,38 @@ impl Comparison<'_> {
     fn matches_inequality<'a>(
         &self,
         lhs: &Resolved<'_>,
-        mut values: impl Iterator<Item = Resolved<'a>>,
-        has_required_value: bool,
+        values: impl Iterator<Item = Resolved<'a>>,
     ) -> bool {
         let left = lhs.index(self.insensitive);
+        let unknown = left.unknown.iter().filter(|part| !part.is_nullable());
+        let has_unknown = unknown.clone().next().is_some();
         let count = left.texts.len();
-        if count == 0 && !has_required_value {
+        if count == 0 && !has_unknown {
             return false;
         }
-        let mut first = None;
-        let single = (count == 1).then(|| left.texts.iter().next()).flatten();
-        values.any(|rhs| {
-            rhs.parts.iter().any(|part| {
-                let Some(text) = part.text(self.insensitive) else {
-                    return part.has_unknown_text()
-                        && (count > 1 && !part.is_nullable()
-                            || single.is_some_and(|text| {
-                                part.text_equals(text, self.insensitive) == Some(false)
-                            })
-                            || has_required_value
-                                && lhs.parts.iter().any(|value| {
-                                    value.has_unknown_text()
-                                        && compare(value, part, "!=", self.insensitive)
-                                }));
-                };
-                if count > 1 || (count == 1 && !left.texts.contains(&text)) {
+        let only_text = left.texts.iter().next();
+        let mut right = CommonText::default();
+        values.flat_map(|rhs| rhs.parts).any(|part| {
+            if let Some(text) = part.text(self.insensitive) {
+                if count > 1 || only_text.is_some_and(|left| left != &text) {
                     return true;
                 }
-                if !has_required_value {
-                    return false;
-                }
-                // Even an unknown required value cannot equal two distinct texts.
-                if let Some(previous) = &first {
-                    return previous != &text;
-                }
-                let differs = lhs.parts.iter().any(|value| {
-                    value.has_unknown_text()
-                        && value.text_equals(&text, self.insensitive) == Some(false)
-                });
-                first = Some(text.into_owned());
-                differs
-            })
+                return has_unknown
+                    && (right.excludes_common_text(part, Some(&text), self.insensitive)
+                        || unknown
+                            .clone()
+                            .any(|left| left.text_equals(&text, self.insensitive) == Some(false)));
+            }
+            part.has_unknown_text()
+                && !part.is_nullable()
+                && (count > 1
+                    || only_text.is_some_and(|text| {
+                        part.text_equals(text, self.insensitive) == Some(false)
+                    })
+                    || unknown
+                        .clone()
+                        .any(|left| compare(left, &part, "!=", self.insensitive))
+                    || has_unknown && right.excludes_common_text(part, None, self.insensitive))
         })
     }
 
@@ -2054,7 +2110,33 @@ fn matches_fragment(left: &str, right: &str, operator: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Member, Part, PartialError, Resolved, Root, Segment, may_compare};
+    use super::{CommonText, Member, Part, PartialError, Resolved, Root, Segment, may_compare};
+
+    #[test]
+    fn common_text_keeps_the_strongest_length_bound_in_one_class() {
+        let mut common = CommonText::default();
+        for bound in 0..=4096 {
+            assert!(!common.excludes_common_text(Part::UnknownLength(bound), None, false));
+        }
+        assert!(!common.excludes_common_text(Part::UnknownLength(1), None, false));
+        assert_eq!(common.unbounded.len(), 1);
+        assert!(common.excludes_common_text(Part::Text("4095"), Some("4095"), false));
+    }
+
+    #[test]
+    fn common_text_keeps_the_case_folded_root_key_exclusion() {
+        let mut common = CommonText::default();
+        for exclude_error in [false, true, false] {
+            assert!(!common.excludes_common_text(
+                Part::PartialId(Root { exclude_error }),
+                None,
+                true,
+            ));
+        }
+        assert_eq!(common.unbounded.len(), 1);
+        let error = crate::operation::ERROR;
+        assert!(common.excludes_common_text(Part::Text(error), Some(error), true));
+    }
 
     #[test]
     fn inherited_member_suffix_requires_an_identifier_after_the_separator() {

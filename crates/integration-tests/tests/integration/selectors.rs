@@ -25,8 +25,14 @@ const REVERSED_GATE: &str =
 const INDEPENDENT_GATE: &str = "operation:not(:not(-[error]-> [id|name=A][trait|error=client]) :test(-[error]-> [id|name=B][trait|error=client]))";
 const TOPDOWN_EXCLUSION: &str =
     "operation:topdown(:not(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])";
+const CONTRADICTORY_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server]):not(-[error]-> [trait|error=server]))";
+const COMPLEMENTARY_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]), :test(-[error]-> [trait|error=server]):not(-[error]-> [trait|error=client]))";
+const INDEPENDENT_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [id|name=A][trait|error=client]):not(-[error]-> [id|name=B][trait|error=client]), :test(-[error]-> [id|name=A][trait|error=server]))";
 const SPLIT_TOPDOWN: &str = "operation:topdown(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
 const SPLIT_TEST: &str = "operation:test(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_NOT: &str = ":not(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const ROOT_NEGATED_TEST: &str =
+    "operation:test(-[error]-> [trait|error=client,server]):not(-[error]-> [trait|error=client])";
 const SPLIT_IN: &str = "operation:in(:is([id|name=A] -[error]-> [trait|error=client] <-[error]- [id|name=A], [id|name=B] -[error]-> [trait|error=server] <-[error]- [id|name=B]))";
 const SPLIT_ROOT: &str = " :root([id|name=Z])";
 const SHARED_ERROR: &str =
@@ -238,6 +244,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)|(first)=SMITHY.API#ERROR i]))", MISSING_DATA, false; "absent error key cannot be first after folding")]
 #[test_case("structure:test(> member > :not([trait|error=client] :test(< member) [trait|error=server]))", MISSING_DATA, false; "nested traversal returns to same error choice")]
 #[test_case("structure:test(> member > :not([trait|error=client] :test([trait|error=server] < member)))", MISSING_DATA, false; "nested traversal prefix shares the input error choice")]
+#[test_case("structure:test(> member > :recursive(:not([trait|error=client] < member) < member))", MISSING_DATA, true; "recursive negation cannot assume an optional error is absent")]
+#[test_case("structure:test(> member > :not([trait|error=client] < member) < member)", MISSING_DATA, true; "direct negation cannot assume an optional error is absent")]
+#[test_case("structure:test(> member > :recursive(:not([trait|error=other] < member) < member))", MISSING_DATA, false; "recursive negation can exclude an impossible error class")]
 #[test_case("structure:test(> member > :not([trait|error ?= false] :test([trait|error] < member)))", MISSING_DATA, false; "nested traversal prefix preserves assigned error absence")]
 #[test_case("structure:test(> member > :not([@trait: @{error} ?= false] :test([@trait: client = @{smithy.api#error}] < member)))", MISSING_DATA, false; "scoped right operand sees assigned absence before nested traversal")]
 #[test_case("structure:test(> member > :not([trait|error=client] :in([trait|error=server] < member >)))", MISSING_DATA, false; "nested membership prefix shares the input error choice")]
@@ -261,6 +270,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
 #[test_case("resource[trait|error ?= false][trait|error ?= false]:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "grouped filters retain ordinary negation on resolved resources")]
+#[test_case("resource[trait|error ?= false][trait|error ?= false]:not(-[put]-> [trait|error=client])", MISSING_PUT, false; "grouped ordinary negation works without a required error target")]
 #[test_case("structure:test(> member > :not(< member > [trait|error=client] [trait|error=server]))", MISSING_DATA, false; "direct traversal shares its destination error choice")]
 #[test_case("structure:test(> member > :not(:is(< member > [trait|error=client]) [trait|error=server]))", MISSING_DATA, false; "union arm shares its destination choice with the suffix")]
 #[test_case("structure:test(> member > :not(:is(< member > [trait|error=client]) [trait|error=client]))", MISSING_DATA, true; "union arm can share a compatible destination choice")]
@@ -281,6 +291,11 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:test(-[put]-> [trait|documentation|(length) >= 0])", MISSING_PUT, true; "optional trait has no guaranteed length")]
 #[test_case("resource:not(-[put]-> [trait|documentation ?= false])", "@mark resource S { put: Missing }", false; "missing put need not lack documentation")]
 #[test_case("resource:test(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", true; "missing put cannot supply a destination trait")]
+#[test_case("resource:test(-[put]-> :not([trait|error=client] :test([trait|error=server])))", MISSING_PUT, false; "test cannot read an incompatible initial error choice")]
+#[test_case("resource:test(-[put]-> :not([trait|error=client] :topdown([trait|error=server])))", MISSING_PUT, false; "topdown cannot read an incompatible initial error choice")]
+#[test_case("resource:test(-[put]-> :not([trait|error=client] :topdown([trait|error=client])))", MISSING_PUT, true; "topdown admits a compatible initial error choice")]
+#[test_case("resource:test(-[put]-> :not([trait|error=client] :topdown(*, [trait|error=client])))", MISSING_PUT, false; "topdown exclusion observes the initial error choice")]
+#[test_case("resource:test(-[put]-> :not(:topdown([trait|error=client]) [trait|error=server]))", MISSING_PUT, false; "topdown keeps the choice on an unchanged output")]
 #[test_case("resource:is(:not(-[put]->), :test(-[read]->))", "@mark resource S { put: Missing, read: Get }\n@readonly operation Get {}", false; "resolved read provides a positive alternative to negated put")]
 #[test_case("service:not(-[operation]->)", "@mark service S with [Missing] {}", false; "unknown mixin need not supply an operation")]
 #[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
@@ -593,6 +608,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(values)=client])", "@mark operation S { errors: [Missing] }", true; "projected error value remains uncertain")]
 #[test_case("operation:not(-[error]-> [trait|error!=other])", "@mark operation S { errors: [Missing] }", true; "both legal values differ from other")]
 #[test_case("operation:not(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", false; "client is not guaranteed under negation")]
+#[test_case("operation[trait|error ?= false][trait|error ?= false]:not(-[error]-> [trait|error=client])", MISSING_ERROR, false; "grouped ordinary negation still accepts an unproven client")]
+#[test_case("operation:test(-[error]-> [trait|error ?= true][trait|error ?= true]:not(< operation -[error]-> [trait|error=client]))", MISSING_ERROR, true; "grouped negation still checks a pinned error choice")]
 #[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "sequential negations cannot exclude both values")]
 #[test_case("operation:is(:test(:not(-[error]-> [trait|error=client]), service) :not(-[error]-> [trait|error=server]))", MISSING_ERROR, true; "pure union arm combines wrapped exclusions")]
 #[test_case("operation:not(-[error]-> [@: @{trait|error} = client]):not(-[error]-> [@: server = @{trait|smithy.api#error}])", MISSING_ERROR, true; "root scoped operands retain both required error exclusions")]
@@ -1271,6 +1288,28 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
 #[test_case("enum [@trait: @{enum|(values)|(values)|(first)} $= '']", false; "first enum field always matches the empty suffix")]
 #[test_case("enum [@trait: @{enum|(values)|(values)|(first)} *= '']", false; "first enum field always matches the empty substring")]
 #[test_case("enum [trait|enum|(values)|(values)|(first) != a,b]", false; "first enum field differs from at least one distinct alternative")]
+#[test_case("enum [trait|enum|(values)|(values) != a,b]", false; "required enum fields differ from at least one distinct alternative")]
+#[test_case("enum [@trait: @{enum|(values)|(values)} != @{enum|(values)|(keys)}]", false; "required enum fields differ from at least one required key")]
+#[test_case("enum [@trait: @{enum|(values)|(values)} != 6]", false; "required enum name differs from a decimal")]
+#[test_case("enum [@trait: @{enum|(values)|(values)} != a,A i]", true; "folded duplicates do not prove inequality for projected fields")]
+#[test_case("enum [@trait: @{enum|(values)|(values)} != a, @{enum|(values)|documentation}]", true; "optional right documentation cannot complete distinct alternatives")]
+#[test_case("enum [@trait: @{enum|(values)|value} != 1, @{enum|(values)|(length)}]", false; "enum wire differs from one or the entry length")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|(length)}, 1]", false; "entry length is disjoint from one before a literal alternative")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|(keys)|(first)}, @{enum|(values)|(length)}]", false; "enum wire differs from the first key or its entry length")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|name}, @{enum|(values)|(length)}]", false; "an earlier required name rules out every length candidate")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|name}, @{enum|(values)|name|(length)}]", false; "required identifier and decimal alternatives are disjoint")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|name|(length)}, @{enum|(values)|name}]", false; "required decimal and identifier alternatives are disjoint")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|name}, @{enum|(values)|name|(length)} i]", false; "folding keeps required identifiers and decimals disjoint")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|name}, @{enum|(values)|value} i]", true; "folded identifier and wire alternatives may share text")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|name|(length)}, @{enum|(values)|value|(length)}]", true; "two required unknown lengths overlap")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|name}, @{enum|(values)|documentation|(length)}]", true; "optional decimal cannot make the required domains disjoint")]
+#[test_case("enum [@trait: @{enum|(values)|documentation} != @{enum|(values)|name}, @{enum|(values)|name|(length)}]", true; "optional left text cannot witness disjoint unbounded alternatives")]
+#[test_case("enum [@trait: @{enum|(values)|value} != 2, @{enum|(values)|(length)}]", true; "two remains common to both right alternatives")]
+#[test_case("enum [@trait: @{enum|(values)|value} != 2, '2', @{enum|(values)|(length)} i]", true; "folded duplicate text cannot remove a common entry length")]
+#[test_case("enum [@trait: @{enum|(values)|value} != @{enum|(values)|(keys)|(first)|(length)|(length)}, @{enum|(values)|(length)}]", true; "overlapping right length domains cannot prove inequality")]
+#[test_case("enum [@trait: @{enum|(values)|value} != 1, @{enum|(values)|deprecated}]", true; "optional disjoint deprecation cannot witness inequality")]
+#[test_case("enum [@trait: @{enum|(values)|documentation} != 1, @{enum|(values)|(length)}]", true; "optional left documentation cannot witness disjoint inequality")]
+#[test_case("enum [@trait: @{enum|(values)|tags|(values)} != a,b]", true; "optional tag projection cannot witness inequality")]
 #[test_case("enum [@trait: @{enum|(values)|(keys)} != @{enum|(values)|(values)|(first)}]", false; "one required enum key differs from the first field")]
 #[test_case("enum [@trait: @{enum|(values)|(values)|(first)} != a,A i]", true; "folded duplicate alternatives do not prove inequality")]
 #[test_case("enum [@trait: @{enum|(values)|documentation|(first)} *= '']", true; "optional first documentation cannot prove an empty substring match")]
@@ -1650,6 +1689,38 @@ fn incomplete_conditional_filters(selector: &str, body: &str, rejected: bool) {
     check_incomplete_relationship(selector, body, None, rejected);
 }
 
+#[test_case(CONTRADICTORY_FILTER_ARMS, "@mark operation S { errors: [Missing] }", 1, Some("example#S"); "contradictory arms cannot qualify the operation")]
+#[test_case("operation:is(:test(service, -[error]-> [trait|error=client]):not(-[error]-> [trait|error=client]), :test(service, -[error]-> [trait|error=server]):not(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "multi-argument tests retain contradictory guards")]
+#[test_case("operation:is(:not(-[error]-> [trait|error=client]):test(-[error]-> [trait|error=client]), :not(-[error]-> [trait|error=server]):test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "reversed contradictory arms cannot qualify the operation")]
+#[test_case("operation:is(:in(-[error]-> [trait|error=client] <-[error]-):test(:not(-[error]-> [trait|error=client])), :in(-[error]-> [trait|error=server] <-[error]-):test(:not(-[error]-> [trait|error=server])))", MISSING_ERROR, 1, Some("example#S"); "wrapped negation conflicts with the membership guard")]
+#[test_case("operation:is(:is(:test(-[error]-> [trait|error=client]), service):not(-[error]-> [trait|error=client]), :is(:test(-[error]-> [trait|error=server]), service):not(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "input preserving alternatives retain their neighboring exclusions")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, MISSING_ERROR, 1, None; "compatible arms cover both choices")]
+#[test_case("operation:is(:test(service, -[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]), :test(service, -[error]-> [trait|error=server]):not(-[error]-> [trait|error=client]))", MISSING_ERROR, 1, None; "multi-argument tests retain complementary guards")]
+#[test_case("operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client][trait|documentation]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "possible documentation prevents a definite client witness")]
+#[test_case("operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server][trait|documentation]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, None; "opposite endpoint value rules out possible documentation")]
+#[test_case(INDEPENDENT_FILTER_ARMS, "@mark operation S { errors: [A, B] }", 2, Some("example#S"); "independent exclusion leaves the both clients gap")]
+#[test_case(&format!("operation:is({INDEPENDENT_FILTER_ARMS}, :test(-[error]-> [id|name=B][trait|error=client]))"), "@mark operation S { errors: [A, B] }", 2, None; "an independent arm covers the remaining gap")]
+fn negation_in_guarded_filter_arms(
+    selector: &str,
+    body: &str,
+    unresolved: usize,
+    rejected: Option<&str>,
+) {
+    check_guarded_selection(selector, body, unresolved, rejected);
+}
+
+#[test_case(CONTRADICTORY_FILTER_ARMS, "client", Some("example#S"); "client does not satisfy conflicting gates")]
+#[test_case(CONTRADICTORY_FILTER_ARMS, "server", Some("example#S"); "server does not satisfy conflicting gates")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, "client", None; "client satisfies its compatible arm")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, "server", None; "server satisfies its compatible arm")]
+fn resolved_negation_in_guarded_filter_arms(selector: &str, value: &str, rejected: Option<&str>) {
+    check_marked_selector(
+        selector,
+        &format!("@mark operation S {{ errors: [E] }}\n@error(\"{value}\") structure E {{}}"),
+        rejected,
+    );
+}
+
 #[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z", None; "split topdown starts converge on the same output")]
 #[test_case("", "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "split topdown starts emit distinct outputs")]
 #[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent topdown starts can both miss the shared output")]
@@ -1659,7 +1730,8 @@ fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
 
 #[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
 #[test_case(&format!("[trait|error ?= false]{SPLIT_TEST}[trait|error ?= false]{SPLIT_ROOT}"), SHARED_ERROR, None; "grouped test guards converge at a shared root")]
-#[test_case(&format!("[trait|error ?= false]operation:not(-[error]-> [trait|error=client])[trait|error ?= false]{SPLIT_ROOT}"), SHARED_ERROR, Some("example#Z"); "grouped exclusion still needs a definite miss")]
+#[test_case(&format!("operation:not(-[error]-> [trait|error=client]){SPLIT_ROOT}"), SHARED_ERROR, None; "ordinary negation can reach a shared root")]
+#[test_case(&format!("[trait|error ?= false]operation:not(-[error]-> [trait|error=client])[trait|error ?= false]{SPLIT_ROOT}"), SHARED_ERROR, None; "grouped ordinary negation can reach a shared root")]
 #[test_case(&format!("{SPLIT_IN}{SPLIT_ROOT}"), SHARED_ERROR, None; "membership guards converge at a shared root")]
 #[test_case(&format!(":is({SPLIT_TEST}, blob){SPLIT_ROOT}"), SHARED_ERROR, None; "union arm retains test guards through its suffix")]
 #[test_case(&format!("string:not(:root({SPLIT_TEST}{SPLIT_ROOT}))"), SHARED_ERROR, Some("example#Z"); "negation sees the guaranteed shared root")]
@@ -1667,6 +1739,87 @@ fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
 #[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent test guards can both miss the shared root")]
 fn split_predicate_outputs(selector: &str, body: &str, rejected: Option<&str>) {
     check_guarded_selection(selector, body, 2, rejected);
+}
+
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_NOT}{SPLIT_ROOT}"), Some("example#Z"); "direct contradictory guards cannot reach the root")]
+#[test_case(&format!("[trait|error ?= false]{SPLIT_TEST}[trait|error ?= false]{SPLIT_NOT}{SPLIT_ROOT}"), Some("example#Z"); "grouped contradictory guards cannot reach the root")]
+#[test_case(&format!("[trait|error ?= false]{SPLIT_TEST}[trait|error ?= false]:not(:is([id|name=A] -[error]-> [trait|error=server], [id|name=B] -[error]-> [trait|error=client])){SPLIT_ROOT}"), None; "grouped compatible guards converge at the root")]
+#[test_case(&format!(":is({SPLIT_TEST}{SPLIT_NOT}){SPLIT_ROOT}"), Some("example#Z"); "singleton union preserves contradictory guards")]
+#[test_case(&format!("operation{SPLIT_NOT}{}{SPLIT_ROOT}", SPLIT_TEST.strip_prefix("operation").unwrap()), Some("example#Z"); "reversed contradictory guards cannot reach the root")]
+#[test_case(&format!("{SPLIT_TEST}:not(:is([id|name=A] -[error]-> [trait|error=server], [id|name=B] -[error]-> [trait|error=client])){SPLIT_ROOT}"), None; "compatible guards still converge at the root")]
+#[test_case(&format!("operation:not(:is([id|name=A] -[error]-> [trait|error=server], [id|name=B] -[error]-> [trait|error=client])){}{SPLIT_ROOT}", SPLIT_TEST.strip_prefix("operation").unwrap()), None; "reversed compatible guards still converge at the root")]
+#[test_case(&format!("{SPLIT_TEST} :root(operation){SPLIT_NOT}{SPLIT_ROOT}"), None; "root can continue through the other operation")]
+fn guarded_root_exclusions(selector: &str, rejected: Option<&str>) {
+    check_guarded_selection(selector, SHARED_ERROR, 2, rejected);
+}
+
+#[test_case("", None; "ordinary exclusion after an optional split can reach the root")]
+#[test_case(":test(-[error]-> [trait|error=client])", Some("example#Z"); "optional split keeps the exclusion for an earlier positive guard")]
+fn optional_choice_preserves_exclusions(prefix: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "operation{prefix} -[input]-> > member > :is([trait|error ?= false], [trait|error], < service) \
+             < member < structure <-[input]- :not(-[error]-> [trait|error=client]){SPLIT_ROOT}"
+        ),
+        "operation S { input: Holder, errors: [E] }\nstructure Holder { x: Other }\n@mark string Z",
+        2,
+        rejected,
+    );
+}
+
+#[test_case("server", Some("example#Z"); "opposite exclusions across a root cannot both hold")]
+#[test_case("client", None; "repeated exclusions across a root remain satisfiable")]
+fn exclusions_join_across_roots(value: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "operation:not(-[error]-> [trait|error=client]) :root(operation) :not(-[error]-> [trait|error={value}]) :root(string)"
+        ),
+        "operation S { errors: [E] }\n@mark string Z",
+        1,
+        rejected,
+    );
+}
+
+#[test_case("operation:not(-[error]-> [trait|error=client]):is(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server])) :root(string)"; "preceding exclusion reaches the individual positive arms")]
+#[test_case("operation:is(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server])):not(-[error]-> [trait|error=client]) :root(string)"; "following exclusion reaches the individual positive arms")]
+fn exclusion_keeps_positive_alternatives_separate(selector: &str) {
+    check_guarded_selection(
+        selector,
+        "operation S { errors: [E] }\n@mark string Z",
+        1,
+        Some("example#Z"),
+    );
+}
+
+#[test_case(512, false; "512 incompatible root guard pairs")]
+#[test_case(2048, false; "2048 incompatible root guard pairs")]
+#[test_case(2048, true; "2048 compatible root guard pairs")]
+fn shared_root_exclusion_scaling(pairs: usize, compatible: bool) {
+    let positive = ":is([id|name ^= A] -[error]-> [trait|error=client], [id|name ^= B] -[error]-> [trait|error=server])";
+    let excluded = if compatible {
+        ":is([id|name ^= A] -[error]-> [trait|error=server], [id|name ^= B] -[error]-> [trait|error=client])"
+    } else {
+        positive
+    };
+    let mut body = String::from("@mark string Z\n");
+    for i in 0..pairs {
+        writeln!(body, "operation A{i} {{ errors: [E{i}] }}").unwrap();
+        writeln!(body, "operation B{i} {{ errors: [E{i}] }}").unwrap();
+    }
+    check_guarded_selection(
+        &format!("operation:test({positive}):not({excluded}) :root(string)"),
+        &body,
+        2 * pairs,
+        (!compatible).then_some("example#Z"),
+    );
+}
+
+#[test_case(ROOT_NEGATED_TEST; "exhaustive positive leaves ordinary negation uncertain")]
+#[test_case("operation:test(-[error]-> [trait|error=client,server]):is(operation):not(-[error]-> [trait|error=client])"; "identity union does not constrain ordinary negation")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):is(operation):test(-[error]-> [trait|error=client,server])"; "identity union preserves reversed ordinary negation")]
+#[test_case(&format!(":is({ROOT_NEGATED_TEST})"); "wrapped exhaustive positive leaves negation uncertain")]
+fn unconditional_positive_with_exclusion(selector: &str) {
+    check_incomplete_relationship(selector, MISSING_ERROR, None, false);
 }
 
 #[test_case(6, None; "matching pairs cover all three error choices")]
@@ -2888,6 +3041,8 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
 #[test_case("*=", r#"["A\u212aÄ"]"#, r#"["other","kä"]"#, true; "singleton substring keeps unicode folding")]
 #[test_case(">=", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", true; "ordering uses an exact extreme")]
 #[test_case(">", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", false; "strict ordering rejects equal extrema")]
+#[test_case("!=", "[null,null]", r#"["a","b"]"#, false; "null left projection cannot differ from required alternatives")]
+#[test_case("!=", r#"["a","b"]"#, "[null,null]", false; "null right projection cannot witness inequality")]
 fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accepted: bool) {
     check_document_selector(
         &format!("{{a:{left},b:{right}}}"),
@@ -3205,24 +3360,17 @@ fn check_distinct_errors(count: usize, selector: &str) {
     check_unknown_targets(selector, &body, count);
 }
 
-#[test]
-fn nested_traversal_can_reach_an_independent_error_choice() {
-    let text = marked_selector_source(
-        "structure:test(> member > [id|name=Missing] :not([trait|error=client] :test(< member < structure > member > [trait|error=server])))",
+#[test_case("Other", Some("example#S"); "independent target can be server")]
+#[test_case("Unreachable", None; "unreachable target cannot supply server")]
+fn nested_traversal_can_reach_an_independent_error_choice(name: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "structure:test(> member > [id|name=Missing] :not([trait|error=client] :test(< member < structure > member > [id|name={name}] [trait|error=server])))"
+        ),
         "@mark structure S { x: Missing, y: Other }",
+        2,
+        rejected,
     );
-    let document = parse_document(&text).unwrap();
-    let report = assemble_with_diagnostics(&[("test", &document)]);
-    let [first, second, error] = report.diagnostics.as_slice() else {
-        panic!("{report:?}");
-    };
-    assert!(matches!(&first.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"));
-    assert!(matches!(&second.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Other"));
-    assert!(
-        matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
-        if target == "example#S" && trait_id == "example#mark")
-    );
-    assert_eq!(&text[error.primary.span.clone()], "@mark");
 }
 
 #[test_case("structure $d(> member >) :not([var|d|trait|error=other])", "@mark structure S { x: A, y: B }", 2; "multiple optional errors exclude illegal classes")]

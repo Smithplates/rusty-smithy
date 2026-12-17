@@ -106,7 +106,8 @@ impl Step<'_> {
             Self::Type(_) => 0,
             Self::Attribute(attr) => usize::from(attr.reads_error_value()),
             Self::Local(_) => 1,
-            Self::Test(args) => args
+            // Topdown can emit its input before visiting any child.
+            Self::Test(args) | Self::TopDown(args) => args
                 .iter()
                 .map(|arg| InputPrefix::sequence(&arg.selector.steps).reads)
                 .sum(),
