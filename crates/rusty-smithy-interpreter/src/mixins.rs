@@ -332,6 +332,27 @@ impl Model {
         Ok(())
     }
 
+    fn merge_member_target(
+        &self,
+        id: &str,
+        first: &mut ResolvedMember,
+        next: &ResolvedMember,
+    ) -> Result<bool, Kind> {
+        // Rejected spellings provide no target, but still reserve member order.
+        if next.target.is_empty() {
+            return Ok(false);
+        }
+        if first.target.is_empty() {
+            self.check_inherited_target(id, next)?;
+            first.target.clone_from(&next.target);
+            return Ok(true);
+        }
+        if first.target != next.target {
+            return Err(Kind::MixinConflict(format!("{id}${}", next.name)));
+        }
+        Ok(false)
+    }
+
     /// Whether a user shape's effective `@private` excludes this namespace.
     #[must_use]
     pub fn is_target_private_from(&self, target: &str, namespace: &str) -> bool {
@@ -390,12 +411,12 @@ impl Model {
                     .map_err(|kind| (position, kind))?;
             }
             for field in base.members() {
-                if let Some(&(slot, _)) = slots.get(field.name.as_str()) {
-                    if has_conflicting_target(&fields[slot], field) {
-                        return Err((
-                            position,
-                            Kind::MixinConflict(format!("{id}${}", field.name)),
-                        ));
+                if let Some((slot, origin)) = slots.get_mut(field.name.as_str()) {
+                    if self
+                        .merge_member_target(id, &mut fields[*slot], field)
+                        .map_err(|kind| (position, kind))?
+                    {
+                        *origin = position;
                     }
                 } else {
                     self.check_inherited_target(id, field)
@@ -430,12 +451,9 @@ impl Model {
         }
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
-                if has_conflicting_target(&fields[slot], field) {
-                    return Err((
-                        position,
-                        Kind::MixinConflict(format!("{id}${}", field.name)),
-                    ));
-                }
+                let _ = self
+                    .merge_member_target(id, &mut fields[slot], field)
+                    .map_err(|kind| (position, kind))?;
             } else {
                 fields.push(field.clone());
             }
@@ -465,9 +483,4 @@ impl Model {
 
 fn namespace(id: &str) -> &str {
     id.split_once('#').map_or("", |(namespace, _)| namespace)
-}
-
-fn has_conflicting_target(first: &ResolvedMember, next: &ResolvedMember) -> bool {
-    // A rejected spelling supplies neither a graph edge nor a comparable target.
-    !first.target.is_empty() && !next.target.is_empty() && first.target != next.target
 }

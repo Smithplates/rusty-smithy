@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::ops::Range;
 
 use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, Target};
@@ -50,7 +50,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         io_uses: &mut operation::IoUses,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let (fields, aggregate) = self.resolve_members(file, shape, diagnostics);
+        let (fields, aggregate) = self.resolve_members(file, &id, shape, diagnostics);
         let definition = match &shape.kind {
             ShapeKind::Operation { properties, .. } => {
                 ResolvedShape::Operation(operation::resolve(
@@ -58,7 +58,8 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     file,
                     io_uses,
                     &mut |id, shape, diagnostics| {
-                        let (fields, aggregate) = self.resolve_members(file, shape, diagnostics);
+                        let (fields, aggregate) =
+                            self.resolve_members(file, &id, shape, diagnostics);
                         self.insert_shape(
                             file,
                             id,
@@ -112,12 +113,16 @@ impl<'a, 'd> Resolver<'a, 'd> {
     fn resolve_members(
         &mut self,
         file: &FileResolver<'_, 'a>,
+        id: &str,
         shape: &'a Shape,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (Vec<ResolvedMember>, Aggregate<'a>) {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
+        let check_duplicates = !shape.mixins.is_empty()
+            && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let mut local_names = HashSet::new();
         for (index, member) in members.iter().enumerate() {
             let (target, _, inline) = if matches!(member.target, Target::EnumValue(_))
                 && !matches!(shape.kind, ShapeKind::Enum { .. })
@@ -128,6 +133,17 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 self.resolve(file, &member.target, 0, diagnostics)
             };
             aggregate.add_inline(index, inline);
+            // A caller-edited AST may repeat a local declaration. Diagnose it
+            // before expansion can fold both declarations into one override.
+            if check_duplicates && !local_names.insert(member.name.value.as_str()) {
+                let member_id = format!("{id}${}", member.name.value);
+                diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
+                    primary: SourceRange::new(file.source, &member.name.span),
+                    related: None,
+                });
+                continue;
+            }
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
                 target,

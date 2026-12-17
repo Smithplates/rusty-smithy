@@ -13,6 +13,115 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("", "Bad", "x: Integer = \"wrong\"\n", "", "\"wrong\""; "known local target after rejected parent")]
+#[test_case("@mixin structure Good { x: Integer }\n", "Bad, Good", "", "\napply S$x @default(\"wrong\")", "@default(\"wrong\")"; "known later parent target after rejected parent")]
+fn rejected_mixin_target_keeps_known_member_type(
+    good: &str,
+    parents: &str,
+    members: &str,
+    apply: &str,
+    expected_span: &str,
+) {
+    let source = format!(
+        "{HEADER}@mixin structure Bad {{ x: Missing }}\n\
+         {good}structure S with [{parents}] {{ {members}}}{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [unknown, invalid] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(unknown.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[unknown.primary.span.clone()], "Missing");
+    assert_eq!(
+        invalid.kind,
+        Kind::InvalidDefaultValue("example#S$x".into())
+    );
+    assert_eq!(&source[invalid.primary.span.clone()], expected_span);
+}
+
+#[test_case("other"; "later resolved inherited target visible")]
+#[test_case("example"; "later resolved inherited target private")]
+fn recovered_mixin_target_respects_visibility(namespace: &str) {
+    let parents = parse_document(
+        "namespace other\n@private string Hidden\n\
+         @mixin structure Bad { x: Missing }\n@mixin structure Good { x: Hidden }",
+    )
+    .unwrap();
+    let source = format!("namespace {namespace}\nstructure S with [other#Bad, other#Good] {{}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("parents", &parents), ("model", &doc)]);
+    assert!(report.model.is_none());
+    let (unknown, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(unknown.kind, Kind::UnknownTarget("other#Missing".into()));
+    if namespace == "other" {
+        assert!(rest.is_empty(), "{rest:?}");
+    } else {
+        let [private] = rest else {
+            panic!("{rest:?}");
+        };
+        assert_eq!(
+            private.kind,
+            Kind::PrivateInheritedTarget {
+                member: "example#S$x".into(),
+                target: "other#Hidden".into(),
+            }
+        );
+        assert_eq!(&source[private.primary.span.clone()], "other#Good");
+    }
+}
+
+#[test_case("Bad, First, Second", "", "Second"; "conflicting later parent")]
+#[test_case("Bad, First", "x: String", "First"; "conflicting local override")]
+fn recovered_mixin_target_still_checks_conflicts(parents: &str, members: &str, conflict: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure Bad {{ x: Missing }}\n\
+         @mixin structure First {{ x: Integer }}\n@mixin structure Second {{ x: String }}\n\
+         structure S with [{parents}] {{ {members} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [unknown, mismatch] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(unknown.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(mismatch.kind, Kind::MixinConflict("example#S$x".into()));
+    assert_eq!(&source[mismatch.primary.span.clone()], conflict);
+}
+
+#[test_case("", "String"; "unmixed control")]
+#[test_case(" with [M]", "String"; "duplicate inherited override")]
+#[test_case(" with [M]", "Integer"; "duplicate inherited override with different target")]
+#[test_case(" with [Empty]", "String"; "duplicate new member on mixed shape")]
+fn edited_ast_duplicate_local_member_is_rejected(mixins: &str, target: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure M {{ x: String }}\n@mixin structure Empty {{}}\n\
+         structure S{mixins} {{ x: String, duplicate: {target} }}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected a shape");
+    };
+    let rusty_smithy_ast::ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected a structure");
+    };
+    members[1].name.value = "x".into();
+    let files = [("edited", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [duplicate] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        duplicate.kind,
+        Kind::MemberCaseConflict("example#S$x".into(), "example#S$x".into())
+    );
+    assert_eq!(duplicate.primary.source, "edited");
+    assert_eq!(&source[duplicate.primary.span.clone()], "duplicate");
+    assert_eq!(assemble(&files).unwrap_err().span, duplicate.primary.span);
+}
+
 #[test_case(false; "IDL writer")]
 #[test_case(true; "JSON writer")]
 fn writers_reject_duplicate_constructed_operation_errors(json: bool) {
