@@ -101,3 +101,15 @@ Pinned Java and Rust accept the selector above. Filtering the member with
 target `String`; a predicate there must still see the correct starting
 shape. `structure :test(:is($s(*), $s(integer))) [var|s]` succeeds because
 the first emission ends the test before the second branch can clear `s`.
+
+Pinned Java also accepts `structure :test(:recursive(:is($s(*), $s(integer)))) [var|s]`.
+Reversing the alternatives produces `TraitTarget` at 4:1. Each discovery
+reaches the predicate immediately; recursive expansion follows FIFO order.
+With `@mark service Api { operations: [Get] }` and `operation Get {}`,
+`service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]` succeeds.
+Adding `operation` inside the test after `:topdown` makes it fail: the
+child overwrites `s` only if the parent did not end the test.
+
+For `service :topdown(resource) operation`, binding `Get` directly to
+`Api` and through resource `R` leaves `Get` unqualified on its first visit.
+Java reports `TraitTarget` and `SingleOperationBinding` on `@mark operation Get {}`.

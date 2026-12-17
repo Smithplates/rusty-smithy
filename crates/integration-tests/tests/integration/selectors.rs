@@ -335,8 +335,31 @@ fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
 #[test_case("integer:test(:root(string))", "@mark integer N\nstring S", true; "root existence ignores input membership")]
 #[test_case("integer:not(blob :root(string))", "@mark integer N\nstring S", true; "empty prefix does not restart at root")]
 #[test_case("integer:in(:root(number) integer)", "@mark integer N", true; "steps can filter cached root")]
+#[test_case("service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", true; "topdown stops before child writes")]
+#[test_case("service :test(:topdown(*, $s(*) integer) operation) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", false; "topdown resumes after rejected parent")]
+#[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", true; "failed predicate on A cannot hide B")]
+#[test_case("structure $s(*) > member > string:test(${s} [id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", true; "shared string predicate retries for B")]
 fn selector_review_boundaries(selector: &str, body: &str, accepted: bool) {
     check_marked_selector(selector, body, accepted);
+}
+
+#[test_case("resource"; "simple qualification")]
+#[test_case("$s(*) resource"; "qualification with capture")]
+fn topdown_first_visit_fixes_qualification(qualifier: &str) {
+    let text = format!(
+        "$version: \"2.0\"\nnamespace example\n@trait(selector: \"service :topdown({qualifier}) operation\") structure mark {{}}\n\
+         service Api {{ operations: [Get] resources: [R] }}\nresource R {{ operations: [Get] }}\n@mark operation Get {{}}"
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let [binding, selector] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(&binding.kind, DiagnosticKind::MultipleBindings(id) if id == "example#Get"));
+    assert!(
+        matches!(&selector.kind, DiagnosticKind::InvalidTraitTarget { target, .. } if target == "example#Get")
+    );
+    assert_eq!(&text[selector.primary.span.clone()], "@mark");
 }
 
 #[test_case("structure $s(*) > member ${s}", true; "return to starting shape")]
@@ -354,6 +377,13 @@ fn selector_review_boundaries(selector: &str, body: &str, accepted: bool) {
 #[test_case("structure > member $owner(< structure) > string ${owner}", true; "capture after traversal")]
 #[test_case("structure :test($s(*) integer, ${s}) [var|s]", true; "failed alternative keeps its write")]
 #[test_case("structure :test(:is($s(*), $s(integer))) [var|s]", true; "stop on first predicate emission")]
+#[test_case("structure :test(:recursive(:is($s(*), $s(integer)))) [var|s]", true; "recursive stops before sibling writes")]
+#[test_case("structure :test(:recursive(:is($s(integer), $s(*)))) [var|s]", false; "recursive keeps first empty capture")]
+#[test_case("structure :not(:recursive(:is($s(*) integer, structure > member, structure :root([id=example#B]))) integer) [var|s|id|member=b]", true; "recursive expands discoveries FIFO")]
+#[test_case("structure $s(:is(*, > member)) :test(${s} $s(integer) member)", true; "active read survives replacement")]
+#[test_case("member $owner(< structure) ${owner}", true; "unmarked member selects its owner")]
+#[test_case(":is(integer, :is(string, member $owner(< structure) ${owner}))", true; "nested union can change targets")]
+#[test_case("structure $s(*) :in(:root(integer))", false; "bound root membership requires same shape")]
 #[test_case("structure $s(*) :test(:root(string $s(*))) :in(${s})", true; "root cannot overwrite outer capture")]
 #[test_case("structure $s(*) [@var|s: @{id|name}=A && @{var|s|id|name}=A]", true; "captured shapes retain variables")]
 #[test_case("structure [@: @{var|missing} {=} @{var|unset}]", true; "unset variables are empty projections")]
@@ -447,6 +477,7 @@ fn check_document_selector(value: &str, selector: &str, accepted: bool) {
 }
 
 #[test_case("string:in(:root(string))"; "direct root membership")]
+#[test_case(":is(integer, :is(blob, string $s(*))) :in(:root(string))"; "nested filter union with bound root membership")]
 #[test_case("string $x(:root(string)) :in(${x})"; "captured root membership")]
 fn cached_root_membership_across_many_applications(selector: &str) {
     let mut text = format!(
@@ -458,6 +489,16 @@ fn cached_root_membership_across_many_applications(selector: &str) {
     let document = parse_document(&text).unwrap();
     let model = assemble(&[("test", &document)]).unwrap();
     assert_eq!(model.shapes.len(), 2049);
+}
+
+#[test]
+fn variable_predicate_stops_on_deep_fanout() {
+    let steps = "${all} ".repeat(4096);
+    check_marked_selector(
+        &format!("structure $all(:root(*)) :test({steps})"),
+        "@mark structure A {}",
+        true,
+    );
 }
 
 #[test]

@@ -41,6 +41,22 @@ enum Step<'a> {
     TopDown(Vec<Predicate<'a>>),
 }
 
+impl Step<'_> {
+    fn is_filter(&self) -> bool {
+        match self {
+            Self::Union(args) => args.iter().flatten().all(Self::is_filter),
+            Self::Recursive(arg) => arg.iter().all(Self::is_filter),
+            Self::Type(_)
+            | Self::Attribute(_)
+            | Self::Store(..)
+            | Self::Test(_)
+            | Self::Not(_)
+            | Self::In(_) => true,
+            _ => false,
+        }
+    }
+}
+
 // Nested predicates can revisit the same vertex along many paths.
 struct Predicate<'a> {
     steps: Selector<'a>,
@@ -58,12 +74,16 @@ impl<'a> Predicate<'a> {
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
         *self.results.borrow_mut().entry(i).or_insert_with(|| {
             let output = graph.select(&self.steps, Cow::Owned(Matches::from([i])));
-            if membership {
-                output.contains(&i)
-            } else {
-                !output.is_empty()
-            }
+            Self::accepts(&output, i, membership)
         })
+    }
+
+    fn accepts(output: &Matches, i: usize, membership: bool) -> bool {
+        if membership {
+            output.contains(&i)
+        } else {
+            !output.is_empty()
+        }
     }
 }
 
@@ -103,17 +123,7 @@ impl Graph<'_> {
     ) -> Cow<'s, Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
-        if steps.iter().all(|step| {
-            matches!(
-                step,
-                Step::Type(_)
-                    | Step::Attribute(_)
-                    | Step::Store(..)
-                    | Step::Test(_)
-                    | Step::Not(_)
-                    | Step::In(_)
-            )
-        }) {
+        if steps.iter().all(Step::is_filter) {
             let candidates = applications
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
@@ -171,7 +181,7 @@ impl Graph<'_> {
                 Step::In(arg) => current.to_mut().retain(|&i| arg.test(self, i, true)),
                 Step::Root(arg, results) => {
                     // Terminal predicates can test the cached set without copying it.
-                    current = Cow::Borrowed(results.get_or_init(|| self.all(arg).into_owned()));
+                    current = Cow::Borrowed(self.root(arg, results));
                 }
                 Step::Recursive(arg) => {
                     let mut visited = Matches::new();
@@ -182,9 +192,16 @@ impl Graph<'_> {
                     current = Cow::Owned(visited);
                 }
                 Step::TopDown(args) => {
-                    current = Cow::Owned(
-                        self.top_down(args, &current, |arg, i| arg.test(self, i, false)),
-                    );
+                    let mut output = Matches::new();
+                    for &start in current.iter() {
+                        let mut walk = Walk::new(start);
+                        while let Some(i) =
+                            walk.top_down(self, args, |arg, i| arg.test(self, i, false))
+                        {
+                            let _ = output.insert(i);
+                        }
+                    }
+                    current = Cow::Owned(output);
                 }
             }
         }
@@ -195,45 +212,77 @@ impl Graph<'_> {
         self.select(steps, Cow::Owned((0..self.nodes.len()).collect()))
     }
 
-    fn closure(&self, start: usize) -> Matches {
-        let mut pending = vec![start];
-        let mut visited = Matches::from([start]);
-        while let Some(i) = pending.pop() {
-            pending.extend(
-                self.nodes[i]
-                    .neighbors(false, &[])
-                    .filter(|&n| visited.insert(n)),
-            );
+    fn root<'s>(&self, steps: &[Step<'_>], results: &'s OnceCell<Matches>) -> &'s Matches {
+        results.get_or_init(|| self.all(steps).into_owned())
+    }
+
+    fn closure(&self, start: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut walk = Walk::new(start);
+        std::iter::from_fn(move || {
+            let (i, _) = walk.next()?;
+            walk.descend(self.nodes[i].neighbors(false, &[]), false);
+            Some(i)
+        })
+        .skip(1)
+    }
+}
+
+type Shapes<'a> = Box<dyn Iterator<Item = usize> + 'a>;
+
+// Keep one cursor per ancestor, even when the next predicate stops at
+// the first child of a wide graph.
+struct Walk<'a> {
+    pending: Vec<(Shapes<'a>, bool)>,
+    visited: Matches,
+}
+
+impl<'g> Walk<'g> {
+    fn new(start: usize) -> Self {
+        Self {
+            pending: vec![(Box::new(std::iter::once(start)), false)],
+            visited: Matches::new(),
         }
-        let _ = visited.remove(&start);
-        visited
+    }
+
+    fn descend(&mut self, children: impl Iterator<Item = usize> + 'g, matched: bool) {
+        self.pending.push((Box::new(children), matched));
+    }
+
+    fn next(&mut self) -> Option<(usize, bool)> {
+        while let Some((children, matched)) = self.pending.last_mut() {
+            if let Some(i) = children.find(|&i| self.visited.insert(i)) {
+                return Some((i, *matched));
+            }
+            drop(self.pending.pop());
+        }
+        None
     }
 
     fn top_down<'a>(
-        &self,
+        &mut self,
+        graph: &'g Graph<'_>,
         args: &'a [Predicate<'a>],
-        current: &Matches,
         mut test: impl FnMut(&'a Predicate<'a>, usize) -> bool,
-    ) -> Matches {
-        let mut pending: Vec<_> = current.iter().map(|&i| (i, false)).collect();
-        let mut visited = BTreeSet::new();
-        let mut result = Matches::new();
-        while let Some((i, inherited)) = pending.pop() {
-            let node = &self.nodes[i];
-            if !is_kind(node.kind, "serviceType") || !visited.insert((i, inherited)) {
+    ) -> Option<usize> {
+        while let Some((i, inherited)) = self.next() {
+            let node = &graph.nodes[i];
+            if !is_kind(node.kind, "serviceType") {
                 continue;
             }
             let matched =
                 (inherited || test(&args[0], i)) && !args.get(1).is_some_and(|arg| test(arg, i));
-            if matched {
-                let _ = result.insert(i);
+            let resources = node.neighbors(false, &["resource"]);
+            let operations = node.neighbors(false, &["operation"]);
+            if node.kind == "resource" {
+                self.descend(resources.chain(operations), matched);
+            } else {
+                self.descend(operations.chain(resources), matched);
             }
-            pending.extend(
-                node.neighbors(false, &["resource", "operation"])
-                    .map(|next| (next, matched)),
-            );
+            if matched {
+                return Some(i);
+            }
         }
-        result
+        None
     }
 }
 
