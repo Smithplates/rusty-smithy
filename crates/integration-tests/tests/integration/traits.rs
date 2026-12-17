@@ -493,6 +493,29 @@ fn applies_before_definition_and_resolves_argument_in_applying_file() {
     );
 }
 
+#[test_case("use defs#S\n", "S"; "imported root")]
+#[test_case("", "defs#S"; "absolute root")]
+fn applies_to_the_named_member_of_a_forward_declaration(import: &str, root: &str) {
+    let caller = parse_document(&format!(
+        "{HEADER}{import}apply {root}$second @required\n\
+         apply Local$second @documentation(\"local\")\n\
+         structure Local {{ second: String }}"
+    ))
+    .unwrap();
+    let defs =
+        parse_document("namespace defs\nstructure S { first: String, second: String }").unwrap();
+    let model = assemble(&[("caller", &caller), ("defs", &defs)]).unwrap();
+    assert_eq!(
+        model.traits.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["defs#S$second", "example.traits#Local$second"]
+    );
+    assert!(model.traits["defs#S$second"].contains_key("smithy.api#required"));
+    assert_eq!(
+        model.traits["example.traits#Local$second"]["smithy.api#documentation"],
+        Value::String("local".into())
+    );
+}
+
 #[test]
 fn resolves_imported_root_and_member_in_trait_arguments() {
     let caller = parse_document(&format!(
@@ -704,6 +727,42 @@ fn rejected_members_do_not_contribute_traits_but_explicit_apply_does() {
         "@documentation(\"external\")"
     );
     assert_eq!(conflict.related.as_ref().unwrap().source, "valid");
+}
+
+#[test_case("structure S { accepted: String }"; "accepted structure lacks member")]
+#[test_case("string S"; "accepted simple shape has no members")]
+fn external_apply_cannot_find_a_member_of_a_rejected_declaration(accepted: &str) {
+    let source = format!("{HEADER}use defs#S\napply S$onlyRejected @required");
+    let caller = parse_document(&source).unwrap();
+    let defs = parse_document(&format!(
+        "namespace defs\n{accepted}\nstructure Other {{ onlyRejected: String }}"
+    ))
+    .unwrap();
+    let rejected = parse_document("namespace defs\nstructure S { onlyRejected: String }").unwrap();
+    let report = assemble_with_diagnostics(&[
+        ("caller", &caller),
+        ("defs", &defs),
+        ("rejected", &rejected),
+    ]);
+    assert!(report.model.is_none());
+    let [duplicate, unknown] = report.diagnostics.as_slice() else {
+        panic!("expected a duplicate shape and unknown apply target");
+    };
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateShape("defs#S".into())
+    );
+    assert_eq!(duplicate.primary.source, "rejected");
+    assert_eq!(duplicate.related.as_ref().unwrap().source, "defs");
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownApplyTarget("defs#S$onlyRejected".into())
+    );
+    assert_eq!(unknown.primary.source, "caller");
+    assert_eq!(&source[unknown.primary.span.clone()], "S$onlyRejected");
+    let import = unknown.related.as_ref().unwrap();
+    assert_eq!(import.source, "caller");
+    assert_eq!(&source[import.span.clone()], "defs#S");
 }
 
 #[test_case("string Data", "example.traits#Data", None; "local non trait")]

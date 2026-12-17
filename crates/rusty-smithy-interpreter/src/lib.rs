@@ -183,7 +183,13 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 }
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
-type Declarations<'a> = BTreeMap<String, (usize, &'a Shape)>;
+type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
+
+struct Declaration<'a> {
+    file_index: usize,
+    shape: &'a Shape,
+    members: HashSet<&'a str>,
+}
 
 struct ImportBinding<'a> {
     target: &'a SpannedText,
@@ -214,14 +220,28 @@ fn index_declarations<'a, E>(
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
-                    let _ = entry.insert((file_index, shape));
+                    let members = match &shape.kind {
+                        ShapeKind::Simple(_) => HashSet::new(),
+                        ShapeKind::Structure { members, .. } => members
+                            .iter()
+                            .map(|member| member.name.value.as_str())
+                            .collect(),
+                    };
+                    let _ = entry.insert(Declaration {
+                        file_index,
+                        shape,
+                        members,
+                    });
                     continue;
                 }
                 Entry::Occupied(entry) => {
-                    let &(first, original) = entry.get();
+                    let original = entry.get();
                     (
                         entry.key().clone(),
-                        Some(SourceRange::new(files[first].0, &original.name.span)),
+                        Some(SourceRange::new(
+                            files[original.file_index].0,
+                            &original.shape.name.span,
+                        )),
                     )
                 }
                 Entry::Vacant(entry) => (entry.into_key(), None),

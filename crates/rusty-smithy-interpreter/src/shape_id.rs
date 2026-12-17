@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::{ShapeKind, SpannedText};
+use rusty_smithy_ast::SpannedText;
 
 use crate::{Declarations, ImportBinding, RootKind, prelude};
 
@@ -43,13 +43,9 @@ impl<'a> ShapeId<'a> {
                     .member
                     .is_none_or(|name| shape.members.iter().any(|member| member.name == name));
         }
-        declarations.get(self.root).is_some_and(|(_, shape)| {
-            self.member.is_none_or(|name| {
-                matches!(
-                    &shape.kind, ShapeKind::Structure { members, .. }
-                        if members.iter().any(|member| member.name.value == name)
-                )
-            })
+        declarations.get(self.root).is_some_and(|declaration| {
+            self.member
+                .is_none_or(|name| declaration.members.contains(name))
         })
     }
 }
