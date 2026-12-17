@@ -61,8 +61,9 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
-    /// Concatenate arrays or retain equal values. Leave conflicts unchanged.
-    pub(super) fn merge(&mut self, other: Self) -> bool {
+    /// Concatenate arrays or retain equal values. Return `false` on conflict
+    /// and leave the original value unchanged.
+    pub fn merge(&mut self, other: Self) -> bool {
         match (self, other) {
             (Self::Array(previous), Self::Array(values)) => {
                 previous.extend(values);
@@ -126,27 +127,43 @@ fn lower_node<E>(
 }
 
 pub(super) fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
+    compare_values(left, right).is_eq()
+}
+
+pub(super) fn compare_values(left: &MetadataValue, right: &MetadataValue) -> Ordering {
+    use MetadataValue::{Array, Boolean, Null, Number, Object, String};
+
     match (left, right) {
-        (MetadataValue::Number(left), MetadataValue::Number(right)) => {
-            are_numbers_equal(left, right)
+        (Number(left), Number(right)) => compare_number_nodes(left, right),
+        (Array(left), Array(right)) => left
+            .iter()
+            .zip(right)
+            .map(|(left, right)| compare_values(left, right))
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| left.len().cmp(&right.len())),
+        (Object(left), Object(right)) => left
+            .iter()
+            .zip(right)
+            .map(|((left_key, left), (right_key, right))| {
+                left_key
+                    .cmp(right_key)
+                    .then_with(|| compare_values(left, right))
+            })
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| left.len().cmp(&right.len())),
+        (String(left), String(right)) => left.cmp(right),
+        (Boolean(left), Boolean(right)) => left.cmp(right),
+        _ => {
+            let kind = |value: &MetadataValue| match value {
+                Null => 0,
+                Boolean(_) => 1,
+                Number(_) => 2,
+                String(_) => 3,
+                Array(_) => 4,
+                Object(_) => 5,
+            };
+            kind(left).cmp(&kind(right))
         }
-        (MetadataValue::Array(left), MetadataValue::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| are_equal(left, right))
-        }
-        (MetadataValue::Object(left), MetadataValue::Object(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|((left_key, left), (right_key, right))| {
-                        left_key == right_key && are_equal(left, right)
-                    })
-        }
-        _ => left == right,
     }
 }
 
@@ -178,13 +195,15 @@ impl<'a> NumberParts<'a> {
     }
 }
 
-fn are_numbers_equal(left: &str, right: &str) -> bool {
+fn compare_number_nodes(left: &str, right: &str) -> Ordering {
     if left == right {
-        return true;
+        return Ordering::Equal;
     }
     let left = NumberParts::split(left);
     let right = NumberParts::split(right);
-    left.is_decimal == right.is_decimal && left.compare(&right).is_eq()
+    left.is_decimal
+        .cmp(&right.is_decimal)
+        .then_with(|| left.compare(&right))
 }
 
 pub(super) fn compare_numbers(left: &str, right: &str) -> Ordering {
@@ -250,7 +269,7 @@ fn exponent_digits(exponent: &str) -> impl Iterator<Item = i128> {
 
 #[cfg(test)]
 mod tests {
-    use super::are_numbers_equal;
+    use super::compare_number_nodes;
 
     #[test]
     fn compares_numbers_exactly() {
@@ -283,8 +302,16 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(are_numbers_equal(left, right), equal, "{left} vs {right}");
-            assert_eq!(are_numbers_equal(right, left), equal, "{right} vs {left}");
+            assert_eq!(
+                compare_number_nodes(left, right).is_eq(),
+                equal,
+                "{left} vs {right}"
+            );
+            assert_eq!(
+                compare_number_nodes(right, left).is_eq(),
+                equal,
+                "{right} vs {left}"
+            );
         }
     }
 }

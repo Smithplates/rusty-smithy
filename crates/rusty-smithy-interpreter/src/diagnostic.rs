@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import or metadata value when applicable.
+    /// Related declaration, reference, or metadata value, when available.
     pub related: Option<SourceRange>,
 }
 
@@ -78,6 +78,8 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
+    /// A relationship or member targets a private shape in another namespace.
+    PrivateTarget(String),
     /// Invalid service or resource relationship.
     InvalidRelationship {
         /// Property keyword.
@@ -139,12 +141,18 @@ pub enum DiagnosticKind {
     InvalidRecursion(String),
     /// Cyclic mixin dependency.
     MixinCycle(String),
+    /// Effective markers and member targets do not stabilize in a dependency cycle.
+    UnstableMixinTargets(String),
     /// The referenced shape is not marked with `@mixin`.
     NotAMixin(String),
     /// Mixin and consuming shape have different types.
     MixinKind(String),
     /// An inherited member resolves to incompatible targets.
     MixinConflict(String),
+    /// Two effective member IDs differ only in case.
+    MemberCaseConflict(String, String),
+    /// A `with` clause references a private mixin in a different namespace.
+    PrivateMixin(String),
     /// A mixin cannot be an ordinary relationship target.
     MixinTarget(String),
     /// Resource mixins may only contribute traits.
@@ -159,6 +167,8 @@ pub enum DiagnosticKind {
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
     NotATrait(String),
+    /// A mixin used as a trait.
+    MixinTrait(String),
     /// Missing shape or member in an apply statement.
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
@@ -192,6 +202,8 @@ pub enum DiagnosticKind {
     IndexTarget(String),
     /// Only services can require indexes across their closure.
     IndexedTarget(String),
+    /// The indexed trait requires an object value.
+    InvalidIndexedValue(String),
     /// Wire indexes must fit a positive unsigned 16-bit integer.
     IndexRange(String),
     /// An indexable member has no wire index.
@@ -235,29 +247,18 @@ impl Diagnostic {
     }
 }
 
-fn write_conflicts(
-    f: &mut fmt::Formatter<'_>,
-    target: &str,
-    pairs: &[(String, String)],
-) -> fmt::Result {
-    write!(f, "conflicting traits on {target}")?;
-    for (left, right) in pairs {
-        write!(f, "; {left} conflicts with {right}")?;
-    }
-    Ok(())
-}
-
 impl fmt::Display for DiagnosticKind {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep diagnostic messages in one exhaustive match"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidTraitValue {
                 target,
-                trait_id,
+                trait_id: id,
                 reason,
-            } => write!(
-                f,
-                "invalid trait value for {trait_id} on {target}: {reason}"
-            ),
+            } => write!(f, "invalid trait value for {id} on {target}: {reason}"),
             Self::UnknownTraitField(target, id, path) => {
                 write!(f, "unknown structure field {path} in {id} on {target}")
             }
@@ -289,6 +290,9 @@ impl fmt::Display for DiagnosticKind {
                 first,
                 second,
             } => write!(f, "conflicting targets for ${member}: {first} and {second}"),
+            Self::PrivateTarget(id) => {
+                write!(f, "cannot target private shape {id} across namespaces")
+            }
             Self::InvalidMemberTarget(id) => write!(
                 f,
                 "service, resource, operation or dedicated input/output {id} cannot be a member target"
@@ -310,9 +314,21 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
             Self::MixinCycle(id) => write!(f, "cyclic mixin dependency on {id}"),
+            Self::UnstableMixinTargets(id) => {
+                write!(
+                    f,
+                    "cyclic elision and mixin targets are inconsistent at {id}"
+                )
+            }
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
             Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
             Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
+            Self::MemberCaseConflict(id, earlier) => {
+                write!(f, "member {id} conflicts with {earlier} by case")
+            }
+            Self::PrivateMixin(id) => {
+                write!(f, "private mixin {id} cannot be used outside its namespace")
+            }
             Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a relationship target"),
             Self::MixinResource(id) => write!(f, "resource mixin {id} cannot define properties"),
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
@@ -320,24 +336,26 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
+            Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
-            Self::InvalidEnumValue(id, expected) => {
-                write!(f, "expected {expected} enum value for {id}")
-            }
+            Self::InvalidEnumValue(id, kind) => write!(f, "expected {kind} enum value for {id}"),
             Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
             Self::InvalidMemberIndex => {
                 f.write_str("member index must be between 1 and 2147483647")
             }
             Self::IndexTarget(id) => write!(f, "idx cannot target {id}"),
             Self::IndexedTarget(id) => write!(f, "indexed cannot target {id}"),
-            Self::IndexRange(id) => write!(f, "idx on {id} must be an integer in 1..=65535"),
+            Self::InvalidIndexedValue(id) => write!(f, "indexed on {id} must be an object"),
+            Self::IndexRange(id) => {
+                write!(f, "idx on {id} must be an integer from 1 through 65535")
+            }
             Self::MissingIndex(id) => write!(f, "missing idx on {id}"),
             Self::DuplicateIndex(id, value) => write!(f, "duplicate idx {value} on {id}"),
             Self::IndexGap(id, first, last) => {
                 write!(f, "missing indexes {first} through {last} before {id}")
             }
-            Self::ConflictingTraits { target, pairs } => write_conflicts(f, target, pairs),
+            Self::ConflictingTraits { target, pairs } => fmt_conflicting_traits(f, target, pairs),
             Self::TraitConflict { target, trait_id } => {
                 write!(f, "conflicting trait {trait_id} on {target}")
             }
@@ -350,6 +368,18 @@ impl fmt::Display for DiagnosticKind {
             Self::MetadataConflict(key) => write!(f, "metadata conflict for key `{key}`"),
         }
     }
+}
+
+fn fmt_conflicting_traits(
+    f: &mut fmt::Formatter<'_>,
+    target: &str,
+    pairs: &[(String, String)],
+) -> fmt::Result {
+    write!(f, "conflicting traits on {target}")?;
+    for (left, right) in pairs {
+        write!(f, "; {left} conflicts with {right}")?;
+    }
+    Ok(())
 }
 
 impl From<Diagnostic> for AssemblyError {
