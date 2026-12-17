@@ -76,7 +76,7 @@ impl Model {
     pub(crate) fn service_closure<'a>(
         &'a self,
         root: &'a str,
-        alternatives: &BTreeMap<&str, Vec<super::EntityRef<'a>>>,
+        alternatives: &BTreeMap<&str, Vec<&'a ResolvedShape>>,
     ) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
         let mut pending = vec![root];
@@ -84,29 +84,24 @@ impl Model {
             if id.is_empty() || !seen.insert(id) {
                 continue;
             }
-            let Some(shape) = self.shapes.get(id) else {
-                continue;
-            };
-            if let Some(entity) = shape.entity() {
-                for definition in
-                    std::iter::once(&entity).chain(alternatives.get(id).into_iter().flatten())
-                {
+            for shape in self
+                .shapes
+                .get(id)
+                .into_iter()
+                .chain(alternatives.get(id).into_iter().flatten().copied())
+            {
+                if let Some(entity) = shape.entity() {
+                    pending.extend(entity.relationships().into_iter().map(|(_, target)| target));
+                } else if let ResolvedShape::Operation(op) = shape {
+                    pending.extend(op.errors.iter().map(String::as_str));
                     pending.extend(
-                        definition
-                            .relationships()
+                        [op.input.as_str(), op.output.as_str()]
                             .into_iter()
-                            .map(|(_, target)| target),
+                            .filter(|id| *id != UNIT),
                     );
+                } else if !matches!(shape, ResolvedShape::Enum(..)) {
+                    pending.extend(shape.members().iter().map(|member| member.target.as_str()));
                 }
-            } else if let ResolvedShape::Operation(op) = shape {
-                pending.extend(op.errors.iter().map(String::as_str));
-                pending.extend(
-                    [op.input.as_str(), op.output.as_str()]
-                        .into_iter()
-                        .filter(|id| *id != UNIT),
-                );
-            } else if !matches!(shape, ResolvedShape::Enum(..)) {
-                pending.extend(shape.members().iter().map(|member| member.target.as_str()));
             }
         }
         seen

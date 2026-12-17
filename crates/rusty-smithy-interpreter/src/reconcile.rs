@@ -286,6 +286,7 @@ fn unique_parents(parents: &[String]) -> impl Iterator<Item = &String> {
 fn replacements<'a>(
     file: Vec<Candidate<'a>>,
     mixins: &Parents,
+    mut cycles: mixins::Cycles,
 ) -> impl Iterator<Item = (Candidate<'a>, bool, BTreeSet<usize>)> {
     // Replace all changed edges from one document together, including removals.
     let same: Vec<_> = file
@@ -301,7 +302,9 @@ fn replacements<'a>(
         .filter(|(_, same)| !**same)
         .map(|(c, _)| (c.id.as_str(), c.parents.as_slice()))
         .collect();
-    let mut cycles = mixins::repeated_cycles(&changed, mixins);
+    for (id, positions) in mixins::repeated_cycles(&changed, mixins) {
+        cycles.entry(id).or_default().extend(positions);
+    }
     file.into_iter().zip(same).map(move |(candidate, same)| {
         let positions = cycles.remove(&candidate.id).unwrap_or_default();
         (candidate, same, positions)
@@ -316,7 +319,7 @@ pub(super) fn check_definitions<'a, E>(
     declarations: &Declarations<'a>,
     mut member_cases: BTreeMap<String, MemberCases<'a>>,
     emit: &mut Emit<'_, E>,
-) -> Result<Vec<Candidate<'a>>, E> {
+) -> Result<Vec<Vec<Candidate<'a>>>, E> {
     let mut entity_graphs = Vec::new();
     for id in mixins.keys() {
         let original = &declarations[id];
@@ -325,80 +328,84 @@ pub(super) fn check_definitions<'a, E>(
             .or_default()
             .check_inherited(id, &model.shapes[id], &original.inherited, emit)?;
     }
-    for (mut candidate, same_parents, cycles) in repeated
-        .into_iter()
-        .flat_map(|file| replacements(file, mixins))
-    {
-        candidate
-            .entity_locations
-            .check_candidate(&candidate, model, declarations, emit)?;
-        let Candidate {
-            id,
-            source,
-            shape,
-            parents,
-            ..
-        } = &candidate;
-        let original = &declarations[id];
-        let composed = if parents.is_empty() {
-            true
-        } else if !cycles.is_empty() {
-            for position in cycles {
-                emit(mixins::cycle_diagnostic(
-                    source,
-                    shape,
-                    &parents[position],
-                    position,
-                ))?;
+    let cycles = mixins::cross_file_cycles(&repeated, mixins);
+    for (file, cycles) in repeated.into_iter().zip(cycles) {
+        let mut changes = Vec::new();
+        for (mut candidate, same_parents, cycles) in replacements(file, mixins, cycles) {
+            candidate
+                .entity_locations
+                .check_candidate(&candidate, model, declarations, emit)?;
+            let Candidate {
+                id,
+                source,
+                shape,
+                parents,
+                ..
+            } = &candidate;
+            let original = &declarations[id];
+            let composed = if parents.is_empty() {
+                true
+            } else if !cycles.is_empty() {
+                for position in cycles {
+                    emit(mixins::cycle_diagnostic(
+                        source,
+                        shape,
+                        &parents[position],
+                        position,
+                    ))?;
+                }
+                false
+            } else {
+                expansion.compose_candidate(&mut candidate, model, declarations, emit)?
+            };
+            let Candidate {
+                id,
+                source,
+                shape,
+                definition,
+                parents,
+                ..
+            } = &candidate;
+            if composed {
+                let inherited = inherited_members(parents, declarations);
+                if !same_parents {
+                    let canonical = model.shapes[id].members();
+                    model.check_effective_target_visibility(
+                        id,
+                        (source, shape),
+                        definition
+                            .members()
+                            .iter()
+                            .filter(|field| !canonical.contains(field)),
+                        (&inherited, &candidate.failed),
+                        declarations,
+                        emit,
+                    )?;
+                }
+                member_cases
+                    .entry(id.clone())
+                    .or_default()
+                    .check_inherited(id, definition, &inherited, emit)?;
             }
-            false
-        } else {
-            expansion.compose_candidate(&mut candidate, model, declarations, emit)?
-        };
-        let Candidate {
-            id,
-            source,
-            shape,
-            definition,
-            parents,
-            ..
-        } = &candidate;
-        if composed {
-            let inherited = inherited_members(parents, declarations);
-            if !same_parents {
-                let canonical = model.shapes[id].members();
-                model.check_effective_target_visibility(
-                    id,
-                    (source, shape),
-                    definition
-                        .members()
-                        .iter()
-                        .filter(|field| !canonical.contains(field)),
-                    (&inherited, &candidate.failed),
-                    declarations,
-                    emit,
-                )?;
+            // Compare effective definitions only when all canonical parents were available.
+            if !composed
+                || !same_parents
+                || expansion.conflicts.contains(id.as_str())
+                || ((parents.is_empty() || expansion.available.contains(id.as_str()))
+                    && !model.shapes[id].is_equivalent(definition))
+            {
+                emit(Diagnostic {
+                    kind: Kind::IncompatibleShape(id.clone()),
+                    primary: SourceRange::new(source, &shape.name.span),
+                    related: Some(SourceRange::new(original.source, &original.shape.name.span)),
+                })?;
             }
-            member_cases
-                .entry(id.clone())
-                .or_default()
-                .check_inherited(id, definition, &inherited, emit)?;
+            if composed && definition.changes_entity_graph(&model.shapes[id]) {
+                changes.push(candidate);
+            }
         }
-        // Compare effective definitions only when all canonical parents were available.
-        if !composed
-            || !same_parents
-            || expansion.conflicts.contains(id.as_str())
-            || ((parents.is_empty() || expansion.available.contains(id.as_str()))
-                && !model.shapes[id].is_equivalent(definition))
-        {
-            emit(Diagnostic {
-                kind: Kind::IncompatibleShape(id.clone()),
-                primary: SourceRange::new(source, &shape.name.span),
-                related: Some(SourceRange::new(original.source, &original.shape.name.span)),
-            })?;
-        }
-        if composed && definition.changes_entity_graph(&model.shapes[id]) {
-            entity_graphs.push(candidate);
+        if !changes.is_empty() {
+            entity_graphs.push(changes);
         }
     }
     Ok(entity_graphs)
