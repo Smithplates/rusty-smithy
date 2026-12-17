@@ -306,17 +306,23 @@ fn discarded_operation_does_not_claim_dedicated_io(role: &str, marker: &str) {
     assert_eq!(finding.kind, DiagnosticKind::DuplicateShape("ns#O".into()));
 }
 
-#[test]
-fn discarded_operation_does_not_declare_inline_io() {
-    let doc = parse_document(&format!(
-        "{HEADER}operation O {{}}\noperation O {{ input := {{}} }}\nstructure OInput {{}}"
-    ))
-    .unwrap();
+#[test_case(
+    &format!("{HEADER}operation O {{}}\noperation O {{ input := {{}} }}\nstructure OInput {{}}"),
+    &DiagnosticKind::DuplicateShape("ns#O".into());
+    "duplicate user operation"
+)]
+#[test_case(
+    "$version: \"2\"\nnamespace smithy.api\noperation unit { input := {} }\nstructure unitInput {}",
+    &DiagnosticKind::ShapeCaseCollision("smithy.api#unit".into(), "smithy.api#Unit".into());
+    "reserved prelude case variant"
+)]
+fn discarded_operation_does_not_declare_inline_io(source: &str, expected: &DiagnosticKind) {
+    let doc = parse_document(source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
-    assert_eq!(finding.kind, DiagnosticKind::DuplicateShape("ns#O".into()));
+    assert_eq!(&finding.kind, expected);
 }
 
 #[test_case("input", "ReadInput"; "colliding inline input")]
@@ -452,7 +458,7 @@ fn keeps_inline_documentation_inside_operation(role: &str) {
     else {
         panic!()
     };
-    assert!(documentation.is_empty());
+    assert_eq!(documentation.as_slice(), []);
     let (Property::Input(OperationIo::Inline(shape))
     | Property::Output(OperationIo::Inline(shape))) = &properties[0].kind
     else {
@@ -501,6 +507,69 @@ fn explicit_inline_marker_conflict_follows_unknown_trait() {
     assert_eq!(
         &source[conflict.related.as_ref().unwrap().span.clone()],
         "input"
+    );
+}
+
+#[test_case("input", "OInput", true; "input apply first")]
+#[test_case("input", "OInput", false; "input declaration first")]
+#[test_case("output", "OOutput", true; "output apply first")]
+#[test_case("output", "OOutput", false; "output declaration first")]
+fn cross_file_inline_marker_conflict_points_to_apply(
+    role: &str,
+    target: &str,
+    is_apply_first: bool,
+) {
+    let annotation = format!(r#"@{role}("bad")"#);
+    let apply = format!("{HEADER}apply {target} {annotation}");
+    let operation = format!("{HEADER}operation O {{ {role} := {{}} }}");
+    let apply_doc = parse_document(&apply).unwrap();
+    let operation_doc = parse_document(&operation).unwrap();
+    let mut files = [("apply", &apply_doc), ("operation", &operation_doc)];
+    if !is_apply_first {
+        files.reverse();
+    }
+
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: format!("ns#{target}"),
+            trait_id: format!("smithy.api#{role}"),
+        }
+    );
+    assert_eq!(conflict.primary.source, "apply");
+    assert_eq!(&apply[conflict.primary.span.clone()], annotation);
+    let related = conflict.related.as_ref().unwrap();
+    assert_eq!(related.source, "operation");
+    assert_eq!(&operation[related.span.clone()], role);
+
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.source, conflict.primary.source);
+    assert_eq!(first.span, conflict.primary.span);
+}
+
+#[test_case(true, ["apply", "inline"]; "apply first")]
+#[test_case(false, ["inline", "apply"]; "declaration first")]
+fn other_inline_traits_merge_in_file_order(is_apply_first: bool, expected: [&str; 2]) {
+    let apply = parse_document(&format!(
+        r#"{HEADER}apply OInput {{ @input @tags(["apply"]) }}"#
+    ))
+    .unwrap();
+    let operation = parse_document(&format!(
+        r#"{HEADER}operation O {{ input := @tags(["inline"]) {{}} }}"#
+    ))
+    .unwrap();
+    let mut files = [("apply", &apply), ("operation", &operation)];
+    if !is_apply_first {
+        files.reverse();
+    }
+    let model = assemble(&files).unwrap();
+    assert_eq!(
+        model.traits["ns#OInput"]["smithy.api#tags"],
+        MetadataValue::Array(expected.map(|tag| MetadataValue::String(tag.into())).into())
     );
 }
 

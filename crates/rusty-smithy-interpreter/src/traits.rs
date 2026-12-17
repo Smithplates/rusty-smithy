@@ -7,8 +7,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, IndexedShape,
-    MetadataValue as Value, Scope, ShapeId, SourceRange, Traits, defaults, metadata, namespace,
-    prelude,
+    MetadataValue as Value, Scope, SourceRange, Traits, defaults, enums, metadata, namespace,
+    prelude, shape_id,
 };
 
 #[derive(Default)]
@@ -75,23 +75,14 @@ impl Applications {
                             continue;
                         }
                         if let Some(marker) = marker {
-                            let span = shape.name.span.clone();
-                            let annotation = Trait {
-                                id: SpannedText {
-                                    value: marker.into(),
-                                    span: span.clone(),
-                                },
-                                span,
-                                value: None,
-                            };
-                            file.attach(
-                                &id,
-                                None,
-                                &[annotation],
-                                None,
-                                &mut applications,
-                                diagnostics,
-                            );
+                            // All files are collected before explicit applications are merged.
+                            drop(self.values.entry(id.clone()).or_default().insert(
+                                marker.into(),
+                                (
+                                    Value::Object(BTreeMap::new()),
+                                    SourceRange::new(source, &shape.name.span),
+                                ),
+                            ));
                         }
                         file.attach(
                             &id,
@@ -105,9 +96,9 @@ impl Applications {
                     }
                 }
                 StatementKind::Apply { target, traits, .. } => {
-                    let (id, binding) = ShapeId::split(&target.value).resolve(scope, declarations);
-                    let kind = if !ShapeId::split(&id).exists(declarations, |shape| shape.is_public)
-                    {
+                    let (id, exists, import) =
+                        shape_id::resolve(&target.value, scope, declarations);
+                    let kind = if !exists {
                         Kind::UnknownApplyTarget(id)
                     } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                         Kind::ImmutablePrelude(id)
@@ -118,8 +109,7 @@ impl Applications {
                     diagnostics.push(Diagnostic {
                         kind,
                         primary: SourceRange::new(source, &target.span),
-                        related: binding
-                            .map(|import| SourceRange::new(source, &import.target.span)),
+                        related: import.map(|target| SourceRange::new(source, &target.span)),
                     });
                 }
                 _ => {}
@@ -138,6 +128,7 @@ impl Applications {
         &mut self,
         applications: Vec<Application>,
         trait_definitions: &HashSet<String>,
+        declarations: &Declarations<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for Application {
@@ -150,6 +141,31 @@ impl Applications {
         } in applications
         {
             if is_user_trait_reference && !trait_definitions.contains(&id) {
+                continue;
+            }
+            // Numeric trait equality can discard the original spelling.
+            if id == ENUM_VALUE
+                && let Some((root, _)) = target.split_once('$')
+                && let Some((_, shape)) = declarations.get(root)
+                && matches!(
+                    shape.kind,
+                    ShapeKind::Enum {
+                        kind: EnumKind::Integer,
+                        ..
+                    }
+                )
+                && let Err(kind) = enums::integer_value(&target, Some(&value))
+            {
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: location,
+                    related: None,
+                });
+                let _ = self
+                    .failed_values
+                    .entry(ENUM_VALUE)
+                    .or_default()
+                    .insert(target);
                 continue;
             }
             match self.values.entry(target.clone()).or_default().entry(id) {
@@ -360,8 +376,8 @@ impl File<'_> {
             })
             .map(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
-            let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
-            let related = binding.map(|import| SourceRange::new(source, &import.target.span));
+            let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
+            let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_user_trait_reference) = if let Some((_, shape)) = declarations.get(&id) {
                 // `apply` can provide `@trait` in any file. Verify after all applications.
                 diagnostics.push(Diagnostic {
@@ -371,11 +387,11 @@ impl File<'_> {
                 });
                 (shape.kind.keyword(), true)
             } else if let Some(shape) =
-                prelude::lookup(&id).filter(|shape| shape.is_public && shape.is_trait)
+                prelude::lookup(&id).filter(|shape| exists && shape.is_trait)
             {
                 (shape.kind, false)
             } else {
-                let kind = if ShapeId::split(&id).exists(declarations, |shape| shape.is_public) {
+                let kind = if exists {
                     Kind::NotATrait(id)
                 } else {
                     Kind::UnknownTrait(id)

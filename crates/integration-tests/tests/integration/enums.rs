@@ -290,6 +290,159 @@ fn rejects_mutated_enum_document(empty: bool, message: &str, token: &str) {
     assert_eq!(&source[error.span], token);
 }
 
+#[test_case("+1", 2; "leading plus")]
+#[test_case("01", 2; "leading zero")]
+#[test_case("-00", 2; "negative leading zero")]
+#[test_case("+1", 1; "invalid spelling before duplicate check")]
+fn rejects_invalid_integer_spelling_in_public_ast(spelling: &str, first: i32) {
+    let source = format!("{HEADER}intEnum E {{ A = {first}\nB = 3\n}}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape");
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum");
+    };
+    let Target::EnumValue(Some(value)) = &mut members[1].target else {
+        panic!("expected assignment");
+    };
+    value.kind = NodeKind::Number(spelling.into());
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none(), "{report:?}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::InvalidEnumValue("ns#E$B".into(), "signed 32-bit integer")
+    );
+    assert_eq!(error.primary.source, "edited");
+    assert_eq!(&source[error.primary.span.clone()], "3");
+    assert!(error.related.is_none());
+}
+
+#[test_case("1", "01", true; "valid annotation before leading zero assignment")]
+#[test_case("1", "01", false; "leading zero annotation before valid assignment")]
+#[test_case("0", "-00", true; "valid zero before negative leading zero")]
+#[test_case("1", "+1", true; "leading plus before trait conflict")]
+#[test_case("1", "1.0", true; "decimal before trait conflict")]
+#[test_case("1", "1e0", false; "exponent before trait conflict")]
+fn validates_explicit_integer_before_merging(integer: &str, invalid: &str, assignment: bool) {
+    let (annotated, assigned) = if assignment {
+        (integer, "2")
+    } else {
+        ("2", integer)
+    };
+    let source = format!("{HEADER}intEnum E {{ @enumValue({annotated}) A = {assigned}\n}}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape");
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum");
+    };
+    let member = &mut members[0];
+    let expected = if assignment {
+        let Target::EnumValue(Some(node)) = &mut member.target else {
+            panic!("expected assignment");
+        };
+        node.kind = NodeKind::Number(invalid.into());
+        "2"
+    } else {
+        member.annotations.traits[0].value.as_mut().unwrap().kind =
+            NodeKind::Number(invalid.into());
+        "@enumValue(2)"
+    };
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none(), "{report:?}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::InvalidEnumValue("ns#E$A".into(), "signed 32-bit integer")
+    );
+    assert_eq!(error.primary.source, "edited");
+    assert_eq!(&source[error.primary.span.clone()], expected);
+    assert!(error.related.is_none());
+}
+
+#[test_case(true, " = 1\n"; "invalid apply before assignment")]
+#[test_case(false, " = 1\n"; "invalid apply after assignment")]
+#[test_case(true, ""; "invalid apply without fallback")]
+fn validates_integer_enum_apply_before_merging(applications_first: bool, assignment: &str) {
+    let declarations = format!("{HEADER}intEnum E {{ A{assignment} }}");
+    let applications = concat!(
+        "namespace other\nuse ns#E\n",
+        "apply E$A @enumValue(1)\n",
+        "structure Bad { member: Missing }\n",
+    );
+    let defs = parse_document(&declarations).unwrap();
+    let mut apps = parse_document(applications).unwrap();
+    let StatementKind::Apply { traits, .. } = &mut apps.statements[2].kind else {
+        panic!("expected apply");
+    };
+    traits[0].value.as_mut().unwrap().kind = NodeKind::Number("01".into());
+    let mut files = [("defs.smithy", &defs), ("apply.smithy", &apps)];
+    if applications_first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none(), "{report:?}");
+    let [error, missing] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::InvalidEnumValue("ns#E$A".into(), "signed 32-bit integer")
+    );
+    assert_eq!(error.primary.source, "apply.smithy");
+    assert_eq!(&applications[error.primary.span.clone()], "@enumValue(1)");
+    assert!(error.related.is_none());
+    assert_eq!(missing.primary.source, "apply.smithy");
+    assert_eq!(&applications[missing.primary.span.clone()], "Missing");
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.source, error.primary.source);
+    assert_eq!(first.span, error.primary.span);
+}
+
+#[test_case("-0", "0"; "negative zero first")]
+#[test_case("0", "-0"; "ordinary zero first")]
+fn coalesces_valid_integer_enum_zero(first: &str, second: &str) {
+    let source = format!("{HEADER}intEnum E {{ @enumValue({first}) A = {second}\n}}");
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("enum", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["ns#E$A"][ENUM_VALUE],
+        MetadataValue::Number(first.into())
+    );
+}
+
+#[test]
+fn locates_conflicting_valid_integer_enum_values() {
+    let source = format!("{HEADER}intEnum E {{ @enumValue(1) A = 2\n}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("enum", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::TraitConflict {
+            target: "ns#E$A".into(),
+            trait_id: ENUM_VALUE.into(),
+        }
+    );
+    assert_eq!(error.primary.source, "enum");
+    assert_eq!(&source[error.primary.span.clone()], "2");
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "enum");
+    assert_eq!(&source[related.span.clone()], "@enumValue(1)");
+}
+
 #[test_case("union U { a: String }", None; "bare union")]
 #[test_case("union U { a: String }", Some(NodeKind::String("assigned".into())); "assigned union")]
 #[test_case("structure U { a: String }", None; "bare structure")]

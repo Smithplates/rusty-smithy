@@ -151,6 +151,10 @@ fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
     "union First { again: First onward: Bridge }\nstructure Bridge { @required next: Last }\nunion Last { again: Last }",
     &["First", "Last"]; "acyclic bridge between cycles"
 )]
+#[test_case(
+    "union U { @documentation(\"recursive\") next: S }\nstructure S { next: U }\napply S$next @required",
+    &["U", "S"]; "applied required closes cycle through traited union alternative"
+)]
 fn reports_only_recursive_shapes(body: &str, expected: &[&str]) {
     let source = format!("namespace a\n{body}");
     let doc = parse_document(&source).unwrap();
@@ -168,6 +172,7 @@ fn reports_only_recursive_shapes(body: &str, expected: &[&str]) {
 
 #[test_case("a", "union U { next: S }\nstructure S { next: U }"; "optional structure exit")]
 #[test_case("a", "union U { next: S stop: Unit }\nstructure S { @required left: U @required right: U }"; "union exit satisfies both required members")]
+#[test_case("a", "union U { @documentation(\"recursive\") next: S stop: Unit }\nstructure S { next: U }\napply S$next @required"; "unit alternative breaks applied required cycle")]
 #[test_case("a", "union U { next: S }\nstructure S { @required next: L }\nlist L { member: U }"; "empty collection exit")]
 #[test_case("a", "@default([])\nlist L { member: String }\n@default({})\nmap M { key: String value: String }\nstructure S { @default([]) values: L }"; "legal collection defaults")]
 #[test_case("a", "union U { Item: String }\napply U$Item @documentation(\"text\")"; "spelled union member and apply")]
@@ -277,7 +282,7 @@ fn rejects_invalid_json(fields: &str, reason: &str) {
 )]
 #[test_case(
     r#""Smithy.Api#string":{"type":"string"}"#,
-    "case-insensitive shape ID collision: Smithy.Api#string and smithy.api#String"; "prelude root alias"
+    "invalid user shape ID: Smithy.Api#string"; "prelude root alias"
 )]
 #[test_case(
     r#""a#A":{"type":"structure","members":{"item":{"target":"a#Empty","traits":{"smithy.api#required":{}}}}},
@@ -297,28 +302,45 @@ fn rejects_invalid_json_shape_sets(shapes: &str, reason: &str) {
 
 #[test]
 fn rejects_case_only_roots_across_files() {
-    let upper = parse_document("namespace Example\nlist Rows { member: String }").unwrap();
-    let lower_source = "namespace example\nunion Rows { alt: String }";
+    let upper_source = "namespace Example\nlist Rows { member: String }";
+    let upper = parse_document(upper_source).unwrap();
+    let lower_source =
+        "namespace example\nunion Rows { alt: String }\nlist UsesRows { member: Rows }";
     let lower = parse_document(lower_source).unwrap();
     let report = assemble_with_diagnostics(&[("upper", &upper), ("lower", &lower)]);
     let [diagnostic] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics)
     };
+    assert_eq!(
+        diagnostic.kind,
+        DiagnosticKind::ShapeCaseCollision("example#Rows".into(), "Example#Rows".into())
+    );
     assert_eq!(diagnostic.primary.source, "lower");
     assert_eq!(&lower_source[diagnostic.primary.span.clone()], "Rows");
-    assert_eq!(diagnostic.related.as_ref().unwrap().source, "upper");
+    let original = diagnostic.related.as_ref().unwrap();
+    assert_eq!(original.source, "upper");
+    assert_eq!(&upper_source[original.span.clone()], "Rows");
     assert!(report.model.is_none());
 }
 
 #[test]
 fn rejects_case_only_prelude_root_in_idl() {
-    let doc = parse_document("namespace Smithy.Api\nstring string").unwrap();
-    let error = assemble(&[("alias", &doc)]).unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("Smithy.Api#string and smithy.api#String")
+    let source = "namespace Smithy.Api\nstring string\nlist Text { member: string }";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("alias", &doc)]);
+    let [collision, unknown] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(
+        collision.kind,
+        DiagnosticKind::ShapeCaseCollision("Smithy.Api#string".into(), "smithy.api#String".into())
     );
+    assert!(collision.related.is_none());
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTarget("Smithy.Api#string".into())
+    );
+    assert!(report.model.is_none());
 }
 
 #[test]
