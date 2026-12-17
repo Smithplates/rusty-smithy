@@ -388,6 +388,13 @@ An inherited member cannot match an incompatible owner prefix or an
 invalid member name continuation. An absolute root ID needs at least
 three characters; Java `4a9450b` confirms the bound on `a#b`.
 
+An unknown right operand keeps its text constraints in prefix, suffix,
+and substring comparisons. Empty or alphabetic text cannot match a
+rendered count; a digit run can match if it contains a decimal at or
+above the lower bound. Trait IDs still require a namespace and name,
+checked after case folding. Java `4a9450b` confirms these comparisons
+on resolved errors.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
