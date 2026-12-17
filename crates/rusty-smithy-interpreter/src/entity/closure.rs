@@ -118,10 +118,11 @@ impl Model {
         seen
     }
 
-    pub(super) fn check_service<E>(
-        &self,
-        root: &str,
+    pub(super) fn check_service<'a, E>(
+        &'a self,
+        root: &'a str,
         service: &ResolvedService,
+        reported: &mut BTreeSet<(&'a str, &'a str)>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let seen = self.service_closure(root);
@@ -158,6 +159,7 @@ impl Model {
                         && bindings
                             .insert(target, id)
                             .is_some_and(|previous| previous != id)
+                        && reported.insert((id, target))
                     {
                         report(id, edge, DiagnosticKind::MultipleBindings(target.into()))?;
                     }
