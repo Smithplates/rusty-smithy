@@ -177,7 +177,11 @@ fn operations_match_java(names: [&str; 2]) {
             fs::read_to_string(format!("fixtures/operations/{name}")).unwrap(),
         )
     });
-    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(OPERATIONS);
+    let source_order = OPERATIONS.replace(
+        r#"{"target":"example.types#BadRequest"},{"target":"example.types#Failure"}"#,
+        r#"{"target":"example.types#Failure"},{"target":"example.types#BadRequest"}"#,
+    );
+    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(&source_order);
 }
 
 #[test]

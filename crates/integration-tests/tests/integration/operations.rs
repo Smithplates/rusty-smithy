@@ -117,15 +117,19 @@ fn validates_generated_structure_members(role: &str) {
     assert_eq!(&source[report.diagnostics[0].primary.span.clone()], "Unit");
 }
 
-#[test_case("input", "OInput"; "request")]
-#[test_case("output", "OOutput"; "response")]
-fn non_trait_reference_links_generated_member(role: &str, shape: &str) {
-    let api_source = format!("{HEADER}operation O {{ {role} := {{ field: String }} }}");
+#[test_case("input", "OInput", "{ field: String }", "api"; "request")]
+#[test_case("output", "OOutput", "{ field: String }", "api"; "response")]
+#[test_case("output", "OOutput", "with [Base] {}", "base"; "inherited response member")]
+#[test_case("input", "OInput", "with [Base] { field: String }", "api"; "local request override")]
+fn non_trait_reference_links_generated_member(role: &str, shape: &str, body: &str, origin: &str) {
+    let api_source = format!("{HEADER}operation O {{ {role} := {body} }}");
+    let base_source = format!("{HEADER}@mixin structure Base {{ field: String }}");
+    let base = parse_document(&base_source).unwrap();
     let reference = format!("ns#{shape}$field");
     let caller_source = format!("{HEADER}@{reference} string S");
     let api = parse_document(&api_source).unwrap();
     let caller = parse_document(&caller_source).unwrap();
-    let files = [("caller", &caller), ("api", &api)];
+    let files = [("caller", &caller), ("api", &api), ("base", &base)];
     let report = assemble_with_diagnostics(&files);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
@@ -134,8 +138,13 @@ fn non_trait_reference_links_generated_member(role: &str, shape: &str) {
     assert_eq!(finding.primary.source, "caller");
     assert_eq!(&caller_source[finding.primary.span.clone()], reference);
     let related = finding.related.as_ref().unwrap();
-    assert_eq!(related.source, "api");
-    assert_eq!(&api_source[related.span.clone()], "field");
+    assert_eq!(related.source, origin);
+    let source = if origin == "api" {
+        api_source
+    } else {
+        base_source
+    };
+    assert_eq!(&source[related.span.clone()], "field");
     assert_eq!(assemble(&files).unwrap_err(), finding.clone().into());
 }
 
@@ -368,7 +377,7 @@ fn later_malformed_mixin_conflicts_with_effective_object_marker() {
 }
 
 #[test_case("", "@mixin"; "omitted Unit")]
-#[test_case("input: Unit output: smithy.api#Unit", "@mixin(localTraits: [\"smithy.api#documentation\"])"; "explicit Unit with object marker")]
+#[test_case("input: Unit output: smithy.api#Unit", "@documentation(\"local\") @mixin(localTraits: [\"smithy.api#documentation\"])"; "explicit Unit with object marker")]
 fn operation_mixin_preserves_unit_and_errors(io: &str, marker: &str) {
     let doc = parse_document(&format!(
         "{HEADER}{marker} operation O {{ {io} errors: [E] }}\n@error(\"client\") structure E {{}}"
@@ -398,7 +407,7 @@ fn errors_use_effective_traits_and_absolute_identity() {
     let ResolvedShape::Operation(operation) = &model.shapes["ns#O"] else {
         panic!()
     };
-    assert_eq!(operation.errors, ["ns#E".to_owned()].into());
+    assert_eq!(operation.errors, ["ns#E"]);
 }
 
 #[test]

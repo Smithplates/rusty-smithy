@@ -65,8 +65,8 @@ impl MetadataValue {
     /// Concatenate list and set arrays. For other values, retain the original
     /// if both are equal. Return `false` on conflict without changing it.
     #[must_use]
-    pub fn merge_trait(&mut self, other: Self, kind: &str) -> bool {
-        self.merge(other, matches!(kind, "list" | "set"))
+    pub fn merge_trait(&mut self, other: Self, kind: Option<&str>) -> bool {
+        self.merge(other, matches!(kind, Some("list" | "set")))
     }
 
     /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.

@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{EnumKind, SimpleType};
+use rusty_smithy_ast::{EnumKind, SimpleType, is_valid_absolute_root_id};
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
+    DiagnosticKind, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
+    prelude,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -17,68 +18,65 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
         return Err(format!("unsupported Smithy version {version:?}"));
     }
 
-    let metadata = root.read_nodes("metadata")?;
     let mut model = Model {
         shapes: BTreeMap::new(),
-        metadata,
+        metadata: root.read_nodes("metadata")?,
         traits: BTreeMap::new(),
     };
+    let mut parents = BTreeMap::new();
+    let mut empty_applies = Vec::new();
     let mut applications = Vec::new();
     for (id, raw) in root.object_or_empty("shapes")?.0 {
-        let result = (|| {
-            let shape: InputObject<'_> = parse(raw.get())?;
-            let kind: String = shape.require("type")?;
-            if kind == "apply" {
-                shape.check_fields(&["type", "traits"])?;
-                applications.push((id.clone(), shape.read_nodes("traits")?));
-                Ok(None)
-            } else {
-                read_shape(shape, &kind, &id, &mut model.traits).map(Some)
-            }
-        })();
-        if let Some(shape) = result.map_err(|error: String| format!("shape {id:?}: {error}"))? {
-            drop(model.shapes.insert(id, shape));
-        }
+        read_entry(
+            raw.get(),
+            &id,
+            &mut model.shapes,
+            &mut parents,
+            &mut empty_applies,
+            &mut applications,
+        )
+        .map_err(|error| format!("shape {id:?}: {error}"))?;
     }
-    for (target, traits) in applications {
-        apply_traits(&mut model, target, traits)?;
-    }
-    for (id, shape) in &model.shapes {
-        let ResolvedShape::Enum(EnumKind::String, members) = shape else {
-            continue;
-        };
-        for member in members {
-            let _ = model
-                .traits
-                .entry(format!("{id}${}", member.name))
-                .or_default()
-                .entry(ENUM_VALUE.into())
-                .or_insert_with(|| MetadataValue::String(member.name.clone()));
-        }
-    }
-    crate::validate_model(&model, true)?;
-    model.traits.retain(|_, values| !values.is_empty());
+    merge_applications(&mut model, applications)?;
+    let model = model
+        .into_expanded_mixins(&parents)
+        .map_err(|e| e.to_string())?;
+    crate::validate_model(&model, &empty_applies)?;
     Ok(model)
 }
 
-fn apply_traits(model: &mut Model, target: String, traits: Traits) -> Result<(), String> {
-    for (id, value) in traits {
-        let kind = model
-            .trait_kind(&id)
-            .ok_or_else(|| format!("invalid trait ID {id} on {target}"))?;
-        match model.traits.entry(target.clone()).or_default().entry(id) {
-            Entry::Vacant(entry) => {
-                let _ = entry.insert(value);
-            }
-            Entry::Occupied(mut entry) => {
-                if !entry.get_mut().merge_trait(value, kind) {
-                    return Err(format!("conflicting trait {} on {target}", entry.key()));
-                }
-            }
+fn read_entry(
+    json: &str,
+    id: &str,
+    shapes: &mut BTreeMap<String, ResolvedShape>,
+    parents: &mut BTreeMap<String, Vec<String>>,
+    empty_applies: &mut Vec<String>,
+    applications: &mut Vec<(String, Traits)>,
+) -> Result<(), String> {
+    let shape: InputObject<'_> = parse(json)?;
+    let kind: String = shape.require("type")?;
+    let has_traits = shape.read_traits(id, applications)?;
+    if kind == "apply" {
+        shape.check_fields(&["type", "traits"])?;
+        if !id.contains('$') {
+            return Err("apply requires a member ID".into());
         }
+        if !has_traits {
+            empty_applies.push(id.to_owned());
+        }
+        return Ok(());
     }
-    // Even an empty apply must identify an existing target.
-    let _ = model.traits.entry(target).or_default();
+    if let Some(references) = shape.field::<Vec<InputObject<'_>>>("mixins")?
+        && !references.is_empty()
+    {
+        let targets = references
+            .iter()
+            .map(InputObject::reference)
+            .collect::<Result<_, _>>()?;
+        drop(parents.insert(id.to_owned(), targets));
+    }
+    let resolved = read_shape(shape, &kind, id, applications)?;
+    drop(shapes.insert(id.to_owned(), resolved));
     Ok(())
 }
 
@@ -86,12 +84,11 @@ fn read_shape(
     shape: InputObject<'_>,
     kind: &str,
     id: &str,
-    traits: &mut BTreeMap<String, Traits>,
+    applications: &mut Vec<(String, Traits)>,
 ) -> Result<ResolvedShape, String> {
-    shape.read_traits(id, traits)?;
     let fields = match kind {
         "operation" => {
-            shape.check_fields(&["type", "input", "output", "errors", "traits"])?;
+            shape.check_fields(&["type", "input", "output", "errors", "traits", "mixins"])?;
             let mut operation = ResolvedOperation::default();
             if let Some(input) = shape.field::<InputObject<'_>>("input")? {
                 operation.input = input.reference()?;
@@ -100,32 +97,33 @@ fn read_shape(
                 operation.output = output.reference()?;
             }
             if let Some(errors) = shape.field::<Vec<InputObject<'_>>>("errors")? {
-                operation.errors = errors
+                let targets = errors
                     .iter()
                     .map(InputObject::reference)
-                    .collect::<Result<_, _>>()?;
+                    .collect::<Result<Vec<_>, _>>()?;
+                operation.set_errors(targets);
             }
             return Ok(ResolvedShape::Operation(operation));
         }
         "structure" | "union" | "enum" | "intEnum" => {
-            shape.check_fields(&["type", "members", "traits"])?;
+            shape.check_fields(&["type", "members", "traits", "mixins"])?;
             shape.object_or_empty("members")?.0
         }
         "list" | "map" => {
             let allowed: &[&str] = if kind == "list" {
-                &["type", "traits", "member"]
+                &["type", "traits", "mixins", "member"]
             } else {
-                &["type", "traits", "key", "value"]
+                &["type", "traits", "mixins", "key", "value"]
             };
             shape.check_fields(allowed)?;
             let mut fields = shape.0;
-            fields.retain(|(name, _)| !matches!(name.as_str(), "type" | "traits"));
+            fields.retain(|(name, _)| !matches!(name.as_str(), "type" | "traits" | "mixins"));
             fields
         }
         _ => {
             let kind = SimpleType::from_keyword(kind)
                 .ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
-            shape.check_fields(&["type", "traits"])?;
+            shape.check_fields(&["type", "traits", "mixins"])?;
             return Ok(ResolvedShape::Simple(kind));
         }
     };
@@ -133,7 +131,7 @@ fn read_shape(
         .into_iter()
         .map(|(name, raw)| {
             let member_id = format!("{id}${name}");
-            let target = read_target(raw.get(), &member_id, traits)
+            let target = read_target(raw.get(), &member_id, applications)
                 .map_err(|error| format!("member {name:?}: {error}"))?;
             Ok(ResolvedMember { name, target })
         })
@@ -151,12 +149,58 @@ fn read_shape(
 fn read_target(
     json: &str,
     id: &str,
-    traits: &mut BTreeMap<String, Traits>,
+    applications: &mut Vec<(String, Traits)>,
 ) -> Result<String, String> {
     let member: InputObject<'_> = parse(json)?;
     member.check_fields(&["target", "traits"])?;
-    member.read_traits(id, traits)?;
-    member.require("target")
+    let _ = member.read_traits(id, applications)?;
+    let target: String = member.require("target")?;
+    if !is_valid_absolute_root_id(&target) {
+        return Err(format!(
+            "expected absolute root shape ID for target, got {target:?}"
+        ));
+    }
+    Ok(target)
+}
+
+fn merge_applications(
+    model: &mut Model,
+    applications: Vec<(String, Traits)>,
+) -> Result<(), String> {
+    // Definitions can follow their applications. Replay the explicit values in
+    // input order before inheriting traits.
+    for (target, values) in applications {
+        let mut existing = match model.traits.entry(target) {
+            Entry::Vacant(entry) => {
+                let _ = entry.insert(values);
+                continue;
+            }
+            Entry::Occupied(entry) => entry,
+        };
+        for (id, value) in values {
+            match existing.get_mut().entry(id) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert(value);
+                }
+                Entry::Occupied(mut entry) => {
+                    let kind = model
+                        .shapes
+                        .get(entry.key())
+                        .map(ResolvedShape::keyword)
+                        .or_else(|| prelude::lookup(entry.key()).map(|shape| shape.kind));
+                    if !entry.get_mut().merge_trait(value, kind) {
+                        let trait_id = entry.key().clone();
+                        return Err(DiagnosticKind::TraitConflict {
+                            target: existing.key().clone(),
+                            trait_id,
+                        }
+                        .to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_node(json: &str, depth: usize) -> Result<MetadataValue, String> {
@@ -213,13 +257,14 @@ impl<'a> InputObject<'a> {
     fn read_traits(
         &self,
         target: &str,
-        traits: &mut BTreeMap<String, Traits>,
-    ) -> Result<(), String> {
+        applications: &mut Vec<(String, Traits)>,
+    ) -> Result<bool, String> {
         let values = self.read_nodes("traits")?;
-        if !values.is_empty() {
-            drop(traits.insert(target.to_owned(), values));
+        if values.is_empty() {
+            return Ok(false);
         }
-        Ok(())
+        applications.push((target.to_owned(), values));
+        Ok(true)
     }
 
     fn check_fields(&self, allowed: &[&str]) -> Result<(), String> {

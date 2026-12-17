@@ -84,8 +84,6 @@ pub enum DiagnosticKind {
     UnknownTarget(String),
     /// Member targeting an operation or dedicated input/output.
     InvalidMemberTarget(String),
-    /// Repeated operation property in an IDL document.
-    DuplicateOperationProperty(&'static str),
     /// An operation property targets an ineligible shape.
     InvalidOperationTarget {
         /// Property keyword.
@@ -109,12 +107,19 @@ pub enum DiagnosticKind {
     EmptyEnum(String),
     /// An enum or intEnum member targets a shape other than `smithy.api#Unit`.
     InvalidEnumTarget(String),
+    /// Repeated operation property in an IDL document.
+    DuplicateOperationProperty(&'static str),
+    /// Repeated error target in a constructed operation.
+    DuplicateOperationError {
+        /// Absolute operation ID.
+        operation: String,
+        /// Repeated error shape ID.
+        target: String,
+    },
     /// A non-enum member uses enum value syntax in the IDL AST.
     UnexpectedEnumValue(String),
     /// An enum member uses index shorthand in the IDL AST.
     UnexpectedEnumIndex(String),
-    /// A member ID differs from another only in ASCII case.
-    MemberCaseCollision(String),
     /// The default trait cannot apply to this shape or member.
     InvalidDefaultTarget(String),
     /// The enumValue trait can only apply to enum and intEnum members.
@@ -125,6 +130,41 @@ pub enum DiagnosticKind {
     UnitTarget(String),
     /// Collection cycle or structure or union with no finite value.
     InvalidRecursion(String),
+    /// Cyclic mixin dependency.
+    MixinCycle(String),
+    /// The referenced shape is not marked with `@mixin`.
+    NotAMixin(String),
+    /// Invalid configuration or target of the `@mixin` trait.
+    InvalidMixinTrait {
+        /// Shape marked with the trait.
+        target: String,
+        /// Reason the application is invalid.
+        reason: String,
+    },
+    /// Mixin and consuming shape have different types.
+    MixinKind(String),
+    /// An inherited member resolves to incompatible targets.
+    MixinConflict(String),
+    /// Two effective member IDs differ only in case.
+    MemberCaseConflict(String, String),
+    /// A `with` clause references a private mixin in a different namespace.
+    PrivateMixin(String),
+    /// An inherited member references a private shape in a different namespace.
+    PrivateInheritedTarget {
+        /// Effective member ID.
+        member: String,
+        /// Inaccessible shape ID.
+        target: String,
+    },
+    /// An operation inherits an error that is private to another namespace.
+    PrivateInheritedOperationError {
+        /// Consuming operation ID.
+        operation: String,
+        /// Inaccessible error shape ID.
+        target: String,
+    },
+    /// A mixin cannot be an ordinary member target.
+    MixinTarget(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
@@ -133,6 +173,8 @@ pub enum DiagnosticKind {
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
     NotATrait(String),
+    /// A mixin used as a trait.
+    MixinTrait(String),
     /// An operation marked as a trait definition.
     InvalidOperationTraitDefinition(String),
     /// An operation's effective mixin trait is not an object.
@@ -200,9 +242,6 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "operation or dedicated input/output {id} cannot be a member target"
             ),
-            Self::DuplicateOperationProperty(property) => {
-                write!(f, "duplicate operation property {property}")
-            }
             Self::InvalidOperationTarget { property, target } => {
                 write!(f, "invalid operation {property} target {target}")
             }
@@ -216,9 +255,14 @@ impl fmt::Display for DiagnosticKind {
             Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
             Self::EmptyEnum(id) => write!(f, "expected enum member in {id}"),
             Self::InvalidEnumTarget(id) => write!(f, "expected {} target for {id}", crate::UNIT),
+            Self::DuplicateOperationProperty(property) => {
+                write!(f, "duplicate operation property {property}")
+            }
+            Self::DuplicateOperationError { operation, target } => {
+                write!(f, "duplicate error {target} on operation {operation}")
+            }
             Self::UnexpectedEnumValue(id) => write!(f, "enum value syntax cannot apply to {id}"),
             Self::UnexpectedEnumIndex(id) => write!(f, "member index shorthand cannot apply to {id}"),
-            Self::MemberCaseCollision(id) => write!(f, "case-insensitive member ID collision: {id}"),
             Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
             Self::InvalidEnumValueTarget(id) => write!(f, "{} cannot apply to {id}", crate::ENUM_VALUE),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
@@ -226,15 +270,36 @@ impl fmt::Display for DiagnosticKind {
                 write!(f, "only union members can target smithy.api#Unit: {id}")
             }
             Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
+            Self::MixinCycle(id) => write!(f, "cyclic mixin dependency on {id}"),
+            Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
+            Self::InvalidMixinTrait { target, reason } => {
+                write!(f, "invalid @mixin on {target}: {reason}")
+            }
+            Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
+            Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
+            Self::MemberCaseConflict(id, earlier) => {
+                write!(f, "case-insensitive member ID collision: {id} conflicts with {earlier}")
+            }
+            Self::PrivateMixin(id) => {
+                write!(f, "private mixin {id} cannot be used outside its namespace")
+            }
+            Self::PrivateInheritedTarget { member, target } => {
+                write!(f, "{member} cannot target private shape {target} outside its namespace")
+            }
+            Self::PrivateInheritedOperationError { operation, target } => {
+                write!(f, "{operation} cannot inherit private error {target} outside its namespace")
+            }
+            Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a member target"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
+            Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::InvalidOperationTraitDefinition(id) => {
                 write!(f, "{} cannot apply to operation {id}", crate::TRAIT_ID)
             }
             Self::InvalidOperationMixin(id) => {
-                write!(f, "expected object for {} on operation {id}", crate::operation::MIXIN)
+                write!(f, "expected object for {} on operation {id}", crate::mixins::MIXIN)
             }
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),

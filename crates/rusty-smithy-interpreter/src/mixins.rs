@@ -1,0 +1,894 @@
+//! Only `with` edges participate in the dependency order, never data targets.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+
+use rusty_smithy_ast::{EnumKind, is_valid_absolute_root_id};
+
+use crate::{
+    Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
+    Model, ResolvedMember, ResolvedShape, SourceRange, Traits, defaults, prelude,
+    traits::Relationships,
+};
+
+pub(super) const MIXIN: &str = "smithy.api#mixin";
+pub(super) type Parents<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
+// Absent: unmarked. None: the marker failed resolution or validation.
+pub(super) type Exclusions = HashMap<String, Option<HashSet<String>>>;
+// A failed application participates in precedence without supplying a value.
+type InheritedTraits<'a> = BTreeMap<&'a str, Option<&'a Value>>;
+
+pub(super) struct Parent<'a> {
+    pub(super) id: &'a str,
+    position: usize,
+}
+
+pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_> {
+    raw.iter()
+        .map(|(id, parents)| {
+            let mut seen = HashSet::new();
+            let edges = parents
+                .iter()
+                .enumerate()
+                .filter_map(|(position, parent)| {
+                    seen.insert(parent).then_some(Parent {
+                        id: parent,
+                        position,
+                    })
+                })
+                .collect();
+            (id.as_str(), edges)
+        })
+        .collect()
+}
+
+fn order<'a, E>(
+    parents: &Parents<'a>,
+    mut cycle: impl FnMut(&str, &Parent<'_>) -> Result<(), E>,
+) -> Result<Vec<&'a str>, E> {
+    let mut complete = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    let mut blocked = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for &start in parents.keys() {
+        if complete.contains(start) {
+            continue;
+        }
+        let mut stack = vec![(start, 0)];
+        let _ = visiting.insert(start);
+        while let Some((id, next)) = stack.last_mut() {
+            if let Some(parent) = parents[*id].get(*next) {
+                *next += 1;
+                if parents.contains_key(parent.id) && !complete.contains(parent.id) {
+                    if visiting.insert(parent.id) {
+                        stack.push((parent.id, 0));
+                    } else {
+                        cycle(id, parent)?;
+                        let _ = blocked.insert(*id);
+                    }
+                }
+            } else {
+                let _ = visiting.remove(*id);
+                let _ = complete.insert(*id);
+                if blocked.contains(id) || parents[*id].iter().any(|p| blocked.contains(p.id)) {
+                    let _ = blocked.insert(*id);
+                } else {
+                    ordered.push(*id);
+                }
+                let _ = stack.pop();
+            }
+        }
+    }
+    Ok(ordered)
+}
+
+pub(super) fn index<'a, E>(
+    parents: &Parents<'a>,
+    declarations: &mut Declarations<'_>,
+    emit: &mut Emit<'_, E>,
+) -> Result<Vec<&'a str>, E> {
+    let ordered = order(parents, |id, parent| {
+        let declaration = &declarations[id];
+        emit(Diagnostic {
+            kind: Kind::MixinCycle(parent.id.into()),
+            primary: SourceRange::new(
+                declaration.source,
+                &declaration.shape.mixins[parent.position].span,
+            ),
+            related: None,
+        })
+    })?;
+    // `apply` and syntactic references can name an inherited member before
+    // its traits and target have been resolved.
+    let _ = index_members(&ordered, parents, declarations, false, |_, _| true);
+    Ok(ordered)
+}
+
+fn index_members(
+    ordered: &[&str],
+    parents: &Parents<'_>,
+    declarations: &mut Declarations<'_>,
+    only_remove: bool,
+    accepted: impl Fn(&str, &str) -> bool,
+) -> bool {
+    let mut changed = false;
+    for &id in ordered {
+        let mut names = HashSet::new();
+        for parent in &parents[id] {
+            if accepted(id, parent.id)
+                && let Some(base) = declarations.get(parent.id)
+            {
+                names.extend(base.inherited.iter().copied());
+                names.extend(base.members.keys().copied());
+            }
+        }
+        if let Some(declaration) = declarations.get_mut(id) {
+            if only_remove {
+                names.retain(|name| declaration.inherited.contains(name));
+            }
+            changed |= declaration.inherited != names;
+            declaration.inherited = names;
+        }
+    }
+    changed
+}
+
+pub(super) struct Reconciliation<'a, 'b> {
+    rounds: usize,
+    max_depth: usize,
+    members: Vec<HashSet<&'a str>>,
+    eligibility: HashMap<&'b str, bool>,
+    pub(super) only_remove: bool,
+}
+
+impl<'a, 'b> Reconciliation<'a, 'b> {
+    pub(super) fn new(declarations: &Declarations<'_>, roots: usize) -> Self {
+        // An acyclic dependency path visits each candidate slot and each
+        // root's trait eligibility at most once. Independent cycles can have
+        // a very long combined period, so do not wait for them to synchronize.
+        let slots: usize = declarations.values().map(|d| d.inherited.len()).sum();
+        Self {
+            rounds: 0,
+            max_depth: slots + roots,
+            members: Vec::new(),
+            eligibility: HashMap::new(),
+            only_remove: false,
+        }
+    }
+
+    // Compare against one checkpoint, doubling the interval between snapshots.
+    // A repeated state proves a cycle; a long chain alone does not.
+    pub(super) fn record(
+        &mut self,
+        ordered: &[&str],
+        declarations: &Declarations<'a>,
+        eligible: &HashMap<&'b str, bool>,
+    ) {
+        if self.only_remove {
+            return;
+        }
+        self.rounds += 1;
+        let members = ordered.iter().map(|id| &declarations[*id].inherited);
+        if self.rounds >= self.max_depth
+            || (self.rounds > 1
+                && self.eligibility == *eligible
+                && members.clone().eq(&self.members))
+        {
+            self.only_remove = true;
+        } else if self.rounds.is_power_of_two() {
+            self.members = members.cloned().collect();
+            self.eligibility.clone_from(eligible);
+        }
+    }
+}
+
+pub(super) fn reconcile_members(
+    ordered: &[&str],
+    parents: &Parents<'_>,
+    declarations: &mut Declarations<'_>,
+    traits: &BTreeMap<String, Traits>,
+    exclusions: &Exclusions,
+    state: &Reconciliation<'_, '_>,
+) -> bool {
+    let mut rejected = HashSet::new();
+    for &id in ordered {
+        for parent in &parents[id] {
+            if let Some(base) = declarations.get(parent.id)
+                && (!matches!(exclusions.get(parent.id), Some(Some(_)))
+                    || check_parent(
+                        id,
+                        declarations[id].shape.kind.keyword(),
+                        parent.id,
+                        base.shape.kind.keyword(),
+                        traits.get(parent.id),
+                    )
+                    .is_err())
+            {
+                let _ = rejected.insert((id, parent.id));
+            }
+        }
+    }
+    // Losing inherited privacy can restore an edge. For circular marker
+    // dependencies eventually allow removals only, bounding recovery by slots.
+    (state.rounds != 0 || !rejected.is_empty())
+        && index_members(
+            ordered,
+            parents,
+            declarations,
+            state.only_remove,
+            |id, parent| !rejected.contains(&(id, parent)),
+        )
+}
+
+#[derive(Default)]
+pub(super) struct Inheritance<'a> {
+    parents: Vec<&'a str>,
+    ambiguous: HashSet<String>,
+    inaccessible: HashSet<String>,
+}
+
+pub(super) struct Expansion<'a> {
+    pub(super) members: Vec<(&'a str, Inheritance<'a>)>,
+    pub(super) incomplete: HashSet<String>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+    origins: MemberOrigins<'a>,
+}
+
+type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
+type MemberOrigins<'a> = HashMap<&'a str, HashMap<&'a str, MemberOrigin<'a>>>;
+
+fn member_origin<'a>(
+    id: &str,
+    member: &str,
+    declarations: &Declarations<'a>,
+    origins: &MemberOrigins<'a>,
+    rejected: &HashSet<String>,
+) -> Option<(&'a str, MemberOrigin<'a>)> {
+    let declaration = declarations.get(id)?;
+    if let Some((&name, &span)) = declaration.members.get_key_value(member)
+        && !rejected.contains(&format!("{id}${member}"))
+    {
+        return Some((name, (declaration.source, span)));
+    }
+    let (&name, &origin) = origins.get(id)?.get_key_value(member)?;
+    Some((name, origin))
+}
+
+impl<'a> Expansion<'a> {
+    pub(super) fn locate_member_trait_diagnostics(
+        &self,
+        declarations: &Declarations<'a>,
+        rejected: &HashSet<String>,
+        syntax: &mut [Diagnostic],
+    ) {
+        for diagnostic in syntax {
+            if let Kind::NotATrait(id) = &diagnostic.kind
+                && diagnostic.related.is_none()
+            {
+                diagnostic.related = self.member_range(id, declarations, rejected);
+            }
+        }
+    }
+
+    fn member_range(
+        &self,
+        id: &str,
+        declarations: &Declarations<'a>,
+        rejected: &HashSet<String>,
+    ) -> Option<SourceRange> {
+        let (root, member) = id.split_once('$')?;
+        let (_, (source, span)) =
+            member_origin(root, member, declarations, &self.origins, rejected)?;
+        Some(SourceRange::new(source, span))
+    }
+}
+
+pub(super) fn expand<'a>(
+    model: &mut Model,
+    ordered: &[&'a str],
+    parents: &Parents<'a>,
+    exclusions: &Exclusions,
+    declarations: &Declarations<'a>,
+    relationships: &Relationships<'_>,
+    rejected: &mut HashSet<String>,
+) -> Expansion<'a> {
+    // Cycles are absent from `ordered`; failed parents also leave consumers incomplete.
+    let mut incomplete: HashSet<_> = parents.keys().copied().collect();
+    let mut members = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut origins = MemberOrigins::new();
+    // Unmixed targets may still have unlowered annotations in later files.
+    let is_directly_private = |target: &str, namespace: &str| {
+        target
+            .split_once('#')
+            .is_some_and(|(ns, _)| ns != namespace)
+            && relationships
+                .value(target, "smithy.api#private", declarations)
+                .is_some()
+    };
+    for &id in ordered {
+        let edges = &parents[id];
+        let start = diagnostics.len();
+        let Ok(inheritance) = model.inherit(
+            id,
+            edges,
+            exclusions,
+            is_directly_private,
+            |position, kind| {
+                if let Kind::MixinConflict(member) = &kind {
+                    let _ = rejected.insert(member.clone());
+                }
+                let declaration = &declarations[id];
+                let parent = &edges[position];
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(
+                        declaration.source,
+                        &declaration.shape.mixins[parent.position].span,
+                    ),
+                    related: declarations
+                        .get(parent.id)
+                        .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
+                });
+                Ok::<_, std::convert::Infallible>(())
+            },
+        );
+        if diagnostics.len() == start
+            && inheritance.parents.len() == edges.len()
+            && edges.iter().all(|parent| !incomplete.contains(parent.id))
+        {
+            let _ = incomplete.remove(id);
+        }
+        let mut inherited_origins = HashMap::new();
+        for &parent in &inheritance.parents {
+            for field in model.shapes[parent].members() {
+                if inheritance.accepts_member(parent, field)
+                    && let Some((name, origin)) =
+                        member_origin(parent, &field.name, declarations, &origins, rejected)
+                {
+                    let _ = inherited_origins.insert(name, origin);
+                }
+            }
+        }
+        if !inherited_origins.is_empty() {
+            drop(origins.insert(id, inherited_origins));
+        }
+        members.push((id, inheritance));
+    }
+    Expansion {
+        members,
+        incomplete: incomplete.into_iter().map(str::to_owned).collect(),
+        diagnostics,
+        origins,
+    }
+}
+
+fn local_traits(
+    config: &Value,
+    is_applied: impl Fn(&str) -> bool,
+) -> Result<HashSet<String>, String> {
+    let Value::Object(config) = config else {
+        return Err("expected an object".into());
+    };
+    let Some(local) = config.get("localTraits") else {
+        return Ok(HashSet::new());
+    };
+    let Value::Array(ids) = local else {
+        return Err("expected localTraits to be an array".into());
+    };
+    ids.iter()
+        .map(|id| {
+            let Value::String(id) = id else {
+                return Err("localTraits entries must be strings".into());
+            };
+            if !is_valid_absolute_root_id(id) {
+                return Err(format!(
+                    "localTraits entry {id:?} must be an absolute trait ID"
+                ));
+            }
+            if !is_applied(id) {
+                return Err(format!(
+                    "localTraits entry {id} must be applied directly to the mixin"
+                ));
+            }
+            Ok(id.clone())
+        })
+        .collect()
+}
+
+pub(super) fn is_private_from(traits: Option<&Traits>, target: &str, namespace: &str) -> bool {
+    traits.is_some_and(|values| values.contains_key("smithy.api#private"))
+        && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
+}
+
+fn check_parent<'a>(
+    id: &str,
+    keyword: &str,
+    parent: &str,
+    parent_keyword: &str,
+    traits: Option<&'a Traits>,
+) -> Result<&'a Traits, Kind> {
+    let Some(traits) = traits.filter(|values| values.contains_key(MIXIN)) else {
+        return Err(Kind::NotAMixin(parent.into()));
+    };
+    if parent_keyword != keyword {
+        return Err(Kind::MixinKind(parent.into()));
+    }
+    if is_private_from(Some(traits), parent, namespace(id)) {
+        return Err(Kind::PrivateMixin(parent.into()));
+    }
+    Ok(traits)
+}
+
+fn mixin_configurations<'a>(
+    traits: &'a BTreeMap<String, Traits>,
+    unresolved: &HashSet<String>,
+    is_operation: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (&'a str, Result<HashSet<String>, Kind>)> {
+    traits.iter().filter_map(move |(id, applied)| {
+        let config = applied.get(MIXIN)?;
+        if !matches!(config, Value::Object(_)) && is_operation(id) {
+            return Some((id.as_str(), Err(Kind::InvalidOperationMixin(id.clone()))));
+        }
+        let local = if id.contains('$') {
+            Err("@mixin can only be applied to root shapes".into())
+        } else {
+            local_traits(config, |key| {
+                applied.contains_key(key) || (key == defaults::ID && unresolved.contains(id))
+            })
+        };
+        let result = local.map_err(|reason| Kind::InvalidMixinTrait {
+            target: id.clone(),
+            reason,
+        });
+        Some((id.as_str(), result))
+    })
+}
+
+pub(super) fn mixin_exclusions<E>(
+    traits: &BTreeMap<String, Traits>,
+    unresolved: &HashSet<String>,
+    is_operation: impl Fn(&str) -> bool,
+    mut invalid: impl FnMut(&str, Kind) -> Result<(), E>,
+) -> Result<Exclusions, E> {
+    let mut exclusions = HashMap::new();
+    for (id, config) in mixin_configurations(traits, unresolved, is_operation) {
+        let local = match config {
+            Ok(local) => Some(local),
+            Err(kind) => {
+                invalid(id, kind)?;
+                None
+            }
+        };
+        drop(exclusions.insert(id.to_owned(), local));
+    }
+    Ok(exclusions)
+}
+
+// Operation and data targets depend on effective input, output and error traits.
+pub(super) fn inherit_shape_traits(
+    traits: &mut BTreeMap<String, Traits>,
+    ordered: &[&str],
+    parents: &Parents<'_>,
+    exclusions: &Exclusions,
+    defaults: &mut defaults::Sources,
+    keyword: impl Fn(&str) -> Option<&'static str>,
+    include: impl Fn(&str) -> bool,
+) {
+    for &id in ordered {
+        let Some(local_kind) = keyword(id) else {
+            continue;
+        };
+        let mut inherited = InheritedTraits::new();
+        for &Parent { id: parent, .. } in &parents[id] {
+            if let Some(Some(local)) = exclusions.get(parent)
+                && let Some(parent_kind) = keyword(parent)
+                && let Ok(values) =
+                    check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
+            {
+                inherited.extend(
+                    values
+                        .iter()
+                        .filter(|(trait_id, _)| {
+                            *trait_id != MIXIN && include(trait_id) && !local.contains(*trait_id)
+                        })
+                        .map(|(trait_id, value)| (trait_id.as_str(), Some(value))),
+                );
+                if include(defaults::ID)
+                    && defaults.unresolved.contains(parent)
+                    && !local.contains(defaults::ID)
+                {
+                    let _ = inherited.insert(defaults::ID, None);
+                }
+            }
+        }
+        let inherited = resolve_inherited_traits(id, inherited, traits.get(id), defaults);
+        if !inherited.is_empty() {
+            traits.entry(id.into()).or_default().extend(inherited);
+        }
+    }
+}
+
+impl Model {
+    /// Validate mixin markers without expanding the model.
+    ///
+    /// # Errors
+    /// Returns the first member marker or invalid configuration.
+    pub fn validate_mixin_traits(&self) -> Result<(), Kind> {
+        mixin_configurations(&self.traits, &HashSet::new(), |id| {
+            matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_)))
+        })
+        .try_for_each(|(_, config)| config.map(drop))
+    }
+
+    /// Expand the ordered mixin relationships of a decoded JSON AST.
+    /// Leave the model unchanged on error.
+    ///
+    /// # Errors
+    /// Returns the first cycle, invalid trait, missing definition, incompatible
+    /// mixin, member conflict or inaccessible mixin, member target or operation error.
+    pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
+        if parents.is_empty() {
+            return self.expand_mixins_in_place(parents);
+        }
+        let mut staged = Self {
+            shapes: self.shapes.clone(),
+            traits: self.traits.clone(),
+            metadata: BTreeMap::new(),
+        };
+        staged.expand_mixins_in_place(parents)?;
+        self.shapes = staged.shapes;
+        self.traits = staged.traits;
+        Ok(())
+    }
+
+    /// Expand the ordered mixin relationships, consuming this model.
+    ///
+    /// # Errors
+    /// Returns the first expansion error, as in [`Self::expand_mixins`].
+    pub fn into_expanded_mixins(
+        mut self,
+        parents: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, Kind> {
+        self.expand_mixins_in_place(parents)?;
+        Ok(self)
+    }
+
+    fn expand_mixins_in_place(
+        &mut self,
+        parents: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), Kind> {
+        let parents = unique_parents(parents);
+        let ordered = order(&parents, |_, parent| {
+            Err(Kind::MixinCycle(parent.id.into()))
+        })?;
+        let mut defaults = defaults::Sources::default();
+        let exclusions = mixin_exclusions(
+            &self.traits,
+            &defaults.unresolved,
+            |id| matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_))),
+            |_, kind| Err(kind),
+        )?;
+        inherit_shape_traits(
+            &mut self.traits,
+            &ordered,
+            &parents,
+            &exclusions,
+            &mut defaults,
+            |id| self.shapes.get(id).map(ResolvedShape::keyword),
+            |_| true,
+        );
+        for id in ordered {
+            let inheritance = self.inherit(
+                id,
+                &parents[id],
+                &exclusions,
+                |_, _| false,
+                |_, kind| Err(kind),
+            )?;
+            self.inherit_member_traits(id, &inheritance, &mut defaults);
+        }
+        self.infer_enum_values(&defaults.failed_enum_values, &HashSet::new());
+        Ok(())
+    }
+
+    fn check_inherited_target(
+        id: &str,
+        field: &ResolvedMember,
+        is_private: impl Fn(&str, &str) -> bool,
+    ) -> Result<(), Kind> {
+        let target = &field.target;
+        let namespace = namespace(id);
+        if is_private(target, namespace)
+            || (prelude::is_member_target_from(target, "smithy.api")
+                && !prelude::is_member_target_from(target, namespace))
+        {
+            return Err(Kind::PrivateInheritedTarget {
+                member: format!("{id}${}", field.name),
+                target: target.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn merge_member_target(
+        id: &str,
+        first: &mut ResolvedMember,
+        next: &ResolvedMember,
+        is_private: impl Fn(&str, &str) -> bool,
+    ) -> Result<bool, Kind> {
+        // Rejected spellings provide no target, but still reserve member order.
+        if next.target.is_empty() {
+            return Ok(false);
+        }
+        if first.target.is_empty() {
+            Self::check_inherited_target(id, next, is_private)?;
+            first.target.clone_from(&next.target);
+            return Ok(true);
+        }
+        if first.target != next.target {
+            return Err(Kind::MixinConflict(format!("{id}${}", next.name)));
+        }
+        Ok(false)
+    }
+
+    /// Whether a user shape's effective `@private` excludes this namespace.
+    #[must_use]
+    pub fn is_target_private_from(&self, target: &str, namespace: &str) -> bool {
+        is_private_from(self.traits.get(target), target, namespace)
+    }
+
+    fn inherit_operation_errors<'a, E>(
+        operation: &str,
+        parent_errors: &'a [String],
+        seen: &mut HashSet<&'a str>,
+        errors: &mut Vec<String>,
+        is_private: impl Fn(&str, &str) -> bool,
+        mut report: impl FnMut(Kind) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for target in parent_errors {
+            if !seen.insert(target.as_str()) {
+                continue;
+            }
+            if is_private(target, namespace(operation)) {
+                report(Kind::PrivateInheritedOperationError {
+                    operation: operation.into(),
+                    target: target.clone(),
+                })?;
+                continue;
+            }
+            errors.push(target.clone());
+        }
+        Ok(())
+    }
+
+    fn inherit<'a, E>(
+        &mut self,
+        id: &str,
+        parents: &[Parent<'a>],
+        exclusions: &Exclusions,
+        is_directly_private: impl Fn(&str, &str) -> bool,
+        mut report: impl FnMut(usize, Kind) -> Result<(), E>,
+    ) -> Result<Inheritance<'a>, E> {
+        let mut inheritance = Inheritance::default();
+        let Some(local) = self.shapes.get(id) else {
+            report(0, Kind::UnknownTarget(id.into()))?;
+            return Ok(inheritance);
+        };
+        let mut fields = Vec::<ResolvedMember>::new();
+        let mut errors = Vec::new();
+        let mut seen_errors = HashSet::new();
+        let mut slots = HashMap::<&str, (usize, usize)>::new();
+        let is_private = |target: &str, namespace: &str| {
+            self.is_target_private_from(target, namespace) || is_directly_private(target, namespace)
+        };
+        for (position, &Parent { id: parent, .. }) in parents.iter().enumerate() {
+            let Some(base) = self.shapes.get(parent) else {
+                report(position, Kind::UnknownTarget(parent.into()))?;
+                continue;
+            };
+            if matches!(exclusions.get(parent), Some(None)) {
+                // The invalid marker has already been reported at its application.
+                continue;
+            }
+            if let Err(kind) = check_parent(
+                id,
+                local.keyword(),
+                parent,
+                base.keyword(),
+                self.traits.get(parent),
+            ) {
+                report(position, kind)?;
+                continue;
+            }
+            inheritance.parents.push(parent);
+            if let ResolvedShape::Operation(operation) = base {
+                Self::inherit_operation_errors(
+                    id,
+                    &operation.errors,
+                    &mut seen_errors,
+                    &mut errors,
+                    is_private,
+                    |kind| report(position, kind),
+                )?;
+            }
+            for field in base.members() {
+                if inheritance.ambiguous.contains(&field.name) {
+                    continue;
+                }
+                let (slot, origin) = slots.entry(&field.name).or_insert_with(|| {
+                    let slot = fields.len();
+                    fields.push(ResolvedMember {
+                        name: field.name.clone(),
+                        target: String::new(),
+                    });
+                    (slot, position)
+                });
+                match Self::merge_member_target(id, &mut fields[*slot], field, is_private) {
+                    Ok(true) => *origin = position,
+                    Ok(false) => {}
+                    Err(kind) => {
+                        if matches!(kind, Kind::MixinConflict(_)) {
+                            // No parent wins a target conflict. Keep the slot, not the edge.
+                            fields[*slot].target.clear();
+                            let _ = inheritance.ambiguous.insert(field.name.clone());
+                        } else {
+                            let _ = inheritance
+                                .inaccessible
+                                .insert(format!("{parent}${}", field.name));
+                        }
+                        report(position, kind)?;
+                    }
+                }
+            }
+        }
+        for field in local.members() {
+            if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
+                if !inheritance.ambiguous.contains(&field.name)
+                    && let Err(kind) =
+                        Self::merge_member_target(id, &mut fields[slot], field, is_private)
+                {
+                    // A rejected override leaves the inherited target intact.
+                    report(position, kind)?;
+                }
+            } else {
+                fields.push(field.clone());
+            }
+        }
+        if let Some(ResolvedShape::Operation(operation)) = self.shapes.get_mut(id) {
+            errors.append(&mut operation.errors);
+            operation.set_errors(errors);
+        } else if let Some(
+            ResolvedShape::Structure(members)
+            | ResolvedShape::Enum(_, members)
+            | ResolvedShape::List(members)
+            | ResolvedShape::Map(members)
+            | ResolvedShape::Union(members),
+        ) = self.shapes.get_mut(id)
+        {
+            *members = fields;
+        }
+        Ok(inheritance)
+    }
+
+    pub(super) fn inherit_member_traits(
+        &mut self,
+        id: &str,
+        inheritance: &Inheritance<'_>,
+        defaults: &mut defaults::Sources,
+    ) {
+        let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
+        for parent in &inheritance.parents {
+            let base = &self.shapes[*parent];
+            for field in base.members() {
+                if !inheritance.accepts_member(parent, field) {
+                    continue;
+                }
+                let parent_member = format!("{parent}${}", field.name);
+                merge_member_traits(
+                    id,
+                    &field.name,
+                    base,
+                    self.traits.get(&parent_member),
+                    (
+                        defaults.unresolved.contains(&parent_member),
+                        defaults.failed_enum_values.contains(&parent_member),
+                    ),
+                    &mut member_traits,
+                );
+            }
+        }
+        let member_traits: Vec<_> = member_traits
+            .into_iter()
+            .map(|(target, inherited)| {
+                let traits = resolve_inherited_traits(
+                    &target,
+                    inherited,
+                    self.traits.get(&target),
+                    defaults,
+                );
+                (target, traits)
+            })
+            .collect();
+        for (target, traits) in member_traits {
+            self.traits.entry(target).or_default().extend(traits);
+        }
+    }
+}
+
+impl Inheritance<'_> {
+    fn accepts_member(&self, parent: &str, field: &ResolvedMember) -> bool {
+        !field.target.is_empty()
+            && !self.ambiguous.contains(&field.name)
+            && !self
+                .inaccessible
+                .contains(&format!("{parent}${}", field.name))
+    }
+}
+
+fn resolve_inherited_traits(
+    target: &str,
+    mut inherited: InheritedTraits<'_>,
+    local: Option<&Traits>,
+    defaults: &mut defaults::Sources,
+) -> Traits {
+    for (id, failed) in [
+        (defaults::ID, &mut defaults.unresolved),
+        (ENUM_VALUE, &mut defaults.failed_enum_values),
+    ] {
+        if failed.contains(target) {
+            // A failed local application still overrides a parent.
+            let _ = inherited.remove(id);
+        } else if inherited.get(id).is_some_and(Option::is_none)
+            && !local.is_some_and(|traits| traits.contains_key(id))
+        {
+            let _ = failed.insert(target.to_owned());
+        }
+    }
+    inherited
+        .into_iter()
+        .filter(|(id, _)| !local.is_some_and(|local| local.contains_key(*id)))
+        .filter_map(|(id, value)| Some((id.to_owned(), value?.clone())))
+        .collect()
+}
+
+fn merge_member_traits<'a>(
+    shape: &str,
+    member: &str,
+    base: &ResolvedShape,
+    values: Option<&'a Traits>,
+    (failed_default, failed_enum): (bool, bool),
+    inherited: &mut BTreeMap<String, InheritedTraits<'a>>,
+) {
+    let values = values.filter(|values| values.len() > 1 || !values.contains_key(MIXIN));
+    let is_implicit = matches!(base, ResolvedShape::Enum(EnumKind::String, _))
+        && !values.is_some_and(|traits| traits.contains_key(ENUM_VALUE));
+    if values.is_none() && !failed_default && !failed_enum {
+        if is_implicit && let Some(previous) = inherited.get_mut(&format!("{shape}${member}")) {
+            let _ = previous.remove(ENUM_VALUE);
+        }
+        return;
+    }
+    let candidates = inherited.entry(format!("{shape}${member}")).or_default();
+    if is_implicit {
+        let _ = candidates.remove(ENUM_VALUE);
+    }
+    if let Some(values) = values {
+        candidates.extend(
+            values
+                .iter()
+                .filter(|(id, _)| *id != MIXIN)
+                .map(|(id, value)| (id.as_str(), Some(value))),
+        );
+    }
+    if failed_default {
+        let _ = candidates.insert(defaults::ID, None);
+    }
+    if failed_enum {
+        let _ = candidates.insert(ENUM_VALUE, None);
+    }
+}
+
+fn namespace(id: &str) -> &str {
+    id.split_once('#').map_or("", |(namespace, _)| namespace)
+}

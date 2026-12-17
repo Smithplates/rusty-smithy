@@ -278,6 +278,122 @@ fn matches_java_errors(index: usize, token: &str) {
     }
 }
 
+#[test_case("value: N", "", "value"; "local member after inherited slot")]
+#[test_case("", "", "S"; "inherited member falls back to shape")]
+#[test_case("", "apply S$value @default(2)", "@default(2)"; "explicit application on inherited member")]
+fn locates_mixed_default_mismatch(local: &str, application: &str, primary: &str) {
+    let inherited = if local.is_empty() {
+        "value: N"
+    } else {
+        "base: String"
+    };
+    let source = format!(
+        "namespace example\n@default(1) integer N\n\
+         @mixin structure M {{ {inherited} }}\nstructure S with [M] {{ {local} }}\n{application}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed-default", &doc)]);
+    let diagnostic = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == Kind::DefaultMismatch("example#S$value".into()))
+        .unwrap();
+    assert!(report.model.is_none());
+    assert_eq!(&source[diagnostic.primary.span.clone()], primary);
+    assert_eq!(
+        &source[diagnostic.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
+}
+
+#[test_case(
+    "@default(1) integer N\n@mixin structure M { x: String }\n\
+     structure S with [M] { x: Integer, y: N = 2\n}",
+    &Kind::MixinConflict("example#S$x".into()), "M", Some(("2", Some("@default(1)")));
+    "local assignment after unrelated conflict"
+)]
+#[test_case(
+    "@default(1) integer N with [Missing]\nstructure S { y: N }",
+    &Kind::UnknownTarget("example#Missing".into()), "Missing", Some(("y", Some("@default(1)")));
+    "known omission on consumer of incomplete target"
+)]
+#[test_case(
+    "@default(1) integer N with [Missing]\nstructure S { y: N = 1\n}",
+    &Kind::UnknownTarget("example#Missing".into()), "Missing", None;
+    "matching defaults on consumer of incomplete target"
+)]
+#[test_case(
+    "@default(1) integer N\nstructure S with [Missing] { y: N }\napply S$y @default(2)",
+    &Kind::UnknownTarget("example#Missing".into()), "Missing", Some(("@default(2)", Some("@default(1)")));
+    "applied member default on incomplete consumer"
+)]
+#[test_case(
+    "structure S with [Missing] { y: PrimitiveInteger = 2\n}",
+    &Kind::UnknownTarget("example#Missing".into()), "Missing", Some(("2", None));
+    "primitive default on incomplete consumer"
+)]
+#[test_case(
+    "@default(1) integer N\nstructure S with [Missing] { y: N }",
+    &Kind::UnknownTarget("example#Missing".into()), "Missing", None;
+    "omission on incomplete consumer is provisional"
+)]
+#[test_case(
+    "@mixin @default(1) integer M\ninteger N with [M, Missing]\nstructure S { y: N = 2\n}",
+    &Kind::UnknownTarget("example#Missing".into()), "Missing", None;
+    "inherited target default on incomplete target is provisional"
+)]
+#[test_case(
+    "@default(1) integer N\n@mixin(Unresolved) structure M { y: N = 1\n}\n\
+     structure S with [M] { y: N }",
+    &Kind::UnknownTraitValueTarget("example#Unresolved".into()), "Unresolved", None;
+    "failed mixin marker does not make omission definitive"
+)]
+#[test_case(
+    "@default(1) integer N\n@mixin structure M { y: N = 1\n}\n\
+     structure S with [M] { y: N = Unresolved\n}",
+    &Kind::UnknownTraitValueTarget("example#Unresolved".into()), "Unresolved", None;
+    "failed member default is not a known omission"
+)]
+#[test_case(
+    "@mixin @default(1) integer M\n@default(Unresolved) integer N with [M]\nstructure S { y: N = 2\n}",
+    &Kind::UnknownTraitValueTarget("example#Unresolved".into()), "Unresolved", None;
+    "failed target default does not fall back to inherited value"
+)]
+#[test_case(
+    "@default(1) integer N\n@mixin structure M { y: N = 1\n}\n\
+     structure S with [M] { y: Boolean = true\n}",
+    &Kind::MixinConflict("example#S$y".into()), "M", None;
+    "rejected override does not validate against inherited target"
+)]
+fn checks_only_known_default_mismatches(
+    body: &str,
+    cause: &Kind,
+    cause_span: &str,
+    mismatch_spans: Option<(&str, Option<&str>)>,
+) {
+    let source = format!("namespace example\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed-default", &doc)]);
+    assert!(report.model.is_none());
+    let mut findings = report.diagnostics.iter();
+    let failure = findings.next().unwrap();
+    assert_eq!(&failure.kind, cause);
+    assert_eq!(&source[failure.primary.span.clone()], cause_span);
+    if let Some((primary, related)) = mismatch_spans {
+        let mismatch = findings.next().unwrap_or_else(|| panic!("{report:?}"));
+        assert_eq!(mismatch.kind, Kind::DefaultMismatch("example#S$y".into()));
+        assert_eq!(&source[mismatch.primary.span.clone()], primary);
+        assert_eq!(
+            mismatch
+                .related
+                .as_ref()
+                .map(|range| &source[range.span.clone()]),
+            related
+        );
+    }
+    assert_eq!(findings.next(), None, "{report:?}");
+}
+
 #[test_case("String", "S"; "resolved reference")]
 #[test_case("Boolean", "false"; "boolean")]
 #[test_case("Long", "-9223372036854775808"; "signed boundary")]
@@ -678,7 +794,10 @@ fn inline_default_uses_only_first_enum_member(
 
     let report = assemble_with_diagnostics(&[("edited", &doc)]);
     assert!(report.model.is_none());
-    let collision = (Kind::MemberCaseCollision("a#E$A".into()), "B");
+    let collision = (
+        Kind::MemberCaseConflict("a#E$A".into(), "a#E$A".into()),
+        "B",
+    );
     let finding = (expected, token);
     let expected = if matches!(finding.0, Kind::UnknownTraitValueTarget(_)) {
         [finding, collision]
@@ -716,7 +835,10 @@ fn structure_default_uses_only_first_member(first: &str, second: &str, invalid: 
         .into_iter()
         .map(|error| (error.kind, &source[error.primary.span]))
         .collect();
-    let mut expected = vec![(Kind::MemberCaseCollision("a#S$a".into()), "b")];
+    let mut expected = vec![(
+        Kind::MemberCaseConflict("a#S$a".into(), "a#S$a".into()),
+        "b",
+    )];
     if invalid {
         expected.push((Kind::InvalidDefaultValue("a#S$a".into()), first));
     }

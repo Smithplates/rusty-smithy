@@ -1,12 +1,13 @@
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
-};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::EnumKind;
 use rusty_smithy_parser::is_valid_number;
 
-use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape};
+use crate::{
+    Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
+    aggregate::{Aggregate, Origin},
+};
 
 /// Absolute trait ID used by both enum kinds.
 pub const ENUM_VALUE: &str = "smithy.api#enumValue";
@@ -25,6 +26,92 @@ pub(super) fn integer_value(
         return Err(invalid());
     }
     text.parse().map_err(|_| invalid())
+}
+
+impl Model {
+    pub(super) fn infer_enum_values(
+        &mut self,
+        failed_values: &HashSet<String>,
+        incomplete_mixins: &HashSet<String>,
+    ) {
+        for (root, shape) in &self.shapes {
+            if let ResolvedShape::Enum(EnumKind::String, members) = shape
+                && !incomplete_mixins.contains(root)
+            {
+                for member in members {
+                    let id = format!("{root}${}", member.name);
+                    if !failed_values.contains(&id) {
+                        let _ = self
+                            .traits
+                            .entry(id)
+                            .or_default()
+                            .entry(ENUM_VALUE.into())
+                            .or_insert_with(|| MetadataValue::String(member.name.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn check_enums<'a, E>(
+        &self,
+        ordered: &'a [(&str, Aggregate<'_>)],
+        locations: &BTreeMap<String, SourceRange>,
+        defaults: &crate::defaults::Sources,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<BTreeMap<&'a str, EnumValues<usize>>, E> {
+        let mut checked = BTreeMap::new();
+        for (source, aggregate) in ordered {
+            let Some((root, Origin::Named(origin))) = &aggregate.definition else {
+                continue;
+            };
+            let resolved = &self.shapes[root];
+            let ResolvedShape::Enum(kind, members) = resolved else {
+                continue;
+            };
+            let is_complete = !defaults.incomplete_mixins.contains(root);
+            let locate = |index: usize| {
+                let id = format!("{root}${}", members[index].name);
+                locations.get(&id).cloned().unwrap_or_else(|| {
+                    SourceRange::new(source, origin.member_name_span(resolved, Some(index)))
+                })
+            };
+            let mut values = EnumValues::new(*kind);
+            values.incomplete = !is_complete;
+            let mut names = HashSet::new();
+            for (i, member) in members.iter().enumerate() {
+                if !names.insert(&member.name) {
+                    continue;
+                }
+                let id = format!("{root}${}", member.name);
+                // An incomplete expansion cannot establish a value without a local assignment.
+                if member.target != UNIT
+                    || defaults.failed_enum_values.contains(&id)
+                    || (!is_complete && !locations.contains_key(&id))
+                {
+                    values.incomplete = true;
+                    continue;
+                }
+                let value = self
+                    .traits
+                    .get(&id)
+                    .and_then(|traits| traits.get(ENUM_VALUE));
+                if let Err((kind, related)) = values.check(&id, value, i) {
+                    let related = related.copied().map(locate);
+                    if matches!(kind, DiagnosticKind::InvalidEnumValue(..)) {
+                        values.incomplete = true;
+                    }
+                    emit(Diagnostic {
+                        kind,
+                        primary: locate(i),
+                        related,
+                    })?;
+                }
+            }
+            drop(checked.insert(root.as_str(), values));
+        }
+        Ok(checked)
+    }
 }
 
 /// Checks effective values within one enum, retaining the first occurrence.

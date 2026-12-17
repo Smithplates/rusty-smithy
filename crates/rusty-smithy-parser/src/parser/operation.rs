@@ -70,7 +70,9 @@ impl Parser<'_> {
     ) -> Result<OperationIo, ParseError> {
         if self.current.kind != Kind::Equals {
             self.skip_whitespace();
-            return self.operation_target().map(OperationIo::Named);
+            return self
+                .parse_target_reference("expected operation target")
+                .map(OperationIo::Named);
         }
         let _ = self.advance();
         let value = format!("{operation}{suffix}");
@@ -83,8 +85,10 @@ impl Parser<'_> {
         let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let annotations = self.parse_annotations(choices)?;
+        let (mixins, _) = self.parse_mixins(key.end)?;
         let (kind, _) = self.parse_member_shape("structure", documentation_start, choices)?;
         Ok(OperationIo::Inline(Box::new(Shape {
+            mixins,
             name: SpannedText { value, span: key },
             annotations,
             kind,
@@ -94,20 +98,8 @@ impl Parser<'_> {
     fn parse_errors(&mut self) -> Result<Vec<SpannedText>, ParseError> {
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBracket, "expected [ before operation errors")?;
-        let mut errors = Vec::new();
-        loop {
-            self.skip_whitespace();
-            if self.current.kind == Kind::RightBracket {
-                let _ = self.advance();
-                return Ok(errors);
-            }
-            errors.push(self.operation_target()?);
-        }
-    }
-
-    fn operation_target(&mut self) -> Result<SpannedText, ParseError> {
-        let span = self.parse_root_id("expected operation target", "expected shape name")?;
-        Ok(self.name(span))
+        self.parse_target_list("expected operation target")
+            .map(|(errors, _)| errors)
     }
 }
 

@@ -6,8 +6,9 @@ mod json;
 
 use std::collections::HashSet;
 
+use rusty_smithy_ast::is_valid_absolute_root_id;
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, MetadataValue, Model, ResolvedOperation, ResolvedShape, prelude,
+    DiagnosticKind, ENUM_VALUE, MetadataValue, Model, ResolvedShape, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -22,25 +23,23 @@ fn compare_ids(left: &str, right: &str) -> std::cmp::Ordering {
         .then_with(|| left.cmp(right))
 }
 
-fn sorted_errors(operation: &ResolvedOperation) -> Vec<&str> {
-    let mut errors: Vec<_> = operation.errors.iter().map(String::as_str).collect();
-    errors.sort_unstable_by(|left, right| compare_ids(left, right));
-    errors
+fn validate_for_write(model: &Model) -> Result<(), String> {
+    model
+        .validate_mixin_traits()
+        .map_err(|error| error.to_string())?;
+    validate_model(model, &[])
 }
 
-fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String> {
+fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
     model
         .validate_operation_targets()
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
-        let Some((namespace, name)) = id.split_once('#') else {
+        let Some((namespace, _)) = id.split_once('#') else {
             return Err(format!("expected absolute shape ID: {id}"));
         };
-        if !namespace.split('.').all(is_valid_identifier)
-            || !is_valid_identifier(name)
-            || prelude::is_reserved_declaration(id)
-        {
+        if !is_valid_absolute_root_id(id) || prelude::is_reserved_declaration(id) {
             return Err(format!("invalid user shape ID: {id}"));
         }
         for member in shape.members() {
@@ -65,8 +64,15 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
                     member.target, member.name
                 ));
             }
-            if !model.shapes.contains_key(&member.target)
-                && !prelude::is_member_target_from(&member.target, namespace)
+            if model.is_mixin(&member.target) {
+                return Err(format!(
+                    "mixin {} cannot be a data target for {id}${}",
+                    member.target, member.name
+                ));
+            }
+            if model.is_target_private_from(&member.target, namespace)
+                || !model.shapes.contains_key(&member.target)
+                    && !prelude::is_member_target_from(&member.target, namespace)
             {
                 return Err(format!(
                     "unknown target {} for {id}${}",
@@ -81,7 +87,27 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
     let enums = model
         .validate_enum_values()
         .map_err(|error| error.to_string())?;
-    for (target, traits) in &model.traits {
+    validate_applications(model, &member_ids, empty_applies)?;
+    enums
+        .validate_defaults()
+        .map_err(|error| error.to_string())?;
+    model
+        .metadata
+        .values()
+        .try_for_each(|value| validate_value(value, 0))
+}
+
+fn validate_applications(
+    model: &Model,
+    member_ids: &HashSet<(&str, &str)>,
+    empty_applies: &[String],
+) -> Result<(), String> {
+    let applications = model
+        .traits
+        .iter()
+        .map(|(target, traits)| (target, Some(traits)))
+        .chain(empty_applies.iter().map(|target| (target, None)));
+    for (target, traits) in applications {
         let member = target.split_once('$');
         let exists = match member {
             Some(member) => member_ids.contains(&member),
@@ -90,7 +116,10 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
         if !exists {
             return Err(format!("unknown trait target {target}"));
         }
-        if traits.is_empty() && !allow_empty_traits {
+        let Some(traits) = traits else {
+            continue;
+        };
+        if traits.is_empty() {
             return Err(format!("empty trait set for {target}"));
         }
         if traits.contains_key(ENUM_VALUE)
@@ -104,16 +133,13 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
             if !model.is_trait(id) {
                 return Err(format!("invalid trait ID {id} on {target}"));
             }
+            if model.is_mixin(id) {
+                return Err(DiagnosticKind::MixinTrait(id.clone()).to_string());
+            }
             validate_value(value, 0)?;
         }
     }
-    enums
-        .validate_defaults()
-        .map_err(|error| error.to_string())?;
-    model
-        .metadata
-        .values()
-        .try_for_each(|value| validate_value(value, 0))
+    Ok(())
 }
 
 fn validate_value(value: &MetadataValue, depth: usize) -> Result<(), String> {

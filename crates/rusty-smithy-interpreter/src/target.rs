@@ -6,17 +6,11 @@ use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, Target};
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
     ResolvedShape, SourceRange, UNIT,
-    aggregate::{Aggregate, Origin},
+    aggregate::{Aggregate, NamedOrigin, Origin},
     is_indexed_declaration, operation, root_case_collision,
 };
 
 type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
-
-struct MemberResolution<'a> {
-    fields: Vec<ResolvedMember>,
-    aggregate: Aggregate<'a>,
-    rejected: Vec<usize>,
-}
 
 pub(super) struct Resolver<'a, 'd> {
     declarations: &'d Declarations<'a>,
@@ -24,6 +18,7 @@ pub(super) struct Resolver<'a, 'd> {
     origins: BTreeMap<String, ShapeOrigin<'a>>,
     model: Model,
     ordered: Vec<(&'a str, Aggregate<'a>)>,
+    pub(super) rejected_overrides: HashSet<String>,
 }
 
 impl<'a, 'd> Resolver<'a, 'd> {
@@ -41,6 +36,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 traits: BTreeMap::new(),
             },
             ordered: Vec::new(),
+            rejected_overrides: HashSet::new(),
         }
     }
 
@@ -56,11 +52,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         io_uses: &mut operation::IoUses,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let MemberResolution {
-            fields,
-            aggregate,
-            rejected,
-        } = self.resolve_members(file, shape, diagnostics);
+        let (fields, aggregate) = self.resolve_members(file, &id, shape, diagnostics);
         let definition = match &shape.kind {
             ShapeKind::Operation { properties, .. } => {
                 ResolvedShape::Operation(operation::resolve(
@@ -69,18 +61,14 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     file,
                     io_uses,
                     &mut |id, shape, diagnostics| {
-                        let MemberResolution {
-                            fields,
-                            aggregate,
-                            rejected,
-                        } = self.resolve_members(file, shape, diagnostics);
+                        let (fields, aggregate) =
+                            self.resolve_members(file, &id, shape, diagnostics);
                         self.insert_shape(
                             file,
                             id,
                             shape,
                             ResolvedShape::Structure(fields),
                             aggregate,
-                            rejected,
                         );
                     },
                     diagnostics,
@@ -93,7 +81,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ShapeKind::Map { .. } => ResolvedShape::Map(fields),
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
-        self.insert_shape(file, id, shape, definition, aggregate, rejected);
+        self.insert_shape(file, id, shape, definition, aggregate);
     }
 
     fn insert_shape(
@@ -103,14 +91,14 @@ impl<'a, 'd> Resolver<'a, 'd> {
         shape: &'a Shape,
         definition: ResolvedShape,
         mut aggregate: Aggregate<'a>,
-        rejected: Vec<usize>,
     ) {
         // Only the indexed named definition is checked. Keep inline descendants
         // of duplicates for diagnostics.
         if is_indexed_declaration(self.declarations.get(&id), file.file_index, shape)
             && let Entry::Vacant(entry) = self.model.shapes.entry(id)
         {
-            aggregate.definition = Some((entry.key().clone(), Origin::Named(shape, rejected)));
+            aggregate.definition =
+                Some((entry.key().clone(), Origin::Named(NamedOrigin::new(shape))));
             let _ = entry.insert(definition);
         }
         self.ordered.push((file.source, aggregate));
@@ -119,18 +107,18 @@ impl<'a, 'd> Resolver<'a, 'd> {
     fn resolve_members(
         &mut self,
         file: &FileResolver<'_, 'a>,
+        id: &str,
         shape: &'a Shape,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> MemberResolution<'a> {
+    ) -> (Vec<ResolvedMember>, Aggregate<'a>) {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
-        let mut rejected = Vec::new();
-        let is_structure = matches!(shape.kind, ShapeKind::Structure { .. });
-        let mut names = HashSet::new();
+        let is_mixed = !shape.mixins.is_empty()
+            && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let mut local_names = HashSet::new();
         for (index, member) in members.iter().enumerate() {
-            let duplicate = is_structure && !names.insert(member.name.value.as_str());
-            let (target, is_rejected, inline) = if matches!(member.target, Target::EnumValue(_))
+            let (target, _, inline) = if matches!(member.target, Target::EnumValue(_))
                 && !matches!(shape.kind, ShapeKind::Enum { .. })
             {
                 // Preserve a malformed member without inventing a Unit edge.
@@ -139,19 +127,33 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 self.resolve(file, &member.target, 0, diagnostics)
             };
             aggregate.add_inline(index, inline);
-            if duplicate || is_rejected {
-                rejected.push(index);
+            // A caller-edited AST may repeat a local declaration. Diagnose it
+            // before expansion can fold both declarations into one override.
+            if is_mixed && !local_names.insert(member.name.value.as_str()) {
+                let member_id = format!("{id}${}", member.name.value);
+                diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
+                    primary: SourceRange::new(file.source, &member.name.span),
+                    related: None,
+                });
+                continue;
+            }
+            if target.is_empty()
+                && is_mixed
+                && self.declarations[id]
+                    .inherited
+                    .contains(member.name.value.as_str())
+            {
+                let _ = self
+                    .rejected_overrides
+                    .insert(format!("{id}${}", member.name.value));
             }
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
                 target,
             });
         }
-        MemberResolution {
-            fields,
-            aggregate,
-            rejected,
-        }
+        (fields, aggregate)
     }
 
     fn reserve(
@@ -172,7 +174,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let related = self
             .declarations
             .get(&previous)
-            .map(|declaration| (declaration.source, &declaration.shape.name.span))
+            .map(|d| (d.source, &d.shape.name.span))
             .or_else(|| self.origins.get(&previous).copied());
         Some(Diagnostic {
             kind: DiagnosticKind::DuplicateShape(id.to_owned()),

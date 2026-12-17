@@ -358,21 +358,70 @@ impl<'a> Parser<'a> {
             .map_or(keyword.start, |t| t.span.start);
         let _ = self.expect(Kind::Space, "expected space after shape type")?;
         let name_span = self.expect(Kind::Identifier, "expected shape name")?;
+        let (mixins, header_end) = self.parse_mixins(name_span.end)?;
         let (kind, end) = if let Some(scalar) = scalar {
-            (ShapeKind::Simple(scalar), name_span.end)
+            (ShapeKind::Simple(scalar), header_end)
         } else if &self.source[keyword.clone()] == "operation" {
             self.parse_operation(&self.source[name_span.clone()], operation_suffixes, choices)?
         } else {
-            self.parse_member_shape(&self.source[keyword], self.documentation.len(), choices)?
+            let (kind, end) =
+                self.parse_member_shape(&self.source[keyword], self.documentation.len(), choices)?;
+            if mixins.is_empty()
+                && matches!(&kind, ShapeKind::Enum { members, .. } if members.is_empty())
+            {
+                return Err(ParseError {
+                    span: end - 1..end,
+                    message: "expected enum member",
+                });
+            }
+            (kind, end)
         };
         Ok(Statement {
             span: start..end,
             kind: StatementKind::Shape(Shape {
+                mixins,
                 annotations,
                 name: self.name(name_span),
                 kind,
             }),
         })
+    }
+
+    fn parse_mixins(&mut self, end: usize) -> Result<(Vec<SpannedText>, usize), ParseError> {
+        self.skip_space();
+        if self.text() != "with" {
+            return Ok((Vec::new(), end));
+        }
+        let _ = self.advance();
+        self.skip_whitespace();
+        let _ = self.expect(Kind::LeftBracket, "expected [ after with")?;
+        self.skip_whitespace();
+        if self.current.kind == Kind::RightBracket {
+            return Err(self.error("expected mixin ID"));
+        }
+        self.parse_target_list("expected mixin ID")
+    }
+
+    fn parse_target_list(
+        &mut self,
+        expected_target: &'static str,
+    ) -> Result<(Vec<SpannedText>, usize), ParseError> {
+        let mut targets = Vec::new();
+        loop {
+            self.skip_whitespace();
+            if self.current.kind == Kind::RightBracket {
+                return Ok((targets, self.advance().end));
+            }
+            targets.push(self.parse_target_reference(expected_target)?);
+        }
+    }
+
+    fn parse_target_reference(
+        &mut self,
+        expected_target: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        let span = self.parse_root_id(expected_target, "expected shape name")?;
+        Ok(self.name(span))
     }
 
     fn parse_member_shape(
@@ -405,9 +454,6 @@ impl<'a> Parser<'a> {
                 });
             }
             members.push(self.parse_member(name, annotations, index, keyword, choices)?);
-        }
-        if enumeration.is_some() && members.is_empty() {
-            return Err(self.error("expected enum member"));
         }
         let end = self.expect(Kind::RightBrace, "expected closing brace")?.end;
         let documentation = self.documentation.split_off(documentation_start);
@@ -831,8 +877,6 @@ mod tests {
             "string S\n|use| b#T",
             "string S\n|namespace| b",
             "string S\n|$|version:\"2\"",
-            "string S |with| [M]",
-            "structure S |with| [M] {}",
             "structure S |for| R {}",
             "structure S||",
             "structure S { a: T||",

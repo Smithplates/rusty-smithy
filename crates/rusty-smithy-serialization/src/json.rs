@@ -51,8 +51,9 @@ fn invalid_data(message: String) -> io::Error {
 /// Read a Smithy 2.0 JSON AST into the resolved model.
 ///
 /// Accepts versions `"2"` and `"2.0"` and preserves member order, array
-/// order and node number spellings. External applications merge after inline
-/// traits. Empty trait sets are omitted.
+/// order and node number spellings. Empty trait sets are omitted.
+/// Expands ordered mixins and member `apply` entries into effective shapes
+/// and traits. Writers retain mixin declarations and emit flattened shapes.
 ///
 /// # Errors
 ///
@@ -149,17 +150,68 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_custom_trait_as_member_target() {
+    #[test_case("trait"; "custom trait")]
+    #[test_case("mixin"; "mixin")]
+    fn rejects_non_data_member_target(marker: &str) {
         let json = r#"{"smithy":"2","shapes":{
             "ns#S":{"type":"structure","members":{"a":{"target":"ns#T"}}},
-            "ns#T":{"type":"string","traits":{"smithy.api#trait":{}}}
-        }}"#;
+            "ns#T":{"type":"string","traits":{"smithy.api#MARKER":{}}}
+        }}"#
+        .replace("MARKER", marker);
         assert!(
-            from_json_ast(json)
+            from_json_ast(&json)
                 .unwrap_err()
-                .contains("trait ns#T cannot be a data target")
+                .contains(&format!("{marker} ns#T cannot be a data target"))
         );
+    }
+
+    #[test_case("structure"; "structure member")]
+    #[test_case("union"; "union member")]
+    fn expands_forward_member_apply(kind: &str) {
+        let json = r#"{"smithy":"2","shapes":{
+            "ns#Child$x":{"type":"apply","traits":{"smithy.api#documentation":"override"}},
+            "ns#Child":{"type":"KIND","mixins":[{"target":"ns#Base"}]},
+            "ns#Base":{"type":"KIND","traits":{"smithy.api#mixin":{}},
+                "members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#documentation":"base"}}}}
+        }}"#.replace("KIND", kind);
+        let model = from_json_ast(&json).unwrap();
+        assert_eq!(model.shapes["ns#Child"], model.shapes["ns#Base"]);
+        assert_eq!(
+            model.traits["ns#Child$x"]["smithy.api#documentation"],
+            MetadataValue::String("override".into())
+        );
+        let flattened = to_json_ast(&model).unwrap();
+        assert!(!flattened.contains(r#""mixins""#));
+        assert!(!flattened.contains(r#""apply""#));
+        assert_eq!(from_json_ast(&flattened).unwrap(), model);
+    }
+
+    #[test_case("null", "sequence"; "null mixins")]
+    #[test_case(r#"["ns#Base"]"#, "a JSON object"; "bare ID")]
+    #[test_case("[{}]", "missing field"; "missing target")]
+    #[test_case(r#"[{"target":42}]"#, "string"; "numeric target")]
+    #[test_case(r#"[{"target":"ns#Base","traits":{}}]"#, "unknown field"; "reference traits")]
+    #[test_case(r#"[{"target":"ns#Base","target":"ns#Base"}]"#, "duplicate key"; "duplicate key")]
+    #[test_case(r#"[{"target":"ns#Child"}]"#, "cyclic mixin"; "self cycle")]
+    #[test_case(r#"[{"target":"ns#Other"}]"#, "not a mixin"; "unmarked shape")]
+    #[test_case(r#"[{"target":"ns#Missing"}]"#, "ns#Missing"; "missing parent")]
+    fn rejects_invalid_mixins(mixins: &str, reason: &str) {
+        let json = r#"{"smithy":"2","shapes":{
+            "ns#Other":{"type":"string"},
+            "ns#Child":{"type":"string","mixins":MIXINS}
+        }}"#
+        .replace("MIXINS", mixins);
+        let error = from_json_ast(&json).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+
+    #[test_case(r#""ns#S":{"type":"apply","traits":{"smithy.api#required":{}}}"#, "member ID"; "shape apply")]
+    #[test_case(r#""ns#S$x":{"type":"apply","target":"ns#S"}"#, "unknown field"; "extra target")]
+    #[test_case(r#""ns#S$x":{"type":"apply","traits":{"smithy.api#required":{}}}"#, "unknown trait target"; "missing member")]
+    fn rejects_invalid_apply(entries: &str, reason: &str) {
+        let json = format!(r#"{{"smithy":"2","shapes":{{{entries}}}}}"#);
+        let error = from_json_ast(&json).unwrap_err();
+        assert!(error.contains(reason), "{error}");
     }
 
     #[test]

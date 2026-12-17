@@ -833,8 +833,8 @@ fn unequal_document_arrays_conflict_across_files() {
     assert_eq!(&first[original.span.clone()], "@marker([1])");
 }
 
-#[test_case("smithy.api#tags", r#"["inline"]"#, r#"["external"]"#, r#"["inline","external"]"#; "list concatenates")]
-#[test_case("example.traits#note", "[1.0]", "[1e0]", "[1.0]"; "equal document arrays coalesce")]
+#[test_case("smithy.api#tags", r#"["inline"]"#, r#"["external"]"#, r#"["external","inline"]"#; "list concatenates in document order")]
+#[test_case("example.traits#note", "[1.0]", "[1e0]", "[1e0]"; "equal document arrays retain first spelling")]
 #[test_case("smithy.api#documentation", r#""text""#, r#""text""#, r#""text""#; "equal scalar values coalesce")]
 fn merges_external_json_member_traits(id: &str, inline: &str, external: &str, effective: &str) {
     let json = format!(
@@ -848,7 +848,7 @@ fn merges_external_json_member_traits(id: &str, inline: &str, external: &str, ef
     );
     let model = from_json_ast(&json).unwrap();
     let source = format!(
-        "{HEADER}@trait document note\nstructure S {{ @{id}({inline}) m: String }}\napply S$m @{id}({external})"
+        "{HEADER}@trait document note\napply S$m @{id}({external})\nstructure S {{ @{id}({inline}) m: String }}"
     );
     let doc = parse_document(&source).unwrap();
     assert_eq!(assemble(&[("input", &doc)]).unwrap(), model);
@@ -1386,7 +1386,8 @@ fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_late
 fn deferred_mixin_preserves_cross_file_application_order(annotation: &str, valid: bool) {
     let source = format!("{HEADER}apply T @mixin(localTraits: [\"smithy.api#documentation\"])");
     let application = parse_document(&source).unwrap();
-    let definition_source = format!("{HEADER}{annotation} structure T {{}}");
+    let definition_source =
+        format!("{HEADER}@documentation(\"local\") {annotation} structure T {{}}");
     let definition = parse_document(&definition_source).unwrap();
     let files = [("apply", &application), ("definition", &definition)];
     if valid {

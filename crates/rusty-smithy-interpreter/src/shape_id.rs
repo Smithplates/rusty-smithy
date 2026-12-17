@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use rusty_smithy_ast::SpannedText;
 
-use crate::{Declarations, ImportBinding, RootKind, SourceRange, prelude};
+use crate::{Declarations, ImportBinding, RootKind, prelude};
 
 pub(super) fn is_member_id(id: &str) -> bool {
     id.contains('$')
@@ -55,18 +55,11 @@ impl<'a> ShapeId<'a> {
                     .is_none_or(|name| shape.members.iter().any(|member| member.name == name));
         }
         declarations.get(self.root).is_some_and(|declaration| {
-            self.member
-                .is_none_or(|name| declaration.members.contains_key(name))
+            self.member.is_none_or(|name| {
+                declaration.members.contains_key(name) || declaration.inherited.contains(name)
+            })
         })
     }
-}
-
-pub(super) fn member_range(id: &str, declarations: &Declarations<'_>) -> Option<SourceRange> {
-    let id = ShapeId::split(id);
-    let member = id.member?;
-    let declaration = declarations.get(id.root)?;
-    let span = declaration.members.get(member)?;
-    Some(SourceRange::new(declaration.source, span))
 }
 
 pub(super) fn resolve_relative_root<'a>(

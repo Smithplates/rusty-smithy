@@ -6,7 +6,7 @@ use rusty_smithy_interpreter::{
     ENUM_VALUE, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation, Traits,
 };
 
-use crate::validate_model;
+use crate::validate_for_write;
 
 const HEADER: &str = "$version: \"2.0\"\n\n";
 const METADATA_FILE: &str = "metadata.smithy";
@@ -21,7 +21,7 @@ const METADATA_FALLBACK_FILE: &str = "model-metadata.smithy";
 ///
 /// Returns an error if the model fails serialization validation.
 pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
-    validate_model(model, false)?;
+    validate_for_write(model)?;
     let mut writer = IdlWriter {
         namespaces: BTreeMap::new(),
         metadata: Vec::new(),
@@ -126,7 +126,7 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         .expect("writing to a String cannot fail");
         if !operation.errors.is_empty() {
             declaration.push_str("    errors: [\n");
-            for error in crate::sorted_errors(operation) {
+            for error in &operation.errors {
                 writeln!(declaration, "        {error}").expect("writing to a String cannot fail");
             }
             declaration.push_str("    ]\n");

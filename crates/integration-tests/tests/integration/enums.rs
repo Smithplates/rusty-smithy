@@ -123,7 +123,7 @@ fn repeated_enum_member_id_does_not_contribute_values(body: &str) {
     };
     assert_eq!(
         error.kind,
-        DiagnosticKind::MemberCaseCollision("ns#E$A".into())
+        DiagnosticKind::MemberCaseConflict("ns#E$A".into(), "ns#E$A".into())
     );
     assert_eq!(error.primary.source, "edited");
     assert_eq!(&source[error.primary.span.clone()], "B");
@@ -210,6 +210,8 @@ fn failed_enum_value_keeps_other_duplicates() {
 #[test_case("enum E { A B = \"\\u0041\"\n}", "A", "\"\\u0041\""; "decoded and inferred")]
 #[test_case("intEnum E { A = -0\nB = 0\n}", "-0", "0"; "signed zero")]
 #[test_case("enum E { A B }\napply E$B @enumValue(\"A\")", "A", "@enumValue(\"A\")"; "applied duplicate")]
+#[test_case("@mixin enum M { A }\nenum E with [M] { B = \"A\"\n}", "E", "\"A\""; "inherited first value")]
+#[test_case("@mixin enum M { BASE }\nenum E with [M] { A B }\napply E$B @enumValue(\"A\")", "A", "@enumValue(\"A\")"; "local first value and explicit apply after inheritance")]
 fn locates_both_duplicate_values(body: &str, first: &str, second: &str) {
     let source = format!("{HEADER}{body}");
     let doc = parse_document(&source).unwrap();
@@ -385,7 +387,7 @@ fn reports_invalid_enum_target_and_member_case_collision(index: usize, name: &st
     assert_eq!(&source[invalid.primary.span.clone()], target);
     assert_eq!(
         collision.kind,
-        DiagnosticKind::MemberCaseCollision("ns#E$a".into())
+        DiagnosticKind::MemberCaseConflict("ns#E$a".into(), "ns#E$A".into())
     );
     assert_eq!(collision.primary.source, "edited");
     assert_eq!(&source[collision.primary.span.clone()], "a");
@@ -411,7 +413,10 @@ fn reports_illegal_default_on_invalid_enum_member(body: &str, invalid_target: bo
         });
         (DiagnosticKind::InvalidEnumTarget(id.clone()), "String")
     } else {
-        (DiagnosticKind::MemberCaseCollision(id.clone()), name)
+        (
+            DiagnosticKind::MemberCaseConflict(id.clone(), "ns#E$A".into()),
+            name,
+        )
     };
 
     let files = [("invalid", &doc)];

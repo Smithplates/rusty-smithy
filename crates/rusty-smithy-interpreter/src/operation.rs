@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_ast::{
     Node, NodeKind, OperationIo, OperationProperty, OperationPropertyKind as Property, Shape,
@@ -8,14 +8,17 @@ use rusty_smithy_ast::{
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, FileResolver, ImportBinding, MetadataValue, Model,
     ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT, has_trait_definition,
-    is_indexed_declaration, prelude, shape_id,
+    is_indexed_declaration, mixins::MIXIN, prelude, shape_id,
 };
 
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
-pub(super) const MIXIN: &str = "smithy.api#mixin";
 const PRIVATE: &str = "smithy.api#private";
 const ERROR: &str = "smithy.api#error";
+
+pub(super) fn is_relationship_trait(id: &str) -> bool {
+    matches!(id, INPUT | OUTPUT | ERROR | PRIVATE | TRAIT_ID)
+}
 
 pub(super) fn is_operation(id: &str, declarations: &Declarations<'_>) -> bool {
     declarations
@@ -75,8 +78,8 @@ pub struct ResolvedOperation {
     pub input: String,
     /// Response structure, defaulting to `smithy.api#Unit`.
     pub output: String,
-    /// Unique error structures.
-    pub errors: BTreeSet<String>,
+    /// Unique error structures in effective model order.
+    pub errors: Vec<String>,
 }
 
 impl Default for ResolvedOperation {
@@ -84,7 +87,7 @@ impl Default for ResolvedOperation {
         Self {
             input: UNIT.into(),
             output: UNIT.into(),
-            errors: BTreeSet::new(),
+            errors: Vec::new(),
         }
     }
 }
@@ -228,6 +231,7 @@ impl Model {
             let is_mixin = is_operation_mixin(id, mixin)?;
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let io = [("input", &operation.input), ("output", &operation.output)];
+            let mut errors = HashSet::new();
             for (property, target) in io
                 .into_iter()
                 .chain(operation.errors.iter().map(|id| ("errors", id)))
@@ -250,6 +254,12 @@ impl Model {
                     structure,
                     trait_value,
                 )?;
+                if property == "errors" && !errors.insert(target) {
+                    return Err(DiagnosticKind::DuplicateOperationError {
+                        operation: id.clone(),
+                        target: target.clone(),
+                    });
+                }
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
                 }
@@ -264,6 +274,17 @@ impl Model {
         let traits = self.traits.get(id);
         matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_)))
             || is_io(|id| traits.is_some_and(|values| values.contains_key(id)))
+    }
+}
+
+impl ResolvedOperation {
+    /// Set error targets, retaining the first occurrence of each absolute ID.
+    pub fn set_errors(&mut self, errors: impl IntoIterator<Item = String>) {
+        let mut seen = HashSet::new();
+        self.errors = errors
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
     }
 }
 
@@ -313,6 +334,9 @@ pub(super) fn resolve<'d>(
                         .map(|target| SourceRange::new(file.source, &target.span))
                         .or_else(|| definition.map(crate::Declaration::name_range)),
                 });
+                if role == "errors" {
+                    return None;
+                }
             } else if is_io(|id| trait_value(id).is_some()) {
                 if let Some(first) = used.get(&id) {
                     diagnostics.push(Diagnostic {
@@ -331,14 +355,19 @@ pub(super) fn resolve<'d>(
             Some(id)
         };
         let (texts, inline) = references(property);
-        for id in texts.iter().filter_map(|text| resolve(text, inline)) {
-            match property.kind {
-                Property::Input(_) => operation.input = id,
-                Property::Output(_) => operation.output = id,
-                Property::Errors(_) => {
-                    let _ = operation.errors.insert(id);
+        let mut ids = texts.iter().filter_map(|text| resolve(text, inline));
+        match property.kind {
+            Property::Input(_) => {
+                if let Some(id) = ids.next() {
+                    operation.input = id;
                 }
             }
+            Property::Output(_) => {
+                if let Some(id) = ids.next() {
+                    operation.output = id;
+                }
+            }
+            Property::Errors(_) => operation.set_errors(ids),
         }
     }
     operation
