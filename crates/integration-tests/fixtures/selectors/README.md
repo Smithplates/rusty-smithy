@@ -293,11 +293,15 @@ can yield zero; on a bare input the first projected length is absent.
 Java accepts `>= '0.0'` as a numeric comparison but rejects `= '0.0'`
 as a text comparison on a length. A second `(length)` before `(first)`
 counts digits and raises the lower bound to one.
+Java accepts `^= ''` on the first trait name's length and `*= ''` or
+`$= 'x', '' i` on the first projected value length of a client error.
+Even zero renders as nonempty text. An absent length matches none of these.
 
-After `trait|(keys)|(first)`, the ID's `name` and `namespace` have positive
-length when present. Rust retains this bound for unresolved errors because
-`@error` guarantees a key. An unresolved input may have no trait keys, so a
-positive length comparison is not guaranteed.
+Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
+its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
+Rust retains these facts and the positive length bound for unresolved errors
+because `@error` guarantees a key. An unresolved input may have no keys:
+absence matches neither `= ''` nor `!= ''`.
 
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
@@ -374,6 +378,19 @@ cannot match an absolute trait ID. Rust checks the ID grammar against
 the comparison text after any case folding. Java `4a9450b` rejects the
 reverse subset with and without `i`, and matches `example.weather#K`
 against the key `example.weather#K` only with `i`.
+
+Java `4a9450b` also confirms that an error's trait key cannot equal `6`
+or take part in numeric ordering, and that its first key differs from
+`6`. Rust keeps those results for unresolved errors. An optional key can
+still match valid absolute ID text, including after case folding.
+
+An inherited member's ID keeps its known owner and requires a member
+name, so `id != ''` holds during mixin recovery. An unresolved error's
+trait count cannot equal a trait ID, even when both values are unknown.
+Trait key names and namespaces also retain their grammar through projection
+and case folding. Unknown counts still render decimal text, so `^= ''`,
+`$= ''`, and `*= ''` match when the count exists. Java `4a9450b` confirms
+these comparisons on resolved inherited members and errors.
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
@@ -504,6 +521,11 @@ after `operation $a(-[error]->)`:
 With the same prefix, Java `4a9450b` rejects
 `$x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) [var|x]`
 only for client. The nested predicate clears `x` before failing.
+Moving the first store inside the negation has the same outcome:
+`:not($x(*) [var|a|trait|error=client] $x(integer) integer) [var|x]`.
+The failed predicate creates `x` for both resolutions, then clears it
+only for client.
+
 `:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
 server. A different output vertex cannot stop the membership check.
 

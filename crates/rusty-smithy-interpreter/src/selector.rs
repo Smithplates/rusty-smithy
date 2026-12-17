@@ -496,10 +496,10 @@ impl Step<'_> {
     }
 
     // Capture-free variadic tests are parsed as one union predicate.
-    fn positive_predicate(&self) -> Option<&Predicate<'_>> {
+    fn graph_predicate(&self) -> Option<&Predicate<'_>> {
         match self {
             Self::Test(args) => args.first().filter(|_| args.len() == 1),
-            Self::In(arg) => Some(arg),
+            Self::In(arg) | Self::Not(arg) => Some(arg),
             _ => None,
         }
     }
@@ -1962,9 +1962,8 @@ impl Graph<'_> {
     ) -> Layer {
         let guarded = match step {
             Step::TopDown(_) => true,
-            Step::Not(arg) => arg.selector.needs_error_choices(false),
             _ => step
-                .positive_predicate()
+                .graph_predicate()
                 .is_some_and(|arg| arg.selector.needs_error_choices(false)),
         };
         if guarded {

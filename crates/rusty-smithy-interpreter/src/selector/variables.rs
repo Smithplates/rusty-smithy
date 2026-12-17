@@ -945,6 +945,44 @@ impl<'a> Context<'a> {
         });
     }
 
+    // A probe's snapshot includes its endpoint conditions. Replay both the
+    // narrowed conditions and the stores, even when the predicate failed.
+    fn cached_predicate(
+        &mut self,
+        i: usize,
+        arg: &'a Predicate<'a>,
+        run: impl FnOnce(&mut Self, &Rc<Bindings<'a>>) -> bool,
+    ) -> bool {
+        let generation = self.writes;
+        let speculative = self.probe.is_some();
+        let evaluate = || {
+            let key = (std::ptr::from_ref(arg), self.probe);
+            if let Some(effects) = self.predicates.get(&key)
+                && let Some(matched) = effects.replay(i, &mut self.bindings, &mut self.writes)
+            {
+                return (matched, self.writes == generation);
+            }
+            let before = Rc::clone(&self.bindings);
+            let matched = run(self, &before);
+            if speculative || self.writes != generation {
+                self.predicates.entry(key).or_default().remember(
+                    i,
+                    before,
+                    &self.bindings,
+                    matched,
+                    self.graph.nodes.len(),
+                );
+            }
+            (matched, self.writes == generation)
+        };
+        // Generation numbers are local to the ordinary evaluation.
+        if speculative {
+            evaluate().0
+        } else {
+            arg.cached_binding(i, generation, evaluate)
+        }
+    }
+
     fn test(&mut self, i: usize, arg: &'a Predicate<'a>, check: Check) -> bool {
         let membership = matches!(check, Check::Membership);
         if self.probe.is_none() && arg.selector.stream_len == 0 {
@@ -966,34 +1004,18 @@ impl<'a> Context<'a> {
         {
             return goal.accepts(&capture.definite);
         }
-        let generation = self.writes;
-        let speculative = self.probe.is_some();
-        let mut evaluate = || {
-            let key = (std::ptr::from_ref(arg), self.probe);
-            if let Some(effects) = self.predicates.get(&key)
-                && let Some(matched) = effects.replay(i, &mut self.bindings, &mut self.writes)
-            {
-                return (matched, self.writes == generation);
-            }
-            let before = Rc::clone(&self.bindings);
-            let graph = self.graph;
+        self.cached_predicate(i, arg, |ctx, before| {
+            let graph = ctx.graph;
             let selector = &arg.selector;
-            if let Some(evidence) = self.probe {
+            if let Some(evidence) = ctx.probe {
                 // A possible negation needs only the absence of a definite
                 // witness. A definite negation must exclude even possible ones.
                 if matches!(check, Check::Negated) {
-                    self.probe = Some(arg.negated_mode(graph, evidence.negate_errors()));
+                    ctx.probe = Some(arg.negated_mode(graph, evidence.negate_errors()));
                 }
-                let matched = self.run(i, &selector.steps, &mut |j, _| !membership || i == j);
-                self.probe = Some(evidence);
-                self.predicates.entry(key).or_default().remember(
-                    i,
-                    before,
-                    &self.bindings,
-                    matched,
-                    graph.nodes.len(),
-                );
-                return (matched, false);
+                let matched = ctx.run(i, &selector.steps, &mut |j, _| !membership || i == j);
+                ctx.probe = Some(evidence);
+                return matched;
             }
             // Keep the entire pure suffix together: a captured error must
             // satisfy every local filter under the same assumption.
@@ -1007,7 +1029,7 @@ impl<'a> Context<'a> {
             }
             let (stream, tail) = selector.steps.split_at(end);
             let mut possible = false;
-            let matched = self.run(i, stream, &mut |j, _| {
+            let matched = ctx.run(i, stream, &mut |j, _| {
                 if tail.is_empty() {
                     return !membership || i == j;
                 }
@@ -1036,36 +1058,20 @@ impl<'a> Context<'a> {
                 false
             });
             let matched =
-                matched || possible || (negated && self.possible(i, &selector.steps, &before));
-            if negated && !matched && !before.captures.is_empty() {
-                self.replay_failed_writes(i, arg, &before);
+                matched || possible || (negated && ctx.possible(i, &selector.steps, before));
+            if negated && !matched && !ctx.bindings.captures.is_empty() {
+                // Ordinary evaluation may create a name before a conditional
+                // overwrite. Only names exclusive to the probe stay private.
+                let mut probe = ctx.probe(before, None);
+                drop(probe.witnesses(i, std::slice::from_ref(arg), check));
+                for (&name, value) in &probe.bindings.captures {
+                    if ctx.bindings.captures.contains_key(name) {
+                        ctx.store(name, value.clone());
+                    }
+                }
             }
-            if self.writes != generation {
-                let effects = self.predicates.entry(key).or_default();
-                effects.remember(i, before, &self.bindings, matched, graph.nodes.len());
-            }
-            (matched, self.writes == generation)
-        };
-        // Generation numbers are local to the ordinary evaluation.
-        if speculative {
-            evaluate().0
-        } else {
-            arg.cached_binding(i, generation, evaluate)
-        }
-    }
-
-    fn replay_failed_writes(
-        &mut self,
-        i: usize,
-        arg: &'a Predicate<'a>,
-        before: &Rc<Bindings<'a>>,
-    ) {
-        // A failed predicate can overwrite existing bindings. Keep new names private to replay.
-        let mut probe = self.probe(before, None);
-        drop(probe.witnesses(i, std::slice::from_ref(arg), Check::Negated));
-        for name in before.captures.keys() {
-            self.store(name, probe.bindings.captures[name].clone());
-        }
+            matched
+        })
     }
 
     fn local_filter(
@@ -1220,17 +1226,18 @@ impl<'a> Context<'a> {
                     Step::Not(arg) => (std::slice::from_ref(arg.as_ref()), Check::Negated),
                     _ => unreachable!("local probes handled above"),
                 };
-                if self.probe.is_none() {
-                    return self.guaranteed_witness(i, args, check);
-                }
-                // Nested predicates keep the same guarded writes. Negation
-                // removes successful resolutions, not the effects of failures.
-                let conditions = self.witnesses(i, args, check);
-                if matches!(check, Check::Negated) {
-                    self.exclude(&conditions)
-                } else {
-                    self.accepts(&conditions)
-                }
+                // The first arm identifies the entire ordered predicate.
+                self.cached_predicate(i, &args[0], |ctx, _| {
+                    if ctx.probe.is_none() {
+                        return ctx.guaranteed_witness(i, args, check);
+                    }
+                    let conditions = ctx.witnesses(i, args, check);
+                    if matches!(check, Check::Negated) {
+                        ctx.exclude(&conditions)
+                    } else {
+                        ctx.accepts(&conditions)
+                    }
+                })
             }
             Step::Test(args) => {
                 let mut coverage = Coverage::default();

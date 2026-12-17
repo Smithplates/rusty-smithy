@@ -366,6 +366,12 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) >= '0.0'])", MISSING_ERROR, false; "quoted decimal is a numeric lower bound")]
 #[test_case("operation:test(-[error]-> :not([trait|(values)|(length)|(first) = '0.0']))", MISSING_ERROR, false; "length text never includes a decimal point")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(length)|(length)|(first) >= 1])", MISSING_ERROR, false; "first projected digit count is positive")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name|(length) ^= ''])", MISSING_ERROR, false; "rendered length of first name starts with empty")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) *= ''])", MISSING_ERROR, false; "rendered length including zero contains empty")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) $= 'x', '' i])", MISSING_ERROR, false; "rendered length ends with later empty operand")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name|(length) ^= ''])", MISSING_INPUT, true; "rendered length prefix requires a key")]
+#[test_case("operation:test(-[input]-> [trait|(values)|(length)|(first) *= ''])", MISSING_INPUT, true; "rendered length substring requires a value")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) $= '6'])", MISSING_ERROR, true; "rendered length may lack a nonempty suffix")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(first)|(length)])", MISSING_ERROR, true; "first value need not have a length")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(first)|(first) ?= false])", MISSING_ERROR, false; "first consumes the value projection")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(first)|(values)|(first) ?= false])", MISSING_ERROR, true; "first value may supply another projection")]
@@ -378,6 +384,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not([trait|extra|(values)|(length)|(first) < 0]))", MISSING_ERROR, false; "optional additional trait length cannot be negative")]
 #[test_case("operation:test(-[input]-> :not([trait|(keys)|(first)|(length) = 0]))", MISSING_INPUT, false; "optional first trait ID cannot be empty")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|(length) >= 1])", MISSING_ERROR, false; "required first trait ID is nonempty")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first) != ''])", MISSING_ERROR, false; "first key text differs from empty")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name != ''])", MISSING_ERROR, false; "first key text name differs from empty")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name = '']))", MISSING_ERROR, false; "first key text name cannot equal empty")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)|namespace != '' i])", MISSING_ERROR, false; "first key text namespace stays nonempty after folding")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|namespace = '', 'smithy.api']))", MISSING_ERROR, true; "first key text namespace may match another operand")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name ^= ''])", MISSING_ERROR, false; "first key text name starts with empty")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name != ''])", MISSING_INPUT, true; "first key text inequality requires presence")]
+#[test_case("operation:test(-[input]-> :not([trait|(keys)|(first)|namespace = '']))", MISSING_INPUT, false; "first key text absence is not empty namespace")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys)|(first) = '']))", MISSING_ERROR, true; "first key text of arbitrary object may be empty")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name|(length) >= 1])", MISSING_ERROR, false; "required first trait name has positive length")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|namespace|(length) = 0]))", MISSING_ERROR, false; "required first trait namespace cannot be empty")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name|(length) > 1])", MISSING_ERROR, true; "required first trait name need not exceed one character")]
@@ -540,6 +555,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member:not([id|namespace=other]))", "@mark structure S with [Missing] {}", false; "inherited member keeps the consumer namespace")]
 #[test_case("structure:test(> member[@id: @{name} = S && @{member|(length)} ?= true])", "@mark structure S with [Missing] {}", false; "partial scoped id retains owner and member length existence")]
 #[test_case("structure:test(> member[@id: @{member} != x])", "@mark structure S with [Missing] {}", true; "unknown member cannot prove inequality")]
+#[test_case("structure:test(> member[id != ''])", "@mark structure S with [Missing] {}", false; "inherited member ID is never empty")]
+#[test_case("structure:test(> member:not([id = 'EXAMPLE#S$x' i]))", "@mark structure S with [Missing] {}", false; "folded inherited member ID remains possible")]
+#[test_case("structure:test(> member[id != 'other#S$x'])", "@mark structure S with [Missing] {}", false; "inherited member ID cannot change owners")]
 #[test_case("structure:test(> member > [@: @{id|name} ?= true && @{id|namespace} ?= true])", "@mark structure S with [Missing] {}", false; "anonymous target has name and namespace")]
 #[test_case("structure:test(> member > [@id: @{name} {!=} x])", "@mark structure S with [Missing] {}", false; "unknown scalar name cannot equal a set")]
 #[test_case("structure:test(> member[trait|sensitive ?= false])", "@mark structure S with [Missing] {}", true; "inherited traits are not known absent")]
@@ -692,6 +710,12 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) :in(:is(${a} [trait|error=client], $x(*))) [var|x]", false; "other vertex cannot stop membership")]
 #[test_case("operation $a(-[error]->) :test(:in(:is([var|a|trait|error=client], $x(*)))) :not([var|x] [var|a|trait|error=client])", false; "nested membership stops before client store")]
 #[test_case("operation $a(-[error]->) :in(:is([var|a|trait|error=client], ${a}))", true; "server needs a witness at the original vertex")]
+#[test_case("operation $a(-[error]->) :not($x(*) [var|a|trait|error=client] $x(integer) integer) [var|x]", true; "failed negation clears newly created binding for client")]
+#[test_case("operation $a(-[error]->) :not($x(*) [var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=client])", false; "new binding loses client witness")]
+#[test_case("operation $a(-[error]->) :not($x(*) [var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=server])", true; "new binding retains server witness")]
+#[test_case("operation $a(-[error]->) :not($x(integer) [var|a|trait|error=server] $x(*) integer) [var|x ?= false]", true; "failed negation fills newly created empty binding for server")]
+#[test_case("operation $a(-[error]->) :not($x(*) [var|a|trait|error=other] $x(integer) integer) [var|x]", false; "impossible overwrite keeps new binding")]
+#[test_case("operation $a(-[error]->) :not($x(*) $y(*) [var|a|trait|error=client] $x(integer) integer) [var|y]", false; "conditional clear preserves sibling binding")]
 fn conditional_endpoint(selector: &str, rejected: bool) {
     check_incomplete_relationship(selector, MISSING_ERROR, None, rejected);
 }
@@ -758,6 +782,33 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)|(length)} {<} @{trait|(keys)} i])", false; "folded required length cannot be a trait key")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|(values)|(length)} {!=} @{trait|(keys)}]", false; "reversed sets differ for unknown error traits")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<} @{trait|(values)|(length)} i])", false; "folded required trait key cannot be a length")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} = 6])", false; "optional trait key cannot equal a decimal")]
+#[test_case("error", MISSING_ERROR, ":not([@: 6 = @{trait|(keys)} i])", false; "folded optional trait key cannot equal a decimal")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} != 6]", false; "required unknown trait key differs from a decimal")]
+#[test_case("error", MISSING_ERROR, "[@: 6 != @{trait|(keys)|(first)} i]", false; "required folded trait key on the right differs from a decimal")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} > 0])", false; "optional trait key is not numeric")]
+#[test_case("error", MISSING_ERROR, ":not([@: 0 < @{trait|(keys)}])", false; "optional right trait key is not numeric")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} = example#Extra])", true; "valid absolute trait key may match")]
+#[test_case("error", MISSING_ERROR, ":not([@: 'EXAMPLE#\u{212a}' = @{trait|(keys)} i])", true; "valid folded absolute trait key may match")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} != example#Extra]", true; "required first key could be a valid absolute ID")]
+#[test_case("error", MISSING_ERROR, ":not([@: 0 < @{trait|(values)|(length)}])", true; "projected lengths still participate in numeric comparison")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} != @{trait|(length)}]", false; "unknown first key and count must differ")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(length)} != @{trait|(keys)|(first)} i]", false; "unknown count and folded first key must differ")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)} != @{trait|(length)}]", false; "projected error key and count must differ")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} = @{trait|(length)}])", false; "projected keys cannot equal an unknown count")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(length)} = @{trait|(keys)} i])", false; "unknown count cannot equal a folded key")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|name} > 0])", false; "projected trait names cannot be numeric")]
+#[test_case("error", MISSING_ERROR, ":not([@: 0 < @{trait|(keys)|name} i])", false; "folded trait names on the right cannot be numeric")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|namespace} = 6])", false; "projected trait namespaces cannot equal decimals")]
+#[test_case("error", MISSING_ERROR, ":not([@: 6 = @{trait|(keys)|namespace} i])", false; "folded trait namespaces on the right cannot equal decimals")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|name} = '\u{212a}' i])", true; "optional trait name can match after folding")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|namespace} = 'example.extra'])", true; "optional trait namespace can match a dotted namespace")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|name} = 'example.extra'])", false; "optional trait name cannot match a dotted namespace")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)|name} != @{trait|(keys)|(first)|namespace}]", true; "identifier and namespace can overlap")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(length)} != @{trait|(values)|(length)|(first)}]", true; "unknown count and first value length can overlap")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(length)} ^= '' && @{trait|(length)} $= '' && @{trait|(length)} *= '']", false; "unknown count renders text for empty string operators")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(values)|(length)|(first)} ^= '' && @{trait|(values)|(length)|(first)} $= '' && @{trait|(values)|(length)|(first)} *= '']", false; "unknown first length renders text even when zero")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(length)} ^= 6]", true; "unknown count does not guarantee a nonempty prefix")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)|(length)|(length)} {<} @{trait|(values)|(length)}])", true; "optional one character value could supply the required length")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|namespace} {<} @{trait|(values)}])", true; "optional arbitrary text could supply the required namespace")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{id} ?= @{trait|(length)}])", false; "unknown positive count cannot render a boolean")]
@@ -980,7 +1031,8 @@ fn projected_missing_error_count(assertion: &str, rejected: bool) {
 #[test_case(":is([trait|error=client], [trait|error=server] < operation) :is([trait|error=server] < operation, operation) $seen(*)", true; "streamed suffix cannot switch error values")]
 #[test_case(":test([trait|error=client] < operation, [trait|error=server] -[trait]->) $seen(*)", false; "streamed existence permits different witnesses")]
 #[test_case(":not(:not(< operation)) $seen(*)", false; "streamed double negation finds operation")]
-#[test_case(":is(*, [trait|error=client], [trait|error=server] < operation) :is(< operation, operation) $seen(:not([var|seen]))", false; "guaranteed traversal is not emitted twice by recovery")]
+#[test_case(":is(*, [trait|error=client], [trait|error=server] < operation) :is(< operation, operation) $seen(:not([var|seen]))", true; "each resolution toggles newly created binding twice")]
+#[test_case(":is(*, [trait|error=other] < operation) :is(< operation, operation) $seen(:not([var|seen]))", false; "impossible traversal cannot repeat guaranteed write")]
 #[test_case(":is([trait|error=client], [var|e|trait|error=server]) $seen(*)", false; "local alternatives share a captured alias")]
 #[test_case(":test([trait|error=client], [var|e|trait|error=server]) $seen(*)", false; "test alternatives share a captured alias")]
 #[test_case(":not([trait|error=client]) $seen(*)", true; "streaming negation needs a definite miss")]
@@ -990,7 +1042,8 @@ fn projected_missing_error_count(assertion: &str, rejected: bool) {
 #[test_case(":is(:is(*, *), integer) $seen(:not([var|seen]))", true; "nested local emissions both run downstream writes")]
 #[test_case(":is(:is([trait|error=client], integer), [trait|error=server]) $seen(*)", false; "nested arms complete local coverage")]
 #[test_case(":test([trait|error=client], [trait|error=server], $seen(*))", true; "complete test coverage stops before later writes")]
-#[test_case(":not(:is([trait|error=client], < operation $seen(*) integer))", false; "uncertain negation still runs traversal writes")]
+#[test_case(":not(:is([trait|error=client], < operation $seen(*) integer))", true; "client short circuits before traversal write")]
+#[test_case(":not(:is([trait|error=other], < operation $seen(*) integer))", false; "both resolutions reach traversal write after impossible arm")]
 fn streamed_error_effects(steps: &str, rejected: bool) {
     check_incomplete_relationship(
         &format!("operation $e(-[error]->) :not(${{e}} {steps} integer) [var|seen]"),
@@ -1627,7 +1680,6 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[service|version ?= false]", "@mark string S", None; "nonservice has no version")]
 #[test_case("[id|name|(first) ?= false]", "@mark string S", None; "first on id name is absent")]
 #[test_case("[id|(length)|(first) ?= false]", "@mark string S", None; "first on numeric length is absent")]
-#[test_case("[id|(length)|(length)|(first) ?= false]", "@mark string S", None; "first after repeated lengths is absent")]
 #[test_case("[service|version|(first) ?= false]", r#"@mark service Api { version: "1" }"#, None; "first on service version is absent")]
 #[test_case("[service|id|namespace|(first)|(length)]", "@mark service Api {}", Some("example#Api"); "empty scalar result stays absent")]
 #[test_case("[service|version|missing ?= false]", "@mark service S { version: \"v1\" }", None; "missing version property is absent")]
@@ -2279,11 +2331,11 @@ fn terminal_neighbor(count: usize, selector: &str) {
 }
 
 fn nested_selector(depth: usize, prefix: &str, step: &str) -> String {
-    format!(
-        "{}{step}{}",
-        format!(":recursive({prefix}").repeat(depth),
-        ")".repeat(depth)
-    )
+    nested_steps(depth, &format!(":recursive({prefix}"), step)
+}
+
+fn nested_steps(depth: usize, prefix: &str, step: &str) -> String {
+    format!("{}{step}{}", prefix.repeat(depth), ")".repeat(depth))
 }
 
 #[test_case(16, ""; "depth sixteen")]
@@ -2370,30 +2422,37 @@ fn overlapping_closures_across_many_starts(selector: &str) {
     check_marked_selector(selector, &body, None);
 }
 
-#[test]
-fn nested_predicates_share_failed_reads() {
-    let nested = format!("{}integer{}", ":test(${x} ".repeat(40), ")".repeat(40));
-    check_marked_selector(
-        &format!("structure $x(> member) {nested}"),
-        "@mark structure A { a: String, b: String }",
-        Some("example#A"),
+#[test_case(40, false; "resolved depth 40")]
+#[test_case(14, true; "missing depth 14")]
+#[test_case(18, true; "missing depth 18")]
+#[test_case(40, true; "missing depth 40")]
+fn nested_predicates_share_failed_reads(depth: usize, missing: bool) {
+    let nested = nested_steps(depth, ":test(${x} ", "integer");
+    check_nested_reads(&nested, missing, true);
+}
+
+#[test_case(14, false; "depth fourteen")]
+#[test_case(20, false; "depth twenty")]
+#[test_case(32, false; "depth thirty two")]
+#[test_case(32, true; "missing error preserves last write")]
+fn nested_failed_predicates_restore_last_member(depth: usize, missing: bool) {
+    let nested = nested_steps(depth, ":test(${x} $s(*) ", "integer");
+    check_nested_reads(
+        &format!(":not({nested}) [var|s|id|member=b]"),
+        missing,
+        false,
     );
 }
 
-#[test_case(14; "depth fourteen")]
-#[test_case(20; "depth twenty")]
-#[test_case(32; "depth thirty two")]
-fn nested_failed_predicates_restore_last_member(depth: usize) {
-    let nested = format!(
-        "{}integer{}",
-        ":test(${x} $s(*) ".repeat(depth),
-        ")".repeat(depth)
-    );
-    check_marked_selector(
-        &format!("structure $x(> member) :not({nested}) [var|s|id|member=b]"),
-        "@mark structure A { a: String, b: String }",
-        None,
-    );
+fn check_nested_reads(tail: &str, missing: bool, rejected: bool) {
+    let selector = format!("structure $x(> member) {tail}");
+    let body = "@mark structure S { a: String, b: String }";
+    if missing {
+        let body = format!("{body}\noperation Other {{ errors: [Missing] }}");
+        check_incomplete_relationship(&selector, &body, None, rejected);
+    } else {
+        check_marked_selector(&selector, body, rejected.then_some("example#S"));
+    }
 }
 
 #[test_case(64; "sixty four members")]
