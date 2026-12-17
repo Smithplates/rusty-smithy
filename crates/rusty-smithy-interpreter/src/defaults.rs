@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusty_smithy_ast::timestamp;
@@ -6,8 +7,8 @@ use rusty_smithy_parser::is_valid_number;
 use crate::{
     CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
     MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
-    aggregate::{Aggregate, Origin},
-    metadata, mixins, prelude, schema,
+    aggregate::{Aggregate, MapKeys, Origin, is_invalid_structure_default_kind},
+    metadata, mixins, prelude, schema, traits,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -34,9 +35,57 @@ pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
+    local: Option<HashMap<usize, HashMap<String, Vec<LocalDefault>>>>,
+}
+
+pub(super) struct LocalDefault {
+    value: Value,
+    pub(super) location: SourceRange,
+    // The occurrence check settles this value before the merged-default pass.
+    invalid: Cell<Option<bool>>,
 }
 
 impl Sources {
+    pub(super) fn track_locals(&mut self) {
+        self.local = Some(HashMap::new());
+    }
+
+    pub(super) fn record_local(
+        &mut self,
+        file: usize,
+        id: &str,
+        value: &Value,
+        location: &SourceRange,
+    ) {
+        if let Some(local) = &mut self.local {
+            local
+                .entry(file)
+                .or_default()
+                .entry(id.into())
+                .or_default()
+                .push(LocalDefault {
+                    value: value.clone(),
+                    location: location.clone(),
+                    invalid: Cell::new(None),
+                });
+        }
+    }
+
+    pub(super) fn local(&self, file: usize, id: &str) -> &[LocalDefault] {
+        self.local
+            .as_ref()
+            .and_then(|local| local.get(&file))
+            .and_then(|members| members.get(id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn checked_at(&self, id: &str, origin: &traits::Origin) -> Option<bool> {
+        self.local(origin.order.0, id)
+            .iter()
+            .filter(|local| local.location == origin.first)
+            .find_map(|local| local.invalid.get())
+    }
+
     fn is_default_known(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
         !cache.constraint_status(id).is_unavailable(ID)
             && (self.locations.contains_key(id) || !self.unresolved.contains(id))
@@ -107,6 +156,9 @@ impl Model {
                     .collect();
                 values.sort_unstable_by_key(|(_, evidence)| evidence.origin.order);
                 for (id, evidence) in values {
+                    if defaults.checked_at(id, &evidence.origin).is_some() {
+                        continue;
+                    }
                     let member = if let Some((_, name)) = id.split_once('$') {
                         let Some(&target) = members.get(name) else {
                             continue;
@@ -143,6 +195,7 @@ impl Model {
                 defaults,
                 enum_values,
                 &mut cache,
+                Some(&sources.origins),
                 |index, id, finding| {
                     let kind = finding.into_kind(id);
                     let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
@@ -176,6 +229,7 @@ impl Model {
         sources: &Sources,
         enum_values: &BTreeMap<&str, EnumValues<T>>,
         cache: &mut schema::ValidationCache<'a>,
+        origins: Option<&traits::Origins>,
         mut report: impl FnMut(Option<usize>, &str, DefaultFinding<'a>) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
@@ -201,8 +255,14 @@ impl Model {
             }
             let id = format!("{root}${}", member.name);
             let value = self.default_value(&id);
+            let local = origins
+                .and_then(|origins| origins.get(&id)?.get(ID))
+                .and_then(|origin| sources.checked_at(&id, origin));
+            if local == Some(true) {
+                continue;
+            }
             let finding = value
-                .filter(|_| sources.can_check_value(&id, cache))
+                .filter(|_| local.is_none() && sources.can_check_value(&id, cache))
                 .and_then(|value| {
                     self.default_finding(&id, &member.target, Some(value), enum_values, cache)
                 });
@@ -318,6 +378,90 @@ impl Model {
     }
 }
 
+pub(super) fn check_local_values<E>(
+    root: &str,
+    definition: &ResolvedShape,
+    origin: &Origin<'_>,
+    scope: MapKeys<'_, '_>,
+    defaults: &Sources,
+    emit: &mut Emit<'_, E>,
+) -> Result<(), E> {
+    if defaults.local.is_none() {
+        return Ok(());
+    }
+    let ResolvedShape::Structure(members) = definition else {
+        return Ok(());
+    };
+    let mut names = HashSet::new();
+    for (index, member) in members.iter().enumerate() {
+        let Some(keyword) =
+            scope.local_kind(&member.target, origin.member_target(definition, index))
+        else {
+            continue;
+        };
+        if !names.insert(member.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let id = format!("{root}${}", member.name);
+        for local in scope.local_defaults(defaults, &id) {
+            if is_invalid_structure_default_kind(keyword) {
+                local.invalid.set(Some(true));
+                continue;
+            }
+            let finding =
+                check_default_value(&id, &member.target, keyword, &local.value, |value| {
+                    // Alternate enum membership is unsettled; its wire type is known.
+                    crate::enums::wire_key(
+                        if keyword == "enum" {
+                            rusty_smithy_ast::EnumKind::String
+                        } else {
+                            rusty_smithy_ast::EnumKind::Integer
+                        },
+                        &id,
+                        Some(value),
+                    )
+                    .is_ok()
+                });
+            local.invalid.set(Some(
+                finding
+                    .as_ref()
+                    .is_some_and(|kind| !matches!(kind, Kind::InvalidBlobEncoding(_))),
+            ));
+            if let Some(kind) = finding {
+                emit(Diagnostic {
+                    kind,
+                    primary: local.location.clone(),
+                    related: None,
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_default_value(
+    id: &str,
+    target: &str,
+    keyword: &str,
+    value: &Value,
+    enum_accepts: impl FnOnce(&Value) -> bool,
+) -> Option<Kind> {
+    if let Some(kind) = check_number(id, value) {
+        return Some(kind);
+    }
+    let valid = match value {
+        Value::Null => id != target,
+        _ if matches!(keyword, "enum" | "intEnum") => enum_accepts(value),
+        Value::Array(items) => items.is_empty() && matches!(keyword, "list" | "document"),
+        Value::Object(items) => items.is_empty() && matches!(keyword, "map" | "document"),
+        Value::String(text) if keyword == "blob" && base64_len(text).is_none() => {
+            return Some(Kind::InvalidBlobEncoding(id.to_owned()));
+        }
+        _ => is_scalar_value(keyword, value),
+    };
+    (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
+}
+
 impl CheckedEnums<'_> {
     /// Check defaults and inheritance using the collected enum wire values.
     ///
@@ -332,6 +476,7 @@ impl CheckedEnums<'_> {
                 &sources,
                 &self.values,
                 &mut cache,
+                None,
                 |_, _, finding| match finding {
                     DefaultFinding::Warning(_) => Ok(()),
                     DefaultFinding::Error(kind) => Err(kind),

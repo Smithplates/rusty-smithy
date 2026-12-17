@@ -1,38 +1,45 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 
 use crate::{
-    Declarations, Model, ResolvedShape,
+    Declaration, Declarations, DiagnosticKind, Model, ResolvedShape,
     reconcile::{Candidate, MixinRejections, Rejections},
     traits::Relationships,
 };
 
-use super::{Exclusions, MixinMarker, Parent, Parents, elision_spans, is_directly_private};
+use super::{
+    Exclusions, MemberSites, MixinMarker, Parent, Parents, elision_spans, is_directly_private,
+};
 
-struct Provider {
-    definition: ResolvedShape,
+pub(in crate::mixins) struct Provider<'d> {
+    pub(super) definition: ResolvedShape,
     rejections: Rejections,
+    pub(super) origins: MemberSites<'d>,
 }
 
 #[derive(Default)]
-pub(crate) struct LocalMixins {
-    providers: HashMap<String, HashMap<usize, Provider>>,
+pub(crate) struct LocalMixins<'d> {
+    providers: HashMap<String, HashMap<usize, Provider<'d>>>,
 }
 
-impl LocalMixins {
+impl<'d> LocalMixins<'d> {
     pub(crate) fn definition(&self, id: &str, file: usize) -> Option<&ResolvedShape> {
-        Some(&self.providers.get(id)?.get(&file)?.definition)
+        Some(&self.provider(id, file)?.definition)
+    }
+
+    pub(in crate::mixins) fn provider(&self, id: &str, file: usize) -> Option<&Provider<'d>> {
+        self.providers.get(id)?.get(&file)
     }
 
     pub(in crate::mixins) fn rejections(&self, id: &str, file: usize) -> Option<&Rejections> {
-        Some(&self.providers.get(id)?.get(&file)?.rejections)
+        Some(&self.provider(id, file)?.rejections)
     }
 
     pub(crate) fn build(
         model: &mut Model,
         parents: &Parents<'_>,
-        candidates: &[Candidate<'_>],
-        declarations: &Declarations<'_>,
+        candidates: &[Candidate<'d>],
+        declarations: &Declarations<'d>,
         (exclusions, relationships): (&Exclusions, &Relationships<'_>),
         rejected: &HashMap<String, Rejections>,
     ) -> Self {
@@ -92,13 +99,8 @@ impl LocalMixins {
             drop(raw.insert(key.clone(), dependencies));
             drop(nodes.insert(key, ((id, file), bases)));
         }
-        let mut schedule = super::unique_parents(&raw);
         // An authored root has no dependency edges but can still be a local provider.
-        schedule.extend(
-            raw.iter()
-                .filter(|(_, bases)| bases.is_empty())
-                .map(|(key, _)| (key.as_str(), Vec::new())),
-        );
+        let mut schedule = super::unique_parents(&raw);
         let Ok(order) = super::order(&mut schedule, |_, _| Ok::<_, Infallible>(()));
         for key in order {
             let ((id, file), bases) = &nodes[key];
@@ -124,7 +126,11 @@ impl LocalMixins {
                 .collect();
             let provider = result.compose_provider(
                 model,
-                (id, declarations[id].shape_for(Some(file))),
+                (
+                    id,
+                    declarations[id].shape_for(Some(file)),
+                    candidate.map_or(declarations[id].source, |c| c.source),
+                ),
                 (definition, rejections),
                 (&edges, exclusions),
                 |parent| parent_file(parent, file),
@@ -144,16 +150,22 @@ impl LocalMixins {
     fn compose_provider(
         &self,
         model: &mut Model,
-        (id, shape): (&str, &rusty_smithy_ast::Shape),
+        (id, shape, source): (&str, &'d rusty_smithy_ast::Shape, &'d str),
         (definition, mut rejections): (ResolvedShape, Rejections),
         (edges, exclusions): (&[Parent<'_>], &Exclusions),
         parent_file: impl Fn(&str) -> Option<usize>,
         private: impl Fn(&str, &str) -> bool,
-    ) -> Provider {
+    ) -> Provider<'d> {
+        let local_sites = || {
+            Declaration::member_spans(shape)
+                .into_iter()
+                .map(|(name, span)| (name, (source, span)))
+        };
         if edges.is_empty() {
             return Provider {
                 definition,
                 rejections,
+                origins: local_sites().collect(),
             };
         }
         // Resolve the occurrence with the ordinary composition rules, while
@@ -163,6 +175,7 @@ impl LocalMixins {
             .insert(id.into(), definition)
             .expect("indexed mixin");
         let mut rejected_targets = MixinRejections::new(model.shapes[id].members());
+        let mut rejected_members = HashSet::new();
         let Ok(inheritance) = model.inherit(
             id,
             edges,
@@ -176,6 +189,11 @@ impl LocalMixins {
             ),
             |_, kind, _| {
                 rejected_targets.capture(&kind);
+                if let DiagnosticKind::MixinConflict(member) = kind
+                    && let Some((_, name)) = member.split_once('$')
+                {
+                    let _ = rejected_members.insert(name.to_owned());
+                }
                 Ok::<_, Infallible>(())
             },
         );
@@ -188,9 +206,22 @@ impl LocalMixins {
             .iter()
             .filter_map(|parent| self.rejections(parent, parent_file(parent)?));
         rejected_targets.merge(definition.members(), &mut rejections, accepted);
+        let local_parent = |parent: &str| self.provider(parent, parent_file(parent)?);
+        let mut origins = inheritance.collect_member_origins(
+            model,
+            |parent| local_parent(parent).map(|p| &p.definition),
+            |parent, name| {
+                local_parent(parent)?
+                    .origins
+                    .get_key_value(name)
+                    .map(|(&name, &site)| (name, site))
+            },
+        );
+        origins.extend(local_sites().filter(|(name, _)| !rejected_members.contains(*name)));
         Provider {
             definition,
             rejections,
+            origins,
         }
     }
 }
