@@ -7,7 +7,7 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Scope, SourceRange, Traits,
+    MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits,
     aggregate::{Aggregate, Origin},
     defaults, enums, metadata, namespace, prelude, shape_id,
 };
@@ -211,9 +211,10 @@ impl Applications {
         &mut self,
         ordered: &[(&str, Aggregate<'_>)],
         emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+    ) -> Result<HashSet<String>, E> {
         // Infer only after collecting `apply` statements from every file.
         let failed = self.failed_values.get(ENUM_VALUE);
+        let mut incomplete = HashSet::new();
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(shape, _))) = &aggregate.definition else {
                 continue;
@@ -222,13 +223,19 @@ impl Applications {
                 continue;
             };
             let mut values = EnumValues::new(*kind);
+            let mut has_unusable_value = false;
+            let mut names = HashSet::new();
             for member in members {
                 let name = &member.name;
+                if !names.insert(name.value.as_str()) {
+                    continue;
+                }
                 let id = format!("{root}${}", name.value);
                 let traits = self.values.entry(id.clone()).or_default();
                 let name_location = || SourceRange::new(source, &name.span);
                 if let Entry::Vacant(entry) = traits.entry(ENUM_VALUE.into()) {
                     if failed.is_some_and(|targets| targets.contains(&id)) {
+                        has_unusable_value = true;
                         continue;
                     }
                     if *kind == EnumKind::String {
@@ -240,6 +247,7 @@ impl Applications {
                 if let Err((kind, related)) =
                     values.check(&id, application.map(|(value, _)| value), location())
                 {
+                    has_unusable_value |= matches!(kind, Kind::InvalidEnumValue(..));
                     emit(Diagnostic {
                         kind,
                         primary: location(),
@@ -247,15 +255,21 @@ impl Applications {
                     })?;
                 }
             }
+            if has_unusable_value {
+                let _ = incomplete.insert(root.to_owned());
+            }
         }
-        Ok(())
+        Ok(incomplete)
     }
 
-    pub(super) fn into_traits(mut self) -> (BTreeMap<String, Traits>, defaults::Sources) {
+    pub(super) fn into_traits(
+        mut self,
+        incomplete_enums: HashSet<String>,
+    ) -> (BTreeMap<String, Traits>, defaults::Sources) {
         let mut defaults = defaults::Sources {
             locations: BTreeMap::new(),
             unresolved: self.failed_values.remove(defaults::ID).unwrap_or_default(),
-            failed_enum_values: self.failed_values.remove(ENUM_VALUE).unwrap_or_default(),
+            incomplete_enums,
         };
         let traits = self
             .values
@@ -287,6 +301,7 @@ impl File<'_> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
+        let mut enum_names = HashSet::new();
         for member in shape.kind.members() {
             let mut index = member.index.as_ref();
             let member_id = || format!("{id}${}", member.name.value);
@@ -297,6 +312,9 @@ impl File<'_> {
                         primary: SourceRange::new(self.source, &digits.span),
                         related: None,
                     });
+                }
+                if !enum_names.insert(member.name.value.as_str()) {
+                    continue;
                 }
             } else if let Target::EnumValue(value) = &member.target {
                 let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
@@ -420,6 +438,18 @@ impl File<'_> {
                 });
                 continue;
             };
+            if id == TRAIT_ID
+                && declarations
+                    .get(target)
+                    .is_some_and(|(_, shape)| matches!(shape.kind, ShapeKind::Operation { .. }))
+            {
+                diagnostics.push(Diagnostic {
+                    kind: Kind::InvalidOperationTraitDefinition(target.into()),
+                    primary: SourceRange::new(source, &annotation.span),
+                    related: None,
+                });
+                continue;
+            }
             let Some(value) =
                 self.trait_value(target, &id, annotation.value.as_ref(), kind, diagnostics)
             else {

@@ -143,7 +143,10 @@ impl Model {
         if !has_trait_definition(&self.traits, id) {
             return None;
         }
-        self.shapes.get(id).map(ResolvedShape::keyword)
+        self.shapes
+            .get(id)
+            .filter(|shape| !matches!(shape, ResolvedShape::Operation(_)))
+            .map(ResolvedShape::keyword)
     }
 
     /// Visit metadata by key, then all shapes by absolute ID. Generated inline
@@ -511,8 +514,8 @@ fn assemble_model<'d, E>(
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
     let (mut model, ordered) = resolver.finish();
-    effective.resolve_enums(&ordered, emit)?;
-    let (traits, defaults) = effective.into_traits();
+    let incomplete_enums = effective.resolve_enums(&ordered, emit)?;
+    let (traits, defaults) = effective.into_traits(incomplete_enums);
     model.traits.extend(traits);
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &defaults, emit)?;
