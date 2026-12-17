@@ -112,9 +112,7 @@ impl Parser<'_> {
                 let id = self.parse_root_or_member_id("expected node value")?;
                 identifier_kind(&self.source[id])
             }
-            Kind::Hash if self.supports_2_1_syntax() => {
-                self.parse_tagged_literal(context == NodeContext::Shorthand)?
-            }
+            Kind::Hash if self.supports_2_1_syntax() => self.parse_tagged_literal(context)?,
             Kind::Hash if tagged_literal_name(&self.source[start..]).is_some() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
@@ -200,41 +198,65 @@ impl Parser<'_> {
             self.current.kind,
             Kind::TextBlock | Kind::UnterminatedTextBlock
         ) {
-            let _ = self.split_empty_string_before_quoted_key();
+            let _ = self.split_empty_string(NodeContext::Shorthand);
         }
         self.parse_node(depth, NodeContext::Shorthand)
     }
 
     // Called at an ambiguous run of at least three opening quotes.
-    pub(super) fn split_empty_string_before_quoted_key(&mut self) -> bool {
+    pub(super) fn split_empty_string(&mut self, context: NodeContext) -> bool {
+        if !matches!(context, NodeContext::Shorthand | NodeContext::ArrayElement) {
+            return false;
+        }
         let end = self.current.span.start + 2;
-        // At the key, three quotes cannot be a quoted key followed by a colon.
-        if self.source[end..].starts_with("\"\"\"") {
-            return false;
-        }
-        let key = next_token(self.source, end, self.supports_2_1_syntax());
-        if key.kind != Kind::Quoted || !self.is_followed_by_colon(key.span.end) {
-            return false;
-        }
-        // A later block's opener can look like the closing delimiter.
-        // Prefer a complete block if the shorthand can continue after it.
-        if self.current.kind == Kind::TextBlock {
-            let rest = after_trivia(&self.source[self.current.span.end..]);
-            let next = next_token(
-                self.source,
-                self.source.len() - rest.len(),
-                self.supports_2_1_syntax(),
-            );
-            if next.kind == Kind::RightParen
-                || (matches!(next.kind, Kind::Identifier | Kind::Quoted)
-                    && self.is_followed_by_colon(next.span.end))
+        let next = next_token(self.source, end, self.supports_2_1_syntax());
+        if context == NodeContext::ArrayElement {
+            // Preserve complete blocks and the error for paired malformed
+            // triple delimiters. A colon cannot follow an array element.
+            if self.current.kind == Kind::TextBlock
+                || !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
+                || self.source[next.span.end..].starts_with("\"\"")
+                || self.is_followed_by_colon(next.span.end)
             {
                 return false;
             }
+        } else if next.kind != Kind::Quoted || !self.adjacent_key(next.span.end) {
+            return false;
         }
         self.current.span.end = end;
         self.current.kind = Kind::Quoted;
         true
+    }
+
+    fn adjacent_key(&self, end: usize) -> bool {
+        let Some(rest) = after_trivia(&self.source[end..]).strip_prefix(':') else {
+            return false;
+        };
+        if self.current.kind != Kind::TextBlock {
+            return true;
+        }
+        // A later block's opener can look like the first block's closing
+        // delimiter. Inspect that token before interpreting its body as keys.
+        let value = self.source.len() - after_trivia(rest).len();
+        if value + 3 == self.current.span.end {
+            let block = next_token(self.source, value, self.supports_2_1_syntax());
+            if block.kind == Kind::TextBlock && self.shorthand_boundary(block.span.end) {
+                return true;
+            }
+        }
+        !self.shorthand_boundary(self.current.span.end)
+    }
+
+    fn shorthand_boundary(&self, end: usize) -> bool {
+        let rest = after_trivia(&self.source[end..]);
+        let next = next_token(
+            self.source,
+            self.source.len() - rest.len(),
+            self.supports_2_1_syntax(),
+        );
+        next.kind == Kind::RightParen
+            || (matches!(next.kind, Kind::Identifier | Kind::Quoted)
+                && self.is_followed_by_colon(next.span.end))
     }
 
     fn split_shorthand_exponent(&mut self) {

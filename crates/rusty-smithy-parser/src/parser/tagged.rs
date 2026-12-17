@@ -2,14 +2,14 @@ use base64::prelude::{BASE64_STANDARD, Engine};
 use chrono::{DateTime, Datelike};
 use rusty_smithy_ast::NodeKind;
 
-use super::{Kind, ParseError, Parser};
+use super::{Kind, ParseError, Parser, node::NodeContext};
 use crate::lexer::StringTag;
 use crate::literal::raw_content;
 
 impl Parser<'_> {
     pub(super) fn parse_tagged_literal(
         &mut self,
-        is_shorthand_value: bool,
+        position: NodeContext,
     ) -> Result<NodeKind, ParseError> {
         let _ = self.advance();
         let name = self.expect(Kind::Identifier, "expected tag name after #")?;
@@ -17,16 +17,10 @@ impl Parser<'_> {
         self.skip_space();
         let start = self.current.span.start;
         // A tagged block opener requires a newline.
-        let is_malformed_block =
-            self.current.kind == Kind::Quoted && self.source[start..].starts_with("\"\"\"");
-        let split_empty = is_shorthand_value
-            && (is_malformed_block
-                || matches!(
-                    self.current.kind,
-                    Kind::TextBlock | Kind::UnterminatedTextBlock
-                ))
-            && self.split_empty_string_before_quoted_key();
-        if is_malformed_block && !split_empty {
+        if self.source[start..].starts_with("\"\"\"")
+            && !self.split_empty_string(position)
+            && self.current.kind == Kind::Quoted
+        {
             return Err(ParseError {
                 span: start..start + 3,
                 message: "raw text block must start with a newline",
@@ -277,20 +271,40 @@ mod tests {
         assert_eq!(&second.kind, expected);
     }
 
-    #[test_case("#re", "\n"; "empty regex before block")]
-    #[test_case("#hex", "\r\n"; "empty hex before CRLF block")]
-    #[test_case("", "\n"; "ordinary empty string before block")]
-    fn adjacent_multiline_key_with_block_value(tag: &str, newline: &str) {
+    #[test_case("#re", "\n", "foo"; "empty regex before block")]
+    #[test_case("#hex", "\r\n", "foo"; "empty hex before CRLF block")]
+    #[test_case("", "\n", "foo"; "ordinary empty string before block")]
+    #[test_case("#re", "\n", "foo: bar"; "key-like block after empty regex")]
+    #[test_case("", "\n", "foo: bar"; "key-like block after empty string")]
+    fn adjacent_multiline_key_with_block_value(tag: &str, newline: &str, body: &str) {
         let empty = format!("{tag}\"\"");
-        let block = format!("\"\"\"{newline}foo{newline}\"\"\"");
+        let block = format!("\"\"\"{newline}{body}{newline}\"\"\"");
         check_adjacent_pair(
             &empty,
             &format!("\"{newline}next\""),
             "\nnext",
             "",
             &block,
-            &NodeKind::String("foo\n".into()),
+            &NodeKind::String(format!("{body}\n")),
         );
+    }
+
+    #[test_case("#re", "\"next\"", "next"; "regex followed by string")]
+    #[test_case("#hex", "\"\nnext\"", "\nnext"; "hex followed by multiline string")]
+    #[test_case("#b", "\"\"", ""; "binary followed by empty string")]
+    fn empty_tag_before_array_string(tag: &str, quoted: &str, decoded: &str) {
+        let empty = format!("{tag}\"\"");
+        let source = format!("metadata x=[{empty}{quoted}]");
+        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let [first, next] = values.as_slice() else {
+            panic!("expected two values")
+        };
+        assert_eq!(first.kind, NodeKind::String(String::new()));
+        assert_eq!(&source[first.span.clone()], empty);
+        assert_eq!(next.kind, NodeKind::String(decoded.into()));
+        assert_eq!(&source[next.span.clone()], quoted);
     }
 
     #[test_case(r#"#re"""next""#, "\"\"\"", "raw text block must start with a newline"; "no colon after adjacent string")]
