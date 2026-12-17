@@ -230,6 +230,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not([@trait: @{error|(length)} = 6]))", "@mark structure S { x: Missing }", true; "scoped optional error can have legal length")]
 #[test_case("structure:test(> member > :not([@trait: client = @{smithy.api#error}]))", "@mark structure S { x: Missing }", true; "scoped optional error on right can be client")]
 #[test_case("structure:test(> member > :not([@trait: @{error} = client && @{smithy.api#error} = server]))", "@mark structure S { x: Missing }", false; "scoped optional error aliases share one class")]
+#[test_case("structure $d(> member >) :not(${d} [trait|error=client] $x(*) [trait|smithy.api#error=client])", "@mark structure S { x: Missing }", true; "matching optional class survives a store")]
+#[test_case("structure $d(> member >) :not(${d} :not([trait|error=client]) $x(*) [trait|error ?= false])", "@mark structure S { x: Missing }", true; "excluding client retains optional absence")]
 #[test_case("structure:test(> member > :not([trait|error=client][trait|error=server]))", MISSING_DATA, false; "local error choice cannot be both classes")]
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client, server]))", MISSING_DATA, false; "local error choice covers absence and both classes")]
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client]))", MISSING_DATA, true; "local error choice still permits server")]
@@ -240,6 +242,36 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error][trait|documentation]))", MISSING_DATA, true; "local error choice does not establish unrelated presence")]
 #[test_case("structure:test(> member > :not([trait|error=client] < member [trait|error=server]))", MISSING_DATA, false; "local error choice stops at known member")]
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|(keys)=smithy.api#error]))", MISSING_DATA, false; "local error choice present key is projected")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error]))", MISSING_DATA, false; "absent error key cannot be projected")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)|(first)=smithy.api#error]))", MISSING_DATA, false; "absent error key cannot be first")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error,example#other]))", MISSING_DATA, true; "absent error key permits other keys")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error i]))", MISSING_DATA, false; "absent error key excludes other casing")]
+#[test_case("structure:test(> member > :not([@trait: @{error} ?= false && @{(keys)} = smithy.api#error]))", MISSING_DATA, false; "scoped absent error key cannot match on the left")]
+#[test_case("structure:test(> member > :not([@: @{trait|error} ?= false && smithy.api#error = @{trait|(keys)|(first)}]))", MISSING_DATA, false; "scoped absent error key cannot match first on the right")]
+#[test_case("structure:test(> member > :not([@trait: @{error} ?= false && smithy.api#error = @{(keys)} i]))", MISSING_DATA, false; "scoped absent error key excludes folded alternatives on the right")]
+#[test_case("structure:test(> member > :not([@trait: @{error} ?= false && @{(keys)} = Smithy.api#Error]))", MISSING_DATA, false; "scoped absent error key also excludes an alternate spelling")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)|(first)=SMITHY.API#ERROR i]))", MISSING_DATA, false; "absent error key cannot be first after folding")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(< member) [trait|error=server]))", MISSING_DATA, false; "nested traversal returns to same error choice")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test([trait|error=server] < member)))", MISSING_DATA, false; "nested traversal prefix shares the input error choice")]
+#[test_case("structure:test(> member > :not([trait|error ?= false] :test([trait|error] < member)))", MISSING_DATA, false; "nested traversal prefix preserves assigned error absence")]
+#[test_case("structure:test(> member > :not([@trait: @{error} ?= false] :test([@trait: client = @{smithy.api#error}] < member)))", MISSING_DATA, false; "scoped right operand sees assigned absence before nested traversal")]
+#[test_case("structure:test(> member > :not([trait|error=client] :in([trait|error=server] < member >)))", MISSING_DATA, false; "nested membership prefix shares the input error choice")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(:is([trait|error=server] < member, service))))", MISSING_DATA, false; "traversing union test reads the input before leaving")]
+#[test_case("structure:test(> member > :not([trait|error=client] :is([trait|error=server] < member, service)))", MISSING_DATA, false; "direct traversing union reads the input before leaving")]
+#[test_case("structure:test(> member > :not([trait|error=client] :is(*, < service) [trait|error=server]))", MISSING_DATA, false; "mixed union preserves choice on identity arm")]
+#[test_case("structure:test(> member > :not([trait|error=client] :is(service, :is(*, < service)) [trait|error=server]))", MISSING_DATA, false; "nested mixed union keeps the input in its inner arm")]
+#[test_case("structure:test(> member > :not([trait|error=client] :recursive(:is(*, < service)) [trait|error=server]))", MISSING_DATA, false; "recursive mixed union carries the input into its suffix")]
+#[test_case("structure:test(> member > :not([trait|error=client] :recursive(< member) member))", MISSING_DATA, true; "recursive traversal still emits a different endpoint")]
+#[test_case("structure:test(> member > :not([trait|error ?= false] :is(< service, *) [trait|error]))", MISSING_DATA, false; "mixed union preserves absence on second arm")]
+#[test_case("structure:test(> member > :not([trait|error=client] :recursive([trait|error=server] < member)))", MISSING_DATA, false; "recursive first step reads the input choice")]
+#[test_case("structure:test(> member > :not([trait|error ?= false] :test(:recursive([trait|error] < member))))", MISSING_DATA, false; "nested recursive first step reads assigned absence")]
+#[test_case("structure:test(> member > :not([trait|error=client] :recursive([trait|error=client] < member)))", MISSING_DATA, true; "recursive first step can match the assigned class")]
+#[test_case("structure:test(> member > :not([trait|error=client] :in(:is(service, [trait|error=server] < member >))))", MISSING_DATA, false; "traversing union membership reads the input in its second arm")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(:is([trait|error=client] < member, service))))", MISSING_DATA, true; "traversing union allows consistent input choices")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(:is(service, :is([trait|error ?= false] < member, operation)))))", MISSING_DATA, false; "nested traversing union preserves assigned absence")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(:root([trait|error=server]))))", "@mark structure S { x: Missing }\n@error(\"server\") structure Failure {}", true; "nested root starts an independent error choice")]
+#[test_case("structure:test(> member > :not([trait|error=client] :test(:is([trait|error=server], < member)) [trait|error=server]))", MISSING_DATA, false; "traversing predicate union preserves the outer input")]
+#[test_case("operation:test([trait|error ?= false] :not(-[error]-> [trait|error=server]) [trait|error ?= false], :test(-[error]-> [trait|error=server]))", MISSING_ERROR, false; "local group retains a guarded exclusion witness")]
 #[test_case("structure:test(> member > :not([trait|error=client][trait|error=server] < member))", MISSING_DATA, false; "local error choice contradiction blocks traversal")]
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
@@ -1021,7 +1053,18 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) [var|x]", true; "nested negation clears client binding")]
 #[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) :not([var|x] [var|a|trait|error=client])", false; "nested clear cannot leave a client witness")]
 #[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) :not([var|x] [var|a|trait|error=server])", true; "nested clear keeps server witness")]
-#[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)) $x(*) integer, [var|x])", false; "nested sibling sees both guarded writes")]
+#[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)) $x(*) integer, [var|x])", false; "test sibling sees both guarded writes")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)) $x(*) integer, [var|x])", false; "ordered union sibling sees both guarded writes")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)) integer, [var|x])", true; "ordered union sibling cannot see a single guarded introduction")]
+#[test_case("operation $a(-[error]->) :is([var|a|trait|error=client] $x(*) integer, [var|a|trait|error=server] $x(*) integer, [var|x])", false; "ordered union siblings combine separate guarded introductions")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)), [var|x])", false; "unwrapped union sibling can read guarded introduction")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*))), [var|x])", false; "enclosing union sibling can read guarded introduction")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) integer)) [var|x ?= false], [var|unset])", false; "enclosing arm cannot expose nested speculative store")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) integer)) :not([var|x]), [var|unset])", false; "later negation cannot project private capture")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) integer)) :not(${x}), [var|unset])", false; "later negation cannot replay private capture")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) ${x})), [var|unset])", true; "originating negation can replay its own write")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) :test(${x}))), [var|unset])", true; "nested predicate inherits originating probe visibility")]
+#[test_case("operation $a(-[error]->) $x(:is(*, ${a})) :is(:not([var|a|trait|error=client] $private(*) integer) ${x} $s(*) ${x} $s(*) integer, [var|s|id|name=Missing])", false; "cached private arm leaves the last overwrite for its sibling")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=server] $x(*)) $x(*) integer, ${x}) [var|x]", false; "nested sibling replay establishes reversed stores")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)), [var|x])", false; "nested sibling sees excluded client store")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)), [var|x]) [var|x ?= false]", false; "nested sibling leaves speculative introduction private")]
@@ -1201,6 +1244,73 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("enum :not([@trait: @{smithy.api#enum} ?= true && client = @{error}] :in([@: server = @{trait|smithy.api#error} && @{trait|smithy.synthetic#enum} ?= true]))", false; "scoped enum presence cannot reconcile conflicting error aliases")]
 #[test_case("enum :is([@trait: @{error} ?= false], [@trait: @{(length)} >= 2 && @{(keys)} = smithy.synthetic#enum && @{enum|(values)|name} ?= true])", false; "scoped enum projections survive addition of an optional error")]
 #[test_case("enum :is([@trait: @{error} ?= false], [@trait: @{(length)} >= 3 && @{enum} ?= true && @{smithy.api#enum} ?= true && @{smithy.synthetic#enum} ?= true])", true; "scoped enum aliases contribute just one trait")]
+#[test_case("enum [trait|enum|(values)|name|(length)|(first) >= 1]", false; "first enum name length stays positive")]
+#[test_case("enum [trait|smithy.api#enum|(values)|name|(first) ?= true]", false; "first qualified enum name exists")]
+#[test_case("enum [trait|smithy.synthetic#enum|(values)|value|(first) != '']", false; "first synthetic enum wire is nonempty")]
+#[test_case("enum :not([trait|enum|(values)|(first)|deprecated=false])", false; "first enum entry cannot have false deprecation")]
+#[test_case("enum [trait|enum|(values)|(first)|documentation|x ?= false]", false; "first enum entry documentation is scalar")]
+#[test_case("enum :not([trait|enum|(values)|tags|(values)])", true; "enum entry tags may contain text")]
+#[test_case("enum :not([trait|enum|(values)|(first)|deprecated|(length)])", false; "enum entry deprecation is not a string")]
+#[test_case("enum :not([trait|enum|(values)|(values)|(values)|(first)=marker])", true; "enum field values may project tags")]
+#[test_case("enum :not([trait|enum|(values)|(values)|(first)|(values)=marker])", true; "first enum field may be tags")]
+#[test_case("enum [@trait: @{enum} = '' && @{enum|(values)} = '']", false; "scoped enum containers use empty text")]
+#[test_case("enum [@trait: @{enum} != '']", true; "scoped enum list cannot differ from empty text")]
+#[test_case("enum :not([@trait: @{enum|(values)} != ''])", false; "scoped enum entry cannot differ from empty text")]
+#[test_case("enum [@trait: @{enum|(values)|name} {=} @{smithy.synthetic#enum|(values)|name}]", false; "scoped enum aliases have the same projected name set")]
+#[test_case("enum :not([@: @{trait|smithy.synthetic#enum|(values)|name} {<<} @{trait|smithy.api#enum|(values)|name}])", false; "root scoped enum aliases cannot be proper subsets")]
+#[test_case("enum :not([@trait: false = @{enum|(values)|deprecated}])", false; "optional deprecated on the right cannot equal false")]
+#[test_case("enum :not([@trait: true != @{enum|(values)|deprecated}])", false; "optional deprecated on the right cannot differ from true")]
+#[test_case("enum :not([@trait: true = @{enum|(values)|deprecated}])", true; "optional deprecated on the right might equal true")]
+#[test_case("enum [@trait: true = @{enum|(values)|deprecated}]", true; "optional deprecated on the right need not be present")]
+#[test_case("enum :not([@trait: @{enum|(values)|deprecated|(length)} ?= true])", false; "optional deprecated has no string length")]
+#[test_case("enum :not([@trait: @{enum|(values)|unknown} ?= true])", false; "unknown enum entry field is absent")]
+#[test_case("enum :not([@trait: @{enum|(values)|tags|(length)} = 0])", false; "optional enum tags cannot be empty")]
+#[test_case("enum :not([@trait: @{enum|(values)|(values)|(values)} ?= true])", true; "generic enum entry values may project tag items")]
+#[test_case("enum [@trait: @{enum|(values)|(values)|(values)} ?= true]", true; "generic enum entry values need not project tag items")]
+#[test_case("enum [@trait: @{enum|(values)|documentation|(first)} = '']", true; "first optional enum documentation need not exist")]
+#[test_case("enum [@trait: @{enum|(values)|name|(first)|(length)} >= 1]", false; "first required enum name retains its length bound")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)} = bogus])", false; "enum entry cannot project an unknown key")]
+#[test_case("enum :not([@trait: bogus = @{enum|(values)|(keys)|(first)}])", false; "first enum entry key cannot be unknown")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)|(length)} < 4])", false; "all enum entry keys have at least four characters")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)|(length)} >= 4]", false; "first enum entry key has at least four characters")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)} = documentation])", true; "documentation is a possible enum entry key")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)} = deprecated])", true; "deprecated is a possible enum entry key")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)} = TAGS i])", true; "tags is a possible folded enum entry key")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)|(first)} = name])", true; "required name can be the first enum entry key")]
+#[test_case("enum :not([@trait: 'doc' ^= @{enum|(values)|(keys)|(first)}])", false; "a complete enum entry key cannot fit in a short prefix")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)} ^= dep])", true; "a prefix can match the optional deprecated key")]
+#[test_case("enum :not([@trait: @{enum|(values)|name} {<} @{smithy.synthetic#enum|(values)}])", false; "enum names cannot be a subset of empty container text")]
+#[test_case("enum :not([@trait: @{smithy.synthetic#enum|(values)} {<} @{enum|(values)|name}])", false; "empty container text cannot be a subset of enum names")]
+#[test_case("enum :not([@trait: @{enum|(values)|name} {<} @{enum|(values)|value}])", true; "enum names and wire values may overlap")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)|(first)|(length)} = 6])", false; "first enum key cannot have length six")]
+#[test_case("enum :not([@trait: 6 = @{enum|(values)|(keys)|(length)}])", false; "projected enum key lengths exclude six on the right")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)|(length)} {<} @{enum|(values)|(keys)|(length)|(length)}])", false; "enum key lengths cannot be a subset of their digit counts")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)|(length)} = 4, 5, 10, 13]", false; "exact enum key lengths cover the first key")]
+#[test_case("enum :not([@trait: @{enum|(values)|(keys)|(first)|(length)|(length)} = 3])", false; "enum key length cannot have three digits")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(length)|(length)|(first)} = 1, 2]", false; "enum key lengths have one or two digits")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)|(length)|(length)|(length)} = 1]", false; "enum key digit counts have one digit")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)|(length)} <= 13]", false; "first enum key length has an upper bound")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} = name, value, documentation, deprecated, tags]", false; "all enum key alternatives cover the first key")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} = NAME, VALUE, DOCUMENTATION, DEPRECATED, TAGS i]", false; "folded enum key alternatives cover the first key")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} = NAME, VALUE, DOCUMENTATION, DEPRECATED, TAGS]", true; "unfolded enum key alternatives do not match the first key")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} = name, value, documentation, deprecated]", true; "an incomplete list does not cover the first enum key")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} = name, value, documentation, deprecated, @{enum|(values)|tags|(values)}]", true; "an optional right operand cannot complete first key coverage")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} ^= n, v, d, t]", false; "prefix alternatives cover every first enum key")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} $= E, N, D, S i]", false; "folded suffix alternatives cover every first enum key")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} *= nam, val, doc, dep, tag]", false; "substring alternatives cover every first enum key")]
+#[test_case("enum [@trait: 'namevaluedocumentationdeprecatedtags' *= @{enum|(values)|(keys)|(first)}]", false; "substring covers every possible right hand key")]
+#[test_case("enum [@trait: 'namevaluedocumentationdeprecated' *= @{enum|(values)|(keys)|(first)}]", true; "substring misses a possible right hand key")]
+#[test_case("enum [@trait: @{enum|(values)|(keys)|(first)} ^= n, v, d, @{enum|(values)|tags|(values)}]", true; "optional right hand prefix cannot complete key coverage")]
+#[test_case("enum [@trait: '' != @{enum|(values)|(keys)|(first)}]", false; "empty text differs from every possible right hand key")]
+#[test_case("enum [@trait: @{enum|(values)|(length)|(first)} >= 2 && @{enum|(values)|(length)|(first)} <= 5]", false; "entry length is bounded on both sides")]
+#[test_case("enum [@trait: 1 < @{enum|(values)|(length)|(first)} && 6 > @{enum|(values)|(length)|(first)}]", false; "right hand entry length is bounded")]
+#[test_case("enum :not([@trait: 6 = @{enum|(values)|(length)}])", false; "optional fields cannot make an entry six keys long")]
+#[test_case("enum [@trait: @{enum|(values)|(length)|(first)} = 2, 3, 4, 5]", false; "entry length equality alternatives are exhaustive")]
+#[test_case("enum [@trait: @{enum|(values)|(length)|(length)|(first)} = 1]", false; "entry length has exactly one digit")]
+#[test_case("enum [@trait: @{enum|(values)|(length)|(length)|(length)} = 1]", false; "repeated entry lengths remain exact")]
+#[test_case("enum :not([@trait: @{enum|(values)|(length)} {<} @{enum|(values)|(length)|(length)}])", false; "entry lengths cannot be a subset of their digit counts")]
+#[test_case("enum :not([@trait: @{enum|(values)|(length)|(length)} {<} @{enum|(values)|(length)}])", false; "digit counts cannot be a subset of entry lengths")]
+#[test_case("enum [@trait: @{enum|(values)|(length)|(length)} {=} @{enum|(values)|(keys)|(length)|(length)|(length)}]", false; "entry length digits and repeated key lengths are the same set")]
 fn missing_map_key_probe(filter: &str, rejected: bool) {
     check_incomplete_relationship(
         &format!("map:test(> [id|member=key] > {filter})"),
@@ -1741,6 +1851,7 @@ fn projected_missing_error_count(assertion: &str, rejected: bool) {
 #[test_case(":not([trait|(length)=0]) $seen(*)", false; "streaming negation recognizes impossible counts")]
 #[test_case(":is([trait|error=client], [trait|error=server], < operation $seen(*)) integer", false; "mixed union still runs traversal writes")]
 #[test_case(":is(*, *) $seen(:not([var|seen]))", true; "repeated local emissions both run downstream writes")]
+#[test_case(":is([trait|error=client], [trait|smithy.api#error=client], [trait|error=server], [trait|smithy.api#error=server]) $seen(:not([var|seen]))", true; "correlated error arms preserve duplicate writes")]
 #[test_case(":is(:is(*, *), integer) $seen(:not([var|seen]))", true; "nested local emissions both run downstream writes")]
 #[test_case(":is(:is([trait|error=client], integer), [trait|error=server]) $seen(*)", false; "nested arms complete local coverage")]
 #[test_case(":test([trait|error=client], [trait|error=server], $seen(*))", true; "complete test coverage stops before later writes")]
@@ -3170,6 +3281,8 @@ fn large_duplicate_projection_inequality(last: &str, accepted: bool) {
 #[test_case(2000, "$="; "disjoint suffix 2000")]
 #[test_case(2000, "*="; "disjoint substring 2000")]
 #[test_case(2000, "<"; "disjoint ordering 2000")]
+#[test_case(2000, "="; "repeated nonmatching equality operands")]
+#[test_case(2000, "{=}"; "repeated nonmatching set equality operands")]
 fn large_disjoint_projection_comparison(size: usize, operator: &str) {
     let mut left = String::new();
     let mut right = String::new();
@@ -3182,9 +3295,14 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
             write!(right, "\"right{index}\",").unwrap();
         }
     }
+    let rhs = if matches!(operator, "=" | "{=}") {
+        format!("{}@{{b|(values)}}", "@{b|(values)},".repeat(size - 1))
+    } else {
+        "@{b|(values)}".to_owned()
+    };
     check_document_selector(
         &format!("{{a:[{left}],b:[{right}]}}"),
-        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
+        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} {rhs} i]"),
         false,
     );
 }
@@ -3270,9 +3388,10 @@ fn duplicate_substring_projection_operands(repetitions: usize) {
 
 #[test_case("'documentation'", "'smithy.api#documentation'", true; "object fields with trait-like names remain distinct")]
 #[test_case("'documentation'", "'smithy.api#nullField'", false; "trait-like null field still cannot witness inequality")]
+#[test_case("'enum'", "'smithy.synthetic#enum'", true; "synthetic alias spellings remain distinct object fields")]
 fn scoped_trait_aliases_leave_object_keys_literal(left: &str, right: &str, accepted: bool) {
     check_document_selector(
-        r#"{documentation:"plain","smithy.api#documentation":"qualified","smithy.api#nullField":null}"#,
+        r#"{documentation:"plain","smithy.api#documentation":"qualified","smithy.api#nullField":null,enum:"plain","smithy.synthetic#enum":"qualified"}"#,
         &format!("[@trait|example#info|x: @{{{left}}} != @{{{right}}}]"),
         accepted,
     );
@@ -3611,10 +3730,127 @@ fn unrelated_mixin_branch_preserves_error_alternatives(value: &str) {
     );
 }
 
+#[test]
+fn nested_traversal_can_reach_an_independent_error_choice() {
+    let text = marked_selector_source(
+        "structure:test(> member > [id|name=Missing] :not([trait|error=client] :test(< member < structure > member > [trait|error=server])))",
+        "@mark structure S { x: Missing, y: Other }",
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let [first, second, error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(&first.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"));
+    assert!(matches!(&second.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Other"));
+    assert!(
+        matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
+        if target == "example#S" && trait_id == "example#mark")
+    );
+    assert_eq!(&text[error.primary.span.clone()], "@mark");
+}
+
 #[test_case("structure $d(> member >) :not([var|d|trait|error=other])", "@mark structure S { x: A, y: B }", 2; "multiple optional errors exclude illegal classes")]
 #[test_case("structure $d(> member >) :not([var|d|trait|error|(length) != 6])", "@mark structure S { x: A, y: B }", 2; "multiple optional errors retain class length")]
+#[test_case("structure $d(> member >) :not(${d} [trait|error=client] $x(*) [trait|error=server])", "@mark structure S { x: Missing }", 1; "optional error contradiction without unrelated error")]
+#[test_case("structure $d(> member >) :not(${d} [trait|error=client] $x(*) [trait|error=server])", "@mark structure S { x: Missing }\noperation Other { errors: [UnresolvedError] }", 2; "optional error contradiction with unrelated error")]
+#[test_case("structure $d(> member >) :not(${d} [trait|error=client] $x(*) [@trait: server = @{smithy.api#error}])", "@mark structure S { x: Missing }\noperation Other { errors: [UnresolvedError] }", 2; "scoped alias cannot change a captured optional error class")]
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {
     check_guarded_selection(selector, body, count, None);
+}
+
+#[test_case("test", false, true; "test covers optional error without unrelated error")]
+#[test_case("is", false, true; "union covers optional error without unrelated error")]
+#[test_case("test", true, true; "test covers optional error with unrelated error")]
+#[test_case("is", true, true; "union covers optional error with unrelated error")]
+#[test_case("test", false, false; "test misses optional server")]
+#[test_case("is", true, false; "union misses optional server")]
+fn captured_optional_error_coverage(function: &str, unrelated: bool, exhaustive: bool) {
+    let presence = if exhaustive { "" } else { "=client" };
+    let selector = format!(
+        "structure $d(> member >) :{function}([var|d|trait|error{presence}], [var|d|trait|error ?= false])"
+    );
+    let mut body = "@mark structure S { x: Missing }".to_owned();
+    if unrelated {
+        body.push_str("\noperation Other { errors: [UnresolvedError] }");
+    }
+    check_guarded_selection(
+        &selector,
+        &body,
+        1 + usize::from(unrelated),
+        (!exhaustive).then_some("example#S"),
+    );
+}
+
+#[test_case("=client", None, false, true; "missing optional endpoint can clear on client")]
+#[test_case("=client", None, true, true; "unrelated error does not change client overwrite")]
+#[test_case("=client", Some("client"), false, true; "resolved client clears the capture")]
+#[test_case("=client", Some("server"), false, false; "resolved server retains the capture")]
+#[test_case("=client", Some(""), false, false; "resolved absence retains the capture")]
+#[test_case("?=false", None, false, true; "missing optional endpoint can clear on absence")]
+#[test_case("?=false", None, true, true; "unrelated error does not change absence overwrite")]
+#[test_case("?=false", Some(""), false, true; "resolved absence clears the capture")]
+#[test_case("?=false", Some("client"), false, false; "resolved presence retains the capture")]
+#[test_case("?=false", Some("server"), false, false; "resolved server retains the capture for absence guard")]
+fn guarded_optional_overwrite(guard: &str, class: Option<&str>, unrelated: bool, rejected: bool) {
+    let selector = format!(
+        "structure $d(> member >) $x(*) :is([var|d|trait|error{guard}] $x(integer) integer, [var|x])"
+    );
+    let mut body = String::from("@mark structure S { x: Missing }");
+    if let Some(class) = class {
+        if !class.is_empty() {
+            write!(body, "\n@error(\"{class}\")").unwrap();
+        }
+        body.push_str("\nstructure Missing {}");
+    }
+    if unrelated {
+        body.push_str("\noperation Other { errors: [UnresolvedError] }");
+    }
+    check_guarded_selection(
+        &selector,
+        &body,
+        usize::from(class.is_none()) + usize::from(unrelated),
+        rejected.then_some("example#S"),
+    );
+}
+
+#[test_case("[@var|d|trait: client = @{smithy.api#error}]"; "relative scoped alias")]
+#[test_case("[@var: @{d|trait|error} = client]"; "capture scoped error path")]
+fn scoped_optional_overwrite_enters_guarded_stream(guard: &str) {
+    check_guarded_selection(
+        &format!("structure $d(> member >) $x(*) :is({guard} $x(integer) integer, [var|x])"),
+        "@mark structure S { x: Missing }",
+        1,
+        Some("example#S"),
+    );
+}
+
+#[test_case("[var|d|trait|error ?= false] $x(*) integer, [var|d|trait|error] $x(*) integer, [var|x]", false; "absence and presence writes establish the capture")]
+#[test_case("[var|d|trait|error ?= false] $x(*) integer, [var|x]", true; "absence alone cannot establish the capture")]
+#[test_case("[var|d|trait|error] $x(*) integer, [var|x]", true; "presence alone cannot establish the capture")]
+fn guarded_optional_introduction(arms: &str, rejected: bool) {
+    check_guarded_selection(
+        &format!("structure $d(> member >) $x(integer) :is({arms})"),
+        "@mark structure S { x: Missing }",
+        1,
+        rejected.then_some("example#S"),
+    );
+}
+
+#[test]
+fn local_test_keeps_later_endpoint_coverage() {
+    let names = (0..12).map(|i| format!("E{i}")).collect::<Vec<_>>();
+    let mut selector = String::from("operation ");
+    for name in &names {
+        write!(selector, "${name}(-[error]-> [id|name={name}]) ").unwrap();
+    }
+    selector.push_str(":test(");
+    for name in &names {
+        write!(selector, "[var|{name}|trait|error=client], ").unwrap();
+    }
+    selector.push_str("[var|E11|trait|error=server])");
+    let body = format!("@mark operation S {{ errors: [{}] }}", names.join(", "));
+    check_unknown_targets(&selector, &body, names.len());
 }
 
 #[test_case(1024, "member:in(> < *)"; "wildcard 1024")]
@@ -3771,8 +4007,50 @@ fn check_nested_reads(tail: &str, missing: bool, rejected: bool) {
 #[test_case(3, "member [id|member!=m000] [id|member!=m001]", true; "three skip prefix probe")]
 #[test_case(3, "member", true; "three combined overwrites")]
 fn repeated_capture_fanout(depth: usize, filter: &str, missing: bool) {
+    check_capture_fanout(48, depth, filter, missing);
+}
+
+#[test_case(64, false; "resolved 64")]
+#[test_case(128, false; "resolved 128")]
+#[test_case(256, false; "resolved 256")]
+#[test_case(64, true; "unrelated error 64")]
+#[test_case(128, true; "unrelated error 128")]
+#[test_case(256, true; "unrelated error 256")]
+fn combined_overwrite_fanout(members: usize, missing: bool) {
+    let start = std::time::Instant::now();
+    check_capture_fanout(members, 3, "member", missing);
+    let elapsed = start.elapsed();
+    eprintln!("{members} members, unrelated error={missing}: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+}
+
+const PRIVATE_WRITE: &str = ":not([var|a|trait|error=client] $private(*) integer) ";
+const PRIVATE_READ: &str = ":not(${private}) ";
+
+#[test_case(16, "", ""; "sixteen without guarded write")]
+#[test_case(18, "", ""; "eighteen without guarded write")]
+#[test_case(20, "", ""; "twenty without guarded write")]
+#[test_case(16, PRIVATE_WRITE, ""; "sixteen with private guarded write")]
+#[test_case(18, PRIVATE_WRITE, ""; "eighteen with private guarded write")]
+#[test_case(20, PRIVATE_WRITE, ""; "twenty with private guarded write")]
+#[test_case(16, PRIVATE_WRITE, PRIVATE_READ; "sixteen with a later negated private read")]
+#[test_case(18, PRIVATE_WRITE, PRIVATE_READ; "eighteen with a later negated private read")]
+#[test_case(20, PRIVATE_WRITE, PRIVATE_READ; "twenty with a later negated private read")]
+fn pending_capture_read_fanout(reads: usize, write: &str, read: &str) {
+    let reads_sequence = "${x} $s(*) ".repeat(reads);
+    let selector = format!(
+        "operation $a(-[error]->) $x(:is(*, ${{a}})) :is({write}{read}{reads_sequence}integer, operation)"
+    );
+    let start = std::time::Instant::now();
+    check_unknown_targets(&selector, MISSING_ERROR, 1);
+    let elapsed = start.elapsed();
+    eprintln!("{reads} reads, write={write:?}, later probe={read:?}: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+}
+
+fn check_capture_fanout(members: usize, depth: usize, filter: &str, missing: bool) {
     let mut body = String::from("@mark structure A {\n");
-    for i in 0..48 {
+    for i in 0..members {
         writeln!(body, "m{i:03}: String").unwrap();
     }
     body.push('}');
@@ -3783,7 +4061,8 @@ fn repeated_capture_fanout(depth: usize, filter: &str, missing: bool) {
         format!("${{x}} {filter} $s(*) $y(< structure > member :not(:in(${{s}}))) ").repeat(depth);
     check_unknown_targets(
         &format!(
-            "structure $x(> member) :not({reads}integer) [var|s|id|member=m047] [var|y|id|member=m000] :not([var|y|id|member=m047])"
+            "structure $x(> member) :not({reads}integer) [var|s|id|member=m{last:03}] [var|y|id|member=m000] :not([var|y|id|member=m{last:03}])",
+            last = members - 1,
         ),
         &body,
         usize::from(missing),

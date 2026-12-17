@@ -13,7 +13,7 @@ fn is_filtered_closure(steps: &[Step<'_>]) -> bool {
     matches!(traversals.next(), Some(Step::Recursive(..))) && traversals.next().is_none()
 }
 
-fn dedup_substring_operands(values: &mut Vec<Operand<'_>>) {
+fn dedup_operands(values: &mut Vec<Operand<'_>>) {
     if values.len() <= 2 {
         values.dedup();
         return;
@@ -51,27 +51,70 @@ impl Effect {
     }
 }
 
+struct InputPrefix {
+    reads: usize,
+    may_keep_input: bool,
+}
+
+impl InputPrefix {
+    fn sequence(steps: &[Step<'_>]) -> Self {
+        let mut reads = 0;
+        for step in steps {
+            let prefix = step.input_prefix();
+            reads += prefix.reads;
+            if !prefix.may_keep_input {
+                return Self {
+                    reads,
+                    may_keep_input: false,
+                };
+            }
+        }
+        Self {
+            reads,
+            may_keep_input: true,
+        }
+    }
+}
+
 impl Step<'_> {
-    // A traversal, even inside a predicate, can observe a different endpoint.
-    fn local_error_reads(&self) -> Option<usize> {
-        match self {
-            Self::Type(_) => Some(0),
-            Self::Attribute(attr) => Some(usize::from(attr.observes_error())),
-            Self::Local(_) => Some(1),
+    fn input_prefix(&self) -> InputPrefix {
+        let mut may_keep_input = true;
+        let reads = match self {
+            _ if self.uses_variables() => {
+                return InputPrefix {
+                    reads: 0,
+                    may_keep_input: false,
+                };
+            }
+            Self::Type(_) => 0,
+            Self::Attribute(attr) => usize::from(attr.observes_error()),
+            Self::Local(_) => 1,
             Self::Test(args) => args
                 .iter()
-                .flat_map(|arg| &arg.selector.steps)
-                .map(Self::local_error_reads)
+                .map(|arg| InputPrefix::sequence(&arg.selector.steps).reads)
                 .sum(),
-            Self::Not(arg) | Self::In(arg) => {
-                arg.selector.steps.iter().map(Self::local_error_reads).sum()
+            Self::Not(arg) | Self::In(arg) => InputPrefix::sequence(&arg.selector.steps).reads,
+            Self::Recursive(arg, _) => return InputPrefix::sequence(&arg.steps),
+            // Any identity arm can carry the input choice into the suffix.
+            // Traversing arms still contribute reads before their first hop.
+            Self::Union(arms) => {
+                may_keep_input = false;
+                arms.iter()
+                    .map(|arm| {
+                        let prefix = InputPrefix::sequence(&arm.steps);
+                        may_keep_input |= prefix.may_keep_input;
+                        prefix.reads
+                    })
+                    .sum()
             }
-            Self::Union(arms) => arms
-                .iter()
-                .flat_map(|arm| &arm.steps)
-                .map(Self::local_error_reads)
-                .sum(),
-            _ => None,
+            _ => {
+                may_keep_input = false;
+                0
+            }
+        };
+        InputPrefix {
+            reads,
+            may_keep_input,
         }
     }
 
@@ -229,6 +272,12 @@ impl<'a> Parser<'a> {
                 Step::In(arg) | Step::Not(arg) => Self::normalize(&mut arg.selector, false),
                 _ => {}
             }
+            // Normalize wrappers before factoring negation, so a lifted
+            // membership or test cannot hide an exclusion.
+            let step = match step {
+                Step::Not(arg) => Self::miss(arg.selector),
+                other => other,
+            };
             let can_lift = |arg: &Selector<'_>| {
                 (!preserve || arg.steps.iter().all(Step::is_single_filter))
                     && Effect::of(&arg.steps) == Effect::Exclusion
@@ -362,25 +411,36 @@ impl<'a> Parser<'a> {
         }
         let last_access = steps.iter().rposition(Step::uses_variables);
         let mut result = Vec::with_capacity(steps.len());
-        let mut steps = steps.into_iter().enumerate().peekable();
+        let mut steps = steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, step)| {
+                // A union can emit a vertex more than once. Keep those
+                // emissions when a later binding access can observe them.
+                let preserve = observed || last_access.is_some_and(|last| i < last);
+                let reads = if step.effect() == Effect::Boundary
+                    || preserve && matches!(step, Step::Union(_))
+                {
+                    None
+                } else {
+                    Some(step.input_prefix().reads)
+                };
+                (step, reads)
+            })
+            .peekable();
         while steps.peek().is_some() {
             let start = result.len();
             let mut reads = 0;
-            while let Some(count) = steps.peek().and_then(|(index, step)| {
-                let preserve = observed || last_access.is_some_and(|last| *index < last);
-                if step.uses_variables() || preserve && matches!(step, Step::Union(_)) {
-                    return None;
-                }
-                step.local_error_reads()
-            }) {
+            while let Some(count) = steps.peek().and_then(|(_, reads)| *reads) {
                 reads += count;
-                result.extend(steps.next().map(|(_, step)| step));
+                result.extend(steps.next().map(|(step, _)| step));
             }
+            // Nested groups reuse the outer choice.
             if reads > 1 {
                 let group = result.split_off(start);
                 result.push(Step::Local(group));
             }
-            result.extend(steps.next().map(|(_, step)| step));
+            result.extend(steps.next().map(|(step, _)| step));
         }
         result
     }
@@ -398,6 +458,11 @@ impl<'a> Parser<'a> {
             };
         }
         Selector {
+            attribute_reads: steps
+                .iter()
+                .map(Step::attribute_reads)
+                .max()
+                .unwrap_or_default(),
             is_local: steps.iter().all(Step::is_local),
             stream_len: steps.iter().rposition(Step::uses_variables).map_or(0, |i| {
                 // Keep adjacent filters together so recursive seeds can be
@@ -589,9 +654,7 @@ impl<'a> Parser<'a> {
         while self.take(",") {
             values.push(self.operand(scope)?);
         }
-        if operator == "*=" {
-            dedup_substring_operands(&mut values);
-        }
+        dedup_operands(&mut values);
         let insensitive = self.take("i");
         self.skip_space();
         Some(Comparison {

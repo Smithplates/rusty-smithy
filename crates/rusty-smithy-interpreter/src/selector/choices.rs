@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use super::{ErrorEvidence as Evidence, ErrorState};
+use super::{ErrorEvidence as Evidence, ErrorState, ErrorValue};
 
 type Pin = (usize, usize);
 type Pins = Rc<Vec<Pin>>;
@@ -29,6 +29,16 @@ pub(super) struct Mixed {
 }
 
 impl Witness {
+    pub(super) fn check(resolve: impl Fn(Evidence) -> Self) -> Option<bool> {
+        if resolve(Evidence::Definite) == Self::Pass {
+            Some(true)
+        } else if resolve(Evidence::Possible) == Self::Fail {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn union(guards: impl IntoIterator<Item = Self>, mode: Evidence) -> Self {
         let mut alternatives = Alternatives::default();
         for guard in guards {
@@ -50,14 +60,17 @@ impl Witness {
     }
 
     pub(super) fn under(self, (id, value): ErrorState, mode: Evidence) -> Self {
-        let Some(value) = value else { return self };
-        let pin = (id, usize::from(value == "server"));
-        if matches!(self, Self::Fail | Self::Pass) || self.singles().binary_search(&pin).is_ok() {
-            return if self == Self::Fail {
-                Self::Fail
-            } else {
-                Self::Pass
-            };
+        let pin = match value {
+            ErrorValue::Unassigned => return self,
+            ErrorValue::Client => Some((id, 0)),
+            ErrorValue::Server => Some((id, 1)),
+            ErrorValue::Absent => None,
+        };
+        if matches!(self, Self::Fail | Self::Pass) {
+            return self;
+        }
+        if pin.is_some_and(|pin| self.singles().binary_search(&pin).is_ok()) {
+            return Self::Pass;
         }
         let mut remaining = Alternatives::default();
         remaining
@@ -65,7 +78,7 @@ impl Witness {
             .extend(self.singles().iter().filter(|p| p.0 != id));
         for term in self.conjunctions() {
             match term.binary_search_by_key(&id, |p| p.0) {
-                Ok(index) if term[index] == pin => {
+                Ok(index) if Some(term[index]) == pin => {
                     remaining.insert(term.iter().copied().filter(|p| p.0 != id).collect());
                 }
                 Ok(_) => {}
@@ -368,7 +381,7 @@ impl Alternatives {
 
 #[cfg(test)]
 mod tests {
-    use super::{Evidence, MIXED_LIMIT, Witness};
+    use super::{ErrorValue, Evidence, MIXED_LIMIT, Witness};
 
     #[test]
     fn mixed_overflow_keeps_required_pins_without_proving_a_match() {
@@ -383,6 +396,6 @@ mod tests {
         ));
         let possible = required.and(&alternatives, Evidence::Possible);
         assert!(possible == required);
-        assert!(possible.under((0, Some("client")), Evidence::Possible) == Witness::Fail);
+        assert!(possible.under((0, ErrorValue::Client), Evidence::Possible) == Witness::Fail);
     }
 }

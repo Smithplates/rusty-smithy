@@ -141,19 +141,31 @@ enums do not receive it. For a map key `enum Key { X }`, Java accepts
 preserves these guarantees when probing a missing key as an enum, without
 assuming a member name or wire value.
 Scoped lookups through `enum`, `smithy.api#enum`, and `smithy.synthetic#enum`
-share that single entry. An optional `@error` adds its own key, value, and
-count only in the client and server cases. Nested local predicates and
-scoped right operands see the same choice until a traversal or `:root`.
+share that single entry and its projection identity. An optional `@error`
+adds its own key, value, and count only in the client and server cases.
+When absent, no case variant of its reserved key can appear in a projection.
+Nested local predicates and scoped right operands share the input's choice
+within a capture-free group.
+A traversal or `:root` starts a fresh choice inside the predicate; the
+enclosing selector still uses its original input choice.
 For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 `trait|enum|(values)` and its `name` and `value` fields. Both fields have
 positive length, and the entry has at least two keys. Neither entry has
-documentation. Java rejects an empty wire value with `EnumShape`.
+documentation. During recovery, documentation may be text, deprecation
+may be `true`, and tags may be a nonempty array. Other fields are absent.
+An entry contains exactly two to five fields. Its length has one digit.
+The key projection allows only the optional fields and the required `name`
+and `value` fields. Key lengths are 4, 5, 10, or 13; their digit counts are
+1 or 2. These limits survive `(first)`. A scalar comparison matches if
+required values on one side cover every possibility for a required value
+on the other.
+Java rejects an empty wire value with `EnumShape`, and matches both the
+synthetic list and its entry objects against `''` in plain and scoped
+comparisons. A projected name cannot be a subset of those empty texts.
 The resolved map key also matches `[trait|enum|(values)|value != '']` and
 `[trait|enum|(values)|name|x ?= false]`. Rust preserves both facts when
 recovering a missing key; optional `documentation`, `deprecated` and `tags`
 remain uncertain.
-The synthetic list and entry compare as empty text, like resolved arrays
-and objects. Their `name` and `value` fields still compare as nonempty text.
 An enum wire value also matches the empty prefix, suffix and substring in
 Java `4a9450b`. Rust preserves all three comparisons when the key is missing.
 
@@ -380,6 +392,27 @@ boundary when later captures can observe duplicates. A write between
 wrapped exclusions can still clear an existing binding on server only.
 A new server-only name inside negation stays private for a missing error,
 while Java rejects the absence check on a resolved server.
+
+When both classes write the same capture in a failing arm, the next ordered
+`:is` or `:test` arm can read it. A write reachable under only one class stays
+guarded. Java `4a9450b` accepts both forms with either resolved class.
+Across a store and replay, an optional error can be absent, client, or server,
+but it cannot change classes. Java accepts the negated contradiction with a
+plain structure and with either resolved error class.
+
+A nested `:is` passes guarded introductions to the enclosing union.
+The current arm still cannot see a new speculative name. Separate local
+arms cover a captured optional error when they include absence and both
+classes; omitting server leaves the selector unproven. Java `4a9450b`
+agrees for the resolved controls.
+
+A guarded overwrite on a missing data target can clear an established
+capture on client or on absence, even without an unrelated missing error.
+Java confirms the overwrite on each resolved alternative. On the recovery
+path, a probe can read its own new name, but later negations in the same arm
+cannot read that private name through either `${x}` or `[var|x]`. With a
+resolved client error, Java sees the concrete write in both forms.
+
 For errors `A` and `B`, Java rejects all four client/server assignments
 for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
 :not(-[error]-> [id|name=B][trait|error=server])`. The inner `operation`
@@ -660,10 +693,11 @@ Its length is at least the owner's length plus two. A trait key name
 cannot contain a dot or start with a digit; namespaces allow dots between
 valid identifiers. Rust applies these bounds to unresolved selectors.
 
-A possible match on an inherited member's unknown name cannot prove its
-negation, whether the comparison is plain or scoped. Java `4a9450b` agrees
-across those forms for resolved mixins and reports only the missing mixin
-when it cannot resolve one.
+A graph predicate cannot prove negation from an inherited member's unknown
+name, whether the comparison is plain or scoped. Capture replay can retain
+that candidate for subsequent selectors. Java `4a9450b` agrees across those
+forms for resolved mixins and reports only the missing mixin when it cannot
+resolve one.
 
 Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals

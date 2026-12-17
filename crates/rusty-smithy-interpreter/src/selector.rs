@@ -99,6 +99,7 @@ impl ErrorCache {
 }
 
 struct Selector<'a> {
+    attribute_reads: AttributeReads,
     is_local: bool,
     steps: Vec<Step<'a>>,
     // Stream through the last binding access. Only the remaining steps
@@ -162,6 +163,14 @@ impl<'a> References<'a> {
         drop(self.outputs.insert(text, outputs));
         Ok(matched)
     }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum AttributeReads {
+    #[default]
+    None,
+    Other,
+    Error,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -577,6 +586,21 @@ impl Step<'_> {
         }
     }
 
+    fn has_guarded_filter(&self) -> bool {
+        match self {
+            Self::TopDown(_) => true,
+            Self::Test(args) => args
+                .iter()
+                .any(|arg| arg.selector.needs_error_choices(false)),
+            Self::In(arg) | Self::Not(arg) => arg.selector.needs_error_choices(false),
+            Self::Local(_) => !self.is_local(),
+            Self::Union(arms) => arms
+                .iter()
+                .any(|arm| arm.steps.iter().any(Self::has_guarded_filter)),
+            _ => false,
+        }
+    }
+
     fn reads_error_value(&self) -> bool {
         match self {
             Self::Attribute(attr) => attr.reads_traits(),
@@ -614,7 +638,8 @@ impl Step<'_> {
     // value through the entire expression, never across a traversal.
     fn is_local(&self) -> bool {
         match self {
-            Self::Type(_) | Self::Attribute(_) | Self::Local(_) => true,
+            Self::Type(_) | Self::Attribute(_) => true,
+            Self::Local(steps) => steps.iter().all(Self::is_local),
             Self::Union(args) => args.iter().all(|arg| arg.is_local),
             Self::Test(args) => args.iter().all(|arg| arg.selector.is_local),
             Self::Not(arg) | Self::In(arg) => arg.selector.is_local,
@@ -627,12 +652,7 @@ impl Step<'_> {
             Self::Type(name) => Some(is_kind(node.kind, name)),
             Self::Attribute(attr) => attr.matches_shape(node, error),
             Self::Local(steps) => {
-                let check = |scope: attribute::Scope<'_>| {
-                    local_result(
-                        steps.iter().map(|step| step.local_match(node, scope)),
-                        false,
-                    )
-                };
+                let check = |scope: attribute::Scope<'_>| local_sequence(steps, node, scope);
                 if node.traits.is_none() || self.uses_variables() {
                     error.optional_error_result(check)
                 } else {
@@ -673,6 +693,17 @@ impl Step<'_> {
     }
 }
 
+fn local_sequence(
+    steps: &[Step<'_>],
+    node: &Vertex<'_>,
+    scope: attribute::Scope<'_>,
+) -> Option<bool> {
+    local_result(
+        steps.iter().map(|step| step.local_match(node, scope)),
+        false,
+    )
+}
+
 impl Selector<'_> {
     fn any_step(&self, test: fn(&Step<'_>) -> bool) -> bool {
         self.steps.iter().any(|step| {
@@ -701,10 +732,7 @@ impl Selector<'_> {
     }
 
     fn local_match(&self, node: &Vertex<'_>, error: attribute::Scope<'_>) -> Option<bool> {
-        local_result(
-            self.steps.iter().map(|step| step.local_match(node, error)),
-            false,
-        )
+        local_sequence(&self.steps, node, error)
     }
 }
 
@@ -806,7 +834,12 @@ impl Selector<'_> {
             match step {
                 Step::Root(..) => return !preserve_input,
                 Step::Type(_) | Step::Attribute(_) | Step::Local(_) => {
-                    let Some(passed) = graph.error_filter((i, None), step, evidence) else {
+                    if step.has_guarded_filter() {
+                        return false;
+                    }
+                    let Some(passed) =
+                        graph.error_filter((i, ErrorValue::Unassigned), step, evidence)
+                    else {
                         return false;
                     };
                     gates.push(passed);
@@ -862,7 +895,7 @@ impl Selector<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ErrorEvidence {
     Ordinary,
     // Probe optional traits on reached suppliers, retaining ordinary
@@ -872,7 +905,7 @@ enum ErrorEvidence {
     Possible,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Evidence {
     errors: ErrorEvidence,
     // Negation flips the edge bound without changing how errors are resolved.
@@ -940,7 +973,29 @@ impl Evidence {
     }
 }
 
-type ErrorState = (usize, Option<&'static str>);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ErrorValue {
+    Unassigned,
+    Client,
+    Server,
+    Absent,
+}
+
+impl ErrorValue {
+    const PRESENT: [Self; 2] = [Self::Client, Self::Server];
+    const OPTIONAL: [Self; 3] = [Self::Absent, Self::Client, Self::Server];
+    const FRONTIER: [Self; 4] = [Self::Unassigned, Self::Client, Self::Server, Self::Absent];
+
+    fn class(self) -> Option<&'static str> {
+        match self {
+            Self::Client => Some(crate::operation::ERROR_CLASSES[0]),
+            Self::Server => Some(crate::operation::ERROR_CLASSES[1]),
+            Self::Unassigned | Self::Absent => None,
+        }
+    }
+}
+
+type ErrorState = (usize, ErrorValue);
 type States = BTreeSet<ErrorState>;
 type Results = BTreeMap<ErrorState, Output>;
 
@@ -950,12 +1005,7 @@ const FRONTIER_STRIDE: usize = 1 << (usize::BITS - 2);
 
 fn frontier_index((i, value): ErrorState) -> usize {
     debug_assert!(i < FRONTIER_STRIDE);
-    i + FRONTIER_STRIDE
-        * match value {
-            Some("client") => 1,
-            Some(_) => 2,
-            None => 0,
-        }
+    i + FRONTIER_STRIDE * value as usize
 }
 
 // Build the reachable states forward, then feed final outputs back through
@@ -1268,7 +1318,7 @@ impl Layer {
                             return (state, output.clone());
                         }
                         let branch = |value| {
-                            let choice = (state.0, Some(value));
+                            let choice = (state.0, value);
                             let mut output = outputs[&choice].clone();
                             // A local filter may split a fresh recursive exit.
                             // Release only this split so the suffix can test
@@ -1281,8 +1331,8 @@ impl Layer {
                             }
                             output
                         };
-                        let client = branch("client");
-                        let server = branch("server");
+                        let client = branch(ErrorValue::Client);
+                        let server = branch(ErrorValue::Server);
                         let output = Output::choose(
                             layout.origin(state.0),
                             [client, server],
@@ -1350,11 +1400,14 @@ impl<'a> Predicate<'a> {
         *self
             .ordinary
             .borrow_mut()
-            .entry((Projection::input((i, None), goal), evidence.index()))
+            .entry((
+                Projection::input((i, ErrorValue::Unassigned), goal),
+                evidence.index(),
+            ))
             .or_insert_with(|| {
                 if evidence.probes_mixins() {
                     return matches!(
-                        self.witness(graph, (i, None), goal, evidence),
+                        self.witness(graph, (i, ErrorValue::Unassigned), goal, evidence),
                         Witness::Pass
                     );
                 }
@@ -1363,7 +1416,10 @@ impl<'a> Predicate<'a> {
                         errors: ErrorEvidence::Definite,
                         ..evidence
                     };
-                    return matches!(self.witness(graph, (i, None), goal, mode), Witness::Pass);
+                    return matches!(
+                        self.witness(graph, (i, ErrorValue::Unassigned), goal, mode),
+                        Witness::Pass
+                    );
                 }
                 goal.satisfied(&graph.evaluate(
                     &self.selector,
@@ -1402,21 +1458,9 @@ impl<'a> Predicate<'a> {
                 {
                     return graph.error_filter(state, step, evidence);
                 }
-                let definite = Evidence {
-                    errors: ErrorEvidence::Definite,
-                    ..evidence
-                };
-                let possible = Evidence {
-                    errors: ErrorEvidence::Possible,
-                    ..evidence
-                };
-                if matches!(self.witness(graph, state, goal, definite), Witness::Pass) {
-                    Some(true)
-                } else if !matches!(self.witness(graph, state, goal, possible), Witness::Fail) {
-                    None
-                } else {
-                    Some(false)
-                }
+                Witness::check(|errors| {
+                    self.witness(graph, state, goal, Evidence { errors, ..evidence })
+                })
             })
     }
 
@@ -1472,7 +1516,8 @@ impl<'a> Predicate<'a> {
         evidence: Evidence,
     ) -> Witness {
         let mut gates = Vec::new();
-        let key = if matches!(goal, Goal::Exists)
+        let key = if state.1 == ErrorValue::Unassigned
+            && matches!(goal, Goal::Exists)
             && (state.0 < graph.root_count
                 || matches!(self.selector.steps.first(), Some(Step::Root(..))))
             && self
@@ -1524,6 +1569,10 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 }
 
 impl Graph<'_> {
+    fn has_partial_vertices(&self) -> bool {
+        self.nodes.len() > self.root_count || !self.open_trait_sources.is_empty()
+    }
+
     fn select(
         &self,
         selector: &Selector<'_>,
@@ -1534,8 +1583,12 @@ impl Graph<'_> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
         if !stream.is_empty() {
             // Complementary emissions can converge in the read-only suffix.
+            let can_read_uncertain = (self.has_missing_errors
+                && selector.attribute_reads != AttributeReads::None)
+                || (self.has_partial_vertices()
+                    && selector.attribute_reads == AttributeReads::Error);
             if evidence == Evidence::ORDINARY
-                && self.has_missing_errors
+                && can_read_uncertain
                 && stream.iter().any(Step::is_conditional_producer)
             {
                 return variables::guaranteed_outputs(self, &selector.steps, &current, goal);
@@ -1896,7 +1949,10 @@ impl Graph<'_> {
         selector: Option<&Selector<'_>>,
         evidence: Evidence,
     ) -> Output {
-        let states = starts.iter().map(|&i| (i, None)).collect();
+        let states = starts
+            .iter()
+            .map(|&i| (i, ErrorValue::Unassigned))
+            .collect();
         self.resolve_errors(
             states,
             steps,
@@ -1976,7 +2032,7 @@ impl Graph<'_> {
     }
 
     fn is_fresh_error(&self, (i, value): ErrorState) -> bool {
-        value.is_none() && self.vertex(i).requires_error()
+        value == ErrorValue::Unassigned && self.vertex(i).requires_error()
     }
 
     fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {
@@ -1984,7 +2040,7 @@ impl Graph<'_> {
             let inputs = std::mem::take(states);
             for &state in &inputs {
                 if self.is_fresh_error(state) {
-                    states.extend([(state.0, Some("client")), (state.0, Some("server"))]);
+                    states.extend(ErrorValue::PRESENT.map(|value| (state.0, value)));
                 } else {
                     let _ = states.insert(state);
                 }
@@ -2074,14 +2130,14 @@ impl Graph<'_> {
                 } else if arg.stream_len == 0 {
                     // Ordinary root seeds can negate an uncertain match.
                     // Share the entire continuation under this evidence instead.
-                    states.extend(self.roots().map(|i| (i, None)));
+                    states.extend(self.roots().map(|i| (i, ErrorValue::Unassigned)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
                     layers.extend(
                         self.error_layers(states, &arg.steps, evidence, fixed, goal, plans),
                     );
                 } else {
                     let seeds = self.root_seeds(arg, cache, evidence);
-                    states.extend(seeds.iter().map(|&i| (i, None)));
+                    states.extend(seeds.iter().map(|&i| (i, ErrorValue::Unassigned)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
                 }
                 continue;
@@ -2123,13 +2179,7 @@ impl Graph<'_> {
         evidence: Evidence,
         fixed: &RootAnswers,
     ) -> Layer {
-        let guarded = match step {
-            Step::TopDown(_) => true,
-            _ => step
-                .graph_predicate()
-                .is_some_and(|arg| arg.selector.needs_error_choices(false)),
-        };
-        if guarded {
+        if step.has_guarded_filter() {
             let filters = inputs
                 .into_iter()
                 .map(|state| {
@@ -2144,7 +2194,7 @@ impl Graph<'_> {
         let mut roots = BTreeMap::new();
         for state in inputs {
             let path: Vec<_> = if step.is_single_filter() {
-                let matched = if evidence.is_ordinary() && state.1.is_none() {
+                let matched = if evidence.is_ordinary() && state.1 == ErrorValue::Unassigned {
                     self.matches_filter(step, state.0, evidence)
                 } else {
                     self.error_filter(state, step, evidence)
@@ -2198,7 +2248,7 @@ impl Graph<'_> {
             .is_some_and(|arg| arg.selector.has_branching_error_values());
         let mode = if evidence.is_ordinary()
             && !evidence.probes_mixins()
-            && (state.1.is_some() || branching && !matches!(step, Step::Not(_)))
+            && (state.1 != ErrorValue::Unassigned || branching && !matches!(step, Step::Not(_)))
         {
             Evidence {
                 errors: ErrorEvidence::Definite,
@@ -2222,9 +2272,14 @@ impl Graph<'_> {
                 };
                 return self.guarded_top_down(args, state.0, evidence);
             }
-            Step::Test(args) => args[0].witness(self, state, Goal::Exists, mode),
+            Step::Test(args) => Witness::union(
+                args.iter()
+                    .map(|arg| arg.witness(self, state, Goal::Exists, mode)),
+                mode.errors,
+            ),
             Step::In(arg) => arg.witness(self, state, self.predicate_goal(state.0, true), mode),
             Step::Not(arg) => self.predicate_witness(arg, state, mode, true),
+            Step::Local(steps) => self.local_witness(steps, state, mode),
             _ => Witness::Fail,
         };
         if matches!(witness, Witness::Fail) {
@@ -2237,7 +2292,7 @@ impl Graph<'_> {
     fn frontier_state(index: usize) -> ErrorState {
         (
             index % FRONTIER_STRIDE,
-            [None, Some("client"), Some("server")][index / FRONTIER_STRIDE],
+            ErrorValue::FRONTIER[index / FRONTIER_STRIDE],
         )
     }
 
@@ -2276,16 +2331,58 @@ impl Graph<'_> {
         )
     }
 
+    fn local_witness(&self, steps: &[Step<'_>], state: ErrorState, mode: Evidence) -> Witness {
+        let evaluate = |value| {
+            self.resolve_errors(
+                States::from([(state.0, value)]),
+                steps,
+                Goal::Exists,
+                mode,
+                None,
+            )
+            .witness(Goal::Exists, mode.errors)
+        };
+        if !self.has_unassigned_optional_error(state) {
+            return evaluate(state.1);
+        }
+        let branches = ErrorValue::OPTIONAL.into_iter().map(evaluate);
+        if mode.allows_unknown_errors() {
+            Witness::union(branches, mode.errors)
+        } else {
+            branches.fold(Witness::Pass, |shared, branch| {
+                shared.and(&branch, mode.errors)
+            })
+        }
+    }
+
+    fn has_unassigned_optional_error(&self, (i, value): ErrorState) -> bool {
+        let node = self.vertex(i);
+        value == ErrorValue::Unassigned && node.traits.is_none() && node.required_trait.is_none()
+    }
+
     fn error_filter(&self, state: ErrorState, step: &Step<'_>, evidence: Evidence) -> Option<bool> {
         let node = self.vertex(state.0);
         match step {
+            Step::Local(steps) if step.has_guarded_filter() => Witness::check(|errors| {
+                self.local_witness(steps, state, Evidence { errors, ..evidence })
+            }),
             Step::Type(name) => Some(is_kind(node.kind, name)),
-            Step::Attribute(_) | Step::Local(_) => match state.1 {
-                Some(value) => {
-                    attribute::with_error(self, value, |scope| step.local_match(node, scope))
-                }
-                None => attribute::alternatives(self, None, |scope| step.local_match(node, scope)),
-            },
+            Step::Attribute(_) | Step::Local(_) => {
+                attribute::with_assumption(self, node, state.1, |scope| {
+                    step.local_match(node, scope)
+                })
+            }
+            Step::Union(arms) => local_result(
+                arms.iter().map(|arm| {
+                    local_result(
+                        arm.steps
+                            .iter()
+                            .map(|step| self.error_filter(state, step, evidence)),
+                        false,
+                    )
+                }),
+                true,
+            ),
             Step::Test(args) => local_result(
                 args.iter()
                     .map(|arg| arg.check(self, state, Goal::Exists, evidence)),
@@ -2307,9 +2404,9 @@ impl Graph<'_> {
     fn matches_filter(&self, step: &Step<'_>, i: usize, evidence: Evidence) -> bool {
         let node = self.vertex(i);
         if node.requires_error() {
-            let mut choices = crate::operation::ERROR_CLASSES
+            let mut choices = ErrorValue::PRESENT
                 .into_iter()
-                .map(|value| self.error_filter((i, Some(value)), step, evidence));
+                .map(|value| self.error_filter((i, value), step, evidence));
             return if evidence.allows_unknown_errors() {
                 choices.any(|choice| choice != Some(false))
             } else {
@@ -2321,17 +2418,17 @@ impl Graph<'_> {
         {
             // Negation needs definite evidence about the placeholder.
             return self
-                .error_filter((i, None), step, evidence)
+                .error_filter((i, ErrorValue::Unassigned), step, evidence)
                 .unwrap_or(evidence.allows_unknown_errors());
         }
         match step {
             Step::Type(name) => is_kind(node.kind, name),
             Step::Attribute(_) | Step::Local(_) if node.eligible_traits.is_some() => self
-                .error_filter((i, None), step, evidence)
+                .error_filter((i, ErrorValue::Unassigned), step, evidence)
                 .unwrap_or(evidence.allows_inherited_traits()),
             Step::Attribute(attr) => attr.matches(self, node, None),
             Step::Local(_) => self
-                .error_filter((i, None), step, evidence)
+                .error_filter((i, ErrorValue::Unassigned), step, evidence)
                 .unwrap_or(evidence.allows_unknown_errors()),
             Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false, evidence)),
             Step::Not(arg) => arg.excludes(self, i, evidence),
@@ -2492,7 +2589,7 @@ impl Graph<'_> {
             let starts = self.roots();
             if arg.stream_len == 0 {
                 self.resolve_errors(
-                    starts.map(|i| (i, None)).collect(),
+                    starts.map(|i| (i, ErrorValue::Unassigned)).collect(),
                     &arg.steps,
                     Goal::Set,
                     evidence,
@@ -2598,7 +2695,7 @@ impl Graph<'_> {
                     entry.into_mut()
                 }
             };
-            let state = (i, None);
+            let state = (i, ErrorValue::Unassigned);
             let mut matched = inherited.clone();
             if matched != Witness::Pass {
                 matched = matched.or(
@@ -2998,7 +3095,10 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
-    use super::{Evidence, Goal, Graph, Model, Predicate, References, Witness, constraint, parser};
+    use super::{
+        ErrorValue, Evidence, Goal, Graph, Model, Predicate, References, Witness, constraint,
+        parser,
+    };
     use crate::{ResolvedOperation, ResolvedShape};
     use std::collections::BTreeMap;
 
@@ -3055,7 +3155,7 @@ mod tests {
             .unwrap();
         let _ = graph.uncertain_edges.insert((owner, "error", error));
         let upper = graph.negated_evidence(lower);
-        let state = (owner, None);
+        let state = (owner, ErrorValue::Unassigned);
         let predicate = Predicate::new(
             parser::parse(":root(operation -[error]-> [trait|error=client])").unwrap(),
         );
