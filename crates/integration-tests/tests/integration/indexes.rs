@@ -568,14 +568,7 @@ fn conflicting_index_is_unknown_for_continuity(apply_first: bool, value: &str) {
 #[test_case(true, "@mixin @indexed service Api {}\nservice Child with [Api] { operations: [Read] }"; "mixin apply first")]
 fn conflicting_policy_defers_activation(apply_first: bool, service: &str) {
     let body = format!("{service}\noperation Read {{ input: R }}\nstructure R {{ y: String }}");
-    let rest = conflicting_protocol_applications(
-        apply_first,
-        &body,
-        "Api",
-        "indexed",
-        "7",
-        DiagnosticKind::InvalidIndexedValue,
-    );
+    let rest = conflicting_protocol_applications(apply_first, &body, "Api", "indexed", "7");
     assert!(rest.is_empty(), "{rest:?}");
 }
 
@@ -583,14 +576,7 @@ fn conflicting_policy_defers_activation(apply_first: bool, service: &str) {
 #[test_case(true; "list apply first")]
 fn conflicting_index_preserves_selector(apply_first: bool) {
     let body = "list L { @idx(1) member: String }";
-    let rest = conflicting_protocol_applications(
-        apply_first,
-        body,
-        "L$member",
-        "idx",
-        "\"bad\"",
-        DiagnosticKind::IndexRange,
-    );
+    let rest = conflicting_protocol_applications(apply_first, body, "L$member", "idx", "\"bad\"");
     let [selector] = rest.as_slice() else {
         panic!("{rest:?}")
     };
@@ -606,21 +592,175 @@ fn conflicting_index_preserves_selector(apply_first: bool) {
     );
 }
 
-fn conflicting_protocol_applications(
+#[test_case(false, true; "member declaration first")]
+#[test_case(true, true; "member apply first")]
+#[test_case(false, false; "root declaration first")]
+#[test_case(true, false; "root apply first")]
+fn disputed_mixin_selector_stays_on_declaration(apply_first: bool, member: bool) {
+    let (body, target, name, bad, selector) = if member {
+        (
+            "@mixin structure M { @indexed x: String }",
+            "M$x",
+            "indexed",
+            "7",
+            DiagnosticKind::IndexedTarget("example#M$x".into()),
+        )
+    } else {
+        (
+            "@mixin @idx(1) structure M {}",
+            "M",
+            "idx",
+            "\"bad\"",
+            DiagnosticKind::IndexTarget("example#M".into()),
+        )
+    };
+    let rest = conflicting_protocol_applications(
+        apply_first,
+        &format!("{body}\nstructure R with [M] {{}}"),
+        target,
+        name,
+        bad,
+    );
+    let [error] = rest.as_slice() else {
+        panic!("{rest:?}")
+    };
+    assert_eq!(error.kind, selector);
+    assert_eq!(error.primary.source, "declaration");
+}
+
+#[test_case("eventHeader", false, false; "header declaration first")]
+#[test_case("eventHeader", false, true; "header apply first")]
+#[test_case("eventHeader", true, false; "inherited header declaration first")]
+#[test_case("eventHeader", true, true; "inherited header apply first")]
+#[test_case("eventPayload", false, false; "payload declaration first")]
+#[test_case("eventPayload", false, true; "payload apply first")]
+#[test_case("eventPayload", true, false; "inherited payload declaration first")]
+#[test_case("eventPayload", true, true; "inherited payload apply first")]
+#[test_case("streaming", false, false; "stream declaration first")]
+#[test_case("streaming", false, true; "stream apply first")]
+#[test_case("streaming", true, false; "inherited stream declaration first")]
+#[test_case("streaming", true, true; "inherited stream apply first")]
+fn disputed_exemption_defers_only_affected_member(name: &str, inherited: bool, apply_first: bool) {
+    let (target, shapes) = match (name, inherited) {
+        ("streaming", false) => ("Data", "@streaming blob Data\nstructure R { x: Data,".into()),
+        ("streaming", true) => ("M", "@mixin @streaming blob M\n@mixin blob Mid with [M]\nblob Data with [Mid]\nstructure R { x: Data,".into()),
+        (_, false) => ("R$x", format!("structure R {{ @{name} x: String,")),
+        (_, true) => ("M$x", format!("@mixin structure M {{ @{name} x: String }}\n@mixin structure Mid with [M] {{}}\nstructure R with [Mid] {{")),
+    };
+    let declaration = format!(
+        "namespace example\nuse smithy.protocols#idx\n{shapes} @idx(1) y: String, z: String }}"
+    );
+    let apply = format!("namespace example\napply {target} @{name}(7)");
+    let mut errors = protocol_diagnostics(apply_first, &declaration, &apply);
+    if apply_first {
+        let malformed = errors.pop().unwrap();
+        assert_eq!(malformed.kind, malformed_exemption(target, name));
+        assert_eq!(malformed.primary.source, "apply");
+        assert_eq!(&apply[malformed.primary.span], format!("@{name}(7)"));
+    }
+    let [conflict, missing] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: format!("example#{target}"),
+            trait_id: format!("smithy.api#{name}"),
+        }
+    );
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::MissingIndex("example#R$z".into())
+    );
+}
+
+#[test_case("Good, Mid", "", false, false; "failed later policy declaration first")]
+#[test_case("Good, Mid", "", true, false; "failed later policy apply first")]
+#[test_case("Mid, Good", "", false, true; "valid later policy declaration first")]
+#[test_case("Mid, Good", "", true, true; "valid later policy apply first")]
+#[test_case("Mid", "@indexed", false, true; "local override declaration first")]
+#[test_case("Mid", "@indexed", true, true; "local override apply first")]
+fn disputed_policy_obeys_mixin_precedence(
+    parents: &str,
+    local: &str,
     apply_first: bool,
-    body: &str,
-    target: &str,
-    name: &str,
-    value: &str,
-    invalid: fn(String) -> DiagnosticKind,
+    activated: bool,
+) {
+    let declaration = format!(
+        "namespace example\nuse smithy.protocols#indexed\n\
+         @mixin @indexed service Good {{}}\n@mixin service M with [Good] {{}}\n\
+         @mixin service Mid with [M] {{}}\n\
+         {local} service Api with [{parents}] {{ operations: [Read] }}\n\
+         operation Read {{ input: R }}\nstructure R {{ x: String }}"
+    );
+    let errors = protocol_diagnostics(
+        apply_first,
+        &declaration,
+        "namespace example\napply M @smithy.protocols#indexed(Missing)",
+    );
+    assert_failed_override(errors, activated);
+}
+
+#[test_case(false, "", false; "unresolved declaration first")]
+#[test_case(true, "", false; "unresolved apply first")]
+#[test_case(false, "apply R$x @eventHeader(7)", true; "local override declaration first")]
+#[test_case(true, "apply R$x @eventHeader(7)", true; "local override apply first")]
+fn disputed_member_failure_propagates_until_overridden(
+    apply_first: bool,
+    local: &str,
+    missing: bool,
+) {
+    let declaration = format!(
+        "namespace example\nuse smithy.protocols#idx\n\
+         @mixin structure M {{ x: String }}\n@mixin structure Mid with [M] {{}}\n\
+         structure R with [Mid] {{ @idx(1) y: String }}\n{local}"
+    );
+    let mut errors = protocol_diagnostics(
+        apply_first,
+        &declaration,
+        "namespace example\napply M$x @eventHeader(Missing)",
+    );
+    if missing {
+        let malformed = errors.pop().unwrap();
+        assert_eq!(malformed.kind, malformed_exemption("R$x", "eventHeader"));
+        assert_eq!(malformed.primary.source, "declaration");
+        assert_eq!(&declaration[malformed.primary.span], "@eventHeader(7)");
+    }
+    assert_failed_override(errors, missing);
+}
+
+fn malformed_exemption(target: &str, name: &str) -> DiagnosticKind {
+    DiagnosticKind::InvalidTraitValue {
+        target: format!("example#{target}"),
+        trait_id: format!("smithy.api#{name}"),
+        reason: format!("$: expected structure value for smithy.api#{name}"),
+    }
+}
+
+fn assert_failed_override(errors: Vec<rusty_smithy_interpreter::Diagnostic>, missing: bool) {
+    let mut expected = vec![DiagnosticKind::UnknownTraitValueTarget(
+        "example#Missing".into(),
+    )];
+    if missing {
+        expected.push(DiagnosticKind::MissingIndex("example#R$x".into()));
+    }
+    assert_eq!(
+        errors
+            .into_iter()
+            .map(|error| error.kind)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+fn protocol_diagnostics(
+    apply_first: bool,
+    declaration: &str,
+    apply: &str,
 ) -> Vec<rusty_smithy_interpreter::Diagnostic> {
-    let trait_id = format!("smithy.protocols#{name}");
-    let header = format!("namespace example\nuse {trait_id}\n");
     let protocol = parse_document(PROTOCOL).unwrap();
-    let declaration = parse_document(&format!("{header}{body}")).unwrap();
-    let annotation = format!("@{name}({value})");
-    let source = format!("{header}apply {target} {annotation}");
-    let apply = parse_document(&source).unwrap();
+    let declaration = parse_document(declaration).unwrap();
+    let apply = parse_document(apply).unwrap();
     let mut files = [
         ("protocol", &protocol),
         ("declaration", &declaration),
@@ -629,9 +769,27 @@ fn conflicting_protocol_applications(
     if apply_first {
         files.swap(1, 2);
     }
-    let report = assemble_with_diagnostics(&files);
-    let [conflict, malformed, ..] = report.diagnostics.as_slice() else {
-        panic!("{:?}", report.diagnostics);
+    assemble_with_diagnostics(&files).diagnostics
+}
+
+fn conflicting_protocol_applications(
+    apply_first: bool,
+    body: &str,
+    target: &str,
+    name: &str,
+    value: &str,
+) -> Vec<rusty_smithy_interpreter::Diagnostic> {
+    let invalid: fn(String) -> DiagnosticKind = match name {
+        "indexed" => DiagnosticKind::InvalidIndexedValue,
+        _ => DiagnosticKind::IndexRange,
+    };
+    let trait_id = format!("smithy.protocols#{name}");
+    let header = format!("namespace example\nuse {trait_id}\n");
+    let annotation = format!("@{name}({value})");
+    let source = format!("{header}apply {target} {annotation}");
+    let errors = protocol_diagnostics(apply_first, &format!("{header}{body}"), &source);
+    let [conflict, malformed, ..] = errors.as_slice() else {
+        panic!("{errors:?}");
     };
     assert_eq!(
         conflict.kind,
@@ -643,7 +801,7 @@ fn conflicting_protocol_applications(
     assert_eq!(malformed.kind, invalid(format!("example#{target}")));
     assert_eq!(malformed.primary.source, "apply");
     assert_eq!(&source[malformed.primary.span.clone()], annotation);
-    report.diagnostics.into_iter().skip(2).collect()
+    errors.into_iter().skip(2).collect()
 }
 
 #[test_case([0, 1, 2]; "consumer one two")]
@@ -889,11 +1047,7 @@ fn numeric_annotations_do_not_exempt_indexes(trait_name: &str, member: &str, tra
     assert_eq!(missing.kind, expected);
     assert_eq!(
         malformed.kind,
-        DiagnosticKind::InvalidTraitValue {
-            target: format!("example#{trait_target}"),
-            trait_id: format!("smithy.api#{trait_name}"),
-            reason: format!("$: expected structure value for smithy.api#{trait_name}"),
-        }
+        malformed_exemption(trait_target, trait_name)
     );
     assert_eq!(
         &invalid[malformed.primary.span.clone()],
