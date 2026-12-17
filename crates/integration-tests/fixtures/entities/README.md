@@ -38,6 +38,7 @@ on separate lines before each body:
 | Excluded alias naming an unknown property alongside real `title: String` on ordinary output | Accepted | Reject the undeclared alias separately from usage |
 | Output `{@nestedProperties data: Data, @property(name: "ghost") label: String}` with `Data {title: String}` and only `title` declared | Accepted | Reject `ghost` under [resource property binding validation](https://smithy.io/2.0/spec/service-types.html#resource-property-binding-validation). Only `Data` supplies property values. |
 | `@required @resourceIdentifier("missing") alias: String` and `title: Integer` for `title: String` | `ResourceOperationInputOutput` for `title` | Reject both the undeclared identifier and wrong target |
+| Collection input also used as the marked output list element, with `title: String` and an undeclared `ghost` binding | One `ResourceOperationInputOutput` for a property alias; accepts a required identifier alias | Reject either undeclared binding once per operation and resource |
 | Two integer members mapped to `title: String` | Two target errors and one property conflict | Same |
 | `read: O operations: [O]` with required resource identifier and `@readonly operation O {}` | One `ResourceIdentifierBinding` | One invalid relationship at `read` |
 | `@trait service S {}` or `@trait resource R {}` | `TraitTarget` | Invalid trait definition at `@trait` |

@@ -13,6 +13,59 @@ use test_case::test_case;
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.schema\n";
 const SCHEMA: &str = include_str!("../fixtures/traits/schema.smithy");
 
+#[test_case(r#"@enum([{value:"x"}]) @default("y") string T
+apply T @enum([{value:"y",documentation:Missing}])"#; "default enum missing last")]
+#[test_case(r#"@enum([{value:"y",documentation:Missing}]) @default("y") string T
+apply T @enum([{value:"x"}])"#; "default enum missing first")]
+#[test_case(r#"@trait @enum([{value:"x"}]) string t
+apply t @enum([{value:"y",documentation:Missing}])
+@t("y") string S"#; "enum missing last")]
+#[test_case(r#"@trait @enum([{value:"y",documentation:Missing}]) string t
+apply t @enum([{value:"x"}])
+@t("y") string S"#; "enum missing first")]
+#[test_case(r#"@trait @length(min:2) list t { member: String }
+@t(["x"]) string S
+apply S @t([Missing])"#; "length missing last")]
+#[test_case(r#"@trait @length(min:2) list t { member: String }
+@t([Missing]) string S
+apply S @t(["x"])"#; "length missing first")]
+fn incomplete_array_reports_only_resolution(body: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    assert_eq!(report.diagnostics.len(), 1, "{report:?}");
+    assert!(
+        matches!(&report.diagnostics[0].kind, DiagnosticKind::UnknownTraitValueTarget(id) if id == "example.schema#Missing")
+    );
+    assert_eq!(
+        &source[report.diagnostics[0].primary.span.clone()],
+        "Missing"
+    );
+    let fixed = parse_document(&source.replace("Missing", "String")).unwrap();
+    drop(assemble(&[("schema", &fixed)]).unwrap());
+}
+
+#[test_case("[Missing]", r#"["x",1]"#; "missing first")]
+#[test_case(r#"["x",1]"#, "[Missing]"; "missing last")]
+fn incomplete_array_preserves_max_and_type(first: &str, second: &str) {
+    let source = format!(
+        "{HEADER}@trait @length(max:1) list t {{ member: String }}\n@t({first}) string S\napply S @t({second})"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    let reasons: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| match &d.kind {
+            DiagnosticKind::InvalidTraitValue { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(report.diagnostics.len(), 3, "{report:?}");
+    assert!(reasons[0].contains("length max 1"), "{report:?}");
+    assert!(reasons[1].contains("expected string"), "{report:?}");
+}
+
 #[test_case("documentation", "tags"; "early local trait")]
 #[test_case("tags", "documentation"; "deferred trait")]
 fn preserves_both_mixin_application_origins(local: &str, other: &str) {
