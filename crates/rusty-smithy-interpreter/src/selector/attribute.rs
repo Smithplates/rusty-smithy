@@ -34,15 +34,39 @@ enum Part<'a> {
     UnknownNamespace,
     UnknownLength(usize),
     Traits(&'a Traits),
-    PartialTraits(Option<(&'a str, &'a str)>),
+    PartialTraits(Option<Required<'a>>),
+    EnumList,
     OptionalTraits,
     UnknownNode,
     Node(&'a Value),
     Length(usize),
 }
 
+#[derive(Clone, Copy)]
+enum Required<'a> {
+    Error(&'a str),
+    Enum,
+}
+
+impl Required<'_> {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Error(_) => crate::operation::ERROR,
+            Self::Enum => SYNTHETIC_ENUM,
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.id() == name
+            || match self {
+                Self::Error(_) => name == "error",
+                Self::Enum => matches!(name, "enum" | "smithy.api#enum"),
+            }
+    }
+}
+
 fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
-    if matches!(name, "enum" | "smithy.api#enum")
+    if Required::Enum.matches(name)
         && let Some(value) = map.get(SYNTHETIC_ENUM)
     {
         return Some(value);
@@ -135,7 +159,10 @@ impl Part<'_> {
             // An absolute ID contains at least a namespace, '#', and a name.
             (Self::PartialId(None), Length) => out.push(Self::UnknownLength(3)),
             (
-                Self::PartialTraits(Some(_)) | Self::UnknownIdentifier | Self::UnknownNamespace,
+                Self::EnumList
+                | Self::PartialTraits(Some(_))
+                | Self::UnknownIdentifier
+                | Self::UnknownNamespace,
                 Length,
             ) => {
                 out.push(Self::UnknownLength(1));
@@ -175,12 +202,14 @@ impl Part<'_> {
             (Self::OptionalTraits | Self::UnknownNode, Values | Name(_)) => {
                 out.push(Self::UnknownNode);
             }
-            (Self::PartialTraits(Some((id, _))), Keys) => out.push(Self::Id(id)),
-            (Self::PartialTraits(Some((id, value))), key)
-                if matches!(key, Values)
-                    || matches!(key, Name(name) if id == *name || id.strip_prefix("smithy.api#") == Some(*name)) =>
+            (Self::PartialTraits(Some(required)), Keys) => out.push(Self::Id(required.id())),
+            (Self::PartialTraits(Some(required)), key)
+                if matches!(key, Values) || matches!(key, Name(name) if required.matches(name)) =>
             {
-                out.push(Self::Text(value));
+                out.push(match required {
+                    Required::Error(value) => Self::Text(value),
+                    Required::Enum => Self::EnumList,
+                });
             }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -410,10 +439,15 @@ impl Attribute<'_> {
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
             [Name("trait"), rest @ ..] => {
-                let traits = vertex.traits.as_deref().map_or(
-                    Part::PartialTraits(error.map(|value| (crate::operation::ERROR, value))),
-                    Part::Traits,
-                );
+                let traits = match vertex.traits.as_deref() {
+                    Some(map) => Part::Traits(map),
+                    // A concrete kind probe must not settle an independent
+                    // optional error lookup on the missing target.
+                    None if vertex.kind == "enum" && !self.selects_error() => {
+                        Part::PartialTraits(Some(Required::Enum))
+                    }
+                    None => Part::PartialTraits(error.map(Required::Error)),
+                };
                 (Some(traits), rest)
             }
             [Name("service"), Name("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
@@ -492,7 +526,7 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) => false,
+                Part::Node(Value::Null) | Part::EnumList => false,
                 part if part.has_unknown_text() => self.bound_match(*part) == Some(true),
                 Part::Length(n) => self.compare(&n.to_string()),
                 _ => self.compare(""),
