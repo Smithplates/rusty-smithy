@@ -450,18 +450,20 @@ fn rejects_malformed_index_before_merge(spelling: &str, apply_first: bool, annot
 #[test_case("structure Record { 2147483648. name: String, @idx(2) other: String }", Some("2147483648"); "overflowing shorthand")]
 fn failed_index_suppresses_only_dependent_continuity_errors(body: &str, digits: Option<&str>) {
     let source = format!(
-        "namespace example\nuse smithy.protocols#idx\n\
+        "$version: \"2.1\"\nnamespace example\nuse smithy.protocols#idx\n\
          structure Independent {{ name: String, @idx(2) other: String }}\n{body}"
     );
-    let (doc, expected, token) = if let Some(digits) = digits {
-        (
-            indexed(&source, digits),
-            DiagnosticKind::InvalidMemberIndex,
-            digits,
-        )
+    let doc = if digits == Some("01") {
+        // The parser rejects leading zeros. Edit an equal-width index to
+        // exercise assembler recovery without shifting the sibling spans.
+        edited_index(&source.replace("01. name", "10. name"), "01")
+    } else {
+        parse_document(&source).unwrap()
+    };
+    let (expected, token) = if let Some(digits) = digits {
+        (DiagnosticKind::InvalidMemberIndex, digits)
     } else {
         (
-            parse_document(&source).unwrap(),
             DiagnosticKind::UnknownTraitValueTarget("example#Missing".into()),
             "Missing",
         )
@@ -1042,7 +1044,11 @@ fn rejects_invalid_index_spelling_in_source_and_edited_ast(digits: &str, token: 
     let error = parse_document(&source).unwrap_err();
     assert_eq!(&source[error.span], token);
 
-    let mut doc = parse_document(SHORT).unwrap();
+    assert_invalid_index(&source, &edited_index(SHORT, digits), digits);
+}
+
+fn edited_index(source: &str, digits: &str) -> Document {
+    let mut doc = parse_document(source).unwrap();
     let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
         panic!("expected shape");
     };
@@ -1052,7 +1058,7 @@ fn rejects_invalid_index_spelling_in_source_and_edited_ast(digits: &str, token: 
     let index = members[0].index.as_mut().unwrap();
     digits.clone_into(&mut index.value);
     index.span.end = index.span.start + digits.len();
-    assert_invalid_index(&source, &doc, digits);
+    doc
 }
 
 fn assert_invalid_index(source: &str, doc: &Document, digits: &str) {
