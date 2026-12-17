@@ -255,7 +255,13 @@ impl Model {
             (None, [target]) if list_output => (*target, true),
             _ => return Ok(()),
         };
-        let bindings = self.identifier_bindings(resource, target, implicit)?;
+        // A nested structure supplies properties, not another set of IO
+        // identifiers. Collection elements can represent individual resources.
+        let bindings = if collection {
+            self.identifier_bindings(resource, target, implicit)?
+        } else {
+            BTreeMap::new()
+        };
         self.bind_fields(resource, target, unused, implicit, bindings)
     }
 
@@ -290,6 +296,7 @@ impl Model {
                             matches!(
                                 key.as_str(),
                                 "smithy.api#notProperty"
+                                    | RESOURCE_IDENTIFIER
                                     | "smithy.api#idempotencyToken"
                                     | "smithy.api#nestedProperties"
                             ) || self
