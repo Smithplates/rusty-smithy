@@ -798,7 +798,7 @@ impl Model {
             match exclusions.get(parent) {
                 Some(MixinMarker::Invalid) => continue,
                 Some(MixinMarker::Unresolved) => {
-                    if base.keyword() == local.keyword() {
+                    if base.keyword() == local.keyword() && !is_private(parent, namespace(id)) {
                         inheritance.last_missing_parent = Some(inheritance.parents.len());
                     }
                     continue;
@@ -883,8 +883,15 @@ impl Model {
         inheritance: &Inheritance<'_>,
         sources: &mut ValidationSources,
     ) {
-        if sources.defaults.incomplete_mixins.contains(id) {
+        // Only eligible edges can pass on uncertainty about additional members.
+        if inheritance.last_missing_parent.is_some()
+            || inheritance
+                .parents
+                .iter()
+                .any(|&parent| sources.uncertain_member_suppliers.contains(parent))
+        {
             inheritance.record_provisional_member_constraints(self, id, sources);
+            let _ = sources.uncertain_member_suppliers.insert(id.into());
         }
         let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
         for parent in &inheritance.parents {
@@ -1040,7 +1047,7 @@ impl Inheritance<'_> {
                                 || values.is_some_and(|values| values.contains_key(id))
                         },
                     );
-                } else if sources.defaults.incomplete_mixins.contains(*parent) {
+                } else if sources.uncertain_member_suppliers.contains(*parent) {
                     constraints.missing(|_| true);
                 }
             }

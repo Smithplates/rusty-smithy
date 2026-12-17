@@ -309,7 +309,10 @@ type and range diagnostics.
 `../assembly/Diagnostics.java conflicts.smithy` against the same pin reports
 `ERROR TraitConflict` at 13:16, 16:23 and 19:28. Java anchors the target.
 Rust reports one finding per target in absolute ID order, with sorted
-directed pairs and the later application linked to the earlier one.
+directed pairs and the later application linked to the earlier one. For
+`conflicts: [a, b]` on `a` and `@a @b` on a target, both retain the self-pair
+and the distinct pair. Java anchors the target; Rust uses the first sorted
+pair with distinct sites and falls back to the self-pair when it stands alone.
 
 For `@trait(conflicts: [enumValue]) structure custom {}` and
 `enum E { @custom A }`, pinned Java reports `TraitConflict` at `A`.
@@ -323,6 +326,11 @@ Java reports model errors for either ordering of a missing mixin and a valid
 enum mixin. Rust retains the inferred conflict for `[Missing, Base]`, where
 `Base` settles the value, and suppresses it for `[Base, Missing]`. Both let
 a later mixin's inferred value override an earlier explicit value.
+If a later mixin lacks the member, Rust keeps the conflict when its ancestor
+was rejected for kind or privacy. An unresolved ancestor reached through
+eligible mixins can still block inference. Java reports model errors for
+the rejected-kind and unresolved-ancestor examples. Both retain the conflict
+when the inaccessible ancestor has an unresolved `@mixin(localTraits: ...)`.
 
 With `@custom @values(["valid"]) string S` and `apply S @values([Missing])`,
 Java reports the unresolved reference and a `TraitConflict` at `S`. Rust

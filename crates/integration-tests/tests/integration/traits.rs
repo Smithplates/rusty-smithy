@@ -182,6 +182,7 @@ fn rejected_mixin_preserves_enum_conflict(
 #[test_case("enum E with [Missing] { @custom A }", DiagnosticKind::UnknownTarget; "unresolved parent")]
 #[test_case("@mixin enum Base { A }\nenum E with [Base, Missing] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved later parent")]
 #[test_case("@mixin enum Base with [Missing] { A }\nenum E with [Base] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved ancestor")]
+#[test_case("@mixin enum Base { A }\n@mixin enum Other with [Missing] { B }\n@mixin enum Later with [Other] { C }\nenum E with [Base, Later] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved ancestor might supply absent member")]
 fn uncertain_enum_value_suppresses_inferred_conflict(
     body: &str,
     expected: fn(String) -> DiagnosticKind,
@@ -193,6 +194,44 @@ fn uncertain_enum_value_suppresses_inferred_conflict(
         panic!("{report:?}")
     };
     assert_eq!(error.kind, expected("example.traits#Missing".into()));
+}
+
+#[test_case("", "@mixin enum Other with [Bad] { B }", &[DiagnosticKind::MixinKind("example.traits#Bad".into())]; "wrong kind ancestor cannot supply member")]
+#[test_case("", "@mixin enum Middle with [Bad] { B }\n@mixin enum Other with [Middle] { C }", &[DiagnosticKind::MixinKind("example.traits#Bad".into())]; "wrong kind ancestor stays rejected transitively")]
+#[test_case("@private @mixin enum Hidden with [Missing] { C }", "@mixin enum Other with [shared#Hidden] { B }", &[
+    DiagnosticKind::UnknownTarget("shared#Missing".into()),
+    DiagnosticKind::PrivateMixin("shared#Hidden".into()),
+]; "private ancestor cannot pass on uncertainty")]
+#[test_case("@private @mixin(localTraits: [Missing]) enum Hidden { C }", "@mixin enum Other with [shared#Hidden] { B }", &[
+    DiagnosticKind::UnknownTraitValueTarget("shared#Missing".into()),
+]; "private ancestor with unresolved marker cannot supply member")]
+fn rejected_ancestors_preserve_enum_conflict(
+    shared: &str,
+    body: &str,
+    expected: &[DiagnosticKind],
+) {
+    let shared = parse_document(&format!("$version: \"2.0\"\nnamespace shared\n{shared}")).unwrap();
+    let source = format!(
+        "{HEADER}@trait(conflicts: [enumValue]) structure custom {{}}\n\
+         @mixin structure Bad {{}}\n@mixin enum Base {{ A }}\n\
+         {body}\nenum E with [Base, Other] {{}}\napply E$A @custom"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("shared", &shared), ("enum", &doc)]);
+    let [rejected @ .., conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(
+        rejected.iter().map(|finding| &finding.kind).eq(expected),
+        "{report:?}"
+    );
+    assert!(matches!(
+        &conflict.kind,
+        DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#E$A"
+    ));
+    assert_eq!(&source[conflict.primary.span.clone()], "@custom");
+    let start = source.find("A }").unwrap();
+    assert_eq!(conflict.related.as_ref().unwrap().span, start..start + 1);
 }
 
 #[test_case(r#""valid""#, false; "retained list with partial application")]
@@ -957,8 +996,49 @@ fn conflict_pairs_preserve_duplicates_self_and_eligibility(extra_traits: &str) {
             ],
         }
     );
-    assert_eq!(&source[conflict.primary.span.clone()], "@a");
-    assert!(conflict.related.is_none());
+    assert_eq!(&source[conflict.primary.span.clone()], "@b");
+    assert_eq!(
+        &source[conflict.related.as_ref().unwrap().span.clone()],
+        "@a"
+    );
+}
+
+#[test_case("a", "@a", "@a", None, &["a"]; "self conflict only")]
+#[test_case("a, b, c", "@b @c @a", "@a", Some("@b"), &["a", "b", "c"]; "first distinct pair in sorted order")]
+fn conflict_spans_prefer_distinct_sites(
+    conflicts: &str,
+    annotations: &str,
+    primary: &str,
+    related: Option<&str>,
+    matched: &[&str],
+) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [{conflicts}]) structure a {{}}\n\
+         @trait structure b {{}}\n@trait structure c {{}}\n{annotations} string Item"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Item".into(),
+            pairs: matched
+                .iter()
+                .map(|id| ("example.traits#a".into(), format!("example.traits#{id}")))
+                .collect(),
+        }
+    );
+    assert_eq!(&source[finding.primary.span.clone()], primary);
+    assert_eq!(
+        finding
+            .related
+            .as_ref()
+            .map(|site| &source[site.span.clone()]),
+        related
+    );
 }
 
 #[test_case("absent", Some("absent"); "unknown relative syntactic ID")]
