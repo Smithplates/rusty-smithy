@@ -209,13 +209,18 @@ after following each branch in its own closure. Pinned Java accepts the
 shared target for either concrete error value, reporting the duplicate
 operation binding independently.
 
-A reverse walk uses one candidate destination scope per state instead of
-accumulating combinations of excluded scopes. Separate valid paths can
-still reach the same service. A duplicate child under a resource-only fork
-is excluded from paths starting at that fork, while another root can still
-reach the shared child. Pinned Java reports `ResourceCycle` for the fork;
-Rust reports `MultipleBindings` and rejects the dependent trait target
-during recovery.
+A reverse walk introduces concrete service destination scopes only after it
+reaches them. A recursive walk confined to operations and resources has no service
+destination lanes. A resource fork also checks reverse paths against its
+rejected child bindings. Successive forks check the same path, and another
+root can still reach the shared child. Pinned Java reports `ResourceCycle` for
+the fork once `Missing` is defined; Rust reports `MultipleBindings` and
+rejects the dependent trait target during recovery.
+
+An owner reached only through a wrong-kind relationship cannot claim an
+operation for selector evidence. Changing the name of that owner does not
+change the eligible path. The diagnostic closure still reports duplicate
+owners reached through the rejected relationship.
 
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector

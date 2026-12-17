@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::rc::Rc;
@@ -130,17 +131,54 @@ pub(super) struct Graph<'a> {
     missing: Vec<MissingEdge<'a>>,
     root_scopes: BTreeMap<usize, usize>,
     scope_rejections: Vec<Rc<BTreeSet<Edge>>>,
-    reverse_rejections: BTreeMap<Edge, BTreeSet<usize>>,
-    destinations: BTreeSet<usize>,
+    service_checks: ReverseChecks,
+    resource_checks: ReverseChecks,
+    reverse_contexts: RefCell<ReverseContexts>,
 }
 
 type Edge = (usize, &'static str, usize);
 type BindingScopes = BTreeMap<usize, Rc<BTreeSet<Edge>>>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
+struct ReverseChecks {
+    candidates: BTreeSet<usize>,
+    observed: RefCell<BTreeSet<usize>>,
+    active: BTreeSet<usize>,
+    rejections: BTreeMap<Edge, BTreeSet<usize>>,
+}
+
+impl ReverseChecks {
+    fn observe(&self, scope: usize) -> bool {
+        if self.candidates.contains(&scope) && !self.active.contains(&scope) {
+            let _ = self.observed.borrow_mut().insert(scope);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn activate_observed(&mut self) -> bool {
+        let observed = self.observed.get_mut();
+        let changed = !observed.is_empty();
+        self.active.append(observed);
+        changed
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Traversal {
     scope: usize,
+    // Zero is the deferred service lane. It can discover new destinations.
     destination: Option<usize>,
+    // A later fork must validate the same witness as the earlier one.
+    blocked_resources: Option<Rc<BTreeSet<usize>>>,
+    has_unchecked_resources: bool,
+}
+
+#[derive(Clone, Default)]
+struct ReverseContexts {
+    ids: BTreeMap<Traversal, usize>,
+    values: Vec<Traversal>,
 }
 
 struct ContainmentOrder {
@@ -345,7 +383,9 @@ impl<'a> Graph<'a> {
                 let scope = *equivalent.entry(rejected).or_insert(next);
                 let _ = self.root_scopes.insert(root, scope);
                 if self.nodes[root].kind == "service" {
-                    let _ = self.destinations.insert(scope);
+                    let _ = self.service_checks.candidates.insert(scope);
+                } else {
+                    let _ = self.resource_checks.candidates.insert(scope);
                 }
             }
         }
@@ -354,17 +394,25 @@ impl<'a> Graph<'a> {
         self.scope_rejections
             .resize_with(equivalent.len(), Rc::default);
         for (rejected, scope) in equivalent {
-            if self.destinations.contains(&scope) {
-                for &edge in rejected.iter() {
-                    let _ = self
-                        .reverse_rejections
-                        .entry(edge)
-                        .or_default()
-                        .insert(scope);
+            for checks in [&mut self.service_checks, &mut self.resource_checks] {
+                if checks.candidates.contains(&scope) {
+                    for &edge in rejected.iter() {
+                        let _ = checks.rejections.entry(edge).or_default().insert(scope);
+                    }
                 }
             }
             self.scope_rejections[scope - 1] = rejected;
         }
+    }
+
+    pub(super) fn activate_reverse_checks(&mut self) -> bool {
+        let services_changed = self.service_checks.activate_observed();
+        let resources_changed = self.resource_checks.activate_observed();
+        let retry = services_changed || resources_changed;
+        if retry {
+            *self.reverse_contexts.get_mut() = ReverseContexts::default();
+        }
+        retry
     }
 
     fn containment_evidence(
@@ -404,9 +452,9 @@ impl<'a> Graph<'a> {
         let mut scopes = BTreeMap::new();
         let mut direct = BTreeSet::new();
         for (id, shape) in &model.shapes {
-            if let ResolvedShape::Service(service) = shape {
+            if matches!(shape, ResolvedShape::Service(_)) {
                 let owner = self.ids[id];
-                let mut rejected = self.rejected_operation_bindings(model, id, service);
+                let mut rejected = self.rejected_operation_bindings(owner);
                 if let Some(order) = &order {
                     self.reject_duplicate_resources(owner, order, &mut rejected);
                 }
@@ -502,38 +550,32 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn rejected_operation_bindings(
-        &self,
-        model: &Model,
-        id: &str,
-        service: &crate::ResolvedService,
-    ) -> BTreeSet<Edge> {
-        let mut rejected_bindings = BTreeMap::<_, BTreeSet<_>>::new();
-        let Ok(()) = model.check_service(
-            id,
-            service,
-            None,
-            &mut BTreeSet::new(),
-            &mut |id, edge, kind| {
-                if matches!(kind, DiagnosticKind::MultipleBindings(_)) {
-                    let _ = rejected_bindings
-                        .entry(self.ids[id])
-                        .or_default()
-                        .insert(self.ids[edge.target]);
-                }
-                Ok::<_, Infallible>(())
-            },
-        );
-        let mut bindings = BTreeSet::new();
-        for (owner, rejected) in rejected_bindings {
-            // A duplicate owner is reported once even if it binds several roles.
+    fn rejected_operation_bindings(&self, root: usize) -> BTreeSet<Edge> {
+        let mut reachable = self.closure(&BTreeSet::from([root]), Evidence::ORDINARY);
+        let _ = reachable.insert(root);
+        let mut owners = BTreeMap::new();
+        let mut rejected = BTreeSet::new();
+        // Graph indices for model shapes follow shape ID order, as in
+        // check_service. Only eligible owners and roles can claim a binding.
+        for owner in reachable {
+            if !matches!(self.nodes[owner].kind, "service" | "resource") {
+                continue;
+            }
             for &(label, dest) in self.nodes[owner].edges(false) {
-                if label != "trait" && rejected.contains(&dest) {
-                    let _ = bindings.insert((owner, label, dest));
+                let edge = (owner, label, dest);
+                if label != "trait"
+                    && self.nodes[dest].kind == "operation"
+                    && dest < self.root_count
+                    && !self.uncertain_edges.contains(&edge)
+                {
+                    let first_owner = owners.entry(dest).or_insert(owner);
+                    if *first_owner != owner {
+                        let _ = rejected.insert(edge);
+                    }
                 }
             }
         }
-        bindings
+        rejected
     }
 
     fn mark_invalid_resource_bindings(
@@ -590,6 +632,17 @@ impl<'a> Graph<'a> {
         labels: &'b [&str],
         evidence: Evidence,
     ) -> impl Iterator<Item = usize> + 'b {
+        self.neighbors_of_kind(index, reverse, labels, None, evidence)
+    }
+
+    pub(super) fn neighbors_of_kind<'b>(
+        &'b self,
+        index: usize,
+        reverse: bool,
+        labels: &'b [&str],
+        kind: Option<&'b str>,
+        evidence: Evidence,
+    ) -> impl Iterator<Item = usize> + 'b {
         let layout = self.vertex_layout();
         let (origin, mut context) = layout.position(index);
         if self.nodes[origin].kind == "service" {
@@ -610,6 +663,7 @@ impl<'a> Graph<'a> {
                     (origin, label, next)
                 };
                 if !is_selected_label(label, labels)
+                    || kind.is_some_and(|kind| !is_kind(self.nodes[next].kind, kind))
                     || (!evidence.include_excluded_edges
                         && (self.uncertain_edges.contains(&edge)
                             || scoped_rejections.is_some_and(|set| set.contains(&edge))))
@@ -618,38 +672,79 @@ impl<'a> Graph<'a> {
                 }
                 let check_reverse = reverse && !evidence.include_excluded_edges;
                 if self.nodes[next].kind == "service" {
-                    return (!check_reverse
-                        || traversal
-                            .destination
-                            .is_none_or(|scope| scope == self.root_scope(next)))
-                    .then_some((next, 0, None));
+                    let scope = self.root_scope(next);
+                    let matches = !check_reverse
+                        || traversal.destination.is_none_or(|candidate| {
+                            candidate == scope
+                                || (candidate == 0 && self.service_checks.observe(scope))
+                        });
+                    return matches.then_some((next, Traversal::default(), None));
+                }
+                let mut next_traversal = traversal.clone();
+                if reverse {
+                    let scope = self.root_scope(next);
+                    if check_reverse
+                        && !self.check_reverse_resource(&mut next_traversal, edge, scope)
+                    {
+                        return None;
+                    }
+                    if next_traversal.scope == 0 {
+                        next_traversal.scope = scope;
+                    }
                 }
                 let rejected = check_reverse
-                    .then(|| self.reverse_rejections.get(&edge))
+                    .then(|| self.service_checks.rejections.get(&edge))
                     .flatten();
                 match (traversal.destination, rejected) {
                     (Some(scope), Some(rejected)) if rejected.contains(&scope) => None,
                     (None, Some(rejected)) => {
-                        // One lane can finish at an unscoped service (or a shape
-                        // other than a service). Other lanes name one destination
-                        // scope, so reverse cycles never accumulate sets of scopes.
-                        Some((next, self.context(traversal.scope, 0), Some(rejected)))
+                        next_traversal.destination = Some(0);
+                        Some((next, next_traversal, Some(rejected)))
                     }
-                    _ => Some((next, context, None)),
+                    _ => Some((next, next_traversal, None)),
                 }
             })
-            .flat_map(move |(next, context, rejected)| {
-                std::iter::once(layout.index(next, context)).chain(rejected.into_iter().flat_map(
-                    move |rejected| {
-                        self.destinations
-                            .iter()
-                            .filter(move |scope| !rejected.contains(scope))
-                            .map(move |&scope| {
-                                layout.index(next, self.context(traversal.scope, scope))
-                            })
-                    },
-                ))
+            .flat_map(move |(next, traversal, rejected)| {
+                let first = layout.index(next, self.context(traversal.clone()));
+                std::iter::once(first).chain(rejected.into_iter().flat_map(move |rejected| {
+                    let traversal = traversal.clone();
+                    self.service_checks
+                        .active
+                        .iter()
+                        .filter(move |scope| !rejected.contains(scope))
+                        .map(move |&scope| {
+                            let mut candidate = traversal.clone();
+                            candidate.destination = Some(scope);
+                            layout.index(next, self.context(candidate))
+                        })
+                }))
             })
+    }
+
+    fn check_reverse_resource(&self, traversal: &mut Traversal, edge: Edge, scope: usize) -> bool {
+        let checks = &self.resource_checks;
+        if let Some(rejected) = checks.rejections.get(&edge) {
+            // Keep exact exclusions only for forks actually visited by this query.
+            for &scope in rejected {
+                if checks.active.contains(&scope) {
+                    let blocked = traversal.blocked_resources.get_or_insert_with(Rc::default);
+                    let _ = Rc::make_mut(blocked).insert(scope);
+                } else {
+                    traversal.has_unchecked_resources = true;
+                }
+            }
+        }
+        if traversal
+            .blocked_resources
+            .as_ref()
+            .is_some_and(|blocked| blocked.contains(&scope))
+        {
+            return false;
+        }
+        if traversal.has_unchecked_resources {
+            let _ = checks.observe(scope);
+        }
+        true
     }
 
     fn root_scope(&self, root: usize) -> usize {
@@ -658,14 +753,31 @@ impl<'a> Graph<'a> {
 
     fn traversal(&self, context: usize) -> Traversal {
         let width = self.scope_rejections.len() + 1;
-        Traversal {
-            scope: context % width,
-            destination: (context / width).checked_sub(1),
+        if context < width {
+            Traversal {
+                scope: context,
+                ..Traversal::default()
+            }
+        } else {
+            self.reverse_contexts.borrow().values[context - width].clone()
         }
     }
 
-    fn context(&self, scope: usize, destination: usize) -> usize {
-        scope + (destination + 1) * (self.scope_rejections.len() + 1)
+    fn context(&self, traversal: Traversal) -> usize {
+        if traversal.destination.is_none()
+            && traversal.blocked_resources.is_none()
+            && !traversal.has_unchecked_resources
+        {
+            return traversal.scope;
+        }
+        let mut contexts = self.reverse_contexts.borrow_mut();
+        if let Some(&context) = contexts.ids.get(&traversal) {
+            return context;
+        }
+        let context = self.scope_rejections.len() + 1 + contexts.values.len();
+        contexts.values.push(traversal.clone());
+        let _ = contexts.ids.insert(traversal, context);
+        context
     }
 
     pub(super) fn root_vertex(&self, index: usize) -> usize {
@@ -928,5 +1040,44 @@ fn relationship_label(role: &'static str) -> &'static str {
         "properties" => "property",
         "collectionOperations" => "collectionOperation",
         lifecycle => lifecycle,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeMap, BTreeSet, BindingScopes, Graph, Rc, VertexId};
+    use crate::selector::parser;
+
+    #[test]
+    fn recursive_reverse_traversal_creates_only_demanded_lanes() {
+        let size = 2048;
+        let mut graph = Graph::default();
+        graph.push(VertexId::Known("example#Read".into()), "operation", None);
+        let mut scopes: BindingScopes = BTreeMap::new();
+        for _ in 0..size {
+            let service = graph.nodes.len();
+            graph.push(VertexId::Anonymous, "service", None);
+            let resource = graph.nodes.len();
+            graph.push(VertexId::Anonymous, "resource", None);
+            graph.link(service, "operation", 0);
+            graph.link(service, "resource", resource);
+            graph.link(resource, "operation", 0);
+            drop(scopes.insert(
+                service,
+                Rc::new(BTreeSet::from([(resource, "operation", 0)])),
+            ));
+        }
+        graph.root_count = graph.nodes.len();
+        graph.install_scopes(scopes);
+        let selector = parser::parse(
+            "operation[id|name=Read] :is(\
+             :recursive(<-[operation]- resource -[operation]-> operation), \
+             operation[id|name=Detached] <-[operation]- service)",
+        )
+        .unwrap_or_else(|offset| panic!("invalid selector at {offset}"));
+        assert_eq!(graph.service_checks.candidates.len(), size);
+        assert_eq!(*graph.evaluate_targets(&selector, &[]), BTreeSet::from([0]));
+        assert!(!graph.activate_reverse_checks());
+        assert_eq!(graph.reverse_contexts.borrow().values.len(), 1);
     }
 }

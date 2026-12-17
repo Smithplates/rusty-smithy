@@ -99,9 +99,9 @@ impl<'a> Parser<'a> {
             } else if self.take("-[") {
                 self.directed(false)?
             } else if self.take(">") {
-                Step::Neighbor(false, Vec::new())
+                Step::Neighbor(false, Vec::new(), None)
             } else if self.take("<") {
-                Step::Neighbor(true, Vec::new())
+                Step::Neighbor(true, Vec::new(), None)
             } else {
                 let name = self.identifier()?;
                 if !matches!(
@@ -242,7 +242,19 @@ impl<'a> Parser<'a> {
         Predicate::new(selector)
     }
 
-    fn selector(position: usize, steps: Vec<Step<'a>>) -> Selector<'a> {
+    fn selector(position: usize, mut steps: Vec<Step<'a>>) -> Selector<'a> {
+        // Apply the immediate type filter before reaching a reverse scope.
+        // A service discarded by the filter never needs a destination lane.
+        let mut next_kind = None;
+        for step in steps.iter_mut().rev() {
+            if let Step::Neighbor(true, _, kind) = step {
+                *kind = next_kind;
+            }
+            next_kind = match step {
+                Step::Type(kind) => Some(*kind),
+                _ => None,
+            };
+        }
         Selector {
             steps,
             continuations: Default::default(),
@@ -315,7 +327,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.take(if reverse { "]-" } else { "]->" })
-            .then_some(Step::Neighbor(reverse, labels))
+            .then_some(Step::Neighbor(reverse, labels, None))
     }
 
     fn attribute(&mut self) -> Option<Attribute<'a>> {

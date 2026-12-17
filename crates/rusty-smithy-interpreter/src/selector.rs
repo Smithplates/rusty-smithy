@@ -361,7 +361,7 @@ struct Group<'a> {
 enum Step<'a> {
     Type(&'a str),
     Attribute(attribute::Attribute<'a>),
-    Neighbor(bool, Vec<&'a str>),
+    Neighbor(bool, Vec<&'a str>, Option<&'a str>),
     Closure,
     Union(Vec<Selector<'a>>),
     Test(Predicate<'a>),
@@ -1310,7 +1310,33 @@ impl Graph<'_> {
         )
     }
 
-    fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
+    fn targets(
+        &self,
+        source: &str,
+        selector: &Selector<'_>,
+        applications: &[(&str, &str)],
+    ) -> Rc<Matches> {
+        if !self.has_scopes() {
+            return self.evaluate_targets(selector, applications);
+        }
+        let mut graph = self.clone();
+        let mut selected = graph.evaluate_targets(selector, applications);
+        // Unassigned reverse paths initially admit any unrequested scope.
+        // Replay with concrete lanes only for scopes the selector encounters.
+        while graph.activate_reverse_checks() {
+            let Ok(steps) = parser::parse(source) else {
+                break;
+            };
+            selected = graph.evaluate_targets(&steps, applications);
+        }
+        selected
+    }
+
+    fn evaluate_targets(
+        &self,
+        selector: &Selector<'_>,
+        applications: &[(&str, &str)],
+    ) -> Rc<Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
         let starts = if selector.steps.iter().all(Step::is_filter) {
@@ -1403,7 +1429,7 @@ impl Graph<'_> {
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
     ) -> Rc<Matches> {
-        let partial = self.targets(steps, applications);
+        let partial = self.targets(selector, steps, applications);
         let targets: Vec<_> = (self.root_count..self.nodes.len())
             .filter(|&i| self.nodes[i].kind == "dataType")
             .collect();
@@ -1438,7 +1464,7 @@ impl Graph<'_> {
             let Ok(steps) = parser::parse(selector) else {
                 break;
             };
-            let selected = graph.targets(&steps, applications);
+            let selected = graph.targets(selector, &steps, applications);
             rescued.extend(pending.intersection(&selected).copied());
             pending.retain(|i| !selected.contains(i));
         }
@@ -1962,16 +1988,17 @@ impl Graph<'_> {
             Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
                 Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i, evidence));
             }
-            Step::Neighbor(reverse, labels) => {
+            Step::Neighbor(reverse, labels, kind) => {
                 let neighbors = current
                     .iter()
-                    .flat_map(|&i| self.neighbors(i, *reverse, labels, evidence));
+                    .flat_map(|&i| self.neighbors_of_kind(i, *reverse, labels, *kind, evidence));
                 current = Rc::new(match goal {
-                    Goal::Contains(i) => self
-                        .has_neighbor(&current, *reverse, labels, i, evidence)
-                        .then_some(i)
-                        .into_iter()
-                        .collect(),
+                    Goal::Contains(i) => (kind
+                        .is_none_or(|kind| is_kind(self.vertex(i).kind, kind))
+                        && self.has_neighbor(&current, *reverse, labels, i, evidence))
+                    .then_some(i)
+                    .into_iter()
+                    .collect(),
                     Goal::Exists => neighbors.take(1).collect(),
                     _ => neighbors.collect(),
                 });

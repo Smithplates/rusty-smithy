@@ -1513,6 +1513,157 @@ resource R {{ resources: [Child] }}
     check_errors(&source, &errors);
 }
 
+#[test_case("<-[resource]- resource[id|name=R] <-[resource]- resource", "Parent", true; "reverse traversal cannot use the fork's rejected child")]
+#[test_case("<-[resource]- resource[id|name=R] <-[resource]- resource", "Other", false; "reverse traversal retains an unrelated shared path")]
+#[test_case("<-[resource]- resource", "Parent", false; "direct reverse edge supports the fork")]
+#[test_case(":not(:not(:in(:root(resource[id|name=Child] <-[resource]- resource[id|name=R] <-[resource]- resource))))", "Parent", true; "double negation cannot restore the rejected child")]
+fn declared_reverse_evidence_checks_resource_forks(traversal: &str, target: &str, rejected: bool) {
+    let selector = if traversal.starts_with(':') {
+        format!("service{MISSING_OPERATION_TEST} :root(resource[id|name={target}]) {traversal}")
+    } else {
+        format!("service{MISSING_OPERATION_TEST} :root(resource[id|name=Child]) {traversal}")
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service A {{ operations: [Missing] }}
+resource Parent {{ resources: [R, Child] }}
+resource Other {{ resources: [R] }}
+resource R {{ resources: [Child] }}
+resource Child {{}}
+apply {target} @mark
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Child".into()), "Child"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: format!("example#{target}"),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case(false; "two rejected alternatives cannot be combined across forks")]
+#[test_case(true; "one path can support both successive forks")]
+fn declared_reverse_evidence_preserves_paths_across_forks(with_leaf: bool) {
+    let leaf = if with_leaf { "resource Leaf {}" } else { "" };
+    let binding = if with_leaf { ", Leaf" } else { "" };
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} :root(resource) <-[resource]- resource[id|name=R] <-[resource]- resource[id|name=Parent] <-[resource]- resource[id|name=Top]"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service A {{ operations: [Missing] }}
+@mark resource Top {{ resources: [Parent, Sibling] }}
+resource Parent {{ resources: [R, Child] }}
+resource R {{ resources: [Child, Sibling{binding}] }}
+resource Child {{}}
+resource Sibling {{}}
+{leaf}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Child".into()), "Child"),
+        (Kind::MultipleBindings("example#Sibling".into()), "Sibling"),
+    ];
+    if !with_leaf {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Top".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("AHidden", 0; "ineligible owner sorts before the eligible owner")]
+#[test_case("ZHidden", 1; "ineligible owner sorts after the eligible owner")]
+fn declared_operation_evidence_skips_ineligible_owners(hidden: &str, diagnostic_position: usize) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[resource]-> resource[id|name=R] -[operation]-> operation[id|name=Read]"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, {hidden}], resources: [R] }}
+resource {hidden} {{ operations: [Read] }}
+resource R {{ operations: [Read] }}
+@mark operation Read {{}}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    errors.insert(
+        diagnostic_position,
+        (
+            Kind::InvalidRelationship {
+                property: "operations",
+                target: format!("example#{hidden}"),
+            },
+            hidden,
+        ),
+    );
+    // Diagnostic closure still includes the wrong-kind target.
+    errors.push((Kind::MultipleBindings("example#Read".into()), "Read"));
+    check_errors(&source, &errors);
+}
+
+#[test_case("", false; "an invalid lifecycle role cannot claim the operation")]
+#[test_case("@readonly", true; "an eligible lifecycle role can claim the operation")]
+fn declared_operation_evidence_uses_eligible_roles(readonly: &str, rejected: bool) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[resource]-> resource[id|name=R] -[operation]-> operation"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [Early, R] }}
+resource Early {{ read: Read }}
+resource R {{ operations: [Read] }}
+@mark {readonly} operation Read {{}}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+    ];
+    errors.push(if rejected {
+        (
+            Kind::InvalidTraitTarget {
+                target: "example#Read".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        )
+    } else {
+        (
+            Kind::InvalidRelationship {
+                property: "read",
+                target: "example#Read".into(),
+            },
+            "Read",
+        )
+    });
+    check_errors(&source, &errors);
+}
+
 #[test_case("", "", "R", false; "both error choices reach the same terminal resource")]
 #[test_case(":root(", ")", "R", false; "root keeps the same terminal resource for both error choices")]
 #[test_case("", " -[operation]-> operation[id|name=Read]", "Read", true; "different intermediate scopes keep their operation exclusions")]
