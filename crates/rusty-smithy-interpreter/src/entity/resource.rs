@@ -138,14 +138,13 @@ impl Model {
             let collection = matches!(role, "create" | "list" | "collectionOperations");
             let input = self.identifier_bindings(resource, &op.input, false);
             let bindings = &input.members;
-            if input.status.is_ok()
+            let invalid_binding = input.status.is_ok()
                 && ((bindings.len() == resource.identifiers.len()) == collection
                     || (collection
                         && inherited.is_some_and(|names| {
                             names.iter().any(|name| !bindings.contains_key(name))
-                        }))
-                    || !self.has_lifecycle_traits(role, target))
-            {
+                        })));
+            if invalid_binding || !self.has_lifecycle_traits(role, target) {
                 report(
                     id,
                     edge,
