@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
-    Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
+    Evidence, Goal, Graph, Matches, Predicate, RootCache, Selector, Shapes, Step, Walk,
     attribute::{Scope, alternatives, choices},
     graph::Vertex,
     is_kind,
@@ -23,8 +23,8 @@ impl Step<'_> {
             Self::Test(args) | Self::TopDown(args) => {
                 args.iter().any(|arg| arg.selector.stream_len != 0)
             }
-            Self::Recursive(arg, _) => arg.stream_len != 0,
-            // Root arguments run in isolation.
+            // A root isolates bindings, but its emissions can still carry guards.
+            Self::Recursive(arg, _) | Self::Root(_, arg, _) => arg.stream_len != 0,
             _ => false,
         }
     }
@@ -683,20 +683,23 @@ fn record_candidate(values: &mut Candidates, i: usize, choices: &Choices) -> boo
     *prior != previous
 }
 
+pub(super) fn guaranteed_outputs(
+    graph: &Graph<'_>,
+    steps: &[Step<'_>],
+    starts: &Matches,
+) -> Rc<Matches> {
+    let values =
+        Context::isolated_candidates(graph, starts.iter().copied(), steps, Evidence::POSSIBLE);
+    Capture::from_candidates(values).definite
+}
+
 pub(super) fn evaluate(
     graph: &Graph<'_>,
     steps: &[Step<'_>],
     starts: &Matches,
     probe: Option<Evidence>,
 ) -> Matches {
-    let mut context = Context {
-        graph,
-        probe,
-        anchor: None,
-        bindings: Rc::default(),
-        writes: 0,
-        predicates: BTreeMap::new(),
-    };
+    let mut context = Context::new(graph, probe);
     let mut result = Matches::new();
     for &start in starts {
         context.predicates.clear();
@@ -711,6 +714,17 @@ pub(super) fn evaluate(
 }
 
 impl<'a> Context<'a> {
+    fn new(graph: &'a Graph<'a>, probe: Option<Evidence>) -> Self {
+        Self {
+            graph,
+            probe,
+            anchor: None,
+            bindings: Rc::default(),
+            writes: 0,
+            predicates: BTreeMap::new(),
+        }
+    }
+
     pub(super) fn choice(&self, identity: *const ()) -> Option<&'static str> {
         if let Some((endpoint, value)) = &self.anchor
             && *endpoint.get_or_init(|| identity) == identity
@@ -832,24 +846,22 @@ impl<'a> Context<'a> {
             })
     }
 
-    // Replay in isolation: a possible member cannot perform a definite write.
-    fn candidates(
-        &self,
+    // Each start has independent captures. Only its emissions escape.
+    fn isolated_candidates(
+        graph: &'a Graph<'a>,
         starts: impl Iterator<Item = usize>,
-        arg: &'a Selector<'a>,
-        before: &Rc<Bindings<'a>>,
+        steps: &'a [Step<'a>],
         evidence: Evidence,
-    ) -> Rc<Candidates> {
+    ) -> Candidates {
         let mut output = Candidates::new();
         for i in starts {
-            let mut probe = self.probe(before, None);
-            probe.probe = Some(evidence);
-            probe.collect_candidates(i, &arg.steps, &mut output);
-            if matches!(arg.steps.first(), Some(Step::Root(..))) {
+            let mut probe = Self::new(graph, Some(evidence));
+            probe.collect_candidates(i, steps, &mut output);
+            if matches!(steps.first(), Some(Step::Root(..))) {
                 break;
             }
         }
-        Rc::new(output)
+        output
     }
 
     fn collect_candidates(&mut self, i: usize, steps: &'a [Step<'a>], output: &mut Candidates) {
@@ -857,6 +869,28 @@ impl<'a> Context<'a> {
             let _ = record_candidate(output, j, &Conditions::retained(&ctx.bindings.choices));
             false
         });
+    }
+
+    fn root_candidates(
+        &self,
+        arg: &'a Selector<'a>,
+        cache: &RootCache,
+        evidence: Evidence,
+    ) -> Rc<Candidates> {
+        let graph = self.graph;
+        let evidence = if graph.uncertain_edges.is_empty() && !evidence.probes_mixins() {
+            Evidence::POSSIBLE
+        } else {
+            evidence
+        };
+        Rc::clone(cache.emissions[evidence.index()].get_or_init(|| {
+            Rc::new(Self::isolated_candidates(
+                graph,
+                0..graph.root_count,
+                &arg.steps,
+                evidence,
+            ))
+        }))
     }
 
     fn store(&mut self, name: &'a str, values: Capture) {
@@ -1451,16 +1485,10 @@ impl<'a> Context<'a> {
             Step::Closure => Source::Shapes(Box::new(graph.walk_closure(i, evidence))),
             Step::Root(_, arg, results) => {
                 if self.probe.is_some() {
-                    let evidence = if graph.uncertain_edges.is_empty() && !evidence.probes_mixins()
-                    {
-                        Evidence::POSSIBLE
-                    } else {
-                        evidence
-                    };
-                    let seeds = results.emissions[evidence.index()].get_or_init(|| {
-                        self.candidates(0..graph.root_count, arg, &Rc::default(), evidence)
-                    });
-                    return Some(Source::Candidates(Rc::clone(seeds), 0));
+                    return Some(Source::Candidates(
+                        self.root_candidates(arg, results, evidence),
+                        0,
+                    ));
                 }
                 // Preserve order and repeated emissions before a write.
                 let count = path

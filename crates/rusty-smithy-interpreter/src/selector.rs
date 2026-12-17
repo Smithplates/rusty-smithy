@@ -1590,6 +1590,16 @@ impl Graph<'_> {
     ) -> Rc<Matches> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
         if !stream.is_empty() {
+            // Failed arms can overwrite later reads. Keep their guards until
+            // complementary paths converge, including in the read-only suffix.
+            if evidence == Evidence::ORDINARY
+                && self.has_missing_errors
+                && stream
+                    .iter()
+                    .any(|step| matches!(step, Step::Union(_)) && step.uses_variables())
+            {
+                return variables::guaranteed_outputs(self, &selector.steps, &current);
+            }
             let probe = (evidence != Evidence::ORDINARY).then_some(evidence);
             current = Rc::new(variables::evaluate(self, stream, &current, probe));
         }

@@ -358,6 +358,11 @@ for unresolved errors because `@error` guarantees a key. A length of two is
 impossible, but `2` can start a longer length. An unresolved input may have no keys:
 absence matches neither `= ''` nor `!= ''`.
 
+Without `(first)`, Java `4a9450b` also accepts `:not([trait|(keys)|name = ''])`
+and the corresponding namespace and full ID checks. Rust rules out empty
+additional trait keys even when the required key misses. Object keys can
+be empty: both implementations allow `''` in `trait|(values)|(keys)`.
+
 Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
 On an unresolved error, neither the required key nor any additional key
 can have length two. Java also counts an inherited `x` on `example#S` as
@@ -472,6 +477,13 @@ comparisons: distinct projected lengths can still satisfy `<`.
 An inherited member cannot match an incompatible owner prefix or an
 invalid member name continuation. An absolute root ID needs at least
 three characters; Java `4a9450b` confirms the bound on `a#b`.
+
+An unknown right operand keeps its text constraints in prefix, suffix,
+and substring comparisons. Empty or alphabetic text cannot match a
+rendered count; a digit run can match if it contains a decimal at or
+above the lower bound. Trait IDs still require a namespace and name,
+checked after case folding. Java `4a9450b` confirms these comparisons
+on resolved errors.
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
@@ -617,6 +629,15 @@ With `x` initially empty, capturing that same predicate body in `$y(...)`
 instead of negating it leaves both `x` and `y` empty. Java `4a9450b`
 rejects `[var|y]` for both client and server. Replacing the final
 `[var|x]` with `operation` populates `y` but still leaves `x` empty.
+
+Java `4a9450b` rejects the same body as a direct union or inside `:test`
+for both resolutions. With only the client clear, `[var|x]` emits the
+operation for server. A client arm emitting `${a}` can still converge
+with that operation through `:is(< operation, operation)`.
+
+Java rejects `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) [trait|error=client])`
+only for client. The root keeps `e` private, but the emitted error retains
+its client condition even after traversing back through the operation.
 
 `:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
 server. A different output vertex cannot stop the membership check.
