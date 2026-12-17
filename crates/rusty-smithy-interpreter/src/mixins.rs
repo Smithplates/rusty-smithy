@@ -104,21 +104,25 @@ struct Cycle<'a> {
     start_position: usize,
 }
 
-fn order(parents: &Parents) -> Result<Vec<&str>, Cycle<'_>> {
+fn order<'a, E>(
+    parents: &'a Parents,
+    on_cycle: impl FnMut(Cycle<'a>) -> Result<(), E>,
+) -> Result<Vec<&'a str>, E> {
     dependency_order(
         parents.keys().map(String::as_str),
         |id| parents.get(id).map(Vec::as_slice),
-        |_| true,
+        on_cycle,
     )
 }
 
-fn dependency_order<'a>(
+fn dependency_order<'a, E>(
     starts: impl Iterator<Item = &'a str>,
     parents: impl Fn(&str) -> Option<&'a [String]>,
-    is_cycle_target: impl Fn(&str) -> bool,
-) -> Result<Vec<&'a str>, Cycle<'a>> {
+    mut on_cycle: impl FnMut(Cycle<'a>) -> Result<(), E>,
+) -> Result<Vec<&'a str>, E> {
     let mut complete = BTreeSet::new();
     let mut visiting = BTreeSet::new();
+    let mut blocked = BTreeSet::new();
     let mut ordered = Vec::new();
     for start in starts {
         if complete.contains(start) {
@@ -129,23 +133,32 @@ fn dependency_order<'a>(
         while let Some((id, next)) = stack.last_mut() {
             if let Some(parent) = parents(id).and_then(|edges| edges.get(*next)) {
                 *next += 1;
-                if parents(parent).is_some() && !complete.contains(parent.as_str()) {
+                if blocked.contains(parent.as_str()) && complete.contains(parent.as_str()) {
+                    let _ = blocked.insert(*id);
+                } else if parents(parent).is_some() && !complete.contains(parent.as_str()) {
                     if visiting.insert(parent.as_str()) {
                         stack.push((parent, 0));
-                    } else if is_cycle_target(parent) {
-                        return Err(Cycle {
+                    } else {
+                        let _ = blocked.insert(*id);
+                        on_cycle(Cycle {
                             from: id,
                             target: parent,
                             position: *next - 1,
                             start_position: stack[0].1 - 1,
-                        });
+                        })?;
                     }
                 }
             } else {
-                let _ = visiting.remove(*id);
-                let _ = complete.insert(*id);
-                ordered.push(*id);
+                let id = *id;
+                let _ = visiting.remove(id);
+                let _ = complete.insert(id);
                 let _ = stack.pop();
+                if !blocked.contains(id) {
+                    ordered.push(id);
+                } else if let Some(&(consumer, _)) = stack.last() {
+                    // A consumer cannot be expanded before all of its parents.
+                    let _ = blocked.insert(consumer);
+                }
             }
         }
     }
@@ -163,7 +176,13 @@ pub(super) fn repeated_cycle(id: &str, edges: &[String], parents: &Parents) -> O
             }
         },
         // Only a cycle through the replacement uses its outgoing edges.
-        |target| target == id,
+        |cycle| {
+            if cycle.target == id {
+                Err(cycle)
+            } else {
+                Ok(())
+            }
+        },
     )
     .err()
     .map(|cycle| cycle.start_position)
@@ -187,9 +206,9 @@ pub(super) fn index<'a, E>(
     declarations: &mut Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<&'a str>, E> {
-    let ordered = match order(parents) {
-        Ok(ids) => ids,
-        Err(cycle) => {
+    let mut reported = false;
+    let ordered = order(parents, |cycle| {
+        if !reported {
             let declaration = &declarations[cycle.from];
             emit(cycle_diagnostic(
                 declaration.source,
@@ -197,9 +216,10 @@ pub(super) fn index<'a, E>(
                 cycle.target,
                 cycle.position,
             ))?;
-            return Ok(Vec::new());
+            reported = true;
         }
-    };
+        Ok(())
+    })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
     for &id in &ordered {
@@ -246,19 +266,20 @@ pub(super) fn failure_diagnostic(
     }
 }
 
-pub(super) fn expand<'a, E>(
+pub(super) fn expand<'a, 'd, E>(
     model: &mut Model,
     ordered: &[&'a str],
     parents: &'a Parents,
-    declarations: &mut Declarations<'_>,
+    declarations: &mut Declarations<'d>,
+    member_cases: &mut BTreeMap<String, reconcile::MemberCases<'d>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Expansion<'a>, E> {
     let mut expansion = Expansion::default();
-    if ordered.is_empty() {
-        // A canonical cycle prevents every mixin declaration from expanding.
-        expansion
-            .unavailable
-            .extend(parents.keys().map(String::as_str));
+    expansion
+        .unavailable
+        .extend(parents.keys().map(String::as_str));
+    for id in ordered {
+        let _ = expansion.unavailable.remove(id);
     }
     for &id in ordered {
         let declaration = &declarations[id];
@@ -290,7 +311,7 @@ pub(super) fn expand<'a, E>(
             MemberOrigins::new()
         } else {
             let inherited = inherited_members(&parents[id], declarations);
-            reconcile::check_inherited_cases(
+            member_cases.entry(id.into()).or_default().check(
                 id,
                 declaration.source,
                 declaration.shape,
@@ -359,7 +380,7 @@ impl Model {
     /// # Errors
     /// Returns the first cycle, missing definition or incompatible mixin.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
-        let ordered = order(parents).map_err(|cycle| Kind::MixinCycle(cycle.target.into()))?;
+        let ordered = order(parents, |cycle| Err(Kind::MixinCycle(cycle.target.into())))?;
         self.inherit_shape_traits(&ordered, parents);
         for id in ordered {
             self.inherit(id, &parents[id], None)

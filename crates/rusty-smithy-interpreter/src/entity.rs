@@ -4,7 +4,7 @@ use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, operation, prelude,
+    SourceRange, UNIT, operation, prelude, reconcile::Candidate,
 };
 
 mod closure;
@@ -113,22 +113,21 @@ impl<'a> EntityRef<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct Locations(BTreeMap<String, BTreeMap<(&'static str, String), SourceRange>>);
+pub(super) struct Locations(BTreeMap<(&'static str, String), SourceRange>);
 
 impl Locations {
     pub(super) fn resolve(
         &mut self,
-        id: &str,
         source: &str,
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
         properties: &[EntityProperty],
         is_service: bool,
     ) -> ResolvedShape {
-        let locations = self.0.entry(id.into()).or_default();
         let mut resolve = |role, text: &SpannedText| {
             let (target, _) = ShapeId::split(&text.value).resolve(scope, declarations);
-            let _ = locations
+            let _ = self
+                .0
                 .entry((role, target.clone()))
                 .or_insert_with(|| SourceRange::new(source, &text.span));
             target
@@ -185,28 +184,74 @@ impl Locations {
     }
 
     pub(super) fn check<E>(
-        &self,
+        locations: &BTreeMap<String, Self>,
         model: &Model,
         declarations: &Declarations<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         model.check_entities(&mut |id, role, target, kind| {
             let declaration = &declarations[id];
-            let primary = self.0[id]
+            emit(locations[id].diagnostic(
+                role,
+                target,
+                kind,
+                || SourceRange::new(declaration.source, &declaration.shape.name.span),
+                declarations,
+            ))
+        })
+    }
+
+    pub(super) fn check_candidate<E>(
+        &self,
+        candidate: &Candidate<'_>,
+        model: &Model,
+        declarations: &Declarations<'_>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        let Some(entity) = candidate.definition.entity() else {
+            return Ok(());
+        };
+        let canonical: BTreeSet<_> = model.shapes[&candidate.id]
+            .entity()
+            .into_iter()
+            .flat_map(EntityRef::relationships)
+            .collect();
+        // Shared edges are checked on the assembled graph at their canonical location.
+        for (role, target) in entity.relationships().into_iter().collect::<BTreeSet<_>>() {
+            if !canonical.contains(&(role, target))
+                && let Err(kind) = model.check_relationship(role, target)
+            {
+                emit(self.diagnostic(
+                    role,
+                    target,
+                    kind,
+                    || SourceRange::new(candidate.source, &candidate.shape.name.span),
+                    declarations,
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn diagnostic(
+        &self,
+        role: &'static str,
+        target: &str,
+        kind: DiagnosticKind,
+        fallback: impl FnOnce() -> SourceRange,
+        declarations: &Declarations<'_>,
+    ) -> Diagnostic {
+        Diagnostic {
+            kind,
+            primary: self
+                .0
                 .get(&(role, target.to_owned()))
                 .cloned()
-                .unwrap_or_else(|| {
-                    SourceRange::new(declaration.source, &declaration.shape.name.span)
-                });
-            let related = declarations
+                .unwrap_or_else(fallback),
+            related: declarations
                 .get(target)
-                .map(|d| SourceRange::new(d.source, &d.shape.name.span));
-            emit(Diagnostic {
-                kind,
-                primary,
-                related,
-            })
-        })
+                .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
+        }
     }
 }
 

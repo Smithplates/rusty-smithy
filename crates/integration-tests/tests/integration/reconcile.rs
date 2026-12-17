@@ -586,14 +586,19 @@ fn reports_identical_conflicts_once_when_only_repeats_fail() {
     }
 }
 
-#[test_case(false; "forward file order")]
-#[test_case(true; "reversed file order")]
-fn does_not_compare_unexpanded_definitions_after_unrelated_cycle(reverse: bool) {
+#[test_case("String", false; "equivalent forward")]
+#[test_case("String", true; "equivalent reversed")]
+#[test_case("Integer", false; "incompatible forward")]
+#[test_case("Integer", true; "incompatible reversed")]
+fn compares_composed_definitions_after_unrelated_cycle(target: &str, reverse: bool) {
     let a = parse_document(&format!(
-        "{HEADER}@mixin structure M {{x: String}}\nstructure S with [M] {{}}"
+        "{HEADER}@mixin structure Base {{z: String}}\n@mixin structure M with [Base] {{}}\nstructure S with [M] {{x: String}}"
     ))
     .unwrap();
-    let b = parse_document(&format!("{HEADER}structure S with [M] {{}}")).unwrap();
+    let b = parse_document(&format!(
+        "{HEADER}structure S with [M] {{z: String, x: {target}}}"
+    ))
+    .unwrap();
     let cycle = parse_document(&format!(
         "{HEADER}@mixin structure Loop with [Bridge] {{}}\n@mixin structure Bridge with [Loop] {{}}"
     ))
@@ -602,13 +607,106 @@ fn does_not_compare_unexpanded_definitions_after_unrelated_cycle(reverse: bool) 
     if reverse {
         files.swap(0, 1);
     }
-    assert!(assemble(&files[..2]).is_ok());
     let report = assemble_with_diagnostics(&files);
-    let [error] = report.diagnostics.as_slice() else {
-        panic!("{report:?}");
-    };
+    let (error, remaining) = report.diagnostics.split_first().unwrap();
     assert_eq!(error.kind, Kind::MixinCycle("example#Bridge".into()));
     assert_eq!(error.primary.source, "cycle");
+    if target == "String" {
+        assert!(assemble(&files[..2]).is_ok());
+        assert!(remaining.is_empty(), "{report:?}");
+    } else {
+        let [incompatible] = remaining else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            incompatible.kind,
+            Kind::IncompatibleShape("example#S".into())
+        );
+        assert_eq!(incompatible.primary.source, files[1].0);
+        assert_eq!(incompatible.related.as_ref().unwrap().source, files[0].0);
+    }
+}
+
+#[test_case(false; "inherited first")]
+#[test_case(true; "explicit first")]
+fn locates_case_collision_across_composed_definitions(reverse: bool) {
+    let base = format!("{HEADER}@mixin structure M {{x: String}}");
+    let parent = parse_document(&base).unwrap();
+    let inherited = parse_document(&format!("{HEADER}structure S with [M] {{}}")).unwrap();
+    let explicit = format!("{HEADER}structure S {{X: String}}");
+    let local = parse_document(&explicit).unwrap();
+    let mut files = [
+        ("inherited", &inherited),
+        ("local", &local),
+        ("base", &parent),
+    ];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [case, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        case.kind,
+        Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into())
+    );
+    assert_eq!(case.primary.source, "local");
+    assert_eq!(&explicit[case.primary.span.clone()], "X");
+    let related = case.related.as_ref().unwrap();
+    assert_eq!(related.source, "base");
+    assert_eq!(&base[related.span.clone()], "x");
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+}
+
+#[test_case("service S", "operations: [Missing]", "S", false, false; "service edge on repeat")]
+#[test_case("service S", "operations: [Missing]", "S", true, false; "service edge on first")]
+#[test_case("resource R", "read: Missing", "R", false, false; "resource edge on repeat")]
+#[test_case("resource R", "read: Missing", "R", true, false; "resource edge on first")]
+#[test_case("service S", "operations: [Missing]", "S", true, true; "shared invalid edge")]
+fn locates_invalid_repeated_entity_edges(
+    declaration: &str,
+    edge: &str,
+    name: &str,
+    reverse: bool,
+    shared: bool,
+) {
+    let first = format!(
+        "{HEADER}{declaration} {{{}}}",
+        if shared { edge } else { "" }
+    );
+    let bad = format!("{HEADER}{declaration} {{{edge}}}");
+    let a = parse_document(&first).unwrap();
+    let b = parse_document(&bad).unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(
+        report.diagnostics.len(),
+        if shared { 1 } else { 2 },
+        "{report:?}"
+    );
+    let error = report
+        .diagnostics
+        .iter()
+        .find(|error| error.kind == Kind::UnknownTarget("example#Missing".into()))
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(error.primary.source, "b");
+    assert_eq!(&bad[error.primary.span.clone()], "Missing");
+    assert!(error.related.is_none());
+    if !shared {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|error| { error.kind == Kind::IncompatibleShape(format!("example#{name}")) })
+        );
+    }
 }
 
 #[test_case("M", "", false; "self cycle on repeat")]
