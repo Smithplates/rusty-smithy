@@ -73,35 +73,27 @@ impl Model {
     }
 
     // Follow effective shapes, not mixin declarations or implicit operation Unit.
-    pub(crate) fn service_closure<'a>(
-        &'a self,
-        root: &'a str,
-        alternatives: &BTreeMap<&str, Vec<&'a ResolvedShape>>,
-    ) -> BTreeSet<&'a str> {
+    pub(crate) fn service_closure<'a>(&'a self, root: &'a str) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if id.is_empty() || !seen.insert(id) {
                 continue;
             }
-            for shape in self
-                .shapes
-                .get(id)
-                .into_iter()
-                .chain(alternatives.get(id).into_iter().flatten().copied())
-            {
-                if let Some(entity) = shape.entity() {
-                    pending.extend(entity.relationships().into_iter().map(|(_, target)| target));
-                } else if let ResolvedShape::Operation(op) = shape {
-                    pending.extend(op.errors.iter().map(String::as_str));
-                    pending.extend(
-                        [op.input.as_str(), op.output.as_str()]
-                            .into_iter()
-                            .filter(|id| *id != UNIT),
-                    );
-                } else if !matches!(shape, ResolvedShape::Enum(..)) {
-                    pending.extend(shape.members().iter().map(|member| member.target.as_str()));
-                }
+            let Some(shape) = self.shapes.get(id) else {
+                continue;
+            };
+            if let Some(entity) = shape.entity() {
+                pending.extend(entity.relationships().into_iter().map(|(_, target)| target));
+            } else if let ResolvedShape::Operation(op) = shape {
+                pending.extend(op.errors.iter().map(String::as_str));
+                pending.extend(
+                    [op.input.as_str(), op.output.as_str()]
+                        .into_iter()
+                        .filter(|id| *id != UNIT),
+                );
+            } else if !matches!(shape, ResolvedShape::Enum(..)) {
+                pending.extend(shape.members().iter().map(|member| member.target.as_str()));
             }
         }
         seen
@@ -113,7 +105,7 @@ impl Model {
         service: &ResolvedService,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        let seen = self.service_closure(root, &BTreeMap::new());
+        let seen = self.service_closure(root);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
         for &id in &seen {

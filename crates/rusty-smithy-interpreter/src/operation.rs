@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_ast::{
     OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
@@ -153,7 +153,7 @@ impl ResolvedOperation {
 
 #[derive(Default)]
 pub(super) struct IoUses {
-    first: BTreeMap<String, (SourceRange, BTreeSet<String>)>,
+    first: BTreeMap<String, SourceRange>,
     rejected_inline: BTreeMap<String, &'static str>,
 }
 
@@ -190,7 +190,7 @@ pub(super) fn resolve<E>(
     scope: Scope<'_>,
     declarations: &Declarations<'_>,
     traits: &BTreeMap<String, Traits>,
-    (owner, used): (&str, &mut IoUses),
+    (is_first, used): (bool, &mut IoUses),
     emit: &mut Emit<'_, E>,
 ) -> Result<ResolvedOperation, E> {
     let mut operation = ResolvedOperation::default();
@@ -217,21 +217,15 @@ pub(super) fn resolve<E>(
                     .map(|binding| SourceRange::new(source, &binding.span))
                     .or_else(|| definition.map(|d| SourceRange::new(d.source, &d.shape.name.span))),
             })?;
-        } else if is_io(values) {
-            match used.first.entry(id.clone()) {
-                Entry::Vacant(entry) => {
-                    let _ = entry.insert((location(), BTreeSet::from([owner.to_owned()])));
-                }
-                Entry::Occupied(mut entry) => {
-                    let (first, owners) = entry.get_mut();
-                    if owners.insert(owner.to_owned()) {
-                        emit(Diagnostic {
-                            kind: DiagnosticKind::ReusedOperationIo(id.clone()),
-                            primary: location(),
-                            related: Some(first.clone()),
-                        })?;
-                    }
-                }
+        } else if is_first && is_io(values) {
+            if let Some(first) = used.first.get(&id) {
+                emit(Diagnostic {
+                    kind: DiagnosticKind::ReusedOperationIo(id.clone()),
+                    primary: location(),
+                    related: Some(first.clone()),
+                })?;
+            } else {
+                drop(used.first.insert(id.clone(), location()));
             }
         }
         Ok::<_, E>(id)

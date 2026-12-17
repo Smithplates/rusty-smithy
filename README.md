@@ -80,6 +80,10 @@ Same-file duplicates, other generated name collisions, case-only ID conflicts
 and user definitions in `smithy.api` are errors. See the
 [Java comparison](crates/integration-tests/fixtures/reconcile).
 
+Assembly checks every declaration locally and rejects incompatible definitions.
+For rejected models, additional graph diagnostics require a concrete selection
+of definitions. See the [selection policy and limits](crates/integration-tests/fixtures/reconcile#graph-diagnostics).
+
 Metadata may stand alone or precede the namespace. Keys are literal.
 Unquoted IDs resolve in `smithy.api` unless explicitly qualified, while
 quoted strings and text blocks stay literal. The example above produces
