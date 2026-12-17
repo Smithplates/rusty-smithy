@@ -115,10 +115,17 @@ impl Model {
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
-            let kind = if is_enum && target != UNIT {
-                DiagnosticKind::InvalidEnumTarget(format!("{id}${name}"))
-            } else if !names.insert(name.to_ascii_lowercase()) {
+            let invalid_enum_target = is_enum && target != UNIT;
+            if invalid_enum_target {
+                errors.push((
+                    Some(i),
+                    DiagnosticKind::InvalidEnumTarget(format!("{id}${name}")),
+                ));
+            }
+            let kind = if !names.insert(name.to_ascii_lowercase()) {
                 DiagnosticKind::MemberCaseCollision(format!("{id}${name}"))
+            } else if invalid_enum_target {
+                continue;
             } else if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if target == UNIT && !is_enum && !matches!(shape, ResolvedShape::Union(_)) {
