@@ -137,7 +137,7 @@ impl<'a> Parser<'a> {
                 _ => result.push(step),
             }
             if !exclusions.is_empty() && !steps.peek().is_some_and(Step::is_filter) {
-                let position = exclusions[0].error_continuations.borrow().position;
+                let position = exclusions[0].error_continuations[0].borrow().position;
                 let predicate = Self::alternatives(position, std::mem::take(&mut exclusions));
                 result.push(Step::Not(predicate));
             }
