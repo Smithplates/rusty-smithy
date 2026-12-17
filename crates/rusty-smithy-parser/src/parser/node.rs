@@ -207,20 +207,25 @@ impl Parser<'_> {
                     // A malformed tagged block can expose valid nodes between
                     // its embedded quotes. Check the closing run on this array's
                     // parsed values, not by scanning through nested containers.
-                    if token == Kind::Hash {
-                        opener = self.source[value.span.clone()]
-                            .split_once('"')
-                            .filter(|(_, body)| {
-                                *body == "\"" && self.source[end..].starts_with('"')
-                            })
-                            .map(|_| end - 2);
-                    } else if token == Kind::Quoted
-                        && let Some(start) = opener
-                        && self.source[end..]
-                            .strip_prefix("\"\"")
-                            .is_some_and(|rest| !rest.starts_with('"'))
+                    if matches!(token, Kind::Hash | Kind::Quoted)
+                        && let Some((_, body)) = self.source[value.span.clone()].split_once('"')
                     {
-                        return Err(super::tagged::invalid_block_opening(start));
+                        let tail = &self.source[end..];
+                        // Only exact triples pair. Four quotes can be two empty values.
+                        if let Some(start) = opener {
+                            if !body.starts_with('"')
+                                && tail.starts_with("\"\"")
+                                && !tail.starts_with("\"\"\"")
+                            {
+                                return Err(super::tagged::invalid_block_opening(start));
+                            }
+                        } else if token == Kind::Hash
+                            && body == "\""
+                            && tail.starts_with('"')
+                            && !tail.starts_with("\"\"")
+                        {
+                            opener = Some(end - 2);
+                        }
                     }
                     values.push(value);
                     self.skip_whitespace();
