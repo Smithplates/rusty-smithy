@@ -302,16 +302,30 @@ fn reports_inherited_indexed_on_non_service_at_its_origin() {
 #[test_case("range(min:2,max:1)", "integer", "1", "min 2 exceeds max 1"; "reversed range")]
 #[test_case("range(min:128)", "byte", "1", "128 does not fit byte"; "out of type range")]
 #[test_case("range(min:2,max:128)", "byte", "1", "128 does not fit byte"; "invalid peer suppresses usable minimum")]
-fn invalid_bounds_report_only_the_definition(bounds: &str, kind: &str, wire: &str, reason: &str) {
+#[test_case("enum([{value:1}])", "string", "\"1\"", "expected string"; "malformed legacy enum wire")]
+#[test_case("enum([])", "string", "\"missing\"", "length min 1"; "empty legacy enum")]
+#[test_case("enum([{name:\"X\"}])", "string", "\"missing\"", "missing required member value"; "absent legacy enum wire")]
+#[test_case("idRef(failWhenMissing:1)", "string", "\"invalid\"", "expected boolean"; "malformed reference constraint")]
+fn invalid_constraints_report_only_the_definition(
+    annotation: &str,
+    kind: &str,
+    wire: &str,
+    reason: &str,
+) {
     let source =
-        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} {kind} t\n@t({wire}) string Z");
+        format!("{HEADER}@t({wire}) string A\n@trait @{annotation} {kind} t\n@t({wire}) string Z");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("bounds", &doc)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
-    assert_eq!(&source[finding.primary.span.clone()], format!("@{bounds}"));
-    let constraint = bounds.split_once('(').map_or(bounds, |(name, _)| name);
+    assert_eq!(
+        &source[finding.primary.span.clone()],
+        format!("@{annotation}")
+    );
+    let constraint = annotation
+        .split_once('(')
+        .map_or(annotation, |(name, _)| name);
     assert!(
         matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason: actual, .. }
             if trait_id == &format!("smithy.api#{constraint}") && actual.contains(reason)),
@@ -319,11 +333,53 @@ fn invalid_bounds_report_only_the_definition(bounds: &str, kind: &str, wire: &st
     );
 }
 
-#[test_case("range(min:2)", "1", "range min 2"; "valid bound checks both applications")]
-#[test_case("range(min:128)", "false", "expected byte"; "invalid bound preserves node type checks")]
-fn independent_application_errors_survive(bounds: &str, wire: &str, reason: &str) {
-    let source =
-        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} byte t\n@t({wire}) string Z");
+#[test_case("intEnum t { X\n}", "1", "2"; "missing integer wire")]
+#[test_case("enum t { X = \"\"\n}", "\"a\"", "\"b\""; "empty string wire")]
+fn incomplete_enum_reports_only_the_definition(definition: &str, first: &str, last: &str) {
+    let source = format!("{HEADER}@t({first}) string A\n@trait {definition}\n@t({last}) string Z");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("enum", &doc)]);
+    assert!(
+        matches!(report.diagnostics.as_slice(), [finding] if matches!(
+            &finding.kind, DiagnosticKind::InvalidEnumValue(id, _) if id == "example.schema#t$X"
+        )),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
+#[test_case("@uniqueItems(1) list t { member: String }", "[\"a\",\"a\"]", "uniqueItems"; "duplicate list items")]
+#[test_case("structure t { @required(1) v: String }", "{}", "required"; "missing member")]
+#[test_case("structure t { @required(1) v: Document }", "v:null", "required"; "null document")]
+fn invalid_marker_reports_only_the_definition(definition: &str, wire: &str, marker: &str) {
+    let source = format!("{HEADER}@t({wire}) string A\n@trait {definition}\n@t({wire}) string Z");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("marker", &doc)]);
+    assert!(
+        matches!(report.diagnostics.as_slice(), [finding] if matches!(
+            &finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
+                if trait_id == &format!("smithy.api#{marker}") && reason.contains("expected structure")
+        )),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
+#[test_case("@range(min:2) byte t", "1", "range min 2"; "valid bound checks both applications")]
+#[test_case("@range(min:128) byte t", "false", "expected byte"; "invalid bound preserves node type checks")]
+#[test_case("@enum([]) string t", "false", "expected string"; "invalid enum preserves node type checks")]
+#[test_case("@enum([{value:\"v\"}]) string t", "\"x\"", "not a member"; "valid enum checks both applications")]
+#[test_case("intEnum t { X\n}", "false", "expected intEnum"; "incomplete integer enum checks type")]
+#[test_case("enum t { X = \"\"\n}", "false", "expected enum"; "incomplete string enum checks type")]
+#[test_case("intEnum t { X = 1\n}", "2", "expected intEnum"; "complete enum checks membership")]
+#[test_case("intEnum t { X = 1\nY = 1\n}", "2", "expected intEnum"; "duplicate wires still check membership")]
+#[test_case("@uniqueItems list t { member: String }", "[\"a\",\"a\"]", "duplicate item"; "valid uniqueness marker")]
+#[test_case("structure t { @required v: String }", "{}", "missing required"; "valid required marker")]
+#[test_case("@sparse(1) list t { member: String }", "[null]", "null in non-sparse"; "invalid sparse marker")]
+#[test_case("@uniqueItems(1) list t { member: String }", "[1]", "expected string"; "invalid uniqueness preserves element checks")]
+#[test_case("structure t { @required(1) v: String }", "v:1", "expected string"; "invalid required preserves member checks")]
+fn independent_application_errors_survive(definition: &str, wire: &str, reason: &str) {
+    let source = format!("{HEADER}@t({wire}) string A\n@trait {definition}\n@t({wire}) string Z");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("bounds", &doc)]);
     assert_eq!(

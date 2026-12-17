@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 use super::{
     Model, Schema, ValidationCache, Value, is_valid_number, parse_timestamp, timestamp_fraction,
@@ -93,7 +92,7 @@ impl Model {
                 }
             }
             ("structure" | "union", Value::Object(entries)) => {
-                let index = Rc::clone(cache.member_index(self, shape));
+                let index = cache.member_index(self, shape);
                 for (name, item) in entries {
                     for member in index.named(name).into_iter().flatten() {
                         if let Some(schema) = self.schema(&member.definition.target) {
