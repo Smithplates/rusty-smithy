@@ -23,11 +23,21 @@ events as `severity ID shape line:column message`. Pass `--regenerate` to
 refresh it.
 
 - Duplicate indexes break ties by member name. Gaps point at the next index.
+- The Java pin accepts explicit IDL `@idx(01)`. Rust follows the
+  [IDL number grammar](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-Number)
+  and rejects leading zeros in parsed and constructed index numbers.
 - An inherited missing index names the consumer but points at the mixin
   declaration. An index on the mixin itself fails `TraitTarget`.
 - `events.smithy` omits indexes on streaming blob and union references,
   an event header and an event payload. The streaming union's variant
   still has an index.
+- Java rejects `@eventHeader` and `@eventPayload` on the same member with
+  `TraitConflict`. Two payload members or two members targeting streaming
+  shapes fail `ExclusiveStructureMemberTrait`, even if one member has an
+  index. These errors also occur without `@indexed`. Running the pinned
+  `IndexedTraitValidator` alone on these models emits no events. The Rust
+  index pass preserves the exemptions; general trait conflict and
+  exclusivity validation is outside #37.
 - `service.smithy` reaches an unindexed union through a list. Java calls
   it "Structure" in the diagnostic and ignores `Unreachable`.
 - Java rejects numeric `eventHeader`, `eventPayload`, and `streaming`
