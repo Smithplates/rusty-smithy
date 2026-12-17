@@ -436,6 +436,8 @@ fn reports_unattached_member_and_shape_documentation() {
 #[test_case("structure S {}\napply S$name { @required }", "S$name", DiagnosticKind::UnknownApplyTarget("example.traits#S$name".into()); "block")]
 #[test_case("apply String @tags", "String", DiagnosticKind::ImmutablePrelude("smithy.api#String".into()); "immutable prelude")]
 #[test_case("@String string S", "String", DiagnosticKind::NotATrait("smithy.api#String".into()); "prelude data")]
+#[test_case("apply smithy.api#TraitDiffRule @tags", "smithy.api#TraitDiffRule", DiagnosticKind::UnknownApplyTarget("smithy.api#TraitDiffRule".into()); "private prelude apply outside defining namespace")]
+#[test_case("@smithy.api#TraitDiffRule string S", "smithy.api#TraitDiffRule", DiagnosticKind::UnknownTrait("smithy.api#TraitDiffRule".into()); "private prelude trait outside defining namespace")]
 #[test_case("@S string S", "S", DiagnosticKind::NotATrait("example.traits#S".into()); "user data")]
 #[test_case("@trait structure T {}\nstructure S { x: T }", "T", DiagnosticKind::TraitTarget("example.traits#T".into()); "trait as data")]
 #[test_case("@trait list T { member: String }\nmap M { key: T value: String }", "T", DiagnosticKind::TraitTarget("example.traits#T".into()); "list trait as map key")]
@@ -782,6 +784,34 @@ fn resolves_private_prelude_trait_arguments_in_defining_namespace(
     );
 }
 
+#[test_case("apply TraitDiffRule @documentation(\"extra\")", "TraitDiffRule", &DiagnosticKind::ImmutablePrelude("smithy.api#TraitDiffRule".into()); "apply to shape")]
+#[test_case("apply TraitDiffRule$change @documentation(\"extra\")", "TraitDiffRule$change", &DiagnosticKind::ImmutablePrelude("smithy.api#TraitDiffRule$change".into()); "apply to member")]
+#[test_case("@TraitDiffRule string S", "TraitDiffRule", &DiagnosticKind::NotATrait("smithy.api#TraitDiffRule".into()); "use as trait")]
+#[test_case("apply TraitDiffRule$missing @documentation(\"extra\")", "TraitDiffRule$missing", &DiagnosticKind::UnknownApplyTarget("smithy.api#TraitDiffRule$missing".into()); "apply to missing member")]
+fn diagnoses_imported_private_prelude_applications(
+    body: &str,
+    reference: &str,
+    expected: &DiagnosticKind,
+) {
+    let import = "smithy.api#TraitDiffRule";
+    let source = format!("namespace smithy.api\nuse {import}\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("test", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected a single application diagnostic");
+    };
+    assert_eq!(&error.kind, expected);
+    assert_eq!(error.primary.source, "test");
+    assert_eq!(&source[error.primary.span.clone()], reference);
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "test");
+    assert_eq!(&source[related.span.clone()], import);
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first, error.clone().into());
+}
+
 #[test_case(
     "defs#Data", "@Data", "Data", &[DiagnosticKind::NotATrait("defs#Data".into())];
     "imported user data is not a trait"
@@ -910,6 +940,7 @@ fn rejects_duplicate_decoded_argument() {
 :0)"#, r#""\q""#, "expected identifier or quoted key"; "shorthand key")]
 #[test_case(r#"@t("\q")"#, r#""\q""#, "invalid string literal"; "positional string")]
 #[test_case("@t(a#B:0)", ":", "expected ) after trait value"; "qualified ID is not a key")]
+#[test_case("@t(x:1e, /// : café\r\n \"unterminated", "1e", "expected node value"; "invalid exponent before unrelated quote")]
 fn preserves_trait_argument_errors(annotation: &str, bad: &str, message: &str) {
     let source = format!("{HEADER}{annotation} string S");
     let error = parse_document(&source).unwrap_err();
@@ -929,11 +960,19 @@ fn preserves_trait_argument_errors(annotation: &str, bad: &str, message: &str) {
 #[test_case("apply S @a ", "@", "b"; "second singular trait")]
 #[test_case("apply S { ", "string", " T }"; "declaration in block")]
 #[test_case("structure S { @t ", "}", ""; "missing member")]
+#[test_case("@tstring ", "S", ""; "trait ID consumes shape keyword")]
+#[test_case("structure S { @ta", ":", " String }"; "trait ID consumes member name")]
 #[test_case("apply S @t\n", "use", " a#T"; "late import")]
 fn rejects_invalid_traits(before: &str, bad: &str, after: &str) {
     let prefix = format!("{HEADER}{before}");
     let error = parse_document(&format!("{prefix}{bad}{after}")).unwrap_err();
     assert_eq!(error.span, prefix.len()..prefix.len() + bad.len());
+}
+
+#[test_case("@t()string S"; "shape after closing paren")]
+#[test_case("structure S { @t()a: String }"; "member after closing paren")]
+fn accepts_traits_without_whitespace_at_token_boundaries(body: &str) {
+    assert!(parse_document(&format!("{HEADER}{body}")).is_ok());
 }
 
 #[test]

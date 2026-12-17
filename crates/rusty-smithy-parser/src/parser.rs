@@ -7,7 +7,7 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Annotations, Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement,
+    Annotations, Document, Member, Node, Shape, ShapeKind, SimpleType, SpannedText, Statement,
     StatementKind, Target, Version,
 };
 
@@ -43,16 +43,7 @@ impl std::error::Error for ParseError {}
 /// Returns a located error for malformed or unsupported syntax, unsupported
 /// versions, duplicate names or more than 64 nested node containers.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
-    let mut parser = Parser {
-        source,
-        current: next_token(source, 0, false),
-        effective_version: Version::V2_0,
-        documentation: Vec::new(),
-        dangling_documentation: Vec::new(),
-        adjacent_documentation: None,
-        #[cfg(test)]
-        preview_2_1: false,
-    };
+    let mut parser = Parser::new(source);
     parser.skip_whitespace();
     let mut statements = parser
         .documentation
@@ -131,7 +122,20 @@ struct Parser<'a> {
     preview_2_1: bool,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            current: next_token(source, 0, false),
+            effective_version: Version::V2_0,
+            documentation: Vec::new(),
+            dangling_documentation: Vec::new(),
+            adjacent_documentation: None,
+            #[cfg(test)]
+            preview_2_1: false,
+        }
+    }
+
     fn supports_2_1_syntax(&self) -> bool {
         #[cfg(test)]
         if self.preview_2_1 {
@@ -374,10 +378,11 @@ impl Parser<'_> {
             return Err(self.error("inline collections require Smithy 2.1"));
         }
         let first = self.expect(Kind::Identifier, "expected member target")?;
+        let first_end = first.end;
         let id = self.parse_shape_id(first, IdContext::Target)?;
         let end = id.end;
         let text = self.name(id);
-        let target = if text.value.contains('#') {
+        let target = if end > first_end {
             Target::Absolute(text)
         } else {
             Target::Relative(text)
@@ -405,17 +410,14 @@ impl Parser<'_> {
             let kind = if key.value == "version" {
                 StatementKind::Version(self.parse_version()?)
             } else {
-                let value = self.parse_node(0, false)?;
-                if matches!(
+                let value = if matches!(
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
-                ) && value.string_value().is_none()
-                {
-                    return Err(ParseError {
-                        span: value.span,
-                        message: "expected string for operation suffix",
-                    });
-                }
+                ) {
+                    self.parse_operation_suffix()?
+                } else {
+                    self.parse_node(0, false)?
+                };
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;
@@ -425,13 +427,32 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
-        let value = self.parse_string("expected quoted version string")?;
-        self.effective_version = select_version(&value.value).map_err(|message| ParseError {
-            span: value.span.clone(),
-            message,
-        })?;
+    fn parse_operation_suffix(&mut self) -> Result<Node, ParseError> {
+        const EXPECTED_SUFFIX: &str = "expected string for operation suffix";
+        // A boolean or null spelling can also begin a shape ID.
+        let is_bare_keyword = self.current.kind == Kind::Identifier
+            && matches!(self.text(), "true" | "false" | "null")
+            && !self.source[self.current.span.end..].starts_with(['.', '#', '$']);
+        if self.current.kind == Kind::Number || is_bare_keyword {
+            return Err(self.error(EXPECTED_SUFFIX));
+        }
+        let value = self.parse_node(0, false)?;
+        if value.string_value().is_none() {
+            return Err(ParseError {
+                span: value.span,
+                message: EXPECTED_SUFFIX,
+            });
+        }
         Ok(value)
+    }
+
+    fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
+        let value = self.decode_current_string("expected quoted version string")?;
+        self.effective_version = select_version(&value).map_err(|message| self.error(message))?;
+        Ok(SpannedText {
+            value,
+            span: self.advance(),
+        })
     }
 }
 
@@ -454,13 +475,9 @@ fn select_version(value: &str) -> Result<Version, &'static str> {
 #[cfg(test)]
 fn preview(source: &str) -> Parser<'_> {
     Parser {
-        source,
         current: next_token(source, 0, true),
-        effective_version: Version::V2_0,
-        documentation: Vec::new(),
-        adjacent_documentation: None,
-        dangling_documentation: Vec::new(),
         preview_2_1: true,
+        ..Parser::new(source)
     }
 }
 
@@ -468,7 +485,7 @@ fn preview(source: &str) -> Parser<'_> {
 mod tests {
     use test_case::test_case;
 
-    use super::{ShapeKind, StatementKind, Version, parse_document, preview};
+    use super::{Parser, ShapeKind, StatementKind, Version, parse_document, preview};
 
     #[test_case("1", " "; "one")]
     #[test_case("2147483648", "\t"; "signed overflow deferred")]
@@ -524,6 +541,8 @@ mod tests {
 
     #[test_case("2", "expected quoted version string"; "unquoted value")]
     #[test_case("\"2", "expected quoted version string"; "unterminated string")]
+    #[test_case("[", "expected quoted version string"; "unterminated array")]
+    #[test_case(r#""2\q""#, "expected quoted version string"; "invalid escape")]
     #[test_case("\"2.\"", "malformed Smithy version"; "missing minor")]
     #[test_case("\"\"", "malformed Smithy version"; "empty string")]
     #[test_case("\"1.0\"", "unsupported Smithy version"; "unsupported major")]
@@ -531,10 +550,31 @@ mod tests {
     #[test_case("\"\"\"\n2.1\"\"\"", "unsupported Smithy version"; "unsupported text block version")]
     #[test_case("\"\"\"\n2.0\n\"\"\"", "malformed Smithy version"; "trailing newline in text block")]
     fn rejects_invalid_versions_at_the_value(value: &str, message: &str) {
-        let input = format!("$version: {value}");
+        let prefix = "$version: ";
+        let input = format!("{prefix}{value}");
         let error = parse_document(&input).unwrap_err();
         assert_eq!(error.message, message, "{input}");
-        assert_eq!(&input[error.span], value);
+        assert_eq!(error.span, prefix.len()..input.len(), "{input}");
+    }
+
+    #[test_case("$version: ", "\"3\"", "unsupported Smithy version"; "unsupported version")]
+    #[test_case("$x: true\n$", "x", "duplicate control key"; "duplicate control key")]
+    #[test_case("$x: { x: true ", r#""\u0078""#, "duplicate object key"; "duplicate object key")]
+    #[test_case("$operationOutputSuffix: ", "2", "expected string for operation suffix"; "numeric suffix")]
+    #[test_case("$operationInputSuffix: ", "true", "expected string for operation suffix"; "true suffix")]
+    #[test_case("$operationOutputSuffix: ", "false", "expected string for operation suffix"; "false suffix")]
+    #[test_case("$operationInputSuffix: ", "null", "expected string for operation suffix"; "null suffix")]
+    fn rejects_current_token_without_lexing_the_next_token(
+        prefix: &str,
+        token: &str,
+        message: &str,
+    ) {
+        let source = format!("{prefix}{token}\"unterminated");
+        let mut parser = Parser::new(&source);
+        let error = parser.parse_controls(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.message, message);
+        assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+        assert_eq!(parser.current.span, error.span);
     }
 
     #[test_case("$\"\"\"\nversion\"\"\": \"2.0\"", "\"\"\"\nversion\"\"\""; "text block key")]

@@ -277,7 +277,7 @@ fn rejects_invalid_json(fields: &str, reason: &str) {
 )]
 #[test_case(
     r#""Smithy.Api#string":{"type":"string"}"#,
-    "case-insensitive shape ID collision: Smithy.Api#string and smithy.api#String"; "prelude root alias"
+    "invalid user shape ID: Smithy.Api#string"; "prelude root alias"
 )]
 #[test_case(
     r#""a#A":{"type":"structure","members":{"item":{"target":"a#Empty","traits":{"smithy.api#required":{}}}}},
