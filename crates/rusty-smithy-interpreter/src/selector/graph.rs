@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{EntityRef, Model, ResolvedShape, Traits, UNIT, prelude};
+use crate::{EntityRef, Model, ResolvedShape, Traits, prelude};
 
 #[derive(Clone)]
 pub(super) struct Vertex<'a> {
@@ -75,7 +75,7 @@ impl<'a> Graph<'a> {
         for index in 0..graph.nodes.len() {
             let traits = graph.nodes[index].traits;
             for id in traits.keys() {
-                graph.edge(index, "trait", id);
+                let _ = graph.edge(index, "trait", id);
             }
         }
         graph
@@ -98,10 +98,12 @@ impl<'a> Graph<'a> {
         });
     }
 
-    fn edge(&mut self, source: usize, label: &'static str, target: &str) {
-        if let Some(&dest) = self.ids.get(target) {
-            self.link(source, label, dest);
-        }
+    fn edge(&mut self, source: usize, label: &'static str, target: &str) -> bool {
+        let Some(&dest) = self.ids.get(target) else {
+            return false;
+        };
+        self.link(source, label, dest);
+        true
     }
 
     fn link(&mut self, source: usize, label: &'static str, dest: usize) {
@@ -110,9 +112,7 @@ impl<'a> Graph<'a> {
     }
 
     fn relationship(&mut self, source: usize, label: &'static str, target: &'a str) {
-        if let Some(&dest) = self.ids.get(target) {
-            self.link(source, label, dest);
-        } else {
+        if !self.edge(source, label, target) {
             self.missing.push((source, label, target));
         }
     }
@@ -131,7 +131,7 @@ impl<'a> Graph<'a> {
                 "input" | "output" | "error" => "structure",
                 "resource" => "resource",
                 "identifier" => "string",
-                "property" => "",
+                "" | "property" => "dataType",
                 _ => "operation",
             };
             let dest = *missing_targets.entry((target, kind)).or_insert_with(|| {
@@ -145,24 +145,31 @@ impl<'a> Graph<'a> {
             let Some(&owner) = self.ids.get(*id) else {
                 continue;
             };
-            if matches!(
-                self.nodes[owner].kind,
-                "structure" | "union" | "list" | "map" | "enum" | "intEnum"
-            ) {
+            let inherited: &[(&str, &str)] = match self.nodes[owner].kind {
+                "structure" | "union" | "list" | "map" | "enum" | "intEnum" => {
+                    &[("member", "member")]
+                }
+                "service" => &[
+                    ("operation", "operation"),
+                    ("resource", "resource"),
+                    ("error", "structure"),
+                ],
+                _ => &[],
+            };
+            for &(label, kind) in inherited {
                 let dest = graph.nodes.len();
-                graph.push(String::new(), "member", &NO_TRAITS);
-                graph.link(owner, "member", dest);
+                graph.push(String::new(), kind, &NO_TRAITS);
+                graph.link(owner, label, dest);
             }
         }
         (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
-    fn member(&mut self, root: &str, name: &str, target: Option<&str>) {
-        let member = format!("{root}${name}");
-        self.edge(self.ids[root], "member", &member);
+    fn member(&mut self, root: &str, name: &str, target: Option<&'a str>) {
+        let index = self.ids[&format!("{root}${name}")];
+        self.link(self.ids[root], "member", index);
         if let Some(target) = target {
-            let index = self.ids[&member];
-            self.edge(index, "", target);
+            self.relationship(index, "", target);
             self.nodes[index].unresolved_member = self.nodes[index].forward.is_empty();
         }
     }
@@ -189,13 +196,8 @@ impl<'a> Graph<'a> {
         }
         match shape {
             ResolvedShape::Operation(op) => {
-                for (label, target) in [("input", &op.input), ("output", &op.output)] {
-                    if target != UNIT {
-                        self.relationship(source, label, target);
-                    }
-                }
-                for error in &op.errors {
-                    self.relationship(source, "error", error);
+                for (label, target) in op.effective_relationships() {
+                    self.relationship(source, label, target);
                 }
             }
             _ => {

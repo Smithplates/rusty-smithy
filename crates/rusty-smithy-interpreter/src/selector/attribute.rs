@@ -90,7 +90,7 @@ impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
         use Segment::Name;
 
-        // An unavailable mixin can contribute a member, but its attributes are unknown.
+        // Relationships from an unavailable mixin have unknown target attributes.
         if vertex.id.is_empty() {
             return false;
         }
