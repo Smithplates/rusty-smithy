@@ -116,6 +116,16 @@ fn late_version_requires_colon(prefix: &str) {
 #[test_case("[#re \"a\u{1}b\"]", "2.1"; "invalid quoted body in array")]
 #[test_case("{x: #hex \"\"\"\na\u{1}b\n\"\"\"}", "2"; "invalid block body in object")]
 #[test_case("#re \"a\u{1}b\"", "2"; "invalid quoted body before newline")]
+#[test_case("#re 42", "2.1"; "numeric body")]
+#[test_case("#hex false", "2"; "boolean body")]
+#[test_case("#b null", "2.1"; "null body")]
+#[test_case("#re example#Shape$member", "2.1"; "shape ID body")]
+#[test_case("#timestamp [1, true]", "2.1"; "array body")]
+#[test_case("#re {key: null}", "2"; "object body")]
+#[test_case("{key: #re 42}", "2.1"; "numeric body before object delimiter")]
+#[test_case("{key: #re next: 1}", "2.1"; "missing body before object key")]
+#[test_case("[#re false, 1]", "2.1"; "boolean body before array separator")]
+#[test_case("#re 01", "2.1"; "invalid number body")]
 fn incomplete_tag_reports_same_error_before_version(value: &str, version: &str) {
     let control = format!("$x: {value}\n");
     let declaration = format!("$version: \"{version}\"\n");
@@ -124,6 +134,47 @@ fn incomplete_tag_reports_same_error_before_version(value: &str, version: &str) 
     assert_eq!(late.message, early.message);
     assert_eq!(late.span.start + declaration.len(), early.span.start);
     assert_eq!(late.span.len(), early.span.len());
+}
+
+#[test_case("$x: #re \"ok\"\n", "x"; "plain duplicate after tag")]
+#[test_case("$x: [String#re\"ok\"]\n", r#""\u0078""#; "decoded duplicate after adjacent tag")]
+fn duplicate_control_reports_same_error_before_version(prefix: &str, key: &str) {
+    let controls = format!("{prefix}${key}: true\n");
+    let version = "$version:\"2.1\"\n";
+    let early = parse_document(&format!("{version}{controls}")).unwrap_err();
+    let late = parse_document(&format!("{controls}{version}")).unwrap_err();
+    assert_eq!(early.message, "duplicate control key");
+    assert_eq!(late.message, early.message);
+    assert_eq!(late.span, prefix.len() + 1..prefix.len() + 1 + key.len());
+    assert_eq!(
+        early.span,
+        late.span.start + version.len()..late.span.end + version.len()
+    );
+}
+
+#[test_case("$x: #re $other: true\n"; "control on the same line")]
+#[test_case("$x: #re 42\n$other true\n"; "control missing a colon")]
+#[test_case("$x: #re 42\nnamespace example\n"; "version after namespace")]
+#[test_case("$x: #re [1\n"; "unclosed tag body")]
+#[test_case("$x: #re \"ok\"\n$x: true\n$other true\n"; "malformed control after duplicate")]
+fn recovery_does_not_skip_to_an_unrelated_version(controls: &str) {
+    let before_version = parse_document(controls).unwrap_err();
+    let with_version = parse_document(&format!("{controls}$version:\"2.1\"\n")).unwrap_err();
+    assert_eq!(with_version, before_version);
+}
+
+#[test_case("", 4..5, "expected node value"; "omitted version after non-string body")]
+#[test_case("$version:\"2.0\"", 4..5, "expected node value"; "legacy version after non-string body")]
+#[test_case("$version:\"2.1\"", 8..10, "expected string after tag"; "latest version after non-string body")]
+fn numeric_tag_body_uses_declared_grammar(
+    version: &str,
+    span: std::ops::Range<usize>,
+    message: &str,
+) {
+    let source = format!("$x: #re 42\n{version}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(error.span, span);
 }
 
 #[test_case("2.1"; "explicit minor")]

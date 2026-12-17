@@ -18,12 +18,20 @@ pub(super) fn invalid_block_opening(start: usize) -> ParseError {
 impl Parser<'_> {
     pub(super) fn parse_tagged_literal(
         &mut self,
+        depth: usize,
         position: NodeContext,
         choices: &mut BlockChoices,
     ) -> Result<NodeKind, ParseError> {
         let hash = self.advance();
         if self.current.kind != Kind::Identifier {
-            return self.incomplete_tag(hash.start, "expected tag name after #");
+            self.defer_control_error(self.error("expected tag name after #"))?;
+            if self.current.kind != Kind::Invalid || !self.text().starts_with('"') {
+                self.current = super::Token {
+                    kind: Kind::Hash,
+                    span: hash,
+                };
+            }
+            return Ok(NodeKind::String(String::new()));
         }
         let name = self.advance();
         self.skip_space();
@@ -40,7 +48,25 @@ impl Parser<'_> {
             return Ok(NodeKind::String(String::new()));
         }
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
-            return self.incomplete_tag(hash.start, "expected string after tag");
+            self.defer_control_error(self.error("expected string after tag"))?;
+            // Parse one non-string body in the same grammar. Leave separators,
+            // closing delimiters, and keys to the enclosing parser.
+            match self.current.kind {
+                kind @ (Kind::Number | Kind::Identifier | Kind::LeftBrace | Kind::LeftBracket)
+                    if kind != Kind::Identifier
+                        || !self.is_followed_by_colon(self.current.span.end) =>
+                {
+                    drop(self.parse_value_kind(depth, position, choices)?);
+                }
+                Kind::Invalid => {}
+                _ => {
+                    self.current = super::Token {
+                        kind: Kind::Hash,
+                        span: hash.start..name.end,
+                    };
+                }
+            }
+            return Ok(NodeKind::String(String::new()));
         }
         match self.decode_tag(name) {
             Ok(value) => Ok(value),
@@ -49,22 +75,6 @@ impl Parser<'_> {
                 Ok(NodeKind::String(String::new()))
             }
         }
-    }
-
-    fn incomplete_tag(
-        &mut self,
-        start: usize,
-        message: &'static str,
-    ) -> Result<NodeKind, ParseError> {
-        self.defer_control_error(self.error(message))?;
-        // Consume a malformed quoted body, but leave a delimiter for its container.
-        if self.current.kind != Kind::Invalid || !self.text().starts_with('"') {
-            self.current = super::Token {
-                kind: Kind::Hash,
-                span: start..self.current.span.start,
-            };
-        }
-        Ok(NodeKind::String(String::new()))
     }
 
     fn decode_tag(&self, name: std::ops::Range<usize>) -> Result<NodeKind, ParseError> {

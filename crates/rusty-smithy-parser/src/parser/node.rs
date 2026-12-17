@@ -90,7 +90,7 @@ impl Parser<'_> {
         })
     }
 
-    fn decode_current_key(&self) -> Result<SpannedText, ParseError> {
+    pub(super) fn decode_current_key(&self) -> Result<SpannedText, ParseError> {
         const EXPECTED_KEY: &str = "expected identifier or quoted key";
         let span = self.current.span.clone();
         match self.current.kind {
@@ -190,11 +190,31 @@ impl Parser<'_> {
         context: NodeContext,
         choices: &mut BlockChoices,
     ) -> Result<Node, ParseError> {
-        const EXPECTED_SUFFIX: &str = "expected string for operation suffix";
         if context == NodeContext::TraitShorthand {
             self.split_shorthand_token(choices);
         }
         let start = self.current.span.start;
+        let kind = self.parse_value_kind(depth, context, choices)?;
+        let node = Node {
+            span: start..self.current.span.end,
+            kind,
+        };
+        if context == NodeContext::OperationSuffix && node.string_value().is_none() {
+            self.defer_control_error(ParseError {
+                span: node.span.clone(),
+                message: "expected string for operation suffix",
+            })?;
+        }
+        let _ = self.advance();
+        Ok(node)
+    }
+
+    pub(super) fn parse_value_kind(
+        &mut self,
+        depth: usize,
+        context: NodeContext,
+        choices: &mut BlockChoices,
+    ) -> Result<NodeKind, ParseError> {
         let kind = match self.current.kind {
             Kind::LeftBrace | Kind::LeftBracket if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
                 return Err(self.error("node nesting exceeds 64 containers"));
@@ -259,25 +279,16 @@ impl Parser<'_> {
             }
             Kind::Identifier => self.parse_node_identifier(context, choices)?,
             Kind::Hash if self.supports_2_1_syntax() => {
-                self.parse_tagged_literal(context, choices)?
+                self.parse_tagged_literal(depth, context, choices)?
             }
-            Kind::Hash if tagged_literal_name(&self.source[start..]).is_some() => {
+            Kind::Hash
+                if tagged_literal_name(&self.source[self.current.span.start..]).is_some() =>
+            {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
             _ => return Err(self.error("expected node value")),
         };
-        let node = Node {
-            span: start..self.current.span.end,
-            kind,
-        };
-        if context == NodeContext::OperationSuffix && node.string_value().is_none() {
-            self.defer_control_error(ParseError {
-                span: node.span.clone(),
-                message: EXPECTED_SUFFIX,
-            })?;
-        }
-        let _ = self.advance();
-        Ok(node)
+        Ok(kind)
     }
 
     pub(super) fn parse_trait_value(
@@ -341,7 +352,7 @@ impl Parser<'_> {
         })
     }
 
-    fn is_followed_by_colon(&self, end: usize) -> bool {
+    pub(super) fn is_followed_by_colon(&self, end: usize) -> bool {
         after_trivia(&self.source[end..]).starts_with(':')
     }
 

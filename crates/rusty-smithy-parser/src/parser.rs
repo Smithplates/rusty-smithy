@@ -689,8 +689,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    // Only the speculative 2.1 pass needs to finish a malformed control to
-    // discover the version. Never return its placeholder as a parsed value.
+    // Only the speculative 2.1 pass can defer an error while locating the version.
     fn defer_control_error(&mut self, error: ParseError) -> Result<(), ParseError> {
         if self.control_version.is_some() || !self.supports_2_1_syntax() {
             return Err(error);
@@ -703,7 +702,11 @@ impl<'a> Parser<'a> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.parse_unique_key(|key| keys.insert(key), "duplicate control key")?;
+            let key = self.decode_current_key()?;
+            if !keys.insert(key.value.clone()) {
+                self.defer_control_error(self.error("duplicate control key"))?;
+            }
+            let _ = self.advance();
             let is_version = key.value == "version";
             if is_version {
                 // The decoded key identifies the declaration even if its delimiter is missing.
