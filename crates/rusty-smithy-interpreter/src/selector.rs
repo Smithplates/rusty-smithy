@@ -9,7 +9,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
     indexes, traits,
 };
-use graph::Graph;
+use graph::{Graph, Vertex};
 
 mod attribute;
 mod graph;
@@ -120,11 +120,68 @@ enum Step<'a> {
     TopDown(Vec<Predicate<'a>>),
 }
 
+// An unknown arm cannot prove a match or its negation. A true alternative
+// decides a union; a false filter decides a sequence.
+fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> Option<bool> {
+    let mut result = Some(!decisive);
+    for value in results {
+        if value == Some(decisive) {
+            return value;
+        }
+        if value.is_none() {
+            result = None;
+        }
+    }
+    result
+}
+
 impl Step<'_> {
+    // Local arms either retain their input or emit nothing. Keep one error
+    // value through the entire expression, never across a traversal.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Type(_) | Self::Attribute(_) => true,
+            Self::Union(args) => args.iter().all(Selector::is_local),
+            Self::Test(args) => args.iter().all(|arg| arg.steps.is_local()),
+            Self::Not(arg) | Self::In(arg) => arg.steps.is_local(),
+            _ => false,
+        }
+    }
+
+    fn local_match(&self, node: &Vertex<'_>, error: &str) -> Option<bool> {
+        match self {
+            Self::Type(name) => Some(is_kind(node.kind, name)),
+            Self::Attribute(attr) => attr.error_match(node, error),
+            Self::Union(args) => {
+                local_result(args.iter().map(|arg| arg.local_match(node, error)), true)
+            }
+            Self::Test(args) => local_result(
+                args.iter().map(|arg| arg.steps.local_match(node, error)),
+                true,
+            ),
+            Self::Not(arg) => arg.steps.local_match(node, error).map(|value| !value),
+            Self::In(arg) => arg.steps.local_match(node, error),
+            _ => None,
+        }
+    }
+
     fn is_filter(&self) -> bool {
         matches!(
             self,
             Self::Type(_) | Self::Attribute(_) | Self::Test(_) | Self::Not(_) | Self::In(_)
+        )
+    }
+}
+
+impl Selector<'_> {
+    fn is_local(&self) -> bool {
+        self.steps.iter().all(Step::is_local)
+    }
+
+    fn local_match(&self, node: &Vertex<'_>, error: &str) -> Option<bool> {
+        local_result(
+            self.steps.iter().map(|step| step.local_match(node, error)),
+            false,
         )
     }
 }
@@ -378,13 +435,43 @@ impl Graph<'_> {
     }
 
     fn advance(&self, step: &Step<'_>, mut current: Rc<Matches>, goal: Goal) -> Output {
+        if matches!(
+            step,
+            Step::Attribute(_) | Step::Union(_) | Step::Test(_) | Step::Not(_) | Step::In(_)
+        ) && current
+            .range(self.root_count..)
+            .any(|&i| self.nodes[i].required_trait.is_some())
+            && step.is_local()
+        {
+            let mut retained = Matches::new();
+            Rc::make_mut(&mut current).retain(|&i| {
+                let node = &self.nodes[i];
+                if node.required_trait.is_none() {
+                    return true;
+                }
+                if ["client", "server"]
+                    .iter()
+                    .all(|value| step.local_match(node, value) == Some(true))
+                {
+                    let _ = retained.insert(i);
+                }
+                false
+            });
+            let mut output = self.advance_graph(step, current, goal);
+            Rc::make_mut(&mut output.local).extend(retained);
+            return output;
+        }
+        self.advance_graph(step, current, goal)
+    }
+
+    fn advance_graph(&self, step: &Step<'_>, mut current: Rc<Matches>, goal: Goal) -> Output {
         let mut fixed = Fixed::new();
         match step {
             Step::Type(name) => {
                 Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
             }
             Step::Attribute(attr) => {
-                Rc::make_mut(&mut current).retain(|&i| attr.matches(&self.nodes[i]));
+                Rc::make_mut(&mut current).retain(|&i| attr.matches(&self.nodes[i], None));
             }
             Step::Neighbor(reverse, labels) => {
                 current = Rc::new(
