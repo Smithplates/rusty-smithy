@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle, SpannedText};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, mixins::is_private_from, operation, prelude, reconcile::Candidate,
+    Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, SourceRange, UNIT,
+    has_trait_definition, prelude, shape_id,
 };
 
 mod closure;
@@ -74,6 +74,24 @@ impl ResolvedShape {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Relationship<'a> {
+    pub(super) role: &'static str,
+    pub(super) target: &'a str,
+    // Resource fields can share a target. Locate them by name instead.
+    key: &'a str,
+}
+
+impl<'a> Relationship<'a> {
+    fn new(role: &'static str, target: &'a str) -> Self {
+        Self {
+            role,
+            target,
+            key: target,
+        }
+    }
+}
+
 impl<'a> EntityRef<'a> {
     /// Smithy shape keyword.
     #[must_use]
@@ -84,47 +102,60 @@ impl<'a> EntityRef<'a> {
         }
     }
 
-    pub(super) fn relationships(self) -> Vec<(&'static str, &'a str)> {
+    pub(super) fn relationships(self) -> Vec<Relationship<'a>> {
         let mut edges = Vec::new();
         let resources = match self {
             Self::Service(s) => {
-                edges.extend(s.errors.iter().map(|id| ("errors", id.as_str())));
-                edges.extend(s.operations.iter().map(|id| ("operations", id.as_str())));
+                edges.extend(s.errors.iter().map(|id| Relationship::new("errors", id)));
+                edges.extend(
+                    s.operations
+                        .iter()
+                        .map(|id| Relationship::new("operations", id)),
+                );
                 &s.resources
             }
             Self::Resource(r) => {
-                edges.extend(
-                    r.identifiers
-                        .values()
-                        .map(|id| ("identifiers", id.as_str())),
-                );
-                edges.extend(r.properties.values().map(|id| ("properties", id.as_str())));
+                for (role, fields) in [
+                    ("identifiers", &r.identifiers),
+                    ("properties", &r.properties),
+                ] {
+                    edges.extend(fields.iter().map(|(key, target)| Relationship {
+                        role,
+                        target,
+                        key,
+                    }));
+                }
                 edges.extend(r.bindings());
                 &r.resources
             }
         };
-        edges.extend(resources.iter().map(|id| ("resources", id.as_str())));
+        edges.extend(
+            resources
+                .iter()
+                .map(|id| Relationship::new("resources", id)),
+        );
         edges
     }
 }
 
 #[derive(Default)]
-pub(super) struct Locations(BTreeMap<(&'static str, String), SourceRange>);
+pub(super) struct Locations(BTreeMap<String, BTreeMap<(&'static str, String), SourceRange>>);
 
 impl Locations {
     pub(super) fn resolve(
         &mut self,
+        id: &str,
         source: &str,
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
         properties: &[EntityProperty],
         is_service: bool,
     ) -> ResolvedShape {
-        let mut resolve = |role, text: &SpannedText| {
-            let (target, _) = ShapeId::split(&text.value).resolve(scope, declarations);
-            let _ = self
-                .0
-                .entry((role, target.clone()))
+        let locations = self.0.entry(id.into()).or_default();
+        let mut resolve_target = |role, text: &SpannedText, field: Option<&str>| {
+            let (target, _, _) = shape_id::resolve(&text.value, scope, declarations);
+            let _ = locations
+                .entry((role, field.unwrap_or(&target).to_owned()))
                 .or_insert_with(|| SourceRange::new(source, &text.span));
             target
         };
@@ -136,10 +167,9 @@ impl Locations {
             (&mut resource.operations, &mut resource.resources)
         };
         for property in properties {
+            let mut resolve = |role, text: &SpannedText| resolve_target(role, text, None);
             match &property.kind {
-                Property::Version(text) => {
-                    service.version = Some(text.value.clone());
-                }
+                Property::Version(text) => service.version = Some(text.value.clone()),
                 Property::Operations(ids) => {
                     operations.extend(ids.iter().map(|t| resolve("operations", t)));
                 }
@@ -154,16 +184,18 @@ impl Locations {
                         .iter()
                         .map(|(k, v)| (resolve("rename", k), v.value.clone())),
                 ),
-                Property::Identifiers(entries) => resource.identifiers.extend(
-                    entries
-                        .iter()
-                        .map(|(k, v)| (k.value.clone(), resolve("identifiers", v))),
-                ),
-                Property::Properties(entries) => resource.properties.extend(
-                    entries
-                        .iter()
-                        .map(|(k, v)| (k.value.clone(), resolve("properties", v))),
-                ),
+                Property::Identifiers(entries) | Property::Properties(entries) => {
+                    let (role, fields) = if matches!(property.kind, Property::Identifiers(_)) {
+                        ("identifiers", &mut resource.identifiers)
+                    } else {
+                        ("properties", &mut resource.properties)
+                    };
+                    fields.extend(
+                        entries.iter().map(|(k, v)| {
+                            (k.value.clone(), resolve_target(role, v, Some(&k.value)))
+                        }),
+                    );
+                }
                 Property::Lifecycle(role, t) => {
                     drop(resource.lifecycle.insert(*role, resolve(role.keyword(), t)));
                 }
@@ -180,207 +212,187 @@ impl Locations {
     }
 
     pub(super) fn check<E>(
-        locations: &BTreeMap<String, Self>,
-        model: &Model,
+        &self,
         declarations: &Declarations<'_>,
-        phase: CheckPhase,
+        validate: impl FnOnce(&mut Report<'_, E>) -> Result<(), E>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let mut report = |id: &str, role, target: &str, kind| {
+        validate(&mut |id, edge, kind| {
             let declaration = &declarations[id];
-            emit(locations[id].diagnostic(
-                role,
-                target,
-                kind,
-                || SourceRange::new(declaration.source, &declaration.shape.name.span),
-                declarations,
-            ))
-        };
-        if matches!(phase, CheckPhase::Graph) {
-            return model.check_entity_graph(&mut report);
-        }
-        model.check_relationships(
-            |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
-            |role| is_resource_field(role) == matches!(phase, CheckPhase::ResourceFields),
-            &mut report,
-        )
-    }
-
-    pub(super) fn check_candidate<E>(
-        &self,
-        candidate: &Candidate<'_>,
-        model: &Model,
-        declarations: &Declarations<'_>,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
-        let Some(entity) = candidate.definition.entity() else {
-            return Ok(());
-        };
-        if matches!(entity, EntityRef::Resource(_)) && model.is_mixin(&candidate.id) {
-            return Ok(());
-        }
-        let canonical: BTreeSet<_> = model.shapes[&candidate.id]
-            .entity()
-            .into_iter()
-            .flat_map(EntityRef::relationships)
-            .collect();
-        // Shared edges are checked on the assembled graph at their canonical location.
-        for (role, target) in entity.relationships().into_iter().collect::<BTreeSet<_>>() {
-            if !canonical.contains(&(role, target))
-                && let Err(kind) = model.check_relationship(
-                    &candidate.id,
-                    role,
-                    target,
-                    declarations.get(target).map(|d| d.shape.kind.keyword()),
-                )
-            {
-                emit(self.diagnostic(
-                    role,
-                    target,
-                    kind,
-                    || SourceRange::new(candidate.source, &candidate.shape.name.span),
-                    declarations,
-                ))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn diagnostic(
-        &self,
-        role: &'static str,
-        target: &str,
-        kind: DiagnosticKind,
-        fallback: impl FnOnce() -> SourceRange,
-        declarations: &Declarations<'_>,
-    ) -> Diagnostic {
-        Diagnostic {
-            kind,
-            primary: self
+            let primary = self
                 .0
-                .get(&(role, target.to_owned()))
-                .cloned()
-                .unwrap_or_else(fallback),
-            related: declarations
-                .get(target)
-                .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
-        }
+                .get(id)
+                .map_or_else(
+                    || {
+                        declaration
+                            .members
+                            .get(edge.key)
+                            .map(|span| SourceRange::new(declaration.source, span))
+                    },
+                    |locations| locations.get(&(edge.role, edge.key.to_owned())).cloned(),
+                )
+                .unwrap_or_else(|| declaration.name_range());
+            let related = declarations
+                .get(edge.target)
+                .map(|d| SourceRange::new(d.source, &d.shape.name.span));
+            emit(Diagnostic {
+                kind,
+                primary,
+                related,
+            })
+        })
     }
 }
 
-type Report<'a, E> = dyn FnMut(&str, &'static str, &str, DiagnosticKind) -> Result<(), E> + 'a;
-
-#[derive(Clone, Copy)]
-pub(super) enum CheckPhase {
-    ResourceFields,
-    Remaining,
-    Graph,
-}
-
-fn is_resource_field(role: &str) -> bool {
-    matches!(role, "identifiers" | "properties")
-}
+type Report<'a, E> = dyn FnMut(&str, Relationship<'_>, DiagnosticKind) -> Result<(), E> + 'a;
 
 impl Model {
     /// Validate service and resource targets, bindings, cycles and contextual names.
     ///
     /// # Errors
-    /// Returns the first invalid relationship or closure.
+    /// Returns the first invalid trait definition, relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        let mut report = |_: &str, _, _: &str, kind| Err(kind);
-        self.check_relationships(
-            |id| self.shapes.get(id).map(ResolvedShape::keyword),
-            |_| true,
-            &mut report,
-        )?;
-        self.check_entity_graph(&mut report)
+        let report: &mut Report<'_, _> = &mut |_, _, kind| Err(kind);
+        self.check_entity_targets(|_| true, report)?;
+        self.check_entity_graph(report)?;
+        self.check_resource_bindings(report)
     }
 
-    fn check_relationships<E>(
+    pub(super) fn check_entity_targets<E>(
         &self,
-        keyword: impl Fn(&str) -> Option<&'static str>,
-        should_check: impl Fn(&'static str) -> bool,
+        declared: impl Fn(&str) -> bool,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         for (id, shape) in &self.shapes {
             if let Some(entity) = shape.entity() {
-                if matches!(entity, EntityRef::Resource(_)) && self.is_mixin(id) {
+                if has_trait_definition(&self.traits, id) {
+                    report(
+                        id,
+                        Relationship::new("trait", ""),
+                        DiagnosticKind::InvalidEntityTraitDefinition {
+                            shape_kind: entity.keyword(),
+                            id: id.clone(),
+                        },
+                    )?;
+                }
+                let relationships = entity.relationships();
+                if matches!(entity, EntityRef::Resource(_))
+                    && self.is_mixin(id)
+                    && let Some(&edge) = relationships.first()
+                {
+                    report(id, edge, DiagnosticKind::MixinResource(id.clone()))?;
                     continue;
                 }
-                for (role, target) in entity.relationships() {
-                    if should_check(role)
-                        && let Err(kind) =
-                            self.check_relationship(id, role, target, keyword(target))
-                    {
-                        report(id, role, target, kind)?;
-                    }
-                }
+                self.check_edges(id, relationships, &declared, report)?;
             }
         }
         Ok(())
     }
 
-    fn check_entity_graph<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+    pub(super) fn check_candidate<E>(
+        &self,
+        id: &str,
+        definition: &ResolvedShape,
+        declarations: &Declarations<'_>,
+        report: &mut Report<'_, E>,
+    ) -> Result<(), E> {
+        let Some(entity) = definition.entity() else {
+            return Ok(());
+        };
+        let canonical: BTreeSet<_> = self.shapes[id]
+            .entity()
+            .into_iter()
+            .flat_map(EntityRef::relationships)
+            .collect();
+        let edges = entity.relationships();
+        if matches!(entity, EntityRef::Resource(_)) && self.is_mixin(id) {
+            if canonical.is_empty()
+                && let Some(&edge) = edges.first()
+            {
+                report(id, edge, DiagnosticKind::MixinResource(id.into()))?;
+            }
+            return Ok(());
+        }
+        self.check_edges(
+            id,
+            edges.into_iter().filter(|edge| !canonical.contains(edge)),
+            |target| declarations.contains_key(target),
+            report,
+        )
+    }
+
+    fn check_edges<'a, E>(
+        &self,
+        id: &str,
+        relationships: impl IntoIterator<Item = Relationship<'a>>,
+        declared: impl Fn(&str) -> bool,
+        report: &mut Report<'_, E>,
+    ) -> Result<(), E> {
+        for edge in relationships {
+            if self.shapes.contains_key(edge.target) && !declared(edge.target) {
+                report(id, edge, DiagnosticKind::UnknownTarget(edge.target.into()))?;
+            } else if let Err(kind) = self.check_relationship(id, edge.role, edge.target) {
+                report(id, edge, kind)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_entity_graph<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         self.check_containment(report)?;
+        let mut reported = BTreeSet::new();
         for (id, shape) in &self.shapes {
-            match shape {
-                ResolvedShape::Service(service) => self.check_service(id, service, report)?,
-                ResolvedShape::Resource(resource) if self.is_mixin(id) => {
-                    if let Some(&(role, target)) =
-                        EntityRef::Resource(resource).relationships().first()
-                    {
-                        report(id, role, target, DiagnosticKind::MixinResource(id.into()))?;
-                    }
-                }
-                ResolvedShape::Resource(resource) => {
-                    self.check_resource(id, resource, report)?;
-                }
-                _ => {}
+            if let ResolvedShape::Service(service) = shape {
+                self.check_service(id, service, &mut reported, report)?;
             }
         }
         Ok(())
     }
 
-    // During elision the declaration supplies the kind; resolved members are not needed.
-    pub(super) fn check_relationship(
+    pub(super) fn check_resource_bindings<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+        self.check_explicit_identifiers(report)?;
+        let inherited = self.parent_identifiers();
+        for (id, shape) in &self.shapes {
+            if let ResolvedShape::Resource(resource) = shape
+                && !self.is_mixin(id)
+            {
+                self.check_resource(id, resource, inherited.get(id.as_str()), report)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_relationship(
         &self,
         owner: &str,
         property: &'static str,
         target: &str,
-        declared_kind: Option<&str>,
     ) -> Result<(), DiagnosticKind> {
+        let shape = self.shapes.get(target);
         if self.is_mixin(target) {
             return Err(DiagnosticKind::MixinTarget(target.into()));
         }
-        let Some(kind) = declared_kind.or_else(|| {
-            prelude::lookup(target)
-                .filter(|s| s.is_public)
-                .map(|s| s.kind)
-        }) else {
+        if shape.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
-        };
-        let traits = self.traits.get(target);
-        if traits.is_some_and(|traits| is_private_from(traits, target, owner)) {
+        }
+        let namespace = crate::mixins::namespace(owner);
+        if self.is_target_private_from(target, namespace) {
             return Err(DiagnosticKind::PrivateTarget(target.into()));
         }
         let valid = match property {
-            "resources" => declared_kind == Some("resource"),
-            "errors" => operation::validate_target(
-                property,
-                target,
-                declared_kind.map(|kind| kind == "structure"),
-                traits,
-            )
-            .is_ok(),
-            "identifiers" => matches!(kind, "string" | "enum") && !operation::is_io(traits),
+            "resources" => matches!(shape, Some(ResolvedShape::Resource(_))),
+            "errors" => self
+                .check_operation_target(namespace, property, target, false)
+                .is_ok(),
+            "identifiers" => self.is_string_target(namespace, target),
             "properties" => {
                 target != UNIT
-                    && !matches!(kind, "operation" | "service" | "resource")
-                    && !operation::is_io(traits)
+                    && !self.is_operation_or_io(target)
+                    && shape.and_then(ResolvedShape::entity).is_none()
             }
-            _ => declared_kind == Some("operation"),
+            _ => matches!(shape, Some(ResolvedShape::Operation(_))),
         };
-        if valid && !self.is_trait_with_declaration(target, declared_kind.is_some()) {
+        if valid && !self.is_trait(target) {
             Ok(())
         } else {
             Err(DiagnosticKind::InvalidRelationship {

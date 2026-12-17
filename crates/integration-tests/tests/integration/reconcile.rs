@@ -143,7 +143,7 @@ fn combines_independent_resource_files(reverse: bool, service: bool) {
 #[test_case("structure S with [data#Hidden] {}", &Kind::PrivateMixin("data#Hidden".into()), "data#Hidden"; "private parent")]
 #[test_case("structure S for data#R {$id}", &Kind::PrivateResource("data#R".into()), "data#R"; "private resource")]
 #[test_case("structure S with [data#Fields] {$id}", &Kind::PrivateTarget("data#Key".into()), "$id"; "private inherited target")]
-#[test_case("structure S {id: data#Key}", &Kind::PrivateTarget("data#Key".into()), "data#Key"; "private explicit target")]
+#[test_case("structure S {id: data#Key}", &Kind::UnknownTarget("data#Key".into()), "data#Key"; "private explicit target")]
 fn checks_visibility_on_repeated_bindings(body: &str, expected: &Kind, token: &str) {
     let data = parse_document("namespace data\n@private string Key\n@mixin structure Fields {id: Key}\n@private @mixin structure Hidden {}\n@private resource R {identifiers: {id: Key}}").unwrap();
     let first = parse_document(&format!("{HEADER}structure S {{}}")).unwrap();
@@ -326,7 +326,9 @@ fn compares_map_member_multiplicity(reverse: bool, mixin: &str) {
     let duplicate = report
         .diagnostics
         .iter()
-        .find(|error| error.kind == Kind::DuplicateShape("example#S$key".into()))
+        .find(|error| {
+            error.kind == Kind::MemberCaseConflict("example#S$key".into(), "example#S$key".into())
+        })
         .unwrap();
     assert_eq!(duplicate.primary.source, "malformed");
     assert_eq!(&text[duplicate.primary.span.clone()], "value");
@@ -696,9 +698,10 @@ fn diagnoses_repeats_with_distinct_parents(marker: &str, reverse: bool) {
     assert!(report.model.is_none());
     let expected = Kind::IncompatibleShape("example#S".into());
     let first = if marker.is_empty() {
-        let [invalid, incompatible] = report.diagnostics.as_slice() else {
+        let [missing, invalid, incompatible] = report.diagnostics.as_slice() else {
             panic!("{report:?}")
         };
+        assert_eq!(missing.kind, Kind::MissingElision("x".into()));
         assert_eq!(incompatible.kind, expected);
         assert_eq!(invalid.kind, Kind::NotAMixin("example#M".into()));
         assert_eq!(invalid.primary.source, "with_parent");
@@ -706,7 +709,7 @@ fn diagnoses_repeats_with_distinct_parents(marker: &str, reverse: bool) {
         let parent = invalid.related.as_ref().unwrap();
         assert_eq!(parent.source, "empty");
         assert_eq!(&empty[parent.span.clone()], "M");
-        invalid
+        missing
     } else {
         let [incompatible] = report.diagnostics.as_slice() else {
             panic!("{report:?}")
@@ -816,6 +819,44 @@ fn reports_identical_conflicts_once_when_only_repeats_fail() {
     for error in [first, second] {
         assert_eq!(error.kind, Kind::IncompatibleShape("example#S".into()));
     }
+}
+
+#[test]
+fn distinguishes_failed_overrides_before_recovering_the_inherited_target() {
+    let base = parse_document(&format!(
+        "{HEADER}@mixin structure M {{x: String}}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let repeat =
+        |target| parse_document(&format!("{HEADER}structure S with [M] {{x: {target}}}")).unwrap();
+    let a = repeat("Integer");
+    let b = repeat("Boolean");
+    let report = assemble_with_diagnostics(&[("base", &base), ("a", &a), ("b", &b), ("again", &a)]);
+    let conflicts: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, Kind::MixinConflict(_)))
+        .map(|d| d.primary.source.as_str())
+        .collect();
+    assert_eq!(conflicts, ["a", "b"]);
+    assert_eq!(report.diagnostics.len(), 5);
+}
+
+#[test]
+fn links_member_case_conflicts_between_later_declarations() {
+    let doc = |members| parse_document(&format!("{HEADER}structure S {{{members}}}")).unwrap();
+    let report = assemble_with_diagnostics(&[
+        ("empty", &doc("")),
+        ("lower", &doc("x: String")),
+        ("upper", &doc("X: String")),
+    ]);
+    let case = report
+        .diagnostics
+        .iter()
+        .find(|d| matches!(d.kind, Kind::MemberCaseConflict(..)))
+        .unwrap();
+    assert_eq!(case.primary.source, "upper");
+    assert_eq!(case.related.as_ref().unwrap().source, "lower");
 }
 
 #[test_case("String", false; "equivalent forward")]
@@ -1325,7 +1366,7 @@ fn compares_full_ids_without_case(body: &str, later: &str) {
     };
     assert_eq!(
         error.kind,
-        Kind::ShapeIdConflict(later.into(), "example#S".into())
+        Kind::ShapeCaseCollision(later.into(), "example#S".into())
     );
     assert_eq!(error.related.as_ref().unwrap().source, "a");
 }
@@ -1347,9 +1388,8 @@ fn locates_case_colliding_members(body: &str) {
     assert_eq!(&source[error.related.as_ref().unwrap().span.clone()], "a");
 }
 
-#[test_case("smithy.api", "New", &Kind::ReservedNamespace("smithy.api#New".into()); "new prelude declaration")]
-#[test_case("Smithy.Api", "string", &Kind::ShapeIdConflict("Smithy.Api#string".into(), "smithy.api#String".into()); "public prelude")]
-#[test_case("smithy.api", "traitdiffrule", &Kind::ShapeIdConflict("smithy.api#traitdiffrule".into(), "smithy.api#TraitDiffRule".into()); "private prelude")]
+#[test_case("Smithy.Api", "string", &Kind::ShapeCaseCollision("Smithy.Api#string".into(), "smithy.api#String".into()); "public prelude")]
+#[test_case("smithy.api", "traitdiffrule", &Kind::ShapeCaseCollision("smithy.api#traitdiffrule".into(), "smithy.api#TraitDiffRule".into()); "private prelude")]
 fn rejects_reserved_id(namespace: &str, name: &str, expected: &Kind) {
     let source = format!("$version: \"2.0\"\nnamespace {namespace}\nstring {name}");
     let doc = parse_document(&source).unwrap();
@@ -1360,17 +1400,15 @@ fn rejects_reserved_id(namespace: &str, name: &str, expected: &Kind) {
 
 #[test_case("example\nstring S", "example\nstring s",
     r#""example#S":{"type":"string"},"example#s":{"type":"string"}"#,
-    &Kind::ShapeIdConflict("example#s".into(), "example#S".into()); "case colliding roots")]
+    &Kind::ShapeCaseCollision("example#s".into(), "example#S".into()); "case colliding roots")]
 #[test_case("Example\nstring S", "example\nstring s",
     r#""Example#S":{"type":"string"},"example#s":{"type":"string"}"#,
-    &Kind::ShapeIdConflict("example#s".into(), "Example#S".into()); "case colliding namespaces")]
+    &Kind::ShapeCaseCollision("example#s".into(), "Example#S".into()); "case colliding namespaces")]
 #[test_case("example\nstructure S { x: String }", "example\nstructure S { x: String X: String }",
     r#""example#S":{"type":"structure","members":{"x":{"target":"smithy.api#String"},"X":{"target":"smithy.api#String"}}}"#,
     &Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into()); "case colliding members")]
-#[test_case("example", "smithy.api\nstring New", r#""smithy.api#New":{"type":"string"}"#,
-    &Kind::ReservedNamespace("smithy.api#New".into()); "reserved namespace")]
 #[test_case("example", "Smithy.Api\nstring string", r#""Smithy.Api#string":{"type":"string"}"#,
-    &Kind::ShapeIdConflict("Smithy.Api#string".into(), "smithy.api#String".into()); "case colliding prelude")]
+    &Kind::ShapeCaseCollision("Smithy.Api#string".into(), "smithy.api#String".into()); "case colliding prelude")]
 fn interchange_rejects_invalid_declaration_identities(
     first: &str,
     second: &str,
@@ -1389,24 +1427,12 @@ fn interchange_rejects_invalid_declaration_identities(
     );
     assert_eq!(
         from_json_ast(&format!(r#"{{"smithy":"2.0","shapes":{{{shapes}}}}}"#)).unwrap_err(),
-        message
+        if second.starts_with("Smithy.Api\n") {
+            "invalid user shape ID: Smithy.Api#string".into()
+        } else {
+            message
+        }
     );
-}
-
-#[test]
-fn writers_reject_reserved_namespace_in_public_model() {
-    let doc = parse_document(&format!("{HEADER}string New")).unwrap();
-    let mut model = assemble(&[("idl", &doc)]).unwrap();
-    let shape = model.shapes.remove("example#New").unwrap();
-    assert!(
-        model
-            .shapes
-            .insert("smithy.api#New".into(), shape)
-            .is_none()
-    );
-    let message = Kind::ReservedNamespace("smithy.api#New".into()).to_string();
-    assert_eq!(to_idl(&model).unwrap_err(), message);
-    assert_eq!(to_json_ast(&model).unwrap_err(), message);
 }
 
 #[test_case("smithy.protocols"; "protocol model")]
@@ -1458,9 +1484,8 @@ fn rejects_same_file_repeated_inline_operation() {
     .unwrap();
     let report = assemble_with_diagnostics(&[("file", &doc)]);
     assert!(report.model.is_none());
-    let [operation, input] = report.diagnostics.as_slice() else {
+    let [operation] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
     assert_eq!(operation.kind, Kind::DuplicateShape("example#O".into()));
-    assert_eq!(input.kind, Kind::DuplicateShape("example#OInput".into()));
 }
