@@ -324,6 +324,56 @@ fn rejects_invalid_collection_default(empty: &str, invalid: &str) {
     assert_eq!(&input[error.span], invalid);
 }
 
+#[test_case(false, "[String]", "[\"x\"]", true; "list owner first")]
+#[test_case(true, "[String]", "[\"x\"]", true; "list owner last")]
+#[test_case(false, "{String: String}", "{a: \"x\"}", true; "map owner first")]
+#[test_case(true, "{String: String}", "{a: \"x\"}", true; "map owner last")]
+#[test_case(false, "[Missing]", "[\"x\"]", false; "rejected list owner first")]
+#[test_case(true, "[Missing]", "[\"x\"]", false; "rejected list owner last")]
+#[test_case(false, "{String: Missing}", "{a: \"x\"}", false; "rejected map owner first")]
+#[test_case(true, "{String: Missing}", "{a: \"x\"}", false; "rejected map owner last")]
+fn repeated_member_checks_its_resolved_inline_default(
+    reverse: bool,
+    target: &str,
+    value: &str,
+    resolved: bool,
+) {
+    let input = format!(
+        "$version: \"2.1\"\nnamespace example\nstructure S {{ field: {target} = {value}\n}}"
+    );
+    let owner = fixture(&input, &[target]);
+    let other = parse_document("$version: \"2.0\"\nnamespace example\nstructure S {field: String}")
+        .unwrap();
+    let control = assemble_with_diagnostics(&[("owner", &owner)]);
+    let [invalid] = control.diagnostics.as_slice() else {
+        panic!("{control:?}");
+    };
+    let (kind, token) = if resolved {
+        (
+            DiagnosticKind::InvalidDefaultValue("example#S$field".into()),
+            value,
+        )
+    } else {
+        (
+            DiagnosticKind::UnknownTarget("example#Missing".into()),
+            "Missing",
+        )
+    };
+    assert_eq!(invalid.kind, kind);
+    assert_eq!(&input[invalid.primary.span.clone()], token);
+    let mut files = [("owner", &owner), ("other", &other)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == DiagnosticKind::IncompatibleShape("example#S".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(defaults, control.diagnostics);
+}
+
 #[test_case("structure S { field: [Missing] = [\"x\"]\n}", &["[Missing]"], false; "rejected inline list skips its default")]
 #[test_case("list L { member: Missing }\nstructure S { field: L = [\"x\"]\n}", &[], true; "resolved named list still checks its default")]
 fn checks_defaults_only_on_resolved_collection_targets(

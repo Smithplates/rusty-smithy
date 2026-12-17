@@ -2067,7 +2067,7 @@ impl Model {
             // Aggregate validation checked this application against its local
             // target kind. The merged graph may contain a conflicting kind.
             if id == defaults::ID
-                && site.is_some_and(|origin| sources.defaults.checked_at(target, origin).is_some())
+                && site.is_some_and(|origin| sources.defaults.was_checked(target, origin))
             {
                 return Ok(());
             }
