@@ -1817,6 +1817,64 @@ fn merges_cross_file_applications(value: &str) {
     assert_eq!(*actual == MetadataValue::Null, value == "null");
 }
 
+// Java 4a9450b5 reports only the range conflict in either input order.
+#[test_case(2, 1; "target rejects first")]
+#[test_case(1, 2; "target accepts first")]
+fn conflicting_range_skips_shape_and_member_defaults(inline: u8, applied: u8) {
+    let body = format!(
+        "@range(min: {inline}) @default(1) integer N\n\
+         structure S {{ n: N = 1\n}}\napply N @range(min: {applied})"
+    );
+    assert_only_range_conflict(&body, "a#N");
+}
+
+#[test_case(2, 1; "member rejects first")]
+#[test_case(1, 2; "member accepts first")]
+fn conflicting_range_on_member_masks_target_range(inline: u8, applied: u8) {
+    let body = format!(
+        "@range(min: 3) integer N\n\
+         structure S {{ @range(min: {inline}) n: N = 1\n}}\napply S$n @range(min: {applied})"
+    );
+    assert_only_range_conflict(&body, "a#S$n");
+}
+
+fn assert_only_range_conflict(body: &str, expected_target: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("conflict", &doc)]);
+    assert!(report.model.is_none());
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d]
+            if matches!(&d.kind, Kind::TraitConflict { target, trait_id }
+                if target == expected_target && trait_id == "smithy.api#range")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn conflicting_length_preserves_independent_pattern_check() {
+    let doc = parse_document(
+        r#"$version: "2.0"
+namespace a
+@pattern("^B") string T
+structure S {
+    @length(min: 2) v: T = "A"
+}
+apply S$v @length(min: 1)"#,
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("conflict", &doc)]);
+    assert!(report.model.is_none());
+    let kinds: Vec<_> = report.diagnostics.iter().map(|d| &d.kind).collect();
+    assert!(
+        matches!(kinds.as_slice(),
+            [Kind::TraitConflict { target, trait_id }, Kind::DefaultConstraint(id, reason)]
+            if target == "a#S$v" && trait_id == "smithy.api#length"
+                && id == "a#S$v" && reason == "does not match pattern \"^B\""),
+        "{report:?}"
+    );
+}
+
 #[test_case("@default(2) a: Integer = 1\n}"; "annotation")]
 #[test_case("a: Integer = 1\n}\napply S$a @default(null)"; "apply")]
 fn reports_both_conflicting_applications(body: &str) {
