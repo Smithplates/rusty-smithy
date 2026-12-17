@@ -290,6 +290,13 @@ on an error with `@k`. Trait keys are absolute root IDs, names are identifiers,
 and namespace components are identifiers. Rust checks these rules after case
 folding: like Java, `[trait|(keys)|name = 'K' i]` can match `k`.
 
+Java `4a9450b` accepts the negations of `name ^= '1'` and `name *= '.'`
+on the first trait key of an `@input` structure. Digits can end a name;
+dots can separate namespace components. Every absolute key contains `#`,
+but an input need not have a key. Java also matches `^= 'EXAMPLE#s$' i`
+and `*= '#S$'` on `example#S$x` inherited from a mixin. Rust retains the
+owner prefix when the member name is unknown.
+
 Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
 On an unresolved error, neither the required key nor any additional key
 can have length two. Java also counts an inherited `x` on `example#S` as

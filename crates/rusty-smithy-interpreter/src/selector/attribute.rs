@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
-use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier, lexical::is_valid_number};
+use rusty_smithy_ast::{
+    is_valid_absolute_root_id, is_valid_identifier,
+    lexical::{identifier_prefix, is_valid_number},
+};
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
@@ -53,13 +56,16 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 
 impl Part<'_> {
     fn has_unknown_text(self) -> bool {
+        matches!(self, Self::UnknownText) || self.has_nonempty_unknown_text()
+    }
+
+    fn has_nonempty_unknown_text(self) -> bool {
         matches!(
             self,
             Self::PartialId(_)
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
                 | Self::UnknownLength(_)
-                | Self::UnknownText
         )
     }
 
@@ -73,8 +79,40 @@ impl Part<'_> {
                 })
             }
             Self::UnknownIdentifier => is_valid_identifier(expected),
-            Self::UnknownNamespace => expected.split('.').all(is_valid_identifier),
+            Self::UnknownNamespace => is_valid_namespace(expected),
             Self::UnknownLength(minimum) => is_possible_length(expected, minimum),
+            _ => true,
+        }
+    }
+
+    fn guarantees_fragment(self, expected: &str, operator: &str, insensitive: bool) -> bool {
+        if expected.is_empty() {
+            return self.has_nonempty_unknown_text();
+        }
+        match (self, operator) {
+            (Self::PartialId(_), "*=") if expected == "#" => true,
+            (Self::PartialId(Some(owner)), "^=" | "*=") => {
+                let prefix = inherited_id_prefix(owner, insensitive);
+                matches_fragment(&prefix, expected, operator)
+            }
+            _ => false,
+        }
+    }
+
+    fn can_match_fragment(self, expected: &str, operator: &str, insensitive: bool) -> bool {
+        match self {
+            Self::UnknownLength(minimum) if operator == "^=" => {
+                // Any nonzero decimal prefix can be extended past the bound.
+                expected.is_empty() || is_possible_length(expected, minimum.min(1))
+            }
+            Self::UnknownLength(_) => expected.as_bytes().iter().all(u8::is_ascii_digit),
+            Self::UnknownIdentifier | Self::UnknownNamespace => {
+                is_possible_id_fragment(expected, operator, matches!(self, Self::UnknownNamespace))
+            }
+            Self::PartialId(None) => is_possible_root_id_fragment(expected, operator),
+            Self::PartialId(Some(owner)) => {
+                is_possible_member_id_fragment(expected, operator, owner, insensitive)
+            }
             _ => true,
         }
     }
@@ -180,6 +218,102 @@ fn is_possible_length(text: &str, minimum: usize) -> bool {
                 .map_or(true, |length| length >= minimum)
 }
 
+fn is_valid_namespace(text: &str) -> bool {
+    text.split('.').all(is_valid_identifier)
+}
+
+fn is_possible_id_fragment(text: &str, operator: &str, namespace: bool) -> bool {
+    let identifier_start = |text: &str| {
+        !text.starts_with(|ch: char| ch.is_ascii_digit()) && identifier_prefix(text) == text
+    };
+    if !namespace || !text.contains('.') {
+        return if operator == "^=" {
+            identifier_start(text)
+        } else {
+            identifier_prefix(text) == text
+        };
+    }
+    let mut components = text.split('.');
+    let first = components.next().unwrap_or_default();
+    let last = components.next_back().unwrap_or_default();
+    let first_possible = if operator == "^=" {
+        is_valid_identifier(first)
+    } else {
+        identifier_prefix(first) == first
+    };
+    let last_possible = if operator == "$=" {
+        is_valid_identifier(last)
+    } else {
+        identifier_start(last)
+    };
+    first_possible && last_possible && components.all(is_valid_identifier)
+}
+
+fn is_possible_root_id_fragment(text: &str, operator: &str) -> bool {
+    let Some((namespace, name)) = text.split_once('#') else {
+        // Without a separator, a suffix must be in the name. A prefix or
+        // substring can lie entirely in the namespace.
+        return is_possible_id_fragment(text, operator, operator != "$=");
+    };
+    let namespace_possible = if operator == "^=" {
+        is_valid_namespace(namespace)
+    } else {
+        is_possible_id_fragment(namespace, "$=", true)
+    };
+    let name_possible = if operator == "$=" {
+        is_valid_identifier(name)
+    } else {
+        is_possible_id_fragment(name, "^=", false)
+    };
+    namespace_possible && name_possible
+}
+
+fn inherited_id_prefix(owner: &str, insensitive: bool) -> String {
+    let mut prefix = owner.to_owned();
+    if insensitive {
+        prefix.make_ascii_lowercase();
+    }
+    prefix.push('$');
+    prefix
+}
+
+fn is_possible_member_id_fragment(
+    expected: &str,
+    operator: &str,
+    owner: &str,
+    insensitive: bool,
+) -> bool {
+    let prefix = inherited_id_prefix(owner, insensitive);
+    if operator == "^=" {
+        return prefix.starts_with(expected)
+            || expected
+                .strip_prefix(&prefix)
+                .is_some_and(|name| is_possible_id_fragment(name, "^=", false));
+    }
+    if operator == "*=" && prefix.contains(expected) {
+        return true;
+    }
+    if let Some((before, name)) = expected.split_once('$') {
+        let owner = &prefix[..prefix.len() - 1];
+        return owner.ends_with(before)
+            && if operator == "$=" {
+                is_valid_identifier(name)
+            } else {
+                is_possible_id_fragment(name, "^=", false)
+            };
+    }
+    is_possible_id_fragment(expected, operator, false)
+}
+
+fn matches_fragment(left: &str, right: &str, operator: &str) -> bool {
+    match operator {
+        "^=" => left.starts_with(right),
+        "$=" => left.ends_with(right),
+        "*=" => left.contains(right),
+        _ => false,
+    }
+}
+
 impl Attribute<'_> {
     fn fold<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.insensitive {
@@ -197,35 +331,33 @@ impl Attribute<'_> {
                 .values
                 .first()
                 .and_then(|first| (!possible(first) || self.compare(first)).then_some(true)),
-            ("^=" | "$=" | "*=", _) if self.values.contains(&"") => Some(true),
+            ("^=" | "$=" | "*=", _) => self.fragment_match(part),
             ("", _) => Some(true),
             ("?=", _) => Some(self.values.contains(&"true")),
             (
                 "<" | "<=" | ">" | ">=",
                 Part::PartialId(_) | Part::UnknownIdentifier | Part::UnknownNamespace,
             ) => Some(false),
-            (_, Part::UnknownLength(minimum)) => self.length_bound_match(minimum),
+            (">" | ">=", Part::UnknownLength(minimum)) => {
+                self.compare(&minimum.to_string()).then_some(true)
+            }
+            ("<" | "<=", Part::UnknownLength(minimum)) => {
+                (!self.compare(&minimum.to_string())).then_some(false)
+            }
             _ => None,
         }
     }
 
-    fn length_bound_match(&self, minimum: usize) -> Option<bool> {
-        match self.operator {
-            ">" | ">=" => self.compare(&minimum.to_string()).then_some(true),
-            "<" | "<=" => (!self.compare(&minimum.to_string())).then_some(false),
-            // Any nonzero prefix can be extended past the bound.
-            "^=" => (!self
-                .values
-                .iter()
-                .any(|value| is_possible_length(value, minimum.min(1))))
-            .then_some(false),
-            "$=" | "*=" => (!self
-                .values
-                .iter()
-                .any(|value| value.as_bytes().iter().all(u8::is_ascii_digit)))
-            .then_some(false),
-            _ => None,
+    fn fragment_match(&self, part: Part<'_>) -> Option<bool> {
+        let mut possible = false;
+        for value in &self.values {
+            let expected = self.fold(value);
+            if part.guarantees_fragment(&expected, self.operator, self.insensitive) {
+                return Some(true);
+            }
+            possible |= part.can_match_fragment(&expected, self.operator, self.insensitive);
         }
+        (!possible).then_some(false)
     }
 
     fn selects_error(&self) -> bool {
@@ -375,9 +507,7 @@ impl Attribute<'_> {
             match self.operator {
                 "=" => left == right,
                 "!=" => left != right,
-                "^=" => left.starts_with(right),
-                "$=" => left.ends_with(right),
-                "*=" => left.contains(right),
+                "^=" | "$=" | "*=" => matches_fragment(left, right, self.operator),
                 op => {
                     if ![left, right].into_iter().all(is_valid_number) {
                         return false;
@@ -392,5 +522,35 @@ impl Attribute<'_> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attribute, Part};
+
+    fn inherited_id_fragment(operator: &'static str, expected: &str) -> Option<bool> {
+        Attribute {
+            path: Vec::new(),
+            operator,
+            values: vec![expected],
+            insensitive: true,
+        }
+        .bound_match(Part::PartialId(Some("example#S")))
+    }
+
+    #[test]
+    fn inherited_id_fragment_cannot_cross_the_wrong_owner() {
+        assert_eq!(inherited_id_fragment("$=", "Other$x"), Some(false));
+    }
+
+    #[test]
+    fn inherited_id_fragment_cannot_start_the_member_with_a_digit() {
+        assert_eq!(inherited_id_fragment("*=", "S$1"), Some(false));
+    }
+
+    #[test]
+    fn inherited_id_fragment_can_cross_the_folded_separator() {
+        assert_eq!(inherited_id_fragment("$=", "S$x"), None);
     }
 }
