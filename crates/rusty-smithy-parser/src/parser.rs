@@ -76,11 +76,7 @@ fn parse_with_retries(mut parser: Parser<'_>) -> (Result<Document, ParseError>, 
         Ok(doc) => return (Ok(doc), parser.supports_2_1_syntax()),
         Err(error) => error,
     };
-    // Prefer the 2.1 diagnostic if the legacy grammar reached a 2.1
-    // declaration, even if a malformed tag prevents 2.1 from reaching it.
-    let mut needs_latest = parser
-        .control_version
-        .is_some_and(|v| v != Ok(Version::V2_0));
+    let mut decision = parser.control_version;
     // A block can contain an entire apparent statement, including its line
     // break. Reconsider completed statements only if the document fails.
     for _ in 0..node::MAX_RETRIES {
@@ -96,17 +92,20 @@ fn parse_with_retries(mut parser: Parser<'_>) -> (Result<Document, ParseError>, 
             Ok(doc) => return (Ok(doc), parser.supports_2_1_syntax()),
             Err(error) => error,
         };
-        // A retry may have absorbed the apparent declaration into a block.
-        if let Some(version) = parser.control_version {
-            if version != Ok(Version::V2_0)
-                && (!needs_latest || retry.span.start > error.span.start)
-            {
-                error = retry;
-            }
-            needs_latest = version != Ok(Version::V2_0);
+        // Prefer a declaration (or end of controls) beyond an apparent
+        // version inside a block. Keep the diagnostic from that same parse.
+        if let Some(next) = parser.control_version
+            && decision
+                .is_none_or(|old| (next.offset, retry.span.start) > (old.offset, error.span.start))
+        {
+            error = retry;
+            decision = Some(next);
         }
     }
-    (Err(error), needs_latest)
+    (
+        Err(error),
+        decision.is_some_and(|d| d.version != Some(Version::V2_0)),
+    )
 }
 
 fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
@@ -185,12 +184,18 @@ fn documentation_statement(comment: SpannedText) -> Statement {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ControlVersion {
+    offset: usize,
+    version: Option<Version>,
+}
+
 struct Parser<'a> {
     source: &'a str,
     current: Token,
     effective_version: Version,
-    control_version: Option<Result<Version, &'static str>>,
-    failed_tag: Option<ParseError>,
+    control_version: Option<ControlVersion>,
+    control_error: Option<ParseError>,
     documentation: Vec<SpannedText>,
     dangling_documentation: Vec<Range<usize>>,
     adjacent_documentation: Option<usize>,
@@ -204,7 +209,7 @@ impl<'a> Parser<'a> {
             current: next_token(source, 0, false),
             effective_version: Version::V2_0,
             control_version: None,
-            failed_tag: None,
+            control_error: None,
             documentation: Vec::new(),
             dangling_documentation: Vec::new(),
             adjacent_documentation: None,
@@ -684,6 +689,16 @@ impl<'a> Parser<'a> {
         })
     }
 
+    // Only the speculative 2.1 pass needs to finish a malformed control to
+    // discover the version. Never return its placeholder as a parsed value.
+    fn defer_control_error(&mut self, error: ParseError) -> Result<(), ParseError> {
+        if self.control_version.is_some() || !self.supports_2_1_syntax() {
+            return Err(error);
+        }
+        let _ = self.control_error.get_or_insert(error);
+        Ok(())
+    }
+
     fn parse_controls(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
@@ -718,10 +733,14 @@ impl<'a> Parser<'a> {
             statements.push(Statement { span, kind });
             self.finish_statement(statements)?;
         }
-        if *self.control_version.get_or_insert(Ok(Version::V2_0)) != Ok(self.effective_version) {
+        let decision = self.control_version.get_or_insert(ControlVersion {
+            offset: self.current.span.start,
+            version: Some(Version::V2_0),
+        });
+        if decision.version != Some(self.effective_version) {
             return Err(self.error("expected a Smithy 2.1 version declaration"));
         }
-        if let Some(error) = self.failed_tag.take() {
+        if let Some(error) = self.control_error.take() {
             return Err(error);
         }
         Ok(())
@@ -730,7 +749,10 @@ impl<'a> Parser<'a> {
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
         let value = self.decode_current_string("expected quoted version string")?;
         let version = select_version(&value);
-        self.control_version = Some(version);
+        self.control_version = Some(ControlVersion {
+            offset: self.current.span.start,
+            version: version.ok(),
+        });
         self.effective_version = version.map_err(|message| self.error(message))?;
         Ok(SpannedText {
             value,
@@ -762,7 +784,10 @@ fn parser_2_1(source: &str) -> Parser<'_> {
     Parser {
         current: next_token(source, 0, true),
         effective_version: Version::V2_1,
-        control_version: Some(Ok(Version::V2_1)),
+        control_version: Some(ControlVersion {
+            offset: 0,
+            version: Some(Version::V2_1),
+        }),
         ..Parser::new(source)
     }
 }

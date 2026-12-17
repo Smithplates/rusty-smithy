@@ -142,7 +142,7 @@ impl Parser<'_> {
         let dangling = self.dangling_documentation.len().saturating_sub(1);
         let last = self.dangling_documentation.last().cloned();
         let adjacent = self.adjacent_documentation;
-        let had_failed_tag = self.failed_tag.is_some();
+        let had_control_error = self.control_error.is_some();
         let mut choices = self.alternatives.remove(&start).unwrap_or_default();
         let mut first_error = None;
         let mut retries = 0;
@@ -177,8 +177,8 @@ impl Parser<'_> {
             self.dangling_documentation.truncate(dangling);
             self.dangling_documentation.extend(last.clone());
             self.adjacent_documentation = adjacent;
-            if !had_failed_tag {
-                self.failed_tag = None;
+            if !had_control_error {
+                self.control_error = None;
             }
             self.current = next_token(self.source, start, self.supports_2_1_syntax());
         }
@@ -286,10 +286,10 @@ impl Parser<'_> {
             kind,
         };
         if context == NodeContext::OperationSuffix && node.string_value().is_none() {
-            return Err(ParseError {
-                span: node.span,
+            self.defer_control_error(ParseError {
+                span: node.span.clone(),
                 message: EXPECTED_SUFFIX,
-            });
+            })?;
         }
         let _ = self.advance();
         Ok(node)

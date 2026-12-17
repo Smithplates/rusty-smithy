@@ -35,16 +35,13 @@ impl Parser<'_> {
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));
         }
-        let result = self.decode_tag(name);
-        // Finish a control with a complete literal to discover its version.
-        // parse_controls rejects the attempt before returning any statements.
-        if self.control_version.is_none()
-            && let Err(error) = result
-        {
-            let _ = self.failed_tag.get_or_insert(error);
-            return Ok(NodeKind::String(String::new()));
+        match self.decode_tag(name) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.defer_control_error(error)?;
+                Ok(NodeKind::String(String::new()))
+            }
         }
-        result
     }
 
     fn decode_tag(&self, name: std::ops::Range<usize>) -> Result<NodeKind, ParseError> {

@@ -118,6 +118,7 @@ fn later_version_does_not_allow_legacy_tokenization(version: &str) {
 }
 
 #[test_case("$extra: #hex \"61\"\n$version: \"2.1\""; "tag before version")]
+#[test_case("$x:[#re\"\"\"\nabc\"]\n$version:\"2.0\"\n\"\"\"]\n$version:\"2\""; "retry exposes earlier minor")]
 #[test_case("$x:[#re\"\"\"\n\" \"\"\"\n]\n$version:\"2\"\n\"\"\"]\n$version:\"2\""; "same version after retry")]
 #[test_case("$x:[#re\"\"\"\n\" \"\"\"\n]\n$version:\"2.0\"\n\"\"\"]\n$version:\"2\""; "version after block retry")]
 fn late_version_preserves_the_following_syntax_error(controls: &str) {
@@ -135,6 +136,16 @@ fn selects_late_control_diagnostic(hex: &str, version: &str, span: &str, message
     let error = parse_document(&source).unwrap_err();
     assert_eq!(&source[error.span], span);
     assert_eq!(error.message, message);
+}
+
+#[test_case("2"; "bare major")]
+#[test_case("2.1"; "explicit minor")]
+fn late_version_preserves_tagged_suffix_type_error(version: &str) {
+    let tag = r#"#timestamp "1970-01-01T00:00:00Z""#;
+    let source = format!("$operationInputSuffix: {tag}\n$version:\"{version}\"");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "expected string for operation suffix");
+    assert_eq!(&source[error.span], tag);
 }
 
 #[test]
