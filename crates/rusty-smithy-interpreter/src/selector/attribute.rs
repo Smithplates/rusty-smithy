@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::lexical::is_valid_number;
 
-use super::graph::{Vertex, VertexId};
+use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use super::variables::Context;
 use crate::{MetadataValue as Value, Traits, metadata};
 use Segment::Key;
@@ -146,6 +146,11 @@ enum Part<'a> {
 }
 
 fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
+    if matches!(name, "enum" | "smithy.api#enum")
+        && let Some(value) = map.get(SYNTHETIC_ENUM)
+    {
+        return Some(value);
+    }
     if name.contains('#') {
         map.get(name)
     } else {
@@ -185,7 +190,10 @@ impl Part<'_> {
             }
             (Self::Shape(vertex, scope), Key("trait")) => out.push(match vertex.required_trait {
                 Some(id) => Self::RequiredTrait(id, vertex, scope),
-                None => vertex.traits.map_or(Self::Unavailable, Self::Traits),
+                None => vertex
+                    .traits
+                    .as_deref()
+                    .map_or(Self::Unavailable, Self::Traits),
             }),
             (Self::Unavailable, _) => out.push(Self::Unavailable),
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
@@ -193,7 +201,7 @@ impl Part<'_> {
             }
             (Self::Service(vertex), Key("version")) => out.extend(vertex.version.map(Self::Text)),
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
-                out.push(Self::Length(id.chars().count()));
+                out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
@@ -228,7 +236,7 @@ impl Part<'_> {
                 Self::Id(owner).descend(segment, out);
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
-                out.push(Self::Length(value.chars().count()));
+                out.push(Self::Length(value.encode_utf16().count()));
             }
             (Self::Id(id), Key(property)) => {
                 out.extend(Self::id_property(id, property).map(Self::Text));
@@ -426,6 +434,17 @@ impl Attribute<'_> {
         alternatives(context, |scope| self.matches_shape(vertex, scope)) == Some(true)
     }
 
+    pub(super) fn matches_error(&self, vertex: &Vertex<'_>, error: &'static str) -> Option<bool> {
+        self.matches_shape(
+            vertex,
+            Scope {
+                context: None,
+                endpoint: &OnceCell::new(),
+                error,
+            },
+        )
+    }
+
     pub(super) fn matches_shape<'a>(
         &'a self,
         vertex: &'a Vertex<'a>,
@@ -441,6 +460,7 @@ impl Attribute<'_> {
                     return Some(
                         vertex
                             .traits
+                            .as_deref()
                             .is_some_and(|map| trait_value(map, id).is_some()),
                     );
                 }

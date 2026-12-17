@@ -124,6 +124,7 @@ impl<'a> Parser<'a> {
             }),
             steps,
             continuations: super::Cache::default(),
+            choices: std::cell::RefCell::default(),
         })
     }
 

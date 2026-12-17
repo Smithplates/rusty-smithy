@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use super::{
-    Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
+    ErrorChoice, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
     attribute::{Arm, Coverage, alternatives},
     graph::Vertex,
     is_kind,
@@ -87,8 +87,75 @@ struct Frame<'a> {
 enum Source<'a> {
     Shapes(Shapes<'a>),
     Union(usize, std::slice::Iter<'a, Selector<'a>>, Coverage),
+    ErrorUnion(Box<ErrorUnion<'a>>),
     Recursive(&'a [Step<'a>], VecDeque<usize>, Matches),
     TopDown(&'a [Predicate<'a>], Walk<'a>),
+}
+
+struct ErrorUnion<'a> {
+    input: usize,
+    args: std::slice::Iter<'a, Selector<'a>>,
+    covered: [Matches; 2],
+    pending: Matches,
+    suffix: &'a [Step<'a>],
+}
+
+impl<'a> ErrorUnion<'a> {
+    // Check agreement up to the next binding access. Stream individually
+    // guaranteed arms normally, including duplicates. Only synthesize an
+    // emission when complementary paths first agree on an output.
+    fn resume(
+        &mut self,
+        graph: &Graph<'_>,
+        receiver: Option<usize>,
+        tail: Path<'a>,
+    ) -> Option<(usize, Path<'a>)> {
+        loop {
+            if let Some(i) = self.pending.pop_first() {
+                return Some((
+                    i,
+                    Path {
+                        steps: &tail.steps[self.suffix.len()..],
+                        ..tail
+                    },
+                ));
+            }
+            let arg = self.args.next()?;
+            let i = self.input;
+            let [client, server] = ["client", "server"].map(|value| {
+                let choice = ErrorChoice { graph, i, value }.select(arg);
+                let starts = choice
+                    .reached
+                    .into_iter()
+                    .map(|j| (j, None))
+                    .chain((choice.local == Some(true)).then_some((i, Some(value))));
+                graph.error_suffix(starts, self.suffix, Goal::Set)
+            });
+            let [left, right] = &mut self.covered;
+            self.pending.extend(
+                client
+                    .difference(left)
+                    .filter(|j| right.contains(j) && !server.contains(j)),
+            );
+            self.pending.extend(
+                server
+                    .difference(right)
+                    .filter(|j| left.contains(j) && !client.contains(j)),
+            );
+            let individual = !client.is_disjoint(&server);
+            left.extend(client);
+            right.extend(server);
+            if individual {
+                return Some((
+                    i,
+                    Path {
+                        steps: &arg.steps,
+                        receiver,
+                    },
+                ));
+            }
+        }
+    }
 }
 
 impl<'a> Frame<'a> {
@@ -129,6 +196,11 @@ impl<'a> Frame<'a> {
         let receiver = Some(index);
         match &mut self.source {
             Source::Shapes(values) => Some((values.next()?, self.tail)),
+            Source::ErrorUnion(union) => {
+                self.seen.clear();
+                self.reads.clear();
+                union.resume(context.graph, receiver, self.tail)
+            }
             Source::Union(i, args, coverage) => {
                 self.seen.clear();
                 self.reads.clear();
@@ -356,6 +428,11 @@ impl<'a> Context<'a> {
                     }
                     Step::Type(name) => is_kind(graph.nodes[i].kind, name),
                     Step::Attribute(attr) => attr.matches(&graph.nodes[i], Some(self)),
+                    Step::Test(_) | Step::Not(_) | Step::In(_)
+                        if graph.nodes[i].required_trait.is_some() && !step.uses_variables() =>
+                    {
+                        graph.matches_filter(step, i)
+                    }
                     Step::Test(args) => {
                         let mut coverage = Coverage::default();
                         args.iter().any(|arg| {
@@ -418,6 +495,24 @@ impl<'a> Context<'a> {
                 // A later store may replace this binding during iteration.
                 let values = Rc::clone(self.bindings.get(name)?);
                 Source::Shapes(Box::new(shared_shapes(values)))
+            }
+            Step::Union(args)
+                if graph.nodes[i].required_trait.is_some()
+                    && !step.uses_variables()
+                    && !step.is_local() =>
+            {
+                let count = path
+                    .steps
+                    .iter()
+                    .take_while(|s| !s.uses_variables())
+                    .count();
+                Source::ErrorUnion(Box::new(ErrorUnion {
+                    input: i,
+                    args: args.iter(),
+                    covered: Default::default(),
+                    pending: Matches::new(),
+                    suffix: &path.steps[..count],
+                }))
             }
             Step::Union(args) => Source::Union(i, args.iter(), Coverage::default()),
             // A receiver or a downstream write can observe discovery order.
