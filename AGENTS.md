@@ -7,14 +7,15 @@ Record discrepancies and the version under test.
 
 ## Delivery
 
-- Work in short iterations. Refine the GitHub backlog into small, independently
+- Work in short iterations. Refine the Forgejo backlog into small, independently
   testable outcomes. Include evidence, dependencies and acceptance criteria.
   Pick one ready issue, demonstrate the behavior, then update the backlog.
 - Delegate throughout. Use Terra for bounded checks, Sol for implementation
   and review, Astra for complex design and ambiguous semantics. Vet designs
   with independent agents before coding. Give parallel writers separate files.
 - Create a branch and sibling Git worktree per feature from current `origin/main`.
-  Link the issue in the PR. Merge through GitHub only after green CI and the
+  Push to Forgejo (`origin`), never the GitHub mirror. Link the issue in the PR.
+  Merge through Forgejo only after green CI and the
   [review loop](.agents/skills/review-feature/SKILL.md) on the exact head.
 - Capture recurring tasks as `.agents/skills/<name>/SKILL.md` with `name`
   and `description` front matter. Keep instructions short and executable.
@@ -46,4 +47,4 @@ All packages inherit `workspace.package.version`. Change it and refresh
 `Cargo.lock` together in a reviewed PR. Derive the tag from the merged manifest
 as described in the README. Only push a tag when a release is requested.
 Tag CI must validate the exact version and pass the same checks before publishing
-a GitHub Release. The compiler toolchain is independent of the package version.
+a Forgejo release. The compiler toolchain is independent of the package version.
