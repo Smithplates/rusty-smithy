@@ -41,6 +41,7 @@ impl Model {
                 )
             {
                 let invalid = match value {
+                    MetadataValue::String(name) if name.is_empty() => member.into(),
                     MetadataValue::String(name) if seen.insert((structure, name)) => continue,
                     MetadataValue::String(name) => name.clone(),
                     _ => member.into(),
