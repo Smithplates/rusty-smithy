@@ -246,8 +246,10 @@ impl<'a> Parser<'a> {
 
     fn operand(&mut self, scope: Option<PathKind>) -> Option<Operand<'a>> {
         self.skip_space();
-        let value = if self.take("@{") {
-            let (path, _) = self.path(scope?, false)?;
+        let value = if let Some(prefix) = scope
+            && self.take("@{")
+        {
+            let (path, _) = self.path(prefix, false)?;
             self.take("}").then_some(())?;
             Operand::Path(path)
         } else {

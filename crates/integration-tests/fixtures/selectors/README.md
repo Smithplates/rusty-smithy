@@ -127,6 +127,10 @@ Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
 
+For `@{a} ?= @{b|(values)}`, Rust checks each projected boolean against
+the presence of `a`, following the [projection comparison rules](https://smithy.io/2.0/spec/selectors.html#projection-attribute).
+Pinned Java compares the whole right operand's string representation.
+
 Rust consumes the projection even for `[]|(values)|(first)`, so the
 absent result cannot equal an empty set under `{=}`. Pinned Java stops
 at the empty projection and still compares it as a set.

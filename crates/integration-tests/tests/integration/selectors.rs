@@ -362,7 +362,6 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[@: a = a & b = b]"; "single ampersand")]
 #[test_case("[@: a = a &&]"; "dangling conjunction")]
 #[test_case("[@: a {>} b]"; "invalid set operator")]
-#[test_case("[id = @{id}]"; "relative operand outside scope")]
 #[test_case("operation -[bogus]->"; "unknown relationship")]
 #[test_case(&format!("{}*{}", ":not(".repeat(200), ")".repeat(200)); "depth limit")]
 fn malformed_definition_is_reported_once(selector: &str) {
@@ -384,7 +383,8 @@ fn unused_definition_with_invalid_trait_key() {
 #[test_case("[@: x = @{trait|  1}]", 18; "relative trait path with whitespace")]
 #[test_case("[@var|s|trait: @{'example#Foo$bar$baz'} = x]", 17; "invalid member ID in captured trait scope")]
 #[test_case("[@var|s|trait: @{'Foo$1'} = x]", 17; "invalid relative member ID in captured trait scope")]
-fn invalid_trait_key_offset(selector: &str, expected: usize) {
+#[test_case("[id = @{id}]", 6; "relative operand outside scope")]
+fn invalid_attribute_offset(selector: &str, expected: usize) {
     assert_eq!(check_malformed_selector(selector, "string S"), expected);
 }
 
@@ -746,6 +746,19 @@ fn scoped_conjunction(value: &str, accepted: bool) {
     check_document_selector(
         value,
         "[@trait|example#info|x|(values): @{a} = yes && @{b} = yes]",
+        accepted,
+    );
+}
+
+#[test_case("@{a} ?= @{yes|(values)}", true; "projected true")]
+#[test_case("@{a} ?= @{no|(values)}", false; "projected false with present field")]
+#[test_case("@{missing} ?= @{no|(values)}", true; "projected false with missing field")]
+#[test_case("@{a} ?= @{both|(values)}", true; "later projected boolean")]
+#[test_case("@{missing} ?= @{empty|(values)}", false; "empty rhs has no booleans")]
+fn projected_existence_operands(assertion: &str, accepted: bool) {
+    check_document_selector(
+        r#"{a:"x",yes:[true],no:[false],both:[false,true],empty:[]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
         accepted,
     );
 }
