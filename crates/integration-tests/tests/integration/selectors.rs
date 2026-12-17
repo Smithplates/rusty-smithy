@@ -28,6 +28,11 @@ const NO_INPUT_DOC_EDGE: &str =
     "operation:not(-[input]-> -[trait]-> [id=smithy.api#documentation])";
 const NO_NEW_PARENT_DOC: &str = "operation:not(-[input]-> -[mixin]-> [trait|documentation=new])";
 const OPEN_INPUT: &str = "structure Input with [Missing] {}\n@mark operation S { input: Input }";
+const DOC_OPERATION: &str = "structure Input with [Missing] {}\n@documentation(\"local\") @mark operation S { input: Input }";
+const NO_REVERSE_DOC: &str =
+    "operation:not(-[trait]-> [id=smithy.api#documentation] <-[trait]- [id=example#Input])";
+const NO_INPUT_STRING: &str = "operation:not(-[input]-> [trait|String])";
+const CUSTOM_OPERATION: &str = "@trait structure custom {}\nstructure Input with [Missing] {}\n@custom @mark operation S { input: Input }";
 const DATA_PRESENT: &str = "operation:test(-[input]-> [trait|example#data ?= true])";
 const NO_NEW_MEMBER_DOC: &str = "structure:not(> member [trait|documentation=new])";
 const HIDDEN_DOC: &str = "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }";
@@ -445,6 +450,25 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case(NO_INPUT_ANCESTOR_DOC, INPUT_CHAIN, true; "traversed input transitive missing parent")]
 #[test_case(NO_INPUT_DOC, OPEN_INPUT, true; "ordinary input can inherit documentation")]
 #[test_case(NO_INPUT_DOC_EDGE, OPEN_INPUT, true; "ordinary input can inherit documentation edge")]
+#[test_case(NO_REVERSE_DOC, DOC_OPERATION, true; "possible reverse documentation edge reaches input")]
+#[test_case(NO_REVERSE_DOC, &HIDDEN_DOC.replace("@mark", "@documentation(\"local\") @mark"), false; "reverse edge respects local only documentation")]
+#[test_case(NO_REVERSE_DOC, OPEN_INPUT, false; "reverse path still needs a forward witness")]
+#[test_case(NO_REVERSE_DOC, "structure Other with [Missing] {}\nstructure Input {}\n@documentation(\"local\") @mark operation S { input: Input }", false; "reverse edge cannot reach unrelated input")]
+#[test_case("operation:test(-[trait]-> [id=smithy.api#documentation] <-[trait]- [id=example#Input])", DOC_OPERATION, true; "possible reverse edge cannot prove positive witness")]
+#[test_case("operation:not(:root([id=smithy.api#documentation]) <-[trait]- [id=example#Input])", OPEN_INPUT, true; "reverse only predicate probes optional edges")]
+#[test_case("operation:not(:root([id=smithy.api#documentation]) <-[trait]- [id=example#Missing])", OPEN_INPUT, true; "reverse edge reaches unresolved supplier")]
+#[test_case("operation:not(:root([id=smithy.api#mixin]) <-[trait]- [id=example#Input])", OPEN_INPUT, false; "reverse marker edge respects settled absence")]
+#[test_case(NO_INPUT_STRING, OPEN_INPUT, false; "prelude string is not an inheritable trait")]
+#[test_case("operation:not(-[input]-> [trait|smithy.api#String ?= true])", OPEN_INPUT, false; "qualified nontrait cannot supply named value")]
+#[test_case("operation:not(-[input]-> [trait|example#Input])", OPEN_INPUT, false; "local nontrait cannot supply named key")]
+#[test_case("operation:not(-[input]-> [trait|(keys)=smithy.api#String])", OPEN_INPUT, false; "nontrait key cannot project")]
+#[test_case("operation:not(-[input]-> -[trait]-> [id=smithy.api#String])", OPEN_INPUT, false; "nontrait cannot receive forward edge")]
+#[test_case("operation:not(:root([id=smithy.api#String]) <-[trait]- [id=example#Input])", OPEN_INPUT, false; "nontrait cannot supply reverse edge")]
+#[test_case("operation:not(-[input]-> -[mixin]-> [trait|String])", OPEN_INPUT, false; "missing mixin cannot carry nontrait key")]
+#[test_case("operation:not(-[input]-> -[mixin]-> [trait|(keys)=smithy.api#String])", OPEN_INPUT, false; "missing mixin cannot project nontrait key")]
+#[test_case("operation:not(-[input]-> [trait|example#custom])", CUSTOM_OPERATION, true; "local trait remains a possible key")]
+#[test_case("operation:not(-[input]-> [trait|(keys)=example#custom])", CUSTOM_OPERATION, true; "local trait remains a possible projection")]
+#[test_case("operation:not(-[trait]-> [id=example#custom] <-[trait]- [id=example#Input])", CUSTOM_OPERATION, true; "local trait remains a possible reverse edge")]
 #[test_case(NO_INPUT_DOC, INPUT_CHAIN, true; "ordinary input can inherit transitive documentation")]
 #[test_case(NO_INPUT_DOC_EDGE, INPUT_CHAIN, true; "ordinary input can inherit transitive trait edge")]
 #[test_case(NO_INPUT_DOC, HIDDEN_DOC, false; "local only documentation cannot reach ordinary input")]
@@ -2161,6 +2185,9 @@ fn provisional_documentation(selector: &str, parents: &str, local: &str, rejecte
 #[test_case(NO_INPUT_DOC, OPEN_INPUT, "@documentation(\"doc\")", true; "documented ordinary input attribute")]
 #[test_case(NO_INPUT_DOC_EDGE, OPEN_INPUT, "", false; "plain ordinary input edge")]
 #[test_case(NO_INPUT_DOC_EDGE, OPEN_INPUT, "@documentation(\"doc\")", true; "documented ordinary input edge")]
+#[test_case(NO_REVERSE_DOC, DOC_OPERATION, "", false; "plain input has no reverse documentation edge")]
+#[test_case(NO_REVERSE_DOC, DOC_OPERATION, "@documentation(\"doc\")", true; "documented input has reverse documentation edge")]
+#[test_case(NO_INPUT_STRING, OPEN_INPUT, "", false; "plain input cannot inherit prelude string")]
 #[test_case(NO_PARENT_DOC, MID, "", false; "plain parent attribute")]
 #[test_case(NO_PARENT_DOC, MID, "@documentation(\"doc\")", true; "documented parent attribute")]
 #[test_case(NO_PARENT_DOC_EDGE, MID, "", false; "plain parent edge")]

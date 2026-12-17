@@ -587,7 +587,7 @@ impl Selector<'_> {
 
     fn reads_traits(&self) -> bool {
         self.any_step(|step| match step {
-            Step::Neighbor(false, labels) => labels.contains(&"trait"),
+            Step::Neighbor(_, labels) => labels.contains(&"trait"),
             Step::Attribute(_) => step.reads_error_value(),
             _ => false,
         })
@@ -1176,7 +1176,7 @@ impl<'a> Predicate<'a> {
 
     fn negated_mode(&self, graph: &Graph<'_>, evidence: Evidence) -> Evidence {
         let probe = !evidence.probes_mixins()
-            && graph.has_incomplete_mixins
+            && !graph.open_trait_sources.is_empty()
             && self.selector.reads_traits();
         graph.negated_evidence(evidence).with_mixin_probe(probe)
     }
@@ -2059,7 +2059,7 @@ impl Graph<'_> {
             &[]
         };
         let mut budget = incoming.len() + children.len();
-        if evidence.allows_inherited_traits() && !reverse && labels.contains(&"trait") {
+        if evidence.allows_inherited_traits() && labels.contains(&"trait") {
             return starts.iter().any(|&i| {
                 self.neighbors(i, reverse, labels, evidence)
                     .any(|j| j == target)

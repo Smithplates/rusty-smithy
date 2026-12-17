@@ -121,8 +121,10 @@ enum Part<'a> {
     Length(usize),
 }
 
-fn trait_id<'a>(map: &Traits, name: &'a str) -> Cow<'a, str> {
-    if matches!(name, "enum" | "smithy.api#enum") && map.contains_key(SYNTHETIC_ENUM) {
+fn trait_id<'a>(map: Option<&Traits>, name: &'a str) -> Cow<'a, str> {
+    if matches!(name, "enum" | "smithy.api#enum")
+        && map.is_some_and(|map| map.contains_key(SYNTHETIC_ENUM))
+    {
         return Cow::Borrowed(SYNTHETIC_ENUM);
     }
     if name.contains('#') {
@@ -235,7 +237,7 @@ impl<'a> Part<'a> {
             Segment::Length if is_open => out.push(Self::AtLeast(map.len())),
             Segment::Length => out.push(Self::Length(map.len())),
             Key(name) => {
-                let id = vertex.map_or(Cow::Borrowed(name), |_| trait_id(map, name));
+                let id = vertex.map_or(Cow::Borrowed(name), |_| trait_id(Some(map), name));
                 let value = map.get(id.as_ref());
                 if let Some(vertex) = vertex.filter(|vertex| vertex.may_inherit(&id)) {
                     if value.is_none() || vertex.may_inherit_null(&id) {
@@ -320,8 +322,12 @@ impl<'a> Part<'a> {
                 *optional = Some(Self::UnknownText(None));
             }
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::AtLeast(0)),
-            (Self::RequiredTrait(..), Key(_))
-            | (
+            (Self::RequiredTrait(_, vertex, _), Key(name)) => {
+                if !vertex.has_open_traits() || vertex.may_inherit(&trait_id(None, name)) {
+                    *optional = Some(Self::UnknownNode);
+                }
+            }
+            (
                 Self::PartialObject | Self::UnknownTraits | Self::UnknownNode,
                 Segment::Values | Key(_),
             ) => {
@@ -474,14 +480,23 @@ impl<'a> Resolved<'a> {
                             (Part::Shape(node, scope), required && present)
                         }));
                     }
-                    (Part::Traits(vertex, map), Segment::Keys) if vertex.has_open_traits() => {
+                    (
+                        Part::Traits(vertex, _) | Part::RequiredTrait(_, vertex, _),
+                        Segment::Keys,
+                    ) if vertex.has_open_traits() => {
+                        let map = vertex.traits.as_deref();
                         let mut keys: Vec<_> = map
-                            .keys()
-                            .map(|id| (id.as_str(), required))
+                            .into_iter()
+                            .flat_map(|map| map.keys().map(String::as_str))
+                            .chain(vertex.required_trait)
+                            .map(|id| (id, required))
                             .chain(
                                 vertex
                                     .possible_trait_ids()
-                                    .filter(|id| !map.contains_key(*id))
+                                    .filter(|id| {
+                                        !vertex.requires_trait(id)
+                                            && !map.is_some_and(|map| map.contains_key(*id))
+                                    })
                                     .map(|id| (id, false)),
                             )
                             .collect();
@@ -690,7 +705,7 @@ impl Attribute<'_> {
                     && let Some(map) = vertex.traits.as_deref()
                     && comparison.is_none()
                 {
-                    let id = trait_id(map, id);
+                    let id = trait_id(Some(map), id);
                     return if map.contains_key(id.as_ref()) {
                         Some(true)
                     } else {

@@ -68,6 +68,13 @@ the consumer supplies its own. Rust uses the same order during recovery,
 including for existing members. Java reports a model error for a prelude
 `String` parent; Rust reports `UnknownTarget` and treats it as ineligible.
 
+Java `4a9450b` rejects a documented operation's negated path through
+`-[trait]-> [id=smithy.api#documentation] <-[trait]- [id=example#Input]`
+when the input inherits documentation. Plain and `localTraits`-excluded
+parents pass. Rust probes possible applications in both directions when
+the parent is missing. Named keys, key projections and edges all require
+a trait definition: `smithy.api#String` cannot supply any of them.
+
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes synthetic traits but retains

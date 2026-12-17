@@ -2310,29 +2310,42 @@ fn first_mixin_expansion_rejects_duplicate_operation_errors(mutable: bool) {
     }
 }
 
-#[test_case(true, Some("Base"), "one"; "mutable same graph")]
-#[test_case(false, Some("Base"), "one"; "consuming same graph")]
-#[test_case(true, Some("Other"), "two"; "mutable replaced parent")]
-#[test_case(false, Some("Other"), "two"; "consuming replaced parent")]
-#[test_case(true, None, "one"; "mutable empty graph")]
-#[test_case(false, None, "one"; "consuming empty graph")]
-fn reexpands_introduced_service_bindings(mutable: bool, parent: Option<&str>, version: &str) {
+#[test_case(false, Some("Base"), "one", "example#Old"; "mutable same graph")]
+#[test_case(true, Some("Base"), "one", "example#Old"; "consuming same graph")]
+#[test_case(false, Some("Other"), "two", "example#New"; "mutable replaced parent")]
+#[test_case(true, Some("Other"), "two", "example#New"; "consuming replaced parent")]
+#[test_case(false, None, "one", "example#Old"; "mutable empty graph")]
+#[test_case(true, None, "one", "example#Old"; "consuming empty graph")]
+fn reexpands_introduced_service_bindings(
+    consume: bool,
+    parent: Option<&str>,
+    version: &str,
+    inherited_error: &str,
+) {
     let doc = parse_document(&format!(
         "{HEADER}@mixin service Base {{ version: \"one\" }}\n\
          @mixin service Other {{ version: \"two\" }}\n\
-         service Child with [Base] {{}}"
+         service Child with [Base] {{}}\n\
+         @error(\"client\") structure Old {{}}\n\
+         @error(\"client\") structure New {{}}\n\
+         @error(\"client\") structure Local {{}}\n\
+         @mixin operation BaseOp {{ errors: [Old] }}\n\
+         @mixin operation OtherOp {{ errors: [New] }}\n\
+         operation Get with [BaseOp] {{ errors: [Local] }}"
     ))
     .unwrap();
     let mut model = assemble(&[("api", &doc)]).unwrap();
-    let parents = parent
-        .map(|name| ("example#Child".into(), vec![format!("example#{name}")]))
-        .into_iter()
-        .collect();
-    if mutable {
-        model.expand_mixins(&parents).unwrap();
-    } else {
-        model = model.into_expanded_mixins(&parents).unwrap();
-    }
+    let parents = parent.map_or_else(BTreeMap::new, |name| {
+        BTreeMap::from([
+            ("example#Child".into(), vec![format!("example#{name}")]),
+            ("example#Get".into(), vec![format!("example#{name}Op")]),
+        ])
+    });
+    expand_again(&mut model, &parents, consume).unwrap();
+    let ResolvedShape::Operation(get) = &model.shapes["example#Get"] else {
+        panic!("expected operation");
+    };
+    assert_eq!(get.errors, [inherited_error, "example#Local"]);
     let ResolvedShape::Service(child) = &model.shapes["example#Child"] else {
         panic!("expected service");
     };
@@ -2342,6 +2355,10 @@ fn reexpands_introduced_service_bindings(mutable: bool, parent: Option<&str>, ve
             panic!("expected introduced service bindings");
         };
         assert_eq!(local.version, None);
+        let ResolvedShape::Operation(local) = &model.introduced_bindings["example#Get"] else {
+            panic!("expected introduced operation bindings");
+        };
+        assert_eq!(local.errors, ["example#Local"]);
     } else {
         assert!(model.introduced_bindings.is_empty());
     }
