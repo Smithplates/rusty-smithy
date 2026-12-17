@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use super::{Model, Schema, ValidationCache, Value, is_valid_number, parse_timestamp};
 use crate::metadata::compare_values;
@@ -34,8 +35,8 @@ impl Model {
         shape: &Schema<'a>,
         items: &[Value],
     ) -> Option<usize> {
-        let member = cache.member(shape, "member")?;
-        let target = self.schema(&member.target)?;
+        let member = cache.member(self, shape, "member")?;
+        let target = self.schema(&member.definition.target)?;
         let mut seen = BTreeSet::new();
         items.iter().position(|item| {
             let value = if matches!(
@@ -72,8 +73,8 @@ impl Model {
             }
             ("blob", Value::String(text)) => normalize_blob(text),
             ("list", Value::Array(items)) => {
-                if let Some(member) = cache.member(shape, "member")
-                    && let Some(schema) = self.schema(&member.target)
+                if let Some(member) = cache.member(self, shape, "member")
+                    && let Some(schema) = self.schema(&member.definition.target)
                 {
                     for item in items {
                         self.normalize_item(cache, &schema, item);
@@ -81,29 +82,21 @@ impl Model {
                 }
             }
             ("map", Value::Object(entries)) => {
-                if let Some(member) = cache.member(shape, "value")
-                    && let Some(schema) = self.schema(&member.target)
+                if let Some(member) = cache.member(self, shape, "value")
+                    && let Some(schema) = self.schema(&member.definition.target)
                 {
                     for item in entries.values_mut() {
                         self.normalize_item(cache, &schema, item);
                     }
                 }
             }
-            ("structure", Value::Object(entries)) => {
-                for member in shape.members {
-                    if let Some(item) = entries.get_mut(&member.name)
-                        && let Some(schema) = self.schema(&member.target)
-                    {
-                        self.normalize_item(cache, &schema, item);
-                    }
-                }
-            }
-            ("union", Value::Object(entries)) => {
+            ("structure" | "union", Value::Object(entries)) => {
+                let index = Rc::clone(cache.member_index(self, shape));
                 for (name, item) in entries {
-                    if let Some(member) = cache.member(shape, name)
-                        && let Some(schema) = self.schema(&member.target)
-                    {
-                        self.normalize_item(cache, &schema, item);
+                    for member in index.named(name).into_iter().flatten() {
+                        if let Some(schema) = self.schema(&member.definition.target) {
+                            self.normalize_item(cache, &schema, item);
+                        }
                     }
                 }
             }

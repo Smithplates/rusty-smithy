@@ -1,7 +1,7 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -38,7 +38,28 @@ struct ValidationCache<'a> {
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<(&'static str, *const Value), Option<Bounds<'a>>>,
-    members: HashMap<&'a str, HashMap<&'a str, &'a ResolvedMember>>,
+    members: HashMap<&'a str, Rc<MemberIndex<'a>>>,
+}
+
+#[derive(Clone, Copy)]
+struct SchemaMember<'a> {
+    definition: &'a ResolvedMember,
+    traits: &'a Traits,
+    position: usize,
+    required: bool,
+}
+
+#[derive(Default)]
+struct MemberIndex<'a> {
+    by_name: HashMap<&'a str, (SchemaMember<'a>, Vec<SchemaMember<'a>>)>,
+    required: Vec<SchemaMember<'a>>,
+}
+
+impl<'a> MemberIndex<'a> {
+    fn named(&self, name: &str) -> Option<impl Iterator<Item = SchemaMember<'a>> + '_> {
+        let (first, rest) = self.by_name.get(name)?;
+        Some(std::iter::once(*first).chain(rest.iter().copied()))
+    }
 }
 
 #[derive(Default)]
@@ -124,18 +145,46 @@ impl<'a> ValidationCache<'a> {
         )
     }
 
-    fn member(&mut self, shape: &Schema<'a>, name: &str) -> Option<&'a ResolvedMember> {
-        self.members
-            .entry(shape.id)
-            .or_insert_with(|| {
-                let mut members = HashMap::with_capacity(shape.members.len());
-                for member in shape.members {
-                    let _ = members.entry(member.name.as_str()).or_insert(member);
+    fn member_index(&mut self, model: &'a Model, shape: &Schema<'a>) -> &Rc<MemberIndex<'a>> {
+        self.members.entry(shape.id).or_insert_with(|| {
+            let mut index = MemberIndex::default();
+            index.by_name.reserve(shape.members.len());
+            for (position, member) in shape.members.iter().enumerate() {
+                let name = member.name.as_str();
+                let traits = model.schema_traits(&format!("{}${name}", shape.id));
+                let required =
+                    shape.kind == "structure" && traits.contains_key("smithy.api#required");
+                let entry = SchemaMember {
+                    definition: member,
+                    traits,
+                    position,
+                    required,
+                };
+                if required {
+                    index.required.push(entry);
                 }
-                members
-            })
-            .get(name)
-            .copied()
+                match index.by_name.entry(name) {
+                    Entry::Vacant(slot) => {
+                        let _ = slot.insert((entry, Vec::new()));
+                    }
+                    // Direct validation of constructed structures visits every declaration.
+                    Entry::Occupied(mut slot) if shape.kind == "structure" => {
+                        slot.get_mut().1.push(entry);
+                    }
+                    Entry::Occupied(_) => {}
+                }
+            }
+            Rc::new(index)
+        })
+    }
+
+    fn member(
+        &mut self,
+        model: &'a Model,
+        shape: &Schema<'a>,
+        name: &str,
+    ) -> Option<SchemaMember<'a>> {
+        self.member_index(model, shape).named(name)?.next()
     }
 
     fn bounds(&mut self, constraint: &'static str, definition: &'a Value) -> Option<&Bounds<'a>> {
@@ -158,7 +207,7 @@ impl<'a> ValidationCache<'a> {
         if config.get("failWhenMissing") == Some(&Value::Boolean(true))
             && !model.schema(id.root).is_some_and(|shape| {
                 id.member
-                    .is_none_or(|name| self.member(&shape, name).is_some())
+                    .is_none_or(|name| self.member(model, &shape, name).is_some())
             })
         {
             return Some(match config.get("errorMessage") {
@@ -267,7 +316,11 @@ impl Model {
     ) -> Option<&'static str> {
         let id = ShapeId::split(id);
         let target = match id.member {
-            Some(name) => cache.member(&self.schema(id.root)?, name)?.target.as_str(),
+            Some(name) => cache
+                .member(self, &self.schema(id.root)?, name)?
+                .definition
+                .target
+                .as_str(),
             None => id.root,
         };
         Some(self.schema(target)?.kind)
@@ -526,24 +579,26 @@ impl<'model, E> Visitor<'model, '_, E> {
                 self.invalid(format!("{path}: null in non-sparse {}", shape.kind))
             };
         }
-        if let Some(member) = self.cache.member(shape, name) {
-            self.visit_member(shape, member, value, path, depth)?;
+        if let Some(member) = self.cache.member(self.model, shape, name) {
+            self.visit_member(member, value, path, depth)?;
         }
         Ok(())
     }
 
     fn visit_member(
         &mut self,
-        shape: &Schema<'model>,
-        member: &ResolvedMember,
+        member: SchemaMember<'model>,
         value: &Value,
         path: &str,
         depth: usize,
     ) -> Result<(), E> {
-        let traits = self
-            .model
-            .schema_traits(&format!("{}${}", shape.id, member.name));
-        self.visit(&member.target, value, path, depth + 1, Some(traits))
+        self.visit(
+            &member.definition.target,
+            value,
+            path,
+            depth + 1,
+            Some(member.traits),
+        )
     }
 
     fn object(
@@ -559,48 +614,54 @@ impl<'model, E> Visitor<'model, '_, E> {
                 return self.invalid(format!("{path}: union requires exactly one member"));
             };
             let path = node_path(path, &[NodeStep::Field(name)]);
-            let Some(member) = self.cache.member(shape, name) else {
+            let Some(member) = self.cache.member(self.model, shape, name) else {
                 return self.invalid(format!("{path}: unknown union member"));
             };
-            return self.visit_member(shape, member, value, &path, depth);
+            return self.visit_member(member, value, &path, depth);
         }
-        let mut recognized = 0;
-        for member in shape.members {
-            let name = &member.name;
-            let traits = self.model.schema_traits(&format!("{}${name}", shape.id));
-            let required = traits.contains_key("smithy.api#required");
-            let supplied = entries.get(name);
-            recognized += usize::from(supplied.is_some());
+        let index = self.cache.member_index(self.model, shape);
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for (name, value) in entries {
+            if let Some(members) = index.named(name) {
+                known.extend(members.map(|member| (member, Some(value))));
+            } else {
+                unknown.push((name, value));
+            }
+        }
+        let recognized = known.len();
+        known.extend(index.required.iter().filter_map(|&member| {
+            (!entries.contains_key(&member.definition.name)).then_some((member, None))
+        }));
+        known.sort_unstable_by_key(|(member, _)| member.position);
+        for (member, supplied) in known {
+            let name = &member.definition.name;
             match supplied {
-                None if required => {
+                None => {
                     self.invalid(format!("{path}: missing required member {name}"))?;
                 }
-                Some(Value::Null) if required => {
+                Some(Value::Null) if member.required => {
                     let field = node_path(path, &[NodeStep::Field(name)]);
                     self.invalid(format!("{field}: unexpected null"))?;
                 }
-                Some(value) => self.visit(
-                    &member.target,
+                Some(value) => self.visit_member(
+                    member,
                     value,
                     &node_path(path, &[NodeStep::Field(name)]),
-                    depth + 1,
-                    Some(traits),
+                    depth,
                 )?,
-                None => {}
             }
         }
         if recognized == entries.len() {
             return Ok(());
         }
-        for (name, value) in entries {
-            if self.cache.member(shape, name).is_none() {
-                let path = node_path(path, &[NodeStep::Field(name)]);
-                self.visit_open_node(value, &path, depth + 1)?;
-                (self.report)(
-                    self.index,
-                    Kind::UnknownTraitField(self.target.into(), self.id.into(), path),
-                )?;
-            }
+        for (name, value) in unknown {
+            let path = node_path(path, &[NodeStep::Field(name)]);
+            self.visit_open_node(value, &path, depth + 1)?;
+            (self.report)(
+                self.index,
+                Kind::UnknownTraitField(self.target.into(), self.id.into(), path),
+            )?;
         }
         Ok(())
     }

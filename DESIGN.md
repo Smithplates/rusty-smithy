@@ -68,11 +68,12 @@ Both entry points run the same passes. `assemble` stops at the first
 finding, including warnings, and preserves `AssemblyError` formatting.
 `assemble_with_diagnostics` visits declarations globally, then imports,
 mixin dependencies, traits, member targets, mixin expansion, enum values,
-aggregate constraints, defaults and metadata. Mixin expansion follows
-dependency order. Other passes follow input file and syntax order, with
-depth-first node traversal. First declarations and
-imports remain bound on collisions. Invalid metadata values do not
-participate in merges. Related ranges identify the original binding or value.
+aggregate constraints, defaults, the entity graph, protocol indexes, trait
+values, resource bindings and metadata. Mixin expansion follows dependency
+order. Trait value findings follow application order and depth-first node
+traversal. First declarations and imports remain bound on collisions.
+Invalid metadata values do not participate in merges. Related ranges identify
+the original binding or value.
 
 As in pinned Java, missing imports warn even when used. An unresolved
 member target also produces an error. Java locates the member name; Rust
@@ -140,9 +141,11 @@ Assembly resolves arguments in the applying
 file. Omission gives `{}` for structure/map traits, `[]` for list traits and
 `null` otherwise. Merge arrays in input order like Java, coalesce equal values,
 and link conflicts to the first application. Check user trait definitions
-after all applications, since `apply` can supply `@trait`. Trait selectors
-and value constraints are deferred to #38. Both serializers emit effective
-traits, not their source syntax.
+after all applications, since `apply` can supply `@trait`. Assembly and
+interchange share validation of merged values against effective trait schemas,
+including constraints and private prelude dependencies. Assembly locates
+findings at contributing applications. Trait selectors and conflicts between
+different traits are separate work. Both serializers emit effective traits.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers

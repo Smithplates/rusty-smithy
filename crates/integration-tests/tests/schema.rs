@@ -1250,6 +1250,80 @@ fn validates_wide_objects_and_orders_unknown_fields() {
 }
 
 #[test]
+fn orders_sparse_wide_structure_findings_at_contributing_application() {
+    let mut source = format!(
+        "{HEADER}@pattern(\"^root$\") string Text\n\
+         @mixin structure Base {{ @pattern(\"^member$\") zValue: Text }}\n\
+         structure Row with [Base] {{\n@required yMissing: String\n"
+    );
+    for i in 0..1024 {
+        writeln!(source, "f{i}: String").unwrap();
+    }
+    let rows = vec![r#"{zValue:"member",yMissing:"set",aNull:"set"}"#; 1024].join(",");
+    write!(
+        source,
+        "@required aNull: String\n}}\n@trait list records {{ member: Row }}\n\
+         @records([{rows}]) string S"
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("rows", &doc)]).unwrap();
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+
+    let annotation = r#"@records([{zExtra:1,aNull:null,zValue:"root",aExtra:2}])"#;
+    let application = format!("{HEADER}apply S {annotation}");
+    let apply = parse_document(&application).unwrap();
+    let report = assemble_with_diagnostics(&[("rows", &doc), ("apply", &apply)]);
+    assert!(report.model.is_none());
+    let reasons: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.primary.source, "apply");
+            assert_eq!(&application[finding.primary.span.clone()], annotation);
+            match &finding.kind {
+                DiagnosticKind::InvalidTraitValue { reason, .. } => reason,
+                DiagnosticKind::UnknownTraitField(_, _, path) => path,
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            r#"$[1024].zValue: does not match pattern "^member$""#,
+            "$[1024]: missing required member yMissing",
+            "$[1024].aNull: unexpected null",
+            "$[1024].aExtra",
+            "$[1024].zExtra",
+        ]
+    );
+}
+
+#[test_case("1024.0001", false; "distinct decimal")]
+#[test_case("1024e0", true; "equivalent decimal")]
+fn checks_typed_uniqueness_of_sparse_wide_structures(last: &str, duplicate: bool) {
+    let mut schema = String::from("structure Row {\n");
+    for i in 0..1024 {
+        writeln!(schema, "f{i}: String").unwrap();
+    }
+    let mut rows = String::new();
+    for i in 1..=1024 {
+        write!(rows, "{{amount:{i}}},").unwrap();
+    }
+    let body = format!(
+        "{schema}amount: BigDecimal\n}}\n@trait @uniqueItems list t {{ member: Row }}\n\
+         @t([{rows}{{amount:{last:?}}}])"
+    );
+    if duplicate {
+        rejects_invalid_values(&body, "$[1024]: duplicate item");
+    } else {
+        accepts_valid_values(&body);
+    }
+}
+
+#[test]
 fn traverses_recursive_schema_to_node_depth_limit() {
     let depth = MAX_NODE_DEPTH;
     let value = format!(
