@@ -1,11 +1,13 @@
 use std::cell::OnceCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{Member, Shape, SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT, prelude,
+    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT,
+    member_traits, prelude,
 };
 
 use crate::defaults::ID as DEFAULT;
@@ -280,13 +282,7 @@ impl Model {
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
-            let earlier = match names.entry(name.to_ascii_lowercase()) {
-                std::collections::hash_map::Entry::Occupied(entry) => Some(*entry.get()),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let _ = entry.insert(name);
-                    None
-                }
-            };
+            let earlier = earlier_member_name(&mut names, name);
             if is_enum && target != UNIT {
                 errors.push((
                     Position::Member(i),
@@ -400,14 +396,19 @@ impl Model {
         let mut terminating = Vec::new();
         'shapes: for (id, shape) in &self.shapes {
             let id = id.as_str();
+            let mut names = HashMap::new();
+            let mut accepted_fields = shape
+                .members()
+                .iter()
+                .filter(|field| earlier_member_name(&mut names, &field.name).is_none());
             match shape {
-                ResolvedShape::List(fields) | ResolvedShape::Map(fields) => {
+                ResolvedShape::List(_) | ResolvedShape::Map(_) => {
                     let name = if matches!(shape, ResolvedShape::List(_)) {
                         "member"
                     } else {
                         "value"
                     };
-                    if let Some(field) = fields.iter().find(|m| m.name == name)
+                    if let Some(field) = accepted_fields.find(|m| m.name == name)
                         && matches!(
                             self.user_data_target(&field.target),
                             Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
@@ -418,8 +419,8 @@ impl Model {
                 }
                 ResolvedShape::Structure(_) => {
                     let mut count = 0;
-                    for (field, traits) in self.members_with_traits(id, shape) {
-                        if !is_required(traits) {
+                    for field in accepted_fields {
+                        if !is_required(member_traits(&self.traits, id, &field.name)) {
                             continue;
                         }
                         match self.user_data_target(&field.target) {
@@ -444,8 +445,8 @@ impl Model {
                     // Empty unions are checked separately; incomplete ones may inherit an exit.
                     terminating.push(id);
                 }
-                ResolvedShape::Union(fields) => {
-                    for field in fields {
+                ResolvedShape::Union(_) => {
+                    for field in accepted_fields {
                         if !matches!(
                             self.user_data_target(&field.target),
                             Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
@@ -492,6 +493,16 @@ impl Model {
         }
         add_cycles(&edges, &mut invalid, |_| true);
         invalid
+    }
+}
+
+fn earlier_member_name<'a>(names: &mut HashMap<String, &'a str>, name: &'a str) -> Option<&'a str> {
+    match names.entry(name.to_ascii_lowercase()) {
+        Entry::Occupied(entry) => Some(*entry.get()),
+        Entry::Vacant(entry) => {
+            let _ = entry.insert(name);
+            None
+        }
     }
 }
 
