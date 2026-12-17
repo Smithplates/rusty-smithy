@@ -182,6 +182,10 @@ fn rejects_prelude_target(body: &str) {
 #[test_case("[trait|example#mark]"; "custom trait")]
 #[test_case("[id=example#mark] <-[trait]-"; "explicit trait edge")]
 #[test_case("[trait|(keys)|namespace=example]"; "trait keys projection")]
+#[test_case("[@: @{id} = example#S]"; "current shape scope")]
+#[test_case("[@id: 'S' = @{name} && @{namespace} = other, EXAMPLE i]"; "literal lhs and alternatives")]
+#[test_case("[@trait|length: @{min} > 1.9999999999999999999999 && @{max} ?= false]"; "numeric and absent relative fields")]
+#[test_case("[@: @{id|name} = z, @{id|name}]"; "relative rhs alternative")]
 #[test_case("[id=example#T] :recursive(>) string"; "recursive result")]
 #[test_case(&format!("{}string{}", ":test(".repeat(63), ")".repeat(63)); "deep valid predicate")]
 fn custom_selector_matches_root(selector: &str) {
@@ -206,7 +210,20 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[id = example#1]"; "qualified id starts with digit")]
 #[test_case("[trait|range|min > 01]"; "leading zero in number")]
 #[test_case("$x(*)"; "unsupported variable")]
-#[test_case("[@: @{id} = 'a#B']"; "unsupported scoped assertion")]
+#[test_case("[@id @{name} = S]"; "missing scope colon")]
+#[test_case("[@:]"; "empty assertion")]
+#[test_case("[@: @{} = x]"; "empty relative path")]
+#[test_case("[@: @{var|x} = x]"; "unsupported variable scope")]
+#[test_case("[@id: @{bogus} ?= false]"; "unknown relative id property")]
+#[test_case("[@: @{id = x]"; "unclosed relative path")]
+#[test_case("[@: @{id|} = x]"; "trailing relative separator")]
+#[test_case("[@: @{id}]"; "missing assertion operator")]
+#[test_case("[@: @{id} = ]"; "missing assertion rhs")]
+#[test_case("[@: a = b,]"; "trailing assertion comma")]
+#[test_case("[@: a = a & b = b]"; "single ampersand")]
+#[test_case("[@: a = a &&]"; "dangling conjunction")]
+#[test_case("[@: a {>} b]"; "invalid set operator")]
+#[test_case("[id = @{id}]"; "relative operand outside scope")]
 #[test_case("operation -[bogus]->"; "unknown relationship")]
 #[test_case(&format!("{}*{}", ":not(".repeat(200), ")".repeat(200)); "depth limit")]
 fn malformed_definition_is_reported_once(selector: &str) {
@@ -224,6 +241,9 @@ fn malformed_definition_is_reported_once(selector: &str) {
 #[test_case("structure > member:test(> string)"; "predicate keeps member")]
 #[test_case(":unknown(*)"; "unknown function yields nothing")]
 #[test_case("string[trait|example#missing]"; "missing attribute")]
+#[test_case("[@trait|example#missing: @{a} ?= false]"; "absent scope cannot match absence")]
+#[test_case("[@: @{id|name} = s i && @{id|name} = s]"; "case flag limited to assertion")]
+#[test_case("[@: @{id|member} != x]"; "missing operand fails inequality")]
 #[test_case("string >"; "empty traversal")]
 fn custom_selector_excludes_root(selector: &str) {
     let text = format!(
@@ -302,6 +322,7 @@ fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
 #[test_case("[service|id|name|(length) = 3]", "@mark service Api {}", true; "service name length")]
 #[test_case("[service|id|namespace|(length) = 7]", "@mark service Api {}", true; "service namespace length")]
 #[test_case("[service|version = '']", "@mark service Api {}", true; "omitted service version is empty")]
+#[test_case("[@service: @{id|name} = Api && @{version} = 1]", "@mark service Api { version: \"1\" }", true; "service scope preserves version and id")]
 #[test_case("[service|version ?= false]", "@mark string S", true; "nonservice has no version")]
 #[test_case("[trait|example#info|x ?= false]", "@trait structure info { x: Document }\n@info(x: null) @mark string S", true; "null field is absent")]
 #[test_case("[trait|example#info|x = '']", "@trait structure info { x: Document }\n@info(x: null) @mark string S", false; "null field is not empty text")]
@@ -349,8 +370,47 @@ fn check_marked_selector(selector: &str, body: &str, accepted: bool) {
 #[test_case(r#"["z"]"#, "(first) ?= false", true; "array is not a projection")]
 #[test_case("{k: 1}", "(keys)|(first) = k", true; "object keys")]
 fn selects_first_projected_value(value: &str, path: &str, accepted: bool) {
+    check_document_selector(value, &format!("[trait|example#info|x|{path}]"), accepted);
+}
+
+#[test_case(r#"[{}, {a:"yes",b:"yes"}]"#, true; "one element satisfies both")]
+#[test_case(r#"[{a:"yes"},{b:"yes"}]"#, false; "cannot combine separate elements")]
+#[test_case("[]", false; "empty projected scope")]
+#[test_case(r#"[{a:"yes",b:"no"}]"#, false; "second assertion fails")]
+fn scoped_conjunction(value: &str, accepted: bool) {
+    check_document_selector(
+        value,
+        "[@trait|example#info|x|(values): @{a} = yes && @{b} = yes]",
+        accepted,
+    );
+}
+
+#[test_case("@{a|(values)} {=} @{c|(values)} i", true; "set equality ignores duplicates")]
+#[test_case("@{b|(values)} {=} @{d|(values)}", true; "set equality ignores order")]
+#[test_case("@{c|(values)} {!=} @{a|(values)} i", false; "equal projections fail inequality")]
+#[test_case("a {!=} a", true; "scalar operands are not equal sets")]
+#[test_case("@{d|(values)} {<} @{a|(values)}", false; "missing subset element")]
+#[test_case("@{empty|(values)} {<} @{a|(values)}", true; "empty projection is a subset")]
+#[test_case("@{missing|(values)} {<} @{a|(values)}", false; "missing field is not a projection")]
+#[test_case("@{a|(values)} {!=} @{b|(values)}", true; "different projections")]
+#[test_case("@{a|(values)} {<} @{b|(values)}", true; "subset")]
+#[test_case("@{a|(values)} {<<} @{b|(values)}", true; "proper subset")]
+#[test_case("@{a|(values)} {<<} @{c|(values)} i", false; "equal sets not proper subset")]
+#[test_case("@{a|(values)|(first)} {=} @{a|(values)}", false; "first consumes projection")]
+#[test_case("@{a|(values)} = @{b|(values)}", true; "scalar comparison crosses projections")]
+#[test_case("@{b|(values)} != @{b|(values)}", true; "existential inequality")]
+#[test_case("@{a|(length)} = 1, @{b|(length)}", true; "computed rhs alternative")]
+fn scoped_operands(assertion: &str, accepted: bool) {
+    check_document_selector(
+        r#"{a:["x","x"],b:["y","x"],c:["X"],d:["x","y"],empty:[]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+fn check_document_selector(value: &str, selector: &str, accepted: bool) {
     check_marked_selector(
-        &format!("[trait|example#info|x|{path}]"),
+        selector,
         &format!("@trait structure info {{ x: Document }}\n@info(x: {value}) @mark string S"),
         accepted,
     );

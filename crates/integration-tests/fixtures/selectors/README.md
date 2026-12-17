@@ -28,7 +28,7 @@ The [selector subset](https://smithy.io/2.0/spec/selectors.html) covers the
 generated prelude constraints, shape categories, all selector functions,
 forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
 paths including `(keys)`, `(values)`, `(first)` and `(length)`. Unknown functions
-yield no shapes as specified. Variables, scoped assertions, other attribute
+yield no shapes as specified. Variables, other attribute
 functions and unsupported relationship labels are errors. Java accepts
 unknown labels with a warning. The resolved model expands mixins without
 retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
@@ -48,3 +48,31 @@ an absent value. Applying `(first)` directly to an array also yields absence.
 Object order differs: for `{z: 0, a: 1}`, Java selects `z` from `(keys)`;
 Rust selects `a` because resolved object keys are sorted. Use arrays when
 selection depends on authored order.
+
+## Scoped assertions
+
+`[@: @{id} = example.weather#S]` binds the current shape. A path after
+`@` binds its result instead. Each `@{...}` starts from that same value.
+Commas separate alternatives; `i` applies only to its comparison.
+
+Pinned Java accepted `@mark` on `S` in `example.weather` with:
+
+```smithy
+@trait(selector: "[@trait|example.weather#info|x|(values): @{a} = yes && @{b} = yes]")
+structure mark {}
+@trait structure info { x: Document }
+@info(x: [{a:"yes",b:"yes"}]) @mark string S
+```
+
+Splitting the fields across `[{a:"yes"},{b:"yes"}]` produced `TraitTarget`
+at `@mark`: one projected element must satisfy every assertion. A missing
+scope also fails, even if the assertion tests absence with `?= false`.
+Java rejected `@{}` and a dangling `&&` while creating the trait. Rust
+reports `InvalidTraitSelector` once per malformed definition.
+
+Scalar comparisons test any pair of projected values. Set operators compare
+whole projections: `{<}` subset, `{<<}` proper subset, `{=}` equality,
+`{!=}` negated equality. Java accepted `["x","x"]` as a proper subset of
+`["x","y"]` and equal to `["X"]` with `i`. An empty projection is a subset;
+a missing field is not. Scalars never satisfy set equality, so `a {!=} a`
+matches in both implementations.

@@ -1,16 +1,30 @@
+use std::borrow::Cow;
+
 use rusty_smithy_ast::lexical::is_valid_number;
 
 use super::graph::Vertex;
 use crate::{MetadataValue as Value, Traits};
 
-pub(super) struct Attribute<'a> {
-    pub path: Vec<&'a str>,
+pub(super) enum Attribute<'a> {
+    Plain(Vec<&'a str>, Option<Comparison<'a>>),
+    Scoped(Vec<&'a str>, Vec<(Operand<'a>, Comparison<'a>)>),
+}
+
+pub(super) enum Operand<'a> {
+    Literal(&'a str),
+    Path(Vec<&'a str>),
+}
+
+pub(super) struct Comparison<'a> {
     pub operator: &'static str,
-    pub values: Vec<&'a str>,
+    pub values: Vec<Operand<'a>>,
     pub insensitive: bool,
 }
 
+#[derive(Clone, Copy)]
 enum Part<'a> {
+    Shape(&'a Vertex<'a>),
+    Service(&'a Vertex<'a>),
     Id(&'a str),
     Text(&'a str),
     Traits(&'a Traits),
@@ -21,6 +35,12 @@ enum Part<'a> {
 impl Part<'_> {
     fn descend(self, key: &str, out: &mut Vec<Self>) {
         match (self, key) {
+            (Self::Shape(vertex) | Self::Service(vertex), "id") => out.push(Self::Id(&vertex.id)),
+            (Self::Shape(vertex), "trait") => out.push(Self::Traits(vertex.traits)),
+            (Self::Shape(vertex), "service") if vertex.kind == "service" => {
+                out.push(Self::Service(vertex));
+            }
+            (Self::Service(vertex), "version") => out.extend(vertex.version.map(Self::Text)),
             (Self::Id(id) | Self::Text(id), "(length)") => {
                 out.push(Self::Length(id.chars().count()));
             }
@@ -67,83 +87,165 @@ impl Part<'_> {
             _ => {}
         }
     }
+
+    fn text(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(match self {
+            Self::Shape(vertex) | Self::Service(vertex) => &vertex.id,
+            Self::Id(s) | Self::Text(s) => s,
+            Self::Node(Value::String(s) | Value::Number(s)) => s,
+            Self::Node(Value::Boolean(b)) => {
+                if *b {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+            Self::Node(Value::Null) => return None,
+            Self::Length(n) => return Some(Cow::Owned(n.to_string())),
+            _ => "",
+        }))
+    }
 }
 
-impl Attribute<'_> {
-    pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
-        let (first, path) = match self.path.as_slice() {
-            ["id", rest @ ..] => (Some(Part::Id(vertex.id.as_str())), rest),
-            ["trait", rest @ ..] => (Some(Part::Traits(vertex.traits)), rest),
-            ["service", "version", rest @ ..] => (vertex.version.map(Part::Text), rest),
-            ["service", "id", rest @ ..] | ["service", rest @ ..] => (
-                (vertex.kind == "service").then_some(Part::Id(vertex.id.as_str())),
-                rest,
-            ),
-            _ => return false,
-        };
-        let mut parts: Vec<_> = first.into_iter().collect();
+struct Resolved<'a> {
+    parts: Vec<Part<'a>>,
+    projected: bool,
+}
+
+impl<'a> Resolved<'a> {
+    fn resolve(scope: Part<'a>, path: &[&str]) -> Self {
+        let mut parts = vec![scope];
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
         for &key in path {
+            if parts.is_empty() {
+                break;
+            }
             if projected && key == "(first)" {
                 parts.truncate(1);
                 parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
                 projected = false;
                 continue;
             }
-            projected |= matches!(key, "(keys)" | "(values)");
+            projected |= matches!(
+                (parts.first(), key),
+                (
+                    Some(Part::Traits(_) | Part::Node(Value::Object(_))),
+                    "(keys)" | "(values)"
+                ) | (Some(Part::Node(Value::Array(_))), "(values)")
+            );
             let mut next = Vec::new();
             for value in parts {
                 value.descend(key, &mut next);
             }
             parts = next;
         }
-        match self.operator {
-            "" => !parts.is_empty(),
-            "?=" => self
-                .values
-                .contains(&if parts.is_empty() { "false" } else { "true" }),
-            _ => parts.iter().any(|part| match part {
-                Part::Id(s) | Part::Text(s) => self.compare(s),
-                Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
-                Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) => false,
-                Part::Length(n) => self.compare(&n.to_string()),
-                _ => self.compare(""),
-            }),
-        }
+        Self { parts, projected }
     }
 
-    fn compare(&self, text: &str) -> bool {
-        self.values.iter().any(|&expected| {
-            let (lower, pattern);
-            let (left, right) = if self.insensitive {
-                lower = text.to_lowercase();
-                pattern = expected.to_lowercase();
-                (lower.as_str(), pattern.as_str())
-            } else {
-                (text, expected)
-            };
+    fn is_subset(&self, other: &Self, insensitive: bool) -> bool {
+        self.projected
+            && other.projected
+            && self
+                .parts
+                .iter()
+                .all(|a| other.parts.iter().any(|b| compare(a, b, "=", insensitive)))
+    }
+}
+
+impl Attribute<'_> {
+    pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
+        let root = Part::Shape(vertex);
+        match self {
+            Self::Plain(path, comparison) => {
+                let lhs = Resolved::resolve(root, path);
+                comparison
+                    .as_ref()
+                    .map_or_else(|| !lhs.parts.is_empty(), |test| test.matches(&lhs, root))
+            }
+            // Bind once per element, not once per assertion.
+            Self::Scoped(path, assertions) => {
+                Resolved::resolve(root, path)
+                    .parts
+                    .into_iter()
+                    .any(|scope| {
+                        assertions
+                            .iter()
+                            .all(|(lhs, test)| test.matches(&lhs.resolve(scope), scope))
+                    })
+            }
+        }
+    }
+}
+
+impl Operand<'_> {
+    fn resolve<'a>(&'a self, scope: Part<'a>) -> Resolved<'a> {
+        match self {
+            Self::Literal(value) => Resolved::resolve(Part::Text(value), &[]),
+            Self::Path(path) => Resolved::resolve(scope, path),
+        }
+    }
+}
+
+impl Comparison<'_> {
+    fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
+        self.values.iter().any(|value| {
+            let rhs = value.resolve(scope);
+            let i = self.insensitive;
             match self.operator {
-                "=" => left == right,
-                "!=" => left != right,
-                "^=" => left.starts_with(right),
-                "$=" => left.ends_with(right),
-                "*=" => left.contains(right),
-                op => {
-                    if ![left, right].into_iter().all(is_valid_number) {
-                        return false;
-                    }
-                    let order = crate::metadata::compare_numbers(left, right);
-                    match op {
-                        "<" => order.is_lt(),
-                        "<=" => order.is_le(),
-                        ">" => order.is_gt(),
-                        _ => order.is_ge(),
-                    }
+                "?=" => {
+                    !rhs.projected
+                        && rhs.parts.first().and_then(Part::text).as_deref()
+                            == Some(if lhs.parts.is_empty() {
+                                "false"
+                            } else {
+                                "true"
+                            })
                 }
+                "{<}" => lhs.is_subset(&rhs, i),
+                "{<<}" => lhs.is_subset(&rhs, i) && !rhs.is_subset(lhs, i),
+                "{=}" | "{!=}" => {
+                    (lhs.is_subset(&rhs, i) && rhs.is_subset(lhs, i)) == (self.operator == "{=}")
+                }
+                op => lhs
+                    .parts
+                    .iter()
+                    .any(|a| rhs.parts.iter().any(|b| compare(a, b, op, i))),
             }
         })
+    }
+}
+
+fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+    let (Some(text), Some(expected)) = (a.text(), b.text()) else {
+        return false;
+    };
+    let (lower, pattern);
+    let (left, right) = if insensitive {
+        lower = text.to_lowercase();
+        pattern = expected.to_lowercase();
+        (lower.as_str(), pattern.as_str())
+    } else {
+        (text.as_ref(), expected.as_ref())
+    };
+    match operator {
+        "=" => left == right,
+        "!=" => left != right,
+        "^=" => left.starts_with(right),
+        "$=" => left.ends_with(right),
+        "*=" => left.contains(right),
+        op => {
+            if ![left, right].into_iter().all(is_valid_number) {
+                return false;
+            }
+            let order = crate::metadata::compare_numbers(left, right);
+            match op {
+                "<" => order.is_lt(),
+                "<=" => order.is_le(),
+                ">" => order.is_gt(),
+                _ => order.is_ge(),
+            }
+        }
     }
 }
