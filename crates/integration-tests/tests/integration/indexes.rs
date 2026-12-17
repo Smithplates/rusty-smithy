@@ -1215,6 +1215,8 @@ fn rejects_index_on_failed_mixin_override(apply: &str, missing_index: bool) {
             diagnostic.kind,
             DiagnosticKind::MissingIndex("example#Request$x".into())
         );
+        let start = source.find("x: String").unwrap();
+        assert_eq!(diagnostic.primary.span, start..start + 1);
     } else {
         assert!(rest.is_empty(), "{rest:?}");
     }

@@ -65,7 +65,10 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 self.entities.resolve(
                     &id,
                     file.source,
-                    file.scope(),
+                    crate::Scope::File {
+                        namespace: file.namespace,
+                        imports: file.imports,
+                    },
                     self.declarations,
                     properties,
                     matches!(shape.kind, ShapeKind::Service(_)),
@@ -133,10 +136,9 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let mut aggregate = Aggregate::default();
         let is_mixed = !shape.mixins.is_empty()
             && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
-        let check_names = is_mixed || matches!(shape.kind, ShapeKind::Structure { .. });
         let mut local_names = HashSet::new();
         for (index, member) in members.iter().enumerate() {
-            let (mut target, _, inline) = if matches!(member.target, Target::EnumValue(_))
+            let (target, _, inline) = if matches!(member.target, Target::EnumValue(_))
                 && !matches!(shape.kind, ShapeKind::Enum { .. })
             {
                 // Preserve a malformed member without inventing a Unit edge.
@@ -147,8 +149,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it
             // before expansion can fold both declarations into one override.
-            let duplicate = check_names && !local_names.insert(member.name.value.as_str());
-            if duplicate && is_mixed {
+            if is_mixed && !local_names.insert(member.name.value.as_str()) {
                 let member_id = format!("{id}${}", member.name.value);
                 diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
@@ -157,15 +158,11 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 });
                 continue;
             }
-            if duplicate {
-                // Keep the duplicate name for aggregate diagnostics, but reject its edge.
-                target.clear();
-            }
             if target.is_empty()
                 && is_mixed
                 && self.declarations[id]
                     .inherited
-                    .contains_key(member.name.value.as_str())
+                    .contains(member.name.value.as_str())
             {
                 let _ = self
                     .rejected_overrides
