@@ -26,3 +26,7 @@ finite alternative, but the structure has no structure-only cycle.
 Compare error severity, category, line and count. Java points to the shape
 keyword for `Target`, `Union` and `ShapeRecursion`, and to the member name
 for `UnitType`. Rust marks the offending target or the shape name.
+
+The same Java pin rejects case-only union member collisions and forbidden
+`@default` targets. Rust marks the later case collision; Java reports both
+member IDs.

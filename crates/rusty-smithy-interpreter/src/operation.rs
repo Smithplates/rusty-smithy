@@ -86,6 +86,20 @@ pub(super) fn validate_target(
 }
 
 impl Model {
+    pub(super) fn check_operation_target(
+        &self,
+        property: &'static str,
+        target: &str,
+    ) -> Result<Option<&Traits>, DiagnosticKind> {
+        let traits = self.traits.get(target);
+        let structure = self
+            .shapes
+            .get(target)
+            .map(|shape| matches!(shape, ResolvedShape::Structure(_)));
+        validate_target(property, target, structure, traits)?;
+        Ok(traits)
+    }
+
     /// Validate operation relationships in a constructed or deserialized model.
     ///
     /// # Errors
@@ -97,19 +111,10 @@ impl Model {
                 continue;
             };
             operation.validate_mixin_io(id, self.traits.get(id))?;
-            let io = [("input", &operation.input), ("output", &operation.output)];
-            for (property, target) in io
-                .into_iter()
-                .chain(operation.errors.iter().map(|id| ("errors", id)))
-            {
-                let traits = self.traits.get(target);
-                let structure = self
-                    .shapes
-                    .get(target)
-                    .map(|s| matches!(s, ResolvedShape::Structure(_)));
-                validate_target(property, target, structure, traits)?;
+            for (property, target) in operation.relationships() {
+                let traits = self.check_operation_target(property, target)?;
                 if is_io(traits) && !used.insert(target) {
-                    return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
+                    return Err(DiagnosticKind::ReusedOperationIo(target.into()));
                 }
             }
         }
@@ -125,6 +130,15 @@ impl Model {
 }
 
 impl ResolvedOperation {
+    pub(super) fn relationships(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("input", self.input.as_str()),
+            ("output", self.output.as_str()),
+        ]
+        .into_iter()
+        .chain(self.errors.iter().map(|id| ("errors", id.as_str())))
+    }
+
     pub(super) fn validate_mixin_io(
         &self,
         id: &str,
@@ -167,7 +181,7 @@ pub(super) fn resolve<E>(
                 kind,
                 primary: location(),
                 related: import
-                    .map(|binding| SourceRange::new(source, &binding.span))
+                    .map(|binding| SourceRange::new(source, &binding.target.span))
                     .or_else(|| definition.map(|d| SourceRange::new(d.source, &d.shape.name.span))),
             })?;
         } else if is_io(values) {

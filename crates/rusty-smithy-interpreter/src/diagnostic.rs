@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import or metadata value when applicable.
+    /// Earlier source location when applicable.
     pub related: Option<SourceRange>,
 }
 
@@ -118,16 +118,25 @@ pub enum DiagnosticKind {
     UnexpectedMember(String),
     /// A union has no alternatives.
     EmptyUnion(String),
+    /// The default trait cannot apply to this shape or member.
+    InvalidDefaultTarget(String),
     /// Map key targeting a non-string shape.
     InvalidMapKey(String),
     /// Non-union member targeting the prelude unit type.
     UnitTarget(String),
-    /// Collection cycle or union with no terminating alternative.
+    /// Collection cycle or structure or union with no finite value.
     InvalidRecursion(String),
     /// Cyclic mixin dependency.
     MixinCycle(String),
     /// The referenced shape is not marked with `@mixin`.
     NotAMixin(String),
+    /// Invalid configuration of the `@mixin` trait.
+    InvalidMixinTrait {
+        /// Shape marked with the trait.
+        target: String,
+        /// Invalid configuration detail.
+        reason: String,
+    },
     /// Mixin and consuming shape have different types.
     MixinKind(String),
     /// An inherited member resolves to incompatible targets.
@@ -146,6 +155,10 @@ pub enum DiagnosticKind {
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
     UnknownTraitValueTarget(String),
+    /// Repeated literal key in a trait object.
+    DuplicateTraitObjectKey(String),
+    /// A constructed node exceeds the container nesting limit.
+    NodeDepthExceeded,
     /// Unknown trait ID.
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
@@ -160,10 +173,8 @@ pub enum DiagnosticKind {
     InvalidEnumValue(String, &'static str),
     /// Another member already has this value.
     DuplicateEnumValue(String),
-    /// Member index is outside the positive signed 32-bit range.
+    /// Member index is malformed or outside the positive signed 32-bit range.
     InvalidMemberIndex,
-    /// Default applied outside a simple type, collection or eligible structure member.
-    InvalidDefaultTarget(String),
     /// Default node incompatible with the target type.
     InvalidDefaultValue(String),
     /// A correctly typed default violates an effective constraint.
@@ -227,9 +238,11 @@ impl Diagnostic {
     }
 }
 
-const MEMBER_INDEX_BOUNDS: &str = "member index must be between 1 and 2147483647";
-
 impl fmt::Display for DiagnosticKind {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive match for diagnostic messages"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidTraitValue {
@@ -278,6 +291,7 @@ impl fmt::Display for DiagnosticKind {
             Self::MissingMember(id) => write!(f, "missing member {id}"),
             Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),
             Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
+            Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
             Self::UnitTarget(id) => {
                 write!(f, "only union members can target smithy.api#Unit: {id}")
@@ -285,10 +299,13 @@ impl fmt::Display for DiagnosticKind {
             Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
             Self::MixinCycle(id) => write!(f, "cyclic mixin dependency on {id}"),
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
+            Self::InvalidMixinTrait { target, reason } => {
+                write!(f, "invalid @mixin on {target}: {reason}")
+            }
             Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
             Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
             Self::MemberCaseConflict(id, earlier) => {
-                write!(f, "member {id} conflicts with {earlier} by case")
+                write!(f, "case-insensitive member ID collision: {id} conflicts with {earlier}")
             }
             Self::PrivateMixin(id) => {
                 write!(f, "private mixin {id} cannot be used outside its namespace")
@@ -298,6 +315,12 @@ impl fmt::Display for DiagnosticKind {
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
+            Self::DuplicateTraitObjectKey(key) => write!(f, "duplicate trait object key {key:?}"),
+            Self::NodeDepthExceeded => write!(
+                f,
+                "node nesting exceeds {} containers",
+                rusty_smithy_ast::MAX_NODE_DEPTH
+            ),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
             Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
@@ -305,7 +328,9 @@ impl fmt::Display for DiagnosticKind {
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
             Self::InvalidEnumValue(id, kind) => write!(f, "expected {kind} enum value for {id}"),
             Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
-            Self::InvalidMemberIndex => f.write_str(MEMBER_INDEX_BOUNDS),
+            Self::InvalidMemberIndex => f.write_str(
+                "member index must use decimal digits without leading zeros and be between 1 and 2147483647",
+            ),
             Self::IndexTarget(id) => write!(f, "idx cannot target {id}"),
             Self::IndexedTarget(id) => write!(f, "indexed cannot target {id}"),
             Self::InvalidIndexedValue(id) => write!(f, "indexed on {id} must be an object"),
@@ -320,7 +345,6 @@ impl fmt::Display for DiagnosticKind {
             Self::TraitConflict { target, trait_id } => {
                 write!(f, "conflicting trait {trait_id} on {target}")
             }
-            Self::InvalidDefaultTarget(id) => write!(f, "default is not allowed on {id}"),
             Self::InvalidDefaultValue(id) => write!(f, "invalid default value for {id}"),
             Self::DefaultConstraint(id, reason) | Self::ZeroDefaultOutOfRange(id, reason) => {
                 write!(f, "invalid default for {id}: {reason}")

@@ -6,7 +6,9 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Model, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    Model, Scope, ShapeId, SourceRange, Traits,
+    indexes::{IDX, INDEXED, IndexLocations},
+    metadata, namespace, prelude,
 };
 
 #[derive(Default)]
@@ -71,10 +73,15 @@ struct File<'a> {
     declarations: &'a Declarations<'a>,
 }
 
-fn index_trait(index: &SpannedText) -> Trait {
-    Trait {
+fn index_trait(index: &SpannedText) -> Option<Trait> {
+    if !matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
+        || index.value.parse::<i32>().is_err()
+    {
+        return None;
+    }
+    Some(Trait {
         id: SpannedText {
-            value: crate::indexes::IDX.into(),
+            value: IDX.into(),
             span: index.span.clone(),
         },
         value: Some(Node {
@@ -82,7 +89,7 @@ fn index_trait(index: &SpannedText) -> Trait {
             span: index.span.clone(),
         }),
         span: index.span.clone(),
-    }
+    })
 }
 
 fn omitted_value(kind: &str) -> Value {
@@ -148,17 +155,7 @@ impl Applications {
             )?;
         }
         let index = member.and_then(|m| m.index.as_ref());
-        let shorthand = match index {
-            Some(index) if !matches!(index.value.parse::<i32>(), Ok(1..)) => {
-                emit(Diagnostic {
-                    kind: Kind::InvalidMemberIndex,
-                    primary: SourceRange::new(source, &index.span),
-                    related: None,
-                })?;
-                None
-            }
-            _ => index.map(index_trait),
-        };
+        let shorthand = index.and_then(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
             let kind = if let Some(declaration) = declarations.get(&id) {
@@ -178,7 +175,7 @@ impl Applications {
                 emit(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, &annotation.id.span),
-                    related: binding.map(|import| SourceRange::new(source, &import.span)),
+                    related: binding.map(|import| SourceRange::new(source, &import.target.span)),
                 })?;
                 continue;
             };
@@ -193,6 +190,13 @@ impl Applications {
             };
             let value = crate::normalize_trait_value(&id, value);
             insert(id, value, SourceRange::new(source, &annotation.span), emit)?;
+        }
+        if let (Some(index), None) = (index, shorthand) {
+            emit(Diagnostic {
+                kind: Kind::InvalidMemberIndex,
+                primary: SourceRange::new(source, &index.span),
+                related: None,
+            })?;
         }
         let assignment = member.and_then(|m| match &m.target {
             Target::EnumValue(value) => value.as_ref().map(|node| (ENUM_VALUE, node)),
@@ -214,13 +218,21 @@ impl Applications {
         declarations: &Declarations<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for span in &document.dangling_documentation {
-            emit(Diagnostic {
-                kind: Kind::DanglingDocumentation,
-                primary: SourceRange::new(source, span),
-                related: None,
-            })?;
-        }
+        let mut dangling = document.dangling_documentation.iter().peekable();
+        let mut warn_before = |offset, emit: &mut Emit<'_, E>| {
+            while let Some(span) = dangling.next_if(|span| span.start < offset) {
+                emit(Diagnostic {
+                    kind: Kind::DanglingDocumentation,
+                    primary: SourceRange::new(source, span),
+                    related: None,
+                })?;
+            }
+            Ok::<_, E>(())
+        };
+        let ordered = &mut |diagnostic: Diagnostic| {
+            warn_before(diagnostic.primary.span.start, emit)?;
+            emit(diagnostic)
+        };
         let file = File {
             source,
             scope,
@@ -238,7 +250,7 @@ impl Applications {
                             shape.annotations.documentation.as_ref(),
                             &shape.annotations.traits,
                             None,
-                            emit,
+                            ordered,
                         )?;
                         if let Some(marker) = marker {
                             let span = shape.name.span.clone();
@@ -250,7 +262,7 @@ impl Applications {
                                 span,
                                 value: None,
                             };
-                            self.attach(&file, &id, None, &[annotation], None, emit)?;
+                            self.attach(&file, &id, None, &[annotation], None, ordered)?;
                         }
                         for member in shape.kind.members() {
                             if member.annotations.first_span().is_some()
@@ -264,7 +276,7 @@ impl Applications {
                                     member.annotations.documentation.as_ref(),
                                     &member.annotations.traits,
                                     Some(member),
-                                    emit,
+                                    ordered,
                                 )?;
                             }
                         }
@@ -277,37 +289,48 @@ impl Applications {
                     } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                         Kind::ImmutablePrelude(id)
                     } else {
-                        self.attach(&file, &id, None, traits, None, emit)?;
+                        self.attach(&file, &id, None, traits, None, ordered)?;
                         continue;
                     };
-                    emit(Diagnostic {
+                    ordered(Diagnostic {
                         kind,
                         primary: SourceRange::new(source, &target.span),
-                        related: binding.map(|import| SourceRange::new(source, &import.span)),
+                        related: binding
+                            .map(|import| SourceRange::new(source, &import.target.span)),
                     })?;
                 }
                 _ => {}
             }
         }
-        Ok(())
+        warn_before(usize::MAX, emit)
     }
 
-    pub(super) fn take_values(&mut self, origins: &mut Origins) -> BTreeMap<String, Traits> {
+    pub(super) fn take_values(
+        &mut self,
+        origins: &mut Origins,
+        index_locations: &mut IndexLocations,
+    ) -> BTreeMap<String, Traits> {
         std::mem::take(&mut self.values)
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
                 let locations = origins.entry(target.clone()).or_default();
-                (
-                    target,
-                    values
-                        .into_iter()
-                        .map(|(id, (value, origin))| {
-                            drop(locations.insert(id.clone(), origin));
-                            (id, value)
-                        })
-                        .collect(),
-                )
+                let values = values
+                    .into_iter()
+                    .map(|(id, (value, origin))| {
+                        if matches!(id.as_str(), IDX | INDEXED) {
+                            drop(
+                                index_locations
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .insert(target.clone(), origin.first.clone()),
+                            );
+                        }
+                        drop(locations.insert(id.clone(), origin));
+                        (id, value)
+                    })
+                    .collect();
+                (target, values)
             })
             .collect()
     }
