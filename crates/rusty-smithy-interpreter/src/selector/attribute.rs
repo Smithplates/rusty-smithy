@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::mem::discriminant;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 
@@ -774,12 +775,11 @@ impl<'a> Resolved<'a> {
 #[derive(Default)]
 struct CommonText<'a> {
     candidates: Vec<String>,
-    preceding: Vec<Part<'a>>,
+    unbounded: Vec<Part<'a>>,
 }
 
 impl<'a> CommonText<'a> {
-    // Start with a literal or a finite domain, then rule out its candidates.
-    // Earlier unbounded alternatives are checked once, when that domain arrives.
+    // Summarize unbounded alternatives until a literal or finite domain supplies candidates.
     fn excludes_common_text(
         &mut self,
         part: Part<'a>,
@@ -794,10 +794,9 @@ impl<'a> CommonText<'a> {
                     values.filter_map(|value| value.text(insensitive).map(Cow::into_owned)),
                 );
             } else {
-                self.preceding.push(part);
-                return false;
+                return self.excludes_unbounded(part, insensitive);
             }
-            return self.preceding.drain(..).any(|previous| {
+            return self.unbounded.drain(..).any(|previous| {
                 self.candidates
                     .retain(|text| previous.text_equals(text, insensitive) != Some(false));
                 self.candidates.is_empty()
@@ -810,6 +809,37 @@ impl<'a> CommonText<'a> {
             )
         });
         self.candidates.is_empty()
+    }
+
+    fn excludes_unbounded(&mut self, part: Part<'a>, insensitive: bool) -> bool {
+        let kind = discriminant(&part);
+        let mut same_kind = None;
+        for previous in &mut self.unbounded {
+            if previous.text_equality(part, insensitive) == Some(false) {
+                return true;
+            }
+            if discriminant(previous) == kind {
+                same_kind = Some(previous);
+            }
+        }
+        let Some(previous) = same_kind else {
+            self.unbounded.push(part);
+            return false;
+        };
+        // Compatible members already have the same owner under the comparison's case rules.
+        match (previous, part) {
+            (Part::UnknownLength(bound), Part::UnknownLength(other)) => {
+                *bound = (*bound).max(other);
+            }
+            (
+                Part::PartialId(Root { exclude_error }),
+                Part::PartialId(Root {
+                    exclude_error: other,
+                }),
+            ) => *exclude_error |= other,
+            _ => {}
+        }
+        false
     }
 }
 
@@ -1707,7 +1737,33 @@ fn matches_fragment(left: &str, right: &str, operator: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Member, Part, Resolved, Root, Segment, may_compare};
+    use super::{CommonText, Member, Part, Resolved, Root, Segment, may_compare};
+
+    #[test]
+    fn common_text_keeps_the_strongest_length_bound_in_one_class() {
+        let mut common = CommonText::default();
+        for bound in 0..=4096 {
+            assert!(!common.excludes_common_text(Part::UnknownLength(bound), None, false));
+        }
+        assert!(!common.excludes_common_text(Part::UnknownLength(1), None, false));
+        assert_eq!(common.unbounded.len(), 1);
+        assert!(common.excludes_common_text(Part::Text("4095"), Some("4095"), false));
+    }
+
+    #[test]
+    fn common_text_keeps_the_case_folded_root_key_exclusion() {
+        let mut common = CommonText::default();
+        for exclude_error in [false, true, false] {
+            assert!(!common.excludes_common_text(
+                Part::PartialId(Root { exclude_error }),
+                None,
+                true,
+            ));
+        }
+        assert_eq!(common.unbounded.len(), 1);
+        let error = crate::operation::ERROR;
+        assert!(common.excludes_common_text(Part::Text(error), Some(error), true));
+    }
 
     #[test]
     fn inherited_member_suffix_requires_an_identifier_after_the_separator() {

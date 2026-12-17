@@ -544,9 +544,9 @@ on resolved errors.
 A required enum field can render empty text. It still matches an empty
 prefix, suffix, or substring. Any required field in a projection differs
 from at least one of two required alternatives that remain distinct under
-the comparison's case rules. The same holds when a required length domain
-shares no possible text with another required alternative. An optional or
-possibly null field does not establish either match.
+the comparison's case rules. The same holds when required alternatives
+have incompatible text domains, such as an identifier and a decimal
+length. An optional or possibly null field does not establish either match.
 
 A fragment of an unknown root ID must fit the namespace, `#`, and name
 grammar. For example, `example.` can start a key and `6#item` can end it,
