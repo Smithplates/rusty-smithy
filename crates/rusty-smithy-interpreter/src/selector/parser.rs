@@ -98,6 +98,7 @@ impl<'a> Parser<'a> {
     }
 
     fn function(&mut self, depth: usize) -> Option<Step<'a>> {
+        self.skip_space();
         let name = self.identifier()?;
         self.skip_space();
         self.take("(").then_some(())?;
