@@ -540,14 +540,13 @@ pub(super) fn compare(
             swap_candidate(model);
             origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
         }
+        let occurrence = (source, shape);
+        let keys = MapKeys::for_file((declarations, selected), file_index);
         model.check_candidate_aggregate(
             &id,
             &definition,
-            (source, shape),
-            (
-                complete,
-                MapKeys::for_file((declarations, selected), file_index),
-            ),
+            occurrence,
+            (complete, keys),
             defaults,
             &mut findings,
         );
@@ -561,14 +560,7 @@ pub(super) fn compare(
                     expansion.target_range(&format!("{id}${name}"), declarations, rejected)
                 })
             });
-            check_cases(
-                &id,
-                names,
-                &definition,
-                (source, shape),
-                &origins,
-                &mut findings,
-            );
+            check_cases(&id, names, &definition, occurrence, &origins, &mut findings);
             findings.push(Diagnostic {
                 kind: Kind::IncompatibleShape(id.clone()),
                 primary: SourceRange::new(source, &shape.name.span),
