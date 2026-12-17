@@ -29,6 +29,29 @@ metadata blocks=["^\\d+$","w6nwn5iACg==","gcH7",-0.001]"#,
     assert_eq!(model(&doc), model(&ordinary));
 }
 
+#[test_case("2.1", "hex", " "; "hex and following string")]
+#[test_case("2", "hex", "\t"; "bare major hex and following string")]
+#[test_case("2.1", "b", "\t"; "binary and following string")]
+#[test_case("2", "b", " "; "bare major binary and following string")]
+fn preserves_qualified_ids_before_separate_strings(version: &str, name: &str, space: &str) {
+    let source = format!(
+        "$version: \"{version}\"\nmetadata x = [demo#{name}{space}\"hello\"]\nnamespace demo\nstring {name}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
+        panic!("expected metadata");
+    };
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].kind, NodeKind::ShapeId(format!("demo#{name}")));
+    assert_eq!(&source[items[0].span.clone()], format!("demo#{name}"));
+    assert_eq!(items[1].kind, NodeKind::String("hello".into()));
+    let model = rusty_smithy_interpreter::assemble(&[("ids", &doc)]).unwrap();
+    assert!(model.shapes.contains_key(&format!("demo#{name}")));
+}
+
 #[test]
 fn distinguishes_exponents_from_adjacent_shape_ids() {
     for (number, id) in [

@@ -16,6 +16,12 @@ Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-s
 
 - Both split `[true#re"x"]` and `[1e2#b"x"]` into two values. Rust also splits
   `[false#re "x"]` using the tag's optional `SP`; Java rejects it.
+- In arrays, Rust treats `[demo#hex "hello"]` as a qualified shape ID
+  followed by a string. Java recognizes the tag even across the space.
+  Write `[demo #hex "61"]` for a separate tag or `[demo#hex, "hello"]`
+  for a separate string. Without either space, `[demo#hex"61"]` uses the tag.
+- Both reject paired triple quotes without a newline, such as `[#re"""a"""]`.
+  Write `[#re"", "a", ""]` for three strings instead.
 - Java combines `#hex "a b"` into `"qw=="` and rejects `#hex "ff,00"`.
   Rust requires adjacent `HexPair` digits and accepts commas as `WS` between pairs.
   Both reject `#hex "f,f"`.

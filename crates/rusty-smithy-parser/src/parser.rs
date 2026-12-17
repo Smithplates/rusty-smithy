@@ -48,6 +48,15 @@ impl std::error::Error for ParseError {}
 /// versions, duplicate names or more than 64 nested node containers.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let mut parser = Parser::new(source);
+    parser.skip_whitespace();
+    if parser.current.kind == Kind::Dollar
+        && !source[parser.current.span.start..].starts_with("$version:")
+    {
+        // A later version applies to earlier controls too. Probe only the
+        // control section, never dollar signs in strings or comments.
+        parser.effective_version = parser.control_version();
+    }
+    let initial = parser.effective_version;
     let first = parse_statements(&mut parser);
     if first.is_ok() {
         return first;
@@ -60,6 +69,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         }
         parser = Parser {
             alternatives: parser.alternatives,
+            effective_version: initial,
             ..Parser::new(source)
         };
         if let Ok(doc) = parse_statements(&mut parser) {
@@ -638,6 +648,28 @@ impl<'a> Parser<'a> {
             key: first,
             value,
         })
+    }
+
+    fn control_version(&self) -> Version {
+        for version in [Version::V2_1, Version::V2_0] {
+            let mut probe = Self {
+                current: next_token(self.source, self.current.span.start, false),
+                effective_version: version,
+                ..Self::new(self.source)
+            };
+            let mut controls = Vec::new();
+            let result = probe.parse_controls(&mut controls);
+            if controls
+                .iter()
+                .any(|s| matches!(s.kind, StatementKind::Version(_)))
+            {
+                return probe.effective_version;
+            }
+            if result.is_ok() {
+                break;
+            }
+        }
+        Version::V2_0
     }
 
     fn parse_controls(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {

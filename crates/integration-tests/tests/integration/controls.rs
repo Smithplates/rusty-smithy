@@ -70,6 +70,44 @@ fn suffixes_stay_local_and_assembly_matches_java_2_0() {
     );
 }
 
+#[test_case(r#"$version: "2.1""#; "explicit minor")]
+#[test_case(r#"$"vers\u0069on": "2""#; "escaped key and bare major")]
+fn later_version_enables_earlier_tagged_controls(version: &str) {
+    let source = format!(
+        "$operationInputSuffix: #re \"Request\"\r\n\
+         $extra: [#hex \"61\"]\r\n{version}\r\n\
+         namespace demo\r\noperation Read {{ input := {{}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(doc.effective_version, Version::V2_1);
+    assert_eq!(doc.operation_input_suffix(), "Request");
+    let StatementKind::Control { value, .. } = &doc.statements[0].kind else {
+        panic!("missing suffix control");
+    };
+    assert_eq!(&source[value.span.clone()], r#"#re "Request""#);
+    let model = assemble(&[("controls", &doc)]).unwrap();
+    assert!(model.shapes.contains_key("demo#ReadRequest"));
+}
+
+#[test_case("$version: \"2.0\""; "explicit minor")]
+#[test_case("// $version: \"2.1\""; "version in comment")]
+#[test_case("$other: \"$version: \\\"2.1\\\"\""; "version in string")]
+fn earlier_tagged_controls_require_a_real_version(tail: &str) {
+    let source = format!("$extra: #hex \"61\"\n{tail}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "tagged string literals require Smithy 2.1");
+    assert_eq!(&source[error.span], "#");
+}
+
+#[test_case("2.1"; "explicit minor")]
+#[test_case("2"; "bare major")]
+fn later_version_does_not_allow_legacy_tokenization(version: &str) {
+    let source = format!("$extra: [String#hex\"zz\"]\n$version: \"{version}\"");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "expected hexadecimal byte pairs");
+    assert_eq!(&source[error.span], "\"zz\"");
+}
+
 #[test]
 fn ignores_unresolved_ids_in_unknown_controls() {
     let doc = parse_document("$version: \"2.0\"\n$unknown: [Missing]").unwrap();

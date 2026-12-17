@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
 use super::{Kind, ParseError, Parser, next_token};
-use crate::lexer::{after_trivia, has_known_tagged_literal_prefix, tagged_literal_name};
+use crate::lexer::{StringTag, after_trivia, tagged_literal_name};
 use crate::literal::decode_string;
 
 pub(super) const MAX_RETRIES: usize = 64;
@@ -251,7 +251,7 @@ impl Parser<'_> {
             Kind::Identifier
                 if context == NodeContext::ArrayElement
                     && self.supports_2_1_syntax()
-                    && has_known_tagged_literal_prefix(&self.source[self.current.span.end..]) =>
+                    && self.has_adjacent_tag() =>
             {
                 identifier_kind(self.text())
             }
@@ -286,6 +286,17 @@ impl Parser<'_> {
         }
         let _ = self.advance();
         Ok(node)
+    }
+
+    fn has_adjacent_tag(&self) -> bool {
+        let tail = &self.source[self.current.span.end..];
+        // Prefer a complete shape ID before a separate quoted value. Scalar
+        // keywords can precede a tag even when its body is spaced.
+        tagged_literal_name(tail).is_some_and(|name| {
+            StringTag::from_name(name).is_some()
+                && (matches!(self.text(), "true" | "false" | "null")
+                    || tail[1 + name.len()..].starts_with('"'))
+        })
     }
 
     pub(super) fn parse_trait_value(
