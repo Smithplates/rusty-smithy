@@ -165,7 +165,7 @@ impl Rejections {
 
 pub(super) struct MixinRejections {
     local: HashMap<String, String>,
-    inherited: RejectedMembers,
+    inherited: Rejections,
 }
 
 impl MixinRejections {
@@ -176,16 +176,19 @@ impl MixinRejections {
                 .filter(|field| !field.target.is_empty())
                 .map(|field| (field.name.clone(), field.target.clone()))
                 .collect(),
-            inherited: BTreeMap::new(),
+            inherited: Rejections::default(),
         }
     }
 
     pub(super) fn capture(&mut self, kind: &Kind) {
-        if let Kind::PrivateInheritedTarget { member, target } = kind
+        if let Kind::PrivateInheritedOperationError { target, .. } = kind {
+            let _ = self.inherited.errors.insert(target.clone());
+        } else if let Kind::PrivateInheritedTarget { member, target } = kind
             && let Some((_, name)) = member.split_once('$')
         {
             let _ = self
                 .inherited
+                .members
                 .entry(name.into())
                 .or_default()
                 .insert(vec![target.clone()]);
@@ -199,10 +202,12 @@ impl MixinRejections {
         parents: impl Iterator<Item = &'a Rejections>,
     ) {
         // Errors accumulate; inherited identities only fill unresolved member slots.
+        rejections.errors.extend(self.inherited.errors);
         for parent in parents {
             rejections.errors.extend(parent.errors.iter().cloned());
             for (name, targets) in &parent.members {
                 self.inherited
+                    .members
                     .entry(name.clone())
                     .or_default()
                     .extend(targets.iter().cloned());
@@ -219,7 +224,7 @@ impl MixinRejections {
                     .or_default()
                     .insert(vec![target]);
             } else if field.target.is_empty()
-                && let Some((name, targets)) = self.inherited.remove_entry(&field.name)
+                && let Some((name, targets)) = self.inherited.members.remove_entry(&field.name)
             {
                 let _ = rejections.members.entry(name).or_insert(targets);
             }
