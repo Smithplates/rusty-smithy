@@ -59,8 +59,12 @@ fn enum_definition(member: &Vertex<'_>, recovery: Option<&super::Recovery<'_>>) 
     Some(Value::Object(fields))
 }
 
+pub(super) fn is_enum(kind: &str) -> bool {
+    matches!(kind, "enum" | "intEnum")
+}
+
 fn has_member_targets(kind: &str) -> bool {
-    !matches!(kind, "enum" | "intEnum")
+    !is_enum(kind)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -303,6 +307,17 @@ impl<'a> Graph<'a> {
             }
         }
         if let Some(recovery) = recovery {
+            for &id in recovery.unavailable_mixins {
+                if let Some(&index) = graph.ids.get(id)
+                    && is_enum(graph.nodes[index].kind)
+                    && graph.nodes[index]
+                        .neighbors(false, &["member"])
+                        .next()
+                        .is_none()
+                {
+                    graph.link_inherited_member(index, id);
+                }
+            }
             for (id, settled) in recovery.settled_traits {
                 if let Some(&i) = graph.ids.get(id) {
                     graph.nodes[i].settled_traits = Some(settled);
@@ -505,6 +520,9 @@ impl<'a> Graph<'a> {
             if label == "mixin" && self.nodes[dest].required_trait.is_none() {
                 self.open_trait_sources.push(dest);
                 self.require_trait(dest, crate::mixins::MIXIN);
+                if is_enum(self.nodes[dest].kind) {
+                    self.link_inherited_member(dest, target);
+                }
             }
             self.link(owner, label, dest);
         }
@@ -521,26 +539,37 @@ impl<'a> Graph<'a> {
             };
             let kind = self.nodes[owner].kind;
             let inherited: &[&str] = match kind {
-                "structure" | "union" | "list" | "map" | "enum" | "intEnum" => &["member"],
+                "structure" | "union" | "list" | "map" => &["member"],
+                "enum" | "intEnum"
+                    if self.nodes[owner]
+                        .neighbors(false, &["member"])
+                        .any(|i| matches!(self.nodes[i].id, VertexId::Known(_))) =>
+                {
+                    &["member"]
+                }
                 "service" => &["operation", "resource", "error"],
                 "operation" => &["error"],
                 _ => &[],
             };
             for &label in inherited {
-                let identity = if label == "member" {
-                    VertexId::InheritedMember((*id).into())
+                if label == "member" {
+                    graph.link_inherited_member(owner, id);
                 } else {
-                    VertexId::Anonymous
-                };
-                let dest = graph.placeholder(identity, target_kind(label));
-                graph.link(owner, label, dest);
-                if label == "member" && has_member_targets(kind) {
-                    let target = graph.placeholder(VertexId::Anonymous, target_kind(""));
-                    graph.link(dest, "", target);
+                    let dest = graph.placeholder(VertexId::Anonymous, target_kind(label));
+                    graph.link(owner, label, dest);
                 }
             }
         }
         (graph.nodes.len() != self.nodes.len()).then_some(graph)
+    }
+
+    fn link_inherited_member(&mut self, owner: usize, id: &str) {
+        let member = self.placeholder(VertexId::InheritedMember(id.into()), target_kind("member"));
+        self.link(owner, "member", member);
+        if has_member_targets(self.nodes[owner].kind) {
+            let target = self.placeholder(VertexId::Anonymous, target_kind(""));
+            self.link(member, "", target);
+        }
     }
 
     fn require_trait(&mut self, index: usize, id: &'static str) {

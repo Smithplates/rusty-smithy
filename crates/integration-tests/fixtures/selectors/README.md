@@ -153,6 +153,15 @@ and any settled wire value, but the parent may supply more members. A
 complete enum has an exact array length. On legacy `@enum` strings the
 aliases still look up the ordinary trait.
 
+Java `4a9450b` follows the member edge of a resolved enum mixin in both
+directions and rejects empty `enum` and `intEnum` shapes. Rust uses an
+unnamed member on an unresolved enum mixin and on an incomplete enum with
+no known members. An empty-enum selector cannot make another trait eligible.
+A later resolved parent can replace an enum member's documentation and
+tags in Java. Rust keeps those synthetic fields provisional until the
+effective member traits settle; `@deprecated` and the `internal` tag
+still project when their marker keys are known.
+
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
 matches a service: the scalar version has no `missing` property. ID
