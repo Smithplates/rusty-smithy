@@ -116,7 +116,12 @@ suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
 the suffix with `:is(structure, operation)` rejects the client in both forms.
 The same holds when `:is(-[error]-> :is(...), blob)` encloses the choice
-and the suffix follows the outer union. Java also accepts `member:in(> < *)`
+and the suffix follows the outer union. With `:root(operation -[error]-> :is(...))`
+before that suffix, Java `4a9450b` accepts both values directly, inside
+`:in`, and through two enclosing unions. A suffix of `operation` rejects
+the client; `< operation` inside `:in` rejects the server. Rust keeps both
+alternatives through the suffix when the error is unresolved.
+Java also accepts `member:in(> < *)`
 on a string member and `operation -[error]-> :is(:root(operation), blob)`
 on an operation with a resolved client error.
 The required trait rules out counts `< 1`, `<= 0` and `= 0`

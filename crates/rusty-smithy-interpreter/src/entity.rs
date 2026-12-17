@@ -254,7 +254,7 @@ impl Model {
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
         let report: &mut Report<'_, _> = &mut |_, _, kind| Err(kind);
         self.check_entity_targets(|_| true, report)?;
-        self.check_entity_graph(report)?;
+        self.check_entity_graph(None, report)?;
         self.check_resource_bindings(report)
     }
 
@@ -338,12 +338,16 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn check_entity_graph<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+    pub(super) fn check_entity_graph<E>(
+        &self,
+        omitted: Option<&BTreeSet<String>>,
+        report: &mut Report<'_, E>,
+    ) -> Result<(), E> {
         self.check_containment(report)?;
         let mut reported = BTreeSet::new();
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Service(service) = shape {
-                self.check_service(id, service, &mut reported, report)?;
+                self.check_service(id, service, omitted, &mut reported, report)?;
             }
         }
         Ok(())
