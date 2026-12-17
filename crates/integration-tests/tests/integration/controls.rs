@@ -204,6 +204,7 @@ const HIDDEN_VERSION_IN_COMPLETE_TAG: &str =
 #[test_case(SPLIT_TAG_AFTER_IDENTIFIER, "2", "!", "expected node value"; "multiline tag after identifier with bare major")]
 #[test_case("$x:[true#re \"\"\"\nabc\" !]", "2.1", "!", "expected node value"; "multiline tag after keyword")]
 #[test_case("$x:[example.ns#Shape$member#re \"\"\"\nabc\" !]", "2.1", "!", "expected node value"; "multiline tag after qualified member ID")]
+#[test_case("$x:[#re\"ok\" a.b.c\t#re\"\"\"\nabc\" !]", "2.1", "\t", "expected # in absolute shape ID"; "multiline tag after malformed dotted namespace")]
 fn ordinary_control_syntax_error_matches_early_version(
     control: &str,
     version: &str,
@@ -232,10 +233,29 @@ fn ordinary_control_syntax_error_matches_early_version(
 #[test_case("$x:[#re\"ok\" \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unterminated plain block does not split")]
 #[test_case("$x:[#re\"ok\" example.ns#re \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "qualified shape ID does not expose a tagged block")]
 #[test_case("$x:[#re\"ok\" String#other \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unregistered tag name remains a qualified shape ID")]
+#[test_case("$x:[#re\"ok\" a.b.c}", "$version:\"2.1\"\n"; "mismatched delimiter after malformed dotted namespace")]
+#[test_case("$x:[#re\"ok\" a.b.c\t#re\"\"\"\n]\n$version:\"2.1\"\n\"\"\"]", "$version:\"2.0\"\n"; "hidden declaration in block after malformed dotted namespace")]
 fn ordinary_control_recovery_requires_a_real_boundary(control: &str, tail: &str) {
     let error = parse_document(&format!("{control}\n{tail}")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
     assert_eq!(&control[error.span], "#");
+}
+
+#[test_case("2.1"; "long dotted chain with explicit minor")]
+#[test_case("2"; "long dotted chain with bare major")]
+fn malformed_dotted_namespace_reaches_late_version(version: &str) {
+    let namespace = "a.".repeat(8_191);
+    let control = format!("$x:[#re\"ok\" {namespace}a]\n");
+    let declaration = format!("$version:\"{version}\"\n");
+    let early = parse_document(&format!("{declaration}{control}")).unwrap_err();
+    let late = parse_document(&format!("{control}{declaration}")).unwrap_err();
+    assert_eq!(late.message, "expected # in absolute shape ID");
+    assert_eq!(&control[late.span.clone()], "]");
+    assert_eq!(early.message, late.message);
+    assert_eq!(
+        early.span,
+        declaration.len() + late.span.start..declaration.len() + late.span.end
+    );
 }
 
 #[test_case("String#re\"\"", "String"; "empty tag attached to relative identifier")]

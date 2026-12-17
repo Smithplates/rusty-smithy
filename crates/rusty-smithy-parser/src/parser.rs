@@ -908,18 +908,17 @@ impl<'a> Parser<'a> {
                         NodeContext::ArrayElement,
                         &mut BlockChoices::default(),
                     );
+                    // On failure, rescan the offending token, not the ID prefix.
+                    // It may be a delimiter the identifier parser left untouched.
+                    offset = id.map_or(self.current.span.start, |id| id.end);
                     self.current = saved;
-                    if let Ok(id) = id {
-                        offset = id.end;
-                        identifier_end = None;
-                        continue;
-                    }
+                    identifier_end = None;
+                    continue;
                 }
                 Kind::Hash
                     if delimiters.last() == Some(&Kind::RightBracket)
                         && identifier_end != Some(token.span.start) =>
                 {
-                    // Don't expose a tag inside an ID that failed to parse.
                     tag_body_start =
                         tagged_literal_name(&self.source[token.span.start..]).map(|name| {
                             let body =
