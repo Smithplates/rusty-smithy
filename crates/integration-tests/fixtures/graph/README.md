@@ -152,6 +152,17 @@ must retain its parent's identifiers. Binding checks identify invalid edges
 before diagnostics are grouped, and excluded edges remain visible under
 negation.
 
+An invalid resource field cannot supply an elided member endpoint during
+recovery. A lone unresolved supplier retains its identity and role even
+when the other field is rejected. A rejected `for` target or an elision
+with no supplier cannot support a match. An unresolved resource binding
+or an eligible inherited target can still supply the field. A later
+case-conflicting member cannot support a positive path; eligible siblings
+still support paths to the same target. Pinned Java `4a9450b5` reports
+only relationship events while an operation is missing.
+With that operation defined, it reports `ShapeIdConflict` for the member
+collision and `TraitTarget` for a numeric selector on a repaired string elision.
+
 Duplicate or malformed explicit identifier aliases in an input or output
 carrier exclude affected operation bindings during recovery. With `Missing`
 defined, pinned Java reports `ResourceIdentifierBinding` for duplicate aliases,
@@ -216,6 +227,11 @@ Successive resource forks also check the same path, while another root
 can still reach a shared child. A reverse walk can replace a provisional
 resource scope at each ancestor. The next forward edge pins that scope, and
 a service's scope survives detours until another service is reached.
+
+Resource forks build their rejected bindings on first forward use or when a
+checked reverse path needs them. An operation-only selector leaves unrelated
+forks unbuilt, even when it starts at every shape in the model. Reverse-only
+roots still check the earlier hops against their own exclusions.
 
 Possible reverse traversal records exclusions without enforcing them. If
 nested negation switches back to checked traversal, the destination must

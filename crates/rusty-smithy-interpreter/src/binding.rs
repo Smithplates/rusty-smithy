@@ -10,13 +10,15 @@ use crate::{
 
 pub(super) enum Binding<'a> {
     Unbound,
-    Invalid,
+    Unresolved,
+    Rejected,
     Resource(String, &'a Range<usize>, Option<usize>),
 }
 
 pub(super) enum Elision {
     Resolved(String),
     Inherited,
+    Rejected,
     Ambiguous(Vec<String>),
     Failed(Vec<String>),
 }
@@ -252,6 +254,11 @@ impl FileResolver<'_, '_> {
         } else {
             Kind::UnknownTarget(id)
         };
+        let binding = if matches!(kind, Kind::UnknownTarget(_)) {
+            Binding::Unresolved
+        } else {
+            Binding::Rejected
+        };
         diagnostics.push(Diagnostic {
             kind,
             primary: SourceRange::new(self.source, &text.span),
@@ -259,7 +266,7 @@ impl FileResolver<'_, '_> {
                 .map(|d| d.name_range_from(self.local_file.map(|file| (file, self.source))))
                 .or_else(|| import.map(|i| SourceRange::new(self.source, &i.span))),
         });
-        Binding::Invalid
+        binding
     }
 
     fn is_private_from(&self, target: &str, namespace: &str) -> bool {
@@ -314,7 +321,9 @@ impl FileResolver<'_, '_> {
             });
         };
         match binding {
-            Binding::Invalid => return Elision::Failed(Vec::new()),
+            Binding::Rejected if !inherited => return Elision::Rejected,
+            // Leave the member open when the resource or an inherited supplier is unresolved.
+            Binding::Unresolved | Binding::Rejected => return Elision::Failed(Vec::new()),
             Binding::Unbound => {}
             Binding::Resource(id, reference, file) => {
                 let Some(ResolvedShape::Resource(ResolvedResource {
@@ -368,7 +377,7 @@ impl FileResolver<'_, '_> {
             Elision::Inherited
         } else {
             report(Kind::MissingElision(name.into()), related);
-            Elision::Failed(Vec::new())
+            Elision::Rejected
         }
     }
 }

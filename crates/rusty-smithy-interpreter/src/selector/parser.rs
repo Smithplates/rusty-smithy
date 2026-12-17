@@ -504,7 +504,7 @@ impl<'a> Parser<'a> {
         // Discard vertices of the wrong kind before allocating reverse lanes.
         let mut next_kind = None;
         for step in steps.iter_mut().rev() {
-            if let Step::Neighbor(true, _, kind) = step {
+            if let Step::Neighbor(_, _, kind) = step {
                 *kind = next_kind;
             }
             next_kind = match step {

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, btree_map
 use std::ops::Deref;
 use std::rc::Rc;
 
-use crate::aggregate::STRING_TARGET_KINDS;
+use crate::aggregate::{MemberCaseConflicts, STRING_TARGET_KINDS};
 use crate::mixins::MIXIN;
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
@@ -3616,6 +3616,7 @@ pub(super) struct Recovery<'a> {
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
     pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
     pub member_target_failures: &'a BTreeMap<String, crate::target::MemberTargetFailure>,
+    pub member_case_conflicts: &'a MemberCaseConflicts<'a>,
 }
 
 /// Keep selector checks from repeating a more specific application error.
@@ -3655,7 +3656,7 @@ impl Model {
         &self,
         sources: &ValidationSources,
         declarations: &Declarations<'_>,
-        rejected: &Rejected,
+        (rejected, member_case_conflicts): (&Rejected, &MemberCaseConflicts<'_>),
         service: Option<&str>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
@@ -3664,6 +3665,7 @@ impl Model {
             settled_traits: &sources.settled_traits,
             missing_errors: &sources.io_uses.missing_errors,
             member_target_failures: &sources.member_target_failures,
+            member_case_conflicts,
             unavailable_mixins: &sources
                 .defaults
                 .incomplete_mixins

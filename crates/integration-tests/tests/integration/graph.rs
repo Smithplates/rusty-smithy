@@ -528,6 +528,228 @@ string Text
 
 const MISSING_OPERATION_TEST: &str = ":test(-[operation]-> operation[id|name=Missing])";
 
+#[test_case("for Read", "", ":test(> number)", &[(
+    Kind::InvalidRelationship { property: "for", target: "example#Read".into() }, "Read"
+)], true; "non-resource binding cannot supply an elided endpoint")]
+#[test_case("for Read", "", ":is(:test(> number), :not(> *))", &[(
+    Kind::InvalidRelationship { property: "for", target: "example#Read".into() }, "Read"
+)], true; "invalid binding remains possible under negation")]
+#[test_case("for Absent", "", ":test(> number)", &[(
+    Kind::UnknownTarget("example#Absent".into()), "Absent"
+)], false; "unresolved resource could still supply the field")]
+#[test_case("", "", ":test(> number)", &[(Kind::MissingElision("id".into()), "$id")], true;
+    "an unbound field has no supplier")]
+#[test_case("for R", "resource R {}", ":test(> number)", &[(Kind::MissingElision("id".into()), "$id")], true;
+    "a known resource without the field has no supplier")]
+#[test_case("for Read with [Fields]", "@mixin structure Fields { id: Integer }", ":test(> number)", &[(
+    Kind::InvalidRelationship { property: "for", target: "example#Read".into() }, "Read"
+)], false; "invalid binding preserves the inherited numeric target")]
+#[test_case("for Read with [Fields]", "@mixin structure Fields { id: Absent }", ":test(> [id=example#Absent] number)", &[
+    (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+    (Kind::InvalidRelationship { property: "for", target: "example#Read".into() }, "Read")
+], false; "invalid binding preserves an unresolved inherited target")]
+fn declared_operation_evidence_checks_elision_bindings(
+    binding: &str,
+    provider: &str,
+    predicate: &str,
+    findings: &[(Kind, &str)],
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure > member{predicate}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+{provider}
+structure Input {binding} {{ @mark $id }}
+"#
+    );
+    let mut errors = findings.to_vec();
+    errors.push(missing_operation());
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Input$id".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("Integer", "", ":test(> number)", true; "invalid identifier cannot supply a number")]
+#[test_case("Integer", "", ":is(:test(> number), :not(> *))", true; "invalid identifier still defeats negation")]
+#[test_case("Absent", "", ":test(> [id=example#Absent] string)", false; "unresolved identifier preserves its identity and string role")]
+#[test_case("String", "", ":test(> string)", false; "valid identifier supports the missing operation path")]
+#[test_case("String", "operation Missing {}", ":test(> number)", true; "repair exposes the incompatible selector")]
+#[test_case("String", "operation Missing {}", ":test(> string)", false; "repaired model accepts the compatible selector")]
+fn declared_operation_evidence_checks_elided_identifiers(
+    identifier: &str,
+    operation: &str,
+    predicate: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure > member{predicate}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+resource R {{ identifiers: {{ id: {identifier} }} }}
+structure Input for R {{ @mark $id }}
+{operation}
+"#
+    );
+    let mut errors = Vec::new();
+    if operation.is_empty() {
+        errors.push(missing_operation());
+    }
+    match identifier {
+        "Integer" => errors.push((
+            Kind::InvalidRelationship {
+                property: "identifiers",
+                target: "smithy.api#Integer".into(),
+            },
+            identifier,
+        )),
+        "Absent" => errors.push((Kind::UnknownTarget("example#Absent".into()), identifier)),
+        _ => {}
+    }
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Input$id".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    if errors.is_empty() {
+        let doc = parse_document(&source).unwrap();
+        drop(assemble(&[("service.smithy", &doc)]).unwrap());
+    } else {
+        check_errors(&source, &errors);
+    }
+}
+
+#[test_case("First", "Read", "number", true; "a rejected property cannot loosen the identifier role")]
+#[test_case("First", "Read", "[id=example#First] string", false; "a rejected property leaves the unresolved identifier")]
+#[test_case("First", "Read", "[id=example#Read] string", true; "a known invalid property cannot supply its identity")]
+#[test_case("Read", "First", "[id=example#First] number", false; "a rejected identifier leaves a data property")]
+#[test_case("Read", "First", "[id=example#Read] number", true; "a known invalid identifier cannot supply its identity")]
+#[test_case("First", "Second", "number", false; "distinct unresolved suppliers retain the possible property role")]
+#[test_case("First", "First", "[id=example#First] string", false; "the same unresolved supplier retains its identity")]
+#[test_case("First", "First", "number", true; "the same unresolved supplier retains its string restriction")]
+fn declared_operation_evidence_filters_elision_suppliers(
+    identifier: &str,
+    property: &str,
+    endpoint: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure > member:test(> {endpoint})"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+resource R {{ identifiers: {{ id: {identifier} }}, properties: {{ id: {property} }} }}
+structure Input for R {{ @mark $id }}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    errors.extend(
+        [("identifiers", identifier), ("properties", property)]
+            .into_iter()
+            .map(|(role, target)| {
+                let id = format!("example#{target}");
+                let kind = if target == "Read" {
+                    Kind::InvalidRelationship {
+                        property: role,
+                        target: id,
+                    }
+                } else {
+                    Kind::UnknownTarget(id)
+                };
+                (kind, target)
+            }),
+    );
+    // The property overlaps an identifier and has no operation binding.
+    let invalid_property = (Kind::InvalidResourceField("id".into()), property);
+    errors.extend([invalid_property.clone(), invalid_property]);
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Input$id".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("foo: Integer, Foo: Text", "> member[id|member=Foo] > string", true; "case conflict cannot support the target")]
+#[test_case("foo: Text, Foo: Text", "> member[id|member=foo] > string", false; "accepted spelling keeps the shared target")]
+#[test_case("foo: Integer, Foo: Text, other: Text", "> member[id|member=other] > string", false; "valid sibling keeps the shared target")]
+#[test_case(
+    "foo: Integer, Foo: Text, other: Text",
+    ":is(> member[id|member=Foo] > string, :not(> member[id|member=Foo] > string) > member[id|member=other] > string)",
+    true; "case conflict remains possible under negation"
+)]
+#[test_case("code: Integer, Foo: Text", "> member[id|member=Foo] > string", false; "distinct spelling supports the target")]
+fn declared_operation_evidence_checks_member_case_conflicts(
+    members: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure {suffix}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+structure Input {{ {members} }}
+@mark string Text
+"#
+    );
+    let mut errors = Vec::new();
+    if members.starts_with("foo:") {
+        errors.push((
+            Kind::MemberCaseConflict("example#Input$Foo".into(), "example#Input$foo".into()),
+            "Foo",
+        ));
+    }
+    errors.push(missing_operation());
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Text".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("integer", MISSING_OPERATION_TEST, "key", ">", true; "placeholder cannot rely on a wrong kind map key")]
 #[test_case("string", MISSING_OPERATION_TEST, "key", ">", false; "placeholder can rely on a valid map key")]
 #[test_case("integer", "", "key", ">", false; "independent match does not cascade")]
@@ -1552,6 +1774,46 @@ service Anchor {{ operations: [Missing] }}
         errors.push((Kind::MultipleBindings("example#Read".into()), "Read"));
     }
     check_errors(&source, &errors);
+}
+
+#[test_case("", ""; "operation selector leaves disconnected resource forks alone")]
+#[test_case(", resources: [R000]", ""; "operation selector leaves connected resource forks alone")]
+#[test_case(", resources: [R000]", " :root(resource[id|name=R000]) -[resource]-> resource[id|name=R001] :root(service[id|name=S])"; "a connected selector can demand its resource scope")]
+fn declared_operation_evidence_with_rejoining_resource_forks(binding: &str, path: &str) {
+    use std::fmt::Write as _;
+
+    let mut source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service:test(-[operation]-> operation){path}") structure mark {{}}
+@mark service S {{ operations: [Missing]{binding} }}
+"#
+    );
+    let size = 48;
+    for i in 0..size {
+        writeln!(
+            source,
+            "resource R{i:03} {{ resources: [R{:03}, R{:03}] }}",
+            i + 1,
+            i + 2,
+        )
+        .unwrap();
+    }
+    writeln!(
+        source,
+        "resource R{size:03} {{}}\nresource R{:03} {{}}",
+        size + 1
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("service.smithy", &doc)]);
+    assert_eq!(report.diagnostics.len(), size);
+    assert_eq!(report.diagnostics[0].kind, missing_operation().0);
+    assert!(
+        report.diagnostics[1..]
+            .iter()
+            .all(|d| matches!(&d.kind, Kind::MultipleBindings(_)))
+    );
 }
 
 #[test_case("Parent", "-[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Child]", true; "resource fork cannot supply its duplicate child")]
