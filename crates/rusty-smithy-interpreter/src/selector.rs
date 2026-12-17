@@ -43,12 +43,9 @@ struct Selector<'a> {
 #[derive(Default)]
 pub(super) struct References<'a> {
     graph: OnceCell<Graph<'a>>,
-    selectors: BTreeMap<&'a str, Result<ReferenceSelector<'a>, usize>>,
-}
-
-struct ReferenceSelector<'a> {
-    selector: Selector<'a>,
-    outputs: OnceCell<Rc<Matches>>,
+    pending: BTreeMap<&'a str, Result<Selector<'a>, usize>>,
+    outputs: BTreeMap<&'a str, Rc<Matches>>,
+    retained: usize,
 }
 
 impl<'a> References<'a> {
@@ -61,27 +58,39 @@ impl<'a> References<'a> {
         if text == "*" {
             return Ok(true);
         }
-        let reference = self
-            .selectors
-            .entry(text)
-            .or_insert_with(|| {
-                parser::parse(text).map(|selector| ReferenceSelector {
-                    selector,
-                    outputs: OnceCell::new(),
-                })
-            })
-            .as_ref()
-            .map_err(|&offset| offset)?;
         let Some(target) = target else {
+            if !self.outputs.contains_key(text) {
+                let _ = self
+                    .pending
+                    .entry(text)
+                    .or_insert_with(|| parser::parse(text))
+                    .as_ref()
+                    .map_err(|&offset| offset)?;
+            }
             return Ok(true);
         };
         let graph = self.graph.get_or_init(|| Graph::new(model, None));
-        Ok(graph.ids.get(target).is_some_and(|index| {
-            reference
-                .outputs
-                .get_or_init(|| graph.all(&reference.selector))
-                .contains(index)
-        }))
+        let Some(index) = graph.ids.get(target) else {
+            return Ok(false);
+        };
+        if let Some(outputs) = self.outputs.get(text) {
+            return Ok(outputs.contains(index));
+        }
+        // Drop the evaluated selector's internal traversal caches. Retain only
+        // final indices, with the same linear budget as recursive frontiers.
+        let selector = self
+            .pending
+            .remove(text)
+            .unwrap_or_else(|| parser::parse(text))?;
+        let outputs = graph.all(&selector);
+        if self.retained + outputs.len() > 4 * graph.nodes.len() {
+            self.outputs.clear();
+            self.retained = 0;
+        }
+        self.retained += outputs.len();
+        let matched = outputs.contains(index);
+        drop(self.outputs.insert(text, outputs));
+        Ok(matched)
     }
 }
 
@@ -1167,16 +1176,38 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
-    use super::{Graph, Model, constraint, parser};
+    use super::{Graph, Model, References, constraint, parser};
     use std::collections::BTreeMap;
 
-    #[test]
-    fn generated_prelude_selectors_parse_and_evaluate() {
-        let model = Model {
+    fn empty_model() -> Model {
+        Model {
             shapes: BTreeMap::new(),
             traits: BTreeMap::new(),
             metadata: BTreeMap::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn broad_reference_selectors_share_a_bounded_output_cache() {
+        let model = empty_model();
+        let selectors: Vec<_> = (0..64)
+            .map(|i| format!(":root(:not([id|name=Absent{i}]))"))
+            .collect();
+        let mut references = References::default();
+        for text in selectors.iter().chain(&selectors) {
+            assert_eq!(references.check(&model, text, None), Ok(true));
+            assert_eq!(
+                references.check(&model, text, Some("smithy.api#String")),
+                Ok(true)
+            );
+            assert!(references.pending.is_empty());
+            assert!((1..=4).contains(&references.outputs.len()));
+        }
+    }
+
+    #[test]
+    fn generated_prelude_selectors_parse_and_evaluate() {
+        let model = empty_model();
         let graph = Graph::new(&model, None);
         for node in &graph.nodes {
             if let Some(selector) = node.traits.as_deref().and_then(constraint) {
