@@ -63,15 +63,9 @@ impl<'a> ShapeId<'a> {
 
     pub(super) fn exists(&self, declarations: &Declarations<'_>) -> bool {
         if let Some(declaration) = declarations.get(self.root) {
-            return self.member.is_none_or(|name| {
-                declaration.inherited.contains_key(name)
-                    || declaration
-                        .shape
-                        .kind
-                        .members()
-                        .iter()
-                        .any(|member| member.name.value == name)
-            });
+            return self
+                .member
+                .is_none_or(|name| declaration.member_locations.contains_key(name));
         }
         prelude::lookup(self.root).is_some_and(|shape| {
             shape.is_public

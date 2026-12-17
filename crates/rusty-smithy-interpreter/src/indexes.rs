@@ -38,15 +38,11 @@ impl Model {
             let primary = location.cloned().unwrap_or_else(|| {
                 let (root, name) = id.split_once('$').unwrap_or((id, ""));
                 let declaration = &declarations[root];
-                let shape = declaration.shape;
-                let (source, text) = shape
-                    .kind
-                    .members()
-                    .iter()
-                    .find(|m| m.name.value == name)
-                    .map(|m| (declaration.source, &m.name))
-                    .or_else(|| declaration.inherited.get(name).copied())
-                    .unwrap_or((declaration.source, &shape.name));
+                let (source, text) = declaration
+                    .member_locations
+                    .get(name)
+                    .copied()
+                    .unwrap_or((declaration.source, &declaration.shape.name));
                 SourceRange::new(source, &text.span)
             });
             emit(Diagnostic {

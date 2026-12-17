@@ -1,5 +1,7 @@
 //! Member index assembly before the public 2.1 version gate opens.
 
+use std::fmt::Write as _;
+
 use rusty_smithy_ast::{
     Document, OperationIo, OperationPropertyKind as Property, ShapeKind, SpannedText, StatementKind,
 };
@@ -487,14 +489,20 @@ fn json_mixin_index_does_not_activate_consumer() {
     );
 }
 
-#[test_case("base#A", "first"; "single parent")]
-#[test_case("base#A, base#B, base#A", "second"; "repeated parent preserves later distinct span")]
-fn missing_inherited_index_points_at_defining_file(parents: &str, expected_source: &str) {
+#[test_case("with [base#A]", "", "first"; "single parent")]
+#[test_case("with [base#A, base#B, base#A]", "", "second"; "repeated parent preserves later distinct span")]
+#[test_case("with [base#B]", "", "second"; "inherited local override wins")]
+#[test_case("with [base#A, base#B, base#A]", "name: String", "record"; "local override wins")]
+#[test_case("", "name: String", "record"; "local member without a mixin")]
+fn missing_index_points_at_effective_member(mixins: &str, local: &str, expected_source: &str) {
     let first = "namespace base\n@mixin structure A { name: String }";
-    let second = "namespace base\n@mixin structure B {\n    name: String\n}";
+    let second = "namespace base\n@mixin structure B with [A] {\n    name: String\n}";
+    let source = format!(
+        "namespace example\nstructure Record {mixins} {{ @smithy.protocols#idx(1) value: String\n{local} }}"
+    );
     let a = parse_document(first).unwrap();
     let b = parse_document(second).unwrap();
-    let record = parse_document(&format!("namespace example\nstructure Record with [{parents}] {{ @smithy.protocols#idx(1) value: String }}")).unwrap();
+    let record = parse_document(&source).unwrap();
     let idx = parse_document(IDX).unwrap();
     let report = assemble_with_diagnostics(&[
         ("idx", &idx),
@@ -510,13 +518,42 @@ fn missing_inherited_index_points_at_defining_file(parents: &str, expected_sourc
         DiagnosticKind::MissingIndex("example#Record$name".into())
     );
     assert_eq!(error.primary.source, expected_source);
-    let source = if expected_source == "first" {
-        first
-    } else {
-        second
+    let definition = match expected_source {
+        "first" => first,
+        "second" => second,
+        "record" => &source,
+        _ => unreachable!(),
     };
-    let start = source.find("name:").unwrap();
+    let start = definition.find("name:").unwrap();
     assert_eq!(error.primary.span, start..start + "name".len());
+}
+
+#[test]
+fn locates_all_missing_indexes_in_wide_inline_input() {
+    let count = 2048;
+    let mut source = String::from(
+        "namespace example\nuse smithy.protocols#indexed\n\
+         @indexed service Api { operations: [Read] }\n\
+         operation Read { input := {\n",
+    );
+    for index in 0..count {
+        writeln!(source, "    field{index:04}: String").unwrap();
+    }
+    source.push_str("} }");
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("api", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(report.diagnostics.len(), count);
+    for (index, error) in report.diagnostics.iter().enumerate() {
+        let name = format!("field{index:04}");
+        assert_eq!(
+            error.kind,
+            DiagnosticKind::MissingIndex(format!("example#ReadInput${name}"))
+        );
+        assert_eq!(error.primary.source, "api");
+        assert_eq!(&source[error.primary.span.clone()], name);
+    }
 }
 
 #[test_case("@mixin", "@indexed", "@idx(1)", None; "consumer apply completes inherited service closure")]
