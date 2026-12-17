@@ -762,6 +762,11 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
             return b.has_unknown_text() && (a.has_unknown_text() || a.text(insensitive).is_some());
         };
         return match a {
+            Part::UnknownLength(minimum) if operator == "^=" => {
+                // Any nonzero decimal prefix can be extended past the bound.
+                expected.is_empty() || is_possible_length(&expected, (*minimum).min(1))
+            }
+            Part::UnknownLength(_) => expected.as_bytes().iter().all(u8::is_ascii_digit),
             Part::UnknownIdentifier | Part::UnknownNamespace => {
                 is_possible_id_fragment(&expected, operator, matches!(a, Part::UnknownNamespace))
             }

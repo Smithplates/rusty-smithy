@@ -315,7 +315,7 @@ pub(super) struct Inheritance<'a> {
 }
 
 pub(super) struct Expansion<'a> {
-    pub(super) local_mixins: LocalMixins,
+    pub(super) local_mixins: LocalMixins<'a>,
     pub(super) private_bindings: PrivateBindings,
     pub(super) members: Vec<(&'a str, Inheritance<'a>)>,
     pub(super) incomplete: HashSet<String>,
@@ -330,7 +330,8 @@ pub(super) type Failures = HashSet<(String, Vec<String>, Kind, Option<String>)>;
 type PrivateBindings = HashMap<usize, HashMap<SourceRange, HashSet<String>>>;
 
 type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
-type MemberOrigins<'a> = HashMap<&'a str, HashMap<&'a str, MemberOrigin<'a>>>;
+pub(super) type MemberSites<'a> = HashMap<&'a str, MemberOrigin<'a>>;
+type MemberOrigins<'a> = HashMap<&'a str, MemberSites<'a>>;
 
 fn member_origin<'a>(
     id: &str,
@@ -451,7 +452,7 @@ pub(super) fn expand<'a>(
     model: &mut Model,
     ordered: &[&'a str],
     parents: &Parents<'a>,
-    (exclusions, syntax, local_mixins): (&Exclusions, &[Vec<Diagnostic>], LocalMixins),
+    (exclusions, syntax, local_mixins): (&Exclusions, &[Vec<Diagnostic>], LocalMixins<'a>),
     declarations: &Declarations<'a>,
     relationships: &Relationships<'_>,
     (rejected, rejections, comparing): (
@@ -532,10 +533,13 @@ pub(super) fn expand<'a>(
         {
             let _ = incomplete.remove(id);
         }
-        let inherited_origins =
-            inheritance.member_origins(model, declarations, &origins, rejected, |id| {
-                local_mixins.definition(id, declaration.file_index)
-            });
+        let inherited_origins = inheritance.member_origins(
+            model,
+            declarations,
+            &origins,
+            rejected,
+            (&local_mixins, declaration.file_index),
+        );
         if !inherited_origins.is_empty() {
             drop(origins.insert(id, inherited_origins));
         }
@@ -560,7 +564,7 @@ pub(super) struct Composition<'a, 'd> {
     pub exclusions: &'a Exclusions,
     pub rejections: &'a HashMap<String, Rejections>,
     pub private_bindings: &'a PrivateBindings,
-    pub local_mixins: &'a LocalMixins,
+    pub local_mixins: &'a LocalMixins<'d>,
 }
 impl Composition<'_, '_> {
     pub(super) fn compose<'a>(
@@ -627,6 +631,16 @@ impl Composition<'_, '_> {
                     }
                     return Ok(());
                 }
+                match &kind {
+                    Kind::MixinConflict(member) => {
+                        let _ = rejected.insert(member.clone());
+                    }
+                    Kind::ConflictingElision { member, .. } => {
+                        let _ = rejected.insert(format!("{id}${member}"));
+                        span = elisions[member.as_str()];
+                    }
+                    _ => {}
+                }
                 if !declarations[id].repeats.is_empty() {
                     let key = (
                         id.to_owned(),
@@ -638,22 +652,15 @@ impl Composition<'_, '_> {
                         return Ok(());
                     }
                 }
-                match &kind {
-                    Kind::MixinConflict(member) => {
-                        let _ = rejected.insert(member.clone());
-                    }
-                    Kind::ConflictingElision { member, .. } => {
-                        let _ = rejected.insert(format!("{id}${member}"));
-                        span = elisions[member.as_str()];
-                    }
-                    _ => {}
-                }
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, span),
-                    related: declarations
-                        .get(parent.id)
-                        .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
+                    related: declarations.get(parent.id).map(|d| {
+                        let local = local_mixins
+                            .definition(parent.id, file)
+                            .map(|_| (file, source));
+                        d.name_range_from(local)
+                    }),
                 });
                 Ok::<_, std::convert::Infallible>(())
             },
@@ -680,19 +687,37 @@ impl Inheritance<'_> {
             && edges.iter().all(|parent| !incomplete(parent.id))
     }
 
-    pub(super) fn member_origins<'d, 'm>(
+    pub(super) fn member_origins<'d>(
         &self,
-        model: &'m Model,
+        model: &Model,
         declarations: &Declarations<'d>,
         origins: &MemberOrigins<'d>,
         rejected: &HashSet<String>,
+        (local, file): (&LocalMixins<'d>, usize),
+    ) -> MemberSites<'d> {
+        self.collect_member_origins(
+            model,
+            |id| local.definition(id, file),
+            |id, name| match local.provider(id, file) {
+                Some(provider) => provider
+                    .origins
+                    .get_key_value(name)
+                    .map(|(&name, &site)| (name, site)),
+                None => member_origin(id, name, declarations, origins, rejected),
+            },
+        )
+    }
+
+    fn collect_member_origins<'d, 'm>(
+        &self,
+        model: &'m Model,
         local_parent: impl Fn(&str) -> Option<&'m ResolvedShape>,
-    ) -> HashMap<&'d str, MemberOrigin<'d>> {
+        origin: impl Fn(&str, &str) -> Option<(&'d str, MemberOrigin<'d>)>,
+    ) -> MemberSites<'d> {
         let mut inherited_origins = HashMap::new();
         for (parent, field) in self.supplied_targets(model, local_parent) {
             if !self.ambiguous.contains(&field.name)
-                && let Some((name, origin)) =
-                    member_origin(parent, &field.name, declarations, origins, rejected)
+                && let Some((name, origin)) = origin(parent, &field.name)
             {
                 let _ = inherited_origins.insert(name, origin);
             }
