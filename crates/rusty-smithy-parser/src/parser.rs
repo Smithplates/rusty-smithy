@@ -13,6 +13,8 @@ use rusty_smithy_ast::{
 
 use crate::lexer::{Kind, Token, next_token};
 
+use self::node::NodeContext;
+
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParseError {
@@ -398,9 +400,9 @@ impl<'a> Parser<'a> {
                     key.value.as_str(),
                     "operationInputSuffix" | "operationOutputSuffix"
                 ) {
-                    node::NodeContext::OperationSuffix
+                    NodeContext::OperationSuffix
                 } else {
-                    node::NodeContext::Value
+                    NodeContext::Ordinary
                 };
                 let value = self.parse_node(0, context)?;
                 StatementKind::Control { key, value }

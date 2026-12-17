@@ -14,7 +14,7 @@ mod metadata;
 pub mod prelude;
 mod shape_id;
 mod traits;
-use shape_id::{Scope, resolve_relative_root};
+use shape_id::{Scope, is_member_id, resolve_relative_root};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -156,8 +156,8 @@ impl std::error::Error for AssemblyError {}
 ///
 /// # Errors
 ///
-/// Returns a located error for duplicate shape IDs, conflicting imports or
-/// declarations, unknown references, and conflicting metadata values.
+/// Returns a located error for duplicate shape IDs, member imports, conflicting
+/// imports or declarations, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
     assemble_model(files, &mut |diagnostic| Err(diagnostic.into()))
 }
@@ -183,7 +183,13 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 }
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
-type Declarations<'a> = BTreeMap<String, (usize, &'a Shape)>;
+type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
+
+struct Declaration<'a> {
+    file_index: usize,
+    shape: &'a Shape,
+    members: HashSet<&'a str>,
+}
 
 struct ImportBinding<'a> {
     target: &'a SpannedText,
@@ -214,14 +220,28 @@ fn index_declarations<'a, E>(
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
-                    let _ = entry.insert((file_index, shape));
+                    let members = match &shape.kind {
+                        ShapeKind::Simple(_) => HashSet::new(),
+                        ShapeKind::Structure { members, .. } => members
+                            .iter()
+                            .map(|member| member.name.value.as_str())
+                            .collect(),
+                    };
+                    let _ = entry.insert(Declaration {
+                        file_index,
+                        shape,
+                        members,
+                    });
                     continue;
                 }
                 Entry::Occupied(entry) => {
-                    let &(first, original) = entry.get();
+                    let original = entry.get();
                     (
                         entry.key().clone(),
-                        Some(SourceRange::new(files[first].0, &original.name.span)),
+                        Some(SourceRange::new(
+                            files[original.file_index].0,
+                            &original.shape.name.span,
+                        )),
                     )
                 }
                 Entry::Vacant(entry) => (entry.into_key(), None),
@@ -361,7 +381,7 @@ fn resolve_shapes(
                             (text, id, root, import)
                         }
                     };
-                    let root = root.filter(|_| !target.contains('$'));
+                    let root = root.filter(|_| !is_member_id(&target));
                     let diagnostic = match root {
                         Some(RootKind::Trait) => Some(DiagnosticKind::TraitTarget(target.clone())),
                         Some(RootKind::Data) if trait_definitions.contains(&target) => {
@@ -385,7 +405,9 @@ fn resolve_shapes(
                 ResolvedShape::Structure(fields)
             }
         };
-        let _ = resolved.entry(id).or_insert(shape);
+        if !prelude::is_reserved_declaration(&id) {
+            let _ = resolved.entry(id).or_insert(shape);
+        }
     }
 }
 
@@ -423,6 +445,14 @@ fn resolve_imports<'a>(
             continue;
         };
         let id = import.value.as_str();
+        if is_member_id(id) {
+            diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::MemberImport(id.to_owned()),
+                primary: SourceRange::new(source, &import.span),
+                related: None,
+            });
+            continue;
+        }
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         match imports.entry(name) {
             Entry::Occupied(entry) => {
