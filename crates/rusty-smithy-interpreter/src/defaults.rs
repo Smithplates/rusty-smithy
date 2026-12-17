@@ -21,6 +21,17 @@ pub(super) struct Sources {
     pub(super) incomplete_mixins: HashSet<String>,
 }
 
+impl Sources {
+    pub(super) fn record_failure(&mut self, id: &str, target: String) {
+        let failed = match id {
+            ID => &mut self.unresolved,
+            ENUM_VALUE => &mut self.failed_enum_values,
+            _ => return,
+        };
+        let _ = failed.insert(target);
+    }
+}
+
 pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
     if let Value::Number(text) = value
         && !is_valid_number(text)

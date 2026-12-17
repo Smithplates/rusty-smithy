@@ -13,6 +13,129 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("string N with [A, B]", false; "failed later parent")]
+#[test_case("@mixin string Mid with [A, B]\nstring N with [A, Mid]", false; "failed transitive parent")]
+#[test_case("@default(Missing) string N with [A]", false; "failed local annotation")]
+#[test_case("string N with [A]\napply N @default(Missing)", false; "failed local apply")]
+#[test_case("string N with [B, A]", true; "known later parent")]
+#[test_case("@default(\"ok\") string N with [A, B]", true; "known local annotation")]
+#[test_case("string N with [A, B]\napply N @default(\"ok\")", true; "known local apply")]
+#[test_case("@mixin(localTraits: [default]) @default(Missing) string Local\nstring N with [A, Local]", true; "excluded failure leaves earlier winner")]
+fn root_default_recovery(definition: &str, mismatch: bool) {
+    let parent = if definition.contains('B') {
+        "@mixin @default(Missing) string B\n"
+    } else {
+        ""
+    };
+    let source = format!(
+        "{HEADER}@mixin @default(\"ok\") string A\n{parent}{definition}\n\
+         structure S {{ @default(\"example#Missing\") v: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let (unknown, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(&source[unknown.primary.span.clone()], "Missing");
+    assert_eq!(rest.len(), usize::from(mismatch), "{rest:?}");
+    if let Some(error) = rest.first() {
+        assert_eq!(error.kind, Kind::DefaultMismatch("example#S$v".into()));
+    }
+}
+
+#[test_case("structure S with [M] { @required next: Missing }", false; "rejected local annotation")]
+#[test_case("@mixin structure Mid with [M] { @required next: Missing }\nstructure S with [Mid] {}", false; "recovered parent edge")]
+#[test_case("structure S with [M] { next: Missing }\napply S$next @required", true; "standalone apply")]
+#[test_case("structure S with [M] { @required next: S }", true; "valid local annotation")]
+fn local_member_recovery(definition: &str, recursive: bool) {
+    let source = format!("{HEADER}@mixin structure M {{ next: S }}\n{definition}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let mut expected = Vec::new();
+    if definition.contains("Missing") {
+        expected.push(Kind::UnknownTarget("example#Missing".into()));
+    }
+    if recursive {
+        expected.push(Kind::InvalidRecursion("example#S".into()));
+    }
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test_case("v: Missing = \"bad\"\n", "", &[]; "rejected assignment")]
+#[test_case("@default(\"bad\") v: Missing", "apply S$v @default(2)", &[Kind::DefaultMismatch("example#S$v".into())]; "independent apply replaces rejected annotation")]
+#[test_case("v: Missing = 2\n", "apply S$v @default(Unknown)", &[Kind::UnknownTraitValueTarget("example#Unknown".into())]; "failed apply blocks inherited value")]
+fn recovered_member_defaults(local: &str, apply: &str, expected: &[Kind]) {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n@mixin structure M {{ v: N = 1\n }}\n\
+         structure S with [M] {{ {local} }}\n{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let (unknown, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(unknown.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(
+        rest.iter().map(|d| d.kind.clone()).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test_case(true; "apply before declaration")]
+#[test_case(false; "apply after declaration")]
+fn independent_apply_survives_failed_redeclaration(first: bool) {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n@mixin structure M {{ v: N = 1\n }}\n\
+         structure S with [M] {{ v: Missing = Unknown\n }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let apply = "namespace example\napply S$v @default(2)";
+    let application = parse_document(apply).unwrap();
+    let mut files = [("model", &doc), ("apply", &application)];
+    if first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [target, value, mismatch] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(target.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(
+        value.kind,
+        Kind::UnknownTraitValueTarget("example#Unknown".into())
+    );
+    assert_eq!(mismatch.kind, Kind::DefaultMismatch("example#S$v".into()));
+    assert_eq!(mismatch.primary.source, "apply");
+    assert_eq!(&apply[mismatch.primary.span.clone()], "@default(2)");
+}
+
+#[test]
+fn rejected_default_cannot_mask_inherited_mismatch() {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n@mixin structure M {{ v: N }}\n\
+         structure S with [M] {{ v: Missing = Unknown\n }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::UnknownTarget("example#Missing".into()),
+            Kind::UnknownTraitValueTarget("example#Unknown".into()),
+            Kind::DefaultMismatch("example#M$v".into()),
+            Kind::DefaultMismatch("example#S$v".into()),
+        ]
+    );
+}
+
 #[test_case("M", "", "", &[]; "transitive unresolved default")]
 #[test_case("Wrong, M", "", "", &["Wrong"]; "later unresolved default wins")]
 #[test_case("M, Bare", "", "", &["Bare"]; "absent default preserves unresolved candidate")]

@@ -18,6 +18,7 @@ pub(super) struct Resolver<'a, 'd> {
     origins: BTreeMap<String, ShapeOrigin<'a>>,
     model: Model,
     ordered: Vec<(&'a str, Aggregate<'a>)>,
+    pub(super) rejected_overrides: HashSet<String>,
 }
 
 impl<'a, 'd> Resolver<'a, 'd> {
@@ -35,6 +36,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 traits: BTreeMap::new(),
             },
             ordered: Vec::new(),
+            rejected_overrides: HashSet::new(),
         }
     }
 
@@ -120,7 +122,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
-        let check_duplicates = !shape.mixins.is_empty()
+        let is_mixed = !shape.mixins.is_empty()
             && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
         let mut local_names = HashSet::new();
         for (index, member) in members.iter().enumerate() {
@@ -135,7 +137,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it
             // before expansion can fold both declarations into one override.
-            if check_duplicates && !local_names.insert(member.name.value.as_str()) {
+            if is_mixed && !local_names.insert(member.name.value.as_str()) {
                 let member_id = format!("{id}${}", member.name.value);
                 diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
@@ -143,6 +145,16 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     related: None,
                 });
                 continue;
+            }
+            if target.is_empty()
+                && is_mixed
+                && self.declarations[id]
+                    .inherited
+                    .contains(member.name.value.as_str())
+            {
+                let _ = self
+                    .rejected_overrides
+                    .insert(format!("{id}${}", member.name.value));
             }
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),

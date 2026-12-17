@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
 use rusty_smithy_ast::{
@@ -11,17 +11,19 @@ use crate::{
     shape_id,
 };
 
+pub(super) type MixinLocations = BTreeMap<String, (usize, SourceRange)>;
+
 #[derive(Default)]
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
-    failed_values: HashMap<&'static str, HashSet<String>>,
-    mixin_locations: BTreeMap<String, (usize, SourceRange)>,
+    mixin_locations: MixinLocations,
 }
 
 pub(super) struct Application {
     pub(super) target: String,
     pub(super) id: String,
-    value: Value,
+    value: Option<Value>,
+    pub(super) is_apply: bool,
     location: SourceRange,
     kind: &'static str,
     is_user_trait_reference: bool,
@@ -31,7 +33,6 @@ struct File<'a> {
     source: &'a str,
     scope: Scope<'a>,
     declarations: &'a Declarations<'a>,
-    failed_values: &'a mut HashMap<&'static str, HashSet<String>>,
 }
 
 fn index_trait(index: &SpannedText) -> Trait {
@@ -59,11 +60,10 @@ impl Applications {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
         let mut applications = Vec::new();
-        let mut file = File {
+        let file = File {
             source,
             scope,
             declarations,
-            failed_values: &mut self.failed_values,
         };
         let namespace = namespace(document);
         for statement in &document.statements {
@@ -104,7 +104,11 @@ impl Applications {
                     } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                         Kind::ImmutablePrelude(id)
                     } else {
+                        let start = applications.len();
                         file.attach(&id, None, traits, None, &mut applications, diagnostics);
+                        for application in &mut applications[start..] {
+                            application.is_apply = true;
+                        }
                         continue;
                     };
                     diagnostics.push(Diagnostic {
@@ -122,9 +126,10 @@ impl Applications {
     pub(super) fn merge(
         &mut self,
         file_index: usize,
-        applications: Vec<Application>,
-        trait_definitions: &HashSet<String>,
+        applications: impl IntoIterator<Item = Application>,
+        is_trait: impl Fn(&str) -> bool,
         declarations: &Declarations<'_>,
+        defaults: &mut defaults::Sources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for Application {
@@ -134,11 +139,16 @@ impl Applications {
             location,
             kind,
             is_user_trait_reference,
+            ..
         } in applications
         {
-            if is_user_trait_reference && !trait_definitions.contains(&id) {
+            if is_user_trait_reference && !is_trait(&id) {
                 continue;
             }
+            let Some(value) = value else {
+                defaults.record_failure(&id, target);
+                continue;
+            };
             // Numeric trait equality can discard the original spelling.
             let invalid = if id == defaults::ID {
                 defaults::check_number(&target, &value).map(|kind| (defaults::ID, kind))
@@ -164,11 +174,7 @@ impl Applications {
             };
             if let Some((trait_id, kind)) = invalid {
                 if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
-                    let _ = self
-                        .failed_values
-                        .entry(trait_id)
-                        .or_default()
-                        .insert(target);
+                    defaults.record_failure(trait_id, target);
                 }
                 diagnostics.push(Diagnostic {
                     kind,
@@ -204,16 +210,10 @@ impl Applications {
     }
 
     pub(super) fn finish(
-        mut self,
+        self,
+        defaults: &mut defaults::Sources,
         enum_values: &mut BTreeMap<String, SourceRange>,
-        mixin_locations: &mut BTreeMap<String, (usize, SourceRange)>,
-    ) -> (BTreeMap<String, Traits>, defaults::Sources) {
-        let mut defaults = defaults::Sources {
-            locations: BTreeMap::new(),
-            unresolved: self.failed_values.remove(defaults::ID).unwrap_or_default(),
-            failed_enum_values: self.failed_values.remove(ENUM_VALUE).unwrap_or_default(),
-            ..defaults::Sources::default()
-        };
+    ) -> (BTreeMap<String, Traits>, MixinLocations) {
         let traits = self
             .values
             .into_iter()
@@ -236,14 +236,19 @@ impl Applications {
                 )
             })
             .collect();
-        *mixin_locations = self.mixin_locations;
-        (traits, defaults)
+        defaults
+            .unresolved
+            .retain(|id| !defaults.locations.contains_key(id));
+        defaults
+            .failed_enum_values
+            .retain(|id| !enum_values.contains_key(id));
+        (traits, self.mixin_locations)
     }
 }
 
 impl File<'_> {
     fn attach_members(
-        &mut self,
+        &self,
         id: &str,
         shape: &Shape,
         applications: &mut Vec<Application>,
@@ -295,9 +300,7 @@ impl File<'_> {
     }
 
     fn trait_value(
-        &mut self,
-        target: &str,
-        id: &str,
+        &self,
         node: Option<&Node>,
         kind: &str,
         diagnostics: &mut Vec<Diagnostic>,
@@ -314,22 +317,11 @@ impl File<'_> {
                 diagnostics.push(d);
                 Ok::<_, Infallible>(())
             });
-        if value.is_none()
-            && let Some(id) = [ENUM_VALUE, defaults::ID]
-                .into_iter()
-                .find(|&key| key == id)
-        {
-            let _ = self
-                .failed_values
-                .entry(id)
-                .or_default()
-                .insert(target.into());
-        }
         value
     }
 
     fn attach(
-        &mut self,
+        &self,
         target: &str,
         documentation: Option<&SpannedText>,
         traits: &[Trait],
@@ -347,7 +339,8 @@ impl File<'_> {
             applications.push(Application {
                 target: target.to_owned(),
                 id: "smithy.api#documentation".into(),
-                value: Value::String(doc.value.clone()),
+                value: Some(Value::String(doc.value.clone())),
+                is_apply: false,
                 location: SourceRange::new(source, &doc.span),
                 kind: "string",
                 is_user_trait_reference: false,
@@ -399,12 +392,12 @@ impl File<'_> {
                 });
                 continue;
             }
-            let Some(value) =
-                self.trait_value(target, &id, annotation.value.as_ref(), kind, diagnostics)
-            else {
+            let value = self.trait_value(annotation.value.as_ref(), kind, diagnostics);
+            if value.is_none() && id != defaults::ID && id != ENUM_VALUE {
                 continue;
-            };
+            }
             applications.push(Application {
+                is_apply: false,
                 target: target.to_owned(),
                 id,
                 value,
@@ -423,7 +416,7 @@ impl File<'_> {
     }
 
     fn attach_assignment(
-        &mut self,
+        &self,
         target: &str,
         id: &str,
         node: &Node,
@@ -431,15 +424,15 @@ impl File<'_> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let kind = "document";
-        if let Some(value) = self.trait_value(target, id, Some(node), kind, diagnostics) {
-            applications.push(Application {
-                target: target.to_owned(),
-                id: id.into(),
-                value,
-                location: SourceRange::new(self.source, &node.span),
-                kind,
-                is_user_trait_reference: false,
-            });
-        }
+        let value = self.trait_value(Some(node), kind, diagnostics);
+        applications.push(Application {
+            is_apply: false,
+            target: target.to_owned(),
+            id: id.into(),
+            value,
+            location: SourceRange::new(self.source, &node.span),
+            kind,
+            is_user_trait_reference: false,
+        });
     }
 }

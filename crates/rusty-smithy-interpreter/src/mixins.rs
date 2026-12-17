@@ -154,7 +154,10 @@ pub(super) fn expand<E>(
     Ok(incomplete.into_iter().map(str::to_owned).collect())
 }
 
-fn local_traits(config: &Value, applied: &Traits) -> Result<HashSet<String>, String> {
+fn local_traits(
+    config: &Value,
+    is_applied: impl Fn(&str) -> bool,
+) -> Result<HashSet<String>, String> {
     let Value::Object(config) = config else {
         return Err("expected an object".into());
     };
@@ -174,7 +177,7 @@ fn local_traits(config: &Value, applied: &Traits) -> Result<HashSet<String>, Str
                     "localTraits entry {id:?} must be an absolute trait ID"
                 ));
             }
-            if !applied.contains_key(id) {
+            if !is_applied(id) {
                 return Err(format!(
                     "localTraits entry {id} must be applied directly to the mixin"
                 ));
@@ -208,15 +211,18 @@ fn check_parent<'a>(
     Ok(traits)
 }
 
-fn mixin_configurations(
-    traits: &BTreeMap<String, Traits>,
-) -> impl Iterator<Item = (&str, Result<HashSet<String>, Kind>)> {
-    traits.iter().filter_map(|(id, applied)| {
+fn mixin_configurations<'a>(
+    traits: &'a BTreeMap<String, Traits>,
+    unresolved: &HashSet<String>,
+) -> impl Iterator<Item = (&'a str, Result<HashSet<String>, Kind>)> {
+    traits.iter().filter_map(move |(id, applied)| {
         let config = applied.get(MIXIN)?;
         let local = if id.contains('$') {
             Err("@mixin can only be applied to root shapes".into())
         } else {
-            local_traits(config, applied)
+            local_traits(config, |key| {
+                applied.contains_key(key) || (key == defaults::ID && unresolved.contains(id))
+            })
         };
         let result = local.map_err(|reason| Kind::InvalidMixinTrait {
             target: id.clone(),
@@ -228,10 +234,11 @@ fn mixin_configurations(
 
 pub(super) fn mixin_exclusions<E>(
     traits: &BTreeMap<String, Traits>,
+    unresolved: &HashSet<String>,
     mut invalid: impl FnMut(&str, Kind) -> Result<(), E>,
 ) -> Result<HashMap<String, HashSet<String>>, E> {
     let mut exclusions = HashMap::new();
-    for (id, config) in mixin_configurations(traits) {
+    for (id, config) in mixin_configurations(traits, unresolved) {
         match config {
             Ok(local) => {
                 drop(exclusions.insert(id.to_owned(), local));
@@ -248,6 +255,7 @@ pub(super) fn inherit_shape_traits(
     ordered: &[&str],
     parents: &Parents<'_>,
     exclusions: &HashMap<String, HashSet<String>>,
+    defaults: &mut defaults::Sources,
     keyword: impl Fn(&str) -> Option<&'static str>,
 ) {
     for &id in ordered {
@@ -267,21 +275,16 @@ pub(super) fn inherit_shape_traits(
                         .filter(|(trait_id, _)| *trait_id != MIXIN && !local.contains(*trait_id))
                         .map(|(trait_id, value)| (trait_id.as_str(), Some(value))),
                 );
+                if defaults.unresolved.contains(parent) && !local.contains(defaults::ID) {
+                    let _ = inherited.insert(defaults::ID, None);
+                }
             }
         }
-        let inherited = clone_missing_traits(inherited, traits.get(id));
+        let inherited = resolve_inherited_traits(id, inherited, traits.get(id), defaults);
         if !inherited.is_empty() {
             traits.entry(id.into()).or_default().extend(inherited);
         }
     }
-}
-
-fn clone_missing_traits(inherited: InheritedTraits<'_>, local: Option<&Traits>) -> Traits {
-    inherited
-        .into_iter()
-        .filter(|(id, _)| !local.is_some_and(|local| local.contains_key(*id)))
-        .filter_map(|(id, value)| Some((id.to_owned(), value?.clone())))
-        .collect()
 }
 
 impl Model {
@@ -290,7 +293,8 @@ impl Model {
     /// # Errors
     /// Returns the first member marker or invalid configuration.
     pub fn validate_mixin_traits(&self) -> Result<(), Kind> {
-        mixin_configurations(&self.traits).try_for_each(|(_, config)| config.map(drop))
+        mixin_configurations(&self.traits, &HashSet::new())
+            .try_for_each(|(_, config)| config.map(drop))
     }
 
     /// Expand the ordered mixin relationships of a decoded JSON AST.
@@ -334,11 +338,16 @@ impl Model {
         let ordered = order(&parents, |_, parent| {
             Err(Kind::MixinCycle(parent.id.into()))
         })?;
-        let exclusions = mixin_exclusions(&self.traits, |_, kind| Err(kind))?;
         let mut defaults = defaults::Sources::default();
-        inherit_shape_traits(&mut self.traits, &ordered, &parents, &exclusions, |id| {
-            self.shapes.get(id).map(ResolvedShape::keyword)
-        });
+        let exclusions = mixin_exclusions(&self.traits, &defaults.unresolved, |_, kind| Err(kind))?;
+        inherit_shape_traits(
+            &mut self.traits,
+            &ordered,
+            &parents,
+            &exclusions,
+            &mut defaults,
+            |id| self.shapes.get(id).map(ResolvedShape::keyword),
+        );
         for id in ordered {
             let _ = self
                 .inherit(id, &parents[id], &exclusions, &mut defaults)
@@ -503,8 +512,12 @@ impl Model {
         let member_traits: Vec<_> = member_traits
             .into_iter()
             .map(|(target, inherited)| {
-                let traits =
-                    resolve_member_traits(&target, inherited, self.traits.get(&target), defaults);
+                let traits = resolve_inherited_traits(
+                    &target,
+                    inherited,
+                    self.traits.get(&target),
+                    defaults,
+                );
                 (target, traits)
             })
             .collect();
@@ -515,7 +528,7 @@ impl Model {
     }
 }
 
-fn resolve_member_traits(
+fn resolve_inherited_traits(
     target: &str,
     mut inherited: InheritedTraits<'_>,
     local: Option<&Traits>,
@@ -534,7 +547,11 @@ fn resolve_member_traits(
             let _ = failed.insert(target.to_owned());
         }
     }
-    clone_missing_traits(inherited, local)
+    inherited
+        .into_iter()
+        .filter(|(id, _)| !local.is_some_and(|local| local.contains_key(*id)))
+        .filter_map(|(id, value)| Some((id.to_owned(), value?.clone())))
+        .collect()
 }
 
 fn merge_member_traits<'a>(
