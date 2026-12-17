@@ -138,8 +138,16 @@ pub(super) fn index<'a, E>(
     })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
-    let _ = index_members(&ordered, parents, declarations, false, |_, _, _| true);
+    let _ = index_members(&ordered, parents, declarations, false, |_, _, _| {
+        ParentStatus::Accepted
+    });
     Ok(ordered)
+}
+
+enum ParentStatus {
+    Accepted,
+    Rejected,
+    Unresolved,
 }
 
 fn index_members(
@@ -147,7 +155,7 @@ fn index_members(
     parents: &Parents<'_>,
     declarations: &mut Declarations<'_>,
     only_remove: bool,
-    accepted: impl Fn(&str, &str, &Declarations<'_>) -> bool,
+    status: impl Fn(&str, &str, &Declarations<'_>) -> ParentStatus,
 ) -> bool {
     let mut changed = false;
     for &id in ordered {
@@ -158,8 +166,13 @@ fn index_members(
                 continue;
             }
             if let Some(base) = declarations.get(parent.id) {
-                if !accepted(id, parent.id, declarations) {
-                    continue;
+                match status(id, parent.id, declarations) {
+                    ParentStatus::Unresolved => {
+                        has_unknown_ancestor = true;
+                        continue;
+                    }
+                    ParentStatus::Rejected => continue,
+                    ParentStatus::Accepted => {}
                 }
                 has_unknown_ancestor |= base.has_unknown_ancestor;
                 names.extend(base.inherited.iter().copied());
@@ -245,15 +258,17 @@ pub(super) fn reconcile_members(
         declarations,
         state.only_remove,
         |id, parent, declarations| {
-            matches!(exclusions.get(parent), Some(MixinMarker::Valid(_)))
-                && check_parent(
-                    id,
-                    declarations[id].shape.kind.keyword(),
-                    parent,
-                    declarations[parent].shape.kind.keyword(),
-                    traits.get(parent),
-                )
-                .is_ok()
+            let local = declarations[id].shape.kind.keyword();
+            let base = declarations[parent].shape.kind.keyword();
+            match exclusions.get(parent) {
+                Some(MixinMarker::Unresolved) if local == base => ParentStatus::Unresolved,
+                Some(MixinMarker::Valid(_))
+                    if check_parent(id, local, parent, base, traits.get(parent)).is_ok() =>
+                {
+                    ParentStatus::Accepted
+                }
+                _ => ParentStatus::Rejected,
+            }
         },
     )
 }
@@ -297,6 +312,31 @@ fn member_origin<'a>(
 }
 
 impl<'a> Expansion<'a> {
+    // A resource-only mixin can change an elision several accepted edges away.
+    // Trace the affected names back from children to parents in one pass.
+    pub(super) fn elision_providers(
+        &self,
+        varying: &HashSet<(&'a str, &'a str)>,
+    ) -> HashMap<&'a str, HashSet<&'a str>> {
+        let mut providers = HashMap::<_, HashSet<_>>::new();
+        for &(id, name) in varying {
+            let _ = providers.entry(id).or_default().insert(name);
+        }
+        for &(id, ref inheritance) in self.members.iter().rev() {
+            if let Some(mut names) = providers.remove(id) {
+                // A persistent disagreement never exports a target.
+                names.retain(|&name| {
+                    !inheritance.ambiguous.contains(name) || varying.contains(&(id, name))
+                });
+                for &parent in &inheritance.parents {
+                    providers.entry(parent).or_default().extend(&names);
+                }
+                drop(providers.insert(id, names));
+            }
+        }
+        providers
+    }
+
     pub(super) fn inheritance_consumers(&self) -> HashMap<&'a str, Vec<&'a str>> {
         let mut consumers = HashMap::<_, Vec<_>>::new();
         for (child, inheritance) in &self.members {
@@ -362,6 +402,12 @@ fn elision_spans(shape: &rusty_smithy_ast::Shape) -> HashMap<&str, &Range<usize>
         .collect()
 }
 
+#[derive(Default)]
+pub(super) struct Overrides {
+    pub(super) rejected: HashSet<String>,
+    pub(super) ambiguous: HashMap<String, HashSet<String>>,
+}
+
 pub(super) fn expand<'a>(
     model: &mut Model,
     ordered: &[&'a str],
@@ -369,8 +415,9 @@ pub(super) fn expand<'a>(
     exclusions: &Exclusions,
     declarations: &Declarations<'a>,
     relationships: &Relationships<'_>,
-    rejected: &mut HashSet<String>,
+    overrides: &mut Overrides,
 ) -> Expansion<'a> {
+    let rejected = &mut overrides.rejected;
     // Cyclic and failed parents leave consumers incomplete.
     let mut incomplete: HashSet<_> = parents.keys().copied().collect();
     let mut members = Vec::new();
@@ -397,7 +444,10 @@ pub(super) fn expand<'a>(
             edges,
             exclusions,
             is_directly_private,
-            |name| elisions.contains_key(name),
+            (
+                &elisions,
+                overrides.ambiguous.remove(id).unwrap_or_default(),
+            ),
             |position, kind| {
                 let parent = &edges[position];
                 let mut span = &declaration.shape.mixins[parent.position].span;
@@ -738,7 +788,7 @@ impl Model {
                 &parents[id],
                 &exclusions,
                 |_, _| false,
-                |_| false,
+                (&HashMap::new(), HashSet::new()),
                 |_, kind| Err(kind),
             )?;
             self.inherit_member_traits(id, &inheritance, &mut sources);
@@ -862,10 +912,14 @@ impl Model {
         parents: &[Parent<'a>],
         exclusions: &Exclusions,
         is_directly_private: impl Fn(&str, &str) -> bool,
-        is_elided: impl Fn(&str) -> bool,
+        (elisions, ambiguous): (&HashMap<&str, &Range<usize>>, HashSet<String>),
         mut report: impl FnMut(usize, Kind) -> Result<(), E>,
     ) -> Result<Inheritance<'a>, E> {
-        let mut inheritance = Inheritance::default();
+        let is_elided = |name: &str| elisions.contains_key(name);
+        let mut inheritance = Inheritance {
+            ambiguous,
+            ..Inheritance::default()
+        };
         let Some(local) = self.shapes.get(id) else {
             report(0, Kind::UnknownTarget(id.into()))?;
             return Ok(inheritance);
@@ -927,7 +981,7 @@ impl Model {
                 if inheritance.ambiguous.contains(&field.name) {
                     continue;
                 }
-                match Self::merge_member_target(id, &mut fields[*slot], field, &is_elided) {
+                match Self::merge_member_target(id, &mut fields[*slot], field, is_elided) {
                     Ok(true) => *origin = position,
                     Ok(false) => {}
                     Err(kind) => {
@@ -943,7 +997,7 @@ impl Model {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
                 if !inheritance.ambiguous.contains(&field.name)
                     && let Err(kind) =
-                        Self::merge_member_target(id, &mut fields[slot], field, &is_elided)
+                        Self::merge_member_target(id, &mut fields[slot], field, is_elided)
                 {
                     // A rejected override leaves the inherited target intact.
                     if matches!(kind, Kind::ConflictingElision { .. }) {

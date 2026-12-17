@@ -923,7 +923,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 );
             }
             // Settle targets before merging local annotations and independent applies.
-            let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
+            let mut overrides = std::mem::take(&mut resolver.overrides);
             let candidates = std::mem::take(&mut resolver.candidates);
             let mut resolution = resolver.finish();
             let model = &mut resolution.0;
@@ -935,7 +935,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &roots.exclusions,
                 declarations,
                 self.relationships,
-                &mut rejected,
+                &mut overrides,
             );
             if let Some(diagnostic) = unstable {
                 expansion.diagnostics.insert(0, diagnostic);
@@ -960,7 +960,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             return ResolvedTargets {
                 resolution,
                 expansion,
-                rejected,
+                rejected: overrides.rejected,
                 roots,
             };
         }
