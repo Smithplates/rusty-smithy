@@ -960,20 +960,26 @@ impl<'a> Frame<'a> {
                 before,
                 false,
             ),
-            // Reuse only the effects of a completed union. Even a duplicate
-            // emission can change the receiver's recursive discovery order.
+            // Unions only forward. A pending recursive receiver owns a queue
+            // whose discovery order must be preserved across continuations.
             Some(Completion::Union {
                 before,
                 step,
                 input,
                 event,
                 generation,
-            }) if last_output <= event && pending.iter().all(|frame| frame.received <= event) => (
-                pending[owner].completed_unions.entry(step).or_default(),
-                input,
-                before,
-                context.writes != generation,
-            ),
+            }) if last_output <= event
+                && pending.iter().all(|frame| {
+                    frame.received <= event || !matches!(frame.source, Source::Recursive(..))
+                }) =>
+            {
+                (
+                    pending[owner].completed_unions.entry(step).or_default(),
+                    input,
+                    before,
+                    context.writes != generation,
+                )
+            }
             _ => return,
         };
         effects.remember(
@@ -2079,7 +2085,6 @@ impl<'a> Context<'a> {
                         }
                     } else {
                         // Set collectors already retain identical terminal emissions.
-                        // Predicate and intermediate receivers still observe order.
                         if !matches!(goal, Goal::Set) {
                             last_output = event;
                         }

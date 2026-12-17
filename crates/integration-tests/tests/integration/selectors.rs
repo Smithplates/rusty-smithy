@@ -4676,11 +4676,12 @@ fn duplicate_union_write_fanout(depth: usize, leading: &str, rejected: bool) {
     assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
 }
 
-#[test_case("", ""; "terminal set retains the successful output")]
-#[test_case("$a(", ") [var|a] [var|s ?= false]"; "captured set retains output and even write parity")]
-fn duplicate_union_set_fanout(prefix: &str, suffix: &str) {
+#[test_case("", "", ""; "terminal set retains the successful output")]
+#[test_case("$a(", "", ") [var|a] [var|s ?= false]"; "captured set retains output and even write parity")]
+#[test_case("$a(:is(", ", *)", ") [var|a] [var|s]"; "forwarding union preserves odd write parity")]
+fn duplicate_union_set_fanout(prefix: &str, after_unions: &str, suffix: &str) {
     let unions = ":is(*, *) ".repeat(30);
-    let selector = format!("structure {prefix}{unions}$s(:not([var|s])){suffix}");
+    let selector = format!("structure {prefix}{unions}{after_unions} $s(:not([var|s])){suffix}");
     let start = std::time::Instant::now();
     check_marked_selector(&selector, "@mark structure S {}", None);
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
