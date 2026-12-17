@@ -1,10 +1,10 @@
 //! Resolve a parsed spelling before checking eligibility in its use site.
 
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::collections::{HashMap, hash_map::Entry};
 
 use rusty_smithy_ast::SpannedText;
 
-use crate::{Declarations, ImportBinding, RootKind, prelude};
+use crate::{Declarations, FileState, RootKind, prelude};
 
 pub(super) fn is_member_id(id: &str) -> bool {
     id.contains('$')
@@ -24,10 +24,7 @@ pub(super) fn root_case_collision(id: &str, ids: &mut HashMap<String, String>) -
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
     Metadata,
-    File {
-        namespace: &'a str,
-        imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
-    },
+    File(&'a FileState<'a>),
 }
 
 pub(super) struct ShapeId<'a> {
@@ -47,7 +44,7 @@ impl<'a> ShapeId<'a> {
         if let Some(shape) = prelude::lookup(self.root) {
             let is_visible = match scope {
                 Scope::Metadata => shape.is_public,
-                Scope::File { namespace, .. } => shape.root_kind_from(namespace).is_some(),
+                Scope::File(file) => shape.root_kind_from(file.namespace).is_some(),
             };
             return is_visible
                 && self
@@ -64,11 +61,11 @@ impl<'a> ShapeId<'a> {
 
 pub(super) fn resolve_relative_root<'a>(
     root: &str,
-    namespace: &str,
-    imports: &BTreeMap<&str, ImportBinding<'a>>,
+    file: &FileState<'a>,
     declarations: &Declarations<'_>,
 ) -> (String, Option<RootKind>, Option<&'a SpannedText>) {
-    if let Some(import) = imports.get(root) {
+    let namespace = file.namespace;
+    if let Some(import) = file.imports.get(root) {
         return (
             import.target.value.clone(),
             import.kind,
@@ -83,7 +80,10 @@ pub(super) fn resolve_relative_root<'a>(
             None,
         );
     }
-    if let Some(kind) = prelude::by_name(root).and_then(|shape| shape.root_kind_from(namespace)) {
+    // A reduced graph omits edges, not the local names shadowing the prelude.
+    if let Some(kind) = prelude::by_name(root).and_then(|shape| shape.root_kind_from(namespace))
+        && !file.omitted.contains(&local)
+    {
         return (format!("smithy.api#{root}"), Some(kind), None);
     }
     (local, None, None)
@@ -94,7 +94,7 @@ pub(super) fn resolve<'a>(
     scope: Scope<'a>,
     declarations: &Declarations<'_>,
 ) -> (String, bool, Option<&'a SpannedText>) {
-    let Scope::File { namespace, imports } = scope else {
+    let Scope::File(file) = scope else {
         let id = if value.contains('#') {
             value.to_owned()
         } else {
@@ -107,7 +107,7 @@ pub(super) fn resolve<'a>(
     if id.root.contains('#') {
         return (value.to_owned(), id.exists(declarations, scope), None);
     }
-    let (mut root, kind, import) = resolve_relative_root(id.root, namespace, imports, declarations);
+    let (mut root, kind, import) = resolve_relative_root(id.root, file, declarations);
     let exists = kind.is_some()
         && id.member.is_none_or(|member| {
             ShapeId {
