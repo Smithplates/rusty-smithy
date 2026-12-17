@@ -126,6 +126,9 @@ fn late_version_requires_colon(prefix: &str) {
 #[test_case("{key: #re next: 1}", "2.1"; "missing body before object key")]
 #[test_case("[#re false, 1]", "2.1"; "boolean body before array separator")]
 #[test_case("#re 01", "2.1"; "invalid number body")]
+#[test_case("#re #hex \"61\"", "2.1"; "tag as body")]
+#[test_case("{key: #re #hex \"61\"}", "2.1"; "tag as body inside container")]
+#[test_case("#re [!\n$version:\"2.0\"\n]", "2.1"; "malformed array containing a fake version")]
 fn incomplete_tag_reports_same_error_before_version(value: &str, version: &str) {
     let control = format!("$x: {value}\n");
     let declaration = format!("$version: \"{version}\"\n");
@@ -136,10 +139,15 @@ fn incomplete_tag_reports_same_error_before_version(value: &str, version: &str) 
     assert_eq!(late.span.len(), early.span.len());
 }
 
-#[test_case("$x: #re \"ok\"\n", "x"; "plain duplicate after tag")]
-#[test_case("$x: [String#re\"ok\"]\n", r#""\u0078""#; "decoded duplicate after adjacent tag")]
-fn duplicate_control_reports_same_error_before_version(prefix: &str, key: &str) {
-    let controls = format!("{prefix}${key}: true\n");
+#[test_case("$x: #re \"ok\"\n", "x", "true"; "plain duplicate after tag")]
+#[test_case("$x: [String#re\"ok\"]\n", r#""\u0078""#, "true"; "decoded duplicate after adjacent tag")]
+#[test_case("$x: #re \"x\"\n", "x", "01"; "duplicate with invalid number")]
+#[test_case("$x: #re \"x\"\n", "x", ""; "duplicate with missing value")]
+#[test_case("$x: #re \"x\"\n", "x", "true !"; "duplicate with trailing junk")]
+#[test_case("$x: #re \"x\"\n", "x", "[1 : 2]"; "duplicate with malformed balanced array")]
+#[test_case("$x: #re \"x\"\n", "x", "! \"\"\"\n$version:\"2.0\"\n\"\"\""; "duplicate with fake version in block before real version")]
+fn duplicate_control_reports_same_error_before_version(prefix: &str, key: &str, body: &str) {
+    let controls = format!("{prefix}${key}: {body}\n");
     let version = "$version:\"2.1\"\n";
     let early = parse_document(&format!("{version}{controls}")).unwrap_err();
     let late = parse_document(&format!("{controls}{version}")).unwrap_err();
@@ -152,11 +160,54 @@ fn duplicate_control_reports_same_error_before_version(prefix: &str, key: &str) 
     );
 }
 
+#[test]
+fn long_tag_chain_reports_the_second_hash_with_early_or_late_version() {
+    let version = "$version:\"2.1\"\n";
+    let control = format!("$x: {}\"ok\"\n", "#re ".repeat(16_384));
+    let early = parse_document(&format!("{version}{control}")).unwrap_err();
+    let late = parse_document(&format!("{control}{version}")).unwrap_err();
+    assert_eq!(late.message, "expected string after tag");
+    assert_eq!(late.span, 8..9);
+    assert_eq!(early.message, late.message);
+    assert_eq!(early.span, version.len() + 8..version.len() + 9);
+}
+
+#[test_case("#re #re \"line\n$version:\\\"2.1\\\"\nend\""; "multiline quoted string")]
+#[test_case("#re #re \"\"\"\n$version:\"2.1\"\n\"\"\""; "text block")]
+#[test_case("#re #re \"\"\"bad\"\n$version:\"2.1\"\n\"\"\""; "malformed block opener")]
+#[test_case("#re [!\n$version:\"2.1\"\n]"; "balanced array")]
+#[test_case("#re {!\n$version:\"2.1\"\n}"; "balanced object")]
+#[test_case("#re [!\n$version:\"2.1\""; "unclosed array")]
+#[test_case("#re #re \"line\n$version:\"2.1\""; "unclosed quoted string")]
+fn recovery_does_not_promote_version_text_in_a_body(body: &str) {
+    let source = format!("$x: {body}\n");
+    let omitted = parse_document(&source).unwrap_err();
+    assert_eq!(omitted.message, "expected node value");
+    assert_eq!(omitted.span, 4..5);
+    let legacy = parse_document(&format!("{source}$version:\"2.0\"\n")).unwrap_err();
+    assert_eq!(legacy, omitted);
+}
+
+#[test]
+fn duplicate_recovery_does_not_promote_version_text_in_a_block() {
+    let controls = "$x: #re \"ok\"\n$x: ! \"\"\"\n$version:\"2.1\"\n\"\"\"\n";
+    let omitted = parse_document(controls).unwrap_err();
+    assert_eq!(omitted.message, "tagged string literals require Smithy 2.1");
+    assert_eq!(omitted.span, 4..5);
+    let legacy = parse_document(&format!("{controls}$version:\"2.0\"\n")).unwrap_err();
+    assert_eq!(legacy, omitted);
+}
+
 #[test_case("$x: #re $other: true\n"; "control on the same line")]
+#[test_case("$x: #re #re \"ok\" $other: true\n"; "control after tag chain on the same line")]
 #[test_case("$x: #re 42\n$other true\n"; "control missing a colon")]
 #[test_case("$x: #re 42\nnamespace example\n"; "version after namespace")]
 #[test_case("$x: #re [1\n"; "unclosed tag body")]
 #[test_case("$x: #re \"ok\"\n$x: true\n$other true\n"; "malformed control after duplicate")]
+#[test_case("$x: #re \"ok\"\n$x: 01 $other: true\n"; "control after malformed duplicate on the same line")]
+#[test_case("$x: #re \"ok\"\n$x: 01\n$other: 01\n"; "invalid unrelated body after duplicate")]
+#[test_case("$x: #re \"ok\"\n$x: [01\n"; "unclosed duplicate body")]
+#[test_case("$x: #re \"ok\"\n$x: [01}\n"; "mismatched duplicate delimiters")]
 fn recovery_does_not_skip_to_an_unrelated_version(controls: &str) {
     let before_version = parse_document(controls).unwrap_err();
     let with_version = parse_document(&format!("{controls}$version:\"2.1\"\n")).unwrap_err();

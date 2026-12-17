@@ -703,7 +703,8 @@ impl<'a> Parser<'a> {
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
             let key = self.decode_current_key()?;
-            if !keys.insert(key.value.clone()) {
+            let duplicate = !keys.insert(key.value.clone());
+            if duplicate {
                 self.defer_control_error(self.error("duplicate control key"))?;
             }
             let _ = self.advance();
@@ -734,7 +735,7 @@ impl<'a> Parser<'a> {
                 if let Some(error) = self.control_error.take() {
                     return Err(error);
                 }
-                StatementKind::Version(version)
+                Some(StatementKind::Version(version))
             } else {
                 let context = if matches!(
                     key.value.as_str(),
@@ -744,11 +745,13 @@ impl<'a> Parser<'a> {
                 } else {
                     NodeContext::Ordinary
                 };
-                let value = self.parse_node(context)?;
-                StatementKind::Control { key, value }
+                self.parse_control_value(context, duplicate)?
+                    .map(|value| StatementKind::Control { key, value })
             };
-            let span = start..self.current.span.start;
-            statements.push(Statement { span, kind });
+            if let Some(kind) = kind {
+                let span = start..self.current.span.start;
+                statements.push(Statement { span, kind });
+            }
             self.finish_statement(statements)?;
         }
         let decision = self.control_version.get_or_insert(ControlVersion {
@@ -759,6 +762,59 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected a Smithy 2.1 version declaration"));
         }
         Ok(())
+    }
+
+    fn parse_control_value(
+        &mut self,
+        context: NodeContext,
+        duplicate: bool,
+    ) -> Result<Option<Node>, ParseError> {
+        let start = self.current.span.start;
+        // A prior deferred error doesn't let this control skip its own syntax errors.
+        let previous_error = self.control_error.take();
+        let value = self.parse_node(context).and_then(|value| {
+            self.require_statement_end()?;
+            Ok(value)
+        });
+        let value_error = self.control_error.take();
+        let can_recover = duplicate || value_error.is_some();
+        self.control_error = previous_error.or(value_error);
+        match value {
+            Err(_) if can_recover && self.recover_control_boundary(start) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    // Rescan only the malformed value. A line break in a string or container
+    // cannot start a control, and a same-line dollar cannot start a new statement.
+    fn recover_control_boundary(&mut self, mut offset: usize) -> bool {
+        let mut delimiters = Vec::new();
+        loop {
+            let token = next_token(self.source, offset, self.supports_2_1_syntax());
+            offset = token.span.end;
+            match token.kind {
+                Kind::Newline | Kind::Comment | Kind::Documentation if delimiters.is_empty() => {
+                    self.current = token;
+                    return true;
+                }
+                Kind::LeftBracket => delimiters.push(Kind::RightBracket),
+                Kind::LeftBrace => delimiters.push(Kind::RightBrace),
+                Kind::LeftParen => delimiters.push(Kind::RightParen),
+                Kind::RightBracket | Kind::RightBrace | Kind::RightParen => {
+                    if delimiters.pop() != Some(token.kind) {
+                        return false;
+                    }
+                }
+                Kind::Eof => return false,
+                Kind::Dollar if delimiters.is_empty() => return false,
+                Kind::Quoted if self.source[token.span.start..].starts_with("\"\"\"") => {
+                    // Treat even a malformed block opener as opaque during recovery.
+                    let (_, len) = crate::lexer::scan_text_block(&self.source[token.span.start..]);
+                    offset = token.span.start + len;
+                }
+                _ => {}
+            }
+        }
     }
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
