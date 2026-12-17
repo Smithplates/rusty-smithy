@@ -82,6 +82,8 @@ pub enum DiagnosticKind {
     UnknownTarget(String),
     /// Member targeting an operation or dedicated input/output.
     InvalidMemberTarget(String),
+    /// Repeated operation property in an IDL document.
+    DuplicateOperationProperty(&'static str),
     /// An operation property targets an ineligible shape.
     InvalidOperationTarget {
         /// Property keyword.
@@ -187,6 +189,9 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "operation or dedicated input/output {id} cannot be a member target"
             ),
+            Self::DuplicateOperationProperty(property) => {
+                write!(f, "duplicate operation property {property}")
+            }
             Self::InvalidOperationTarget { property, target } => {
                 write!(f, "invalid operation {property} target {target}")
             }

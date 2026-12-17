@@ -36,7 +36,7 @@ fn indexed(source: &str, digits: &str) -> Document {
         panic!("expected shape")
     };
     let kind = match &mut shape.kind {
-        ShapeKind::Operation(properties) => match &mut properties[0].kind {
+        ShapeKind::Operation { properties, .. } => match &mut properties[0].kind {
             Property::Input(OperationIo::Inline(shape))
             | Property::Output(OperationIo::Inline(shape)) => &mut shape.kind,
             _ => panic!("expected inline structure"),

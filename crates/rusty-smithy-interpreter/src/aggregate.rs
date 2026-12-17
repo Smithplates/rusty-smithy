@@ -47,7 +47,8 @@ impl Model {
         {
             if matches!(
                 shape.kind,
-                rusty_smithy_ast::ShapeKind::Simple(_) | rusty_smithy_ast::ShapeKind::Operation(_)
+                rusty_smithy_ast::ShapeKind::Simple(_)
+                    | rusty_smithy_ast::ShapeKind::Operation { .. }
             ) {
                 continue;
             }

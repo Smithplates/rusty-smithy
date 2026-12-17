@@ -310,6 +310,15 @@ struct MemberResolution {
     rejected: Vec<usize>,
 }
 
+fn is_indexed_declaration(
+    definition: Option<&(usize, &Shape)>,
+    file_index: usize,
+    shape: &Shape,
+) -> bool {
+    definition
+        .is_some_and(|&(index, accepted)| index == file_index && std::ptr::eq(accepted, shape))
+}
+
 struct ImportBinding<'a> {
     target: &'a SpannedText,
     kind: Option<RootKind>,
@@ -325,7 +334,7 @@ enum RootKind {
 fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Option<RootKind> {
     if let Some((_, shape)) = declarations.get(id) {
         return Some(match shape.kind {
-            ShapeKind::Operation(_) => RootKind::Operation,
+            ShapeKind::Operation { .. } => RootKind::Operation,
             _ => RootKind::Data,
         });
     }
@@ -459,23 +468,22 @@ fn assemble_model<'d, E>(
     let file_state = collect_file_state(files, &declarations, &mut effective);
     let mut resolved = BTreeMap::new();
     let mut ordered = Vec::new();
-    let mut insert = |id, file_index, source, shape: &'d Shape, definition, rejected_members| {
-        // Only the indexed definition participates in validation.
-        if let Some((declared_id, &(declared_file, declared_shape))) =
-            declarations.get_key_value(&id)
-            && declared_file == file_index
-            && std::ptr::eq(declared_shape, shape)
-            && let Entry::Vacant(entry) = resolved.entry(id)
-        {
-            ordered.push(IndexedShape {
-                id: declared_id,
-                source,
-                shape,
-                rejected_members,
-            });
-            let _ = entry.insert(definition);
-        }
-    };
+    let mut insert =
+        |id: String, file_index, source, shape: &'d Shape, definition, rejected_members| {
+            // Only the indexed definition participates in validation.
+            if let Some((declared_id, definition_entry)) = declarations.get_key_value(&id)
+                && is_indexed_declaration(Some(definition_entry), file_index, shape)
+                && let Entry::Vacant(entry) = resolved.entry(id)
+            {
+                ordered.push(IndexedShape {
+                    id: declared_id,
+                    source,
+                    shape,
+                    rejected_members,
+                });
+                let _ = entry.insert(definition);
+            }
+        };
     let mut io_uses = operation::IoUses::default();
     for (file_index, (&(source, document), state)) in files.iter().zip(file_state).enumerate() {
         let FileState {
@@ -487,6 +495,7 @@ fn assemble_model<'d, E>(
             emit(diagnostic)?;
         }
         let file = FileResolver {
+            file_index,
             source,
             namespace: namespace(document),
             imports: &imports,
@@ -496,32 +505,32 @@ fn assemble_model<'d, E>(
         };
         for shape in top_level_shapes(document) {
             let id = format!("{}#{}", file.namespace, shape.name.value);
-            if matches!(shape.kind, ShapeKind::Operation(_))
-                && !declarations.get(&id).is_some_and(|&(index, accepted)| {
-                    index == file_index && std::ptr::eq(accepted, shape)
-                })
+            if matches!(shape.kind, ShapeKind::Operation { .. })
+                && !is_indexed_declaration(declarations.get(&id), file_index, shape)
             {
                 continue;
             }
             file.check_import_collision(shape, &id, &mut syntax);
             let MemberResolution { fields, rejected } = file.resolve_members(shape, &mut syntax);
             let definition = match &shape.kind {
-                ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
-                    properties,
-                    &file,
-                    &mut io_uses,
-                    &mut |id, shape, members| {
-                        insert(
-                            id,
-                            file_index,
-                            source,
-                            shape,
-                            ResolvedShape::Structure(members.fields),
-                            members.rejected,
-                        );
-                    },
-                    &mut syntax,
-                )),
+                ShapeKind::Operation { properties, .. } => {
+                    ResolvedShape::Operation(operation::resolve(
+                        properties,
+                        &file,
+                        &mut io_uses,
+                        &mut |id, shape, members| {
+                            insert(
+                                id,
+                                file_index,
+                                source,
+                                shape,
+                                ResolvedShape::Structure(members.fields),
+                                members.rejected,
+                            );
+                        },
+                        &mut syntax,
+                    ))
+                }
                 ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
                 ShapeKind::Enum { kind, .. } => ResolvedShape::Enum(*kind, fields),
                 ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
@@ -572,6 +581,7 @@ fn has_trait_definition(traits: &BTreeMap<String, Traits>, id: &str) -> bool {
 }
 
 struct FileResolver<'a, 'd> {
+    file_index: usize,
     source: &'a str,
     namespace: &'a str,
     imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,

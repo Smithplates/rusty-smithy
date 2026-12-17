@@ -6,7 +6,7 @@ use rusty_smithy_ast::{
 
 use crate::{
     Diagnostic, DiagnosticKind, FileResolver, MemberResolution, Model, ResolvedShape, ShapeId,
-    SourceRange, UNIT, prelude,
+    SourceRange, UNIT, is_indexed_declaration, prelude,
 };
 
 const INPUT: &str = "smithy.api#input";
@@ -33,14 +33,31 @@ impl Default for ResolvedOperation {
     }
 }
 
+fn check_properties(
+    properties: &[OperationProperty],
+) -> impl Iterator<Item = (&'static str, &OperationProperty, Option<&OperationProperty>)> {
+    let mut seen = [None; 3];
+    properties.iter().map(move |property| {
+        let [input, output, errors] = &mut seen;
+        let (role, slot) = match property.kind {
+            Property::Input(_) => ("input", input),
+            Property::Output(_) => ("output", output),
+            Property::Errors(_) => ("errors", errors),
+        };
+        let first = *slot;
+        let _ = slot.get_or_insert(property);
+        (role, property, first)
+    })
+}
+
 pub(super) fn definitions(shape: &Shape) -> impl Iterator<Item = (&Shape, Option<&'static str>)> {
     let properties = match &shape.kind {
-        ShapeKind::Operation(properties) => properties.as_slice(),
+        ShapeKind::Operation { properties, .. } => properties.as_slice(),
         _ => &[],
     };
-    let inline = properties
-        .iter()
-        .filter_map(|property| match &property.kind {
+    let inline = check_properties(properties)
+        .filter(|(_, _, first)| first.is_none())
+        .filter_map(|(_, property, _)| match &property.kind {
             Property::Input(OperationIo::Inline(shape)) => Some((shape.as_ref(), Some(INPUT))),
             Property::Output(OperationIo::Inline(shape)) => Some((shape.as_ref(), Some(OUTPUT))),
             _ => None,
@@ -74,6 +91,7 @@ fn validate_target(
     let error = has_trait("smithy.api#error");
     if is_structure
         && !has_trait("smithy.api#trait")
+        && !has_trait("smithy.api#mixin")
         && match property {
             "input" => !error && !has_trait(OUTPUT),
             "output" => !error && !has_trait(INPUT),
@@ -140,62 +158,76 @@ pub(super) fn resolve<'d>(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedOperation {
     let mut operation = ResolvedOperation::default();
-    let mut resolve = |property,
-                       text: &rusty_smithy_ast::SpannedText,
-                       inline: Option<&'d Shape>| {
-        let (id, import) = if inline.is_some() {
-            (format!("{}#{}", file.namespace, text.value), None)
-        } else {
-            ShapeId::split(&text.value).resolve(file.scope(), file.declarations)
-        };
-        let definition = file.declarations.get(&id);
-        let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
-        let has_trait = |trait_id: &str| file.applications.has_trait(&id, trait_id);
-        let location = || SourceRange::new(file.source, &text.span);
-        if let Err(kind) = validate_target(property, &id, file.namespace, structure, has_trait) {
+    for (role, property, first) in check_properties(properties) {
+        if let Some(first) = first {
             diagnostics.push(Diagnostic {
-                kind,
-                primary: location(),
-                related: import
-                    .map(|binding| SourceRange::new(file.source, &binding.target.span))
-                    .or_else(|| {
-                        definition.map(|&(index, shape)| {
-                            SourceRange::new(file.files[index].0, &shape.name.span)
-                        })
-                    }),
+                kind: DiagnosticKind::DuplicateOperationProperty(role),
+                primary: SourceRange::new(file.source, &property.span),
+                related: Some(SourceRange::new(file.source, &first.span)),
             });
-        } else if is_io(has_trait) {
-            if let Some(first) = used.get(&id) {
-                diagnostics.push(Diagnostic {
-                    kind: DiagnosticKind::ReusedOperationIo(id.clone()),
-                    primary: location(),
-                    related: Some(first.clone()),
-                });
+            continue;
+        }
+        let mut resolve = |text: &rusty_smithy_ast::SpannedText, inline: Option<&'d Shape>| {
+            let (id, import) = if inline.is_some() {
+                (format!("{}#{}", file.namespace, text.value), None)
             } else {
-                drop(used.insert(id.clone(), location()));
+                ShapeId::split(&text.value).resolve(file.scope(), file.declarations)
+            };
+            let definition = file.declarations.get(&id);
+            if inline
+                .is_some_and(|shape| !is_indexed_declaration(definition, file.file_index, shape))
+            {
+                return None;
             }
-        }
-        if let Some(shape) = inline {
-            file.check_import_collision(shape, &id, diagnostics);
-            inline_shape(id.clone(), shape, file.resolve_members(shape, diagnostics));
-        }
-        id
-    };
-    for property in properties {
-        let (role, target, slot) = match &property.kind {
-            Property::Input(target) => ("input", target, &mut operation.input),
-            Property::Output(target) => ("output", target, &mut operation.output),
-            Property::Errors(errors) => {
-                for error in errors {
-                    let _ = operation.errors.insert(resolve("errors", error, None));
+            let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
+            let has_trait = |trait_id: &str| file.applications.has_trait(&id, trait_id);
+            let location = || SourceRange::new(file.source, &text.span);
+            if let Err(kind) = validate_target(role, &id, file.namespace, structure, has_trait) {
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: location(),
+                    related: import
+                        .map(|binding| SourceRange::new(file.source, &binding.target.span))
+                        .or_else(|| {
+                            definition.map(|&(index, shape)| {
+                                SourceRange::new(file.files[index].0, &shape.name.span)
+                            })
+                        }),
+                });
+            } else if is_io(has_trait) {
+                if let Some(first) = used.get(&id) {
+                    diagnostics.push(Diagnostic {
+                        kind: DiagnosticKind::ReusedOperationIo(id.clone()),
+                        primary: location(),
+                        related: Some(first.clone()),
+                    });
+                } else {
+                    drop(used.insert(id.clone(), location()));
                 }
+            }
+            if let Some(shape) = inline {
+                file.check_import_collision(shape, &id, diagnostics);
+                inline_shape(id.clone(), shape, file.resolve_members(shape, diagnostics));
+            }
+            Some(id)
+        };
+        let (target, slot) = match &property.kind {
+            Property::Input(target) => (target, &mut operation.input),
+            Property::Output(target) => (target, &mut operation.output),
+            Property::Errors(errors) => {
+                operation
+                    .errors
+                    .extend(errors.iter().filter_map(|error| resolve(error, None)));
                 continue;
             }
         };
-        *slot = match target {
-            OperationIo::Named(text) => resolve(role, text, None),
-            OperationIo::Inline(shape) => resolve(role, &shape.name, Some(shape)),
+        let id = match target {
+            OperationIo::Named(text) => resolve(text, None),
+            OperationIo::Inline(shape) => resolve(&shape.name, Some(shape)),
         };
+        if let Some(id) = id {
+            *slot = id;
+        }
     }
     operation
 }
