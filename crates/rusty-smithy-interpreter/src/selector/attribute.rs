@@ -13,7 +13,7 @@ use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
 use Segment::Key;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Segment<'a> {
     Key(&'a str),
     First,
@@ -27,7 +27,7 @@ pub(super) enum Attribute<'a> {
     Scoped(Vec<Segment<'a>>, Vec<(Operand<'a>, Comparison<'a>)>),
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Hash)]
 pub(super) enum Operand<'a> {
     Literal(&'a str),
     Path(Vec<Segment<'a>>),
@@ -844,10 +844,19 @@ impl Comparison<'_> {
         }
         let matches_right =
             |parts: &[Part<'_>]| {
-                let right = parts
-                    .iter()
-                    .filter_map(|part| part.text(self.insensitive))
-                    .collect::<Vec<_>>();
+                let normalized = parts.iter().filter_map(|part| part.text(self.insensitive));
+                let right = if self.operator == "*=" && parts.len() > 2 {
+                    normalized
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                } else {
+                    let mut right = normalized.collect::<Vec<_>>();
+                    if self.operator == "*=" {
+                        right.dedup();
+                    }
+                    right
+                };
                 if unknown.iter().any(|part| {
                     right
                         .iter()

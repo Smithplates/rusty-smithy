@@ -1625,6 +1625,8 @@ fn projected_existence_operands(assertion: &str, accepted: bool) {
 #[test_case("@{b|(values)} != @{b|(values)}", true; "existential inequality")]
 #[test_case("@{a|(length)} = 1, @{b|(length)}", true; "computed rhs alternative")]
 #[test_case("@{a|(values)|(first)} *= 'other', @{b|(values)}, 'X' i", true; "substring combines literal and projected alternatives")]
+#[test_case("@{a|(values)|(first)} *= @{empty|(values)}, @{empty| (values)}, @{b|(values)}", true; "duplicate empty rhs paths keep a distinct match")]
+#[test_case("@{a|(values)|(first)} *= @{B|(values)}, @{b|(values)} i", true; "case folding does not merge distinct property paths")]
 fn scoped_operands(assertion: &str, accepted: bool) {
     check_document_selector(
         r#"{a:["x","x"],b:["y","x"],c:["X"],d:["x","y"],empty:[]}"#,
@@ -1713,6 +1715,8 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
 #[test_case("*=", r#"["zABZ","zzz"]"#, r#"["abq","abc"]"#, false; "substring search does not match a lexicographic predecessor")]
 #[test_case("*=", r#"[null,""]"#, r#"["unmatched",""]"#, true; "empty needle can match empty text")]
 #[test_case("*=", "[null]", r#"["unmatched",""]"#, false; "empty needle cannot match null")]
+#[test_case("*=", r#"[""]"#, r#"["OTHER","","other",""]"#, true; "folded duplicates preserve empty needle")]
+#[test_case("*=", "[null]", r#"["",""]"#, false; "duplicate empty needles cannot match null")]
 #[test_case("*=", r#"["ab","cd"]"#, r#"["bc","other"]"#, false; "substring cannot cross projected values")]
 #[test_case("*=", r#"["A\u212aÄ"]"#, r#"["other","kä"]"#, true; "singleton substring keeps unicode folding")]
 #[test_case(">=", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", true; "ordering uses an exact extreme")]
@@ -1749,6 +1753,36 @@ fn disjoint_substrings_with_singleton_source(size: usize) {
     check_document_selector(
         &format!(r#"{{a:"{left}",b:[{right}]}}"#),
         "[@trait|example#info|x: @{a} *= @{b|(values)} i]",
+        false,
+    );
+}
+
+#[test_case(4_096, "haystack", false; "duplicate needles 4k")]
+#[test_case(8_192, "haystack", false; "duplicate needles 8k")]
+#[test_case(16_384, "haystack", false; "duplicate needles 16k")]
+#[test_case(4_096, "has a NEEDLE", true; "duplicate needles still match")]
+fn duplicate_substring_needles(size: usize, left: &str, accepted: bool) {
+    let right = r#""NEEDLE","needle","#.repeat(size / 2);
+    check_document_selector(
+        &format!(r#"{{a:"{left}",b:[{right}]}}"#),
+        "[@trait|example#info|x: @{a} *= @{b|(values)} i]",
+        accepted,
+    );
+}
+
+#[test_case(32; "repeated projection 32 times")]
+#[test_case(64; "repeated projection 64 times")]
+#[test_case(128; "repeated projection 128 times")]
+#[test_case(512; "repeated projection 512 times")]
+fn duplicate_substring_projection_operands(repetitions: usize) {
+    let mut right = String::new();
+    for index in 0..512 {
+        write!(right, "\"NEEDLE{index}\",").unwrap();
+    }
+    let alternatives = "@{b|(values)}, @{b| (values)}, ".repeat(repetitions / 2);
+    check_document_selector(
+        &format!(r#"{{a:"haystack",b:[{right}]}}"#),
+        &format!("[@trait|example#info|x: @{{a}} *= {alternatives}'not a match' i]"),
         false,
     );
 }
