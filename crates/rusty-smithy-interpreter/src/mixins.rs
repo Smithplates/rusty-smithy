@@ -345,9 +345,8 @@ impl<'a> InheritedTraits<'a> {
                     let _ = entry.insert(value);
                 }
                 Entry::Occupied(entry) => {
-                    // A matching inherited annotation can supply a synthetic marker's span.
+                    // Keep the synthetic value and use the inherited marker's source span.
                     if let Some(origin) = origin.filter(|origin| !origin.is_synthetic)
-                        && entry.get() == &value
                         && local
                             .and_then(|traits| traits.get(entry.key()))
                             .is_some_and(|origin| origin.is_synthetic)

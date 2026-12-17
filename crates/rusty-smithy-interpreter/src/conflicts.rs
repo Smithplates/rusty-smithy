@@ -13,6 +13,7 @@ impl Model {
         mut report: impl FnMut(&str, Vec<(String, String)>) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut member_names = HashMap::<_, HashSet<_>>::new();
+        let mut conflict_counts = HashMap::<_, HashMap<_, usize>>::new();
         for (target, traits) in &self.traits {
             let mut pairs = Vec::new();
             for id in traits.keys() {
@@ -27,12 +28,32 @@ impl Model {
                 if !self.is_applicable_trait(id) {
                     continue;
                 }
-                for other in conflicts {
-                    if let Value::String(name) = other
-                        && traits.contains_key(name)
-                        && self.is_applicable_trait(name)
-                    {
-                        pairs.push((id.clone(), name.clone()));
+                let declared = conflicts.iter().filter_map(|value| match value {
+                    Value::String(name) => Some(name.as_str()),
+                    _ => None,
+                });
+                let mut add_pairs = |name: &str, count| {
+                    if self.is_applicable_trait(name) {
+                        pairs.extend((0..count).map(|_| (id.clone(), name.to_owned())));
+                    }
+                };
+                if conflicts.len() <= traits.len() {
+                    for name in declared.filter(|&name| traits.contains_key(name)) {
+                        add_pairs(name, 1);
+                    }
+                } else {
+                    // Reuse the index across targets and retain duplicate declarations.
+                    let counts = conflict_counts.entry(id.as_str()).or_insert_with(|| {
+                        let mut counts = HashMap::new();
+                        for name in declared {
+                            *counts.entry(name).or_default() += 1;
+                        }
+                        counts
+                    });
+                    for name in traits.keys() {
+                        if let Some(&count) = counts.get(name.as_str()) {
+                            add_pairs(name, count);
+                        }
                     }
                 }
             }

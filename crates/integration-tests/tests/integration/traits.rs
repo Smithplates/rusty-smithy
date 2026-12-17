@@ -322,6 +322,49 @@ fn inherited_inline_io_preserves_marker_conflicts(
     }
 }
 
+#[test]
+fn inherited_inline_marker_with_unknown_field_preserves_conflict_origins() {
+    let source = format!(
+        "{HEADER}@mixin @input(extra: true) structure Marker {{}}\n\
+         operation Op {{ input := @output with [Marker] {{}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [relationship, warning, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    let target = "example.traits#OpInput".to_owned();
+    assert_eq!(
+        relationship.kind,
+        DiagnosticKind::InvalidOperationTarget {
+            property: "input",
+            target: target.clone(),
+        }
+    );
+    assert_eq!(
+        warning.kind,
+        DiagnosticKind::UnknownTraitField(
+            "example.traits#Marker".into(),
+            "smithy.api#input".into(),
+            "$.extra".into(),
+        )
+    );
+    assert_eq!(warning.severity(), Severity::Warning);
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target,
+            pairs: vec![
+                ("smithy.api#input".into(), "smithy.api#output".into()),
+                ("smithy.api#output".into(), "smithy.api#input".into()),
+            ],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@output");
+    let related = conflict.related.as_ref().unwrap();
+    assert_eq!(&source[related.span.clone()], "@input(extra: true)");
+}
+
 #[test_case("union", "other: String", false; "rejected inherited member")]
 #[test_case("structure", "", true; "resolved inherited member")]
 #[test_case("union", "x: String", true; "local member despite rejected edge")]
@@ -574,6 +617,39 @@ fn conflicts_require_trait_definitions(declaring: &str, matched: &str, expected:
         panic!("{report:?}")
     };
     assert_eq!(&diagnostic.kind, expected);
+}
+
+#[test_case(""; "probe applications")]
+#[test_case("@documentation(\"test\") @sensitive"; "probe declarations")]
+fn conflict_pairs_preserve_duplicates_self_and_eligibility(extra_traits: &str) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [b, a, b, bad, \"example.traits#Absent\"]) structure a {{}}\n\
+         @trait structure b {{}}\n\
+         structure bad {{}}\n\
+         @a @b @bad {extra_traits} string Item"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [invalid, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        invalid.kind,
+        DiagnosticKind::NotATrait("example.traits#bad".into())
+    );
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Item".into(),
+            pairs: vec![
+                ("example.traits#a".into(), "example.traits#a".into()),
+                ("example.traits#a".into(), "example.traits#b".into()),
+                ("example.traits#a".into(), "example.traits#b".into()),
+            ],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@a");
+    assert!(conflict.related.is_none());
 }
 
 #[test_case("absent", Some("absent"); "unknown relative syntactic ID")]
