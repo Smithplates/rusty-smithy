@@ -818,6 +818,33 @@ structure Item {{{members}}}"
     assert_resource_fields(&source, errors);
 }
 
+#[test_case("input", true, ""; "collection input element")]
+#[test_case("output", true, ""; "collection output element")]
+#[test_case("input", true, "title: String"; "collection element and create input")]
+#[test_case("output", true, "title: String"; "collection element and create output")]
+#[test_case("input", false, "title: String"; "create input sibling")]
+#[test_case("output", false, "title: String"; "create output sibling")]
+#[test_case("input", false, ""; "create input cannot infer element properties")]
+#[test_case("output", false, ""; "create output cannot infer element properties")]
+fn create_with_marked_list(side: &str, collection: bool, sibling: &str) {
+    let binding = if collection {
+        "collectionOperations: [O]"
+    } else {
+        ""
+    };
+    let body = format!(
+        "resource R {{identifiers: {{id: String}} properties: {{title: String}} create: O {binding}}}
+operation O {{ {side} := {{ @nestedProperties items: Items {sibling} }} }}
+list Items {{member: Item}}
+structure Item {{title: String}}"
+    );
+    if collection || !sibling.is_empty() {
+        round_trips_entities(&body);
+    } else {
+        assert_resource_fields(&format!("{HEADER}{body}"), &["title"]);
+    }
+}
+
 #[test_case("read: O operations: [O]", "output: Data", "", &["missing","title"]; "repeated output checks")]
 #[test_case("read: O operations: [O]", "input: Data output: Data", "", &["missing","title"]; "shared input and output checks")]
 #[test_case("read: O operations: [O]", "output: Data", "resource Other {properties: {title: String} operations: [O]}", &["missing","title","missing","title"]; "separate resource owners")]
