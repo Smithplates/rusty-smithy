@@ -504,29 +504,47 @@ fn checks_shared_range_with_wide_exponent(bound: &str, prefix: &str, accepted: b
     }
 }
 
-#[test]
-fn rejects_constraint_violations_on_import_and_export() {
-    let mut assembled =
-        model("$version: \"2.0\"\nnamespace a\n@range(min: 2) @default(2) integer N");
-    let json = to_json_ast(&assembled).unwrap();
-    let invalid = json.replace("\"smithy.api#default\":2", "\"smithy.api#default\":1");
-    assert!(
-        from_json_ast(&invalid)
-            .unwrap_err()
-            .contains("smithy.api#range")
+#[test_case("1", &Kind::DefaultConstraint("a#S$n".into(), "smithy.api#range min 2.00, found 1".into()); "nonzero range error wins over mismatch")]
+#[test_case("-0.00", &Kind::DefaultMismatch("a#S$n".into()); "zero range warning does not hide mismatch")]
+fn rejects_range_or_mismatch_at_public_boundaries(actual: &str, expected: &Kind) {
+    let source = concat!(
+        "$version: \"2.0\"\nnamespace a\n",
+        "@range(min: \"2.00\") @default(2) bigDecimal N\n",
+        "structure S { n: N = null\n}"
     );
+    let invalid_source = source.replace("n: N = null", &format!("n: N = {actual}"));
+    let doc = parse_document(&invalid_source).unwrap();
+    let report = assemble_with_diagnostics(&[("range", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one error")
+    };
+    assert_eq!(&error.kind, expected);
+    assert_eq!(error.severity(), rusty_smithy_interpreter::Severity::Error);
+    assert_eq!(invalid_source[error.primary.span.clone()], *actual);
+    assert_eq!(
+        error
+            .related
+            .as_ref()
+            .map(|range| &invalid_source[range.span.clone()]),
+        matches!(expected, Kind::DefaultMismatch(_)).then_some("@default(2)")
+    );
+
+    let mut assembled = model(source);
+    let json = to_json_ast(&assembled).unwrap();
+    let invalid = json.replace(
+        "\"smithy.api#default\":null",
+        &format!("\"smithy.api#default\":{actual}"),
+    );
+    let message = expected.to_string();
+    assert_eq!(from_json_ast(&invalid).unwrap_err(), message);
     *assembled
         .traits
-        .get_mut("a#N")
+        .get_mut("a#S$n")
         .unwrap()
         .get_mut("smithy.api#default")
-        .unwrap() = MetadataValue::Number("1".into());
-    assert!(
-        to_json_ast(&assembled)
-            .unwrap_err()
-            .contains("smithy.api#range")
-    );
-    assert!(to_idl(&assembled).unwrap_err().contains("smithy.api#range"));
+        .unwrap() = MetadataValue::Number(actual.into());
+    assert_eq!(to_json_ast(&assembled).unwrap_err(), message);
+    assert_eq!(to_idl(&assembled).unwrap_err(), message);
 }
 
 #[test_case("bad"; "unknown wire value")]
@@ -568,17 +586,29 @@ fn checks_deprecated_enum_defaults_at_public_boundaries(replacement: &str) {
     assert!(to_idl(&assembled).unwrap_err().contains("smithy.api#enum"));
 }
 
-#[test_case("@range(min: 1) integer N\nstructure S { n: N = 0\n}"; "target range")]
-#[test_case("structure S { @range(max: -1) n: BigDecimal = -0.00\n}"; "member negative decimal zero")]
-fn zero_range_warning_retains_model(body: &str) {
+#[test_case("@range(min: \"1.00E+000\") bigDecimal N\nstructure S { n: N = 0\n other: N = 1\n}", "a#S$n", "min 1.00E+000", "0", "0"; "shared target range keeps bound spelling")]
+#[test_case("structure S { @range(max: -1) n: BigDecimal = -0.00\n}", "a#S$n", "max -1", "-0.00", "-0.00"; "member negative decimal zero")]
+#[test_case("@range(min: 1) @default(0) integer N", "a#N", "min 1", "0", "@default(0)"; "root zero")]
+fn zero_range_warning_retains_model(body: &str, id: &str, limit: &str, actual: &str, span: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("range", &doc)]);
-    assert_eq!(report.diagnostics.len(), 1);
+    let [warning] = report.diagnostics.as_slice() else {
+        panic!("expected one warning")
+    };
     assert_eq!(
-        report.diagnostics[0].severity(),
+        warning.kind,
+        Kind::ZeroDefaultOutOfRange(
+            id.into(),
+            format!("smithy.api#range {limit}, found {actual}")
+        )
+    );
+    assert_eq!(
+        warning.severity(),
         rusty_smithy_interpreter::Severity::Warning
     );
+    assert_eq!(source[warning.primary.span.clone()], *span);
+    assert!(warning.related.is_none());
     let assembled = report.model.unwrap();
     assert_eq!(
         from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
