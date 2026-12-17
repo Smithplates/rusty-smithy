@@ -1359,6 +1359,27 @@ impl Model {
         Ok(())
     }
 
+    fn parent_definition<'m>(
+        &'m self,
+        parent: &str,
+        local: Option<&'m ResolvedShape>,
+    ) -> Option<&'m ResolvedShape> {
+        let Some(local) = local else {
+            return self.shapes.get(parent);
+        };
+        // Replay sees only the first effective parent. Use its error order
+        // without masking file-local differences needed for diagnostics.
+        if let ResolvedShape::Operation(_) = local
+            && let Some(first) = self.shapes.get(parent)
+        {
+            let empty = Rejections::default();
+            if first.is_equivalent(local, (&empty, &empty)) {
+                return Some(first);
+            }
+        }
+        Some(local)
+    }
+
     fn parent_shape<'m>(
         &self,
         id: &str,
@@ -1429,7 +1450,7 @@ impl Model {
         let mut private_elisions = HashSet::new();
         for (position, edge) in parents.iter().enumerate().filter(|(_, edge)| !edge.cyclic) {
             let parent = edge.id;
-            let base = local_parent(parent).or_else(|| self.shapes.get(parent));
+            let base = self.parent_definition(parent, local_parent(parent));
             let base =
                 match self.parent_shape(id, local, (parent, base), exclusions, &mut inheritance) {
                     Ok(Some(base)) => base,
