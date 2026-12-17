@@ -46,13 +46,19 @@ enums do not receive it. For a map key `enum Key { X }`, Java accepts
 preserves these guarantees when probing a missing key as an enum, without
 assuming a member name or wire value.
 Scoped lookups through `enum`, `smithy.api#enum`, and `smithy.synthetic#enum`
-share that single entry. An optional `@error` adds its own key, value, and
-count only in the client and server cases. Nested local predicates and
-scoped right operands see the same choice within a capture-free group.
+share that single entry and its projection identity. An optional `@error`
+adds its own key, value, and count only in the client and server cases.
+When absent, no case variant of its reserved key can appear in a projection.
+Nested local predicates and scoped right operands see the same choice
+within a capture-free group.
 For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 `trait|enum|(values)` and its `name` and `value` fields. Both fields have
 positive length, and the entry has at least two keys. Neither entry has
-documentation. Java rejects an empty wire value with `EnumShape`.
+documentation. During recovery, documentation may be text, deprecation
+may be `true`, and tags may be a nonempty array. Other fields are absent.
+Java rejects an empty wire value with `EnumShape`, and matches both the
+synthetic list and its entry objects against `''` in plain and scoped
+comparisons.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`

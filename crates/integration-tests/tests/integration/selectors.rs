@@ -201,6 +201,14 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error][trait|documentation]))", MISSING_DATA, true; "local error choice does not establish unrelated presence")]
 #[test_case("structure:test(> member > :not([trait|error=client] < member [trait|error=server]))", MISSING_DATA, false; "local error choice stops at known member")]
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|(keys)=smithy.api#error]))", MISSING_DATA, false; "local error choice present key is projected")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error]))", MISSING_DATA, false; "absent error key cannot be projected")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)|(first)=smithy.api#error]))", MISSING_DATA, false; "absent error key cannot be first")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error,example#other]))", MISSING_DATA, true; "absent error key permits other keys")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|(keys)=smithy.api#error i]))", MISSING_DATA, false; "absent error key excludes other casing")]
+#[test_case("structure:test(> member > :not([@trait: @{error} ?= false && @{(keys)} = smithy.api#error]))", MISSING_DATA, false; "scoped absent error key cannot match on the left")]
+#[test_case("structure:test(> member > :not([@: @{trait|error} ?= false && smithy.api#error = @{trait|(keys)|(first)}]))", MISSING_DATA, false; "scoped absent error key cannot match first on the right")]
+#[test_case("structure:test(> member > :not([@trait: @{error} ?= false && smithy.api#error = @{(keys)} i]))", MISSING_DATA, false; "scoped absent error key excludes folded alternatives on the right")]
+#[test_case("structure:test(> member > :not([@trait: @{error} ?= false && @{(keys)} = Smithy.api#Error]))", MISSING_DATA, false; "scoped absent error key also excludes an alternate spelling")]
 #[test_case("structure:test(> member > :not([trait|error=client][trait|error=server] < member))", MISSING_DATA, false; "local error choice contradiction blocks traversal")]
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
@@ -1140,11 +1148,35 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
 #[test_case("enum [trait|enum|(values)|name=X]", true; "enum entry name is unknown")]
 #[test_case("enum :not([trait|enum|(values)|value=wire])", true; "enum entry cannot exclude a wire value")]
 #[test_case("enum [trait|enum|(values)|documentation ?= true]", true; "enum entry documentation is optional")]
+#[test_case("enum [trait|enum|(values)|name|(length)|(first) >= 1]", false; "first enum name length stays positive")]
+#[test_case("enum [trait|smithy.api#enum|(values)|name|(first) ?= true]", false; "first qualified enum name exists")]
+#[test_case("enum [trait|smithy.synthetic#enum|(values)|value|(first) != '']", false; "first synthetic enum wire is nonempty")]
+#[test_case("enum [trait|enum|(values)|name|x ?= false]", false; "enum name has no nested fields")]
+#[test_case("enum [trait|enum|(values)|deprecated ?= false]", true; "enum entry deprecation cannot be ruled out")]
+#[test_case("enum :not([trait|enum|(values)|(first)|deprecated=false])", false; "first enum entry cannot have false deprecation")]
+#[test_case("enum [trait|enum|(values)|(first)|documentation|x ?= false]", false; "first enum entry documentation is scalar")]
+#[test_case("enum :not([trait|enum|(values)|tags|(values)])", true; "enum entry tags may contain text")]
 #[test_case("enum :not([trait|enum|(values)|tags])", true; "enum entry cannot exclude tags")]
 #[test_case("string :not(enum) [trait|enum|(values)|name]", true; "plain string has no required enum entry")]
 #[test_case("enum [trait|enum|(values)|value=X]", true; "enum probe invents no wire value")]
 #[test_case("enum :not([trait|enum|(values)|name=X])", true; "enum probe cannot exclude a member name")]
-#[test_case("enum [trait|enum='']", true; "enum probe invents no empty text")]
+#[test_case("enum [trait|enum = ''][trait|enum|(values) = '']", false; "enum probe uses empty container text")]
+#[test_case("enum [@trait: @{enum} = '' && @{enum|(values)} = '']", false; "scoped enum containers use empty text")]
+#[test_case("enum [@trait: @{enum} != '']", true; "scoped enum list cannot differ from empty text")]
+#[test_case("enum :not([@trait: @{enum|(values)} != ''])", false; "scoped enum entry cannot differ from empty text")]
+#[test_case("enum [@trait: @{enum|(values)|name} {=} @{smithy.synthetic#enum|(values)|name}]", false; "scoped enum aliases have the same projected name set")]
+#[test_case("enum :not([@: @{trait|smithy.synthetic#enum|(values)|name} {<<} @{trait|smithy.api#enum|(values)|name}])", false; "root scoped enum aliases cannot be proper subsets")]
+#[test_case("enum :not([@trait: false = @{enum|(values)|deprecated}])", false; "optional deprecated on the right cannot equal false")]
+#[test_case("enum :not([@trait: true != @{enum|(values)|deprecated}])", false; "optional deprecated on the right cannot differ from true")]
+#[test_case("enum :not([@trait: true = @{enum|(values)|deprecated}])", true; "optional deprecated on the right might equal true")]
+#[test_case("enum [@trait: true = @{enum|(values)|deprecated}]", true; "optional deprecated on the right need not be present")]
+#[test_case("enum :not([@trait: @{enum|(values)|deprecated|(length)} ?= true])", false; "optional deprecated has no string length")]
+#[test_case("enum :not([@trait: @{enum|(values)|unknown} ?= true])", false; "unknown enum entry field is absent")]
+#[test_case("enum :not([@trait: @{enum|(values)|tags|(length)} = 0])", false; "optional enum tags cannot be empty")]
+#[test_case("enum :not([@trait: @{enum|(values)|(values)|(values)} ?= true])", true; "generic enum entry values may project tag items")]
+#[test_case("enum [@trait: @{enum|(values)|(values)|(values)} ?= true]", true; "generic enum entry values need not project tag items")]
+#[test_case("enum [@trait: @{enum|(values)|documentation|(first)} = '']", true; "first optional enum documentation need not exist")]
+#[test_case("enum [@trait: @{enum|(values)|name|(first)|(length)} >= 1]", false; "first required enum name retains its length bound")]
 #[test_case("enum [trait|error]", true; "enum probe supplies no error marker")]
 #[test_case("enum :is([trait|error ?= false], [trait|(keys)=smithy.api#error][trait|(keys)=smithy.synthetic#enum])", false; "enum probe projects both guaranteed keys when error is present")]
 #[test_case("enum :is([trait|error ?= false], [trait|(length) >= 2])", false; "enum probe counts independent error and enum entries")]
@@ -2516,6 +2548,8 @@ fn large_duplicate_projection_inequality(last: &str, accepted: bool) {
 #[test_case(2000, "$="; "disjoint suffix 2000")]
 #[test_case(2000, "*="; "disjoint substring 2000")]
 #[test_case(2000, "<"; "disjoint ordering 2000")]
+#[test_case(2000, "="; "repeated nonmatching equality operands")]
+#[test_case(2000, "{=}"; "repeated nonmatching set equality operands")]
 fn large_disjoint_projection_comparison(size: usize, operator: &str) {
     let mut left = String::new();
     let mut right = String::new();
@@ -2528,9 +2562,14 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
             write!(right, "\"right{index}\",").unwrap();
         }
     }
+    let rhs = if matches!(operator, "=" | "{=}") {
+        format!("{}@{{b|(values)}}", "@{b|(values)},".repeat(size - 1))
+    } else {
+        "@{b|(values)}".to_owned()
+    };
     check_document_selector(
         &format!("{{a:[{left}],b:[{right}]}}"),
-        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
+        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} {rhs} i]"),
         false,
     );
 }
@@ -2616,9 +2655,10 @@ fn duplicate_substring_projection_operands(repetitions: usize) {
 
 #[test_case("'documentation'", "'smithy.api#documentation'", true; "object fields with trait-like names remain distinct")]
 #[test_case("'documentation'", "'smithy.api#nullField'", false; "trait-like null field still cannot witness inequality")]
+#[test_case("'enum'", "'smithy.synthetic#enum'", true; "synthetic alias spellings remain distinct object fields")]
 fn scoped_trait_aliases_leave_object_keys_literal(left: &str, right: &str, accepted: bool) {
     check_document_selector(
-        r#"{documentation:"plain","smithy.api#documentation":"qualified","smithy.api#nullField":null}"#,
+        r#"{documentation:"plain","smithy.api#documentation":"qualified","smithy.api#nullField":null,enum:"plain","smithy.synthetic#enum":"qualified"}"#,
         &format!("[@trait|example#info|x: @{{{left}}} != @{{{right}}}]"),
         accepted,
     );

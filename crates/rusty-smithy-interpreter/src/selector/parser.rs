@@ -13,7 +13,7 @@ fn is_filtered_closure(steps: &[Step<'_>]) -> bool {
     matches!(traversals.next(), Some(Step::Recursive(..))) && traversals.next().is_none()
 }
 
-fn dedup_substring_operands(values: &mut Vec<Operand<'_>>) {
+fn dedup_operands(values: &mut Vec<Operand<'_>>) {
     if values.len() <= 2 {
         values.dedup();
         return;
@@ -610,9 +610,7 @@ impl<'a> Parser<'a> {
         while self.take(",") {
             values.push(self.operand(scope)?);
         }
-        if operator == "*=" {
-            dedup_substring_operands(&mut values);
-        }
+        dedup_operands(&mut values);
         let insensitive = self.take("i");
         self.skip_space();
         Some(Comparison {
