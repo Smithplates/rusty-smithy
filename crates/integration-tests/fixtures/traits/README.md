@@ -128,9 +128,11 @@ Rust accepts the member value `1` when declared by the enum; Java rejects it.
 must satisfy wire membership and effective `length`, `pattern`, and `idRef`
 value checks. Java accepts declared enum wire values that violate those checks.
 
-Java accepts `0000-01-01T00:00:00Z` and epoch `253402300800` as trait timestamps.
-Rust enforces the [timestamp range](https://smithy.io/2.0/spec/simple-types.html#timestamp),
-years 0001–9999, and compares epoch bounds exactly. Rust accepts lowercase `z`
+Java accepts `0000-01-01T00:00:00Z`, `9999-12-31T23:59:59.9991Z`, and epoch
+`253402300800` as trait timestamps. Rust enforces the inclusive
+[timestamp range](https://smithy.io/2.0/spec/simple-types.html#timestamp)
+from `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z` in both
+representations, without rounding. Rust accepts lowercase `z`
 per [RFC 3339 §5.6](https://www.rfc-editor.org/rfc/rfc3339#section-5.6) and
 treats it as `Z` for equality. Java rejects it. Trait timestamps still reject
 numeric UTC offsets.

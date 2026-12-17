@@ -502,9 +502,9 @@ impl<'model, E> Visitor<'model, '_, E> {
             }
             ("timestamp", Value::String(text)) => parse_timestamp(text).is_some(),
             ("timestamp", Value::Number(text)) => {
-                // From 0001-01-01 inclusive to 10000-01-01 exclusive.
+                // Inclusive Smithy timestamp bounds, from year 0001 to the last millisecond of 9999.
                 !metadata::compare_numbers(text, "-62135596800").is_lt()
-                    && metadata::compare_numbers(text, "253402300800").is_lt()
+                    && !metadata::compare_numbers(text, "253402300799.999").is_gt()
             }
             ("bigInteger" | "bigDecimal", Value::String(text)) => {
                 is_valid_number(text)
@@ -698,7 +698,17 @@ fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> 
     if !text.ends_with(['Z', 'z']) {
         return None;
     }
-    parse_rfc3339_timestamp(text).filter(|date| (1..=9999).contains(&date.year()))
+    parse_rfc3339_timestamp(text).filter(|date| {
+        (1..=9999).contains(&date.year())
+            && (date.timestamp() != 253_402_300_799 || timestamp_fraction(text) <= "999")
+    })
+}
+
+fn timestamp_fraction(text: &str) -> &str {
+    // Keep all significant fractional digits; the parsed date only carries nanoseconds.
+    text.trim_end_matches(['Z', 'z'])
+        .split_once('.')
+        .map_or("", |(_, digits)| digits.trim_end_matches('0'))
 }
 
 fn constraint_error<'a>(

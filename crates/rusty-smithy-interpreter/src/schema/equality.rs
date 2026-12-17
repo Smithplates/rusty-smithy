@@ -3,7 +3,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use super::{Model, Schema, ValidationCache, Value, is_valid_number, parse_timestamp};
+use super::{
+    Model, Schema, ValidationCache, Value, is_valid_number, parse_timestamp, timestamp_fraction,
+};
 use crate::metadata::compare_values;
 
 struct ItemKey<'a>(Cow<'a, Value>);
@@ -126,11 +128,7 @@ fn normalize_number(kind: &str, value: &mut Value) {
 fn timestamp_key(text: &str) -> Option<Value> {
     let date = parse_timestamp(text)?;
     let seconds = date.timestamp();
-    // Keep all accepted fractional digits; the parsed date only carries nanoseconds.
-    let fraction = text
-        .trim_end_matches(['Z', 'z'])
-        .split_once('.')
-        .map_or("", |(_, digits)| digits.trim_end_matches('0'));
+    let fraction = timestamp_fraction(text);
     if date.timestamp_subsec_nanos() >= 1_000_000_000 {
         // Epoch values cannot represent the intervening leap second.
         return Some(Value::String(format!("{seconds}:60.{fraction}")));
