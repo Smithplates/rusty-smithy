@@ -430,6 +430,14 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|name = '\u{212a}' i]))", MISSING_ERROR, true; "typed equality validates the folded identifier")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) = 'a#\u{212a}' i]))", MISSING_ERROR, true; "typed equality validates the folded absolute ID")]
 #[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) = 'a.b']))", MISSING_ERROR, true; "typed equality object keys remain arbitrary text")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name > 0]))", MISSING_ERROR, false; "numeric ordering excludes first trait name")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|name >= 0]))", MISSING_ERROR, false; "numeric ordering excludes additional trait names")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) < 1]))", MISSING_ERROR, false; "numeric ordering excludes first absolute trait ID")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|namespace <= 1]))", MISSING_ERROR, false; "numeric ordering excludes additional namespaces")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) > 0]))", MISSING_ERROR, true; "numeric ordering allows arbitrary object keys")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys)|(first) > 'x']))", MISSING_ERROR, false; "numeric ordering rejects text against first arbitrary key")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) <= 'x', 'y']))", MISSING_ERROR, false; "numeric ordering rejects all text alternatives")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys)|(first) > 'x', 0]))", MISSING_ERROR, true; "numeric ordering retains a numeric alternative")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|name = '', extra]))", MISSING_ERROR, true; "projected text allows a nonempty alternative")]
 #[test_case("operation:test(-[error]-> :not([trait|(values) = '']))", MISSING_ERROR, true; "projected text allows empty additional trait values")]
 #[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) = '']))", MISSING_ERROR, true; "projected text allows empty object keys")]
@@ -629,6 +637,10 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member[id != ''])", "@mark structure S with [Missing] {}", false; "inherited member ID is never empty")]
 #[test_case("structure:test(> member:not([id = 'EXAMPLE#S$x' i]))", "@mark structure S with [Missing] {}", false; "folded inherited member ID remains possible")]
 #[test_case("structure:test(> member[id != 'other#S$x'])", "@mark structure S with [Missing] {}", false; "inherited member ID cannot change owners")]
+#[test_case("structure:test(> member:not([@: @{id} *= 'example#S$']))", "@mark structure S with [Missing] {}", true; "inherited member always contains its owner and separator")]
+#[test_case("structure:test(> member:not([@: @{id} *= 'EXAMPLE#s$' i]))", "@mark structure S with [Missing] {}", true; "folded owner substring is guaranteed")]
+#[test_case("structure:test(> member:not([@: @{id} $= '$']))", "@mark structure S with [Missing] {}", false; "inherited member cannot end at the separator")]
+#[test_case("structure:test(> member:not([@: @{id} *= '##']))", "@mark structure S with [Missing] {}", false; "inherited member cannot contain a second shape separator")]
 #[test_case("structure:test(> member[@: @{id} ^= 'example#S$'])", "@mark structure S with [Missing] {}", false; "inherited member ID starts with its owner and separator")]
 #[test_case("structure:test(> member[@: @{id} ^= 'EXAMPLE#s$' i])", "@mark structure S with [Missing] {}", false; "inherited owner prefix can be folded")]
 #[test_case("structure:test(> member[@: @{id|(length)} > 9])", "@mark structure S with [Missing] {}", false; "inherited member ID length includes owner and suffix")]
@@ -1006,6 +1018,8 @@ fn optional_trait_target_kinds(rule: &str, rejected: bool) {
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|(first)|name} ^= @{trait|(length)}])", false; "unknown identifier cannot start with an unknown decimal")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|(first)|name} $= @{trait|(length)}])", true; "unknown identifier can end with an unknown decimal")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} ^= 6])", false; "absolute key cannot start with a digit")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} *= '#']", false; "required first key contains its shape separator")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} *= '##']", true; "required first key cannot contain two shape separators")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} *= '$'])", false; "absolute root key cannot contain a member separator")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} $= '#'])", false; "absolute key cannot end without a name")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} *= '##'])", false; "absolute key cannot contain two shape separators")]
@@ -2463,6 +2477,47 @@ fn large_duplicate_projection_inequality(last: &str, accepted: bool) {
     check_document_selector(
         &format!(r#"{{a:[{left}],b:[{right}"{last}"]}}"#),
         "[@trait|example#info|x: @{a|(values)} != @{b|(values)} i]",
+        accepted,
+    );
+}
+
+#[test_case(500, "^="; "disjoint prefix 500")]
+#[test_case(1000, "^="; "disjoint prefix 1000")]
+#[test_case(2000, "^="; "disjoint prefix 2000")]
+#[test_case(2000, "$="; "disjoint suffix 2000")]
+#[test_case(2000, "*="; "disjoint substring 2000")]
+#[test_case(2000, "<"; "disjoint ordering 2000")]
+fn large_disjoint_projection_comparison(size: usize, operator: &str) {
+    let mut left = String::new();
+    let mut right = String::new();
+    for index in 0..size {
+        if operator == "<" {
+            write!(left, "{},", size + index).unwrap();
+            write!(right, "{index},").unwrap();
+        } else {
+            write!(left, "\"LEFT{index}\",").unwrap();
+            write!(right, "\"right{index}\",").unwrap();
+        }
+    }
+    check_document_selector(
+        &format!("{{a:[{left}],b:[{right}]}}"),
+        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
+        false,
+    );
+}
+
+#[test_case("^=", r#"["ABZ","zzz"]"#, r#"["a","abq"]"#, true; "prefix search finds a matching left value")]
+#[test_case("$=", r#"["zBÄ🙂","zzz"]"#, r#"["ä🙂","qBÄ🙂"]"#, true; "suffix search folds Unicode before reversing")]
+#[test_case("*=", r#"["zABZ","zzz"]"#, r#"["a","abq"]"#, true; "substring search keeps the shorter covering needle")]
+#[test_case("*=", r#"["zABZ","zzz"]"#, r#"["abq","abc"]"#, false; "substring search does not match a lexicographic predecessor")]
+#[test_case("*=", r#"[null,""]"#, r#"["unmatched",""]"#, true; "empty needle can match empty text")]
+#[test_case("*=", "[null]", r#"["unmatched",""]"#, false; "empty needle cannot match null")]
+#[test_case(">=", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", true; "ordering uses an exact extreme")]
+#[test_case(">", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", false; "strict ordering rejects equal extrema")]
+fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accepted: bool) {
+    check_document_selector(
+        &format!("{{a:{left},b:{right}}}"),
+        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
         accepted,
     );
 }
