@@ -12,6 +12,7 @@ use rusty_smithy_ast::{
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::operation::ERROR;
 use crate::{MetadataValue as Value, Traits, metadata};
+use IdDomain::{Member, Root};
 use Segment::Key;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,11 +49,17 @@ enum Projection {
 }
 
 #[derive(Clone, Copy)]
+enum IdDomain<'a> {
+    Root { exclude_error: bool },
+    Member(&'a str),
+}
+
+#[derive(Clone, Copy)]
 enum Part<'a> {
     Shape(&'a Vertex<'a>, Option<&'a str>),
     Service(&'a Vertex<'a>),
     Id(&'a str),
-    PartialId(Option<&'a str>),
+    PartialId(IdDomain<'a>),
     Text(&'a str),
     UnknownText,
     NonemptyText,
@@ -66,6 +73,8 @@ enum Part<'a> {
     },
     EnumList,
     EnumEntry,
+    EnumFieldValue,
+    Tags,
     UnknownNode,
     Node(&'a Value),
     Length(usize),
@@ -100,7 +109,9 @@ fn project_partial_traits<'a>(
     match segment {
         Segment::Keys => {
             out.extend(entries.map(|(id, _)| Part::Id(id)));
-            *optional = Some(Part::PartialId(None));
+            *optional = Some(Part::PartialId(Root {
+                exclude_error: error.is_none(),
+            }));
         }
         Segment::Values => {
             out.extend(entries.map(|(_, value)| value));
@@ -125,10 +136,21 @@ fn project_partial_traits<'a>(
 
 impl<'a> Part<'a> {
     fn may_lack_text(&self) -> bool {
-        matches!(
-            self,
-            Self::Node(Value::Null) | Self::UnknownNode | Self::EnumList | Self::EnumEntry
-        )
+        matches!(self, Self::Node(Value::Null) | Self::UnknownNode)
+    }
+
+    fn has_synthetic_enum(self) -> bool {
+        match self {
+            Self::Shape(vertex, _) => vertex
+                .traits
+                .as_deref()
+                .map_or(vertex.kind == "enum", |map| {
+                    map.contains_key(SYNTHETIC_ENUM)
+                }),
+            Self::Traits(map) => map.contains_key(SYNTHETIC_ENUM),
+            Self::PartialTraits { synthetic_enum, .. } => synthetic_enum,
+            _ => false,
+        }
     }
 
     fn projection(self, segment: Segment<'_>) -> Projection {
@@ -140,10 +162,11 @@ impl<'a> Part<'a> {
                 | Self::Node(Value::Object(_)),
                 Segment::Keys | Segment::Values,
             )
-            | (Self::EnumList | Self::Node(Value::Array(_)), Segment::Values) => {
+            | (Self::EnumList | Self::Tags | Self::Node(Value::Array(_)), Segment::Values) => {
                 Projection::Present
             }
-            (Self::UnknownNode, Segment::Keys | Segment::Values) => Projection::Possible,
+            (Self::UnknownNode, Segment::Keys | Segment::Values)
+            | (Self::EnumFieldValue, Segment::Values) => Projection::Possible,
             _ => Projection::Absent,
         }
     }
@@ -174,16 +197,24 @@ impl<'a> Part<'a> {
             Segment::Length => out.push(Self::UnknownLength(2)),
             Segment::Keys => {
                 out.extend([Self::Text("name"), Self::Text("value")]);
-                *optional = Some(Self::UnknownText);
+                let _ = optional.get_or_insert(Self::UnknownIdentifier);
             }
             Segment::Values => {
                 out.extend([Self::UnknownIdentifier, Self::NonemptyText]);
-                *optional = Some(Self::UnknownNode);
+                let _ = optional.get_or_insert(Self::EnumFieldValue);
             }
             Key("name") => out.push(Self::UnknownIdentifier),
             Key("value") => out.push(Self::NonemptyText),
-            Key(_) => *optional = Some(Self::UnknownNode),
-            Segment::First => {}
+            Key("documentation") => {
+                let _ = optional.get_or_insert(Self::UnknownText);
+            }
+            Key("deprecated") => {
+                let _ = optional.get_or_insert(Self::Node(&Value::Boolean(true)));
+            }
+            Key("tags") => {
+                let _ = optional.get_or_insert(Self::Tags);
+            }
+            Key(_) | Segment::First => {}
         }
     }
 
@@ -197,8 +228,10 @@ impl<'a> Part<'a> {
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(match &vertex.id {
                     VertexId::Known(id) => Self::Id(id),
-                    VertexId::InheritedMember(owner) => Self::PartialId(Some(owner)),
-                    VertexId::Anonymous => Self::PartialId(None),
+                    VertexId::InheritedMember(owner) => Self::PartialId(Member(owner)),
+                    VertexId::Anonymous => Self::PartialId(Root {
+                        exclude_error: false,
+                    }),
                 });
             }
             (Self::Shape(vertex, error), Key("trait")) => {
@@ -212,24 +245,24 @@ impl<'a> Part<'a> {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
-            (Self::PartialId(Some(owner)), Segment::Length) => {
+            (Self::PartialId(Member(owner)), Segment::Length) => {
                 out.push(Self::UnknownLength(owner.encode_utf16().count() + 2));
             }
-            (Self::PartialId(None), Segment::Length) => out.push(Self::UnknownLength(3)),
+            (Self::PartialId(Root { .. }), Segment::Length) => out.push(Self::UnknownLength(3)),
             (Self::UnknownLength(minimum), Segment::Length) => {
                 out.push(Self::UnknownLength(minimum.to_string().len()));
             }
             (
                 Self::EnumList
+                | Self::Tags
                 | Self::NonemptyText
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace,
                 Segment::Length,
             ) => out.push(Self::UnknownLength(1)),
             (Self::EnumList, Segment::Values) => out.push(Self::EnumEntry),
-            (Self::EnumEntry, segment) => {
-                Self::project_enum_entry(segment, out, optional);
-            }
+            (Self::Tags, Segment::Values) => out.push(Self::UnknownText),
+            (Self::EnumEntry, segment) => Self::project_enum_entry(segment, out, optional),
             (Self::UnknownText, Segment::Length) => out.push(Self::UnknownLength(0)),
             (
                 Self::PartialTraits {
@@ -240,20 +273,25 @@ impl<'a> Part<'a> {
             ) => {
                 project_partial_traits(error, synthetic_enum, segment, out, optional);
             }
-            (Self::PartialId(Some(_)), Key("member")) | (Self::PartialId(None), Key("name")) => {
+            (Self::PartialId(Member(_)), Key("member"))
+            | (Self::PartialId(Root { .. }), Key("name")) => {
                 out.push(Self::UnknownIdentifier);
             }
-            (Self::PartialId(None), Key("namespace")) => {
+            (Self::PartialId(Root { .. }), Key("namespace")) => {
                 out.push(Self::UnknownNamespace);
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
             }
-            (Self::PartialId(Some(id)), Key(property @ ("namespace" | "name")))
+            (Self::PartialId(Member(id)), Key(property @ ("namespace" | "name")))
             | (Self::Id(id), Key(property)) => out.extend(Self::id_component(id, property)),
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::UnknownNode, Segment::Keys) => *optional = Some(Self::UnknownText),
-            (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength(0)),
+            (Self::EnumFieldValue, Segment::Values) | (Self::UnknownNode, Segment::Keys) => {
+                *optional = Some(Self::UnknownText);
+            }
+            (Self::UnknownNode | Self::EnumFieldValue, Segment::Length) => {
+                *optional = Some(Self::UnknownLength(0));
+            }
             (Self::UnknownNode, Segment::Values | Key(_)) => {
                 *optional = Some(Self::UnknownNode);
             }
@@ -302,6 +340,7 @@ impl<'a> Part<'a> {
             }
             Self::PartialId(_)
             | Self::UnknownText
+            | Self::EnumFieldValue
             | Self::NonemptyText
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
@@ -345,7 +384,11 @@ impl<'a> Part<'a> {
     fn may_have_unknown_number(&self) -> bool {
         matches!(
             self,
-            Self::UnknownText | Self::NonemptyText | Self::UnknownNode | Self::UnknownLength(_)
+            Self::UnknownText
+                | Self::NonemptyText
+                | Self::EnumFieldValue
+                | Self::UnknownNode
+                | Self::UnknownLength(_)
         )
     }
 
@@ -375,10 +418,9 @@ impl<'a> Part<'a> {
                 }
             }
             Self::Node(Value::Null)
-            | Self::EnumList
-            | Self::EnumEntry
             | Self::PartialId(_)
             | Self::UnknownText
+            | Self::EnumFieldValue
             | Self::NonemptyText
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
@@ -387,6 +429,9 @@ impl<'a> Part<'a> {
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             Self::Traits(_)
             | Self::PartialTraits { .. }
+            | Self::EnumList
+            | Self::EnumEntry
+            | Self::Tags
             | Self::Node(Value::Array(_) | Value::Object(_)) => "",
         };
         Some(if insensitive {
@@ -402,8 +447,11 @@ impl<'a> Part<'a> {
         }
         let possible = match self {
             // The comparison has already folded the expected text if needed.
-            Self::PartialId(None) => is_valid_absolute_root_id(expected),
-            Self::PartialId(Some(owner)) => {
+            Self::PartialId(Root { exclude_error }) => {
+                (!exclude_error || !expected.eq_ignore_ascii_case(ERROR))
+                    && is_valid_absolute_root_id(expected)
+            }
+            Self::PartialId(Member(owner)) => {
                 expected.split_once('$').is_some_and(|(root, member)| {
                     id_owners_match(owner, root, insensitive) && is_valid_identifier(member)
                 })
@@ -427,10 +475,12 @@ impl<'a> Part<'a> {
             return self.text_equals(&text, insensitive);
         }
         let compatible = match (self, other) {
-            (Self::PartialId(Some(a)), Self::PartialId(Some(b))) => {
+            (Self::PartialId(Member(a)), Self::PartialId(Member(b))) => {
                 id_owners_match(a, b, insensitive)
             }
-            (Self::PartialId(a), Self::PartialId(b)) => a.is_some() == b.is_some(),
+            (Self::PartialId(a), Self::PartialId(b)) => {
+                matches!((a, b), (Root { .. }, Root { .. }))
+            }
             (Self::PartialId(_), Self::UnknownIdentifier | Self::UnknownNamespace)
             | (Self::UnknownIdentifier | Self::UnknownNamespace, Self::PartialId(_)) => false,
             (a, b) if a.minimum_length().is_some() => b.may_have_unknown_number(),
@@ -446,7 +496,7 @@ impl<'a> Part<'a> {
         }
         match (self, operator) {
             (Self::PartialId(_), "*=") if expected == "#" => true,
-            (Self::PartialId(Some(owner)), "^=" | "*=") => {
+            (Self::PartialId(Member(owner)), "^=" | "*=") => {
                 let prefix = inherited_id_prefix(owner, insensitive);
                 matches_fragment(&prefix, expected, operator)
             }
@@ -686,6 +736,28 @@ impl Attribute<'_> {
 }
 
 impl Operand<'_> {
+    fn refers_to(&self, other: &Self, scope: Part<'_>) -> bool {
+        if self == other {
+            return true;
+        }
+        let (Self::Path(left), Self::Path(right)) = (self, other) else {
+            return false;
+        };
+        let ((Part::Shape(..), [Key("trait"), left @ ..], [Key("trait"), right @ ..])
+        | (Part::Traits(_) | Part::PartialTraits { .. }, left, right)) =
+            (scope, left.as_slice(), right.as_slice())
+        else {
+            return false;
+        };
+        match (left, right) {
+            ([Key("enum"), left @ ..], [Key(SYNTHETIC_ENUM), right @ ..])
+            | ([Key(SYNTHETIC_ENUM), left @ ..], [Key("enum"), right @ ..]) => {
+                left == right && scope.has_synthetic_enum()
+            }
+            _ => false,
+        }
+    }
+
     fn resolve<'a>(&'a self, scope: Part<'a>) -> Option<Resolved<'a>> {
         match self {
             Self::Literal(value) => Resolved::resolve(Part::Text(value), &[]),
@@ -708,11 +780,12 @@ impl Comparison<'_> {
         let a = lhs.index(self.insensitive);
         super::local_result(
             self.values.iter().map(|value| {
+                let same = source.is_some_and(|source| source.refers_to(value, scope));
                 // Nulls can break subset matching, but both directions still agree.
-                if self.operator == "{<<}" && source == Some(value) {
+                if self.operator == "{<<}" && same {
                     return Some(false);
                 }
-                if source == Some(value)
+                if same
                     && lhs.projection == Projection::Present
                     && lhs
                         .parts
@@ -777,40 +850,28 @@ impl Comparison<'_> {
         if lhs.has_parts() == Some(false) {
             return Some(false);
         }
-        if source.is_some_and(|source| self.values.contains(source)) && self.matches_self(lhs) {
+        let refers_to_source = |value| source.is_some_and(|source| source.refers_to(value, scope));
+        if self.values.iter().any(refers_to_source) && self.matches_self(lhs) {
             return Some(true);
         }
         if self.matches(lhs, scope) {
             return Some(true);
         }
         let lhs_uncertain = lhs.is_uncertain();
-        let is_same_scalar =
-            |value: &Operand<'_>| lhs.projection == Projection::Absent && source == Some(value);
-        if matches!(
-            self.operator,
-            "=" | "<" | "<=" | ">" | ">=" | "^=" | "$=" | "*="
-        ) {
-            let possible = self.values.iter().any(|value| {
-                if matches!(self.operator, "<" | ">") && is_same_scalar(value) {
-                    return false;
-                }
-                let Some(rhs) = value.resolve(scope) else {
-                    return true;
-                };
-                lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false, self.insensitive)
-                    || rhs.may_match_unknown(lhs, self.operator, true, self.insensitive)
-            });
-            return (!possible).then_some(false);
-        }
-        let uncertain = self.values.iter().any(|value| {
-            if self.operator == "!=" && is_same_scalar(value) {
+        let possible = self.values.iter().any(|value| {
+            if matches!(self.operator, "<" | ">" | "!=")
+                && lhs.projection == Projection::Absent
+                && refers_to_source(value)
+            {
                 return false;
             }
-            value.resolve(scope).is_none_or(|rhs| {
-                rhs.has_parts() != Some(false) && (lhs_uncertain || rhs.is_uncertain())
-            })
+            let Some(rhs) = value.resolve(scope) else {
+                return true;
+            };
+            lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false, self.insensitive)
+                || rhs.may_match_unknown(lhs, self.operator, true, self.insensitive)
         });
-        (!uncertain).then_some(false)
+        (!possible).then_some(false)
     }
 
     fn matches_self(&self, lhs: &Resolved<'_>) -> bool {
@@ -1238,10 +1299,10 @@ fn may_match_unknown_fragment(
             Part::UnknownIdentifier | Part::UnknownNamespace => {
                 has_identifier_fragment(&text, operator)
             }
-            Part::PartialId(Some(owner)) => {
+            Part::PartialId(Member(owner)) => {
                 has_member_id_fragment(&text, operator, owner, insensitive)
             }
-            Part::PartialId(None) => has_root_id_fragment(&text, operator),
+            Part::PartialId(Root { .. }) => has_root_id_fragment(&text, operator),
             _ => true,
         };
     }
@@ -1254,13 +1315,13 @@ fn may_match_unknown_fragment(
             Part::UnknownIdentifier | Part::UnknownNamespace | Part::PartialId(_),
         )
         | (Part::UnknownIdentifier | Part::UnknownNamespace, Part::PartialId(_))
-        | (Part::PartialId(None), Part::PartialId(Some(_))) => false,
+        | (Part::PartialId(Root { .. }), Part::PartialId(Member(_))) => false,
         (
             Part::UnknownIdentifier | Part::UnknownNamespace | Part::PartialId(_),
             Part::UnknownLength(_),
         ) => operator != "^=",
-        (Part::PartialId(Some(_)), Part::PartialId(None)) => operator != "$=",
-        (Part::PartialId(Some(owner)), Part::PartialId(Some(other))) => {
+        (Part::PartialId(Member(_)), Part::PartialId(Root { .. })) => operator != "$=",
+        (Part::PartialId(Member(owner)), Part::PartialId(Member(other))) => {
             if operator == "^=" {
                 id_owners_match(owner, other, insensitive)
             } else {
@@ -1273,8 +1334,10 @@ fn may_match_unknown_fragment(
 }
 
 fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
-    if operator == "=" {
-        return a.text_equality(*b, insensitive) != Some(false);
+    if matches!(operator, "=" | "!=") {
+        return !matches!(a, Part::Node(Value::Null))
+            && !matches!(b, Part::Node(Value::Null))
+            && a.text_equality(*b, insensitive) != Some(operator == "!=");
     }
     if matches!(operator, "^=" | "$=" | "*=") {
         let Some(expected) = b.text(insensitive) else {
@@ -1289,8 +1352,8 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
             Part::UnknownIdentifier | Part::UnknownNamespace => {
                 is_possible_id_fragment(&expected, operator, matches!(a, Part::UnknownNamespace))
             }
-            Part::PartialId(None) => is_possible_root_id_fragment(&expected, operator),
-            Part::PartialId(Some(owner)) => {
+            Part::PartialId(Root { .. }) => is_possible_root_id_fragment(&expected, operator),
+            Part::PartialId(Member(owner)) => {
                 is_possible_member_id_fragment(&expected, operator, owner, insensitive)
             }
             _ => a.has_unknown_text() || compare(a, b, operator, insensitive),
@@ -1344,12 +1407,12 @@ fn matches_fragment(left: &str, right: &str, operator: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Part, Resolved, Segment, may_compare};
+    use super::{Member, Part, Resolved, Root, Segment, may_compare};
 
     #[test]
     fn inherited_member_suffix_requires_an_identifier_after_the_separator() {
         assert!(!may_compare(
-            &Part::PartialId(Some("example#S")),
+            &Part::PartialId(Member("example#S")),
             &Part::Text("$"),
             "$=",
             false,
@@ -1359,7 +1422,7 @@ mod tests {
     #[test]
     fn inherited_member_substring_cannot_add_a_shape_separator() {
         assert!(!may_compare(
-            &Part::PartialId(Some("example#S")),
+            &Part::PartialId(Member("example#S")),
             &Part::Text("##"),
             "*=",
             false,
@@ -1369,7 +1432,7 @@ mod tests {
     #[test]
     fn inherited_member_substring_can_cross_the_folded_separator() {
         assert!(may_compare(
-            &Part::PartialId(Some("example#S")),
+            &Part::PartialId(Member("example#S")),
             &Part::Text("#s$_"),
             "*=",
             true,
@@ -1380,7 +1443,9 @@ mod tests {
     fn long_root_id_fragment_cannot_contain_a_second_shape_separator() {
         let fragment = format!("{}b##c", "a.".repeat(16_384));
         assert!(!may_compare(
-            &Part::PartialId(None),
+            &Part::PartialId(Root {
+                exclude_error: false
+            }),
             &Part::Text(&fragment),
             "*=",
             false,
@@ -1402,7 +1467,7 @@ mod tests {
     fn folded_text_can_contain_an_unknown_inherited_member_id() {
         assert!(may_compare(
             &Part::Text("[EXAMPLE#s$\u{212a}]"),
-            &Part::PartialId(Some("example#S")),
+            &Part::PartialId(Member("example#S")),
             "*=",
             true,
         ));
@@ -1410,7 +1475,7 @@ mod tests {
 
     fn inherited_prefix_is_possible(prefix: &str, insensitive: bool) -> bool {
         may_compare(
-            &Part::PartialId(Some("example#S")),
+            &Part::PartialId(Member("example#S")),
             &Part::Text(prefix),
             "^=",
             insensitive,
@@ -1475,5 +1540,21 @@ mod tests {
     #[test]
     fn optional_trait_key_may_match_after_case_folding_to_ascii() {
         assert_eq!(subset_of_unknown_trait_keys("EXAMPLE#\u{212a}", true), None);
+    }
+
+    #[test]
+    fn absent_error_key_cannot_complete_a_case_sensitive_subset() {
+        assert_eq!(
+            subset_of_unknown_trait_keys(crate::operation::ERROR, false),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn absent_error_key_cannot_complete_a_folded_subset() {
+        assert_eq!(
+            subset_of_unknown_trait_keys(crate::operation::ERROR, true),
+            Some(false)
+        );
     }
 }
