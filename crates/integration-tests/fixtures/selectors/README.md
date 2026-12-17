@@ -413,6 +413,13 @@ path, a probe can read its own new name, but later negations in the same arm
 cannot read that private name through either `${x}` or `[var|x]`. With a
 resolved client error, Java sees the concrete write in both forms.
 
+A later probe that rewrites the private name can read its new value. The
+name is private again once that probe exits. Java rejects the second
+negation on a resolved client when that negation reads its own write.
+Duplicate union emissions run downstream stores in order. A completed
+continuation that never reached an outer receiver can reuse its store
+effects for the same input and bindings.
+
 For errors `A` and `B`, Java rejects all four client/server assignments
 for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
 :not(-[error]-> [id|name=B][trait|error=server])`. The inner `operation`
@@ -708,20 +715,26 @@ path, even if the trait is optional. Object field names stay literal.
 Java `4a9450b` confirms these cases in resolved models.
 
 An identical required numeric scalar matches `<=` and `>=` but cannot
-match `<` or `>`. A required scalar also matches its own prefix, suffix,
-and substring. These shortcuts do not replace pairwise projection
-comparisons: distinct projected lengths can still satisfy `<`.
+match `<` or `>`. An identical projection also matches `<=` and `>=`
+when it has a required numeric element. A required text element witnesses
+prefix, suffix, and substring reflexivity. Distinct projected lengths
+can still satisfy `<`.
 
 An inherited member cannot match an incompatible owner prefix or an
 invalid member name continuation. An absolute root ID needs at least
 three characters; Java `4a9450b` confirms the bound on `a#b`.
 
 An unknown right operand keeps its text constraints in prefix, suffix,
-and substring comparisons. Empty or alphabetic text cannot match a
+and substring comparisons. Empty text cannot match a nonempty fragment,
+such as an enum wire value. Empty or alphabetic text cannot match a
 rendered count; a digit run can match if it contains a decimal at or
 above the lower bound. Trait IDs still require a namespace and name,
 checked after case folding. Java `4a9450b` confirms these comparisons
 on resolved errors.
+
+A required enum field can render empty text. It still matches an empty
+prefix, suffix, or substring and differs from at least one of two distinct
+texts. An optional or possibly null field does not establish either match.
 
 A fragment of an unknown root ID must fit the namespace, `#`, and name
 grammar. For example, `example.` can start a key and `6#item` can end it,
@@ -734,7 +747,8 @@ contains its owner followed by `$`, but cannot end in `$` or contain `##`.
 Java `4a9450b` confirms the fragment comparisons on resolved errors
 and inherited members.
 
-Concrete projected comparisons fold each value once. Prefix and suffix
+Concrete projected comparisons fold each value once. Scalar equality and
+inequality reuse the folded left text across right alternatives. Prefix and suffix
 comparisons use ordered lookups. Substring comparisons build one
 Aho-Corasick automaton for the right alternatives and search each
 left value separately, including when the left side is a singleton.

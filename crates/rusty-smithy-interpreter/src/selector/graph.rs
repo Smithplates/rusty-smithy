@@ -254,6 +254,7 @@ pub(super) struct Graph<'a> {
     pub has_required_traits: bool,
     pub open_trait_sources: Vec<usize>,
     trait_definitions: Vec<usize>,
+    pub has_optional_errors: bool,
     pub string_targets: Vec<usize>,
     pub uncertain_edges: BTreeSet<Edge>,
     declared_operations: Vec<(usize, usize)>,
@@ -1462,6 +1463,7 @@ impl<'a> Graph<'a> {
                 crate::aggregate::STRING_TARGET_KINDS[0]
             }
         };
+        self.has_optional_errors = true;
         self.push(id, kind, None);
         dest
     }
