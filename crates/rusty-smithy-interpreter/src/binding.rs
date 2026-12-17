@@ -5,7 +5,7 @@ use rusty_smithy_ast::{Shape, Target};
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, FileResolver, Model, ResolvedResource, ResolvedShape,
-    Scope, SourceRange, TRAIT_ID, UNIT, mixins, operation, prelude, shape_id,
+    SourceRange, TRAIT_ID, UNIT, mixins, operation, prelude, shape_id,
 };
 
 pub(super) enum Binding<'a> {
@@ -108,16 +108,13 @@ impl FileResolver<'_, '_> {
             return Binding::Unbound;
         };
         let text = &binding.target;
-        let scope = Scope::File {
-            namespace: self.namespace,
-            imports: self.imports,
-        };
-        let (id, exists, import) = shape_id::resolve(&text.value, scope, self.declarations);
+        let (id, exists, import) =
+            shape_id::resolve(&text.value, self.state.scope(), self.declarations);
         let definition = self.declarations.get(&id);
         let kind = if self.has_trait(&id, mixins::MIXIN) {
             Kind::MixinTarget(id)
         } else if matches!(model.shapes.get(&id), Some(ResolvedShape::Resource(_))) {
-            if !self.is_private_from(&id, self.namespace) {
+            if !self.is_private_from(&id, self.state.namespace) {
                 return Binding::Resource(id, &text.span);
             }
             Kind::PrivateResource(id)
@@ -215,7 +212,7 @@ impl FileResolver<'_, '_> {
                         );
                     }
                     (Some(target), _) | (_, Some(target)) => {
-                        if self.is_private_from(target, self.namespace) {
+                        if self.is_private_from(target, self.state.namespace) {
                             return report(Kind::PrivateTarget(target.clone()), related);
                         }
                         return Elision::Resolved(target.clone());

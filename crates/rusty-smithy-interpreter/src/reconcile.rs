@@ -75,7 +75,10 @@ fn dropped_edges(
                             || missing_fields.contains(&(r.as_str(), member.name.value.as_str()))
                     });
                 }
-                has_missing_target(&member.target, missing)
+                targets(&member.target).any(|t| match t {
+                    Target::Relative(text) | Target::Absolute(text) => missing(text),
+                    _ => false,
+                })
             })
         };
         if lost
@@ -89,20 +92,51 @@ fn dropped_edges(
     affected
 }
 
-fn has_missing_target(target: &Target, missing: impl Fn(&SpannedText) -> bool) -> bool {
+fn targets(target: &Target) -> impl Iterator<Item = &Target> {
     let mut pending = vec![target];
-    while let Some(target) = pending.pop() {
+    std::iter::from_fn(move || {
+        let target = pending.pop()?;
         match target {
-            Target::Relative(text) | Target::Absolute(text) if missing(text) => return true,
             Target::List { member, .. } => pending.push(member),
             Target::Map { key, value, .. } => {
-                pending.push(key);
                 pending.push(value);
+                pending.push(key);
             }
             _ => {}
         }
+        Some(target)
+    })
+}
+
+// Keep rejected references out of the graph, but compare their qualified
+// identities before mixin recovery or empty targets erase the difference.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Rejections<'a> {
+    members: BTreeSet<(&'a str, Vec<String>)>,
+    pub errors: BTreeSet<String>,
+}
+
+impl<'a> Rejections<'a> {
+    pub(super) fn record_member(
+        &mut self,
+        name: &'a str,
+        target: &Target,
+        file: &crate::FileResolver<'_, '_>,
+    ) {
+        // Prefix order preserves inline collection structure. Qualified IDs
+        // always contain '#', so they cannot alias the collection markers.
+        let identity = targets(target)
+            .map(|t| match t {
+                Target::Relative(text) | Target::Absolute(text) => {
+                    shape_id::resolve(&text.value, file.state.scope(), file.declarations).0
+                }
+                Target::List { .. } => "list".into(),
+                Target::Map { .. } => "map".into(),
+                Target::Elided(_) | Target::EnumValue(_) => String::new(),
+            })
+            .collect();
+        let _ = self.members.insert((name, identity));
     }
-    false
 }
 
 // Propagate lost edges in parent-first expansion order.
@@ -272,6 +306,7 @@ pub(super) struct Candidate<'a> {
     pub definition: ResolvedShape,
     pub parents: Vec<String>,
     pub locations: entity::Locations,
+    pub different_rejections: bool,
 }
 
 pub(super) fn compare(
@@ -292,6 +327,7 @@ pub(super) fn compare(
         mut definition,
         parents: raw,
         locations,
+        different_rejections,
     } in candidates
     {
         let first = &declarations[&id];
@@ -302,7 +338,8 @@ pub(super) fn compare(
             .flatten()
             .map(|p| p.id)
             .eq(edges.iter().map(|p| p.id));
-        let mut incompatible = !same_parents || expansion.failures.incompatible.contains(&id);
+        let mut incompatible =
+            different_rejections || !same_parents || expansion.failures.incompatible.contains(&id);
         let mut origins = HashMap::new();
         if !edges.is_empty() {
             // Expand only this declaration against the settled parent definitions.
