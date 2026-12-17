@@ -76,6 +76,21 @@ impl ResolvedShape {
             _ => None,
         }
     }
+
+    pub(super) fn changes_entity_graph(&self, original: &Self) -> bool {
+        match (self, original) {
+            (Self::Service(a), Self::Service(b)) => {
+                a.operations != b.operations
+                    || a.resources != b.resources
+                    || a.errors != b.errors
+                    || a.rename != b.rename
+            }
+            (Self::Service(_), _) => true,
+            (Self::Resource(a), Self::Resource(b)) => a.resources != b.resources,
+            (Self::Resource(a), _) => !a.resources.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 impl<'a> EntityRef<'a> {
@@ -185,20 +200,59 @@ impl Locations {
 
     pub(super) fn check<E>(
         locations: &BTreeMap<String, Self>,
-        model: &Model,
+        model: &mut Model,
         declarations: &Declarations<'_>,
+        candidates: Vec<Candidate<'_>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        model.check_entities(&mut |id, role, target, kind| {
-            let declaration = &declarations[id];
-            emit(locations[id].diagnostic(
+        let mut reported = BTreeMap::<_, Vec<_>>::new();
+        let diagnostic = |id: &str, role, target: &str, kind, candidate: Option<&Candidate<'_>>| {
+            let (locations, source, shape) = if let Some(c) = candidate.filter(|c| c.id == id) {
+                (&c.entity_locations, c.source, c.shape)
+            } else {
+                let declaration = &declarations[id];
+                (&locations[id], declaration.source, declaration.shape)
+            };
+            locations.diagnostic(
                 role,
                 target,
                 kind,
-                || SourceRange::new(declaration.source, &declaration.shape.name.span),
+                || SourceRange::new(source, &shape.name.span),
                 declarations,
-            ))
-        })
+            )
+        };
+        model.check_entities(&mut |id, role, target, kind| {
+            if !candidates.is_empty() {
+                reported
+                    .entry((id.to_owned(), role, target.to_owned()))
+                    .or_default()
+                    .push(kind.clone());
+            }
+            emit(diagnostic(id, role, target, kind, None))
+        })?;
+        for mut candidate in candidates {
+            let id = &candidate.id;
+            // Substitute one effective definition and restore it even if emission stops early.
+            std::mem::swap(model.shapes.get_mut(id).unwrap(), &mut candidate.definition);
+            let mut report = |owner: &str, role, target: &str, kind: DiagnosticKind| {
+                let failures = reported
+                    .entry((owner.to_owned(), role, target.to_owned()))
+                    .or_default();
+                if !failures.contains(&kind) {
+                    failures.push(kind.clone());
+                    emit(diagnostic(owner, role, target, kind, Some(&candidate)))?;
+                }
+                Ok(())
+            };
+            let result = match &model.shapes[id] {
+                ResolvedShape::Service(service) => model.check_service(id, service, &mut report),
+                ResolvedShape::Resource(_) => model.check_containment(&mut report),
+                _ => Ok(()),
+            };
+            std::mem::swap(model.shapes.get_mut(id).unwrap(), &mut candidate.definition);
+            result?;
+        }
+        Ok(())
     }
 
     pub(super) fn check_candidate<E>(

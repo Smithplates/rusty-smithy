@@ -372,7 +372,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut model = resolver.model;
     let ordered = resolver.ordered;
     reconcile::check_generated(roots, &ordered, emit)?;
-    reconcile::check_definitions(
+    let entity_graphs = reconcile::check_definitions(
         repeated,
         &mut model,
         &mixins,
@@ -385,7 +385,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &origins, emit)?;
     model.check_trait_values(&origins, emit)?;
-    entity::Locations::check(&entities, &model, &declarations, emit)?;
+    entity::Locations::check(&entities, &mut model, &declarations, entity_graphs, emit)?;
     model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
@@ -417,7 +417,7 @@ fn resolve_shapes<'a, E>(
                     related: Some(SourceRange::new(source, &import.span)),
                 })?;
             }
-            let original = &declarations[&id];
+            let (owner, original) = declarations.get_key_value(&id).unwrap();
             let is_first = std::ptr::eq(original.shape, shape);
             let parents = (!is_first).then(|| reconcile::parents(shape, scope, declarations));
             let inherited;
@@ -454,7 +454,7 @@ fn resolve_shapes<'a, E>(
                     scope,
                     declarations,
                     &resolver.model.traits,
-                    (!resolver.model.shapes.contains_key(&id)).then_some(&mut io_uses),
+                    (owner, &mut io_uses),
                     emit,
                 )?),
                 ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
