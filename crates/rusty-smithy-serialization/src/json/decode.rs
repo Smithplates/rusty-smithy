@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{EnumKind, SimpleType};
+use rusty_smithy_ast::{EnumKind, SimpleType, is_valid_absolute_root_id};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
     prelude,
@@ -152,7 +152,13 @@ fn read_target(
     let member: InputObject<'_> = parse(json)?;
     member.check_fields(&["target", "traits"])?;
     let _ = member.read_traits(id, applications)?;
-    member.require("target")
+    let target: String = member.require("target")?;
+    if !is_valid_absolute_root_id(&target) {
+        return Err(format!(
+            "expected absolute root shape ID for target, got {target:?}"
+        ));
+    }
+    Ok(target)
 }
 
 fn merge_applications(

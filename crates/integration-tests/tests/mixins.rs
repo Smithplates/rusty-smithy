@@ -576,6 +576,26 @@ fn empty_json_mixin_list_has_no_edges(field: &str, valid: bool) {
     }
 }
 
+#[test_case("", r#""mixins":[{"target":"example#M"}],"#; "empty target with mixin")]
+#[test_case("", ""; "empty target without mixin")]
+#[test_case("String", r#""mixins":[{"target":"example#M"}],"#; "relative target with mixin")]
+#[test_case("example#M$x", r#""mixins":[{"target":"example#M"}],"#; "member qualified target with mixin")]
+fn json_rejects_non_root_member_targets(target: &str, mixins: &str) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "example#M":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                          "members":{{"x":{{"target":"smithy.api#String"}}}}}},
+            "example#S":{{"type":"structure",{mixins}"members":{{"x":{{"target":"{target}"}}}}}}
+        }}}}"#
+    );
+    assert_eq!(
+        from_json_ast(&json).unwrap_err(),
+        format!(
+            "shape \"example#S\": member \"x\": expected absolute root shape ID for target, got {target:?}"
+        )
+    );
+}
+
 #[test_case("list", "member: String", r#""member":{"target":"smithy.api#String"}"#; "list")]
 #[test_case("map", "key: String value: Integer", r#""key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#Integer"}"#; "map")]
 fn json_expands_collection_mixins(kind: &str, members: &str, fields: &str) {
