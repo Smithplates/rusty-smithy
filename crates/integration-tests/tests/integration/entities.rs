@@ -701,11 +701,54 @@ fn repeated_service_closures_report_each_conflicting_owner_once(owners: &str, ex
     }
 }
 
+#[test_case("read", "", "missing", true; "read lacks readonly")]
+#[test_case("list", "", "missing", true; "list lacks readonly")]
+#[test_case("put", "", "missing", true; "put lacks idempotent")]
+#[test_case("delete", "", "missing", true; "delete lacks idempotent")]
+#[test_case("update", "@readonly", "missing", true; "update forbids readonly")]
+#[test_case("create", "@readonly", "missing", true; "create forbids readonly")]
+#[test_case("read", "", "", true; "empty identifier does not suppress lifecycle")]
+#[test_case("read", "@readonly", "missing", false; "valid read avoids missing identifier cascade")]
+#[test_case("put", "@idempotent", "missing", false; "valid put avoids missing identifier cascade")]
+#[test_case("list", "@readonly", "missing", false; "valid list avoids inherited identifier cascade")]
+fn checks_lifecycle_despite_invalid_identifier(
+    role: &'static str,
+    traits: &str,
+    name: &str,
+    invalid_lifecycle: bool,
+) {
+    let source = format!(
+        r#"{HEADER}resource Parent {{identifiers: {{id: String}} resources: [R]}}
+resource R {{identifiers: {{id: String local: String}} {role}: Get}}
+{traits} operation Get {{
+    input: In
+}}
+structure In {{@required @resourceIdentifier("{name}") alias: String}}"#
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("lifecycle", &doc)]);
+    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    let field = if name.is_empty() { "alias" } else { name };
+    assert!(kinds.contains(&DiagnosticKind::InvalidResourceField(field.into())));
+    assert_eq!(
+        kinds.contains(&DiagnosticKind::InvalidRelationship {
+            property: role,
+            target: "ns#Get".into(),
+        }),
+        invalid_lifecycle,
+        "{kinds:?}"
+    );
+    assert_eq!(kinds.len(), 1 + usize::from(invalid_lifecycle));
+}
+
 #[test_case("\"\""; "empty identifier")]
 #[test_case("42"; "non-string identifier")]
 fn invalid_explicit_name_reports_only_the_member(value: &str) {
     let source = format!(
-        "{HEADER}resource R {{identifiers: {{id: String}} operations: [Op]}}\noperation Op {{input := {{@required @resourceIdentifier({value}) alias: String}}}}"
+        "{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} read: Get}}
+@readonly operation Get {{input: In output: Out}}
+structure In {{@required @resourceIdentifier({value}) alias: String}}
+structure Out {{title: String}}"
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("input", &doc)]);
@@ -720,6 +763,54 @@ fn invalid_explicit_name_reports_only_the_member(value: &str) {
         binding.kind,
         DiagnosticKind::InvalidResourceField("alias".into())
     );
+}
+
+#[test_case("@nestedProperties", r#"@required @resourceIdentifier("missing") alias: String title: String"#, "missing"; "invalid element identifier before property")]
+#[test_case("", r#"title: String @required @resourceIdentifier("") alias: String"#, "alias"; "malformed inferred identifier after property")]
+#[test_case("@nestedProperties", "extra: String title: String", "extra"; "invalid element property before sibling")]
+fn list_element_error_preserves_property_usage(marker: &str, members: &str, error: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} list: All}}
+@readonly operation All {{output := {{{marker} items: Items}}}}
+list Items {{member: Item}}
+structure Item {{{members}}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("list", &doc)]);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::InvalidResourceField(error.into())
+    );
+}
+
+#[test_case(r#"@required @resourceIdentifier("") alias: String"#, "title: String", "", &["alias", "other"]; "empty input identifier and valid output")]
+#[test_case("@required @resourceIdentifier(42) alias: String title: String", "", "", &["alias", "other"]; "invalid input identifier and valid sibling")]
+#[test_case("title: String", r#"@required @resourceIdentifier("missing") alias: String other: String"#, "", &["missing"]; "invalid output identifier and valid sibling")]
+#[test_case("", "extra: String title: String", "", &["extra", "other"]; "unknown before property")]
+#[test_case("", "title: String extra: String", "", &["extra", "other"]; "unknown after property")]
+#[test_case("extra: String", "title: String", "", &["extra", "other"]; "unknown input and valid output")]
+#[test_case("", "@nestedProperties data: Data", "structure Data {extra: String title: String}", &["extra", "other"]; "unknown nested sibling")]
+#[test_case("", r#"@property(name: "title") first: Integer other: String"#, "", &["title"]; "wrong target before property")]
+#[test_case("", r#"title: String @property(name: "title") again: String other: String"#, "", &["title"]; "duplicate before property")]
+#[test_case("", "@property(name: 42) bad: String title: String other: String", "", &["bad"]; "malformed alias before properties")]
+#[test_case(r#"@required @resourceIdentifier("missing") alias: String"#, "@nestedProperties data: Data", "structure Data {title: String other: String}", &["missing"]; "unknown input identifier and nested output")]
+fn preserves_independent_property_usage(input: &str, output: &str, nested: &str, errors: &[&str]) {
+    let source = format!(
+        "{HEADER}resource R {{properties: {{title: String other: String}} operations: [Op]}}
+operation Op {{input: In output: Out}}
+structure In {{{input}}}
+structure Out {{{output}}}
+{nested}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("properties", &doc)]);
+    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    let expected: Vec<_> = errors
+        .iter()
+        .map(|&name| DiagnosticKind::InvalidResourceField(name.into()))
+        .collect();
+    assert_eq!(kinds, expected);
 }
 
 #[test_case(1500, ""; "linear tail")]
