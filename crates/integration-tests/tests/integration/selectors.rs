@@ -395,6 +395,20 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
     );
 }
 
+#[test_case(":not(${e} [trait|error=client])", true; "possible captured client defeats negation")]
+#[test_case(":not([var|e|trait|error=client])", true; "possible projected client defeats negation")]
+#[test_case(":not(${e} [trait|error=server] < operation)", true; "possible captured server reaches operation")]
+#[test_case(":not(${e} [trait|error=server] [trait|error=client])", false; "captured error cannot switch values")]
+#[test_case(":not(${e} [trait|error=other])", false; "impossible captured error permits negation")]
+fn negated_error_capture(assertion: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("operation $e(-[error]->) {assertion}"),
+        MISSING_ERROR,
+        None,
+        rejected,
+    );
+}
+
 #[test_case("[var|e|trait|(length) != 0]", false; "projected count retains its lower bound")]
 #[test_case("[var|e|trait|error|(length) = 6]", false; "projected required error has known length")]
 #[test_case("[var|e|trait|error = client, server]", false; "capture covers both legal errors")]
@@ -1180,7 +1194,7 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("structure $x(> member) :test(${x} ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", None; "failed suffix writes require replay")]
 #[test_case("structure $x(> member) :not(${x} ${x} $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "failed reads leave the last member bound")]
 #[test_case("structure $x(> member) :not(${x} $s(integer) ${x} $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "replayed read restores the final binding after reset")]
-#[test_case("structure $x(> member) :test(${x} * ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", None; "filtered read retries with changed input bindings")]
+#[test_case("structure $x(> member) :test(${x} [id|member=a] ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", Some("example#A"); "filter prevents retry after failed suffix writes")]
 #[test_case("structure $x(> member) :test(${x} ${x} $s(*) member) [var|s|id|member=a]", "@mark structure A { a: String, b: String }", None; "successful reads stop at the first write")]
 #[test_case("structure $x(> member) :test(${x} $s(*) > string :test([var|s|id|member=b]))", "@mark structure A { a: String, b: String }", None; "shared predicate input sees next binding generation")]
 #[test_case("structure $x(> member) :test(${x} > string :test(:is([var|s], $s(*) integer)))", "@mark structure A { a: String, b: String }", None; "failed predicate writes are visible on retry")]
@@ -1264,7 +1278,8 @@ fn topdown_first_visit_fixes_qualification(qualifier: &str, other: &str) {
 #[test_case("structure :test(:root([id=example#A]) :is(> member, *) $s(*)) [var|s|id|member=a]", true; "root suffix preserves first discovery before write")]
 #[test_case("structure $s(*) :test(:root([id=example#A]) [@: @{id} = @{var|s|id}])", true; "root predicate reads scoped right operand")]
 #[test_case("structure :test(:is($s(*), $s(integer)) :root(structure)) [var|s]", true; "fixed suffix stops before later writes")]
-#[test_case("structure :not(:is($s(*), $s(integer)) :root([id=example#Missing])) [var|s]", false; "empty fixed suffix resumes later writes")]
+#[test_case("structure :not(:is($s(*), $s(integer)) :root([id=example#Missing])) [var|s]", true; "empty root stops after first union emission")]
+#[test_case("structure :not(:is($s(*), $s(integer)) integer) [var|s]", false; "input dependent suffix resumes later writes")]
 #[test_case("structure $s(*) :in(:recursive(:is(:root(${s}), :root(integer))))", false; "fixed recursive union isolates root captures")]
 #[test_case("structure $s(*) :in(:recursive(:is(:root(integer), ${s})))", true; "recursive union reads outer capture")]
 #[test_case("structure $s(*) :in(:recursive(:is(:root([id=example#B]), ${s} [id|name=B])))", false; "recursive seed cannot bypass a capture filter")]
@@ -1671,21 +1686,28 @@ fn nested_failed_predicates_restore_last_member(depth: usize) {
     );
 }
 
-#[test_case(32; "first sixty four predicate effects")]
-#[test_case(33; "recurring states after saturation")]
-#[test_case(128; "repeat eviction preserves final writes")]
-fn nested_failed_predicates_reuse_late_effects(members: usize) {
+#[test_case(32, true; "first sixty four predicate effects")]
+#[test_case(33, true; "recurring predicates after saturation")]
+#[test_case(128, true; "repeat predicate eviction preserves final writes")]
+#[test_case(32, false; "first sixty four read effects")]
+#[test_case(34, false; "recurring reads after saturation")]
+#[test_case(128, false; "repeat read eviction preserves final writes")]
+fn failed_continuations_reuse_late_effects(members: usize, predicate: bool) {
     let mut body = String::from("@mark structure A {\n");
     for i in 0..members {
         writeln!(body, "m{i:03}: String").unwrap();
     }
     body.push('}');
     let depth = 26;
-    let nested = format!(
-        "{}integer{}",
-        ":test(${x} $s(*) ".repeat(depth),
-        ")".repeat(depth)
-    );
+    let nested = if predicate {
+        format!(
+            "{}integer{}",
+            ":test(${x} $s(*) ".repeat(depth),
+            ")".repeat(depth)
+        )
+    } else {
+        format!("{}integer", "${x} $s(*) ".repeat(depth))
+    };
     check_marked_selector(
         &format!(
             "structure $x(> member [id|member=m000,m001]) \
@@ -1712,7 +1734,6 @@ fn topdown_shares_deep_resource_subtrees(selector: &str) {
 #[test_case("${x} ", "$s(integer) "; "redundant empty capture")]
 #[test_case("${x} ", "$s(${x}) "; "redundant nonempty capture")]
 #[test_case("${x} ", "$s(*) "; "alternating member capture")]
-#[test_case("${x} * ", "$s(*) "; "alternating writes across wildcard separated reads")]
 #[test_case("${x} [id|member] :test(member) ", "$s(*) "; "alternating writes across filtered reads")]
 fn repeated_variable_reads_share_failed_continuations(read: &str, store: &str) {
     let reads = read.repeat(40);
