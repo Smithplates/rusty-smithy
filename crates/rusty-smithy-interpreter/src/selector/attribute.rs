@@ -165,8 +165,10 @@ impl Attribute<'_> {
                 | Part::UnknownLength => false,
                 Part::PositiveLength => match self.operator {
                     ">" | ">=" => self.compare("1"),
-                    "!=" => self.values.iter().any(|value| {
-                        !matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+                    // Only a single shared positive count can falsify every inequality.
+                    "!=" => self.values.first().is_some_and(|first| {
+                        !matches!(first.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+                            || self.compare(first)
                     }),
                     _ => false,
                 },

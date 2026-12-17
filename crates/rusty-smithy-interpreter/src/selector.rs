@@ -37,6 +37,7 @@ struct Selector<'a> {
     continuations: Cache,
 }
 
+#[derive(Clone)]
 struct Output {
     local: Rc<Matches>,
     fixed: Fixed,
@@ -45,6 +46,36 @@ struct Output {
 impl Output {
     fn collect(self) -> Rc<Matches> {
         union_outputs(std::iter::once(self.local).chain(self.fixed.into_values()))
+    }
+}
+
+#[derive(Default)]
+struct RecursiveCache {
+    fixed: Cache,
+    local: RefCell<Frontiers>,
+}
+
+#[derive(Default)]
+struct Frontiers {
+    completed: BTreeMap<Rc<Matches>, Output>,
+    size: usize,
+}
+
+impl Frontiers {
+    fn remember(&mut self, starts: Rc<Matches>, output: &Output, vertices: usize) {
+        // Count stored indices and shared root handles, not just queries:
+        // retaining every suffix of a long chain would take quadratic space.
+        let cost = starts.len() + output.local.len() + output.fixed.len();
+        let budget = 4 * vertices;
+        if cost > budget {
+            return;
+        }
+        if self.size + cost > budget {
+            self.completed.clear();
+            self.size = 0;
+        }
+        self.size += cost;
+        drop(self.completed.insert(starts, output.clone()));
     }
 }
 
@@ -85,8 +116,17 @@ enum Step<'a> {
     Not(Predicate<'a>),
     In(Predicate<'a>),
     Root(usize, Selector<'a>, OnceCell<Rc<Matches>>),
-    Recursive(Selector<'a>, Cache),
+    Recursive(Selector<'a>, RecursiveCache),
     TopDown(Vec<Predicate<'a>>),
+}
+
+impl Step<'_> {
+    fn is_filter(&self) -> bool {
+        matches!(
+            self,
+            Self::Type(_) | Self::Attribute(_) | Self::Test(_) | Self::Not(_) | Self::In(_)
+        )
+    }
 }
 
 // Nested predicates can revisit the same vertex along many paths.
@@ -185,12 +225,7 @@ impl Graph<'_> {
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
-        if selector.steps.iter().all(|step| {
-            matches!(
-                step,
-                Step::Type(_) | Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_)
-            )
-        }) {
+        if selector.steps.iter().all(Step::is_filter) {
             let candidates = applications
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
@@ -381,7 +416,20 @@ impl Graph<'_> {
                 }
                 current = Rc::default();
             }
-            Step::Recursive(arg, cache) => return self.frontier(arg, current, Some(cache), goal),
+            Step::Recursive(arg, cache) => {
+                if let Some(output) = cache.local.borrow().completed.get(&current) {
+                    return output.clone();
+                }
+                let output = self.frontier(arg, Rc::clone(&current), Some(&cache.fixed), goal);
+                // Successful predicate searches can stop before the full closure.
+                if !goal.satisfied(&output) {
+                    cache
+                        .local
+                        .borrow_mut()
+                        .remember(current, &output, self.nodes.len());
+                }
+                return output;
+            }
             Step::TopDown(args) => current = Rc::new(self.top_down(args, &current)),
         }
         Output {
