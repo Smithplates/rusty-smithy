@@ -64,6 +64,7 @@ Further probes on the same Java pin:
 | 2.0 | Different resolved mixin IDs, same fields | Conflict | Conflict |
 | 2.0 | `[M]` / `[M M]` | Merge | Merge |
 | 2.0 | Reversed mixins | Merge for two empty parents, conflict for distinct inherited slots | Require the same first-use order because later parents override earlier ones |
+| 2.0 | `S with [M] {}` / `S with [M] { X: String }` when `M` has `x: String` | `Model` conflict at the shape in either order, even without `@mixin` | `ShapeIdConflict` with both member spans for a valid mixin; `NotAMixin` without the marker. Both also report `IncompatibleShape`. |
 | 2.0 | `x: Integer = 1` / `@default(1) x: Integer` | Merge | Merge |
 | 2.0 | `x: Integer = 1` / `x: Integer` | Conflict; annotation instead of assignment merges | Merge both spellings as `default` applications |
 | 2.0 | Reordered service operations / changed resource `read` to `list` | Merge / conflict | Same |
