@@ -1,6 +1,6 @@
 use rusty_smithy_ast::lexical::is_valid_number;
 
-use super::graph::Vertex;
+use super::graph::{Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
 
 pub(super) struct Attribute<'a> {
@@ -20,7 +20,10 @@ pub(super) enum Segment<'a> {
 
 enum Part<'a> {
     Id(&'a str),
+    PartialId(Option<&'a str>),
     Text(&'a str),
+    UnknownText,
+    UnknownLength,
     Traits(&'a Traits),
     Node(&'a Value),
     Length(usize),
@@ -41,6 +44,12 @@ impl Part<'_> {
         match (self, key) {
             (Self::Id(id) | Self::Text(id), Length) => {
                 out.push(Self::Length(id.chars().count()));
+            }
+            (Self::PartialId(_) | Self::UnknownText, Length) => out.push(Self::UnknownLength),
+            (Self::PartialId(Some(_)), Name("member"))
+            | (Self::PartialId(None), Name("namespace" | "name")) => out.push(Self::UnknownText),
+            (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
+                Self::Id(owner).descend(key, out);
             }
             (Self::Node(Value::String(value)), Length) => {
                 out.push(Self::Length(value.chars().count()));
@@ -90,23 +99,25 @@ impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
         use Segment::Name;
 
-        // Relationships from an unavailable mixin have unknown target attributes.
-        if vertex.id.is_empty() {
-            return false;
-        }
+        let id = match &vertex.id {
+            VertexId::Known(id) => Part::Id(id),
+            VertexId::InheritedMember(owner) => Part::PartialId(Some(owner)),
+            VertexId::Anonymous => Part::PartialId(None),
+        };
         if let [Name("trait"), Name(id)] = self.path.as_slice()
             && self.operator.is_empty()
         {
             return trait_value(vertex.traits, id).is_some();
         }
         let (first, path) = match self.path.as_slice() {
-            [Name("id"), rest @ ..] => (Some(Part::Id(vertex.id.as_str())), rest),
-            [Name("trait"), rest @ ..] => (Some(Part::Traits(vertex.traits)), rest),
+            [Name("id"), rest @ ..] => (Some(id), rest),
+            [Name("trait"), rest @ ..] if matches!(id, Part::Id(_)) => {
+                (Some(Part::Traits(vertex.traits)), rest)
+            }
             [Name("service"), Name("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
-            [Name("service"), Name("id"), rest @ ..] | [Name("service"), rest @ ..] => (
-                (vertex.kind == "service").then_some(Part::Id(vertex.id.as_str())),
-                rest,
-            ),
+            [Name("service"), Name("id"), rest @ ..] | [Name("service"), rest @ ..] => {
+                ((vertex.kind == "service").then_some(id), rest)
+            }
             _ => return false,
         };
         let mut parts: Vec<_> = first.into_iter().collect();
@@ -132,7 +143,10 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) => false,
+                Part::Node(Value::Null)
+                | Part::PartialId(_)
+                | Part::UnknownText
+                | Part::UnknownLength => false,
                 Part::Length(n) => self.compare(&n.to_string()),
                 _ => self.compare(""),
             }),

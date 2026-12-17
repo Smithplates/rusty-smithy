@@ -327,6 +327,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             traits: applications.take_values(&mut origins),
         },
         ordered: Vec::new(),
+        missing_members: BTreeMap::new(),
     };
     resolver.model.inherit_shape_traits(&order, &mixins);
     applications.check_definitions(&resolver.model, emit)?;
@@ -346,6 +347,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     )?;
     let mut model = resolver.model;
     let ordered = resolver.ordered;
+    let missing_members = resolver.missing_members;
     reconcile::check_generated(roots, &ordered, emit)?;
     let definitions = reconcile::check_definitions(
         repeated,
@@ -378,7 +380,10 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         &declarations,
         &invalid_io,
         &rejected,
-        &definitions.unavailable,
+        &selector::Recovery {
+            unavailable_mixins: &definitions.unavailable,
+            missing_members: &missing_members,
+        },
         emit,
     )?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
