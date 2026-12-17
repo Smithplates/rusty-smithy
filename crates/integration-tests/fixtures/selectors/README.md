@@ -95,6 +95,13 @@ therefore covers both values. Neither scalar has a `foo` field, so
 on resolved client and server errors. Other traits may contribute fields
 to `(values)`. Recovery does not carry a value assumption across an edge.
 
+Java `4a9450b` also accepts the error union with a third `>` arm on both
+resolved values. Rust keeps the local coverage and evaluates the traversal
+separately. The required trait rules out counts `< 1`, `<= 0` and `= 0`
+without fixing the count. Java accepts all three negations on errors with
+one or two traits. `[trait|error|(length)|(length)=1]` matches both values:
+the decimal text `6` has one digit. Java rejects `=6` at the second length.
+
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
 mismatches, such as a wrong member name on an unresolved member.
