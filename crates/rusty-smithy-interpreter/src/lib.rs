@@ -587,7 +587,7 @@ struct ValidationSources {
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     indexes: indexes::IndexLocations,
-    failed_indexes: HashSet<String>,
+    disputed: HashMap<String, HashSet<&'static str>>,
     conflicting_indexes: indexes::Conflicts,
     conflicting_policies: indexes::Conflicts,
 }
@@ -597,10 +597,24 @@ impl ValidationSources {
         let failed = match id {
             defaults::ID => &mut self.defaults.unresolved,
             ENUM_VALUE => &mut self.defaults.failed_enum_values,
-            indexes::IDX => &mut self.failed_indexes,
-            _ => return,
+            _ => {
+                self.dispute_index_trait(id, target);
+                return;
+            }
         };
         let _ = failed.insert(target);
+    }
+
+    fn dispute_index_trait(&mut self, id: &str, target: String) {
+        if let Some(id) = indexes::TRACKED.into_iter().find(|&key| key == id) {
+            let _ = self.disputed.entry(target).or_default().insert(id);
+        }
+    }
+
+    fn is_disputed(&self, target: &str, id: &str) -> bool {
+        self.disputed
+            .get(target)
+            .is_some_and(|ids| ids.contains(id))
     }
 }
 

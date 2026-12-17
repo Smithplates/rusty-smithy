@@ -9,7 +9,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
     Model, ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, ValidationSources,
     defaults,
-    indexes::{IDX, INDEXED, IndexLocations, is_constructible_trait},
+    indexes::{IDX, is_constructible_trait},
     prelude,
     traits::Relationships,
 };
@@ -508,17 +508,9 @@ pub(super) fn inherit_shape_traits(
                 && let Ok(values) =
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
-                inherited.extend(trait_candidates(
-                    values,
-                    parent,
-                    &sources.indexes,
-                    sources.incomplete_arrays.get(parent),
-                    |id| {
-                        include(id)
-                            && !local.contains(id)
-                            && !(id == INDEXED && sources.conflicting_policies.contains_key(parent))
-                    },
-                ));
+                merge_candidates(&mut inherited, Some(values), parent, sources, |id| {
+                    include(id) && !local.contains(id)
+                });
                 if include(defaults::ID)
                     && sources.defaults.unresolved.contains(parent)
                     && !local.contains(defaults::ID)
@@ -527,8 +519,7 @@ pub(super) fn inherit_shape_traits(
                 }
             }
         }
-        let inherited =
-            resolve_inherited_traits(id, inherited, traits.get(id), &mut sources.defaults);
+        let inherited = resolve_inherited_traits(id, inherited, traits.get(id), sources);
         inherited.apply(id, traits, sources);
     }
 }
@@ -807,14 +798,7 @@ impl Model {
                     base,
                     &parent_member,
                     self.traits.get(&parent_member),
-                    (
-                        sources.defaults.unresolved.contains(&parent_member),
-                        sources.defaults.failed_enum_values.contains(&parent_member),
-                    ),
-                    (
-                        &sources.indexes,
-                        sources.incomplete_arrays.get(&parent_member),
-                    ),
+                    sources,
                     &mut member_traits,
                 );
             }
@@ -822,12 +806,8 @@ impl Model {
         let member_traits: Vec<_> = member_traits
             .into_iter()
             .map(|(target, inherited)| {
-                let traits = resolve_inherited_traits(
-                    &target,
-                    inherited,
-                    self.traits.get(&target),
-                    &mut sources.defaults,
-                );
+                let traits =
+                    resolve_inherited_traits(&target, inherited, self.traits.get(&target), sources);
                 (target, traits)
             })
             .collect();
@@ -866,6 +846,7 @@ struct InheritedApplications {
     values: Traits,
     locations: Vec<(String, SourceRange)>,
     incomplete: HashSet<String>,
+    failures: Vec<String>,
 }
 
 impl InheritedApplications {
@@ -875,10 +856,16 @@ impl InheritedApplications {
         traits: &mut BTreeMap<String, Traits>,
         sources: &mut ValidationSources,
     ) {
-        if self.values.is_empty() {
+        if self.values.is_empty() && self.failures.is_empty() {
             return;
         }
         let target = target.into();
+        for id in self.failures {
+            sources.record_failure(&id, target.clone());
+        }
+        if self.values.is_empty() {
+            return;
+        }
         if !self.incomplete.is_empty() {
             sources
                 .incomplete_arrays
@@ -913,29 +900,28 @@ fn resolve_inherited_traits(
     target: &str,
     mut inherited: InheritedTraits<'_>,
     local: Option<&Traits>,
-    defaults: &mut defaults::Sources,
+    sources: &ValidationSources,
 ) -> InheritedApplications {
+    let defaults = &sources.defaults;
     for (id, failed) in [
-        (defaults::ID, &mut defaults.unresolved),
-        (ENUM_VALUE, &mut defaults.failed_enum_values),
+        (defaults::ID, &defaults.unresolved),
+        (ENUM_VALUE, &defaults.failed_enum_values),
     ] {
         if failed.contains(target) {
             // A failed local application still overrides a parent.
             let _ = inherited.remove(id);
-        } else if inherited.get(id).is_some_and(Option::is_none)
-            && !local.is_some_and(|traits| traits.contains_key(id))
-        {
-            let _ = failed.insert(target.to_owned());
         }
     }
     let mut applications = InheritedApplications::default();
     for (id, candidate) in inherited {
+        if local.is_some_and(|local| local.contains_key(id)) || sources.is_disputed(target, id) {
+            continue;
+        }
         if let Some(Candidate {
             value,
             location,
             incomplete,
         }) = candidate
-            && !local.is_some_and(|local| local.contains_key(id))
         {
             drop(applications.values.insert(id.to_owned(), value.clone()));
             if incomplete {
@@ -946,36 +932,42 @@ fn resolve_inherited_traits(
                     .locations
                     .push((id.to_owned(), location.clone()));
             }
+        } else {
+            applications.failures.push(id.to_owned());
         }
     }
     applications
 }
 
-fn trait_candidates<'a, 'p>(
-    values: &'a Traits,
-    parent: &'p str,
-    indexes: &'a IndexLocations,
-    incomplete: Option<&'p HashSet<String>>,
-    include: impl Fn(&str) -> bool + 'p,
-) -> impl Iterator<Item = (&'a str, Option<Candidate<'a>>)> + 'p
-where
-    'a: 'p,
-{
-    values
-        .iter()
-        .filter(move |(id, value)| *id != MIXIN && include(id) && is_constructible_trait(id, value))
-        .map(move |(id, value)| {
-            let location = indexes.get(id).and_then(|ranges| ranges.get(parent));
-            let incomplete = incomplete.is_some_and(|ids| ids.contains(id));
-            (
-                id.as_str(),
-                Some(Candidate {
-                    value,
-                    location,
-                    incomplete,
-                }),
-            )
-        })
+fn merge_candidates<'a>(
+    inherited: &mut InheritedTraits<'a>,
+    values: Option<&'a Traits>,
+    parent: &str,
+    sources: &'a ValidationSources,
+    include: impl Fn(&str) -> bool,
+) {
+    let incomplete = sources.incomplete_arrays.get(parent);
+    for (id, value) in values.into_iter().flatten() {
+        if id != MIXIN && include(id) {
+            let location = sources
+                .indexes
+                .get(id)
+                .and_then(|ranges| ranges.get(parent));
+            let candidate = is_constructible_trait(id, value).then_some(Candidate {
+                value,
+                location,
+                incomplete: incomplete.is_some_and(|ids| ids.contains(id)),
+            });
+            let _ = inherited.insert(id, candidate);
+        }
+    }
+    // An unresolved winner masks earlier parents, but a later parent or
+    // local application can still replace it.
+    for &id in sources.disputed.get(parent).into_iter().flatten() {
+        if include(id) {
+            let _ = inherited.insert(id, None);
+        }
+    }
 }
 
 fn merge_member_traits<'a>(
@@ -983,14 +975,16 @@ fn merge_member_traits<'a>(
     base: &ResolvedShape,
     parent: &str,
     values: Option<&'a Traits>,
-    (failed_default, failed_enum): (bool, bool),
-    (indexes, incomplete): (&'a IndexLocations, Option<&HashSet<String>>),
+    sources: &'a ValidationSources,
     inherited: &mut BTreeMap<String, InheritedTraits<'a>>,
 ) {
     let values = values.filter(|values| values.len() > 1 || !values.contains_key(MIXIN));
     let is_implicit = matches!(base, ResolvedShape::Enum(EnumKind::String, _))
         && !values.is_some_and(|traits| traits.contains_key(ENUM_VALUE));
-    if values.is_none() && !failed_default && !failed_enum {
+    let failed_default = sources.defaults.unresolved.contains(parent);
+    let failed_enum = sources.defaults.failed_enum_values.contains(parent);
+    if values.is_none() && !failed_default && !failed_enum && !sources.disputed.contains_key(parent)
+    {
         if is_implicit && let Some(previous) = inherited.get_mut(&format!("{shape}${member}")) {
             let _ = previous.remove(ENUM_VALUE);
         }
@@ -1000,16 +994,8 @@ fn merge_member_traits<'a>(
     if is_implicit {
         let _ = candidates.remove(ENUM_VALUE);
     }
-    if let Some(values) = values {
-        // A member index on a mixin stays on its invalid original application.
-        candidates.extend(trait_candidates(
-            values,
-            parent,
-            indexes,
-            incomplete,
-            |id| id != IDX,
-        ));
-    }
+    // A member index on a mixin stays on its invalid original application.
+    merge_candidates(candidates, values, parent, sources, |id| id != IDX);
     if failed_default {
         let _ = candidates.insert(defaults::ID, None);
     }
