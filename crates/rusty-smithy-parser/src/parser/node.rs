@@ -248,9 +248,6 @@ impl Parser<'_> {
             Kind::Quoted | Kind::TextBlock => {
                 NodeKind::String(self.decode_current_string("invalid string literal")?)
             }
-            Kind::Number if context == NodeContext::OperationSuffix => {
-                return Err(self.error(EXPECTED_SUFFIX));
-            }
             Kind::Number => NodeKind::Number(self.text().to_owned()),
             Kind::Identifier
                 if context == NodeContext::ArrayElement

@@ -138,14 +138,18 @@ fn selects_late_control_diagnostic(hex: &str, version: &str, span: &str, message
     assert_eq!(error.message, message);
 }
 
-#[test_case("2"; "bare major")]
-#[test_case("2.1"; "explicit minor")]
-fn late_version_preserves_tagged_suffix_type_error(version: &str) {
-    let tag = r#"#timestamp "1970-01-01T00:00:00Z""#;
-    let source = format!("$operationInputSuffix: {tag}\n$version:\"{version}\"");
+const INPUT_TAG: &str = "$operationInputSuffix: #re \"Request\"\n";
+const TIMESTAMP: &str = r#"#timestamp "1970-01-01T00:00:00Z""#;
+
+#[test_case("2", INPUT_TAG, "42"; "bare major numeric suffix after tag")]
+#[test_case("2.1", INPUT_TAG, "42"; "explicit minor numeric suffix after tag")]
+#[test_case("2", "", TIMESTAMP; "bare major timestamp suffix")]
+#[test_case("2.1", "", TIMESTAMP; "explicit minor timestamp suffix")]
+fn late_version_preserves_suffix_type_error(version: &str, prefix: &str, value: &str) {
+    let source = format!("{prefix}$operationOutputSuffix: {value}\n$version:\"{version}\"");
     let error = parse_document(&source).unwrap_err();
     assert_eq!(error.message, "expected string for operation suffix");
-    assert_eq!(&source[error.span], tag);
+    assert_eq!(&source[error.span], value);
 }
 
 #[test]
