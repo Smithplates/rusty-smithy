@@ -6,11 +6,11 @@ mod json;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier};
 use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation,
     ResolvedShape, UNIT, is_prelude_id, prelude,
 };
-use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
 pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
@@ -91,14 +91,11 @@ fn entity_fields(entity: EntityRef<'_>) -> Fields<'_> {
     fields
 }
 
-fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
-    let Some((namespace, name)) = id.split_once('#') else {
+fn validate_names<'a>(id: &'a str, shape: &ResolvedShape) -> Result<&'a str, String> {
+    let Some((namespace, _)) = id.split_once('#') else {
         return Err(format!("expected absolute shape ID: {id}"));
     };
-    if !namespace.split('.').all(is_valid_identifier)
-        || !is_valid_identifier(name)
-        || is_prelude_id(id)
-    {
+    if !is_valid_absolute_root_id(id) || is_prelude_id(id) {
         return Err(format!("invalid user shape ID: {id}"));
     }
     if let ResolvedShape::Service(service) = shape
@@ -118,7 +115,7 @@ fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
     {
         return Err(format!("invalid resource field name in {id}"));
     }
-    Ok(())
+    Ok(namespace)
 }
 
 fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
@@ -128,7 +125,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
-        validate_names(id, shape)?;
+        let namespace = validate_names(id, shape)?;
         if let ResolvedShape::Enum(kind, members) = shape {
             if members.is_empty() {
                 return Err(format!("expected enum member in {id}"));
@@ -178,7 +175,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
                 ));
             }
             if !model.shapes.contains_key(&member.target)
-                && !prelude::is_member_target(&member.target)
+                && !prelude::is_member_target_from(&member.target, namespace)
             {
                 return Err(format!(
                     "unknown target {} for {id}${}",
@@ -200,7 +197,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
     model
         .metadata
         .values()
-        .try_for_each(|value| validate_value(value, 0))
+        .try_for_each(MetadataValue::validate_node)
 }
 
 fn validate_applications(
@@ -234,30 +231,10 @@ fn validate_applications(
             if model.is_mixin(id) {
                 return Err(DiagnosticKind::MixinTrait(id.clone()).to_string());
             }
-            validate_value(value, 0)?;
+            value.validate_node()?;
         }
     }
     Ok(())
-}
-
-fn validate_value(value: &MetadataValue, depth: usize) -> Result<(), String> {
-    match value {
-        MetadataValue::Object(_) | MetadataValue::Array(_)
-            if depth >= rusty_smithy_ast::MAX_NODE_DEPTH =>
-        {
-            Err("node nesting exceeds 64 containers".into())
-        }
-        MetadataValue::Object(entries) => entries
-            .values()
-            .try_for_each(|value| validate_value(value, depth + 1)),
-        MetadataValue::Array(items) => items
-            .iter()
-            .try_for_each(|value| validate_value(value, depth + 1)),
-        MetadataValue::Number(text) if !is_valid_number(text) => {
-            Err(format!("invalid node number: {text}"))
-        }
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]

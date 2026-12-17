@@ -38,11 +38,15 @@ update the resource SHA-256 and provenance in `Catalog.java` and this file.
 ## Resolution differences
 
 `CheckPrelude.java` projects metadata IDs and the shadowed member target.
-It also checks Java's `PrivateAccess` and `Target` errors. Rust excludes
-private shapes during lookup rather than resolving them then validating.
+It checks same-namespace private targets and Java's `PrivateAccess` and
+`Target` errors. Rust excludes private shapes from implicit prelude lookup
+outside `smithy.api`; Java resolves them before checking access.
 Java accepts `metadata ref = TraitDiffRule` and `metadata ref = http$missing`;
-Rust requires public roots and existing members. Unknown metadata IDs are
-errors rather than Java's `DANGER`.
+Rust requires public prelude roots and checks that referenced members exist.
+For `metadata ref = Missing`, both report `DANGER`: Rust emits
+`UnknownMetadataTarget` and returns `report.model = None` from
+`assemble_with_diagnostics`. Pinned Java emits `SyntacticShapeIdTarget` and
+marks the result broken, but `getResult()` still contains a partial model.
 
 Rust preserves primitive IDs. Structure members targeting primitives
 must repeat their `false` or `0` default or use `null`.

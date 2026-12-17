@@ -2,8 +2,9 @@
 
 use std::{collections::BTreeMap, fmt::Write};
 
+use rusty_smithy_ast::{MAX_NODE_DEPTH, Node, NodeKind, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, Severity, assemble, assemble_with_diagnostics,
+    DiagnosticKind, MetadataValue, ResolvedShape, Severity, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -22,6 +23,154 @@ fn validates_length_after_concatenating_applications() {
     };
     assert_eq!(records.len(), 2);
     assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+}
+
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"},{value:"one",name:"SECOND"}]) string E"#,
+    "",
+    "definition",
+    r#"@enum([{value:"one",name:"FIRST"},{value:"one",name:"SECOND"}])"#,
+    r#"$[1].value: duplicate wire value "one""#;
+    "duplicate wire in one application"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"one",name:"SECOND"}])"#,
+    "apply",
+    r#"@enum([{value:"one",name:"SECOND"}])"#,
+    r#"$[1].value: duplicate wire value "one""#;
+    "duplicate wire in another file"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:"FIRST"}])"#,
+    "apply",
+    r#"@enum([{value:"two",name:"FIRST"}])"#,
+    r#"$[1].name: duplicate name "FIRST""#;
+    "duplicate name in another file"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two"}])"#,
+    "apply",
+    r#"@enum([{value:"two"}])"#,
+    "$[1].name: missing name in a named enum";
+    "unnamed contribution after named declaration"
+)]
+#[test_case(
+    r#"@enum([{value:"one"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:"SECOND"}])"#,
+    "definition",
+    r#"@enum([{value:"one"}])"#,
+    "$[0].name: missing name in a named enum";
+    "unnamed declaration before named contribution"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:2}])"#,
+    "apply",
+    r#"@enum([{value:"two",name:2}])"#,
+    "$[1].name: expected string value for smithy.api#EnumConstantBodyName";
+    "invalid name type uses prelude diagnostic"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:"2BAD"}])"#,
+    "apply",
+    r#"@enum([{value:"two",name:"2BAD"}])"#,
+    r#"$[1].name: does not match pattern "^[a-zA-Z_][a-zA-Z_0-9]*$""#;
+    "invalid name grammar uses prelude diagnostic"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:"SECOND\n"}])"#,
+    "apply",
+    r#"@enum([{value:"two",name:"SECOND\n"}])"#,
+    r#"$[1].name: does not match pattern "^[a-zA-Z_][a-zA-Z_0-9]*$""#;
+    "name cannot end in a newline"
+)]
+fn rejects_legacy_enum_at_contributing_application(
+    definition: &str,
+    application: &str,
+    source: &str,
+    annotation: &str,
+    reason: &str,
+) {
+    let definition = format!("{HEADER}{definition}");
+    let application = format!("{HEADER}{application}");
+    let doc = parse_document(&definition).unwrap();
+    let apply = parse_document(&application).unwrap();
+    let files = [("definition", &doc), ("apply", &apply)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    let expected = DiagnosticKind::InvalidTraitValue {
+        target: "example.schema#E".into(),
+        trait_id: "smithy.api#enum".into(),
+        reason: reason.into(),
+    };
+    assert_eq!(finding.kind, expected);
+    assert_eq!(finding.primary.source, source);
+    let input = if source == "apply" {
+        &application
+    } else {
+        &definition
+    };
+    assert_eq!(&input[finding.primary.span.clone()], annotation);
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.span, finding.primary.span);
+    assert_eq!(first.message, expected.to_string());
+}
+
+#[test_case("value", Some("one"), r#""value":"two""#, r#""value":"one""#, r#"$[1].value: duplicate wire value "one""#; "duplicate wire")]
+#[test_case("name", Some("FIRST"), r#""name":"SECOND""#, r#""name":"FIRST""#, r#"$[1].name: duplicate name "FIRST""#; "duplicate name")]
+#[test_case("name", None, r#""name":"SECOND","#, "", "$[1].name: missing name in a named enum"; "mixed names")]
+fn rejects_legacy_enum_across_interchange(
+    field: &str,
+    replacement: Option<&str>,
+    json_field: &str,
+    json_replacement: &str,
+    reason: &str,
+) {
+    const TRAIT: &str = "smithy.api#enum";
+    let source = format!(
+        r#"{HEADER}@enum([{{value:"one",name:"FIRST"}},{{value:"two",name:"SECOND"}}]) string E"#
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("input", &doc)]).unwrap();
+    let valid = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&valid).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+
+    let values = model.traits.get_mut("example.schema#E").unwrap();
+    let Some(MetadataValue::Array(entries)) = values.get_mut(TRAIT) else {
+        panic!("expected legacy enum array");
+    };
+    let MetadataValue::Object(second) = &mut entries[1] else {
+        panic!("expected legacy enum definition");
+    };
+    drop(second.remove(field).unwrap());
+    if let Some(replacement) = replacement {
+        drop(second.insert(field.into(), MetadataValue::String(replacement.into())));
+    }
+    let expected = model.validate_trait_values().unwrap_err().to_string();
+    assert!(expected.ends_with(reason), "{expected}");
+    assert_eq!(to_idl(&model).unwrap_err(), expected);
+    assert_eq!(to_json_ast(&model).unwrap_err(), expected);
+    let invalid = valid.replace(json_field, json_replacement);
+    assert_ne!(invalid, valid);
+    assert_eq!(from_json_ast(&invalid).unwrap_err(), expected);
+}
+
+#[test_case(r#"{value:"one"},{value:"two"}"#; "all unnamed")]
+#[test_case(r#"{value:"one",name:"first"},{value:"two",name:"FIRST"},{value:"three",name:"_a0"}"#; "case sensitive names and underscore")]
+fn accepts_legacy_enum_names(entries: &str) {
+    let doc = parse_document(&format!("{HEADER}@enum([{entries}]) string E")).unwrap();
+    let model = assemble(&[("enum", &doc)]).unwrap();
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
 }
 
 #[test_case("@mixin structure Fields { @required label: String }\n@trait structure note with [Fields] {}"; "inherited member")]
@@ -84,7 +233,7 @@ fn distinguishes_protocol_markers_on_one_target() {
 }
 
 #[test]
-fn reports_inherited_indexed_on_non_service_once_at_its_origin() {
+fn reports_inherited_indexed_on_non_service_at_its_origin() {
     let protocol =
         parse_document(include_str!("../fixtures/protocol-index/indexed.smithy")).unwrap();
     let source = format!("{HEADER}@smithy.protocols#indexed @mixin structure Base {{}}");
@@ -92,17 +241,73 @@ fn reports_inherited_indexed_on_non_service_once_at_its_origin() {
     let api = parse_document(&format!("{HEADER}structure Api with [Base] {{}}")).unwrap();
     let report =
         assemble_with_diagnostics(&[("protocol", &protocol), ("api", &api), ("base", &base)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|finding| (
+                finding.kind.clone(),
+                finding.primary.source.as_str(),
+                &source[finding.primary.span.clone()],
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                DiagnosticKind::IndexedTarget("example.schema#Api".into()),
+                "base",
+                "@smithy.protocols#indexed"
+            ),
+            (
+                DiagnosticKind::IndexedTarget("example.schema#Base".into()),
+                "base",
+                "@smithy.protocols#indexed"
+            ),
+        ]
+    );
+}
+
+#[test_case("", "requires min or max"; "missing bounds")]
+#[test_case("(min: false)", "$.min: expected bigDecimal"; "malformed bound")]
+#[test_case("(min: false, max: 1)", "$.min: expected bigDecimal"; "malformed minimum with usable maximum")]
+#[test_case("(min: 1, max: \"NaN\")", "$.max: expected bigDecimal"; "malformed maximum with usable minimum")]
+fn reports_invalid_range_without_rejecting_nan_again(annotation: &str, expected: &str) {
+    let source = format!("{HEADER}@trait @range{annotation} double t\n@t(\"NaN\") string S");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("range", &doc)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
     assert_eq!(
-        finding.kind,
-        DiagnosticKind::IndexedTarget("example.schema#Base".into())
+        &source[finding.primary.span.clone()],
+        format!("@range{annotation}")
     );
-    assert_eq!(finding.primary.source, "base");
+    assert!(
+        matches!(
+            &finding.kind,
+            DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
+                if trait_id == "smithy.api#range" && reason.contains(expected)
+        ),
+        "{finding:?}"
+    );
+}
+
+#[test_case("(min: false, max: 1)", "\"wide\"", "$.min: expected long"; "malformed minimum suppresses maximum violation")]
+#[test_case("(min: 2, max: 1.5)", "\"x\"", "$.max: expected long"; "fractional maximum suppresses minimum violation")]
+fn reports_invalid_length_without_rejecting_trait_again(bounds: &str, wire: &str, expected: &str) {
+    let source = format!("{HEADER}@trait @length{bounds} string t\n@t({wire}) string S");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("length", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
     assert_eq!(
         &source[finding.primary.span.clone()],
-        "@smithy.protocols#indexed"
+        format!("@length{bounds}")
+    );
+    assert!(
+        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
+            if trait_id == "smithy.api#length" && reason.starts_with(expected)),
+        "{finding:?}"
     );
 }
 
@@ -169,6 +374,7 @@ fn matches_java_severities_for_trait_fields_and_omitted_map() {
 #[test_case("@trait @pattern(\"^ok$\") string t\n@t(\"no\")", "does not match pattern"; "pattern mismatch")]
 #[test_case("@trait @pattern(\"^.$\") string t\n@t(\"🌷\")", "does not match pattern"; "flagless pattern uses UTF-16 code units")]
 #[test_case("@trait structure t { @length(max:2) v: Text }\n@pattern(\"^ok$\") string Text\n@t(v:\"no\")", "does not match pattern"; "unrelated member constraint preserves target pattern")]
+#[test_case("@enum([{value:\"target\"}]) string Text\n@trait structure t { @enum([{value:\"member\"}]) v: Text }\n@t(v:\"target\")", "$.v: \"target\" is not a member"; "member legacy enum rejects target wire value")]
 #[test_case("@trait @idRef string t\n@t(\"Relative\")", "expected absolute shape ID"; "quoted relative idRef")]
 #[test_case("@trait @idRef string t\n@t(\"bad..ns#Root\")", "expected absolute shape ID"; "malformed idRef namespace")]
 #[test_case("@trait @idRef string t\n@t(\"example.schema#Root$\")", "expected absolute shape ID"; "empty idRef member")]
@@ -206,6 +412,9 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("@trait structure t { @range(min:0) v: Num }\n@range(min:1) integer Num\n@t(v:0)"; "member range replaces matching target bound")]
 #[test_case("@trait @range(min:\"9223372036854775808\") bigInteger t\n@t(\"9223372036854775808\")"; "quoted integer")]
 #[test_case("@trait @range(max:\"1.234567890123456789\") bigDecimal t\n@t(\"1.2345678901234567890\")"; "quoted decimal")]
+#[test_case("@trait @enum([{value:\"yes\", name:\"YES\"}]) string t\n@t(\"yes\")"; "legacy enum wire value")]
+#[test_case("@enum([{value:\"target\"}]) string Text\n@trait structure t { @enum([{value:\"member\"}]) v: Text }\n@t(v:\"member\")"; "member legacy enum replaces target enum")]
+#[test_case("@range(min: 2) intEnum E { ONE = 1\n}\n@trait structure t { @range(min: 1) v: E }\n@t(v: 1)"; "member range replaces intEnum target range")]
 #[test_case("@trait @length(min:1 max:1) blob t\n@t(\"AA==\")"; "one decoded blob byte")]
 #[test_case("@trait @length(max:1) blob t\n@t(\"AA\")"; "unpadded blob")]
 #[test_case("@trait @range(min:0) float t\n@t(\"Infinity\")"; "positive infinity satisfies minimum")]
@@ -228,6 +437,8 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([\"2016-12-31T23:59:59Z\", \"2016-12-31T23:59:60Z\", 1483228800, \"2017-01-01T00:00:00.1Z\", \"2016-12-31T23:59:60.1Z\"])"; "leap second distinct from adjacent epoch seconds")]
 #[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([\"1970-01-01T00:00:00.1234567891Z\", \"1970-01-01T00:00:00.1234567892Z\"])"; "timestamp fractions past nanoseconds remain distinct")]
 #[test_case("@trait structure t { child: Child }\nstructure Child { child: Child }\n@t(child:{child:{}})"; "finite recursive value")]
+#[test_case("@trait integer t\n@t(-0)"; "negative zero integer")]
+#[test_case("@trait bigDecimal t\n@t(-1.25E+0002)"; "padded exponent with plus sign")]
 fn accepts_valid_values(body: &str) {
     let doc = parse_document(&format!("{HEADER}{body} string S")).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
@@ -262,6 +473,568 @@ fn requires_bound_without_trait_application(id: &str, kind: &str, bound: &str, l
     ));
     assert!(to_json_ast(&model).unwrap_err().contains(&reason));
     assert!(to_idl(&model).unwrap_err().contains(&reason));
+}
+
+#[test_case("BOUND string S", "S", "length", "min", "0", "-1", "min must be nonnegative"; "negative length")]
+#[test_case("BOUND string S", "S", "length", "max", "0", "-1", "max must be nonnegative"; "negative maximum length")]
+#[test_case("BOUND string S", "S", "length", "min: 2, max", "2", "1", "min 2 exceeds max 1"; "reversed length")]
+#[test_case("BOUND integer S", "S", "range", "min: 2, max", "2", "1", "min 2 exceeds max 1"; "reversed range")]
+#[test_case("BOUND integer S", "S", "range", "min", "0", "0.5", "does not fit integer"; "fractional integer bound")]
+#[test_case("BOUND byte S", "S", "range", "max", "127", "256", "does not fit byte"; "byte overflow")]
+#[test_case("BOUND long S", "S", "range", "min", "-9223372036854775808", "-9223372036854775809", "does not fit long"; "long underflow")]
+#[test_case("BOUND float S", "S", "range", "max", "340282346638528859811704183484516925440", "340282346638528859811704183484516925441", "does not fit float"; "float bound compared before rounding")]
+#[test_case("BOUND double S", "S", "range", "min", "-1e308", "-1e309", "does not fit double"; "double underflow")]
+#[test_case("structure S { BOUND v: Byte }", "S$v", "range", "max", "127", "128", "does not fit byte"; "prelude member target")]
+#[test_case("short Small\n@mixin structure Source { v: Small }\nstructure S with [Source] {}\napply S$v BOUND", "S$v", "range", "min", "-32768", "-32769", "does not fit short"; "resolved inherited member target")]
+#[test_case("BOUND intEnum S { ONE = 1\n}", "S", "range", "max", "2147483647", "2147483648", "does not fit intEnum"; "intEnum bound overflow")]
+fn validates_bound_definition(
+    body: &str,
+    target: &str,
+    id: &str,
+    fields: &str,
+    valid: &str,
+    invalid: &str,
+    reason: &str,
+) {
+    let invalid_annotation = format!("@{id}({fields}: {invalid})");
+    let source = format!("{HEADER}{}", body.replace("BOUND", &invalid_annotation));
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&source[finding.primary.span.clone()], invalid_annotation);
+    let target = format!("example.schema#{target}");
+    assert!(
+        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue {target: id, reason: detail, ..}
+        if id == &target && detail.contains(reason)),
+        "{finding:?}"
+    );
+
+    let annotation = format!("@{id}({fields}: {valid})");
+    let doc = parse_document(&source.replace(&invalid_annotation, &annotation)).unwrap();
+    let mut model = assemble(&[("valid", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+    let field = fields.rsplit_once(", ").map_or(fields, |(_, field)| field);
+    let invalid_json = json.replace(
+        &format!("\"{field}\":{valid}"),
+        &format!("\"{field}\":{invalid}"),
+    );
+    assert!(from_json_ast(&invalid_json).unwrap_err().contains(reason));
+    let MetadataValue::Object(bounds) = model
+        .traits
+        .get_mut(&target)
+        .unwrap()
+        .get_mut(&format!("smithy.api#{id}"))
+        .unwrap()
+    else {
+        panic!("expected bounds");
+    };
+    *bounds.get_mut(field).unwrap() = MetadataValue::Number(invalid.into());
+    assert!(to_json_ast(&model).unwrap_err().contains(reason));
+    assert!(to_idl(&model).unwrap_err().contains(reason));
+}
+
+#[test_case("@trait @enum([{value:\"yes\", name:\"YES\"}]) string t", "\"yes\"", "\"YES\"", MetadataValue::String("YES".into()), "is not a member"; "legacy enum uses wire values")]
+#[test_case("@range(min:2) intEnum E { ONE = 1\nTWO = 2\n}\n@trait structure t { v: E }", r#"{"v":2}"#, r#"{"v":1}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Number("1".into()))])), "$.v: smithy.api#range min 2"; "intEnum membership must also satisfy range")]
+#[test_case("@trait @pattern(\"^ok$\") enum t { YES = \"ok\"\nNO = \"no\"\n}", "\"ok\"", "\"no\"", MetadataValue::String("no".into()), "does not match pattern"; "root string enum pattern")]
+#[test_case("@trait @length(min:2) enum t { LONG = \"ok\"\nSHORT = \"a\"\n}", "\"ok\"", "\"a\"", MetadataValue::String("a".into()), "$: smithy.api#length min 2"; "root string enum length")]
+#[test_case("@length(min:3) enum E { LONG = \"ok\"\nSHORT = \"a\"\n}\n@trait structure t { @length(min:2) v: E }", r#"{"v":"ok"}"#, r#"{"v":"a"}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::String("a".into()))])), "$.v: smithy.api#length min 2"; "member length replaces string enum length")]
+#[test_case("@trait @idRef(failWhenMissing: true) enum t { FOUND = \"example.schema#S\"\nRELATIVE = \"Relative\"\n}", "\"example.schema#S\"", "\"Relative\"", MetadataValue::String("Relative".into()), "expected absolute shape ID"; "string enum idRef syntax")]
+#[test_case("@trait @idRef(failWhenMissing: true) enum t { FOUND = \"example.schema#S\"\nMISSING = \"example.schema#Missing\"\n}", "\"example.schema#S\"", "\"example.schema#Missing\"", MetadataValue::String("example.schema#Missing".into()), "does not exist"; "string enum idRef existence")]
+#[test_case("@trait @enum([{value:\"legacy\", name:\"LEGACY\"}]) enum t { CURRENT = \"current\"\n}", "\"current\"", "\"legacy\"", MetadataValue::String("legacy".into()), "expected enum value"; "deprecated enum does not replace native enum")]
+#[test_case("@trait timestamp t", "\"0001-01-01T00:00:00Z\"", "\"0000-12-31T23:59:59Z\"", MetadataValue::String("0000-12-31T23:59:59Z".into()), "expected timestamp"; "timestamp calendar minimum")]
+#[test_case("@trait timestamp t", "\"9999-12-31T23:59:59.999z\"", "\"9999-12-31T23:59:59+00:00\"", MetadataValue::String("9999-12-31T23:59:59+00:00".into()), "expected timestamp"; "timestamp lowercase UTC without offset")]
+#[test_case("@trait timestamp t", "-62135596800", "-62135596800.0000000001", MetadataValue::Number("-62135596800.0000000001".into()), "expected timestamp"; "timestamp epoch minimum is inclusive")]
+#[test_case("@trait timestamp t", "253402300799.999", "253402300799.9990000000001", MetadataValue::Number("253402300799.9990000000001".into()), "expected timestamp"; "timestamp epoch maximum is inclusive and exact")]
+#[test_case("@trait timestamp t", "2.534023007999990e11", "2.534023008e11", MetadataValue::Number("2.534023008e11".into()), "expected timestamp"; "timestamp epoch maximum accepts exponent and trailing zero")]
+#[test_case("@trait timestamp t", "\"9999-12-31T23:59:59.9990000000000z\"", "\"9999-12-31T23:59:59.9990000000001Z\"", MetadataValue::String("9999-12-31T23:59:59.9990000000001Z".into()), "expected timestamp"; "timestamp calendar maximum is inclusive and exact")]
+#[test_case("@trait timestamp t", "\"9999-12-31T23:59:59.9989999999999Z\"", "\"+10000-01-01T00:00:00Z\"", MetadataValue::String("+10000-01-01T00:00:00Z".into()), "expected timestamp"; "timestamp calendar preserves precision below maximum")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }", r#"[-0.5,"1969-12-31T23:59:59.501z"]"#, r#"[-0.5,"1969-12-31t23:59:59.500z"]"#, MetadataValue::Array(vec![MetadataValue::Number("-0.5".into()), MetadataValue::String("1969-12-31t23:59:59.500z".into())]), "$[1]: duplicate item"; "lowercase timestamp equals exact epoch")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }", r#"["2016-12-31T23:59:60.1000000001Z","2016-12-31T23:59:60.1z"]"#, r#"["2016-12-31T23:59:60.1Z","2016-12-31T23:59:60.100z"]"#, MetadataValue::Array(vec![MetadataValue::String("2016-12-31T23:59:60.1Z".into()), MetadataValue::String("2016-12-31T23:59:60.100z".into())]), "$[1]: duplicate item"; "lowercase leap second keeps exact equality")]
+#[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2016-12-31T12:34:60Z\"", MetadataValue::String("2016-12-31T12:34:60Z".into()), "expected timestamp"; "leap second outside last UTC minute")]
+#[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-01-01T23:59:60Z\"", MetadataValue::String("2020-01-01T23:59:60Z".into()), "expected timestamp"; "leap second on wrong UTC date")]
+#[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-12-31T23:59:60Z\"", MetadataValue::String("2020-12-31T23:59:60Z".into()), "expected timestamp"; "leap second on unrecorded UTC date")]
+#[test_case("@mixin enum Base { INFERRED\n INHERITED = \"wire\"\n}\nenum E with [Base] { APPLIED }\napply E$APPLIED @enumValue(\"explicit\")\n@trait list t { member: E }", r#"["INFERRED","wire","explicit","wire"]"#, r#"["INFERRED","wire","explicit","INHERITED"]"#, MetadataValue::Array(["INFERRED","wire","explicit","INHERITED"].map(|s| MetadataValue::String(s.into())).into()), "$[3]: expected enum value"; "indexed effective string enum values")]
+#[test_case("intEnum E { ZERO = -0\n HI = 2147483647\n LO = -2147483648\n}\n@trait list t { member: E }", "[0,2147483647,-2147483648,0]", "[0,2147483647,-2147483648,0.0]", MetadataValue::Array(["0","2147483647","-2147483648","0.0"].map(|s| MetadataValue::Number(s.into())).into()), "$[3]: expected intEnum value"; "indexed intEnum values preserve integer node kind")]
+#[test_case("@trait union t { v: String }", r#"{"v":"ok"}"#, r#"{"v":null}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Null)])), "$.v: expected string"; "union string rejects null")]
+#[test_case("@mixin union Base { @range(max:5) selected: Num }\n@range(max:2) integer Num\n@trait union t with [Base] { other: Num }", r#"{"selected":5}"#, r#"{"selected":6}"#, MetadataValue::Object(BTreeMap::from([("selected".into(), MetadataValue::Number("6".into()))])), "$.selected: smithy.api#range max 5"; "inherited union member range replaces target range")]
+#[test_case("union U { text: String\n decimal: BigDecimal }\n@trait @uniqueItems list t { member: U }", r#"[{"decimal":1},{"text":"1e0"}]"#, r#"[{"decimal":1},{"decimal":"1e0"}]"#, MetadataValue::Array([MetadataValue::Number("1".into()), MetadataValue::String("1e0".into())].map(|node| MetadataValue::Object(BTreeMap::from([("decimal".into(), node)]))).into()), "$[1]: duplicate item"; "union unique items normalize selected target")]
+#[test_case("@range(min:-1e+0001,max:1e-0001) bigDecimal D\n@trait list t { member: D }", "[-10,0.1,0,-10,0.1]", "[-10,0.1,0,-10,0.100000000000000001]", MetadataValue::Array(["-10","0.1","0","-10","0.100000000000000001"].map(|s| MetadataValue::Number(s.into())).into()), "$[4]: smithy.api#range max 1e-0001"; "cached decimal bounds with signed padded exponents")]
+#[test_case("@range(min:-0e-0000,max:0e+0000) bigDecimal D\n@trait list t { member: D }", "[0,0.0,-0.0]", "[0,0.0,-0.0001]", MetadataValue::Array(["0","0.0","-0.0001"].map(|s| MetadataValue::Number(s.into())).into()), "$[2]: smithy.api#range min -0e-0000"; "cached bounds with signed zero exponents")]
+#[test_case("@trait structure t { @required v: Document }", r#"{"v":true}"#, r#"{"v":null}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Null)])), "$.v: unexpected null"; "required structure document rejects null")]
+#[test_case("@enum([{value:\"root\"}]) string Text\n@trait structure t { a: Text\n @enum([{value:\"member\"}]) b: Text\n c: Text }", r#"{"a":"root","b":"member","c":"root"}"#, r#"{"a":"root","b":"root","c":"root"}"#, MetadataValue::Object(BTreeMap::from([("a".into(), MetadataValue::String("root".into())), ("b".into(), MetadataValue::String("root".into())), ("c".into(), MetadataValue::String("root".into()))])), "$.b: \"root\" is not a member"; "legacy enum indexes effective member definitions separately")]
+#[test_case("@mixin structure Base { last: String }\nstructure Root with [Base] {}\nstructure Other { Last: String }\n@trait list t { @idRef(failWhenMissing:true,errorMessage:\"missing member\") member: String }", r#"["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$last"]"#, r#"["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$Last"]"#, MetadataValue::Array(["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$Last"].map(|s| MetadataValue::String(s.into())).into()), "$[2]: missing member"; "idRef member index is root local and case sensitive")]
+fn rejects_invalid_values_across_interchange(
+    schema: &str,
+    valid: &str,
+    invalid: &str,
+    invalid_node: MetadataValue,
+    reason: &str,
+) {
+    rejects_invalid_values(&format!("{schema}\n@t({invalid})"), reason);
+    let doc = parse_document(&format!("{HEADER}{schema}\n@t({valid}) string S")).unwrap();
+    let mut model = assemble(&[("valid", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+    let invalid_json = json.replace(
+        &format!("\"example.schema#t\":{valid}"),
+        &format!("\"example.schema#t\":{invalid}"),
+    );
+    assert_ne!(invalid_json, json);
+    assert!(from_json_ast(&invalid_json).unwrap_err().contains(reason));
+    let traits = model.traits.get_mut("example.schema#S").unwrap();
+    drop(traits.insert("example.schema#t".into(), invalid_node));
+    assert!(to_json_ast(&model).unwrap_err().contains(reason));
+    assert!(to_idl(&model).unwrap_err().contains(reason));
+}
+
+#[test_case("@trait integer t", "1", "+1", MetadataValue::Number("+1".into()), "$"; "integer leading plus")]
+#[test_case("@trait integer t", "1", "01", MetadataValue::Number("01".into()), "$"; "integer leading zero")]
+#[test_case("@trait bigInteger t", "12345678901234567890", "xyz", MetadataValue::Number("xyz".into()), "$"; "bigInteger nonnumeric text")]
+#[test_case("@trait bigDecimal t", "-1.25E+0002", "1e+", MetadataValue::Number("1e+".into()), "$"; "bigDecimal incomplete exponent")]
+#[test_case("@trait double t", r#""NaN""#, "NaN", MetadataValue::Number("NaN".into()), "$"; "double special requires string node")]
+#[test_case("@trait float t", "0.5", ".5", MetadataValue::Number(".5".into()), "$"; "float missing integer part")]
+#[test_case(
+    "intEnum E { A = 12345\n}\nlist Values { member: E }\n@trait structure t { v: Values }",
+    "{v:[12345]}", "+12345",
+    MetadataValue::Object(BTreeMap::from([(
+        "v".into(), MetadataValue::Array(vec![MetadataValue::Number("+12345".into())])
+    )])),
+    "$.v[0]"; "intEnum matching wire in nested list"
+)]
+#[test_case(
+    "union U { amount: BigDecimal }\n@trait map t { key: String, value: U }",
+    "{entry:{amount:1.0}}", "1.",
+    MetadataValue::Object(BTreeMap::from([(
+        "entry".into(), MetadataValue::Object(BTreeMap::from([(
+            "amount".into(), MetadataValue::Number("1.".into())
+        )]))
+    )])),
+    "$[\"entry\"].amount"; "decimal in map union value"
+)]
+#[test_case(
+    "@trait document t", r#"[{"some.key":1}]"#, "+1",
+    MetadataValue::Array(vec![MetadataValue::Object(BTreeMap::from([(
+        "some.key".into(), MetadataValue::Number("+1".into())
+    )]))]),
+    "$[0][\"some.key\"]"; "nested number in open Document"
+)]
+#[test_case(
+    "@trait structure t { doc: Document }", "{doc:{item:1}}", "01",
+    MetadataValue::Object(BTreeMap::from([(
+        "doc".into(), MetadataValue::Object(BTreeMap::from([(
+            "item".into(), MetadataValue::Number("01".into())
+        )]))
+    )])),
+    "$.doc.item"; "nested number in Document member"
+)]
+#[test_case(
+    "@trait structure t {}", "{}", "1e+",
+    MetadataValue::Object(BTreeMap::from([(
+        "unknown".into(), MetadataValue::Array(vec![MetadataValue::Number("1e+".into())])
+    )])),
+    "$.unknown[0]"; "nested number in unknown field"
+)]
+fn rejects_malformed_constructed_trait_numbers(
+    schema: &str,
+    valid: &str,
+    token: &str,
+    invalid_node: MetadataValue,
+    path: &str,
+) {
+    let doc = parse_document(&format!("{HEADER}{schema}\n@t({valid}) string S")).unwrap();
+    let mut model = assemble(&[("input", &doc)]).unwrap();
+    model.validate_trait_values().unwrap();
+    let traits = model.traits.get_mut("example.schema#S").unwrap();
+    *traits.get_mut("example.schema#t").unwrap() = invalid_node;
+    assert_eq!(
+        model.validate_trait_values(),
+        Err(DiagnosticKind::InvalidTraitValue {
+            target: "example.schema#S".into(),
+            trait_id: "example.schema#t".into(),
+            reason: format!("{path}: invalid number {token:?}"),
+        })
+    );
+    let wire_error = format!("invalid node number: {token}");
+    assert_eq!(to_idl(&model).unwrap_err(), wire_error);
+    assert_eq!(to_json_ast(&model).unwrap_err(), wire_error);
+}
+
+#[test]
+fn rejects_malformed_unknown_field_with_duplicate_schema_members() {
+    let source =
+        format!("{HEADER}@trait structure t {{ x: String }}\n@t(x: \"ok\", extra: [1]) string S");
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble_with_diagnostics(&[("input", &doc)]).model.unwrap();
+    let ResolvedShape::Structure(members) = model.shapes.get_mut("example.schema#t").unwrap()
+    else {
+        panic!("expected structure trait");
+    };
+    members.push(members[0].clone());
+    model.validate_trait_values().unwrap();
+
+    let value = model
+        .traits
+        .get_mut("example.schema#S")
+        .unwrap()
+        .get_mut("example.schema#t")
+        .unwrap();
+    let MetadataValue::Object(fields) = value else {
+        panic!("expected structure value");
+    };
+    *fields.get_mut("extra").unwrap() =
+        MetadataValue::Array(vec![MetadataValue::Number("1e+".into())]);
+    assert_eq!(
+        model.validate_trait_values(),
+        Err(DiagnosticKind::InvalidTraitValue {
+            target: "example.schema#S".into(),
+            trait_id: "example.schema#t".into(),
+            reason: r#"$.extra[0]: invalid number "1e+""#.into(),
+        })
+    );
+}
+
+#[test_case("", MAX_NODE_DEPTH, MetadataValue::Null, true; "64 arrays with a scalar leaf")]
+#[test_case("", MAX_NODE_DEPTH, MetadataValue::Object(BTreeMap::new()), false; "65 containers with an empty object leaf")]
+#[test_case("doc", MAX_NODE_DEPTH - 1, MetadataValue::Null, true; "64 containers across a typed parent")]
+#[test_case("doc", MAX_NODE_DEPTH, MetadataValue::Null, false; "65 containers across a typed parent")]
+#[test_case("unknown", MAX_NODE_DEPTH - 1, MetadataValue::Null, true; "64 containers through unknown field")]
+#[test_case("unknown", MAX_NODE_DEPTH, MetadataValue::Null, false; "65 containers through unknown field")]
+fn constructed_open_nodes_share_wire_depth_limit(
+    field: &str,
+    arrays: usize,
+    leaf: MetadataValue,
+    accepted: bool,
+) {
+    let schema = match field {
+        "" => "document t",
+        "doc" => "structure t { doc: Document }",
+        _ => "structure t {}",
+    };
+    let doc = parse_document(&format!("{HEADER}@trait {schema}\n@t({{}}) string S")).unwrap();
+    let mut model = assemble(&[("depth", &doc)]).unwrap();
+    let value = (0..arrays).fold(leaf, |child, _| MetadataValue::Array(vec![child]));
+    let value = if field.is_empty() {
+        value
+    } else {
+        MetadataValue::Object(BTreeMap::from([(field.into(), value)]))
+    };
+    *model
+        .traits
+        .get_mut("example.schema#S")
+        .unwrap()
+        .get_mut("example.schema#t")
+        .unwrap() = value;
+    if accepted {
+        model.validate_trait_values().unwrap();
+        assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+        let idl = to_idl(&model).unwrap();
+        let doc = parse_document(&idl["example.schema.smithy"]).unwrap();
+        let report = assemble_with_diagnostics(&[("round-trip", &doc)]);
+        if field == "unknown" {
+            let [finding] = report.diagnostics.as_slice() else {
+                panic!("{:?}", report.diagnostics);
+            };
+            assert_eq!(finding.severity(), Severity::Warning);
+            assert!(
+                matches!(&finding.kind, DiagnosticKind::UnknownTraitField(_, _, path) if path == "$.unknown")
+            );
+        } else {
+            assert_eq!(report.diagnostics.as_slice(), []);
+        }
+        assert_eq!(report.model.unwrap(), model);
+    } else {
+        let path = if field.is_empty() {
+            "$".into()
+        } else {
+            format!("$.{field}")
+        };
+        let path = path + &"[0]".repeat(MAX_NODE_DEPTH - usize::from(!field.is_empty()));
+        assert_eq!(
+            model.validate_trait_values(),
+            Err(DiagnosticKind::InvalidTraitValue {
+                target: "example.schema#S".into(),
+                trait_id: "example.schema#t".into(),
+                reason: format!("{path}: excessive node nesting"),
+            })
+        );
+        let wire_error = format!("node nesting exceeds {MAX_NODE_DEPTH} containers");
+        assert_eq!(to_idl(&model).unwrap_err(), wire_error);
+        assert_eq!(to_json_ast(&model).unwrap_err(), wire_error);
+    }
+}
+
+#[test_case("document t", "$[1][0]"; "open root array")]
+#[test_case("list t { member: Document }", "$[1][0]"; "typed root array")]
+fn locates_constructed_open_node_in_merged_application(schema: &str, path: &str) {
+    let definition =
+        parse_document(&format!("{HEADER}@trait {schema}\n@t([[1]]) string S")).unwrap();
+    let application = format!("{HEADER}apply S @t([[2]])");
+    let mut doc = parse_document(&application).unwrap();
+    let StatementKind::Apply { traits, .. } = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected apply statement");
+    };
+    let NodeKind::Array(items) = &mut traits[0].value.as_mut().unwrap().kind else {
+        panic!("expected trait array");
+    };
+    let NodeKind::Array(nested) = &mut items[0].kind else {
+        panic!("expected nested array");
+    };
+    nested[0].kind = NodeKind::Number("+2".into());
+    let report = assemble_with_diagnostics(&[("definition", &definition), ("application", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(finding.primary.source, "application");
+    assert_eq!(&application[finding.primary.span.clone()], "@t([[2]])");
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::InvalidTraitValue {
+            target: "example.schema#S".into(),
+            trait_id: "example.schema#t".into(),
+            reason: format!("{path}: invalid number \"+2\""),
+        }
+    );
+    assert!(report.model.is_none());
+}
+
+#[test_case(false; "direct shorthand trait with equal values")]
+#[test_case(true; "nested apply trait with a malformed first value")]
+fn rejects_duplicate_keys_in_constructed_trait_nodes(nested: bool) {
+    let definition = parse_document(&format!("{HEADER}@trait document t\nstring S")).unwrap();
+    let source = if nested {
+        format!(r#"{HEADER}apply S @t([{{key: 1, "other": 2}}, {{key: 3}}])"#)
+    } else {
+        format!(r#"{HEADER}@t(key: 1, "other": 1) string Direct"#)
+    };
+    let mut application = parse_document(&source).unwrap();
+    assert!(assemble(&[("definition", &definition), ("application", &application)]).is_ok());
+
+    let traits = match &mut application.statements.last_mut().unwrap().kind {
+        StatementKind::Shape(shape) => &mut shape.annotations.traits,
+        StatementKind::Apply { traits, .. } => traits,
+        _ => panic!("expected a trait application"),
+    };
+    let kind = match &mut traits[0].value.as_mut().unwrap().kind {
+        NodeKind::Array(items) => &mut items[0].kind,
+        kind => kind,
+    };
+    let NodeKind::Object(fields) = kind else {
+        panic!("expected trait object");
+    };
+    let [(first_key, first_value), (second_key, _)] = fields.as_mut_slice() else {
+        panic!("expected two object fields");
+    };
+    second_key.value.clone_from(&first_key.value);
+    if nested {
+        first_value.kind = NodeKind::Number("1e".into());
+    }
+    let first_span = first_key.span.clone();
+    let second_span = second_key.span.clone();
+
+    let report =
+        assemble_with_diagnostics(&[("definition", &definition), ("application", &application)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::DuplicateTraitObjectKey("key".into())
+    );
+    assert_eq!(finding.severity(), Severity::Error);
+    let first = finding.related.as_ref().unwrap();
+    assert_eq!(first.source, "application");
+    assert_eq!(first.span, first_span);
+    assert_eq!(&source[first.span.clone()], "key");
+    assert_eq!(finding.primary.source, "application");
+    assert_eq!(finding.primary.span, second_span);
+    assert_eq!(&source[finding.primary.span.clone()], "\"other\"");
+}
+
+#[test_case("document t", "nested", false; "later malformed Document value")]
+#[test_case("document t", "nested", true; "earlier malformed Document value")]
+#[test_case("structure t { doc: Document }", "doc", false; "later malformed Document member")]
+#[test_case("structure t { doc: Document }", "doc", true; "earlier malformed Document member")]
+#[test_case("structure t {}", "unknown", false; "later malformed unknown field")]
+#[test_case("structure t {}", "unknown", true; "earlier malformed unknown field")]
+fn rejects_malformed_numbers_during_trait_coalescing(
+    schema: &str,
+    key: &str,
+    malformed_first: bool,
+) {
+    let annotation = format!("@t({key}: [1])");
+    let definition = format!("{HEADER}@trait {schema}\n{annotation} string S");
+    let application = format!("{HEADER}apply S {annotation}");
+    let doc = parse_document(&definition).unwrap();
+    let mut applied = parse_document(&application).unwrap();
+    assert!(
+        assemble_with_diagnostics(&[("definition", &doc), ("apply", &applied)])
+            .model
+            .is_some()
+    );
+
+    let StatementKind::Apply { traits, .. } = &mut applied.statements.last_mut().unwrap().kind
+    else {
+        panic!("expected apply statement");
+    };
+    let NodeKind::Object(fields) = &mut traits[0].value.as_mut().unwrap().kind else {
+        panic!("expected trait object");
+    };
+    malform_first_array_number(&mut fields[0].1);
+
+    let mut files = [("definition", &doc), ("apply", &applied)];
+    if malformed_first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let conflict = &report.diagnostics[0];
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: "example.schema#S".into(),
+            trait_id: "example.schema#t".into(),
+        }
+    );
+    let related = conflict.related.as_ref().unwrap();
+    assert_eq!(related.source, files[0].0);
+    assert_eq!(conflict.primary.source, files[1].0);
+    let spans = if malformed_first {
+        [(&application, related), (&definition, &conflict.primary)]
+    } else {
+        [(&definition, related), (&application, &conflict.primary)]
+    };
+    for (source, location) in spans {
+        assert_eq!(&source[location.span.clone()], annotation);
+    }
+    if malformed_first {
+        let invalid = &report.diagnostics[1];
+        assert_eq!(&invalid.primary, related);
+        assert_eq!(
+            invalid.kind,
+            DiagnosticKind::InvalidTraitValue {
+                target: "example.schema#S".into(),
+                trait_id: "example.schema#t".into(),
+                reason: format!("$.{key}[0]: invalid number \"1e\""),
+            }
+        );
+    }
+}
+
+#[test_case("1", "1e", false; "incomplete exponent cannot coalesce")]
+#[test_case("1", "01", false; "leading zero cannot coalesce")]
+#[test_case("1e0", "1e+", false; "missing exponent digits cannot coalesce")]
+#[test_case("1", "1.0", false; "integer and decimal categories stay distinct")]
+#[test_case("0", "-0", true; "equal integers coalesce")]
+#[test_case("1.0", "1e0", true; "equal decimals coalesce")]
+fn merges_numeric_metadata_lexemes(left: &str, right: &str, merged: bool) {
+    let mut retained = MetadataValue::Number(left.into());
+    assert_eq!(retained.merge(MetadataValue::Number(right.into())), merged);
+    assert_eq!(retained, MetadataValue::Number(left.into()));
+}
+
+#[test]
+fn distinguishes_literal_unknown_fields_from_nested_paths() {
+    let annotation = r#"@t("a.b": [1], a: {b: [1]})"#;
+    let source = format!("{HEADER}@trait structure t {{}}\n{annotation} string S");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected annotated shape");
+    };
+    let NodeKind::Object(fields) = &mut shape.annotations.traits[0].value.as_mut().unwrap().kind
+    else {
+        panic!("expected trait object");
+    };
+    malform_first_array_number(&mut fields[0].1);
+    let NodeKind::Object(nested) = &mut fields[1].1.kind else {
+        panic!("expected nested object");
+    };
+    malform_first_array_number(&mut nested[0].1);
+
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let paths: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(&source[finding.primary.span.clone()], annotation);
+            match &finding.kind {
+                DiagnosticKind::InvalidTraitValue { reason, .. } => reason.as_str(),
+                DiagnosticKind::UnknownTraitField(_, _, path) => path.as_str(),
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            r#"$.a.b[0]: invalid number "1e""#,
+            "$.a",
+            r#"$["a.b"][0]: invalid number "1e""#,
+            r#"$["a.b"]"#,
+        ]
+    );
+}
+
+#[test_case("\"\"", r#"$[""]: unknown union member"#; "empty union key")]
+#[test_case(r#""a\"b\\c""#, r#"$["a\"b\\c"]: unknown union member"#; "escaped union key")]
+#[test_case("other", "$.other: unknown union member"; "union identifier key")]
+fn locates_unknown_union_keys(key: &str, reason: &str) {
+    rejects_invalid_values(
+        &format!("@trait union t {{ v: String }}\n@t({key}: \"x\")"),
+        reason,
+    );
+}
+
+fn malform_first_array_number(node: &mut Node) {
+    let NodeKind::Array(items) = &mut node.kind else {
+        panic!("expected array");
+    };
+    assert!(matches!(items[0].kind, NodeKind::Number(_)));
+    items[0].kind = NodeKind::Number("1e".into());
+}
+
+#[test]
+fn round_trips_null_document_union_payload() {
+    let source =
+        format!("{HEADER}document Payload\n@trait union t {{ v: Payload }}\n@t(v:null) string S");
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("input", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["example.schema#S"]["example.schema#t"],
+        MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Null)]))
+    );
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let doc = parse_document(&idl["example.schema.smithy"]).unwrap();
+    assert_eq!(assemble(&[("round-trip", &doc)]).unwrap(), model);
+}
+
+#[test_case("Relative", "expected absolute shape ID"; "missing namespace separator")]
+#[test_case("bad..ns#S", "invalid user shape ID"; "empty namespace segment")]
+#[test_case("example.schema#S$member", "invalid user shape ID"; "member suffix on root")]
+#[test_case("smithy.api#String", "invalid user shape ID"; "prelude root")]
+fn interchange_checks_absolute_root_ids(invalid: &str, reason: &str) {
+    let doc = parse_document("$version: \"2.0\"\nnamespace _1.good\nstring _2").unwrap();
+    let mut model = assemble(&[("valid", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(
+        from_json_ast(&json.replace("_1.good#_2", invalid))
+            .unwrap_err()
+            .contains(reason)
+    );
+    let shape = model.shapes.remove("_1.good#_2").unwrap();
+    drop(model.shapes.insert(invalid.into(), shape));
+    assert!(to_json_ast(&model).unwrap_err().contains(reason));
+    assert!(to_idl(&model).unwrap_err().contains(reason));
 }
 
 #[test_case("@discriminated", "@discriminated(\"__type\")"; "omitted first")]
@@ -322,6 +1095,24 @@ fn reports_duplicate_at_the_contributing_apply() {
 }
 
 #[test]
+fn orders_merged_trait_findings_by_first_application() {
+    let source = format!(
+        "{HEADER}@trait list zList {{ member: String }}\n@trait boolean aFlag\n\
+         @zList([\"ok\"]) @aFlag(1) string S\napply S @zList([2])"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let [list, flag] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&source[list.primary.span.clone()], "@zList([2])");
+    assert_eq!(&source[flag.primary.span.clone()], "@aFlag(1)");
+    assert!(list.kind.to_string().contains("$[1]: expected string"));
+    assert!(flag.kind.to_string().contains("$: expected boolean"));
+}
+
+#[test]
 fn reports_invalid_pattern_without_an_application() {
     let doc = parse_document(&format!("{HEADER}@pattern(\"[\") string Text")).unwrap();
     let error = assemble(&[("input", &doc)]).unwrap_err();
@@ -348,28 +1139,70 @@ fn diagnoses_shared_invalid_pattern_at_each_definition() {
     assert!(second.kind.to_string().contains("invalid pattern"));
 }
 
-#[test]
-fn checks_pattern_through_repeated_collection_items() {
-    let alternatives = (0..160)
-        .map(|i| format!("item{i}"))
-        .collect::<Vec<_>>()
-        .join("|");
-    let items = vec!["\"item159\""; 1000].join(",");
+#[test_case(false; "target pattern")]
+#[test_case(true; "member override")]
+fn checks_pattern_through_repeated_collection_items(use_override: bool) {
+    let pattern = format!("@pattern(\"^ok$|^[{}]$\")", "a".repeat(64_000));
+    let (member, target) = if use_override {
+        (pattern.as_str(), "@pattern(\"^no$\")")
+    } else {
+        ("", pattern.as_str())
+    };
+    let items = vec!["\"ok\""; 1000].join(",");
     let source = format!(
-        "{HEADER}@trait list t {{ member: Text }}\n\
-        @pattern(\"^({alternatives})$\") string Text\n@t([{items}]) string S"
+        "{HEADER}@trait list t {{ {member} member: Text }}\n\
+        {target} string Text\n@t([{items}]) string S"
     );
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
     let json = to_json_ast(&model).unwrap();
     assert_eq!(from_json_ast(&json).unwrap(), model);
-    let invalid = json.replacen("\"item159\"", "\"other\"", 1);
+    let invalid = json.replacen("\"ok\"", "\"no\"", 1);
     assert!(
         from_json_ast(&invalid)
             .unwrap_err()
             .contains("$[0]: does not match pattern")
     );
     assert!(to_idl(&model).is_ok());
+}
+
+#[test_case("max", "1E+", "1", true, false; "short power below wide positive maximum")]
+#[test_case("min", "1E-", "1", true, false; "short power above wide negative minimum")]
+#[test_case("min", "1E+", "1", false, false; "wide positive minimum preserves text")]
+#[test_case("max", "-1E+", "-1", false, false; "negative coefficient reverses power ordering")]
+#[test_case("max", "1E+", "1", false, true; "wide supplied power exceeds short maximum")]
+fn checks_range_with_wide_exponents(
+    bound: &str,
+    prefix: &str,
+    short: &str,
+    accepted: bool,
+    wide_value: bool,
+) {
+    let wide = format!("{prefix}{}", "9".repeat(4096));
+    let (limit, actual) = if wide_value {
+        (short, wide.as_str())
+    } else {
+        (wide.as_str(), short)
+    };
+    let values = vec![actual; if accepted { 1024 } else { 1 }].join(",");
+    let body = format!(
+        "@range({bound}:{limit}) bigDecimal D\n@trait list t {{ member: D }}\n@t([{values}])"
+    );
+    if accepted {
+        accepts_valid_values(&body);
+    } else {
+        let reason = format!("$[0]: smithy.api#range {bound} {limit}, found {actual}");
+        rejects_invalid_values(&body, &reason);
+    }
+}
+
+#[test_case("1e9", &format!("0.{}1e100", "0".repeat(90)); "offset cancels width gap")]
+#[test_case("1e1000000000000000000000000000000000000000", "10e999999999999999999999999999999999999999"; "positive exponent carry")]
+#[test_case("1e-1000000000000000000000000000000000000000", "0.1e-999999999999999999999999999999999999999"; "negative exponent borrow")]
+fn checks_equal_range_endpoints_with_different_exponents(limit: &str, actual: &str) {
+    accepts_valid_values(&format!(
+        "@trait @range(min:{limit},max:{limit}) bigDecimal t\n@t({actual})"
+    ));
 }
 
 #[test_case("Relative", "expected absolute shape ID"; "invalid idRef grammar")]
@@ -398,6 +1231,7 @@ fn interchange_checks_id_refs(invalid: &str, reason: &str) {
 #[test_case("example.schema#f", "0", "\"Infinity\"", "range max"; "special float")]
 #[test_case("example.schema#p", "\"ok\"", "\"no\"", "does not match pattern"; "pattern")]
 #[test_case("smithy.api#auth", "[\"smithy.api#noAuth\"]", "[\"smithy.api#noAuth\",\"smithy.api#noAuth\"]", "duplicate item"; "prelude uniqueness")]
+#[test_case("smithy.api#trait", r#"{"breakingChanges":[{"change":"add"},{"change":"add"}]}"#, r#"{"breakingChanges":[{"change":"add"},{"change":"ADD"}]}"#, "$.breakingChanges[1].change: expected enum value"; "private prelude enum membership")]
 fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: &str) {
     let json = format!(
         r#"{{"smithy":"2.0","shapes":{{
@@ -413,6 +1247,33 @@ fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: 
     assert!(to_idl(&model).is_ok());
     let error = from_json_ast(&json.replace("VALUE", invalid)).unwrap_err();
     assert!(error.contains(reason), "{error}");
+}
+
+#[test_case("enum E {\n", "v", "", "}\n", "v1023"; "native enum wire value")]
+#[test_case("@enum([\n", "{value:\"v", "\"},", "]) string E\n", "v1023"; "legacy enum wire value")]
+#[test_case("@idRef(failWhenMissing:true) string E\nstructure Wide {\n", "v", ": String", "}\n", "example.schema#Wide$v1023"; "idRef member name")]
+fn checks_repeated_values_against_wide_definitions(
+    opening: &str,
+    member_prefix: &str,
+    member_suffix: &str,
+    closing: &str,
+    wire: &str,
+) {
+    let mut source = format!("{HEADER}{opening}");
+    for i in 0..1024 {
+        writeln!(source, "{member_prefix}{i}{member_suffix}").unwrap();
+    }
+    let values = vec![format!("{wire:?}"); 1024].join(",");
+    write!(
+        source,
+        "{closing}@trait list t {{ member: E }}\n@t([{values}]) string S"
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("enum", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
 }
 
 #[test]
@@ -444,8 +1305,82 @@ fn validates_wide_objects_and_orders_unknown_fields() {
 }
 
 #[test]
+fn orders_sparse_wide_structure_findings_at_contributing_application() {
+    let mut source = format!(
+        "{HEADER}@pattern(\"^root$\") string Text\n\
+         @mixin structure Base {{ @pattern(\"^member$\") zValue: Text }}\n\
+         structure Row with [Base] {{\n@required yMissing: String\n"
+    );
+    for i in 0..1024 {
+        writeln!(source, "f{i}: String").unwrap();
+    }
+    let rows = vec![r#"{zValue:"member",yMissing:"set",aNull:"set"}"#; 1024].join(",");
+    write!(
+        source,
+        "@required aNull: String\n}}\n@trait list records {{ member: Row }}\n\
+         @records([{rows}]) string S"
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("rows", &doc)]).unwrap();
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+
+    let annotation = r#"@records([{zExtra:1,aNull:null,zValue:"root",aExtra:2}])"#;
+    let application = format!("{HEADER}apply S {annotation}");
+    let apply = parse_document(&application).unwrap();
+    let report = assemble_with_diagnostics(&[("rows", &doc), ("apply", &apply)]);
+    assert!(report.model.is_none());
+    let reasons: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.primary.source, "apply");
+            assert_eq!(&application[finding.primary.span.clone()], annotation);
+            match &finding.kind {
+                DiagnosticKind::InvalidTraitValue { reason, .. } => reason,
+                DiagnosticKind::UnknownTraitField(_, _, path) => path,
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            r#"$[1024].zValue: does not match pattern "^member$""#,
+            "$[1024]: missing required member yMissing",
+            "$[1024].aNull: unexpected null",
+            "$[1024].aExtra",
+            "$[1024].zExtra",
+        ]
+    );
+}
+
+#[test_case("1024.0001", false; "distinct decimal")]
+#[test_case("1024e0", true; "equivalent decimal")]
+fn checks_typed_uniqueness_of_sparse_wide_structures(last: &str, duplicate: bool) {
+    let mut schema = String::from("structure Row {\n");
+    for i in 0..1024 {
+        writeln!(schema, "f{i}: String").unwrap();
+    }
+    let mut rows = String::new();
+    for i in 1..=1024 {
+        write!(rows, "{{amount:{i}}},").unwrap();
+    }
+    let body = format!(
+        "{schema}amount: BigDecimal\n}}\n@trait @uniqueItems list t {{ member: Row }}\n\
+         @t([{rows}{{amount:{last:?}}}])"
+    );
+    if duplicate {
+        rejects_invalid_values(&body, "$[1024]: duplicate item");
+    } else {
+        accepts_valid_values(&body);
+    }
+}
+
+#[test]
 fn traverses_recursive_schema_to_node_depth_limit() {
-    let depth = rusty_smithy_ast::MAX_NODE_DEPTH;
+    let depth = MAX_NODE_DEPTH;
     let value = format!(
         "{}{{}}{}",
         "{child:".repeat(depth - 1),
@@ -454,6 +1389,87 @@ fn traverses_recursive_schema_to_node_depth_limit() {
     accepts_valid_values(&format!(
         "@trait structure t {{ child: Child }}\nstructure Child {{ child: Child }}\n@t({value})"
     ));
+}
+
+#[test_case(false, false; "duplicate at the limit")]
+#[test_case(true, false; "over-limit duplicates")]
+#[test_case(true, true; "over-limit arrays do not lower descendants")]
+fn assembles_constructed_unique_items_at_depth_boundary(over_limit: bool, array_leaf: bool) {
+    let nest = |mut leaf: Node| {
+        if array_leaf {
+            leaf.kind = NodeKind::Array(vec![Node {
+                span: leaf.span.clone(),
+                kind: NodeKind::ShapeId("Missing".into()),
+            }]);
+        }
+        (2..MAX_NODE_DEPTH + usize::from(over_limit)).fold(leaf, |child, _| Node {
+            span: child.span.clone(),
+            kind: NodeKind::Object(vec![(
+                rusty_smithy_ast::SpannedText {
+                    value: "child".into(),
+                    span: child.span.clone(),
+                },
+                child,
+            )]),
+        })
+    };
+    let source = format!(
+        "{HEADER}structure Row {{ child: Row, note: String }}\n\
+         @trait @uniqueItems list t {{ member: Row }}\n@t([{{note: \"seed\"}}]) string S"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected shape");
+    };
+    let NodeKind::Array(items) = &mut shape.annotations.traits[0].value.as_mut().unwrap().kind
+    else {
+        panic!("expected trait array");
+    };
+    let leaf = items.pop().unwrap();
+    let span = leaf.span.clone();
+    items.push(nest(leaf));
+    let annotation = "@t([{note: \"seed\"}])";
+    let application = format!("{HEADER}apply S {annotation}");
+    let mut apply = parse_document(&application).unwrap();
+    let StatementKind::Apply { traits, .. } = &mut apply.statements.last_mut().unwrap().kind else {
+        panic!("expected apply statement");
+    };
+    let NodeKind::Array(items) = &mut traits[0].value.as_mut().unwrap().kind else {
+        panic!("expected trait array");
+    };
+    let leaf = items.pop().unwrap();
+    let applied_span = leaf.span.clone();
+    items.push(nest(leaf));
+
+    let report = assemble_with_diagnostics(&[("constructed", &doc), ("apply", &apply)]);
+    assert!(report.model.is_none());
+    if over_limit {
+        assert_eq!(report.diagnostics.len(), 2, "{:?}", report.diagnostics);
+        for (finding, (source, span)) in report
+            .diagnostics
+            .iter()
+            .zip([("constructed", span), ("apply", applied_span)])
+        {
+            assert_eq!(finding.severity(), Severity::Error);
+            assert_eq!(finding.primary.source, source);
+            assert_eq!(finding.primary.span, span);
+            assert_eq!(finding.kind, DiagnosticKind::NodeDepthExceeded);
+        }
+    } else {
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{:?}", report.diagnostics);
+        };
+        assert_eq!(finding.primary.source, "apply");
+        assert_eq!(&application[finding.primary.span.clone()], annotation);
+        assert_eq!(
+            finding.kind,
+            DiagnosticKind::InvalidTraitValue {
+                target: "example.schema#S".into(),
+                trait_id: "example.schema#t".into(),
+                reason: "$[1]: duplicate item".into(),
+            }
+        );
+    }
 }
 
 #[test_case("count: 2", Severity::Error, "$[1].count"; "invalid member after merge")]
