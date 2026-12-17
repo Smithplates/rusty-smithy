@@ -30,11 +30,68 @@ impl Step<'_> {
     }
 }
 
-type Choices = Rc<BTreeMap<*const (), &'static str>>;
+type Choices = Rc<Conditions>;
+pub(super) type Candidates = BTreeMap<usize, Choices>;
 
-// A possible emission can require a particular value on its endpoint.
-// Complementary emissions of the same vertex remove that restriction.
-pub(super) type Candidates = BTreeMap<usize, Option<&'static str>>;
+// A traversal can change the emitted vertex without changing which error
+// made it reachable. Keep one bounded conjunction per retained vertex.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub(super) struct Conditions {
+    required: BTreeMap<*const (), &'static str>,
+    incomplete: bool,
+}
+
+impl Conditions {
+    fn retained(choices: &Choices) -> Choices {
+        const LIMIT: usize = 8;
+        if choices.required.len() <= LIMIT {
+            return Rc::clone(choices);
+        }
+        Rc::new(Self {
+            required: choices
+                .required
+                .iter()
+                .take(LIMIT)
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            incomplete: true,
+        })
+    }
+
+    fn unconditional(&self) -> bool {
+        !self.incomplete && self.required.is_empty()
+    }
+
+    // Only complementary values of the same endpoint exhaust its domain.
+    // For unrelated paths keep common requirements as necessary, not sufficient.
+    fn include(&mut self, other: &Self) {
+        if self.unconditional() || self == other {
+            return;
+        }
+        if other.unconditional() {
+            *self = Self::default();
+            return;
+        }
+        let complementary =
+            !self.incomplete && !other.incomplete && self.required.keys().eq(other.required.keys());
+        let count = self.required.len();
+        self.required
+            .retain(|k, v| other.required.get(k) == Some(v));
+        self.incomplete = !complementary || self.required.len() + 1 != count;
+    }
+
+    fn satisfied(&self, mut choice: impl FnMut(*const ()) -> Option<&'static str>) -> Option<bool> {
+        let mut known = !self.incomplete;
+        for (&identity, &required) in &self.required {
+            match choice(identity) {
+                Some(value) if value != required => return Some(false),
+                None => known = false,
+                Some(_) => {}
+            }
+        }
+        known.then_some(true)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Capture {
@@ -96,7 +153,7 @@ impl<'a> Effects<'a> {
         }
         self.size += 1;
         for state in [&before, after] {
-            self.size += state.choices.len();
+            self.size += state.choices.required.len();
             for capture in state.captures.values() {
                 let set = &capture.definite;
                 if self.sets.insert(Rc::as_ptr(set).cast()) {
@@ -164,7 +221,7 @@ enum Source<'a> {
     Candidates(Rc<Candidates>, usize),
     Union(usize, std::slice::Iter<'a, Selector<'a>>, Coverage),
     ErrorUnion(Box<ErrorUnion<'a>>),
-    Recursive(&'a [Step<'a>], VecDeque<usize>, Matches),
+    Recursive(&'a [Step<'a>], VecDeque<(usize, Choices)>, Matches),
     TopDown(&'a [Predicate<'a>], Walk<'a>),
 }
 
@@ -302,24 +359,18 @@ impl<'a> Frame<'a> {
         // Backtrack assumptions, not stores, when resuming a sibling path.
         if !Rc::ptr_eq(&self.choices, &context.bindings.choices) {
             Rc::make_mut(&mut context.bindings).choices = Rc::clone(&self.choices);
+            // A sibling may reach the same continuation with different pins.
+            context.writes += 1;
         }
         let receiver = Some(index);
         match &mut self.source {
             Source::Shapes(values) => Some((values.next()?, self.tail)),
             Source::Candidates(values, next) => loop {
-                let (&i, &choice) = values.range(*next..).next()?;
+                let (&i, conditions) = values.range(*next..).next()?;
                 *next = i + 1;
-                if let Some(required) = choice {
-                    let identity = std::ptr::from_ref(&context.graph.nodes[i]).cast();
-                    if let Some(value) = context.choice(identity) {
-                        if value != required {
-                            continue;
-                        }
-                    } else {
-                        context.pin(identity, required);
-                    }
+                if context.accepts(conditions) {
+                    return Some((i, self.tail));
                 }
-                return Some((i, self.tail));
             },
             Source::ErrorUnion(union) => {
                 self.seen.clear();
@@ -356,7 +407,12 @@ impl<'a> Frame<'a> {
                 ))
             }
             Source::Recursive(steps, queue, _) => {
-                Some((queue.pop_front()?, Path { steps, receiver }))
+                let (i, choices) = queue.pop_front()?;
+                if !Rc::ptr_eq(&choices, &self.choices) {
+                    Rc::make_mut(&mut context.bindings).choices = choices;
+                    context.writes += 1;
+                }
+                Some((i, Path { steps, receiver }))
             }
             Source::TopDown(args, walk) => {
                 let i = walk.top_down(
@@ -377,13 +433,13 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn receive(&mut self, i: usize) -> Option<Path<'a>> {
+    fn receive(&mut self, i: usize, choices: &Choices) -> Option<Path<'a>> {
         self.received += 1;
         if let Source::Recursive(_, queue, visited) = &mut self.source {
             if !visited.insert(i) {
                 return None;
             }
-            queue.push_back(i);
+            queue.push_back((i, Conditions::retained(choices)));
         }
         Some(self.tail)
     }
@@ -443,7 +499,7 @@ impl<'a> Context<'a> {
         {
             return Some(value);
         }
-        self.bindings.choices.get(&identity).copied()
+        self.bindings.choices.required.get(&identity).copied()
     }
 
     fn probe(&self, before: &Rc<Bindings<'a>>, value: Option<&'static str>) -> Self {
@@ -477,8 +533,37 @@ impl<'a> Context<'a> {
     }
 
     fn pin(&mut self, identity: *const (), error: &'static str) {
+        self.writes += 1;
         let bindings = Rc::make_mut(&mut self.bindings);
-        let _ = Rc::make_mut(&mut bindings.choices).insert(identity, error);
+        let _ = Rc::make_mut(&mut bindings.choices)
+            .required
+            .insert(identity, error);
+    }
+
+    fn accepts(&mut self, conditions: &Conditions) -> bool {
+        if let Some(hit) = conditions.satisfied(|identity| self.choice(identity)) {
+            return hit;
+        }
+        if self.probe != Some(Evidence::Possible) {
+            return false;
+        }
+        for (&identity, &required) in &conditions.required {
+            if self.choice(identity).is_none() {
+                self.pin(identity, required);
+            }
+        }
+        if conditions.incomplete {
+            self.mark_incomplete();
+        }
+        true
+    }
+
+    fn mark_incomplete(&mut self) {
+        if !self.bindings.choices.incomplete {
+            self.writes += 1;
+            let bindings = Rc::make_mut(&mut self.bindings);
+            Rc::make_mut(&mut bindings.choices).incomplete = true;
+        }
     }
 
     pub(super) fn shapes<'b>(
@@ -502,13 +587,11 @@ impl<'a> Context<'a> {
                     if let Some(values) = &capture.possible
                         && !definite.contains(&i)
                     {
-                        let Some(required) = values[&i] else {
+                        let Some(hit) = values[&i].satisfied(|identity| scope.choice(identity))
+                        else {
                             return Some(None);
                         };
-                        let Some(choice) = scope.choice(std::ptr::from_ref(node).cast()) else {
-                            return Some(None);
-                        };
-                        if choice != required {
+                        if !hit {
                             return None;
                         }
                     }
@@ -537,12 +620,15 @@ impl<'a> Context<'a> {
 
     fn collect_candidates(&mut self, i: usize, arg: &'a Selector<'a>, output: &mut Candidates) {
         let _ = self.run(i, &arg.steps, &mut |j, ctx| {
-            let identity = std::ptr::from_ref(&ctx.graph.nodes[j]).cast();
-            let choice = ctx.bindings.choices.get(&identity).copied();
-            let prior = output.entry(j).or_insert(choice);
-            if *prior != choice {
-                *prior = None;
-            }
+            let choices = &ctx.bindings.choices;
+            let _ = output
+                .entry(j)
+                .and_modify(|prior| {
+                    if prior != choices {
+                        Rc::make_mut(prior).include(choices);
+                    }
+                })
+                .or_insert_with(|| Conditions::retained(choices));
             false
         });
     }
@@ -555,21 +641,21 @@ impl<'a> Context<'a> {
             self.collect_candidates(i, arg, &mut values);
             let definite: Matches = values
                 .iter()
-                .filter_map(|(&j, choice)| choice.is_none().then_some(j))
+                .filter_map(|(&j, choice)| choice.unconditional().then_some(j))
                 .collect();
             return Capture {
                 possible: (values.len() != definite.len()).then(|| Rc::new(values)),
                 definite: Rc::new(definite),
             };
         }
-        let possible = (self.probe.is_none()
-            && self.graph.has_required_traits
+        let possible = (self.graph.has_required_traits
             && (arg.stream_len != 0 || arg.reads_error_value()))
         .then(|| self.candidates(std::iter::once(i), arg, &self.bindings));
         let definite = self.capture(i, arg);
         let mut possible = possible.filter(|values| values.keys().any(|j| !definite.contains(j)));
         if let Some(values) = &mut possible {
-            Rc::make_mut(values).extend(definite.iter().map(|&j| (j, None)));
+            let always = Choices::default();
+            Rc::make_mut(values).extend(definite.iter().map(|&j| (j, Rc::clone(&always))));
         }
         Capture { definite, possible }
     }
@@ -703,9 +789,14 @@ impl<'a> Context<'a> {
         if let Some(evidence) = self.probe {
             if step.is_local() {
                 let endpoint = OnceCell::new();
+                let outcomes =
+                    choices(Some(self), &endpoint, |scope| step.local_match(node, scope));
+                // Satisfying the error pins cannot prove an unrelated unknown.
+                if evidence == Evidence::Possible && outcomes.contains(&None) {
+                    self.mark_incomplete();
+                }
                 let [client, server] =
-                    choices(Some(self), &endpoint, |scope| step.local_match(node, scope))
-                        .map(|hit| hit.unwrap_or(evidence == Evidence::Possible));
+                    outcomes.map(|hit| hit.unwrap_or(evidence == Evidence::Possible));
                 if client == server {
                     return client;
                 }
@@ -725,9 +816,14 @@ impl<'a> Context<'a> {
                     .requires_error()
                     .then(|| self.choice(std::ptr::from_ref(node).cast()))
                     .flatten();
-                return graph
-                    .error_filter((i, choice), step)
-                    .unwrap_or(evidence == Evidence::Possible);
+                if let Some(hit) = graph.error_filter((i, choice), step) {
+                    return hit;
+                }
+                if evidence == Evidence::Possible {
+                    self.mark_incomplete();
+                    return true;
+                }
+                return false;
             }
         }
         match step {
@@ -784,7 +880,7 @@ impl<'a> Context<'a> {
             loop {
                 let Some((step, tail)) = path.steps.split_first() else {
                     if let Some(receiver) = path.receiver {
-                        if let Some(next) = pending[receiver].receive(i) {
+                        if let Some(next) = pending[receiver].receive(i, &self.bindings.choices) {
                             path = next;
                             continue;
                         }
@@ -856,7 +952,7 @@ impl<'a> Context<'a> {
             Step::Get(name) => {
                 // A later store may replace this binding during iteration.
                 let capture = self.bindings.captures.get(name)?;
-                if self.probe == Some(Evidence::Possible)
+                if self.probe.is_some()
                     && let Some(values) = &capture.possible
                 {
                     return Some(Source::Candidates(Rc::clone(values), 0));
@@ -905,9 +1001,11 @@ impl<'a> Context<'a> {
                 }
                 Source::Shapes(Box::new(sets.into_iter().flat_map(shared_shapes)))
             }
-            Step::Recursive(arg, _) => {
-                Source::Recursive(&arg.steps, VecDeque::from([i]), Matches::new())
-            }
+            Step::Recursive(arg, _) => Source::Recursive(
+                &arg.steps,
+                VecDeque::from([(i, Rc::clone(&self.bindings.choices))]),
+                Matches::new(),
+            ),
             Step::TopDown(args) => Source::TopDown(args, Walk::new(i)),
             Step::Neighbor(reverse, labels) => {
                 Source::Shapes(Box::new(graph.nodes[i].neighbors(*reverse, labels)))

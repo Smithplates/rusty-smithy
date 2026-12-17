@@ -448,6 +448,27 @@ fn captured_double_negation(error: &str) {
     );
 }
 
+const PINNED_TOPDOWN: &str =
+    "operation $e(-[error]-> [trait|error=client]) :topdown(*, [var|e] :not(${e}))";
+const PINNED_NEGATION: &str =
+    "operation $e(-[error]-> [trait|error=client]) :not([var|e] :not(${e}))";
+const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] < operation) :not(${e} -[error]-> [trait|error=server])";
+
+#[test_case(PINNED_TOPDOWN, false; "pinned member prevents topdown disqualification")]
+#[test_case(PINNED_NEGATION, false; "pinned member defeats inner negation")]
+#[test_case(RETURNED_OPERATION, false; "operation remembers originating client")]
+#[test_case("operation $e(-[error]-> [trait|error=client, server] [trait|sensitive]) [var|e]", true; "unknown filter cannot prove captured presence")]
+#[test_case("operation $e(-[error]-> [trait|error=client] [trait|sensitive]) :not(-[error]-> [trait|error=client] :not(${e}))", true; "pinning client cannot prove an unrelated filter")]
+#[test_case("operation $e(:recursive(:is(-[error]-> [trait|error=client], structure < operation)) operation) :not(${e} -[error]-> [trait|error=server])", false; "queued recursive traversal remembers client")]
+#[test_case("operation $e(-[error]-> [trait|error=client] < operation) :not([var|e] :not(:in(${e})))", false; "pinned operation satisfies membership")]
+#[test_case("operation $e(-[error]-> [trait|error=client] < operation) :not([var|e] :not($f(${e}) ${f}))", false; "definite nested binding sees pinned member")]
+#[test_case("operation $e(-[error]-> [trait|error=client] < operation) :not(${e} -[error]-> [trait|error=client])", true; "operation can revisit originating client")]
+#[test_case("operation $e(-[error]-> [trait|error=client] < operation) $f(${e}) :not([var|f] -[error]-> [trait|error=server])", false; "copied operation projection retains client")]
+#[test_case("operation :not($e(-[error]-> [trait|error=client] < operation) $f(${e}) ${f} -[error]-> [trait|error=server])", false; "replayed nested capture retains client")]
+fn conditional_endpoint(selector: &str, rejected: bool) {
+    check_incomplete_relationship(selector, MISSING_ERROR, None, rejected);
+}
+
 #[test_case(":not(${e})", true; "possible member defeats negation")]
 #[test_case(":topdown(*, ${e})", true; "possible member disqualifies topdown")]
 #[test_case(":topdown($s(*), -[error]-> [trait|error=client])", true; "possible error disqualifies streaming topdown")]
@@ -471,6 +492,9 @@ fn conditional_capture(assertion: &str, rejected: bool) {
     );
 }
 
+#[test_case(PINNED_TOPDOWN, None, None; "resolved membership agrees with topdown")]
+#[test_case(PINNED_NEGATION, None, None; "resolved membership agrees with negation")]
+#[test_case(RETURNED_OPERATION, None, None; "resolved operation revisits same error")]
 #[test_case(ROOT_CONTRADICTION, None, None; "resolved root cannot change error value")]
 #[test_case(CAPTURED_ROOT, None, None; "resolved conditional root cannot change error value")]
 #[test_case("operation $e(-[error]-> [trait|error=client]) :topdown(*, ${e})", Some("example#S"), None; "resolved topdown disqualifier")]
@@ -693,6 +717,10 @@ fn resolved_error_trait_key_sets(extra: &str, rejected: Option<&str>) {
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client] < operation, [id|name=B][trait|error=server] < operation))"; "distinct prefixes reach same operation")]
 #[test_case("operation:in(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server] < operation) :is(< operation, operation))"; "membership suffix cannot combine independent errors")]
+#[test_case(RETURNED_OPERATION; "either error can lead back to operation")]
+#[test_case("operation $s(*) $e(-[error]-> [trait|error=client] ${s}) :not(${e} -[error]-> [id|name=A] [trait|error=server])"; "second client can replay the same operation read")]
+#[test_case("operation $e(:is(-[error]-> [id|name=A] [trait|error=client], -[error]-> [id|name=B] [trait|error=server]) < operation) [var|e]"; "independent conditions cannot prove captured presence")]
+#[test_case("operation $e(-[error]-> [id|name=A] [trait|error=client] < operation) :not(${e} -[error]-> [id|name=B] [trait|error=server])"; "originating client does not constrain another error")]
 fn separate_errors_cannot_complete_each_others_union(selector: &str) {
     let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
     let document = parse_document(&text).unwrap();
