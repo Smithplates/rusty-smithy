@@ -195,7 +195,9 @@ impl Model {
                 _ => {}
             }
         }
-        while let Some(id) = terminating.pop() {
+        while !pending_unions.is_empty()
+            && let Some(id) = terminating.pop()
+        {
             if let Some(containers) = parents.remove(id) {
                 for parent in containers {
                     // A union needs one terminating alternative, a structure
