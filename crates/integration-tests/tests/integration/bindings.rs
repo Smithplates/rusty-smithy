@@ -128,6 +128,7 @@ fn binds_eligible_targets_before_they_are_resolved(body: &str, shape: &str, targ
 #[test_case("structure S with [Unknown] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown mixin")]
 #[test_case("operation O {input := with [Unknown] {$id}}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown inline mixin")]
 #[test_case("@mixin structure M with [Unknown] {}\nstructure S with [M] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown ancestor mixin")]
+#[test_case("@mixin structure A with [Unknown] {}\n@mixin structure M with [A] {}\nstructure S with [M] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown through two accepted mixins")]
 #[test_case("resource R {identifiers: {id: String}}\nstructure S for R with [Unknown] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown mixin with valid resource binding")]
 #[test_case("@mixin structure M {}\nstructure S with [M] {$missing}", "$missing", &Kind::MissingElision("missing".into()); "valid mixin missing name")]
 fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
@@ -158,6 +159,44 @@ fn invalid_mixin_keeps_its_diagnostic(parent: &str, kind: &Kind) {
     };
     assert_eq!(missing.kind, Kind::MissingElision("id".into()));
     assert_eq!(&invalid.kind, kind);
+}
+
+#[test_case("structure A with [Unknown] {}", Kind::NotAMixin("ns#A".into()); "non mixin")]
+#[test_case("@mixin union A with [Unknown] {x: String}", Kind::MixinKind("ns#A".into()); "wrong kind")]
+#[test_case("@mixin structure A with [Unknown A] {}", Kind::MixinCycle("ns#A".into()); "cyclic")]
+fn rejected_parent_cannot_hide_missing_elision(parent: &str, rejection: Kind) {
+    let source = format!("{HEADER}{parent}\nstructure S with [A] {{$id}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let has = |kind| report.diagnostics.iter().any(|d| d.kind == kind);
+    assert!(has(Kind::UnknownTarget("ns#Unknown".into())), "{report:?}");
+    assert!(has(rejection), "{report:?}");
+    assert!(has(Kind::MissingElision("id".into())), "{report:?}");
+}
+
+#[test]
+fn restored_parent_recovers_unknown_ancestry_after_marker_retry() {
+    let data = parse_document(
+        "namespace data\n@mixin @private structure Fields {key: Integer}\n\
+         resource R {identifiers: {key: String}}\n\
+         @mixin structure A for R with [Fields Unknown] {$key}",
+    )
+    .unwrap();
+    let api = parse_document("namespace api\nstructure S with [data#A] {$id}").unwrap();
+    let report = assemble_with_diagnostics(&[("data", &data), ("api", &api)]);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::UnknownTarget("data#Unknown".into()))
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, Kind::MissingElision(_) | Kind::PrivateMixin(_))),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -786,6 +825,71 @@ fn unstable_marker_origin_ignores_consumers(
     assert_eq!(origins, ["ns#S"]);
     let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.span.start, source.find("$id").unwrap());
+    assert_eq!(strict.span, report.diagnostics[0].primary.span);
+    assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
+}
+
+#[test_case("A", "S", "ns#S"; "rejected consumer identifier")]
+#[test_case("Integer", "S", "ns#S"; "rejected prelude identifier")]
+#[test_case("String", "A", "ns#A"; "intermittently eligible consumer property closes cycle")]
+fn unstable_origin_uses_only_eligible_resource_candidates(
+    identifier: &str,
+    property: &str,
+    expected: &str,
+) {
+    let source = format!(
+        "{HEADER}@mixin @input structure Fields {{origin: Integer}}\n\
+         @mixin structure Extra {{id: Integer}}\n\
+         resource R {{identifiers: {{origin: String, id: {identifier}}} properties: {{origin: S, id: {property}}}}}\n\
+         structure S for R with [Fields Extra] {{$origin $id}}\n\
+         structure A for R with [Fields] {{$origin}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let origins: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| match &d.kind {
+            Kind::UnstableMixinTargets(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(origins, [expected]);
+}
+
+#[test_case("A", "namespace ns\nstructure A for R with [Fields] {$id}", Some(Kind::NotAMixin("ns#A".into())); "non mixin")]
+#[test_case("A", "namespace ns\n@mixin structure A for R with [Fields A] {$id}", Some(Kind::MixinCycle("ns#A".into())); "cyclic mixin")]
+#[test_case("data#A", "namespace data\n@private @mixin structure A for ns#R with [ns#Fields] {$id}", Some(Kind::PrivateMixin("data#A".into())); "private mixin")]
+#[test_case("Bridge", "namespace ns\n@mixin structure A for R with [Fields] {$id}\n@mixin union Bridge with [A] {x: String}", Some(Kind::MixinKind("ns#Bridge".into())); "wrong kind bridge")]
+#[test_case("A", "namespace ns\n@mixin structure A for R with [Fields] {$id}", None; "accepted mixin closes cycle")]
+fn marker_cycles_follow_accepted_parents(parent: &str, consumer: &str, rejected: Option<Kind>) {
+    let source = format!(
+        "{HEADER}@mixin @input structure Fields {{id: Integer}}\n\
+         resource R {{identifiers: {{id: String}} properties: {{id: S}}}}\n\
+         structure S for R with [Fields {parent}] {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let other = parse_document(consumer).unwrap();
+    let files = [("api", &doc), ("consumer", &other)];
+    let report = assemble_with_diagnostics(&files);
+    let (expected, name, text) = if let Some(kind) = rejected {
+        assert!(
+            report.diagnostics.iter().any(|d| d.kind == kind),
+            "{report:?}"
+        );
+        ("ns#S", "S", source.as_str())
+    } else {
+        ("ns#A", "A", consumer)
+    };
+    let mut origins = report.diagnostics.iter().filter_map(|d| match &d.kind {
+        Kind::UnstableMixinTargets(id) => Some((id.as_str(), &d.primary)),
+        _ => None,
+    });
+    let (id, location) = origins.next().unwrap();
+    assert_eq!(id, expected);
+    assert_eq!(&text[location.span.clone()], name);
+    assert!(origins.next().is_none());
+    let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.span, report.diagnostics[0].primary.span);
     assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
 }

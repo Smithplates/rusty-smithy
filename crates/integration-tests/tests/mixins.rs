@@ -237,14 +237,70 @@ fn resolved_marker_still_supplies_members(annotation: &str, apply: &str) {
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("model", &doc)]);
-    let [unknown, cycle] = report.diagnostics.as_slice() else {
+    let [first, second, cycle] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
+    let (unknown, conflict) = if annotation == "@mixin" {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    assert_eq!(
+        conflict.kind,
+        Kind::TraitConflict {
+            target: "example#M".into(),
+            trait_id: "smithy.api#mixin".into(),
+        }
+    );
     assert_eq!(
         unknown.kind,
         Kind::UnknownTraitValueTarget("example#Missing".into())
     );
     assert_eq!(cycle.kind, Kind::InvalidRecursion("example#S".into()));
+}
+
+#[test_case(false, ""; "complete marker declaration first")]
+#[test_case(true, ""; "complete marker apply first")]
+#[test_case(false, "Missing, "; "partial marker declaration first")]
+#[test_case(true, "Missing, "; "partial marker apply first")]
+fn conflicting_marker_checks_direct_application(apply_first: bool, gap: &str) {
+    let declaration = parse_document(&format!("{HEADER}@mixin structure M {{}}")).unwrap();
+    let annotation = format!("@mixin(localTraits: [{gap}\"smithy.api#documentation\"])");
+    let source = format!("{HEADER}apply M {annotation}");
+    let apply = parse_document(&source).unwrap();
+    let mut files = [("declaration", &declaration), ("apply", &apply)];
+    if apply_first {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let findings = &report.diagnostics;
+    assert_eq!(
+        findings.len(),
+        2 + usize::from(!gap.is_empty()),
+        "{findings:?}"
+    );
+    let conflict = Kind::TraitConflict {
+        target: "example#M".into(),
+        trait_id: "smithy.api#mixin".into(),
+    };
+    let conflict = findings.iter().find(|d| d.kind == conflict).unwrap();
+    assert_eq!(conflict.primary.source, files[1].0);
+    assert_eq!(conflict.related.as_ref().unwrap().source, files[0].0);
+    let invalid = Kind::InvalidMixinTrait {
+        target: "example#M".into(),
+        reason: "localTraits entry smithy.api#documentation must be applied directly to the mixin"
+            .into(),
+    };
+    let invalid = findings.iter().find(|d| d.kind == invalid).unwrap();
+    assert_eq!(invalid.primary.source, "apply");
+    assert_eq!(&source[invalid.primary.span.clone()], annotation);
+    if !gap.is_empty() {
+        assert!(
+            findings
+                .iter()
+                .any(|d| d.kind == Kind::UnknownTraitValueTarget("example#Missing".into()))
+        );
+    }
 }
 
 #[test_case("structure C with [base#Good, rejected#Bad] {}"; "rejected later parent")]
