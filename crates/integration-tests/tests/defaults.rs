@@ -39,8 +39,10 @@ fn model(source: &str) -> Model {
 #[test_case("@pattern(\"^B\") @default(\"A\") enum E { A }"; "string enum pattern")]
 #[test_case("@range(max: 1.00000000000000001) @default(1.00000000000000002) bigDecimal D"; "exact decimal")]
 #[test_case("@range(max: \"1.00000000000000001\") @default(1.00000000000000002) bigDecimal D"; "quoted exact range bound")]
+#[test_case(r#"@range(max: "1.25") @default("NaN") double T"#; "NaN with quoted maximum")]
 #[test_case("@length(max: 1) @default(\"AAA\") blob B"; "unpadded blob exceeds decoded length")]
 #[test_case("@pattern(\"^B\") string T\nstructure S { @length(min: 1) v: T = \"A\"\n}"; "unrelated constraint retains target pattern")]
+#[test_case("@enum([{value: \"ok\"}]) string T\nstructure S { v: T = \"bad\"\n}"; "deprecated enum on member target")]
 fn rejects_constrained_default(body: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
@@ -52,23 +54,34 @@ fn rejects_constrained_default(body: &str) {
     );
 }
 
-#[test_case("\"2\""; "quoted minimum")]
-#[test_case("1.5"; "fractional minimum")]
-#[test_case("9223372036854775808"; "overflowing minimum")]
-fn malformed_length_bound_reports_only_trait_error(bound: &str) {
-    let length = format!("@length(min: {bound})");
-    let source = format!("$version: \"2.0\"\nnamespace a\n{length} @default(\"x\") string T");
+#[test_case(r#"@length(min: "2")"#, r#""x""#, "string", "length", "$.min: expected long"; "quoted length minimum")]
+#[test_case("@length(min: 1.5)", r#""x""#, "string", "length", "$.min: expected long"; "fractional length minimum")]
+#[test_case("@length(min: 9223372036854775808)", r#""x""#, "string", "length", "$.min: expected long"; "overflowing length minimum")]
+#[test_case("@range(min: true)", r#""NaN""#, "double", "range", "$.min: expected bigDecimal"; "boolean range minimum")]
+#[test_case(r#"@range(min: "NaN")"#, r#""NaN""#, "double", "range", "$.min: expected bigDecimal"; "nonnumeric quoted range minimum")]
+#[test_case("@range()", r#""NaN""#, "double", "range", "requires min or max"; "empty range")]
+#[test_case("@enum([])", r#""bad""#, "string", "enum", "length min 1"; "empty deprecated enum")]
+#[test_case(r#"@enum([{name: "OK"}])"#, r#""bad""#, "string", "enum", "missing required member value"; "missing deprecated enum wire value")]
+#[test_case(r#"@enum([{value: "ok", name: true}])"#, r#""bad""#, "string", "enum", ".name: expected string"; "malformed deprecated enum name")]
+fn malformed_constraint_reports_only_trait_error(
+    annotation: &str,
+    value: &str,
+    kind: &str,
+    trait_name: &str,
+    reason: &str,
+) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{annotation} @default({value}) {kind} T");
     let doc = parse_document(&source).unwrap();
     let files = [("constraints", &doc)];
     let error = assemble(&files).unwrap_err();
-    assert!(error.message.contains("$.min: expected long"), "{error:?}");
-    assert_eq!(&source[error.span], length);
+    assert!(error.message.contains(reason), "{error:?}");
+    assert_eq!(&source[error.span], annotation);
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
     assert!(
         matches!(report.diagnostics.as_slice(), [d]
             if matches!(&d.kind, Kind::InvalidTraitValue { trait_id, .. }
-                if trait_id == "smithy.api#length")),
+                if trait_id == &format!("smithy.api#{trait_name}"))),
         "{report:?}"
     );
 }
@@ -107,6 +120,45 @@ fn rejects_constraint_violations_on_import_and_export() {
             .contains("smithy.api#range")
     );
     assert!(to_idl(&assembled).unwrap_err().contains("smithy.api#range"));
+}
+
+#[test_case("bad"; "unknown wire value")]
+#[test_case("OK"; "constant name is not its wire value")]
+fn checks_deprecated_enum_defaults_at_public_boundaries(replacement: &str) {
+    let source = concat!(
+        "$version: \"2.0\"\nnamespace a\n",
+        "string T\napply T @enum([{value: \"ok\", name: \"OK\"}])\napply T @default(\"ok\")"
+    );
+    let mut assembled = model(source);
+    let json = to_json_ast(&assembled).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), assembled);
+    assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
+
+    let invalid_source =
+        source.replace("@default(\"ok\")", &format!("@default(\"{replacement}\")"));
+    let doc = parse_document(&invalid_source).unwrap();
+    let error = assemble(&[("constraints", &doc)]).unwrap_err();
+    assert!(error.message.contains("smithy.api#enum"), "{error:?}");
+
+    let invalid_json = json.replace(
+        "\"smithy.api#default\":\"ok\"",
+        &format!("\"smithy.api#default\":\"{replacement}\""),
+    );
+    assert!(
+        from_json_ast(&invalid_json)
+            .unwrap_err()
+            .contains("smithy.api#enum")
+    );
+    drop(assembled.traits.get_mut("a#T").unwrap().insert(
+        "smithy.api#default".into(),
+        MetadataValue::String(replacement.into()),
+    ));
+    assert!(
+        to_json_ast(&assembled)
+            .unwrap_err()
+            .contains("smithy.api#enum")
+    );
+    assert!(to_idl(&assembled).unwrap_err().contains("smithy.api#enum"));
 }
 
 #[test_case("@range(min: 1) integer N\nstructure S { n: N = 0\n}"; "target range")]

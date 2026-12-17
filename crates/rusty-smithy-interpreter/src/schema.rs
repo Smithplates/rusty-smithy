@@ -13,6 +13,7 @@ use crate::{
     ResolvedMember, ShapeId, Traits, defaults, metadata, prelude, traits::Origins,
 };
 
+const ENUM: &str = "smithy.api#enum";
 const ID_REF: &str = "smithy.api#idRef";
 const LENGTH: &str = "smithy.api#length";
 const PATTERN: &str = "smithy.api#pattern";
@@ -413,6 +414,12 @@ pub(super) fn constraint_error<'a>(
         },
         ("string" | "enum", Value::String(text)) => {
             if kind == "string"
+                && let Some(definitions) = effective(ENUM)
+                && let Some(error) = deprecated_enum_error(definitions, value, patterns)
+            {
+                return Some(error);
+            }
+            if kind == "string"
                 && let Some(Value::Object(config)) = effective(ID_REF)
                 && let Some(reason) = id_ref_error(model, text, config)
             {
@@ -454,6 +461,39 @@ pub(super) fn constraint_error<'a>(
         return None;
     }
     bound_error(RANGE, bounds, node_text(value)?)
+}
+
+fn deprecated_enum_error<'a>(
+    definitions: &'a Value,
+    value: &Value,
+    patterns: &mut Patterns<'a>,
+) -> Option<ConstraintError> {
+    // The enum schema is entirely in the prelude.
+    static PRELUDE: Model = Model {
+        shapes: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+        traits: BTreeMap::new(),
+    };
+    let Value::Array(items) = definitions else {
+        return None;
+    };
+    if items
+        .iter()
+        .any(|item| matches!(item, Value::Object(fields) if fields.get("value") == Some(value)))
+    {
+        return None;
+    }
+
+    // Leave malformed enum definitions to trait validation.
+    PRELUDE
+        .visit_trait_value(ENUM, ENUM, definitions, patterns, |_, kind| match kind {
+            Kind::UnknownTraitField(..) => Ok(()),
+            _ => Err(()),
+        })
+        .ok()?;
+    Some(ConstraintError::Violation(format!(
+        "expected a wire value from {ENUM}"
+    )))
 }
 
 // The Java decoder allows omitted padding but rejects partial or extra padding.
@@ -501,23 +541,25 @@ fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<Constra
     let Value::Object(bounds) = bounds else {
         return None;
     };
-    if actual == "NaN" {
-        return Some(ConstraintError::Violation(format!(
-            "{constraint} requires an ordered number, found NaN"
-        )));
-    }
     for (name, invalid) in [("min", Ordering::Less), ("max", Ordering::Greater)] {
-        if let Some(limit) = bounds
+        let Some(limit) = bounds
             .get(name)
             .filter(|value| constraint != LENGTH || defaults::is_scalar_value("long", value))
             .and_then(node_text)
             .filter(|s| is_valid_number(s))
-            && match actual {
-                "Infinity" => invalid == Ordering::Greater,
-                "-Infinity" => invalid == Ordering::Less,
-                _ => metadata::compare_numbers(actual, limit) == invalid,
+        else {
+            continue;
+        };
+        if match actual {
+            "NaN" => {
+                return Some(ConstraintError::Violation(format!(
+                    "{constraint} requires an ordered number, found NaN"
+                )));
             }
-        {
+            "Infinity" => invalid == Ordering::Greater,
+            "-Infinity" => invalid == Ordering::Less,
+            _ => metadata::compare_numbers(actual, limit) == invalid,
+        } {
             return Some(ConstraintError::Violation(format!(
                 "{constraint} {name} {limit}, found {actual}"
             )));
