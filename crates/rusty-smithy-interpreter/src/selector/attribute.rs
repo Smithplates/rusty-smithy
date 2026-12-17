@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
+use std::mem::discriminant;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 
@@ -249,7 +250,9 @@ enum Part<'a> {
         vertex: Option<&'a Vertex<'a>>,
         error_absent: bool,
     },
-    UnknownNode,
+    UnknownNode {
+        nullable: bool,
+    },
     Node(&'a Value),
     Length(usize),
 }
@@ -373,7 +376,9 @@ impl Part<'_> {
             (Self::Length(a) | Self::AtLeast(a), Self::Length(b) | Self::AtLeast(b)) => {
                 Self::AtLeast(a.min(b))
             }
-            _ => Self::UnknownNode,
+            _ => Self::UnknownNode {
+                nullable: self.is_nullable() || other.is_nullable(),
+            },
         }
     }
 }
@@ -396,7 +401,7 @@ impl FiniteDomain {
         {
             domain
         } else {
-            Part::UnknownNode
+            Part::UnknownNode { nullable: false }
         }
     }
 
@@ -486,7 +491,10 @@ impl<'a> Part<'a> {
     }
 
     fn is_nullable(&self) -> bool {
-        matches!(self, Self::Node(Value::Null) | Self::UnknownNode)
+        matches!(
+            self,
+            Self::Node(Value::Null) | Self::UnknownNode { nullable: true }
+        )
     }
 
     fn projection(self, segment: Segment<'_>) -> Projection {
@@ -505,7 +513,7 @@ impl<'a> Part<'a> {
                 Self::Node(Value::Array(_)) | Self::EnumList(_) | Self::EnumTags { .. },
                 Segment::Values,
             ) => Projection::Present,
-            (Self::UnknownNode, Segment::Keys | Segment::Values)
+            (Self::UnknownNode { .. }, Segment::Keys | Segment::Values)
             | (Self::EnumFieldValue, Segment::Values) => Projection::Possible,
             _ => Projection::Absent,
         }
@@ -526,7 +534,7 @@ impl<'a> Part<'a> {
         if matches!(name, "error" | ERROR) {
             Self::ErrorClass
         } else {
-            Self::UnknownNode
+            Self::UnknownNode { nullable: false }
         }
     }
 
@@ -592,7 +600,7 @@ impl<'a> Part<'a> {
                         Self::trait_part(graph, vertex, id, value)
                     })
                 }));
-                optional.extend(is_open.then_some(Self::UnknownNode));
+                optional.extend(is_open.then_some(Self::UnknownNode { nullable: true }));
             }
             Segment::Length if is_open => out.push(Self::AtLeast(map.len())),
             Segment::Length => out.push(Self::Length(map.len())),
@@ -652,7 +660,7 @@ impl<'a> Part<'a> {
             Segment::Values => {
                 out.push(scope.trait_value(id, vertex));
                 out.extend(extra_enum.then_some(Self::EnumList(None)));
-                optional.push(Self::UnknownNode);
+                optional.push(Self::UnknownNode { nullable: true });
             }
             Key(name)
                 if vertex.kind == "enum"
@@ -699,7 +707,7 @@ impl<'a> Part<'a> {
                     }));
                 }
             }
-            Segment::Values => optional.push(Self::UnknownNode),
+            Segment::Values => optional.push(Self::UnknownNode { nullable: true }),
             Key(name)
                 if !(name.contains('$') || error_absent && matches!(name, "error" | ERROR))
                     && eligible.is_none_or(|vertex| vertex.may_inherit(&trait_id(None, name))) =>
@@ -768,15 +776,15 @@ impl<'a> Part<'a> {
             }
             (Self::PartialId(Member(id)), Key(property @ ("namespace" | "name")))
             | (Self::Id(id), Key(property)) => out.extend(Self::id_component(id, property)),
-            (Self::PartialObject | Self::UnknownNode, Segment::Keys) => {
+            (Self::PartialObject | Self::UnknownNode { .. }, Segment::Keys) => {
                 optional.push(Self::UnknownText(None));
             }
-            (Self::UnknownNode | Self::EnumFieldValue, Segment::Length) => {
+            (Self::UnknownNode { .. } | Self::EnumFieldValue, Segment::Length) => {
                 optional.push(Self::AtLeast(0));
             }
             (Self::EnumFieldValue, Segment::Values) => optional.push(Self::UnknownText(None)),
-            (Self::PartialObject | Self::UnknownNode, Segment::Values | Key(_)) => {
-                optional.push(Self::UnknownNode);
+            (Self::PartialObject | Self::UnknownNode { .. }, Segment::Values | Key(_)) => {
+                optional.push(Self::UnknownNode { nullable: true });
             }
             (Self::Traits(_, _, map) | Self::Node(Value::Object(map)), _) => {
                 self.descend_map(map, segment, out, optional);
@@ -1042,7 +1050,7 @@ impl<'a> Part<'a> {
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
             | Self::AtLeast(_)
-            | Self::UnknownNode => true,
+            | Self::UnknownNode { .. } => true,
             _ => false,
         }
     }
@@ -1098,7 +1106,7 @@ impl<'a> Part<'a> {
             Self::UnknownText(_)
                 | Self::NonemptyText
                 | Self::UnknownInteger
-                | Self::UnknownNode
+                | Self::UnknownNode { .. }
                 | Self::EnumFieldValue
                 | Self::AtLeast(_)
         )
@@ -1140,7 +1148,7 @@ impl<'a> Part<'a> {
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
             | Self::AtLeast(_)
-            | Self::UnknownNode => return None,
+            | Self::UnknownNode { .. } => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             Self::Traits(..)
             | Self::EnumList(_)
@@ -1392,6 +1400,19 @@ impl<'a> Resolved<'a> {
         (!self.parts.is_empty() || self.optional.is_empty()).then_some(!self.parts.is_empty())
     }
 
+    fn is_nonnullable_projection(&self) -> bool {
+        self.projection == Projection::Present
+            && self
+                .parts
+                .iter()
+                .chain(&self.optional)
+                .all(|part| !part.is_nullable())
+    }
+
+    fn has_guaranteed_first_text(&self) -> bool {
+        !self.parts.is_empty() && self.is_nonnullable_projection()
+    }
+
     fn any_part(&self, check: impl Fn(Part<'a>) -> Option<bool>) -> Option<bool> {
         super::local_result(
             self.parts.iter().copied().map(&check).chain(
@@ -1444,6 +1465,77 @@ impl<'a> Resolved<'a> {
             }
         }
         index
+    }
+}
+
+#[derive(Default)]
+struct CommonText<'a> {
+    candidates: Vec<String>,
+    unbounded: Vec<Part<'a>>,
+}
+
+impl<'a> CommonText<'a> {
+    // Summarize unbounded alternatives until a literal or finite domain supplies candidates.
+    fn excludes_common_text(
+        &mut self,
+        part: Part<'a>,
+        text: Option<&str>,
+        insensitive: bool,
+    ) -> bool {
+        if self.candidates.is_empty() {
+            if let Some(text) = text {
+                self.candidates.push(text.to_owned());
+            } else if let Some(values) = part.finite_values() {
+                self.candidates.extend(
+                    values.filter_map(|value| value.text(insensitive).map(Cow::into_owned)),
+                );
+            } else {
+                return self.excludes_unbounded(part, insensitive);
+            }
+            return self.unbounded.drain(..).any(|previous| {
+                self.candidates
+                    .retain(|text| previous.text_equals(text, insensitive) != Some(false));
+                self.candidates.is_empty()
+            });
+        }
+        self.candidates.retain(|candidate| {
+            text.map_or_else(
+                || part.text_equals(candidate, insensitive) != Some(false),
+                |text| candidate == text,
+            )
+        });
+        self.candidates.is_empty()
+    }
+
+    fn excludes_unbounded(&mut self, part: Part<'a>, insensitive: bool) -> bool {
+        let kind = discriminant(&part);
+        let mut same_kind = None;
+        for previous in &mut self.unbounded {
+            if previous.text_equality(part, insensitive) == Some(false) {
+                return true;
+            }
+            if discriminant(previous) == kind {
+                same_kind = Some(previous);
+            }
+        }
+        let Some(previous) = same_kind else {
+            self.unbounded.push(part);
+            return false;
+        };
+        // Compatible members already have the same owner under the comparison's case rules.
+        match (previous, part) {
+            (Part::AtLeast(bound), Part::AtLeast(other)) => {
+                *bound = (*bound).max(other);
+            }
+            (
+                Part::PartialId(Root { exclude_error }),
+                Part::PartialId(Root {
+                    exclude_error: other,
+                }),
+            ) => *exclude_error |= other,
+            _ => {}
+        }
+        false
     }
 }
 
@@ -1675,12 +1767,34 @@ impl Attribute<'_> {
 
 impl Operand<'_> {
     fn refers_to(&self, other: &Self, scope: Part<'_>) -> bool {
-        if self == other {
-            return true;
+        match (self, other) {
+            (Self::Path(left), Self::Path(right)) => Self::same_path(left, right, scope),
+            _ => self == other,
         }
-        let (Self::Path(left), Self::Path(right)) = (self, other) else {
+    }
+
+    fn is_first_of(&self, other: &Self, scope: Part<'_>) -> bool {
+        let (Self::Path(first), Self::Path(projection)) = (self, other) else {
             return false;
         };
+        // Identical property lookups map the first element and the projection
+        // alike. A subsequent function can change what is being compared.
+        let Some(index) = first.iter().rposition(|segment| !matches!(segment, Key(_))) else {
+            return false;
+        };
+        let (prefix, tail) = first.split_at(index);
+        let [Segment::First, properties @ ..] = tail else {
+            return false;
+        };
+        projection
+            .strip_suffix(properties)
+            .is_some_and(|path| Self::same_path(prefix, path, scope))
+    }
+
+    fn same_path(left: &[Segment<'_>], right: &[Segment<'_>], scope: Part<'_>) -> bool {
+        if left == right {
+            return true;
+        }
         let shared = left.iter().zip(right).take_while(|(a, b)| a == b).count();
         let (prefix, left) = left.split_at(shared);
         let right = &right[shared..];
@@ -1993,7 +2107,10 @@ impl Comparison<'_> {
             return Some(false);
         }
         let refers_to_source = |value| source.is_some_and(|source| source.refers_to(value, scope));
-        if self.values.iter().any(refers_to_source) && self.matches_self(lhs) {
+        if self.values.iter().any(refers_to_source) && self.matches_self(lhs)
+            || matches!(self.operator, "=" | "^=" | "$=" | "*=" | "<=" | ">=")
+                && source.is_some_and(|source| self.first_matches_projection(lhs, scope, source))
+        {
             return Some(true);
         }
         if matches!(self.operator, "=" | "!=")
@@ -2028,6 +2145,25 @@ impl Comparison<'_> {
                 || rhs.may_match_unknown(lhs, self.operator, true, self.insensitive)
         });
         (!possible).then_some(false)
+    }
+
+    fn first_matches_projection(
+        &self,
+        lhs: &Resolved<'_>,
+        scope: Part<'_>,
+        source: &Operand<'_>,
+    ) -> bool {
+        let first_can_match = |first: &Resolved<'_>| {
+            first.projection == Projection::Absent && self.matches_self(first)
+        };
+        self.values.iter().any(|value| {
+            if value.is_first_of(source, scope) {
+                return lhs.has_guaranteed_first_text() && first_can_match(&value.resolve(scope));
+            }
+            source.is_first_of(value, scope)
+                && first_can_match(lhs)
+                && value.resolve(scope).has_guaranteed_first_text()
+        })
     }
 
     fn matches_self(&self, lhs: &Resolved<'_>) -> bool {
@@ -2110,7 +2246,7 @@ impl Comparison<'_> {
                 .iter()
                 .any(|part| part.has_unknown_text() && !part.is_nullable());
             if lhs.projection != Projection::Absent || has_required_value {
-                return self.matches_inequality(lhs, values, has_required_value);
+                return self.matches_inequality(lhs, values);
             }
         }
         if self.operator == "=" && lhs.projection != Projection::Absent {
@@ -2134,47 +2270,38 @@ impl Comparison<'_> {
     fn matches_inequality<'a>(
         &self,
         lhs: &Resolved<'_>,
-        mut values: impl Iterator<Item = Resolved<'a>>,
-        has_required_value: bool,
+        values: impl Iterator<Item = Resolved<'a>>,
     ) -> bool {
         let left = lhs.index(self.insensitive);
+        let unknown = left.unknown.iter().filter(|part| !part.is_nullable());
+        let has_unknown = unknown.clone().next().is_some();
         let count = left.texts.len();
-        if count == 0 && !has_required_value {
+        if count == 0 && !has_unknown {
             return false;
         }
-        let mut first = None;
-        let single = (count == 1).then(|| left.texts.iter().next()).flatten();
-        values.any(|rhs| {
-            rhs.parts.iter().any(|part| {
-                let Some(text) = part.text(self.insensitive) else {
-                    return part.has_unknown_text()
-                        && (count > 1 && !part.is_nullable()
-                            || single.is_some_and(|text| {
-                                part.text_equals(text, self.insensitive) == Some(false)
-                            })
-                            || has_required_value
-                                && lhs.parts.iter().any(|value| {
-                                    value.has_unknown_text()
-                                        && compare(value, part, "!=", self.insensitive)
-                                }));
-                };
-                if count > 1 || (count == 1 && !left.texts.contains(&text)) {
+        let only_text = left.texts.iter().next();
+        let mut right = CommonText::default();
+        values.flat_map(|rhs| rhs.parts).any(|part| {
+            if let Some(text) = part.text(self.insensitive) {
+                if count > 1 || only_text.is_some_and(|left| left != &text) {
                     return true;
                 }
-                if !has_required_value {
-                    return false;
-                }
-                // Even an unknown required value cannot equal two distinct texts.
-                if let Some(previous) = &first {
-                    return previous != &text;
-                }
-                let differs = lhs.parts.iter().any(|value| {
-                    value.has_unknown_text()
-                        && value.text_equals(&text, self.insensitive) == Some(false)
-                });
-                first = Some(text.into_owned());
-                differs
-            })
+                return has_unknown
+                    && (right.excludes_common_text(part, Some(&text), self.insensitive)
+                        || unknown
+                            .clone()
+                            .any(|left| left.text_equals(&text, self.insensitive) == Some(false)));
+            }
+            part.has_unknown_text()
+                && !part.is_nullable()
+                && (count > 1
+                    || only_text.is_some_and(|text| {
+                        part.text_equals(text, self.insensitive) == Some(false)
+                    })
+                    || unknown
+                        .clone()
+                        .any(|left| compare(left, &part, "!=", self.insensitive))
+                    || has_unknown && right.excludes_common_text(part, None, self.insensitive))
         })
     }
 
@@ -2662,7 +2789,33 @@ fn matches_fragment(left: &str, right: &str, operator: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Member, Part, Resolved, Root, Segment, may_compare};
+    use super::{CommonText, Member, Part, Resolved, Root, Segment, may_compare};
+
+    #[test]
+    fn common_text_keeps_the_strongest_length_bound_in_one_class() {
+        let mut common = CommonText::default();
+        for bound in 0..=4096 {
+            assert!(!common.excludes_common_text(Part::AtLeast(bound), None, false));
+        }
+        assert!(!common.excludes_common_text(Part::AtLeast(1), None, false));
+        assert_eq!(common.unbounded.len(), 1);
+        assert!(common.excludes_common_text(Part::Text("4095"), Some("4095"), false));
+    }
+
+    #[test]
+    fn common_text_keeps_the_case_folded_root_key_exclusion() {
+        let mut common = CommonText::default();
+        for exclude_error in [false, true, false] {
+            assert!(!common.excludes_common_text(
+                Part::PartialId(Root { exclude_error }),
+                None,
+                true,
+            ));
+        }
+        assert_eq!(common.unbounded.len(), 1);
+        let error = crate::operation::ERROR;
+        assert!(common.excludes_common_text(Part::Text(error), Some(error), true));
+    }
 
     #[test]
     fn inherited_member_suffix_requires_an_identifier_after_the_separator() {

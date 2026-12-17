@@ -1731,6 +1731,30 @@ fn optional_trait_target_kinds(rule: &str, rejected: bool) {
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} ?= true]", false; "first projected length is guaranteed")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} = 6]", true; "first projected length can belong to another trait")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)} ?= false]", true; "a leading null is possible but not guaranteed")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} = @{(keys)}]", false; "first required error key belongs to its projection")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} = @{(keys)|(first)}]", false; "required error keys contain their first key on the right")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} = @{(keys)} i]", false; "folding preserves first error key membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} = @{(keys)|(first)} i]", false; "folding preserves first error key membership on the right")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} ^= @{(keys)}]", false; "first key witnesses prefix comparison with its projection")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} ^= @{(keys)|(first)}]", false; "projection witnesses its first key as a prefix")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} $= @{(keys)}]", false; "first key witnesses suffix comparison with its projection")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} $= @{(keys)|(first)} i]", false; "folded projection witnesses its first key as a suffix")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} *= @{(keys)} i]", false; "folded first key witnesses substring comparison with its projection")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} *= @{(keys)|(first)}]", false; "projection contains its first key")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(length)|(first)} >= @{(keys)|(length)}]", false; "first projected key length compares greater or equal to itself")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(length)} <= @{(keys)|(length)|(first)}]", false; "projected key lengths contain one less or equal to their first length")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} >= @{(keys)}]", true; "first key membership cannot witness numeric comparison")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(length)|(first)} > @{(keys)|(length)}]", true; "first length membership cannot witness strict ordering")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)|name} = @{(keys)|name}]", false; "first key name belongs to the projected names")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|name} = @{(keys)|(first)|name} i]", false; "folded projected names contain the first key name on the right")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)|namespace} *= @{(keys)|namespace}]", false; "first key namespace witnesses substring comparison after lookup")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)|(length)} = @{(length)}]", true; "first key length is unrelated to trait map cardinality")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)} ^= @{(values)}]", true; "nullable first value cannot witness a projected prefix")]
+#[test_case("input", MISSING_INPUT, "[@trait: @{(keys)|(first)|name} = @{(keys)|name}]", true; "optional input keys cannot prove first name membership")]
+#[test_case("input", MISSING_INPUT, "[@trait: @{(keys)|(first)} = @{(keys)}]", true; "optional input keys cannot prove first membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)} = @{(values)|(first)}]", true; "possibly null first trait value cannot prove membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|member|(first)} = @{(keys)|member}]", true; "empty projection cannot prove first membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)|name} = @{(keys)}]", true; "property after first is not the selected key")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)|(first)} ?= false]", false; "first consumes the projection")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)|(values)|(first)} ?= false]", true; "another projection can follow first")]
 #[test_case("input", MISSING_INPUT, "[@: @{trait|(keys)|(first)|name|missing} ?= false]", false; "optional key name cannot have fields")]
@@ -3836,6 +3860,8 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
 #[test_case("*=", r#"["A\u212aÄ"]"#, r#"["other","kä"]"#, true; "singleton substring keeps unicode folding")]
 #[test_case(">=", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", true; "ordering uses an exact extreme")]
 #[test_case(">", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", false; "strict ordering rejects equal extrema")]
+#[test_case("!=", "[null,null]", r#"["a","b"]"#, false; "null left projection cannot differ from required alternatives")]
+#[test_case("!=", r#"["a","b"]"#, "[null,null]", false; "null right projection cannot witness inequality")]
 fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accepted: bool) {
     check_document_selector(
         &format!("{{a:{left},b:{right}}}"),
@@ -3854,6 +3880,21 @@ fn comparable_projection_reflexivity(operator: &str, values: &str, accepted: boo
     check_document_selector(
         &format!("{{a:{values}}}"),
         &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{a|(values)}}]"),
+        accepted,
+    );
+}
+
+#[test_case(r#"{"a":[{"first":"value"}]}"#, "@{a|(values)|first} = @{a|(values)}", false; "object field first is not the projection function")]
+#[test_case(r#"{"a":[null,"value"]}"#, "@{a|(values)|(first)} = @{a|(values)}", false; "null first element is not a text member")]
+#[test_case(r#"{"a":["value",null]}"#, "@{a|(values)|(first)} = @{a|(values)}", true; "known first text matches despite a later null")]
+#[test_case(r#"{"a":[]}"#, "@{a|(values)} = @{a|(values)|(first)}", false; "empty array has no first member")]
+#[test_case(r#"{"a":[null,{"name":null},{"name":"later"}]}"#, "@{a|(values)|name|(first)} = later", true; "property lookup skips null elements and fields")]
+#[test_case(r#"{"a":[{"name":null},{}]}"#, "@{a|(values)|name|(first)} ?= false", true; "filtered properties can leave an empty projection")]
+#[test_case(r#"{"a":[{"name":[null,"later"]}]}"#, "@{a|(values)|name|(values)|(first)} ?= false", true; "nested values can reintroduce a leading null after filtering")]
+fn first_projection_comparison(value: &str, assertion: &str, accepted: bool) {
+    check_document_selector(
+        value,
+        &format!("[@trait|example#info|x: {assertion}]"),
         accepted,
     );
 }

@@ -599,6 +599,9 @@ with selector `[trait|example#info|x|(values)|(first) = z]` and reject it
 for `= a` (Java: `TraitTarget`). Both implementations flatten nested
 projections before selecting. An empty projection or a leading null gives
 an absent value. Applying `(first)` directly to an array also yields absence.
+Named property lookups drop missing and null fields before `(first)`.
+This preserves the guaranteed name from a synthetic enum entry even when
+other trait values are unknown. A subsequent `(values)` can project nulls again.
 
 Java `4a9450b` accepts `[trait|(values)|(length)|(first)]` and
 `[trait|(values)|(first)|(first) ?= false]` on resolved client and server
@@ -765,6 +768,14 @@ Relative trait keys and their `smithy.api#` spellings refer to the same
 path, even if the trait is optional. Object field names stay literal.
 Java `4a9450b` confirms these cases in resolved models.
 
+The `(first)` element of a guaranteed nonempty, nonnullable projection
+provides a reflexive comparison witness in either direction. This covers
+`=`, prefix, suffix, and substring matching, plus `<=` and `>=` for
+required numeric values. Identical property lookups preserve the witness
+when the selected value remains present, as with an unresolved error key's
+`name`. Functions after `(first)` and mismatched paths use ordinary
+comparison.
+
 An identical required numeric scalar matches `<=` and `>=` but cannot
 match `<` or `>`. An identical projection also matches `<=` and `>=`
 when it has a required numeric element. A required text element witnesses
@@ -784,8 +795,11 @@ checked after case folding. Java `4a9450b` confirms these comparisons
 on resolved errors.
 
 A required enum field can render empty text. It still matches an empty
-prefix, suffix, or substring and differs from at least one of two distinct
-texts. An optional or possibly null field does not establish either match.
+prefix, suffix, or substring. Any required field in a projection differs
+from at least one of two required alternatives that remain distinct under
+the comparison's case rules. The same holds when required alternatives
+have incompatible text domains, such as an identifier and a decimal
+length. An optional or possibly null field does not establish either match.
 
 A fragment of an unknown root ID must fit the namespace, `#`, and name
 grammar. For example, `example.` can start a key and `6#item` can end it,
