@@ -38,13 +38,13 @@ pub(super) struct Parent<'a> {
 pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_> {
     raw.iter()
         .map(|(id, parents)| {
-            let edges = distinct(parents);
+            let edges = distinct(parents, |_| false);
             (id.as_str(), edges)
         })
         .collect()
 }
 
-pub(super) fn distinct(parents: &[String]) -> Vec<Parent<'_>> {
+pub(super) fn distinct(parents: &[String], is_cyclic: impl Fn(&str) -> bool) -> Vec<Parent<'_>> {
     let mut seen = HashSet::new();
     parents
         .iter()
@@ -53,10 +53,19 @@ pub(super) fn distinct(parents: &[String]) -> Vec<Parent<'_>> {
             seen.insert(parent).then_some(Parent {
                 id: parent,
                 position,
-                cyclic: false,
+                cyclic: is_cyclic(parent),
                 blocked: false,
             })
         })
+        .collect()
+}
+
+pub(super) fn cyclic_parent_ids<'a>(parents: &Parents<'a>) -> HashSet<&'a str> {
+    parents
+        .values()
+        .flatten()
+        .filter(|parent| parent.cyclic)
+        .map(|parent| parent.id)
         .collect()
 }
 
