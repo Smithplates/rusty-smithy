@@ -7,11 +7,16 @@ use rusty_smithy_ast::SpannedText;
 use crate::{Declarations, ImportBinding, RootKind, prelude};
 
 // Keep this index separate from exact resolution. Callers check exact duplicates.
-pub(super) fn root_case_collision(id: &str, ids: &mut HashMap<String, String>) -> Option<String> {
+pub(super) fn root_case_collision(
+    id: &str,
+    ids: &mut HashMap<String, String>,
+    check_prelude: bool,
+) -> Option<String> {
     let folded = id.to_ascii_lowercase();
-    if let Some(shape) = folded
-        .strip_prefix("smithy.api#")
-        .and_then(prelude::by_name_ignoring_case)
+    if check_prelude
+        && let Some(shape) = folded
+            .strip_prefix("smithy.api#")
+            .and_then(prelude::by_name_ignoring_case)
     {
         let builtin = format!("smithy.api#{}", shape.name);
         return (builtin != id).then_some(builtin);

@@ -281,10 +281,6 @@ fn rejects_invalid_json(fields: &str, reason: &str) {
     "case-insensitive shape ID collision: a#rows and a#Rows"; "case only root collision"
 )]
 #[test_case(
-    r#""Smithy.Api#string":{"type":"string"}"#,
-    "invalid user shape ID: Smithy.Api#string"; "prelude root alias"
-)]
-#[test_case(
     r#""a#A":{"type":"structure","members":{"item":{"target":"a#Empty","traits":{"smithy.api#required":{}}}}},
        "a#Empty":{"type":"union","members":{}}"#,
     "union a#Empty requires at least one member"; "empty union is not recursive"

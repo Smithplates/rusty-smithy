@@ -290,6 +290,43 @@ fn rejects_mutated_enum_document(empty: bool, message: &str, token: &str) {
     assert_eq!(&source[error.span], token);
 }
 
+#[test_case(0, "A"; "invalid target on first spelling")]
+#[test_case(1, "a"; "invalid target on colliding spelling")]
+fn reports_invalid_enum_target_and_member_case_collision(index: usize, name: &str) {
+    let source = format!("{HEADER}enum E {{ A a }}\nstructure S {{ value: smithy.api#String }}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape")
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum")
+    };
+    let target = "smithy.api#String";
+    let start = source.find(target).unwrap();
+    members[index].target = Target::Absolute(SpannedText {
+        value: target.into(),
+        span: start..start + target.len(),
+    });
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none());
+    let [invalid, collision] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        invalid.kind,
+        DiagnosticKind::InvalidEnumTarget(format!("ns#E${name}"))
+    );
+    assert_eq!(invalid.primary.source, "edited");
+    assert_eq!(&source[invalid.primary.span.clone()], target);
+    assert_eq!(
+        collision.kind,
+        DiagnosticKind::MemberCaseCollision("ns#E$a".into())
+    );
+    assert_eq!(collision.primary.source, "edited");
+    assert_eq!(&source[collision.primary.span.clone()], "a");
+}
+
 #[test_case("+1", 2; "leading plus")]
 #[test_case("01", 2; "leading zero")]
 #[test_case("-00", 2; "negative leading zero")]
