@@ -515,12 +515,8 @@ impl Applications {
         {
             let root = match value {
                 ApplicationValue::Complete(value) => value,
-                ApplicationValue::Partial(node)
-                    if !node.malformed && !node.gaps.iter().any(Vec::is_empty) =>
-                {
-                    &node.value
-                }
-                _ => return None,
+                ApplicationValue::Partial(node) => node.known_root()?,
+                ApplicationValue::Failed => return None,
             };
             if !matches!(root, Value::Array(_)) {
                 return Some(&array.origin);
@@ -604,6 +600,16 @@ impl Applications {
                 None
             }
         };
+        if matches!(id.as_str(), IDX | INDEXED)
+            && let Some(root) = partial.as_ref().and_then(LoweredNode::known_root)
+            && let (_, Some(kind)) = classify_application(id, target, root)
+        {
+            diagnostics.push(Diagnostic {
+                kind,
+                primary: location.clone(),
+                related: None,
+            });
+        }
         let items = match (&*value, &partial) {
             (ApplicationValue::Complete(Value::Array(items)), _)
             | (
