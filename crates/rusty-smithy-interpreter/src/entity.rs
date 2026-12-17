@@ -278,7 +278,7 @@ impl Model {
         let report: &mut Report<'_, _> = &mut |_, _, kind| Err(kind);
         self.check_entity_targets(|_| true, report)?;
         self.check_entity_graph(None, report)?;
-        self.check_resource_bindings(report)
+        self.check_resource_bindings(None, report)
     }
 
     pub(super) fn check_entity_targets<E>(
@@ -376,14 +376,18 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn check_resource_bindings<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+    pub(super) fn check_resource_bindings<E>(
+        &self,
+        incomplete: Option<&BTreeSet<String>>,
+        report: &mut Report<'_, E>,
+    ) -> Result<(), E> {
         self.check_explicit_identifiers(report)?;
         let inherited = self.parent_identifiers();
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Resource(resource) = shape
                 && !self.is_mixin(id)
             {
-                self.check_resource(id, resource, inherited.get(id.as_str()), report)?;
+                self.check_resource(id, resource, inherited.get(id.as_str()), incomplete, report)?;
             }
         }
         Ok(())
