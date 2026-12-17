@@ -1168,13 +1168,15 @@ impl Graph<'_> {
             .collect()
     }
 
+    fn is_fresh_error(&self, (i, value): ErrorState) -> bool {
+        value.is_none() && self.nodes[i].required_trait.is_some()
+    }
+
     fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {
-        let fresh =
-            |(i, value): ErrorState| value.is_none() && self.nodes[i].required_trait.is_some();
-        if states.iter().copied().any(fresh) {
+        if states.iter().any(|&s| self.is_fresh_error(s)) {
             let inputs = std::mem::take(states);
             for &state in &inputs {
-                if fresh(state) {
+                if self.is_fresh_error(state) {
                     states.extend([(state.0, Some("client")), (state.0, Some("server"))]);
                 } else {
                     let _ = states.insert(state);
@@ -1236,13 +1238,28 @@ impl Graph<'_> {
         goal: Goal,
         plans: &mut Plans,
     ) -> Vec<Layer> {
+        let recursion = steps
+            .iter()
+            .rposition(|step| matches!(step, Step::Recursive(..)));
+        self.build_layers(states, steps, evidence, fixed, (goal, recursion), plans)
+    }
+
+    fn build_layers(
+        &self,
+        states: &mut States,
+        steps: &[Step<'_>],
+        evidence: Evidence,
+        fixed: &Fixed,
+        (final_goal, recursion): (Goal, Option<usize>),
+        plans: &mut Plans,
+    ) -> Vec<Layer> {
         let mut layers = Vec::new();
         for (index, step) in steps.iter().enumerate() {
             if states.is_empty() {
                 break;
             }
             let goal = if index + 1 == steps.len() {
-                goal
+                final_goal
             } else {
                 Goal::Set
             };
@@ -1274,6 +1291,34 @@ impl Graph<'_> {
                     layers.push(Layer::Root(root, inputs, states.clone()));
                 }
                 continue;
+            }
+            // Keep independent starts out of per-endpoint resolution. Both
+            // frontiers own the full continuation, even when they converge.
+            // Partition once per sequence to bound duplicated suffix work.
+            if recursion.is_some_and(|last| index <= last)
+                && states.iter().any(|&s| self.is_fresh_error(s))
+                && states.iter().any(|&s| !self.is_fresh_error(s))
+            {
+                let (mut choices, mut unchanged): (States, States) = std::mem::take(states)
+                    .into_iter()
+                    .partition(|&s| self.is_fresh_error(s));
+                let mut resume = |inputs: &mut States| {
+                    self.build_layers(
+                        inputs,
+                        &steps[index..],
+                        evidence,
+                        fixed,
+                        (final_goal, None),
+                        plans,
+                    )
+                };
+                layers.push(Layer::Union(vec![
+                    resume(&mut unchanged),
+                    resume(&mut choices),
+                ]));
+                states.append(&mut unchanged);
+                states.append(&mut choices);
+                break;
             }
             self.split_errors(states, evidence, &mut layers);
             let inputs = std::mem::take(states);
