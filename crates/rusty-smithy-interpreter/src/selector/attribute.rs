@@ -339,6 +339,7 @@ impl Attribute<'_> {
                     {
                         Some(true)
                     }
+                    "^=" | "$=" | "*=" if self.compare("") => Some(true),
                     _ => None,
                 };
             }

@@ -822,10 +822,10 @@ impl Layer {
                     arms.iter()
                         .map(|arm| Self::aggregate(arm, outputs, goal, cache)),
                 )
-                .complete(goal, cache)
             }
             _ => Output::union(Self::resolve(layers, suffix, goal, cache).into_values()),
-        };
+        }
+        .complete(goal, cache);
         if let Some(root) = outer_root {
             cache.root(root, || output)
         } else {

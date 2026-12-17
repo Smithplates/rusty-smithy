@@ -262,6 +262,9 @@ impl Alternatives {
                 break;
             }
         }
+        if Self::covers_all(&self.terms) {
+            return Witness::Pass;
+        }
         self.terms.sort_unstable();
         let singles: Vec<_> = self.singles.into_iter().collect();
         match (singles.as_slice(), self.terms.as_slice()) {
@@ -274,6 +277,42 @@ impl Alternatives {
                 terms: self.terms,
             })),
         }
+    }
+
+    fn covers_all(terms: &[Pins]) -> bool {
+        if terms.iter().any(|term| term.is_empty()) {
+            return true;
+        }
+        if terms.len() < 2 {
+            return false;
+        }
+        // Split only on a conflicting endpoint. Each branch removes at
+        // least one term, so coverage is bounded by the mixed term count.
+        let mut seen = BTreeSet::new();
+        let Some((id, _)) = terms
+            .iter()
+            .flat_map(|term| term.iter().copied())
+            .find(|&pin| {
+                let has_opposite = seen.contains(&opposite(pin));
+                let _ = seen.insert(pin);
+                has_opposite
+            })
+        else {
+            return false;
+        };
+        [0, 1].into_iter().all(|value| {
+            let remaining: Vec<_> = terms
+                .iter()
+                .filter_map(|term| match term.binary_search_by_key(&id, |pin| pin.0) {
+                    Ok(index) if term[index].1 == value => Some(Rc::new(
+                        term.iter().copied().filter(|pin| pin.0 != id).collect(),
+                    )),
+                    Ok(_) => None,
+                    Err(_) => Some(Rc::clone(term)),
+                })
+                .collect();
+            Self::covers_all(&remaining)
+        })
     }
 
     fn reduce_terms(&mut self) {
