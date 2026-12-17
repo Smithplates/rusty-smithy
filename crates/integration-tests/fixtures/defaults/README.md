@@ -46,6 +46,11 @@ cross-namespace references to private prelude shapes regardless of the
 default. Java reports `DefaultTrait` for `"HEADER"` and `PrivateAccess` for
 `"header"`, the wire value of `smithy.api#HttpApiKeyLocations$HEADER`.
 
+An unresolved default expression reports a reference error without a missing
+override error. Rust continues checking any resolved override; Java stops after
+`SyntacticShapeIdTarget`. A malformed Base64 override that differs from its
+target default produces both a warning and an inheritance error.
+
 Validation covers target types and root defaults. General constraint traits
 and format overrides are outside this increment.
 

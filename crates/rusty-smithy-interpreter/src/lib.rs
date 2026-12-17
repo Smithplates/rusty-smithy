@@ -282,6 +282,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Findings follow declaration indexing and mixin dependency checks, then
 /// each file's imports and source-ordered syntax diagnostics. Mixin expansion
 /// precedes enum values, aggregate constraints, defaults and metadata checks.
+/// Default checks skip rejected member targets and
+/// suppress missing defaults when an explicit default failed to resolve.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -432,11 +434,14 @@ fn assemble_model<'d, E>(
             diagnostics,
         );
     }
-    let mut defaults = BTreeMap::new();
+    let mut defaults = defaults::Sources {
+        locations: BTreeMap::new(),
+        unresolved: applications.take_failed_values(defaults::ID),
+    };
     let mut enum_values = BTreeMap::new();
     let mut mixin_locations = BTreeMap::new();
     let mut traits = applications.finish(&mut [
-        (defaults::ID, &mut defaults),
+        (defaults::ID, &mut defaults.locations),
         (ENUM_VALUE, &mut enum_values),
         (mixins::MIXIN, &mut mixin_locations),
     ]);
@@ -477,9 +482,9 @@ fn assemble_model<'d, E>(
     for (_, aggregate) in &mut ordered {
         aggregate.align_members(&model.shapes);
     }
-    let failed_values = &applications.failed_enum_values;
-    model.infer_enum_values(failed_values);
-    model.check_enums(&ordered, &enum_values, failed_values, emit)?;
+    let failed_values = applications.take_failed_values(ENUM_VALUE);
+    model.infer_enum_values(&failed_values);
+    model.check_enums(&ordered, &enum_values, &failed_values, emit)?;
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &defaults, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
@@ -580,7 +585,16 @@ impl FileResolver<'_, '_> {
             primary: SourceRange::new(self.source, &text.span),
             related: import.map(|binding| SourceRange::new(self.source, &binding.target.span)),
         });
-        (target, true)
+        // Keep known IDs for aggregate recovery. An unknown ID could later
+        // match a generated shape that was outside member target lookup.
+        (
+            if root.is_some() {
+                target
+            } else {
+                String::new()
+            },
+            true,
+        )
     }
 }
 

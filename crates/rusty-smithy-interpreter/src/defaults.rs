@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rusty_smithy_ast::timestamp;
 
@@ -11,15 +11,22 @@ use crate::{
 
 pub(super) const ID: &str = "smithy.api#default";
 
+pub(super) struct Sources {
+    pub(super) locations: BTreeMap<String, SourceRange>,
+    pub(super) unresolved: HashSet<String>,
+}
+
 impl Model {
     /// Check default values and inheritance after [`Self::validate_aggregates`].
     ///
     /// # Errors
     /// Returns the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
+        let unresolved = HashSet::new();
         for root in self.shapes.keys() {
             self.visit_defaults(
                 root,
+                &unresolved,
                 |_, target| matches!(self.shapes.get(target), Some(ResolvedShape::Operation(_))),
                 |_, _, kind| match kind {
                     Kind::InvalidBlobEncoding(_) => Ok(()),
@@ -33,7 +40,7 @@ impl Model {
     pub(super) fn check_defaults<E>(
         &self,
         ordered: &[(&str, Aggregate<'_>)],
-        locations: &BTreeMap<String, SourceRange>,
+        defaults: &Sources,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         for (source, aggregate) in ordered {
@@ -42,15 +49,17 @@ impl Model {
             };
             self.visit_defaults(
                 root,
+                &defaults.unresolved,
                 |i, _| origin.is_rejected(i),
                 |index, id, kind| {
-                    let primary = locations.get(id).cloned().unwrap_or_else(|| {
+                    let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                         let span = origin.member_name_span(&self.shapes[root], index);
                         SourceRange::new(source, span)
                     });
                     let related = if matches!(kind, Kind::DefaultMismatch(_)) {
                         index.and_then(|i| {
-                            locations
+                            defaults
+                                .locations
                                 .get(&self.shapes[root].members()[i].target)
                                 .cloned()
                         })
@@ -71,6 +80,7 @@ impl Model {
     fn visit_defaults<E>(
         &self,
         root: &str,
+        unresolved: &HashSet<String>,
         is_rejected: impl Fn(usize, &str) -> bool,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -94,7 +104,19 @@ impl Model {
             }
             let id = format!("{root}${}", member.name);
             let value = self.default_value(&id);
-            if let Some(kind) = self.member_default_error(&id, &member.target, value) {
+            if value.is_none() && unresolved.contains(&id) {
+                continue;
+            }
+            if let Some(kind) =
+                value.and_then(|value| self.default_finding(&id, &member.target, value))
+            {
+                let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
+                report(Some(i), &id, kind)?;
+                if !is_warning {
+                    continue;
+                }
+            }
+            if let Some(kind) = self.member_default_mismatch(&id, &member.target, value) {
                 report(Some(i), &id, kind)?;
             }
         }
@@ -105,15 +127,14 @@ impl Model {
         self.traits.get(id)?.get(ID)
     }
 
-    fn member_default_error(&self, id: &str, target: &str, value: Option<&Value>) -> Option<Kind> {
-        let finding = value.and_then(|value| self.default_finding(id, target, value));
-        if matches!(value, Some(Value::Null))
-            || matches!(
-                finding,
-                Some(Kind::InvalidDefaultTarget(_) | Kind::InvalidDefaultValue(_))
-            )
-        {
-            return finding;
+    fn member_default_mismatch(
+        &self,
+        id: &str,
+        target: &str,
+        value: Option<&Value>,
+    ) -> Option<Kind> {
+        if matches!(value, Some(Value::Null)) {
+            return None;
         }
         // The pinned public primitive aliases have only zero and false defaults.
         let primitive = prelude::lookup(target)
@@ -130,7 +151,7 @@ impl Model {
         {
             return Some(Kind::DefaultMismatch(id.to_owned()));
         }
-        finding
+        None
     }
 
     fn default_finding(&self, id: &str, target: &str, value: &Value) -> Option<Kind> {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
 use rusty_smithy_ast::{
@@ -7,13 +7,13 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, MetadataValue as Value, Scope,
-    ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    ShapeId, SourceRange, Traits, defaults, metadata, namespace, prelude,
 };
 
 #[derive(Default)]
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
-    pub(super) failed_enum_values: HashSet<String>,
+    failed_values: HashMap<&'static str, HashSet<String>>,
 }
 
 struct File<'a> {
@@ -44,10 +44,7 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
 fn assignment(member: &Member) -> Option<(&'static str, &Node)> {
     match &member.target {
         Target::EnumValue(value) => value.as_ref().map(|node| (ENUM_VALUE, node)),
-        _ => member
-            .default
-            .as_ref()
-            .map(|node| (crate::defaults::ID, node)),
+        _ => member.default.as_ref().map(|node| (defaults::ID, node)),
     }
 }
 
@@ -107,6 +104,21 @@ impl Applications {
             return;
         }
         let values = self.values.entry(target.to_owned()).or_default();
+        let mut resolve_value = |id: &str, node: &Node, diagnostics: &mut Vec<Diagnostic>| {
+            let value = file.resolve_value(node, diagnostics);
+            if value.is_none()
+                && let Some(trait_id) = [ENUM_VALUE, defaults::ID]
+                    .into_iter()
+                    .find(|&key| key == id)
+            {
+                let _ = self
+                    .failed_values
+                    .entry(trait_id)
+                    .or_default()
+                    .insert(target.to_owned());
+            }
+            value
+        };
         let mut insert = |id: String,
                           value: Value,
                           location: SourceRange,
@@ -146,10 +158,7 @@ impl Applications {
                 continue;
             };
             let value = if let Some(node) = &annotation.value {
-                let Some(value) = file.resolve_value(node, diagnostics) else {
-                    if id == ENUM_VALUE {
-                        let _ = self.failed_enum_values.insert(target.to_owned());
-                    }
+                let Some(value) = resolve_value(&id, node, diagnostics) else {
                     continue;
                 };
                 value
@@ -175,13 +184,11 @@ impl Applications {
                 related: None,
             });
         }
-        if let Some((id, node)) = member.and_then(assignment) {
-            if let Some(value) = file.resolve_value(node, diagnostics) {
-                let location = SourceRange::new(source, &node.span);
-                insert(id.into(), value, location, false, diagnostics);
-            } else if id == ENUM_VALUE {
-                let _ = self.failed_enum_values.insert(target.to_owned());
-            }
+        if let Some((id, node)) = member.and_then(assignment)
+            && let Some(value) = resolve_value(id, node, diagnostics)
+        {
+            let location = SourceRange::new(source, &node.span);
+            insert(id.into(), value, location, false, diagnostics);
         }
     }
 
@@ -262,6 +269,10 @@ impl Applications {
                 _ => {}
             }
         }
+    }
+
+    pub(super) fn take_failed_values(&mut self, trait_id: &str) -> HashSet<String> {
+        self.failed_values.remove(trait_id).unwrap_or_default()
     }
 
     pub(super) fn finish(
