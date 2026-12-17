@@ -34,7 +34,7 @@ impl fmt::Display for Severity {
 }
 
 /// A half-open UTF-8 byte range in an input document.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SourceRange {
     /// Caller-supplied file identity.
     pub source: String,
