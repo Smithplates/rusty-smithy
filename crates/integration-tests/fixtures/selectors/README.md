@@ -127,6 +127,11 @@ separate `:test` arguments or separate `:root` arms, and rejects the
 negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->
 [trait|error=client]) < operation, -[error]-> [trait|error=server] < operation))`.
 Rust retains conditional witnesses across recursive steps and cached roots.
+Java `4a9450b` accepts either or both variadic arms wrapped in `:test` for
+both resolved error values and rejects the negation with both arms wrapped.
+It also accepts `operation:test(-[error]-> :is([trait|error=client]
+:root(operation -[error]-> [trait|error=client]), [trait|error=server]))`.
+Rust reuses the assumption when the root reaches the same unresolved error.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
