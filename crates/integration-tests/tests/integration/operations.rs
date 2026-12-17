@@ -366,9 +366,14 @@ fn later_malformed_mixin_conflicts_with_effective_object_marker() {
     let source = format!("{HEADER}apply O @mixin(\"bad\")");
     let applied = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &api), ("apply", &applied)]);
-    let [finding] = report.diagnostics.as_slice() else {
+    let [finding, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
     };
+    assert_eq!(invalid.primary, finding.primary);
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { reason, .. }
+        if reason.contains("expected structure"))
+    );
     assert_eq!(
         finding.kind,
         DiagnosticKind::TraitConflict {
