@@ -49,8 +49,9 @@ Scoped lookups through `enum`, `smithy.api#enum`, and `smithy.synthetic#enum`
 share that single entry and its projection identity. An optional `@error`
 adds its own key, value, and count only in the client and server cases.
 When absent, no case variant of its reserved key can appear in a projection.
-Nested local predicates and scoped right operands see the same choice
-until a traversal or `:root`.
+Nested local predicates and scoped right operands share the input's choice.
+A traversal or `:root` starts a fresh choice inside the predicate; the
+enclosing selector still uses its original input choice.
 For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 `trait|enum|(values)` and its `name` and `value` fields. Both fields have
 positive length, and the entry has at least two keys. Neither entry has
@@ -61,6 +62,9 @@ and `value` fields. Its first key is at least four characters long.
 Java rejects an empty wire value with `EnumShape`, and matches both the
 synthetic list and its entry objects against `''` in plain and scoped
 comparisons. A projected name cannot be a subset of those empty texts.
+The resolved map key also matches `[trait|enum|(values)|value != '']` and
+`[trait|enum|(values)|name|x ?= false]`. Rust preserves both facts when
+recovering a missing key.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
@@ -180,6 +184,15 @@ Repeating the client exclusion accepts server. Negating the two opposite
 exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
 missing error; Rust also rejects exclusions that leave no legal value on
 the same endpoint.
+For `operation:not(:not(-[error]-> [trait|error=client])
+:test(-[error]-> [trait|error=client]))`, all four assignments of two resolved
+errors match in Java `4a9450b`. Rust also matches when both errors are missing:
+the prefix requires both errors to be server errors, so the client suffix
+cannot match. Java rejects `operation:topdown(:not(-[error]-> [trait|error=client]),
+-[error]-> [trait|error=server])` on a resolved client or server error.
+Rust rejects it even for a missing error because neither value survives
+both the inclusion and exclusion. Java reports only the unresolved
+reference on that model.
 Wrapping the client exclusion in `:test` or `:in`, even nested across an
 `:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
 An alternative `operation` arm admits client; `service` does not. Traversing
