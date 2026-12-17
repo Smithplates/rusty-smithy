@@ -14,7 +14,7 @@ use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 pub use idl::to_idl;
 pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
 
-fn validate_model(model: &Model) -> Result<(), String> {
+fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String> {
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
         let Some((namespace, name)) = id.split_once('#') else {
@@ -78,7 +78,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
         if !exists {
             return Err(format!("unknown trait target {target}"));
         }
-        if traits.is_empty() {
+        if traits.is_empty() && !allow_empty_traits {
             return Err(format!("empty trait set for {target}"));
         }
         for (id, value) in traits {

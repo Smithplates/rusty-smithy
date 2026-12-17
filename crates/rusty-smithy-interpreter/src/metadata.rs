@@ -60,6 +60,15 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
+    /// Merge applications of the same trait using its Smithy type keyword.
+    ///
+    /// Concatenate list and set arrays. For other values, retain the original
+    /// if both are equal. Return `false` on conflict without changing it.
+    #[must_use]
+    pub fn merge_trait(&mut self, other: Self, kind: &str) -> bool {
+        self.merge(other, matches!(kind, "list" | "set"))
+    }
+
     /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.
     pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> bool {
         match (self, other) {

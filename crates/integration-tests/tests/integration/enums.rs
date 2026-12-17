@@ -80,6 +80,27 @@ fn applies_value_across_files(first: bool) {
     );
 }
 
+#[test_case("enum E { A = \"B\"\n}"; "rejected assignment")]
+#[test_case("enum E { @enumValue(\"B\") A }"; "rejected annotation")]
+#[test_case("intEnum E { C }"; "rejected missing integer")]
+fn duplicate_shape_does_not_contribute_enum_values(rejected: &str) {
+    let first = format!("{HEADER}enum E {{ A B = \"B\"\n}}");
+    let second = format!("{HEADER}{rejected}");
+    let accepted = parse_document(&first).unwrap();
+    let rejected = parse_document(&second).unwrap();
+    let report = assemble_with_diagnostics(&[("first", &accepted), ("second", &rejected)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(error.kind, DiagnosticKind::DuplicateShape("ns#E".into()));
+    assert_eq!(error.primary.source, "second");
+    assert_eq!(&second[error.primary.span.clone()], "E");
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "first");
+    assert_eq!(&first[related.span.clone()], "E");
+}
+
 #[test_case("enum E { A A }", "duplicate member name"; "string name")]
 #[test_case("intEnum E { A = 1\nA = 2\n}", "duplicate member name"; "integer name")]
 #[test_case("enum E {}", "expected enum member"; "empty enum")]
@@ -319,4 +340,24 @@ fn rejects_empty_json_enum(kind: &str) {
 fn infers_omitted_string_trait_in_json() {
     let json = JAVA.replace(",\"smithy.api#enumValue\":\"RED\"", "");
     assert_eq!(to_json_ast(&from_json_ast(&json).unwrap()).unwrap(), JAVA);
+}
+
+#[test]
+fn applies_json_enum_value_before_inference() {
+    let json = r#"{"smithy":"2.0","shapes":{
+        "ns#E$A":{"type":"apply","traits":{"smithy.api#enumValue":"applied"}},
+        "ns#E":{"type":"enum","members":{
+            "A":{"target":"smithy.api#Unit"},
+            "B":{"target":"smithy.api#Unit"}
+        }}
+    }}"#;
+    let model = from_json_ast(json).unwrap();
+    assert_eq!(
+        model.traits["ns#E$A"][ENUM_VALUE],
+        MetadataValue::String("applied".into())
+    );
+    assert_eq!(
+        model.traits["ns#E$B"][ENUM_VALUE],
+        MetadataValue::String("B".into())
+    );
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
@@ -18,34 +18,78 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
     }
 
     let metadata = root.read_nodes("metadata")?;
-    let mut traits = BTreeMap::new();
-    let shapes = root
-        .object_or_empty("shapes")?
-        .0
-        .into_iter()
-        .map(|(id, raw)| {
-            let shape = read_shape(raw.get(), &id, &mut traits)
-                .map_err(|error| format!("shape {id:?}: {error}"))?;
-            Ok((id, shape))
-        })
-        .collect::<Result<_, String>>()?;
-
-    Ok(Model {
-        shapes,
+    let mut model = Model {
+        shapes: BTreeMap::new(),
         metadata,
-        traits,
-    })
+        traits: BTreeMap::new(),
+    };
+    let mut applications = Vec::new();
+    for (id, raw) in root.object_or_empty("shapes")?.0 {
+        let result = (|| {
+            let shape: InputObject<'_> = parse(raw.get())?;
+            let kind: String = shape.require("type")?;
+            if kind == "apply" {
+                shape.check_fields(&["type", "traits"])?;
+                applications.push((id.clone(), shape.read_nodes("traits")?));
+                Ok(None)
+            } else {
+                read_shape(shape, &kind, &id, &mut model.traits).map(Some)
+            }
+        })();
+        if let Some(shape) = result.map_err(|error: String| format!("shape {id:?}: {error}"))? {
+            drop(model.shapes.insert(id, shape));
+        }
+    }
+    for (target, traits) in applications {
+        apply_traits(&mut model, target, traits)?;
+    }
+    for (id, shape) in &model.shapes {
+        let ResolvedShape::Enum(EnumKind::String, members) = shape else {
+            continue;
+        };
+        for member in members {
+            let _ = model
+                .traits
+                .entry(format!("{id}${}", member.name))
+                .or_default()
+                .entry(ENUM_VALUE.into())
+                .or_insert_with(|| MetadataValue::String(member.name.clone()));
+        }
+    }
+    crate::validate_model(&model, true)?;
+    model.traits.retain(|_, values| !values.is_empty());
+    Ok(model)
+}
+
+fn apply_traits(model: &mut Model, target: String, traits: Traits) -> Result<(), String> {
+    for (id, value) in traits {
+        let kind = model
+            .trait_kind(&id)
+            .ok_or_else(|| format!("invalid trait ID {id} on {target}"))?;
+        match model.traits.entry(target.clone()).or_default().entry(id) {
+            Entry::Vacant(entry) => {
+                let _ = entry.insert(value);
+            }
+            Entry::Occupied(mut entry) => {
+                if !entry.get_mut().merge_trait(value, kind) {
+                    return Err(format!("conflicting trait {} on {target}", entry.key()));
+                }
+            }
+        }
+    }
+    // Even an empty apply must identify an existing target.
+    let _ = model.traits.entry(target).or_default();
+    Ok(())
 }
 
 fn read_shape(
-    json: &str,
+    shape: InputObject<'_>,
+    kind: &str,
     id: &str,
     traits: &mut BTreeMap<String, Traits>,
 ) -> Result<ResolvedShape, String> {
-    let shape: InputObject<'_> = parse(json)?;
-    let kind: String = shape.require("type")?;
     shape.read_traits(id, traits)?;
-    let fields = match kind.as_str() {
+    let fields = match kind {
         "structure" | "union" | "enum" | "intEnum" => {
             shape.check_fields(&["type", "members", "traits"])?;
             shape.object_or_empty("members")?.0
@@ -62,7 +106,7 @@ fn read_shape(
             fields
         }
         _ => {
-            let kind = SimpleType::from_keyword(&kind)
+            let kind = SimpleType::from_keyword(kind)
                 .ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
             shape.check_fields(&["type", "traits"])?;
             return Ok(ResolvedShape::Simple(kind));
@@ -74,17 +118,10 @@ fn read_shape(
             let member_id = format!("{id}${name}");
             let target = read_target(raw.get(), &member_id, traits)
                 .map_err(|error| format!("member {name:?}: {error}"))?;
-            if kind == "enum" {
-                let _ = traits
-                    .entry(member_id)
-                    .or_default()
-                    .entry(ENUM_VALUE.into())
-                    .or_insert_with(|| MetadataValue::String(name.clone()));
-            }
             Ok(ResolvedMember { name, target })
         })
         .collect::<Result<_, String>>()?;
-    Ok(match kind.as_str() {
+    Ok(match kind {
         "list" => ResolvedShape::List(members),
         "map" => ResolvedShape::Map(members),
         "union" => ResolvedShape::Union(members),

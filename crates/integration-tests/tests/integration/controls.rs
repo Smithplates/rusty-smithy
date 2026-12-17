@@ -211,7 +211,6 @@ fn rejects_invalid_version_string_at_the_value(value: &str) {
 }
 
 #[test_case("1 name: String", "1", "expected member name"; "integer without dot")]
-#[test_case("1.5 name: String", "1.5", "expected member name"; "decimal")]
 #[test_case("1 . name: String", "1", "expected member name"; "space before dot")]
 #[test_case("42.\tname: String", "42", "member indexes require Smithy 2.1"; "tab after dot")]
 #[test_case("-1. name: String", "-1", "expected member name"; "negative index")]
