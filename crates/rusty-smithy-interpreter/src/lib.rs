@@ -922,6 +922,13 @@ fn assemble_pass<'d, E>(
         |id| !operation::is_relationship_trait(id),
     ));
     let selected = graph.as_ref().and_then(|checks| checks.selected);
+    if selected.is_none() {
+        expansion.local_mixins.check_enum_occurrences(
+            &declarations,
+            &mut sources.defaults.enum_wires,
+            emit,
+        )?;
+    }
     let private_bindings = std::mem::take(&mut expansion.private_bindings);
     let local_mixins = std::mem::take(&mut expansion.local_mixins);
     let comparisons = reconcile::compare(
@@ -989,7 +996,12 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         roots: &mut PreparedRoots,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        if self.use_local && declarations.values().any(|d| d.has_kind_conflict) {
+        if self.use_local
+            && declarations.values().any(|d| {
+                d.has_kind_conflict
+                    || (!d.repeats.is_empty() && matches!(d.shape.kind, ShapeKind::Enum { .. }))
+            })
+        {
             roots.sources.defaults.track_locals();
         }
         for (file_index, ((&(source, document), state), mut syntax)) in self

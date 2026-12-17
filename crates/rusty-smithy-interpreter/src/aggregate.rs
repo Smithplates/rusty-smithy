@@ -133,27 +133,36 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         }
     }
 
-    pub(super) fn contested_shape(self, target: &str) -> Option<(usize, &'d Shape)> {
+    fn local_declaration(self, target: &str) -> Option<(usize, &'a crate::Declaration<'d>)> {
         let Self::Local(declarations, file, _) = self else {
             return None;
         };
-        let declaration = declarations.get(target)?;
-        declaration
-            .has_kind_conflict
-            .then_some((file, declaration.in_file(file)?))
+        Some((file, declarations.get(target)?))
+    }
+
+    pub(super) fn local_shape(self, target: &str) -> Option<(usize, &'d Shape)> {
+        let (file, declaration) = self.local_declaration(target)?;
+        Some((file, declaration.in_file(file)?))
     }
 
     pub(super) fn contested_kind(self, target: &str) -> Option<&'static str> {
-        Some(self.contested_shape(target)?.1.kind.keyword())
+        let (file, declaration) = self.local_declaration(target)?;
+        declaration
+            .has_kind_conflict
+            .then_some(declaration.in_file(file)?.kind.keyword())
     }
 
-    pub(super) fn is_first_declaration(self, target: &str) -> bool {
-        let Self::Local(declarations, file, _) = self else {
+    pub(super) fn has_local_member_target(self, id: &str, syntax: Option<&Target>) -> bool {
+        let Self::Local(_, _, rejected) = self else {
             return false;
         };
-        declarations
-            .get(target)
-            .is_some_and(|declaration| declaration.file_index == file)
+        match syntax {
+            Some(Target::Absolute(_) | Target::Relative(_)) => true,
+            // Composition already resolved inherited members and elisions.
+            // Do not use a fallback target from a rejected elision.
+            None | Some(Target::Elided(_)) => !rejected.contains(id),
+            _ => false,
+        }
     }
 
     pub(super) fn member_default_kind(
@@ -162,16 +171,9 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         target: &str,
         syntax: Option<&Target>,
     ) -> Option<&'static str> {
-        let Self::Local(_, _, rejected) = self else {
-            return None;
-        };
-        match syntax {
-            Some(Target::Absolute(_) | Target::Relative(_)) => self.contested_kind(target),
-            // Composition already resolved inherited members and elisions.
-            // Do not use a fallback target from a rejected elision.
-            None | Some(Target::Elided(_)) if !rejected.contains(id) => self.contested_kind(target),
-            _ => None,
-        }
+        self.has_local_member_target(id, syntax)
+            .then(|| self.contested_kind(target))
+            .flatten()
     }
 
     pub(super) fn local_defaults<'s>(

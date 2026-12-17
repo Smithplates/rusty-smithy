@@ -434,6 +434,115 @@ fn contested_enum_defaults_check_wire_membership(reverse: bool, elided: bool, va
     assert_eq!(local, expected.as_slice());
 }
 
+#[test_case(false, "A B", "A", false, true; "larger root enum first")]
+#[test_case(true, "A B", "A", false, true; "larger root enum last")]
+#[test_case(false, "A", "A B", false, false; "smaller root enum first")]
+#[test_case(true, "A", "A B", false, false; "smaller root enum last")]
+#[test_case(false, "A B", "A", true, true; "larger member enum first")]
+#[test_case(true, "A B", "A", true, true; "larger member enum last")]
+#[test_case(false, "A", "A B", true, false; "smaller member enum first")]
+#[test_case(true, "A", "A B", true, false; "smaller member enum last")]
+fn same_kind_enum_defaults_use_the_application_occurrence(
+    reverse: bool,
+    applied: &str,
+    other: &str,
+    member: bool,
+    valid: bool,
+) {
+    let (annotated, plain, id) = enum_default_sources(
+        &format!("enum Key {{ {applied} }}"),
+        &format!("enum Key {{ {other} }}"),
+        member,
+        "B",
+    );
+    assert_enum_occurrence(
+        reverse,
+        &annotated,
+        &plain,
+        (!valid).then(|| Kind::InvalidDefaultValue(id.into())),
+    );
+}
+
+#[test_case(false, false, "B"; "invalid inherited root default first")]
+#[test_case(true, false, "B"; "invalid inherited root default last")]
+#[test_case(false, true, "B"; "invalid inherited member default first")]
+#[test_case(true, true, "B"; "invalid inherited member default last")]
+#[test_case(false, false, "wire"; "valid inherited root default first")]
+#[test_case(true, false, "wire"; "valid inherited root default last")]
+#[test_case(false, true, "wire"; "valid inherited member default first")]
+#[test_case(true, true, "wire"; "valid inherited member default last")]
+fn enum_defaults_use_effective_inherited_wires(reverse: bool, member: bool, value: &str) {
+    let (annotated, plain, id) =
+        enum_default_sources("enum Key with [Base] {}", "string Key", member, value);
+    let annotated = format!("@mixin enum Base {{ A = \"wire\"\n}}\n{annotated}");
+    assert_enum_occurrence(
+        reverse,
+        &annotated,
+        &plain,
+        (value != "wire").then(|| Kind::InvalidDefaultValue(id.into())),
+    );
+}
+
+fn enum_default_sources(
+    applied: &str,
+    plain: &str,
+    member: bool,
+    value: &str,
+) -> (String, String, &'static str) {
+    if member {
+        (
+            format!("{applied}\nstructure S {{k: Key = \"{value}\"\n}}"),
+            format!("{plain}\nstructure S {{k: Key}}"),
+            "example#S$k",
+        )
+    } else {
+        (
+            format!("@default(\"{value}\") {applied}"),
+            plain.to_owned(),
+            "example#Key",
+        )
+    }
+}
+
+#[test_case(false, "intEnum Key { A }", Kind::InvalidEnumValue("example#Key$A".into(), "signed 32-bit integer"); "missing integer wire first")]
+#[test_case(true, "intEnum Key { A }", Kind::InvalidEnumValue("example#Key$A".into(), "signed 32-bit integer"); "missing integer wire last")]
+#[test_case(false, "intEnum Key { A = 1\n B = 1\n}", Kind::DuplicateEnumValue("example#Key$B".into()); "duplicate integer wire first")]
+#[test_case(true, "intEnum Key { A = 1\n B = 1\n}", Kind::DuplicateEnumValue("example#Key$B".into()); "duplicate integer wire last")]
+#[test_case(false, "enum Key { A = \"wire\"\n B = \"wire\"\n}", Kind::DuplicateEnumValue("example#Key$B".into()); "duplicate string wire first")]
+#[test_case(true, "enum Key { A = \"wire\"\n B = \"wire\"\n}", Kind::DuplicateEnumValue("example#Key$B".into()); "duplicate string wire last")]
+fn enum_wire_diagnostics_survive_incompatible_declarations(
+    reverse: bool,
+    declaration: &str,
+    kind: Kind,
+) {
+    assert_enum_occurrence(reverse, declaration, "string Key", Some(kind));
+}
+
+fn assert_enum_occurrence(reverse: bool, occurrence: &str, other: &str, expected: Option<Kind>) {
+    let occurrence = parse_document(&format!("{HEADER}{occurrence}")).unwrap();
+    let other = parse_document(&format!("{HEADER}{other}")).unwrap();
+    let mut files = [("occurrence", &occurrence), ("other", &other)];
+    let control = assemble_with_diagnostics(&files[..1]);
+    if let Some(kind) = expected {
+        let [diagnostic] = control.diagnostics.as_slice() else {
+            panic!("{control:?}");
+        };
+        assert_eq!(diagnostic.kind, kind);
+    } else {
+        assert!(control.diagnostics.is_empty(), "{control:?}");
+    }
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, local): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#Key".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(local, control.diagnostics);
+}
+
 #[test_case(false; "canonical member order from separate file")]
 #[test_case(true; "canonical member order from consumer file")]
 fn compatible_structure_mixins_use_first_member_order(reverse: bool) {

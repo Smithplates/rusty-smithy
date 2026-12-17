@@ -187,6 +187,7 @@ impl ArrayEvidence {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Origin {
     pub first: SourceRange,
     pub order: (usize, usize),
@@ -505,7 +506,7 @@ fn record_local_enum_wire(
     application: &Application,
     file: usize,
     declarations: &Declarations<'_>,
-    wires: &mut enums::LocalWires,
+    defaults: &mut defaults::Sources,
 ) -> bool {
     if application.id != ENUM_VALUE {
         return false;
@@ -514,19 +515,24 @@ fn record_local_enum_wire(
         .target
         .split_once('$')
         .and_then(|(root, _)| declarations.get(root))
-        .filter(|declaration| declaration.has_kind_conflict)
     else {
         return false;
     };
     let occurrence = declaration.in_file(file);
-    if occurrence.is_none_or(|shape| matches!(shape.kind, ShapeKind::Enum { .. })) {
-        wires.record(
+    if defaults.tracks_locals()
+        && matches!(
+            declaration.shape_for(Some(file)).kind,
+            ShapeKind::Enum { .. }
+        )
+    {
+        defaults.enum_wires.record(
             occurrence.map(|_| file),
             &application.target,
             match &application.value {
                 ApplicationValue::Complete(value) => Some(value),
                 ApplicationValue::Partial(_) | ApplicationValue::Failed => None,
             },
+            Origin::new(application.location.clone(), file, false),
         );
     }
     // A wire for a different kind must stay out of the merged traits.
@@ -841,7 +847,7 @@ impl Applications {
                 &application,
                 file_index,
                 declarations,
-                &mut sources.defaults.enum_wires,
+                &mut sources.defaults,
             );
             if let Some(kind) = check_before_merge(
                 &application.id,
