@@ -5,6 +5,8 @@ use rusty_smithy_ast::Lifecycle;
 use super::{Relationship, Report, ResolvedResource};
 use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape, mixins::namespace};
 
+const RESOURCE_IDENTIFIER: &str = "smithy.api#resourceIdentifier";
+
 impl ResolvedResource {
     pub(super) fn bindings(&self) -> impl Iterator<Item = Relationship<'_>> {
         self.lifecycle
@@ -24,6 +26,31 @@ impl ResolvedResource {
 }
 
 impl Model {
+    // Explicit bindings must be unique even when no resource selects the structure.
+    pub(super) fn check_explicit_identifiers<E>(
+        &self,
+        report: &mut Report<'_, E>,
+    ) -> Result<(), E> {
+        let mut seen = BTreeSet::new();
+        for (id, traits) in &self.traits {
+            if let Some(MetadataValue::String(name)) = traits.get(RESOURCE_IDENTIFIER)
+                && let Some((structure, member)) = id.split_once('$')
+                && matches!(
+                    self.shapes.get(structure),
+                    Some(ResolvedShape::Structure(_))
+                )
+                && !seen.insert((structure, name))
+            {
+                report(
+                    structure,
+                    Relationship::new(RESOURCE_IDENTIFIER, member),
+                    DiagnosticKind::InvalidResourceField(name.clone()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_resource<E>(
         &self,
         id: &str,
@@ -154,19 +181,17 @@ impl Model {
         };
         for (member, traits) in self.members_with_traits(structure, shape) {
             let required = traits.is_some_and(|values| values.contains_key("smithy.api#required"));
-            if let Some(value) =
-                traits.and_then(|values| values.get("smithy.api#resourceIdentifier"))
-            {
+            if let Some(value) = traits.and_then(|values| values.get(RESOURCE_IDENTIFIER)) {
                 let MetadataValue::String(name) = value else {
                     return Err(member.name.clone());
                 };
-                if explicit.insert(name.as_str(), (member, required)).is_some()
-                    || (!inferred && !resource.identifiers.contains_key(name))
+                if (!inferred && !resource.identifiers.contains_key(name))
                     || !required
                     || !self.is_string_target(namespace(structure), &member.target)
                 {
                     return Err(name.clone());
                 }
+                let _ = explicit.insert(name.as_str(), (member, required));
             } else {
                 let _ = selected.insert(member.name.as_str(), (member, required));
             }

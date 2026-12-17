@@ -219,12 +219,19 @@ impl Locations {
     ) -> Result<(), E> {
         validate(&mut |id, edge, kind| {
             let declaration = &declarations[id];
-            let primary = self.0[id]
-                .get(&(edge.role, edge.key.to_owned()))
-                .cloned()
-                .unwrap_or_else(|| {
-                    SourceRange::new(declaration.source, &declaration.shape.name.span)
-                });
+            let primary = self
+                .0
+                .get(id)
+                .map_or_else(
+                    || {
+                        declaration
+                            .members
+                            .get(edge.key)
+                            .map(|span| SourceRange::new(declaration.source, span))
+                    },
+                    |locations| locations.get(&(edge.role, edge.key.to_owned())).cloned(),
+                )
+                .unwrap_or_else(|| declaration.name_range());
             let related = declarations
                 .get(edge.target)
                 .map(|d| SourceRange::new(d.source, &d.shape.name.span));
@@ -284,6 +291,7 @@ impl Model {
                 }
             }
         }
+        self.check_explicit_identifiers(report)?;
         self.check_containment(report)?;
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Service(service) = shape {

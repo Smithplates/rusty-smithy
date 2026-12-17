@@ -148,6 +148,13 @@ With `@range(min:false,max:1)` and `@t("NaN")` on a `double` trait, or
 one model error on the definition. Rust reports the invalid `$.min` at the
 constraint annotation and skips the dependent comparison.
 
+With `@t("x")` on two shapes and `@trait @length(max:-1) string t`, pinned
+Java instead reports `TraitValue` on both applications. Reversed length
+bounds behave likewise. With `@t(1)` and `@range(min:2,max:1)` on `integer t`
+or `@range(min:128)` on `byte t`, Java reports `TraitValue.Target.InvalidRange`
+twice. Rust reports the invalid definition once to avoid cascading errors
+(#38). Valid bounds still apply to each use, and node types are checked independently.
+
 Both enforce legacy [`@enum`](https://smithy.io/2.0/spec/constraint-traits.html#enum-trait)
 membership by wire value. In the merged list, wires and names must be unique,
 and either every entry has a name or none does. Rust points at the application

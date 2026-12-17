@@ -419,6 +419,7 @@ fn checks_only_known_default_mismatches(
 #[test_case("L", "[]"; "empty list")]
 #[test_case("M", "{}"; "empty map")]
 #[test_case("PrimitiveInteger", "null"; "primitive override")]
+#[test_case("PrimitiveInteger", "-0"; "numeric equality with primitive default")]
 fn equivalent_to_annotation(target: &str, value: &str) {
     let header = "$version: \"2.0\"\nnamespace a\nlist L { member: String }\nmap M { key: String value: L }\nstructure S";
     let assigned = model(&format!(
