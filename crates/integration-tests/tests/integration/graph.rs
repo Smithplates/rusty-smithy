@@ -288,6 +288,32 @@ namespace example
     check_errors(&source, &[missing_operation()]);
 }
 
+#[test_case("", "service:not(-[operation]-> operation)"; "typed operation defeats negation")]
+#[test_case("operation Read {}", "service:not(:root(service -[operation]-> operation))"; "root sees declared operation before repair")]
+#[test_case("service Other { operations: [Absent] }", "service:not(-[operation]-> operation)"; "blocked repair cannot erase declared operation")]
+fn declared_operation_precedes_negation(extra: &str, selector: &str) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+@mark service Api {{ operations: [Missing] }}
+{extra}"#
+    );
+    let mut expected = vec![missing_operation()];
+    if extra.contains("Absent") {
+        expected.push((Kind::UnknownTarget("example#Absent".into()), "Absent"));
+    }
+    expected.push((
+        Kind::InvalidTraitTarget {
+            target: "example#Api".into(),
+            trait_id: "example#mark".into(),
+            selector: selector.into(),
+        },
+        "@mark",
+    ));
+    check_errors(&source, &expected);
+}
+
 #[test_case("@private", false; "foreign private operation is not a candidate")]
 #[test_case("", true; "foreign public operation makes the repair ambiguous")]
 fn service_repair_respects_visibility(marker: &str, rejected: bool) {
