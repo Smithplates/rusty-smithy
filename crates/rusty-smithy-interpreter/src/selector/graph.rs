@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
-use crate::{Model, ResolvedShape, Traits, UNIT, prelude};
+use crate::{EntityRef, Model, ResolvedShape, Traits, UNIT, prelude};
 
 pub(super) struct Vertex<'a> {
     pub id: String,
     pub kind: &'static str,
     pub traits: &'a Traits,
     pub version: Option<&'a str>,
+    pub unresolved_member: bool,
     forward: Vec<(&'static str, usize)>,
     reverse: Vec<(&'static str, usize)>,
 }
@@ -60,7 +61,8 @@ impl<'a> Graph<'a> {
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
             for member in shape.members {
-                graph.member(&id, member.name, member.target);
+                let target = (!matches!(shape.kind, "enum" | "intEnum")).then_some(member.target);
+                graph.member(&id, member.name, target);
             }
         }
         for (id, shape) in &model.shapes {
@@ -82,6 +84,7 @@ impl<'a> Graph<'a> {
             kind,
             traits: model.schema_traits(id),
             version: None,
+            unresolved_member: false,
             forward: Vec::new(),
             reverse: Vec::new(),
         });
@@ -94,14 +97,42 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn member(&mut self, root: &str, name: &str, target: &str) {
+    fn member(&mut self, root: &str, name: &str, target: Option<&str>) {
         let member = format!("{root}${name}");
         self.edge(self.ids[root], "member", &member);
-        self.edge(self.ids[&member], "", target);
+        if let Some(target) = target {
+            let index = self.ids[&member];
+            self.edge(index, "", target);
+            self.nodes[index].unresolved_member = self.nodes[index].forward.is_empty();
+        }
     }
 
     fn connect(&mut self, id: &str, shape: &'a ResolvedShape, replacement: Option<(&str, &str)>) {
         let source = self.ids[id];
+        if let Some(entity) = shape.entity() {
+            if let EntityRef::Service(service) = entity {
+                self.nodes[source].version = Some(service.version.as_deref().unwrap_or_default());
+            }
+            for (property, target) in entity.relationships() {
+                let target = match replacement {
+                    Some((owner, operation)) if owner == id && property == "operations" => {
+                        operation
+                    }
+                    _ => target,
+                };
+                let label = match property {
+                    "errors" => "error",
+                    "operations" => "operation",
+                    "resources" => "resource",
+                    "identifiers" => "identifier",
+                    "properties" => "property",
+                    "collectionOperations" => "collectionOperation",
+                    lifecycle => lifecycle,
+                };
+                self.edge(source, label, target);
+            }
+            return;
+        }
         match shape {
             ResolvedShape::Operation(op) => {
                 for (label, target) in [("input", &op.input), ("output", &op.output)] {
@@ -113,47 +144,11 @@ impl<'a> Graph<'a> {
                     self.edge(source, "error", error);
                 }
             }
-            ResolvedShape::Service(service) => {
-                self.nodes[source].version = service.version.as_deref();
-                let operation = replacement
-                    .filter(|(owner, _)| *owner == id)
-                    .map(|(_, op)| op);
-                for target in &service.operations {
-                    self.edge(source, "operation", operation.unwrap_or(target));
-                }
-                for (label, targets) in
-                    [("resource", &service.resources), ("error", &service.errors)]
-                {
-                    for target in targets {
-                        self.edge(source, label, target);
-                    }
-                }
-            }
-            ResolvedShape::Resource(resource) => {
-                for (label, targets) in [
-                    ("identifier", &resource.identifiers),
-                    ("property", &resource.properties),
-                ] {
-                    for target in targets.values() {
-                        self.edge(source, label, target);
-                    }
-                }
-                for target in &resource.resources {
-                    self.edge(source, "resource", target);
-                }
-                for target in &resource.operations {
-                    self.edge(source, "operation", target);
-                }
-                for target in &resource.collection_operations {
-                    self.edge(source, "collectionOperation", target);
-                }
-                for (role, target) in &resource.lifecycle {
-                    self.edge(source, role.keyword(), target);
-                }
-            }
             _ => {
                 for member in shape.members() {
-                    self.member(id, &member.name, &member.target);
+                    let target = (!matches!(shape, ResolvedShape::Enum(..)))
+                        .then_some(member.target.as_str());
+                    self.member(id, &member.name, target);
                 }
             }
         }

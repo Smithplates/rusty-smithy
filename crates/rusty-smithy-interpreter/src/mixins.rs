@@ -2,15 +2,34 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rusty_smithy_ast::Target;
+use rusty_smithy_ast::{Member, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
+    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, reconcile,
 };
 
 const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents = BTreeMap<String, Vec<String>>;
+pub(super) type MemberOrigins<'a> = BTreeMap<&'a str, (&'a str, &'a Member)>;
+
+pub(super) fn inherited_members<'a>(
+    parents: &[String],
+    declarations: &Declarations<'a>,
+) -> MemberOrigins<'a> {
+    let mut members = MemberOrigins::new();
+    for base in parents.iter().filter_map(|parent| declarations.get(parent)) {
+        members.extend(base.inherited.iter().map(|(&name, &origin)| (name, origin)));
+        members.extend(
+            base.shape
+                .kind
+                .members()
+                .iter()
+                .map(|member| (member.name.value.as_str(), (base.source, member))),
+        );
+    }
+    members
+}
 
 fn order(parents: &Parents) -> Result<Vec<&str>, (&str, usize)> {
     let mut complete = BTreeSet::new();
@@ -65,23 +84,7 @@ pub(super) fn index<'a, E>(
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
     for &id in &ordered {
-        let mut names = BTreeMap::new();
-        for parent in &parents[id] {
-            if let Some(base) = declarations.get(parent) {
-                names.extend(
-                    base.inherited
-                        .iter()
-                        .map(|(&name, &location)| (name, location)),
-                );
-                names.extend(
-                    base.shape
-                        .kind
-                        .members()
-                        .iter()
-                        .map(|m| (m.name.value.as_str(), (base.source, m))),
-                );
-            }
-        }
+        let names = inherited_members(&parents[id], declarations);
         if let Some(declaration) = declarations.get_mut(id) {
             declaration.inherited = names;
         }
@@ -93,7 +96,7 @@ pub(super) fn expand<E>(
     model: &mut Model,
     ordered: &[&str],
     parents: &Parents,
-    declarations: &Declarations<'_>,
+    declarations: &mut Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for &id in ordered {
@@ -118,7 +121,7 @@ pub(super) fn expand<E>(
                 Kind::MixinConflict(format!("{id}${name}"))
             }
         };
-        if let Err((position, kind)) = model.inherit(id, &parents[id], conflict) {
+        let inherited = if let Err((position, kind)) = model.inherit(id, &parents[id], conflict) {
             let parent = &parents[id][position];
             emit(Diagnostic {
                 kind,
@@ -130,6 +133,22 @@ pub(super) fn expand<E>(
                     .get(parent)
                     .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
             })?;
+            MemberOrigins::new()
+        } else {
+            let inherited = inherited_members(&parents[id], declarations);
+            reconcile::check_inherited_cases(
+                id,
+                declaration.source,
+                declaration.shape,
+                &model.shapes[id],
+                &inherited,
+                emit,
+            )?;
+            inherited
+        };
+        // Downstream consumers can inherit only the members actually composed.
+        if let Some(declaration) = declarations.get_mut(id) {
+            declaration.inherited = inherited;
         }
     }
     model.infer_enum_values();
@@ -209,9 +228,28 @@ impl Model {
             .shapes
             .remove_entry(id)
             .ok_or_else(|| (0, Kind::UnknownTarget(id.into())))?;
-        let inherited = self.compose(id, &mut local, parents, conflict);
+        let mut inherited = BTreeMap::<String, Traits>::new();
+        let composed = self.compose(&mut local, parents, conflict, |parent, base, field| {
+            let values = self.traits.get(&format!("{parent}${}", field.name));
+            // A later implicit string value supersedes an earlier explicit value.
+            if matches!(
+                base,
+                ResolvedShape::Enum(rusty_smithy_ast::EnumKind::String, _)
+            ) && !values.is_some_and(|traits| traits.contains_key(crate::ENUM_VALUE))
+                && let Some(previous) = inherited.get_mut(&format!("{id}${}", field.name))
+            {
+                drop(previous.remove(crate::ENUM_VALUE));
+            }
+            if let Some(values) = values {
+                inherited
+                    .entry(format!("{id}${}", field.name))
+                    .or_default()
+                    .extend(values.clone());
+            }
+        });
         drop(self.shapes.insert(key, local));
-        for (target, inherited) in inherited? {
+        composed?;
+        for (target, inherited) in inherited {
             let values = self.traits.entry(target).or_default();
             for (name, value) in inherited {
                 let _ = values.entry(name).or_insert(value);
@@ -223,12 +261,11 @@ impl Model {
     // Repeated declarations need the same expansion without reapplying traits.
     pub(super) fn compose(
         &self,
-        id: &str,
         local: &mut ResolvedShape,
         parents: &[String],
         mut conflict: impl FnMut(&ResolvedMember, &ResolvedMember) -> Kind,
-    ) -> Result<BTreeMap<String, Traits>, (usize, Kind)> {
-        let mut member_traits = BTreeMap::<String, Traits>::new();
+        mut visit_inherited: impl FnMut(&str, &ResolvedShape, &ResolvedMember),
+    ) -> Result<(), (usize, Kind)> {
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = BTreeSet::new();
         let mut service = ResolvedService::default();
@@ -261,22 +298,7 @@ impl Model {
                     let _ = slots.insert(&field.name, (fields.len(), position));
                     fields.push(field.clone());
                 }
-                let values = self.traits.get(&format!("{parent}${}", field.name));
-                // A later implicit string value supersedes an earlier explicit value.
-                if matches!(
-                    base,
-                    ResolvedShape::Enum(rusty_smithy_ast::EnumKind::String, _)
-                ) && !values.is_some_and(|traits| traits.contains_key(crate::ENUM_VALUE))
-                    && let Some(previous) = member_traits.get_mut(&format!("{id}${}", field.name))
-                {
-                    drop(previous.remove(crate::ENUM_VALUE));
-                }
-                if let Some(values) = values {
-                    member_traits
-                        .entry(format!("{id}${}", field.name))
-                        .or_default()
-                        .extend(values.clone());
-                }
+                visit_inherited(parent, base, field);
             }
         }
         for field in local.members() {
@@ -301,6 +323,6 @@ impl Model {
             | ResolvedShape::Union(members) => *members = fields,
             _ => {}
         }
-        Ok(member_traits)
+        Ok(())
     }
 }

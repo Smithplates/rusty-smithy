@@ -108,12 +108,12 @@ fn preserves_independent_selector_error(operations: &str, before: &str, after: &
     );
 }
 
-#[test]
-fn rechecks_cached_root_and_only_recovers_matching_applications() {
-    const SELECTOR: &str = "member:in(:root(service ~> structure > member:test(> string)))";
+#[test_case(":root(service ~> structure > member:test(> string))"; "borrowed root results")]
+#[test_case("member:in(:root(service ~> structure > member:test(> string)))"; "cached predicate")]
+fn rechecks_cached_root_and_only_recovers_matching_applications(selector: &str) {
     let source = SERVICE
         .replace("[Read]", "[Missing]")
-        .replace("service ~> structure > member:test(> string)", SELECTOR)
+        .replace("service ~> structure > member:test(> string)", selector)
         .replace("found: Boolean", "@rank(2) found: Boolean");
     check_errors(
         &source,
@@ -126,7 +126,7 @@ fn rechecks_cached_root_and_only_recovers_matching_applications() {
                 Kind::InvalidTraitTarget {
                     target: "example.graph#ReadOutput$found".into(),
                     trait_id: RANK.into(),
-                    selector: SELECTOR.into(),
+                    selector: selector.into(),
                 },
                 "@rank(2)",
             ),

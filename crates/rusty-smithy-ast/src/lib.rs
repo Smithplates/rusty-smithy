@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+pub mod lexical;
+
 /// A single file, before import lookup or model assembly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {

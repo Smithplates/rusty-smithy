@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use rusty_smithy_ast::lexical::{identifier_prefix, number_prefix};
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Token {
     pub(super) kind: Kind,
@@ -61,17 +63,18 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
             };
             (kind, rest.find(is_disallowed_control).unwrap_or(rest.len()))
         }
-        Some('-' | '0'..='9') => scan_number(rest),
-        Some(ch) if is_identifier_char(ch) => {
-            let len = rest
-                .find(|ch| !is_identifier_char(ch))
-                .unwrap_or(rest.len());
-            let kind = if crate::is_valid_identifier(&rest[..len]) {
+        Some('-' | '0'..='9') => {
+            let (len, valid) = number_prefix(rest);
+            (if valid { Kind::Number } else { Kind::Invalid }, len)
+        }
+        Some('A'..='Z' | 'a'..='z' | '_') => {
+            let name = identifier_prefix(rest);
+            let kind = if crate::is_valid_identifier(name) {
                 Kind::Identifier
             } else {
                 Kind::Invalid
             };
-            (kind, len)
+            (kind, name.len())
         }
         Some(',') => (Kind::Comma, 1),
         Some('.') => (Kind::Dot, 1),
@@ -97,54 +100,8 @@ pub(super) fn next_token(source: &str, offset: usize) -> Token {
     }
 }
 
-fn is_identifier_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
 fn is_disallowed_control(ch: char) -> bool {
     ch < ' ' && ch != '\t'
-}
-
-fn scan_number(rest: &str) -> (Kind, usize) {
-    let is_digit = |ch: char| ch.is_ascii_digit();
-    let magnitude = rest.strip_prefix('-').unwrap_or(rest);
-    let mut tail = magnitude.trim_start_matches(is_digit);
-    let int_len = magnitude.len() - tail.len();
-    let mut valid = int_len != 0 && !(int_len > 1 && magnitude.starts_with('0'));
-
-    // A dot without a following digit stays separate for member indexes.
-    if let Some(fraction) = tail.strip_prefix('.') {
-        let after_fraction = fraction.trim_start_matches(is_digit);
-        if after_fraction.len() != fraction.len() {
-            tail = after_fraction;
-        }
-    }
-    if let Some(exponent) = tail.strip_prefix(['e', 'E']) {
-        let signed_digits = exponent.strip_prefix(['+', '-']);
-        let digits = signed_digits.unwrap_or(exponent);
-        let after = digits.trim_start_matches(is_digit);
-        let has_digits = digits.len() != after.len();
-        if signed_digits.is_some() || !starts_adjacent_id(after, has_digits) {
-            tail = after;
-            valid &= has_digits;
-        }
-    }
-
-    // Array values need not be separated by whitespace, e.g. [1true].
-    let kind = if valid { Kind::Number } else { Kind::Invalid };
-    (kind, rest.len() - tail.len())
-}
-
-// Prefer an exponent unless it strands ID punctuation or an underscore-only
-// identifier. Without digits, keep e/E with an identifier but reject a lone e/E.
-fn starts_adjacent_id(after: &str, has_digits: bool) -> bool {
-    if after.starts_with('_') {
-        return !has_digits
-            || !after
-                .trim_start_matches('_')
-                .starts_with(is_identifier_char);
-    }
-    after.starts_with(['.', '#', '$']) || (!has_digits && after.starts_with(is_identifier_char))
 }
 
 fn has_text_block_opening(rest: &str) -> bool {

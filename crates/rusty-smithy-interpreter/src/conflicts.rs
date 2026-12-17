@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, SourceRange,
-    traits::Origins,
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model,
+    traits::{Origins, declaration_location},
 };
 
 impl Model {
@@ -78,12 +78,10 @@ impl Model {
                 .filter_map(|id| origins.get(target)?.get(id))
                 .collect::<Vec<_>>();
             sites.sort_unstable_by_key(|site| site.order);
-            let primary = sites.pop().map(|site| site.first.clone()).or_else(|| {
-                let root = target.split_once('$').map_or(target, |(root, _)| root);
-                declarations
-                    .get(root)
-                    .map(|d| SourceRange::new(d.source, &d.shape.name.span))
-            });
+            let primary = sites
+                .pop()
+                .map(|site| site.first.clone())
+                .or_else(|| declaration_location(declarations, target));
             if let Some(primary) = primary {
                 emit(Diagnostic {
                     related: sites

@@ -258,6 +258,104 @@ fn rejects_case_collisions_after_inheritance(body: &str) {
     assert_ne!(error.primary.source, error.related.as_ref().unwrap().source);
 }
 
+#[test_case("@mixin ", false; "mixin empty first")]
+#[test_case("@mixin ", true; "mixin collision first")]
+#[test_case("", false; "nonmixin empty first")]
+#[test_case("", true; "nonmixin collision first")]
+fn diagnoses_case_collisions_on_composed_repeats(marker: &str, reverse: bool) {
+    let parent = format!("{HEADER}{marker}structure M {{ x: String }}");
+    let collision = format!("{HEADER}structure S with [M] {{ X: String }}");
+    let base = parse_document(&parent).unwrap();
+    let empty = parse_document(&format!("{HEADER}structure S with [M] {{}}")).unwrap();
+    let explicit = parse_document(&collision).unwrap();
+    let mut files = [("empty", &empty), ("explicit", &explicit), ("base", &base)];
+    if reverse {
+        files.swap(0, 1);
+    }
+
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+    if marker.is_empty() {
+        assert_eq!(error.kind, Kind::NotAMixin("example#M".into()));
+    } else {
+        assert_eq!(
+            error.kind,
+            Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into())
+        );
+        assert_eq!(error.primary.source, "explicit");
+        assert_eq!(&collision[error.primary.span.clone()], "X");
+        let related = error.related.as_ref().unwrap();
+        assert_eq!(related.source, "base");
+        assert_eq!(&parent[related.span.clone()], "x");
+    }
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.source, error.primary.source);
+    assert_eq!(first.span, error.primary.span);
+    assert_eq!(first.message, error.kind.to_string());
+}
+
+#[test]
+fn locates_case_collision_in_repeats_own_transitive_parent() {
+    let parent = format!("{HEADER}@mixin structure Root {{ x: String }}");
+    let root = parse_document(&parent).unwrap();
+    let first = parse_document(&format!("{HEADER}structure S {{}}")).unwrap();
+    let collision = format!(
+        "{HEADER}@mixin structure M with [Root] {{}}\nstructure S with [M] {{ X: String }}"
+    );
+    let repeated = parse_document(&collision).unwrap();
+    let report =
+        assemble_with_diagnostics(&[("first", &first), ("repeat", &repeated), ("root", &root)]);
+
+    let [error, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+    assert_eq!(
+        error.kind,
+        Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into())
+    );
+    assert_eq!(error.primary.source, "repeat");
+    assert_eq!(&collision[error.primary.span.clone()], "X");
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "root");
+    assert_eq!(&parent[related.span.clone()], "x");
+}
+
+#[test_case(1; "single consumer")]
+#[test_case(50; "fifty equivalent consumers")]
+fn retains_inherited_member_documentation_with_repeats(count: usize) {
+    let documentation = "a".repeat(1_000_000);
+    let base = parse_document(&format!(
+        "{HEADER}@mixin structure M {{ @documentation(\"{documentation}\") x: String }}"
+    ))
+    .unwrap();
+    let source = format!("{HEADER}structure S with [M] {{}}");
+    let consumers: Vec<_> = (0..count)
+        .map(|_| parse_document(&source).unwrap())
+        .collect();
+    let names: Vec<_> = (0..count)
+        .map(|index| format!("consumer-{index}"))
+        .collect();
+    let mut files: Vec<_> = names.iter().map(String::as_str).zip(&consumers).collect();
+    files.push(("base", &base));
+
+    let model = assemble(&files).unwrap();
+    assert!(matches!(
+        &model.traits["example#S$x"]["smithy.api#documentation"],
+        MetadataValue::String(value) if value == &documentation
+    ));
+}
+
 #[test_case("Example\nstring s", "Example#s"; "namespace and name")]
 #[test_case("example\nstring s", "example#s"; "name only")]
 fn compares_full_ids_without_case(body: &str, later: &str) {
