@@ -288,7 +288,7 @@ impl Parser<'_> {
         } else if &self.source[keyword.clone()] == "operation" {
             self.parse_operation(&self.source[name_span.clone()], operation_suffixes)?
         } else {
-            self.parse_member_shape(&self.source[keyword])?
+            self.parse_member_shape(&self.source[keyword], self.documentation.len())?
         };
         Ok(Statement {
             span: start..end,
@@ -300,9 +300,12 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_member_shape(&mut self, keyword: &str) -> Result<(ShapeKind, usize), ParseError> {
+    fn parse_member_shape(
+        &mut self,
+        keyword: &str,
+        documentation_start: usize,
+    ) -> Result<(ShapeKind, usize), ParseError> {
         let enumeration = EnumKind::from_keyword(keyword);
-        let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace")?;
         let mut members = Vec::new();
@@ -537,7 +540,9 @@ mod tests {
     #[test_case("enum"; "string")]
     #[test_case("intEnum"; "integer")]
     fn rejects_index_on_enum_even_in_preview(keyword: &str) {
-        let error = preview("{ 1. A }").parse_member_shape(keyword).unwrap_err();
+        let error = preview("{ 1. A }")
+            .parse_member_shape(keyword, 0)
+            .unwrap_err();
         assert_eq!(error.message, "expected member name");
     }
 
@@ -547,7 +552,7 @@ mod tests {
     fn preserves_member_index(digits: &str, gap: &str) {
         let input = format!("{{ @required {digits}.{gap}name: String }}");
         let (ShapeKind::Structure { members, .. }, _) =
-            preview(&input).parse_member_shape("structure").unwrap()
+            preview(&input).parse_member_shape("structure", 0).unwrap()
         else {
             panic!("expected structure");
         };
@@ -569,7 +574,9 @@ mod tests {
     #[test_case("1. @required ", "@"; "trait after index")]
     fn rejects_invalid_member_index(prefix: &str, token: &str) {
         let input = format!("{{ {prefix}name: String }}");
-        let error = preview(&input).parse_member_shape("structure").unwrap_err();
+        let error = preview(&input)
+            .parse_member_shape("structure", 0)
+            .unwrap_err();
         assert_eq!(&input[error.span], token);
     }
 

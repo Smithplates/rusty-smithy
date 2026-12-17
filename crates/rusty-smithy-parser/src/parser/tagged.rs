@@ -162,7 +162,7 @@ mod tests {
     #[test_case(r#"#timestamp "1970-01-01T00:00:01Z""#, &NodeKind::Number("1".into()); "epoch")]
     fn lowers_tagged_assignment(input: &str, expected: &NodeKind) {
         let source = format!("{{ 1. value: T = {input}\n}}");
-        let (shape, _) = preview(&source).parse_member_shape("structure").unwrap();
+        let (shape, _) = preview(&source).parse_member_shape("structure", 0).unwrap();
         let value = shape.members()[0].default.as_ref().unwrap();
         assert_eq!(&value.kind, expected);
         assert_eq!(&source[value.span.clone()], input);

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::{EnumKind, SimpleType, Target};
+use rusty_smithy_ast::{SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
 use crate::{
@@ -148,37 +148,32 @@ impl Model {
         errors
     }
 
+    fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
+        self.shapes.get(target).filter(|_| !self.is_trait(target))
+    }
+
     // Leave unresolved and forbidden targets to the resolution diagnostic.
+    fn member_target_kind(&self, namespace: &str, target: &str) -> Option<&'static str> {
+        self.user_data_target(target)
+            .map(ResolvedShape::keyword)
+            .or_else(|| prelude::member_target_from(target, namespace).map(|shape| shape.kind))
+    }
+
     pub(super) fn is_invalid_structure_default_target(
         &self,
         namespace: &str,
         target: &str,
     ) -> bool {
-        self.shapes.get(target).map_or_else(
-            || {
-                prelude::member_target_from(target, namespace).is_some_and(|shape| {
-                    !matches!(shape.kind, "list" | "map" | "enum" | "intEnum")
-                        && SimpleType::from_keyword(shape.kind).is_none()
-                })
-            },
-            |shape| matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_)),
-        )
+        self.member_target_kind(namespace, target)
+            .is_some_and(|kind| {
+                !matches!(kind, "list" | "map" | "enum" | "intEnum")
+                    && SimpleType::from_keyword(kind).is_none()
+            })
     }
 
-    // Leave unresolved and forbidden targets to the resolution diagnostic.
     fn is_non_string_target(&self, namespace: &str, target: &str) -> bool {
-        match self.shapes.get(target) {
-            Some(shape) => {
-                !self.is_trait(target)
-                    && !matches!(
-                        shape,
-                        ResolvedShape::Simple(SimpleType::String)
-                            | ResolvedShape::Enum(EnumKind::String, _)
-                    )
-            }
-            None => prelude::member_target_from(target, namespace)
-                .is_some_and(|shape| !matches!(shape.kind, "string" | "enum")),
-        }
+        self.member_target_kind(namespace, target)
+            .is_some_and(|kind| !matches!(kind, "string" | "enum"))
     }
 
     fn invalid_recursions(&self) -> BTreeSet<&str> {
@@ -189,7 +184,12 @@ impl Model {
                 ResolvedShape::Map(_) => "value",
                 _ => continue,
             };
-            if let Some(field) = shape.members().iter().find(|m| m.name == name) {
+            if let Some(field) = shape
+                .members()
+                .iter()
+                .find(|m| m.name == name)
+                .filter(|m| self.user_data_target(&m.target).is_some())
+            {
                 let _ = collections.insert(id.as_str(), field.target.as_str());
             }
         }
@@ -235,7 +235,7 @@ impl Model {
                 }
                 let target = member.target.as_str();
                 if matches!(
-                    self.shapes.get(target),
+                    self.user_data_target(target),
                     Some(ResolvedShape::Structure(_) | ResolvedShape::Union(_))
                 ) {
                     parents.entry(target).or_default().push(id);

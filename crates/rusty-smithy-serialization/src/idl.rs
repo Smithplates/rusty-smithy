@@ -21,7 +21,7 @@ const METADATA_FALLBACK_FILE: &str = "model-metadata.smithy";
 ///
 /// Returns an error if the model fails serialization validation.
 pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
-    validate_model(model)?;
+    validate_model(model, false)?;
     let mut writer = IdlWriter {
         namespaces: BTreeMap::new(),
         metadata: Vec::new(),

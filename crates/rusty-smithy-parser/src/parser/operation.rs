@@ -70,9 +70,10 @@ impl Parser<'_> {
                 message: "invalid generated operation shape name",
             });
         }
+        let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let annotations = self.parse_annotations()?;
-        let (kind, _) = self.parse_member_shape("structure")?;
+        let (kind, _) = self.parse_member_shape("structure", documentation_start)?;
         Ok(OperationIo::Inline(Box::new(Shape {
             name: SpannedText { value, span: key },
             annotations,

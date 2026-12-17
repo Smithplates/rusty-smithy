@@ -429,7 +429,7 @@ pub struct Member {
 /// An explicit root reference or an implicit enum member target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// Implicit `smithy.api#Unit` with an optional `=` assignment.
+    /// Enum-only implicit `smithy.api#Unit` with an optional `=` assignment.
     EnumValue(Option<Node>),
     /// A name such as `City`, resolved in the declaring file's scope.
     Relative(SpannedText),

@@ -22,15 +22,10 @@ impl Model {
     pub fn validate_defaults(&self) -> Result<(), Kind> {
         let unresolved = HashSet::new();
         for root in self.shapes.keys() {
-            self.visit_defaults(
-                root,
-                &unresolved,
-                |_, target| matches!(self.shapes.get(target), Some(ResolvedShape::Operation(_))),
-                |_, _, kind| match kind {
-                    Kind::InvalidBlobEncoding(_) => Ok(()),
-                    _ => Err(kind),
-                },
-            )?;
+            self.visit_defaults(root, &unresolved, &[], |_, _, kind| match kind {
+                Kind::InvalidBlobEncoding(_) => Ok(()),
+                _ => Err(kind),
+            })?;
         }
         Ok(())
     }
@@ -51,7 +46,7 @@ impl Model {
             self.visit_defaults(
                 root,
                 &defaults.unresolved,
-                |i, _| rejected_members.binary_search(&i).is_ok(),
+                rejected_members,
                 |index, id, kind| {
                     let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                         let span =
@@ -83,7 +78,7 @@ impl Model {
         &self,
         root: &str,
         unresolved: &HashSet<String>,
-        is_rejected: impl Fn(usize, &str) -> bool,
+        rejected_members: &[usize],
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
@@ -99,7 +94,7 @@ impl Model {
         };
         let namespace = root.split_once('#').map_or("", |(namespace, _)| namespace);
         for (i, member) in members.iter().enumerate() {
-            if is_rejected(i, &member.target)
+            if rejected_members.binary_search(&i).is_ok()
                 || self.is_invalid_structure_default_target(namespace, &member.target)
             {
                 continue;

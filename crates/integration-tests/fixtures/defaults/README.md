@@ -41,6 +41,8 @@ Differences observed with `$version: "2.0"`:
 
 Both report one target error for `field: Op = null` when `Op` is an
 operation, and for `field: Count = false` when `Count` defines a trait.
+Both also report one target error when the member targets an operation's
+dedicated input marked by a later `apply Request @input`.
 Rust highlights the target reference. Rust reports `UnknownTarget` for
 cross-namespace references to private prelude shapes regardless of the
 default. Java reports `DefaultTrait` for `"HEADER"` and `PrivateAccess` for

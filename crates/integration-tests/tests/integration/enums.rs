@@ -1,4 +1,4 @@
-use rusty_smithy_ast::{NodeKind, ShapeKind, SpannedText, StatementKind, Target};
+use rusty_smithy_ast::{Node, NodeKind, ShapeKind, SpannedText, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
 };
@@ -78,6 +78,27 @@ fn applies_value_across_files(first: bool) {
         model.metadata["ref"],
         MetadataValue::String("ns#N$ZERO".into())
     );
+}
+
+#[test_case("enum E { A = \"B\"\n}"; "rejected assignment")]
+#[test_case("enum E { @enumValue(\"B\") A }"; "rejected annotation")]
+#[test_case("intEnum E { C }"; "rejected missing integer")]
+fn duplicate_shape_does_not_contribute_enum_values(rejected: &str) {
+    let first = format!("{HEADER}enum E {{ A B = \"B\"\n}}");
+    let second = format!("{HEADER}{rejected}");
+    let accepted = parse_document(&first).unwrap();
+    let rejected = parse_document(&second).unwrap();
+    let report = assemble_with_diagnostics(&[("first", &accepted), ("second", &rejected)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(error.kind, DiagnosticKind::DuplicateShape("ns#E".into()));
+    assert_eq!(error.primary.source, "second");
+    assert_eq!(&second[error.primary.span.clone()], "E");
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "first");
+    assert_eq!(&first[related.span.clone()], "E");
 }
 
 #[test_case("enum E { A A }", "duplicate member name"; "string name")]
@@ -269,6 +290,83 @@ fn rejects_mutated_enum_document(empty: bool, message: &str, token: &str) {
     assert_eq!(&source[error.span], token);
 }
 
+#[test_case("union U { a: String }", None; "bare union")]
+#[test_case("union U { a: String }", Some(NodeKind::String("assigned".into())); "assigned union")]
+#[test_case("structure U { a: String }", None; "bare structure")]
+#[test_case("list U { member: String }", Some(NodeKind::ShapeId("Missing".into())); "unresolved assignment is not lowered")]
+#[test_case("map U { key: String value: String }", None; "bare map key")]
+fn rejects_enum_targets_on_non_enums(body: &str, assignment: Option<NodeKind>) {
+    let source = format!("{HEADER}{body}");
+    let mut doc = parse_document(&source).unwrap();
+    let assignment = assignment.map(|kind| {
+        let start = source.find("String").unwrap();
+        Node {
+            kind,
+            span: start..start + "String".len(),
+        }
+    });
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape")
+    };
+    let (ShapeKind::Union { members, .. }
+    | ShapeKind::Structure { members, .. }
+    | ShapeKind::List { members, .. }
+    | ShapeKind::Map { members, .. }) = &mut shape.kind
+    else {
+        panic!("expected non-enum aggregate")
+    };
+    let member = &mut members[0];
+    let id = format!("ns#U${}", member.name.value);
+    let span = assignment
+        .as_ref()
+        .map_or_else(|| member.name.span.clone(), |node| node.span.clone());
+    member.target = Target::EnumValue(assignment);
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none(), "{report:?}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(error.kind, DiagnosticKind::UnexpectedEnumValue(id));
+    assert_eq!(error.primary.source, "edited");
+    assert_eq!(error.primary.span, span);
+}
+
+#[test_case("enum", ""; "string enum")]
+#[test_case("intEnum", " = 1\n"; "integer enum")]
+fn rejects_index_shorthand_in_mutated_enum(kind: &str, assignment: &str) {
+    let source = format!("{HEADER}{kind} E {{ A{assignment} }}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape")
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum")
+    };
+    let span = source.find(" A").unwrap() + 1;
+    members[0].index = Some(SpannedText {
+        value: "1".into(),
+        span: span..span + 1,
+    });
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none(), "{report:?}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::UnexpectedEnumIndex("ns#E$A".into())
+    );
+    assert_eq!(error.primary.source, "edited");
+    assert_eq!(error.primary.span, span..span + 1);
+}
+
+#[test]
+fn accepts_explicit_unit_union_target() {
+    let doc = parse_document(&format!("{HEADER}union U {{ a: Unit }}")).unwrap();
+    let model = assemble(&[("union", &doc)]).unwrap();
+    assert_eq!(model.shapes["ns#U"].members()[0].target, "smithy.api#Unit");
+}
+
 #[test_case(true, "expected enum member in ns#E"; "empty enum")]
 #[test_case(false, "expected smithy.api#Unit target for ns#E$A"; "wrong target")]
 fn rejects_mutated_enum_model(empty: bool, message: &str) {
@@ -319,4 +417,24 @@ fn rejects_empty_json_enum(kind: &str) {
 fn infers_omitted_string_trait_in_json() {
     let json = JAVA.replace(",\"smithy.api#enumValue\":\"RED\"", "");
     assert_eq!(to_json_ast(&from_json_ast(&json).unwrap()).unwrap(), JAVA);
+}
+
+#[test]
+fn applies_json_enum_value_before_inference() {
+    let json = r#"{"smithy":"2.0","shapes":{
+        "ns#E$A":{"type":"apply","traits":{"smithy.api#enumValue":"applied"}},
+        "ns#E":{"type":"enum","members":{
+            "A":{"target":"smithy.api#Unit"},
+            "B":{"target":"smithy.api#Unit"}
+        }}
+    }}"#;
+    let model = from_json_ast(json).unwrap();
+    assert_eq!(
+        model.traits["ns#E$A"][ENUM_VALUE],
+        MetadataValue::String("applied".into())
+    );
+    assert_eq!(
+        model.traits["ns#E$B"][ENUM_VALUE],
+        MetadataValue::String("B".into())
+    );
 }
