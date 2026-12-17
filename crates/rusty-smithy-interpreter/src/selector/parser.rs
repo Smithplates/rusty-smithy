@@ -53,28 +53,67 @@ impl Effect {
     }
 }
 
+struct InputPrefix {
+    reads: usize,
+    preserves_input: bool,
+}
+
+impl InputPrefix {
+    fn sequence(steps: &[Step<'_>]) -> Self {
+        let mut reads = 0;
+        for step in steps {
+            let prefix = step.input_prefix();
+            reads += prefix.reads;
+            if !prefix.preserves_input {
+                return Self {
+                    reads,
+                    preserves_input: false,
+                };
+            }
+        }
+        Self {
+            reads,
+            preserves_input: true,
+        }
+    }
+}
+
 impl Step<'_> {
-    // A traversal, even inside a predicate, can observe a different endpoint.
-    fn local_error_reads(&self) -> Option<usize> {
-        match self {
-            _ if self.uses_variables() => None,
-            Self::Type(_) => Some(0),
-            Self::Attribute(attr) => Some(usize::from(attr.reads_error_value())),
-            Self::Local(_) => Some(1),
+    fn input_prefix(&self) -> InputPrefix {
+        let mut preserves_input = true;
+        let reads = match self {
+            _ if self.uses_variables() => {
+                return InputPrefix {
+                    reads: 0,
+                    preserves_input: false,
+                };
+            }
+            Self::Type(_) => 0,
+            Self::Attribute(attr) => usize::from(attr.reads_error_value()),
+            Self::Local(_) => 1,
             Self::Test(args) => args
                 .iter()
-                .flat_map(|arg| &arg.selector.steps)
-                .map(Self::local_error_reads)
+                .map(|arg| InputPrefix::sequence(&arg.selector.steps).reads)
                 .sum(),
-            Self::Not(arg) | Self::In(arg) => {
-                arg.selector.steps.iter().map(Self::local_error_reads).sum()
-            }
+            Self::Not(arg) | Self::In(arg) => InputPrefix::sequence(&arg.selector.steps).reads,
+            // A traversing arm can read the input before leaving it. The
+            // enclosing predicate keeps that choice even though the union moves.
             Self::Union(arms) => arms
                 .iter()
-                .flat_map(|arm| &arm.steps)
-                .map(Self::local_error_reads)
+                .map(|arm| {
+                    let prefix = InputPrefix::sequence(&arm.steps);
+                    preserves_input &= prefix.preserves_input;
+                    prefix.reads
+                })
                 .sum(),
-            _ => None,
+            _ => {
+                preserves_input = false;
+                0
+            }
+        };
+        InputPrefix {
+            reads,
+            preserves_input,
         }
     }
 
@@ -377,7 +416,8 @@ impl<'a> Parser<'a> {
                 let reads = if preserve && matches!(step, Step::Union(_)) {
                     None
                 } else {
-                    step.local_error_reads()
+                    let prefix = step.input_prefix();
+                    prefix.preserves_input.then_some(prefix.reads)
                 };
                 (step, reads)
             })

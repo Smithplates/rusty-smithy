@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
-    Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
+    ErrorValue, Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
     attribute::{Scope, alternatives, choices},
     graph::{Vertex, VertexId},
     is_kind,
@@ -1281,7 +1281,8 @@ impl<'a> Context<'a> {
         let membership = matches!(check, Check::Membership);
         if self.probe.is_none() && arg.selector.stream_len == 0 {
             if self.graph.has_missing_errors && matches!(check, Check::Negated) {
-                return arg.check(self.graph, (i, None), Goal::Exists) != Some(false);
+                return arg.check(self.graph, (i, ErrorValue::Unassigned), Goal::Exists)
+                    != Some(false);
             }
             return arg.test(self.graph, i, membership);
         }
@@ -1527,6 +1528,29 @@ impl<'a> Context<'a> {
         result.unconditional()
     }
 
+    fn grouped_graph_filter(&mut self, i: usize, step: &Step<'_>) -> bool {
+        let node = &self.graph.nodes[i];
+        let id = std::ptr::from_ref(node).cast();
+        let domain = if node.required_trait.is_some() {
+            Mask::REQUIRED
+        } else {
+            Mask::OPTIONAL
+        };
+        let value = match self.available(id, domain) {
+            Mask::CLIENT => ErrorValue::Client,
+            Mask::SERVER => ErrorValue::Server,
+            Mask::ABSENT => ErrorValue::Absent,
+            _ => ErrorValue::Unassigned,
+        };
+        let result = self.graph.error_filter((i, value), step);
+        if result.is_none() && self.probe == Some(Evidence::Possible) {
+            self.mark_incomplete();
+            true
+        } else {
+            result == Some(true)
+        }
+    }
+
     fn filter(&mut self, i: usize, step: &'a Step<'a>) -> bool {
         let graph = self.graph;
         let node = &graph.nodes[i];
@@ -1537,6 +1561,7 @@ impl<'a> Context<'a> {
         }
         match step {
             Step::Type(name) => is_kind(node.kind, name),
+            Step::Local(_) if !step.is_local() => self.grouped_graph_filter(i, step),
             Step::Attribute(_) | Step::Local(_) => {
                 alternatives(Some(self), |scope| step.local_match(node, scope)) == Some(true)
             }

@@ -10,6 +10,7 @@ use rusty_smithy_ast::{
     lexical::{identifier_prefix, is_valid_number},
 };
 
+use super::ErrorValue;
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use super::variables::{Context, Mask};
 use crate::operation::{ERROR, ERROR_CLASSES};
@@ -175,6 +176,13 @@ enum IdDomain<'a> {
     Member(&'a str),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnumKeyMeasure {
+    Name,
+    Length,
+    LengthDigits,
+}
+
 #[derive(Clone, Copy)]
 enum Part<'a> {
     Shape(&'a Vertex<'a>, Scope<'a>),
@@ -195,6 +203,10 @@ enum Part<'a> {
     },
     EnumList,
     EnumEntry,
+    EnumKey {
+        includes_required: bool,
+        measure: EnumKeyMeasure,
+    },
     EnumFieldValue,
     Tags,
     UnknownNode,
@@ -317,6 +329,29 @@ impl<'a> Part<'a> {
                 exclude_error: a && b,
             }),
             (Self::UnknownIdentifier, Self::UnknownIdentifier) => self,
+            (
+                Self::EnumKey {
+                    includes_required: a,
+                    measure,
+                },
+                Self::EnumKey {
+                    includes_required: b,
+                    measure: other,
+                },
+            ) if measure == other => Self::EnumKey {
+                includes_required: a || b,
+                measure,
+            },
+            (Self::EnumKey { measure, .. }, known) | (known, Self::EnumKey { measure, .. })
+                if let Some(text) = known.text(false)
+                    && let domain @ Self::EnumKey { .. } = (Self::EnumKey {
+                        includes_required: true,
+                        measure,
+                    })
+                    && domain.text_equals(&text, false) != Some(false) =>
+            {
+                domain
+            }
             (Self::Text(a), Self::Text(b)) if a == b => self,
             (Self::UnknownNamespace, Self::UnknownNamespace | Self::UnknownIdentifier)
             | (Self::UnknownIdentifier, Self::UnknownNamespace) => Self::UnknownNamespace,
@@ -361,6 +396,43 @@ impl<'a> Part<'a> {
                 Self::Length(b) | Self::UnknownLength(b),
             ) => Self::UnknownLength(a.min(b)),
             _ => Self::UnknownNode,
+        }
+    }
+
+    const REQUIRED_ENUM_KEYS: [&str; 2] = ["name", "value"];
+    const OPTIONAL_ENUM_KEYS: [&str; 3] = ["documentation", "deprecated", "tags"];
+
+    fn enum_key_values(self) -> Option<impl Iterator<Item = Self>> {
+        let Self::EnumKey {
+            includes_required,
+            measure,
+        } = self
+        else {
+            return None;
+        };
+        let required = includes_required.then_some(Self::REQUIRED_ENUM_KEYS);
+        Some(
+            Self::OPTIONAL_ENUM_KEYS
+                .into_iter()
+                .chain(required.into_iter().flatten())
+                .map(move |key| match measure {
+                    EnumKeyMeasure::Name => Self::Text(key),
+                    EnumKeyMeasure::Length => Self::Length(key.len()),
+                    EnumKeyMeasure::LengthDigits => Self::Length(key.len().to_string().len()),
+                }),
+        )
+    }
+
+    fn enum_key_length(includes_required: bool, measure: EnumKeyMeasure) -> Self {
+        let measure = match measure {
+            EnumKeyMeasure::Name => EnumKeyMeasure::Length,
+            EnumKeyMeasure::Length => EnumKeyMeasure::LengthDigits,
+            // Every enumerated digit count is itself a single digit.
+            EnumKeyMeasure::LengthDigits => return Self::Length(1),
+        };
+        Self::EnumKey {
+            includes_required,
+            measure,
         }
     }
 
@@ -420,8 +492,11 @@ impl<'a> Part<'a> {
         match segment {
             Segment::Length => out.push(Self::UnknownLength(2)),
             Segment::Keys => {
-                out.extend([Self::Text("name"), Self::Text("value")]);
-                optional.push(Self::UnknownIdentifier);
+                out.extend(Self::REQUIRED_ENUM_KEYS.map(Self::Text));
+                optional.push(Self::EnumKey {
+                    includes_required: false,
+                    measure: EnumKeyMeasure::Name,
+                });
             }
             Segment::Values => {
                 out.extend([Self::UnknownIdentifier, Self::NonemptyText]);
@@ -482,14 +557,17 @@ impl<'a> Part<'a> {
                 | Self::UnknownNamespace,
                 Segment::Length,
             ) => out.push(Self::UnknownLength(1)),
-            (Self::UnknownText(None), Segment::Length) => {
-                out.push(Self::UnknownLength(0));
-            }
+            (Self::UnknownText(None), Segment::Length) => out.push(Self::UnknownLength(0)),
             (Self::EnumList, Segment::Values) => out.push(Self::EnumEntry),
             (Self::Tags, Segment::Values) => out.push(Self::UnknownText(None)),
-            (Self::EnumEntry, segment) => {
-                Self::project_enum_entry(segment, out, optional);
-            }
+            (Self::EnumEntry, segment) => Self::project_enum_entry(segment, out, optional),
+            (
+                Self::EnumKey {
+                    includes_required,
+                    measure,
+                },
+                Segment::Length,
+            ) => out.push(Self::enum_key_length(includes_required, measure)),
             (
                 Self::PartialTraits {
                     synthetic_enum,
@@ -503,9 +581,7 @@ impl<'a> Part<'a> {
             | (Self::PartialId(Root { .. }), Key("name")) => {
                 out.push(Self::UnknownIdentifier);
             }
-            (Self::PartialId(Root { .. }), Key("namespace")) => {
-                out.push(Self::UnknownNamespace);
-            }
+            (Self::PartialId(Root { .. }), Key("namespace")) => out.push(Self::UnknownNamespace),
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
             }
@@ -565,6 +641,7 @@ impl<'a> Part<'a> {
             }
             Self::PartialId(_)
             | Self::UnknownText(_)
+            | Self::EnumKey { .. }
             | Self::EnumFieldValue
             | Self::NonemptyText
             | Self::UnknownIdentifier
@@ -579,6 +656,7 @@ impl<'a> Part<'a> {
         matches!(
             self,
             Self::PartialId(_)
+                | Self::EnumKey { .. }
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
                 | Self::NonemptyText
@@ -596,14 +674,24 @@ impl<'a> Part<'a> {
         is_valid_number(&text).then_some(text)
     }
 
-    fn number_or_bound(&self, use_bound: bool) -> Option<Cow<'_, str>> {
+    fn number_or_bound(&self, lower_bound: bool) -> Option<Cow<'_, str>> {
         self.number().or_else(|| {
-            if use_bound {
+            let bound = if let Some(values) = self.enum_key_values() {
+                let lengths = values.filter_map(|value| match value {
+                    Self::Length(length) => Some(length),
+                    _ => None,
+                });
+                if lower_bound {
+                    lengths.min()
+                } else {
+                    lengths.max()
+                }
+            } else if lower_bound {
                 self.minimum_length()
-                    .map(|minimum| Cow::Owned(minimum.to_string()))
             } else {
                 None
-            }
+            };
+            bound.map(|length| Cow::Owned(length.to_string()))
         })
     }
 
@@ -646,6 +734,7 @@ impl<'a> Part<'a> {
             Self::Node(Value::Null)
             | Self::PartialId(_)
             | Self::UnknownText(_)
+            | Self::EnumKey { .. }
             | Self::EnumFieldValue
             | Self::NonemptyText
             | Self::UnknownIdentifier
@@ -671,6 +760,10 @@ impl<'a> Part<'a> {
     fn text_equals(self, expected: &str, insensitive: bool) -> Option<bool> {
         if let Some(text) = self.text(insensitive) {
             return Some(text == expected);
+        }
+        if let Some(mut values) = self.enum_key_values() {
+            return (!values.any(|value| value.text_equals(expected, insensitive) != Some(false)))
+                .then_some(false);
         }
         let possible = match self {
             // The comparison has already folded the expected text if needed.
@@ -701,6 +794,15 @@ impl<'a> Part<'a> {
         if let Some(text) = other.text(insensitive) {
             return self.text_equals(&text, insensitive);
         }
+        if let Some((mut values, candidate)) = self
+            .enum_key_values()
+            .map(|values| (values, other))
+            .or_else(|| other.enum_key_values().map(|values| (values, self)))
+        {
+            return (!values
+                .any(|value| candidate.text_equality(value, insensitive) != Some(false)))
+            .then_some(false);
+        }
         let compatible = match (self, other) {
             (Self::PartialId(Member(a)), Self::PartialId(Member(b))) => {
                 id_owners_match(a, b, insensitive)
@@ -718,6 +820,13 @@ impl<'a> Part<'a> {
     }
 
     fn guarantees_fragment(self, expected: &str, operator: &str, insensitive: bool) -> bool {
+        if let Some(mut values) = self.enum_key_values() {
+            return values.all(|value| {
+                value
+                    .text(insensitive)
+                    .is_some_and(|text| matches_fragment(&text, expected, operator))
+            });
+        }
         if expected.is_empty() {
             return self.has_nonempty_unknown_text();
         }
@@ -866,14 +975,14 @@ impl<'a> Resolved<'a> {
         let mut index = ProjectionIndex {
             texts: HashSet::new(),
             has_null: false,
-            has_unknown: false,
+            unknown: Vec::new(),
             optional: &self.optional,
         };
         for part in &self.parts {
             if let Some(text) = part.text(insensitive) {
                 let _ = index.texts.insert(text);
             } else if part.has_unknown_text() {
-                index.has_unknown = true;
+                index.unknown.push(*part);
             } else {
                 index.has_null = true;
             }
@@ -885,35 +994,38 @@ impl<'a> Resolved<'a> {
 struct ProjectionIndex<'a> {
     texts: HashSet<Cow<'a, str>>,
     has_null: bool,
-    has_unknown: bool,
+    unknown: Vec<Part<'a>>,
     optional: &'a [Part<'a>],
 }
 
 impl ProjectionIndex<'_> {
     fn subset_of(&self, other: &Self, insensitive: bool) -> Option<bool> {
-        // Any required value missing on the right disproves the subset.
         // Null never matches, including against another null.
-        let known_subset = self.texts.is_subset(&other.texts);
-        let missing_text = || {
-            !known_subset
-                && self.texts.difference(&other.texts).any(|text| {
-                    other
-                        .optional
-                        .iter()
-                        .all(|part| part.text_equals(text, insensitive) == Some(false))
-                })
-        };
-        if self.has_null
-            || !other.has_unknown
-                && (missing_text()
-                    || self.has_unknown && other.texts.is_empty() && other.optional.is_empty())
-        {
+        if self.has_null {
             return Some(false);
         }
-        // An optional value needs no presence proof if every possible
-        // occurrence already has a required match on the right.
+        // Keep concrete comparisons hash-indexed; recovery domains only
+        // participate when a required value has no known match.
+        let possible = other.unknown.iter().chain(other.optional).copied();
+        let mut missing = self.texts.difference(&other.texts).peekable();
+        let known_subset = missing.peek().is_none();
+        if missing.any(|text| {
+            possible
+                .clone()
+                .all(|part| part.text_equals(text, insensitive) == Some(false))
+        }) || self.unknown.iter().any(|part| {
+            possible
+                .clone()
+                .all(|candidate| part.text_equality(candidate, insensitive) == Some(false))
+                && other
+                    .texts
+                    .iter()
+                    .all(|text| part.text_equals(text, insensitive) == Some(false))
+        }) {
+            return Some(false);
+        }
         (known_subset
-            && !self.has_unknown
+            && self.unknown.is_empty()
             && self.optional.iter().all(|part| {
                 part.text(insensitive)
                     .is_some_and(|text| other.texts.contains(&text))
@@ -923,6 +1035,21 @@ impl ProjectionIndex<'_> {
 }
 
 impl Attribute<'_> {
+    pub(super) fn matches_graph(&self, vertex: &Vertex<'_>, value: ErrorValue) -> Option<bool> {
+        if value == ErrorValue::Unassigned {
+            return alternatives(None, |scope| self.matches_shape(vertex, scope));
+        }
+        let endpoint = OnceCell::new();
+        let scope = Scope::graph_error(value.class().unwrap_or("client"), &endpoint);
+        let optional = OnceCell::new();
+        let scope = if vertex.required_trait.is_none() {
+            scope.with_class(&optional, value.class().map_or(Mask::ABSENT, Mask::class))
+        } else {
+            scope
+        };
+        self.matches_shape(vertex, scope)
+    }
+
     pub(super) fn uses_variables(&self) -> bool {
         let reads = |operand: &Operand<'_>| matches!(operand, Operand::Path(path) if matches!(path.first(), Some(Key("var"))));
         match self {
@@ -1153,7 +1280,9 @@ impl Comparison<'_> {
             return Some(true);
         }
         let values = self.values.iter().map(|value| value.resolve(scope));
-        if self.matches(lhs, values.clone()) {
+        if self.matches(lhs, values.clone())
+            || self.operator == "=" && self.covers_enum_key_domain(lhs, values.clone())
+        {
             return Some(true);
         }
         let lhs_uncertain = lhs.is_uncertain();
@@ -1181,10 +1310,39 @@ impl Comparison<'_> {
             return false;
         }
         match self.operator {
-            "<=" | ">=" => part.minimum_length().is_some() || part.number().is_some(),
+            "<=" | ">=" => part.number_or_bound(true).is_some(),
             "^=" | "$=" | "*=" => true,
             _ => false,
         }
+    }
+
+    fn covers_enum_key_domain<'a>(
+        &self,
+        lhs: &Resolved<'_>,
+        values: impl Iterator<Item = Resolved<'a>>,
+    ) -> bool {
+        let mut domains = lhs
+            .parts
+            .iter()
+            .filter_map(|part| part.enum_key_values())
+            .map(|values| {
+                values
+                    .filter_map(|value| value.text(false).map(Cow::into_owned))
+                    .collect::<HashSet<_>>()
+            })
+            .collect::<Vec<_>>();
+        if domains.is_empty() {
+            return false;
+        }
+        // Only required right-hand values can cover a required left domain.
+        values.flat_map(|resolved| resolved.parts).any(|part| {
+            part.text(self.insensitive).is_some_and(|text| {
+                domains.iter_mut().any(|remaining| {
+                    let _ = remaining.remove(text.as_ref());
+                    remaining.is_empty()
+                })
+            })
+        })
     }
 
     fn matches<'a>(
@@ -1651,6 +1809,12 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
         return !matches!(a, Part::Node(Value::Null))
             && !matches!(b, Part::Node(Value::Null))
             && a.text_equality(*b, insensitive) != Some(operator == "!=");
+    }
+    if let Some(mut values) = a.enum_key_values() {
+        return values.any(|value| may_compare(&value, b, operator, insensitive));
+    }
+    if let Some(mut values) = b.enum_key_values() {
+        return values.any(|value| may_compare(a, &value, operator, insensitive));
     }
     if matches!(operator, "^=" | "$=" | "*=") {
         let Some(expected) = b.text(insensitive) else {

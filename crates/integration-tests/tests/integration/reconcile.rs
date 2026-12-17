@@ -37,6 +37,263 @@ fn isolates_selector_recovery(primary: &str, alternative: &str, unknown: &str, r
     assert_eq!(errors.next(), None, "{report:?}");
 }
 
+#[test_case(false, "A"; "valid enum default first")]
+#[test_case(true, "A"; "valid enum default last")]
+#[test_case(false, "bad"; "invalid enum default first")]
+#[test_case(true, "bad"; "invalid enum default last")]
+fn repeated_member_default_uses_unique_enum_wires(reverse: bool, value: &str) {
+    let owner = format!("enum E {{A}}\nstructure S {{x: E = \"{value}\"\n}}");
+    compare_default_with_conflict(
+        &[("applied", &owner), ("other", "structure S {x: String}")],
+        if reverse { &[1, 0] } else { &[0, 1] },
+        1,
+        "example#S",
+        (value == "bad")
+            .then(|| Kind::InvalidDefaultValue("example#S$x".into()))
+            .as_ref(),
+    );
+}
+
+const INTEGER_DEFAULT: &str = "integer K\napply S$x @default(1)";
+const BAD_INTEGER_DEFAULT: &str = "integer K\napply S$x @default(\"bad\")";
+const ENUM_DEFAULT: &str = "enum K {A}\napply S$x @default(\"A\")";
+const BAD_ENUM_DEFAULT: &str = "enum K {A}\napply S$x @default(\"bad\")";
+const STRUCTURE_DEFAULT: &str = "structure K {}\napply S$x @default(\"A\")";
+
+#[test_case([0, 1, 2], INTEGER_DEFAULT, "string K", None; "valid integer: owner application competitor")]
+#[test_case([0, 2, 1], INTEGER_DEFAULT, "string K", None; "valid integer: owner competitor application")]
+#[test_case([1, 0, 2], INTEGER_DEFAULT, "string K", None; "valid integer: application owner competitor")]
+#[test_case([1, 2, 0], INTEGER_DEFAULT, "string K", None; "valid integer: application competitor owner")]
+#[test_case([2, 0, 1], INTEGER_DEFAULT, "string K", None; "valid integer: competitor owner application")]
+#[test_case([2, 1, 0], INTEGER_DEFAULT, "string K", None; "valid integer: competitor application owner")]
+#[test_case([0, 1, 2], BAD_INTEGER_DEFAULT, "string K", Some(Kind::InvalidDefaultValue); "invalid integer: owner application competitor")]
+#[test_case([0, 2, 1], BAD_INTEGER_DEFAULT, "string K", Some(Kind::InvalidDefaultValue); "invalid integer: owner competitor application")]
+#[test_case([1, 0, 2], BAD_INTEGER_DEFAULT, "string K", Some(Kind::InvalidDefaultValue); "invalid integer: application owner competitor")]
+#[test_case([1, 2, 0], BAD_INTEGER_DEFAULT, "string K", Some(Kind::InvalidDefaultValue); "invalid integer: application competitor owner")]
+#[test_case([2, 0, 1], BAD_INTEGER_DEFAULT, "string K", Some(Kind::InvalidDefaultValue); "invalid integer: competitor owner application")]
+#[test_case([2, 1, 0], BAD_INTEGER_DEFAULT, "string K", Some(Kind::InvalidDefaultValue); "invalid integer: competitor application owner")]
+#[test_case([0, 1, 2], ENUM_DEFAULT, "structure K {}", None; "valid enum: owner application competitor")]
+#[test_case([0, 2, 1], ENUM_DEFAULT, "structure K {}", None; "valid enum: owner competitor application")]
+#[test_case([1, 0, 2], ENUM_DEFAULT, "structure K {}", None; "valid enum: application owner competitor")]
+#[test_case([1, 2, 0], ENUM_DEFAULT, "structure K {}", None; "valid enum: application competitor owner")]
+#[test_case([2, 0, 1], ENUM_DEFAULT, "structure K {}", None; "valid enum: competitor owner application")]
+#[test_case([2, 1, 0], ENUM_DEFAULT, "structure K {}", None; "valid enum: competitor application owner")]
+#[test_case([0, 1, 2], BAD_ENUM_DEFAULT, "structure K {}", Some(Kind::InvalidDefaultValue); "invalid enum: owner application competitor")]
+#[test_case([0, 2, 1], BAD_ENUM_DEFAULT, "structure K {}", Some(Kind::InvalidDefaultValue); "invalid enum: owner competitor application")]
+#[test_case([1, 0, 2], BAD_ENUM_DEFAULT, "structure K {}", Some(Kind::InvalidDefaultValue); "invalid enum: application owner competitor")]
+#[test_case([1, 2, 0], BAD_ENUM_DEFAULT, "structure K {}", Some(Kind::InvalidDefaultValue); "invalid enum: application competitor owner")]
+#[test_case([2, 0, 1], BAD_ENUM_DEFAULT, "structure K {}", Some(Kind::InvalidDefaultValue); "invalid enum: competitor owner application")]
+#[test_case([2, 1, 0], BAD_ENUM_DEFAULT, "structure K {}", Some(Kind::InvalidDefaultValue); "invalid enum: competitor application owner")]
+#[test_case([0, 1, 2], STRUCTURE_DEFAULT, "enum K {A}", Some(Kind::InvalidDefaultTarget); "forbidden structure: owner application competitor")]
+#[test_case([0, 2, 1], STRUCTURE_DEFAULT, "enum K {A}", Some(Kind::InvalidDefaultTarget); "forbidden structure: owner competitor application")]
+#[test_case([1, 0, 2], STRUCTURE_DEFAULT, "enum K {A}", Some(Kind::InvalidDefaultTarget); "forbidden structure: application owner competitor")]
+#[test_case([1, 2, 0], STRUCTURE_DEFAULT, "enum K {A}", Some(Kind::InvalidDefaultTarget); "forbidden structure: application competitor owner")]
+#[test_case([2, 0, 1], STRUCTURE_DEFAULT, "enum K {A}", Some(Kind::InvalidDefaultTarget); "forbidden structure: competitor owner application")]
+#[test_case([2, 1, 0], STRUCTURE_DEFAULT, "enum K {A}", Some(Kind::InvalidDefaultTarget); "forbidden structure: competitor application owner")]
+fn external_member_default_selects_target_before_validation(
+    order: [usize; 3],
+    application: &str,
+    other: &str,
+    expected: Option<fn(String) -> Kind>,
+) {
+    compare_default_with_conflict(
+        &[
+            ("owner", "structure S {x: K}"),
+            ("applied", application),
+            ("other", other),
+        ],
+        &order,
+        2,
+        "example#K",
+        expected.map(|kind| kind("example#S$x".into())).as_ref(),
+    );
+}
+
+#[test_case(false, "structure", "\"x\""; "valid structure default first")]
+#[test_case(true, "structure", "\"x\""; "valid structure default last")]
+#[test_case(false, "structure", "true"; "invalid structure default first")]
+#[test_case(true, "structure", "true"; "invalid structure default last")]
+#[test_case(false, "union", "\"x\""; "forbidden union default first")]
+#[test_case(true, "union", "\"x\""; "forbidden union default last")]
+fn member_default_selects_owner_before_target(reverse: bool, owner: &str, value: &str) {
+    let application = format!("{owner} S {{x: String}}\napply S$x @default({value})");
+    let other = if owner == "union" {
+        "structure"
+    } else {
+        "union"
+    };
+    let other = format!("{other} S {{x: String}}");
+    let expected = if owner == "union" {
+        Some(Kind::InvalidDefaultTarget("example#S$x".into()))
+    } else {
+        (value == "true").then(|| Kind::InvalidDefaultValue("example#S$x".into()))
+    };
+    compare_default_with_conflict(
+        &[("applied", &application), ("other", &other)],
+        if reverse { &[1, 0] } else { &[0, 1] },
+        1,
+        "example#S",
+        expected.as_ref(),
+    );
+}
+
+fn compare_default_with_conflict(
+    files: &[(&str, &str)],
+    order: &[usize],
+    competitor: usize,
+    conflict: &str,
+    expected: Option<&Kind>,
+) {
+    let documents: Vec<_> = files
+        .iter()
+        .map(|(source, body)| (*source, parse_document(&format!("{HEADER}{body}")).unwrap()))
+        .collect();
+    let files: Vec<_> = order
+        .iter()
+        .map(|&i| (documents[i].0, &documents[i].1))
+        .collect();
+    let control: Vec<_> = order
+        .iter()
+        .filter(|&&i| i != competitor)
+        .map(|&i| (documents[i].0, &documents[i].1))
+        .collect();
+    let control = assemble_with_diagnostics(&control);
+    assert_eq!(
+        control
+            .diagnostics
+            .iter()
+            .map(|d| &d.kind)
+            .collect::<Vec<_>>(),
+        expected.into_iter().collect::<Vec<_>>()
+    );
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape(conflict.into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(defaults, control.diagnostics);
+}
+
+#[test_case(false, false; "local member declaration first")]
+#[test_case(true, false; "local member declaration last")]
+#[test_case(false, true; "local inherited member first")]
+#[test_case(true, true; "local inherited member last")]
+fn member_apply_uses_its_effective_occurrence(reverse: bool, inherited: bool) {
+    let body = if inherited {
+        "@mixin structure M {x: String}\nstructure S with [M] {}"
+    } else {
+        "structure S {x: String}"
+    };
+    let applied = parse_document(&format!("{HEADER}{body}\napply S$x @required")).unwrap();
+    let other = parse_document(&format!("{HEADER}structure S {{y: String}}")).unwrap();
+    let mut files = [("applied", &applied), ("other", &other)];
+    assert!(assemble(&files[..1]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
+}
+
+#[test_case(false; "local declaration first")]
+#[test_case(true; "local declaration last")]
+fn member_apply_cannot_borrow_from_a_competing_occurrence(reverse: bool) {
+    let applied = parse_document(&format!(
+        "{HEADER}structure S {{y: String}}\napply S$x @required"
+    ))
+    .unwrap();
+    let other = parse_document(&format!("{HEADER}structure S {{x: String}}")).unwrap();
+    let mut files = [("applied", &applied), ("other", &other)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [missing, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(missing.kind, Kind::UnknownApplyTarget("example#S$x".into()));
+    assert_eq!(missing.primary.source, "applied");
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
+}
+
+#[test_case(false, "1"; "valid integer default declaration first")]
+#[test_case(true, "1"; "valid integer default declaration last")]
+#[test_case(false, "\"wrong\""; "invalid integer default declaration first")]
+#[test_case(true, "\"wrong\""; "invalid integer default declaration last")]
+fn defaults_use_the_occurrences_member_target(reverse: bool, value: &str) {
+    let plain = parse_document(&format!("{HEADER}structure S {{x: String}}")).unwrap();
+    let source = format!("{HEADER}structure S {{x: Integer = {value}\n}}");
+    let applied = parse_document(&source).unwrap();
+    let control = assemble_with_diagnostics(&[("applied", &applied)]);
+    if value == "1" {
+        assert!(control.diagnostics.is_empty(), "{control:?}");
+    } else {
+        let [diagnostic] = control.diagnostics.as_slice() else {
+            panic!("{control:?}");
+        };
+        assert_eq!(
+            diagnostic.kind,
+            Kind::InvalidDefaultValue("example#S$x".into())
+        );
+        assert_eq!(&source[diagnostic.primary.span.clone()], value);
+    }
+    let mut files = [("applied", &applied), ("plain", &plain)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#S".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(defaults, control.diagnostics);
+}
+
+#[test_case([0, 1, 2], true; "valid apply after smaller enum")]
+#[test_case([0, 2, 1], true; "valid apply after smaller enum and owner")]
+#[test_case([1, 0, 2], true; "valid apply before smaller enum")]
+#[test_case([1, 2, 0], true; "valid apply before owner and smaller enum")]
+#[test_case([2, 0, 1], true; "valid owner first then smaller enum")]
+#[test_case([2, 1, 0], true; "valid owner first then larger enum")]
+#[test_case([0, 1, 2], false; "invalid apply after larger enum")]
+#[test_case([0, 2, 1], false; "invalid apply after larger enum and owner")]
+#[test_case([1, 0, 2], false; "invalid apply before larger enum")]
+#[test_case([1, 2, 0], false; "invalid apply before owner and larger enum")]
+#[test_case([2, 0, 1], false; "invalid owner first then larger enum")]
+#[test_case([2, 1, 0], false; "invalid owner first then smaller enum")]
+fn external_member_default_uses_application_enum_wires(order: [usize; 3], valid: bool) {
+    let (applied_members, other_members) = if valid { ("A B", "A") } else { ("A", "A B") };
+    let other = parse_document(&format!("{HEADER}enum E {{{other_members}}}")).unwrap();
+    let source = format!("{HEADER}enum E {{{applied_members}}}\napply S$x @default(\"B\")");
+    let applied = parse_document(&source).unwrap();
+    let owner = parse_document(&format!("{HEADER}structure S {{x: E}}")).unwrap();
+    let files = [("other", &other), ("applied", &applied), ("owner", &owner)];
+    let report = assemble_with_diagnostics(&order.map(|index| files[index]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#E".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    if valid {
+        assert!(defaults.is_empty(), "{defaults:?}");
+    } else {
+        let [diagnostic] = defaults.as_slice() else {
+            panic!("{defaults:?}");
+        };
+        assert_eq!(
+            diagnostic.kind,
+            Kind::InvalidDefaultValue("example#S$x".into())
+        );
+        assert_eq!(diagnostic.primary.source, "applied");
+        assert_eq!(&source[diagnostic.primary.span.clone()], "@default(\"B\")");
+    }
+}
+
 const BOUND: &str = "operation O {input: I }\nstructure I for R {$id}";
 const RESOURCE: &str = "resource R {identifiers: {id: Item}}";
 const MIXED: &str =
