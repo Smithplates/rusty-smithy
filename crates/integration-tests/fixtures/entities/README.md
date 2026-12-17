@@ -36,6 +36,7 @@ on separate lines before each body:
 | Only `@notProperty @property(name: "title") label: String` for `title: String` | `ResourceOperationInputOutput` (unused) on ordinary output; accepted on an explicitly marked list element | Same |
 | `create: O` with `@nestedProperties items: Items` on either side and `title` on the list element | `title` is unused unless a sibling supplies it or `collectionOperations: [O]` also binds the operation | Same |
 | Excluded alias naming an unknown property alongside real `title: String` on ordinary output | Accepted | Reject the undeclared alias separately from usage |
+| Output `{@nestedProperties data: Data, @property(name: "ghost") label: String}` with `Data {title: String}` and only `title` declared | Accepted | Reject `ghost` under [resource property binding validation](https://smithy.io/2.0/spec/service-types.html#resource-property-binding-validation). Only `Data` supplies property values. |
 | `@required @resourceIdentifier("missing") alias: String` and `title: Integer` for `title: String` | `ResourceOperationInputOutput` for `title` | Reject both the undeclared identifier and wrong target |
 | Two integer members mapped to `title: String` | Two target errors and one property conflict | Same |
 | `read: O operations: [O]` with required resource identifier and `@readonly operation O {}` | One `ResourceIdentifierBinding` | One invalid relationship at `read` |

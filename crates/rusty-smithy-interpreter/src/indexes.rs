@@ -146,14 +146,18 @@ impl Model {
             }
             let mut indexes = Vec::new();
             let mut missing = Vec::new();
-            let mut invalid = false;
+            let mut has_unknown_index = false;
             let mut members = shape.map(|shape| self.members_with_traits(id, shape));
             while let Some((key, member, traits)) =
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
-                    // Failed applications leave no value for check_index to inspect.
-                    invalid |= sources.failed_indexes.contains(key.as_str());
+                    // A failed application is not a missing index. Its correction
+                    // could fill a gap, but cannot resolve errors on siblings.
+                    if sources.failed_indexes.contains(key.as_str()) {
+                        has_unknown_index = true;
+                        continue;
+                    }
                     if check_continuity
                         && let Some(shape) = shape
                         && let Some(kind) = self.eligible_member_target_kind(id, shape, member)
@@ -167,17 +171,17 @@ impl Model {
                 if let Some(index) = check_index(&key, value, eligible, emit)? {
                     indexes.push((index, key));
                 } else {
-                    invalid |= eligible;
+                    has_unknown_index = true;
                 }
             }
-            if has_complete_members {
+            if has_complete_members && !applications.is_empty() {
                 // Only applications matched to effective members can require continuity.
-                invalid |= !applications.is_empty();
                 for key in applications {
                     emit(key, Kind::IndexTarget(key.into()))?;
                 }
+                continue;
             }
-            if invalid || !check_continuity {
+            if !check_continuity {
                 continue;
             }
             missing.sort_unstable();
@@ -189,7 +193,7 @@ impl Model {
             for (index, key) in indexes {
                 if index == last {
                     emit(&key, Kind::DuplicateIndex(key.clone(), index))?;
-                } else if index > last + 1 {
+                } else if !has_unknown_index && index > last + 1 {
                     emit(&key, Kind::IndexGap(key.clone(), last + 1, index - 1))?;
                 }
                 last = index;

@@ -15,15 +15,21 @@ struct IdentifierBindings<'a> {
 
 struct PropertyChecks<'a, 'r> {
     unused: &'a mut BTreeSet<&'r str>,
-    nested: BTreeSet<(&'r str, PropertySource)>,
+    ambiguous: BTreeSet<&'r str>,
     errors: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PropertySource {
+    Envelope,
     Structure,
     Element,
     InferredElement,
+}
+
+enum Carrier<'a> {
+    Direct,
+    Nested(&'a str, PropertySource),
 }
 
 impl ResolvedResource {
@@ -153,7 +159,7 @@ impl Model {
             };
             let mut checks = PropertyChecks {
                 unused: &mut unused,
-                nested: BTreeSet::new(),
+                ambiguous: BTreeSet::new(),
                 errors: Vec::new(),
             };
             let input = self.identifier_bindings(resource, &op.input, false, &mut checks.errors);
@@ -161,6 +167,9 @@ impl Model {
                 .then(|| self.identifier_bindings(resource, &op.output, false, &mut checks.errors));
             let mut checked_bindings = BTreeSet::new();
             let mut checked_properties = BTreeSet::new();
+            let has_instance = edges
+                .iter()
+                .any(|edge| !matches!(edge.role, "list" | "collectionOperations"));
             for edge in edges {
                 let role = edge.role;
                 let collection = matches!(role, "create" | "list" | "collectionOperations");
@@ -185,18 +194,19 @@ impl Model {
                 // Lifecycle edges precede ordinary edges, so list inference runs first.
                 let elements = matches!(role, "list" | "collectionOperations");
                 if checked_properties.insert(elements) {
-                    let sides = std::iter::once((&op.input, &input))
-                        .chain(output.as_ref().map(|bindings| (&op.output, bindings)));
-                    for (io, bindings) in sides {
-                        self.bind_properties(
-                            resource,
-                            io,
-                            elements,
-                            role == "list" && io == &op.output,
-                            bindings,
-                            &mut checks,
-                        );
-                    }
+                    let sides = std::iter::once((op.input.as_str(), &input)).chain(
+                        output
+                            .as_ref()
+                            .map(|bindings| (op.output.as_str(), bindings)),
+                    );
+                    self.bind_properties(
+                        resource,
+                        sides,
+                        elements,
+                        (role == "list").then_some(op.output.as_str()),
+                        has_instance,
+                        &mut checks,
+                    );
                 }
                 for name in checks.errors.drain(..) {
                     report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
@@ -274,20 +284,76 @@ impl Model {
         IdentifierBindings { members, invalid }
     }
 
-    fn bind_properties<'a>(
+    fn bind_properties<'a, 'b>(
         &'a self,
         resource: &ResolvedResource,
+        sides: impl Iterator<Item = (&'a str, &'b IdentifierBindings<'a>)>,
+        collection: bool,
+        list_output: Option<&str>,
+        has_instance: bool,
+        checks: &mut PropertyChecks<'_, 'a>,
+    ) where
+        'a: 'b,
+    {
+        let empty = IdentifierBindings::default();
+        let mut carriers = BTreeMap::new();
+        let mut envelopes = Vec::new();
+        for (io, bindings) in sides {
+            let carrier = self.property_source(io, collection, list_output == Some(io), checks);
+            if matches!(carrier, Some(Carrier::Direct)) {
+                let _ = carriers
+                    .entry((io, PropertySource::Structure))
+                    .or_insert(bindings);
+                continue;
+            }
+            // An envelope can name properties but cannot supply their values.
+            // A second collection role must not repeat the instance checks.
+            if !collection || !has_instance {
+                envelopes.push((io, bindings));
+            }
+            if let Some(Carrier::Nested(target, source)) = carrier {
+                // Nested structures check every field, including members excluded
+                // as identifiers on the direct side. This subsumes the direct check.
+                let _ = carriers.insert((target, source), &empty);
+            }
+        }
+        for (io, bindings) in envelopes {
+            if !carriers.contains_key(&(io, PropertySource::Structure)) {
+                self.bind_fields(resource, io, checks, PropertySource::Envelope, bindings);
+            }
+        }
+        for ((target, source), direct) in carriers {
+            let element;
+            let bindings = if collection {
+                element = self.identifier_bindings(
+                    resource,
+                    target,
+                    source == PropertySource::InferredElement,
+                    &mut checks.errors,
+                );
+                &element
+            } else {
+                direct
+            };
+            self.bind_fields(resource, target, checks, source, bindings);
+        }
+    }
+
+    fn property_source<'a>(
+        &'a self,
         io: &'a str,
         collection: bool,
         list_output: bool,
-        bindings: &IdentifierBindings<'_>,
         checks: &mut PropertyChecks<'_, 'a>,
-    ) {
+    ) -> Option<Carrier<'a>> {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(io) else {
-            return;
+            return None;
         };
+        // A second carrier mode cannot disambiguate the same IO structure.
+        if checks.ambiguous.contains(io) {
+            return None;
+        }
         let mut nested = None;
-        let mut ambiguous = false;
         let mut candidates = Vec::new();
         for (member, traits) in self.members_with_traits(io, shape) {
             let marked = traits.is_some_and(|t| t.contains_key("smithy.api#nestedProperties"));
@@ -318,38 +384,24 @@ impl Model {
             };
             if marked && nested.replace(target).is_some() {
                 checks.errors.push(member.name.clone());
-                ambiguous = true;
+                let _ = checks.ambiguous.insert(io);
             }
         }
-        if ambiguous {
-            return;
+        if checks.ambiguous.contains(io) {
+            return None;
         }
-        let (target, source) = match (nested, candidates.as_slice()) {
-            (Some(Some(target)), _) if collection => (target, PropertySource::Element),
-            (Some(Some(target)), _) => (target, PropertySource::Structure),
-            (None | Some(None), _) if !collection => {
-                return self.bind_fields(resource, io, checks, PropertySource::Structure, bindings);
+        match (nested, candidates.as_slice()) {
+            (Some(Some(target)), _) if collection => {
+                Some(Carrier::Nested(target, PropertySource::Element))
             }
+            (Some(Some(target)), _) => Some(Carrier::Nested(target, PropertySource::Structure)),
+            (None | Some(None), _) if !collection => Some(Carrier::Direct),
             // A collection marker without a list element suppresses inference.
-            (None, [target]) if list_output => (*target, PropertySource::InferredElement),
-            _ => return,
-        };
-        if !checks.nested.insert((target, source)) {
-            return;
+            (None, [target]) if list_output => {
+                Some(Carrier::Nested(target, PropertySource::InferredElement))
+            }
+            _ => None,
         }
-        // A nested structure supplies properties, not another set of IO
-        // identifiers. Collection elements can represent individual resources.
-        let bindings = if collection {
-            self.identifier_bindings(
-                resource,
-                target,
-                source == PropertySource::InferredElement,
-                &mut checks.errors,
-            )
-        } else {
-            IdentifierBindings::default()
-        };
-        self.bind_fields(resource, target, checks, source, &bindings);
     }
 
     fn bind_fields(
@@ -361,7 +413,9 @@ impl Model {
         bindings: &IdentifierBindings<'_>,
     ) {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(id) else {
-            checks.errors.push(id.into());
+            if source != PropertySource::Envelope {
+                checks.errors.push(id.into());
+            }
             return;
         };
         let identifiers: BTreeSet<_> = bindings.members.values().copied().collect();
@@ -391,8 +445,9 @@ impl Model {
             let target = resource.properties.get(name);
             // Element aliases explicitly select a property. On ordinary structures
             // an exclusion prevents usage, but the alias must still name a property.
-            if traits.is_some_and(|values| self.is_excluded_property(values))
-                && (source == PropertySource::Structure || alias.is_none())
+            if source == PropertySource::Envelope
+                || (traits.is_some_and(|values| self.is_excluded_property(values))
+                    && (source == PropertySource::Structure || alias.is_none()))
             {
                 if alias.is_some() && target.is_none() {
                     checks.errors.push(name.clone());
