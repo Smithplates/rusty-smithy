@@ -113,6 +113,9 @@ fn late_version_requires_colon(prefix: &str) {
 #[test_case("{x: #re}", "2"; "end of object")]
 #[test_case("#re", "2.1"; "end of control")]
 #[test_case("[#]", "2"; "missing tag name")]
+#[test_case("[#re \"a\u{1}b\"]", "2.1"; "invalid quoted body in array")]
+#[test_case("{x: #hex \"\"\"\na\u{1}b\n\"\"\"}", "2"; "invalid block body in object")]
+#[test_case("#re \"a\u{1}b\"", "2"; "invalid quoted body before newline")]
 fn incomplete_tag_reports_same_error_before_version(value: &str, version: &str) {
     let control = format!("$x: {value}\n");
     let declaration = format!("$version: \"{version}\"\n");

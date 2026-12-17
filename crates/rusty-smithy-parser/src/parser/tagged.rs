@@ -57,11 +57,13 @@ impl Parser<'_> {
         message: &'static str,
     ) -> Result<NodeKind, ParseError> {
         self.defer_control_error(self.error(message))?;
-        // The caller advances past the value. Leave the delimiter for its container.
-        self.current = super::Token {
-            kind: Kind::Hash,
-            span: start..self.current.span.start,
-        };
+        // Consume a malformed quoted body, but leave a delimiter for its container.
+        if self.current.kind != Kind::Invalid || !self.text().starts_with('"') {
+            self.current = super::Token {
+                kind: Kind::Hash,
+                span: start..self.current.span.start,
+            };
+        }
         Ok(NodeKind::String(String::new()))
     }
 
