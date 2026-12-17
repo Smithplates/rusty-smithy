@@ -257,6 +257,8 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
 #[test_case("\n", "", "false", &NodeKind::Boolean(false); "LF")]
 #[test_case("\r\n", " \t", "false", &NodeKind::Boolean(false); "CRLF with opening whitespace")]
 #[test_case("\n", "", "\"\"\"\nfoo: // text\"\"\"", &NodeKind::String("foo: // text".into()); "comment-like block before shape statement")]
+#[test_case("\n", "", "\"\"\"\nfoo: [// text\"\"\"", &NodeKind::String("foo: [// text".into()); "unmatched bracket and comment in block")]
+#[test_case("\n", "", "\"\"\"\nfoo: \"text\"\"\"", &NodeKind::String("foo: \"text".into()); "unmatched quote in block")]
 fn parses_adjacent_empty_string_and_multiline_key(
     line_break: &str,
     space: &str,
@@ -283,6 +285,18 @@ fn parses_adjacent_empty_string_and_multiline_key(
     assert_eq!(second.value, key.replace("\r\n", "\n"));
     assert_eq!(&source[second.span.clone()], quoted_key);
     assert_eq!(&flag.kind, expected);
+}
+
+#[test]
+fn shorthand_retry_discards_provisional_documentation() {
+    let source =
+        format!("{HEADER}@t(x:\"\"\"\ny\":\"\"\"\nfoo:\n/// literal\n[// text\"\"\")\nstring S");
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(doc.dangling_documentation, []);
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S");
+    };
+    assert!(shape.annotations.documentation.is_none());
 }
 
 #[test]
