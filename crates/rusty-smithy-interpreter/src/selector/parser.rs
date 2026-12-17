@@ -212,7 +212,9 @@ impl<'a> Parser<'a> {
         }
         // On a scalar, (first) and every subsequent lookup yield absence.
         let scalar = |tail: &[Segment<'_>]| {
-            matches!(tail, [] | [Length] | [First, ..] | [Length, First, ..])
+            tail.iter()
+                .find(|s| **s != Length)
+                .is_none_or(|s| *s == First)
         };
         let valid = match path.as_slice() {
             [Name("service")] => true,

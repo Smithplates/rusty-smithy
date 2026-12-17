@@ -1,6 +1,6 @@
 use rusty_smithy_ast::lexical::is_valid_number;
 
-use super::graph::{Vertex, VertexId};
+use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
 
 pub(super) struct Attribute<'a> {
@@ -33,6 +33,11 @@ enum Part<'a> {
 }
 
 fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
+    if matches!(name, "enum" | "smithy.api#enum")
+        && let Some(value) = map.get(SYNTHETIC_ENUM)
+    {
+        return Some(value);
+    }
     if name.contains('#') {
         map.get(name)
     } else {
@@ -46,7 +51,7 @@ impl Part<'_> {
 
         match (self, key) {
             (Self::Id(id) | Self::Text(id), Length) => {
-                out.push(Self::Length(id.chars().count()));
+                out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Length) => out.push(Self::Length(n.to_string().len())),
             (Self::PartialTraits(Some(_)) | Self::UnknownLength | Self::PositiveLength, Length) => {
@@ -63,7 +68,7 @@ impl Part<'_> {
                 Self::Id(owner).descend(key, out);
             }
             (Self::Node(Value::String(value)), Length) => {
-                out.push(Self::Length(value.chars().count()));
+                out.push(Self::Length(value.encode_utf16().count()));
             }
             (Self::Id(id), Name(property)) => {
                 if let Some((namespace, name)) = id.split_once('#') {
@@ -148,7 +153,7 @@ impl Attribute<'_> {
             VertexId::Anonymous => Part::PartialId(None),
         };
         if let [Name("trait"), Name(id)] = self.path.as_slice()
-            && let Some(traits) = vertex.traits
+            && let Some(traits) = vertex.traits.as_deref()
             && self.operator.is_empty()
         {
             return Some(trait_value(traits, id).is_some());
@@ -156,7 +161,7 @@ impl Attribute<'_> {
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
             [Name("trait"), rest @ ..] => {
-                let traits = vertex.traits.map_or(
+                let traits = vertex.traits.as_deref().map_or(
                     Part::PartialTraits(vertex.required_trait.zip(error)),
                     Part::Traits,
                 );
