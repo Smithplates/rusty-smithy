@@ -108,13 +108,6 @@ impl Model {
     /// # Errors
     /// Returns the first invalid, missing or duplicate enum wire value.
     pub fn validate_enum_values(&self) -> Result<CheckedEnums<'_>, DiagnosticKind> {
-        self.collect_enum_values(Err)
-    }
-
-    pub(super) fn collect_enum_values(
-        &self,
-        mut report: impl FnMut(DiagnosticKind) -> Result<(), DiagnosticKind>,
-    ) -> Result<CheckedEnums<'_>, DiagnosticKind> {
         let mut enums = BTreeMap::new();
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Enum(kind, members) = shape {
@@ -125,9 +118,9 @@ impl Model {
                         .traits
                         .get(&member_id)
                         .and_then(|traits| traits.get(ENUM_VALUE));
-                    if let Err((kind, _)) = values.check(&member_id, value, ()) {
-                        report(kind)?;
-                    }
+                    values
+                        .check(&member_id, value, ())
+                        .map_err(|(kind, _)| kind)?;
                 }
                 drop(enums.insert(id.as_str(), values));
             }

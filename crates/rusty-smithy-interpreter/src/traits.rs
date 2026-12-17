@@ -302,27 +302,27 @@ impl File<'_> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
-        let unique_members = is_enum || matches!(shape.kind, ShapeKind::Structure { .. });
+        let is_structure = matches!(shape.kind, ShapeKind::Structure { .. });
+        let unique_members = is_enum || is_structure;
         let mut names = HashSet::new();
         for member in shape.kind.members() {
             let mut index = member.index.as_ref();
             let member_id = || format!("{id}${}", member.name.value);
-            if is_enum {
-                if let Some(digits) = index.take() {
-                    diagnostics.push(Diagnostic {
-                        kind: Kind::UnexpectedEnumIndex(member_id()),
-                        primary: SourceRange::new(self.source, &digits.span),
-                        related: None,
-                    });
-                }
-                if let Some(default) = &member.default {
-                    diagnostics.push(Diagnostic {
-                        kind: Kind::InvalidDefaultTarget(member_id()),
-                        primary: SourceRange::new(self.source, &default.span),
-                        related: None,
-                    });
-                }
-            } else if let Target::EnumValue(value) = &member.target {
+            if is_enum && let Some(digits) = index.take() {
+                diagnostics.push(Diagnostic {
+                    kind: Kind::UnexpectedEnumIndex(member_id()),
+                    primary: SourceRange::new(self.source, &digits.span),
+                    related: None,
+                });
+            }
+            if !is_structure && let Some(default) = &member.default {
+                diagnostics.push(Diagnostic {
+                    kind: Kind::InvalidDefaultTarget(member_id()),
+                    primary: SourceRange::new(self.source, &default.span),
+                    related: None,
+                });
+            }
+            if !is_enum && let Target::EnumValue(value) = &member.target {
                 let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
                 diagnostics.push(Diagnostic {
                     kind: Kind::UnexpectedEnumValue(member_id()),
@@ -346,7 +346,7 @@ impl File<'_> {
             let assignment = match &member.target {
                 Target::EnumValue(Some(node)) if is_enum => Some((ENUM_VALUE, node)),
                 Target::EnumValue(_) => None,
-                _ if !is_enum => member.default.as_ref().map(|node| (defaults::ID, node)),
+                _ if is_structure => member.default.as_ref().map(|node| (defaults::ID, node)),
                 _ => None,
             };
             if let Some((id, node)) = assignment {

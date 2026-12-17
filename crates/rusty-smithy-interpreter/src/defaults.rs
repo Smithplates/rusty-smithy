@@ -26,12 +26,12 @@ pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
 }
 
 impl Model {
-    /// Check default values and inheritance after [`Self::validate_aggregates`].
+    /// Check enum wire values, defaults and inheritance after [`Self::validate_aggregates`].
     ///
     /// # Errors
-    /// Returns the first forbidden, incompatible or missing default.
+    /// Returns the first enum wire value error, or the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
-        self.collect_enum_values(|_| Ok(()))?.validate_defaults()
+        self.validate_enum_values()?.validate_defaults()
     }
 
     pub(super) fn check_defaults<E>(

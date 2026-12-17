@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 
 use rusty_smithy_ast::{Node, NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue, Model, Severity, assemble, assemble_with_diagnostics,
+    DiagnosticKind as Kind, ENUM_VALUE, MetadataValue, Model, Severity, assemble,
+    assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -682,6 +683,67 @@ fn rejects_public_ast_default_on_enum_member(body: &str, invalid_value: Option<&
         ));
     }
     assert_eq!(actual, expected);
+}
+
+#[test_case("list A { member: String }", NodeKind::Null; "list with null assignment")]
+#[test_case("map A { key: String value: String }", NodeKind::Number("01".into()); "map with malformed assignment")]
+#[test_case("union A { variant: String }", NodeKind::ShapeId("Missing".into()); "union with unresolved assignment")]
+fn rejects_public_ast_default_before_resolving_value(body: &str, kind: NodeKind) {
+    let header = "$version: \"2.0\"\nmetadata token = null";
+    let source = format!("{header}\nnamespace a\n{body}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[3].kind else {
+        panic!("expected aggregate");
+    };
+    let (ShapeKind::List { members, .. }
+    | ShapeKind::Map { members, .. }
+    | ShapeKind::Union { members, .. }) = &mut shape.kind
+    else {
+        panic!("expected list, map or union");
+    };
+    let member = &mut members[0];
+    let id = format!("a#A${}", member.name.value);
+    let span = header.len() - "null".len()..header.len();
+    member.default = Some(Node {
+        kind,
+        span: span.clone(),
+    });
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultTarget(id));
+    assert_eq!(error.primary.source, "edited");
+    assert_eq!(error.primary.span, span);
+    assert!(error.related.is_none());
+}
+
+#[test_case(Some(MetadataValue::Number("1".into())), Kind::InvalidEnumValue("a#E$A".into(), "nonempty string"); "wrong enum wire type")]
+#[test_case(None, Kind::InvalidEnumValue("a#E$A".into(), "nonempty string"); "missing enum wire value")]
+#[test_case(Some(MetadataValue::String("b".into())), Kind::DuplicateEnumValue("a#E$B".into()); "duplicate enum wire value")]
+#[test_case(Some(MetadataValue::String("different".into())), Kind::InvalidDefaultValue("a#S$field".into()); "valid enum with absent default wire value")]
+fn validates_enum_values_before_public_model_defaults(wire: Option<MetadataValue>, expected: Kind) {
+    let mut assembled = model(
+        "$version: \"2.0\"\nnamespace a\nenum E { A = \"a\"\n B = \"b\"\n}\n\
+         structure S { field: E = \"a\"\n}",
+    );
+    assert_eq!(assembled.validate_defaults(), Ok(()));
+    let traits = assembled.traits.get_mut("a#E$A").unwrap();
+    if let Some(value) = wire {
+        assert!(traits.insert(ENUM_VALUE.into(), value).is_some());
+    } else {
+        assert!(traits.remove(ENUM_VALUE).is_some());
+    }
+    assert_eq!(assembled.validate_aggregates(), Ok(()));
+    assert_eq!(
+        assembled
+            .validate_enum_values()
+            .and_then(|enums| enums.validate_defaults()),
+        Err(expected.clone())
+    );
+    assert_eq!(assembled.validate_defaults(), Err(expected));
 }
 
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]
