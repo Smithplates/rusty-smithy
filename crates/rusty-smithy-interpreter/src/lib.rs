@@ -664,30 +664,33 @@ fn check_mixin_markers(
                     .is_some_and(|ids| ids.contains(id)))
     };
     // Only the retained marker supplies exclusions.
-    for (target, id, evidence) in &sources.evidence {
+    let is_operation = |id: &str| operation::is_operation(id, declarations);
+    sources.evidence.retain(|(target, id, evidence)| {
         if id == mixins::MIXIN
-            && let Some(config @ MetadataValue::Object(_)) = evidence.node.known_root()
-            && let Err(reason) = mixins::local_traits(
+            && let Some(config) = evidence.node.known_root()
+            && let Err(kind) = mixins::configuration(
+                target,
                 config,
                 &schema::GapNodes::new(config, &evidence.node.gaps),
-                |key| has_trait(traits, target, key) || is_incomplete(target, key),
+                |key| {
+                    key == mixins::MIXIN
+                        || has_trait(traits, target, key)
+                        || is_incomplete(target, key)
+                },
+                is_operation,
             )
         {
             files[evidence.origin.order.0].push(Diagnostic {
-                kind: DiagnosticKind::InvalidMixinTrait {
-                    target: target.clone(),
-                    reason,
-                },
+                kind,
                 primary: evidence.origin.first.clone(),
                 related: None,
             });
+            return false;
         }
-    }
-    let Ok(mut exclusions) = mixins::mixin_exclusions(
-        traits,
-        is_incomplete,
-        |id| operation::is_operation(id, declarations),
-        |id, kind| {
+        true
+    });
+    let Ok(mut exclusions) =
+        mixins::mixin_exclusions(traits, is_incomplete, is_operation, |id, kind| {
             let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
             if let Some(origins) = sources.origins.get_mut(id) {
                 drop(origins.remove(mixins::MIXIN));
@@ -698,8 +701,7 @@ fn check_mixin_markers(
                 related: None,
             });
             Ok::<_, Infallible>(())
-        },
-    );
+        });
     for target in locations.into_keys() {
         let _ = exclusions
             .entry(target)
