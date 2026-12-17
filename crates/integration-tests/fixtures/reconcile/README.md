@@ -37,7 +37,9 @@ on separate lines unless noted. `/` separates files.
 | `A with [M] {$x}` beside `M.x: String` / `A with [M] {x: Integer}` beside `M.x: Integer` | `M` conflict in both orders; Java reports a member conflict and `A` conflict only with the string definition first. Both files are valid alone. | Both `M` and effective `A` conflict in both orders; neither file has an invalid override |
 | Repeated `S` assigns `"x"` to `k: Key`, beside `string Key` / `structure Key {}` | `Key` conflict and equivalent `S` note in both orders; structure-only control reports `DefaultTrait` and `TraitTarget` | `InvalidDefaultTarget` on the structure-backed occurrence and `IncompatibleShape` on `Key` |
 | Repeated member default `"x"` beside `string Key` / `integer Key`, or explicit `@default("x")` beside string / structure `Key` | `Key` conflict and equivalent `S` note in both orders; invalid-only controls report `DefaultTrait` and, for the structure, `TraitTarget` | `InvalidDefaultValue` at the integer-backed assignment, or `InvalidDefaultTarget` linked to the structure-backed annotation, in either order |
+| Repeated `S$k` targets `Key`; only the `string Key` file applies `@default`, while the other file declares `integer Key` | `Key` conflict and equivalent `S` note in both orders; the string-only control accepts `"x"` and rejects `true` as `DefaultTrait` | Checks each application once against its own target kind in both orders |
 | Repeated `S with [M] {}` beside `M.x` / `M.X`; or same `M.x` in both files with a local `S.X` in one | Conflicting `M` and equivalent `S` note in the first pair; equivalent `M` and conflicting `S` in the second | Consumer `MemberCaseConflict` links the actual inherited member declarations, or the local `X` and its own inherited `x`, in both orders |
+| Repeated `S with [M] {}` / `S with [M] {x: Integer, X: String}` where `M.x` targets `String` | Override conflict and conflicting `S` in both orders | The case conflict at `X` links to `M$x` in both orders because the `Integer` override was rejected |
 | `S` elides the same private target through a resource and a mixin in one file and through just the mixin in another | Equivalent `S` note and one `PrivateAccess` | One `PrivateTarget` per `$x` in both orders |
 | `@documentation("a") string S` / same with `"b"` | Conflicting trait | `TraitConflict` |
 | `string Foo` / `string foo`, or `structure S { x: String X: String }` | `ShapeIdConflict` on each ID | One error linking both names |
@@ -125,6 +127,10 @@ always rejects the model. Further graph errors are supplementary.
   supplies both cycle edges, Rust reports recursion at `A` and `B`; the Java
   pin reports the definition conflicts in both cases and `ShapeRecursion`
   for the cyclic file alone.
+  Structures and unions likewise share the required-member recursion layer.
+  Java and Rust report only the `C` conflict if an `A`–`U` cycle is split
+  across incompatible files. Both identify the non-terminating union when
+  the cycle is assembled by itself.
   Resource-bound elisions use the selected resource for those graph checks.
   When only one alternative defines a read, the read does not borrow the
   other alternative's identifier type. Java and Rust report only the resource
