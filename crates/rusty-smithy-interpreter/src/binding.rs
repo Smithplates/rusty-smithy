@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 use rusty_smithy_ast::Shape;
@@ -25,7 +25,8 @@ pub(super) struct MarkerRounds<'a> {
     round: usize,
     checkpoint: HashSet<(&'a str, &'a str)>,
     varying: HashSet<(&'a str, &'a str)>,
-    elisions: HashSet<(&'a str, &'a str)>,
+    checkpoint_elisions: HashSet<(&'a str, &'a str)>,
+    varying_elisions: HashSet<(&'a str, &'a str)>,
 }
 
 pub(super) enum MarkerStep {
@@ -63,7 +64,11 @@ impl<'a> MarkerRounds<'a> {
         if !changed {
             return MarkerStep::Settled;
         }
-        self.elisions.extend(&expansion.conflicting_elisions);
+        // Persistent mixin disagreements do not depend on resource markers.
+        self.varying_elisions.extend(
+            self.checkpoint_elisions
+                .symmetric_difference(&expansion.conflicting_elisions),
+        );
         self.round += 1;
         // Independent cycles need not synchronize within a practical period.
         // Allow a full dependency chain to settle before the fallback window.
@@ -82,7 +87,9 @@ impl<'a> MarkerRounds<'a> {
         if self.round.is_power_of_two() {
             self.checkpoint.clone_from(&expansion.conflicts);
             self.varying.clear();
-            self.elisions.clear();
+            self.checkpoint_elisions
+                .clone_from(&expansion.conflicting_elisions);
+            self.varying_elisions.clear();
         }
         MarkerStep::Retry
     }
@@ -91,19 +98,14 @@ impl<'a> MarkerRounds<'a> {
     // whether a resource field can supply an elided target.
     pub(super) fn unstable_root(
         &self,
-        parents: &mixins::Parents<'a>,
+        expansion: &mixins::Expansion<'a>,
         declarations: &crate::Declarations<'_>,
         states: &[crate::FileState<'_>],
         model: &Model,
     ) -> &'a str {
         let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
-        let mut consumers = HashMap::<_, Vec<_>>::new();
-        for (&id, bases) in parents {
-            for base in bases {
-                consumers.entry(base.id).or_default().push(id);
-            }
-        }
-        for &(id, name) in &self.elisions {
+        let mut consumers = expansion.inheritance_consumers();
+        for &(id, name) in &self.varying_elisions {
             let declaration = &declarations[id];
             let Some(binding) = &declaration.shape.resource else {
                 continue;
@@ -119,8 +121,8 @@ impl<'a> MarkerRounds<'a> {
                 .into_iter()
                 .chain(resource.properties.get(name))
             {
-                if let Some((&target, _)) = parents.get_key_value(target.as_str()) {
-                    consumers.entry(target).or_default().push(id);
+                if let Some(dependents) = consumers.get_mut(target.as_str()) {
+                    dependents.push(id);
                 }
             }
         }
