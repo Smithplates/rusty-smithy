@@ -117,6 +117,28 @@ fn validates_generated_structure_members(role: &str) {
     assert_eq!(&source[report.diagnostics[0].primary.span.clone()], "Unit");
 }
 
+#[test_case("input", "OInput"; "request")]
+#[test_case("output", "OOutput"; "response")]
+fn non_trait_reference_links_generated_member(role: &str, shape: &str) {
+    let api_source = format!("{HEADER}operation O {{ {role} := {{ field: String }} }}");
+    let reference = format!("ns#{shape}$field");
+    let caller_source = format!("{HEADER}@{reference} string S");
+    let api = parse_document(&api_source).unwrap();
+    let caller = parse_document(&caller_source).unwrap();
+    let files = [("caller", &caller), ("api", &api)];
+    let report = assemble_with_diagnostics(&files);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(finding.kind, DiagnosticKind::NotATrait(reference.clone()));
+    assert_eq!(finding.primary.source, "caller");
+    assert_eq!(&caller_source[finding.primary.span.clone()], reference);
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(related.source, "api");
+    assert_eq!(&api_source[related.span.clone()], "field");
+    assert_eq!(assemble(&files).unwrap_err(), finding.clone().into());
+}
+
 #[test_case("operation O {}", "smithy.api#Unit"; "omitted bypasses shadow")]
 #[test_case("operation O { input: Unit }", "ns#Unit"; "explicit local shadow")]
 #[test_case("operation O { input: smithy.api#Unit errors: [] }", "smithy.api#Unit"; "absolute prelude")]
@@ -130,6 +152,240 @@ fn unit_resolution(body: &str, expected: &str) {
             ..ResolvedOperation::default()
         })
     );
+}
+
+#[test_case(true; "first file import")]
+#[test_case(false; "later file import")]
+fn import_warning_preserves_cross_file_operation_error(first_file: bool) {
+    let api = "use defs#Failure\noperation O { errors: [Failure] }";
+    let defs = "structure Failure {}\napply Failure @error(\"client\")";
+    let missing = "use absent#Missing\n";
+    let (api_import, defs_import) = if first_file {
+        (missing, "")
+    } else {
+        ("", missing)
+    };
+    let api_source = format!("{HEADER}{api_import}{api}");
+    let defs_source = format!("$version: \"2.0\"\nnamespace defs\n{defs_import}{defs}");
+    let api = parse_document(&api_source).unwrap();
+    let defs = parse_document(&defs_source).unwrap();
+    let files = [("api", &api), ("defs", &defs)];
+
+    let report = assemble_with_diagnostics(&files);
+    let [warning] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        warning.kind,
+        DiagnosticKind::UnknownImport("absent#Missing".into())
+    );
+    let (file, source) = if first_file {
+        ("api", &api_source)
+    } else {
+        ("defs", &defs_source)
+    };
+    assert_eq!(warning.primary.source, file);
+    assert_eq!(&source[warning.primary.span.clone()], "absent#Missing");
+    assert_eq!(assemble(&files).unwrap_err(), warning.clone().into());
+    assert_eq!(
+        report.model.unwrap().shapes["ns#O"],
+        ResolvedShape::Operation(ResolvedOperation {
+            errors: ["defs#Failure".into()].into(),
+            ..ResolvedOperation::default()
+        })
+    );
+}
+
+#[test]
+fn relationship_conflict_preserves_file_and_syntax_diagnostic_order() {
+    let api = parse_document(&format!(
+        "{HEADER}operation O {{ input := {{ m: Missing }} }}"
+    ))
+    .unwrap();
+    let later_source =
+        format!("{HEADER}use absent#Missing\napply OInput @Unknown\napply OInput @input(\"bad\")");
+    let later = parse_document(&later_source).unwrap();
+    let files = [("api", &api), ("later", &later)];
+    let report = assemble_with_diagnostics(&files);
+    let [target, import, annotation, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        target.kind,
+        DiagnosticKind::UnknownTarget("ns#Missing".into())
+    );
+    assert_eq!(
+        import.kind,
+        DiagnosticKind::UnknownImport("absent#Missing".into())
+    );
+    assert_eq!(
+        annotation.kind,
+        DiagnosticKind::UnknownTrait("ns#Unknown".into())
+    );
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: "ns#OInput".into(),
+            trait_id: "smithy.api#input".into(),
+        }
+    );
+    assert_eq!(
+        &later_source[conflict.primary.span.clone()],
+        "@input(\"bad\")"
+    );
+    assert_eq!(conflict.related.as_ref().unwrap().source, "api");
+    assert_eq!(assemble(&files).unwrap_err(), target.clone().into());
+}
+
+#[test]
+fn later_trait_definition_keeps_shadowed_relationship_spelling_ordinary() {
+    let api = parse_document(&format!(
+        "{HEADER}operation O {{ input: T }}\n@input(\"note\") structure T {{}}"
+    ))
+    .unwrap();
+    let traits = parse_document(&format!("{HEADER}string input\napply input @trait")).unwrap();
+    let model = assemble(&[("api", &api), ("traits", &traits)]).unwrap();
+    assert_eq!(
+        model.traits["ns#T"],
+        [("ns#input".into(), MetadataValue::String("note".into()))].into()
+    );
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+}
+
+#[test_case("@mixin ", "input := {}", "", "", "input", "input", "OInput"; "inline input")]
+#[test_case("", "output: Reply", "structure Reply {}", "apply O @mixin", "output", "Reply", "Reply"; "named output with cross-file apply")]
+#[test_case("@mixin ", "input: Unit", "structure Unit {}", "", "input", "Unit", "Unit"; "local Unit is not prelude Unit")]
+fn operation_mixin_rejects_non_unit_io(
+    annotation: &str,
+    body: &str,
+    definitions: &str,
+    application: &str,
+    property: &'static str,
+    token: &str,
+    name: &str,
+) {
+    let operation = format!("operation O {{ {body} }}\n{definitions}");
+    let source = format!("{HEADER}{annotation}{operation}");
+    let doc = parse_document(&source).unwrap();
+    let applied = parse_document(&format!("{HEADER}{application}")).unwrap();
+    let files = [("api", &doc), ("apply", &applied)];
+    let kind = DiagnosticKind::InvalidOperationTarget {
+        property,
+        target: format!("ns#{name}"),
+    };
+    let report = assemble_with_diagnostics(&files);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.kind, kind);
+    assert_eq!(finding.primary.source, "api");
+    assert_eq!(&source[finding.primary.span.clone()], token);
+    assert!(report.model.is_none());
+    assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+}
+
+#[test_case("input", "OInput", r#","traits":{"smithy.api#input":{}}"#; "inline input graph")]
+#[test_case("output", "Reply", ""; "named output graph")]
+fn operation_mixin_rejects_non_unit_io_in_interchange(property: &str, target: &str, marker: &str) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{"ns#O":{{"type":"operation","{property}":{{"target":"ns#{target}"}}}},"ns#{target}":{{"type":"structure","members":{{}}{marker}}}}}}}"#,
+    );
+    let mut model = from_json_ast(&json).unwrap();
+    let invalid = json.replace(
+        r#""type":"operation""#,
+        r#""type":"operation","traits":{"smithy.api#mixin":{}}"#,
+    );
+    drop(model.traits.entry("ns#O".into()).or_default().insert(
+        "smithy.api#mixin".into(),
+        MetadataValue::Object(BTreeMap::new()),
+    ));
+    let message = format!("invalid operation {property} target ns#{target}");
+    assert_eq!(from_json_ast(&invalid).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+}
+
+#[test_case("@mixin(\"bad\") operation O {}", ""; "declaration with omitted I/O")]
+#[test_case("operation O { output: Unit }", "apply O @mixin(\"bad\")"; "later apply with explicit Unit")]
+fn rejects_malformed_effective_operation_mixin(operation: &str, apply: &str) {
+    let declaration = format!("{HEADER}{operation}");
+    let application = format!("{HEADER}{apply}");
+    let doc = parse_document(&declaration).unwrap();
+    let applied = parse_document(&application).unwrap();
+    let files = [("api", &doc), ("apply", &applied)];
+    let report = assemble_with_diagnostics(&files);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    let (source, text) = if apply.is_empty() {
+        ("api", declaration)
+    } else {
+        ("apply", application)
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::InvalidOperationMixin("ns#O".into())
+    );
+    assert_eq!(finding.primary.source, source);
+    assert_eq!(&text[finding.primary.span.clone()], r#"@mixin("bad")"#);
+    assert!(report.model.is_none());
+    assert_eq!(assemble(&files).unwrap_err(), finding.clone().into());
+}
+
+#[test]
+fn rejects_malformed_operation_mixin_in_interchange() {
+    let invalid = r#"{"smithy":"2.0","shapes":{"ns#O":{"type":"operation","traits":{"smithy.api#mixin":"bad"}}}}"#;
+    let mut model = from_json_ast(&invalid.replace(r#""bad""#, "{}")).unwrap();
+    drop(model.traits.get_mut("ns#O").unwrap().insert(
+        "smithy.api#mixin".into(),
+        MetadataValue::String("bad".into()),
+    ));
+    let message = DiagnosticKind::InvalidOperationMixin("ns#O".into()).to_string();
+    assert_eq!(from_json_ast(invalid).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+}
+
+#[test]
+fn later_malformed_mixin_conflicts_with_effective_object_marker() {
+    let api = parse_document(&format!("{HEADER}@mixin operation O {{}}")).unwrap();
+    let source = format!("{HEADER}apply O @mixin(\"bad\")");
+    let applied = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &api), ("apply", &applied)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::TraitConflict {
+            target: "ns#O".into(),
+            trait_id: "smithy.api#mixin".into(),
+        }
+    );
+    assert_eq!(finding.primary.source, "apply");
+    assert_eq!(&source[finding.primary.span.clone()], r#"@mixin("bad")"#);
+    assert_eq!(finding.related.as_ref().unwrap().source, "api");
+}
+
+#[test_case("", "@mixin"; "omitted Unit")]
+#[test_case("input: Unit output: smithy.api#Unit", "@documentation(\"local\") @mixin(localTraits: [\"smithy.api#documentation\"])"; "explicit Unit with object marker")]
+fn operation_mixin_preserves_unit_and_errors(io: &str, marker: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}{marker} operation O {{ {io} errors: [E] }}\n@error(\"client\") structure E {{}}"
+    ))
+    .unwrap();
+    let model = assemble(&[("api", &doc)]).unwrap();
+    assert_eq!(
+        model.shapes["ns#O"],
+        ResolvedShape::Operation(ResolvedOperation {
+            errors: ["ns#E".into()].into(),
+            ..ResolvedOperation::default()
+        })
+    );
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let doc = parse_document(idl.values().next().unwrap()).unwrap();
+    assert_eq!(assemble(&[("idl", &doc)]).unwrap(), model);
 }
 
 #[test]

@@ -11,6 +11,7 @@ use crate::{
 };
 
 type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
+pub(super) type Resolution<'a> = (Model, Vec<(&'a str, Aggregate<'a>)>);
 
 pub(super) struct Resolver<'a, 'd> {
     declarations: &'d Declarations<'a>,
@@ -40,7 +41,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         }
     }
 
-    pub(super) fn finish(self) -> (Model, Vec<(&'a str, Aggregate<'a>)>) {
+    pub(super) fn finish(self) -> Resolution<'a> {
         (self.model, self.ordered)
     }
 
@@ -56,6 +57,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let definition = match &shape.kind {
             ShapeKind::Operation { properties, .. } => {
                 ResolvedShape::Operation(operation::resolve(
+                    &id,
                     properties,
                     file,
                     io_uses,
@@ -80,15 +82,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ShapeKind::Map { .. } => ResolvedShape::Map(fields),
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
-        if let ResolvedShape::Operation(op) = &definition
-            && let Err(kind) = op.validate_mixin_io(&id, file.traits.get(&id))
-        {
-            diagnostics.push(Diagnostic {
-                kind,
-                primary: SourceRange::new(file.source, &shape.name.span),
-                related: None,
-            });
-        }
         self.insert_shape(file, id, shape, definition, aggregate);
     }
 
@@ -124,9 +117,10 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let mut aggregate = Aggregate::default();
         let is_mixed = !shape.mixins.is_empty()
             && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let check_names = is_mixed || matches!(shape.kind, ShapeKind::Structure { .. });
         let mut local_names = HashSet::new();
         for (index, member) in members.iter().enumerate() {
-            let (target, _, inline) = if matches!(member.target, Target::EnumValue(_))
+            let (mut target, _, inline) = if matches!(member.target, Target::EnumValue(_))
                 && !matches!(shape.kind, ShapeKind::Enum { .. })
             {
                 // Preserve a malformed member without inventing a Unit edge.
@@ -137,7 +131,8 @@ impl<'a, 'd> Resolver<'a, 'd> {
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it
             // before expansion can fold both declarations into one override.
-            if is_mixed && !local_names.insert(member.name.value.as_str()) {
+            let duplicate = check_names && !local_names.insert(member.name.value.as_str());
+            if duplicate && is_mixed {
                 let member_id = format!("{id}${}", member.name.value);
                 diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::MemberCaseConflict(member_id.clone(), member_id),
@@ -145,6 +140,10 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     related: None,
                 });
                 continue;
+            }
+            if duplicate {
+                // Keep the duplicate name for aggregate diagnostics, but reject its edge.
+                target.clear();
             }
             if target.is_empty()
                 && is_mixed

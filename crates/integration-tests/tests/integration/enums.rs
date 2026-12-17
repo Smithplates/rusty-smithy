@@ -322,6 +322,40 @@ fn rejects_mutated_enum_document(empty: bool, message: &str, token: &str) {
     assert_eq!(&source[error.span], token);
 }
 
+#[test_case("enum E { A B = \"A\"\n}"; "invalid target does not infer a duplicate")]
+#[test_case("intEnum E { A = 1\n}"; "invalid target does not require a value")]
+fn skips_effective_value_checks_on_invalid_enum_target(body: &str) {
+    let source = format!("{HEADER}{body}\nstructure S {{ value: String }}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape")
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum")
+    };
+    let start = source.find("String").unwrap();
+    let span = start..start + "String".len();
+    members[0].target = Target::Relative(SpannedText {
+        value: "String".into(),
+        span: span.clone(),
+    });
+
+    let files = [("edited", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::InvalidEnumTarget("ns#E$A".into())
+    );
+    assert_eq!(error.primary.source, "edited");
+    assert_eq!(error.primary.span, span);
+    assert!(error.related.is_none());
+    assert_eq!(assemble(&files).unwrap_err(), error.clone().into());
+}
+
 #[test_case(0, "A"; "invalid target on first spelling")]
 #[test_case(1, "a"; "invalid target on colliding spelling")]
 fn reports_invalid_enum_target_and_member_case_collision(index: usize, name: &str) {
@@ -396,7 +430,9 @@ fn reports_illegal_default_on_invalid_enum_member(body: &str, invalid_target: bo
     assert_eq!(default.kind, DiagnosticKind::InvalidDefaultTarget(id));
     assert_eq!(default.primary.source, "invalid");
     assert_eq!(&source[default.primary.span.clone()], name);
-    assert!(default.related.is_none());
+    let application = default.related.as_ref().unwrap();
+    assert_eq!(application.source, "invalid");
+    assert_eq!(&source[application.span.clone()], "@default(\"x\")");
     assert_eq!(assemble(&files).unwrap_err(), first.clone().into());
 }
 
@@ -621,13 +657,6 @@ fn rejects_index_shorthand_in_mutated_enum(kind: &str, assignment: &str) {
     );
     assert_eq!(error.primary.source, "edited");
     assert_eq!(error.primary.span, span..span + 1);
-}
-
-#[test]
-fn accepts_explicit_unit_union_target() {
-    let doc = parse_document(&format!("{HEADER}union U {{ a: Unit }}")).unwrap();
-    let model = assemble(&[("union", &doc)]).unwrap();
-    assert_eq!(model.shapes["ns#U"].members()[0].target, "smithy.api#Unit");
 }
 
 #[test_case(true, "expected enum member in ns#E"; "empty enum")]

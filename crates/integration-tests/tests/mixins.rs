@@ -1188,7 +1188,7 @@ fn preserves_spelling_and_resolves_in_consumer_scope() {
 #[test_case("@mixin intEnum M { A = 1\n}\nintEnum S with [M] { B = 1\n}", Kind::DuplicateEnumValue("example#S$B".into()); "duplicate inherited integer value")]
 #[test_case("@mixin @default(1) integer M\ninteger N with [M]\nstructure S { n: N }", Kind::DefaultMismatch("example#S$n".into()); "inherited root default")]
 #[test_case("@mixin structure M { a: Integer }\n@default(1) integer N\nstructure S with [M] { n: N }", Kind::DefaultMismatch("example#S$n".into()); "missing default after inherited slot")]
-#[test_case("structure Input {}\n@mixin operation M { input: Input }", Kind::MixinIo("example#M".into()); "operation mixin input")]
+#[test_case("structure Input {}\n@mixin operation M { input: Input }", Kind::InvalidOperationTarget { property: "input", target: "example#Input".into() }; "operation mixin input")]
 #[test_case("structure M {}\nstructure S with [M] {}", Kind::NotAMixin("example#M".into()); "ordinary shape")]
 #[test_case("@mixin string M\ninteger S with [M]", Kind::MixinKind("example#M".into()); "different scalar")]
 #[test_case("@mixin structure M {}\nunion S with [M] {a: String}", Kind::MixinKind("example#M".into()); "different aggregate")]

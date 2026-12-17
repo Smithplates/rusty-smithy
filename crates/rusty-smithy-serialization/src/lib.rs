@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::is_valid_absolute_root_id;
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedShape, prelude,
+    DiagnosticKind, ENUM_VALUE, MetadataValue, Model, ResolvedShape, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -84,23 +84,11 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
     model
         .validate_aggregates()
         .map_err(|error| error.to_string())?;
-    for (id, shape) in &model.shapes {
-        if let ResolvedShape::Enum(kind, members) = shape {
-            let mut values = EnumValues::new(*kind);
-            for member in members {
-                let member_id = format!("{id}${}", member.name);
-                let value = model
-                    .traits
-                    .get(&member_id)
-                    .and_then(|traits| traits.get(ENUM_VALUE));
-                values
-                    .check(&member_id, value, ())
-                    .map_err(|(kind, _)| kind.to_string())?;
-            }
-        }
-    }
+    let enums = model
+        .validate_enum_values()
+        .map_err(|error| error.to_string())?;
     validate_applications(model, &member_ids, empty_applies)?;
-    model
+    enums
         .validate_defaults()
         .map_err(|error| error.to_string())?;
     model

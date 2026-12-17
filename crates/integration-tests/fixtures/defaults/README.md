@@ -11,6 +11,7 @@ java ../assembly/Interchange.java "$work/expected" data.smithy
 diff -ru expected "$work/expected"
 java ../assembly/Diagnostics.java invalid.smithy | diff -u invalid.txt -
 java ../assembly/Diagnostics.java blob.smithy | diff -u blob.txt -
+java ../assembly/Diagnostics.java decimal-scale.smithy # ERROR DefaultTrait 8:5
 cargo test --locked -p integration-tests --test defaults
 ```
 
@@ -39,12 +40,26 @@ Differences observed with `$version: "2.0"`:
 - Java accepts year `0000` and epochs outside the [Timestamp range],
   including `253402300800`. Rust checks both spellings from
   `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z`.
+- Rust accepts `1e-999999999999999999999999999999999999999` as a numeric
+  `Timestamp` default and preserves the literal through IDL and JSON round
+  trips. Pinned Java rejects the original IDL and both Rust outputs during
+  number parsing: the exponent exceeds Java's `BigDecimal` limits.
 - Java accepts numeric `1e40` for `Float` and `1e400` for `Double`.
   Rust rejects numeric overflow and permits the explicit strings
   `"Infinity"`, `"-Infinity"`, and `"NaN"`.
 - Java reads `01` as `1` in integer and `intEnum` defaults. Rust rejects
   leading zeroes per the IDL number grammar, including numbers supplied
   directly through the public AST in applications that would merge with `1`.
+- Rust compares inherited numeric defaults by exact value within the same
+  category: integer literals, or decimal literals (including exponent
+  notation). For a `bigDecimal` target, both implementations reject a
+  root default of `1` repeated as `1.0` on the member and accept `1.0`
+  repeated as `1.00`.
+- The pinned Java implementation retains scale when it parses a literal as
+  `BigDecimal`. Rust accepts the root `1.0000000000000000001` and member
+  `1.00000000000000000010` in `decimal-scale.smithy` as equal. Java reports
+  `DefaultTrait` for that source and for Rust's emitted IDL and JSON.
+  All three inputs pass Java validation when the member uses the root spelling.
 
 Both report one target error for `field: Op = null` when `Op` is an
 operation, and for `field: Count = false` when `Count` defines a trait.

@@ -161,7 +161,7 @@ pub(super) fn expand<'a>(
                 ),
                 related: declarations
                     .get(parent.id)
-                    .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
+                    .map(crate::Declaration::name_range),
             });
             Ok::<_, std::convert::Infallible>(())
         });
@@ -213,9 +213,10 @@ fn local_traits(
         .collect()
 }
 
-pub(super) fn is_private_from(traits: Option<&Traits>, target: &str, namespace: &str) -> bool {
-    traits.is_some_and(|values| values.contains_key("smithy.api#private"))
-        && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
+pub(super) const PRIVATE: &str = "smithy.api#private";
+
+pub(super) fn is_private_from(private: bool, target: &str, namespace: &str) -> bool {
+    private && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
 }
 
 fn check_parent<'a>(
@@ -231,7 +232,7 @@ fn check_parent<'a>(
     if parent_keyword != keyword {
         return Err(Kind::MixinKind(parent.into()));
     }
-    if is_private_from(Some(traits), parent, namespace(id)) {
+    if is_private_from(traits.contains_key(PRIVATE), parent, namespace(id)) {
         return Err(Kind::PrivateMixin(parent.into()));
     }
     Ok(traits)
@@ -240,6 +241,7 @@ fn check_parent<'a>(
 fn mixin_configurations<'a>(
     traits: &'a BTreeMap<String, Traits>,
     unresolved: &HashSet<String>,
+    is_operation: impl Fn(&str) -> bool,
 ) -> impl Iterator<Item = (&'a str, Result<HashSet<String>, Kind>)> {
     traits.iter().filter_map(move |(id, applied)| {
         let config = applied.get(MIXIN)?;
@@ -250,9 +252,14 @@ fn mixin_configurations<'a>(
                 applied.contains_key(key) || (key == defaults::ID && unresolved.contains(id))
             })
         };
-        let result = local.map_err(|reason| Kind::InvalidMixinTrait {
-            target: id.clone(),
-            reason,
+        let result = local.map_err(|reason| {
+            if is_operation(id) && !matches!(config, Value::Object(_)) {
+                return Kind::InvalidOperationMixin(id.clone());
+            }
+            Kind::InvalidMixinTrait {
+                target: id.clone(),
+                reason,
+            }
         });
         Some((id.as_str(), result))
     })
@@ -261,10 +268,11 @@ fn mixin_configurations<'a>(
 pub(super) fn mixin_exclusions<E>(
     traits: &BTreeMap<String, Traits>,
     unresolved: &HashSet<String>,
+    is_operation: impl Fn(&str) -> bool,
     mut invalid: impl FnMut(&str, Kind) -> Result<(), E>,
 ) -> Result<Exclusions, E> {
     let mut exclusions = HashMap::new();
-    for (id, config) in mixin_configurations(traits, unresolved) {
+    for (id, config) in mixin_configurations(traits, unresolved, is_operation) {
         let local = match config {
             Ok(local) => Some(local),
             Err(kind) => {
@@ -321,8 +329,10 @@ impl Model {
     /// # Errors
     /// Returns the first member marker or invalid configuration.
     pub fn validate_mixin_traits(&self) -> Result<(), Kind> {
-        mixin_configurations(&self.traits, &HashSet::new())
-            .try_for_each(|(_, config)| config.map(drop))
+        mixin_configurations(&self.traits, &HashSet::new(), |id| {
+            matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_)))
+        })
+        .try_for_each(|(_, config)| config.map(drop))
     }
 
     /// Expand the ordered mixin relationships of a decoded JSON AST.
@@ -367,7 +377,12 @@ impl Model {
             Err(Kind::MixinCycle(parent.id.into()))
         })?;
         let mut defaults = defaults::Sources::default();
-        let exclusions = mixin_exclusions(&self.traits, &defaults.unresolved, |_, kind| Err(kind))?;
+        let exclusions = mixin_exclusions(
+            &self.traits,
+            &defaults.unresolved,
+            |id| matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_))),
+            |_, kind| Err(kind),
+        )?;
         inherit_shape_traits(
             &mut self.traits,
             &ordered,
@@ -423,7 +438,11 @@ impl Model {
     /// Whether a user shape's effective `@private` excludes this namespace.
     #[must_use]
     pub fn is_target_private_from(&self, target: &str, namespace: &str) -> bool {
-        is_private_from(self.traits.get(target), target, namespace)
+        is_private_from(
+            crate::has_trait(&self.traits, target, PRIVATE),
+            target,
+            namespace,
+        )
     }
 
     fn inherit_operation_errors<'a>(

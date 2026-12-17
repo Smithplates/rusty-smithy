@@ -149,27 +149,18 @@ fn reports_unknown_trait_before_index_overflow(shape: &str, members: &str, suffi
     );
 }
 
-#[test_case(
-    "@documentation(\"first\") @documentation(\"second\")",
-    "@documentation(\"second\")",
-    &DiagnosticKind::TraitConflict {
-        target: "example#Record$name".into(),
-        trait_id: "smithy.api#documentation".into(),
-    };
-    "deferred trait conflict"
-)]
-fn reports_trait_conflict_before_index_overflow(
-    annotations: &str,
-    trait_error_span: &str,
-    trait_error: &DiagnosticKind,
-) {
+#[test]
+fn reports_trait_conflict_before_index_overflow() {
     assert_trait_error_before_index_overflow_and_unknown_target(
         "structure Record",
         "name: Missing",
         "",
-        annotations,
-        trait_error_span,
-        trait_error,
+        "@documentation(\"first\") @documentation(\"second\")",
+        "@documentation(\"second\")",
+        &DiagnosticKind::TraitConflict {
+            target: "example#Record$name".into(),
+            trait_id: "smithy.api#documentation".into(),
+        },
     );
 }
 
@@ -189,14 +180,12 @@ fn assert_trait_error_before_index_overflow_and_unknown_target(
     let files = [("doc", &doc)];
 
     let error = assemble(&files).unwrap_err();
-    assert_eq!(error.message, trait_error.to_string());
-    assert_eq!(&source[error.span], trait_error_span);
-
     let report = assemble_with_diagnostics(&files);
     let [annotation, overflow, target] = report.diagnostics.as_slice() else {
         panic!("expected trait error, overflow and unknown target")
     };
     assert_eq!(&annotation.kind, trait_error);
+    assert_eq!(error, annotation.clone().into());
     assert_eq!(&source[annotation.primary.span.clone()], trait_error_span);
     assert_eq!(overflow.kind, DiagnosticKind::InvalidMemberIndex);
     assert_eq!(&source[overflow.primary.span.clone()], digits);

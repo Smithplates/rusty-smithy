@@ -23,7 +23,7 @@ mod traits;
 use shape_id::{Scope, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
-pub use enums::{ENUM_VALUE, EnumValues, UNIT};
+pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
 
@@ -323,7 +323,15 @@ struct Declaration<'a> {
     file_index: usize,
     source: &'a str,
     shape: &'a Shape,
+    members: HashMap<&'a str, &'a Range<usize>>,
     inherited: BTreeSet<&'a str>,
+    io_marker: Option<&'static str>,
+}
+
+impl Declaration<'_> {
+    fn name_range(&self) -> SourceRange {
+        SourceRange::new(self.source, &self.shape.name.span)
+    }
 }
 
 fn is_indexed_declaration(
@@ -373,12 +381,6 @@ fn index_declarations<'a, E>(
         for root in top_level_shapes(document) {
             for (shape, marker) in operation::definitions(root) {
                 let id = format!("{namespace}#{}", shape.name.value);
-                let declaration = Declaration {
-                    file_index,
-                    source,
-                    shape,
-                    inherited: BTreeSet::new(),
-                };
                 let (kind, related, rejected) = match declarations.entry(id) {
                     Entry::Vacant(entry) => {
                         if let Some(builtin) = prelude::reserved_declaration(entry.key()) {
@@ -390,30 +392,39 @@ fn index_declarations<'a, E>(
                                 DiagnosticKind::ShapeCaseCollision(id, canonical)
                             };
                             (kind, None, true)
-                        } else if let Some(previous) = root_case_collision(entry.key(), folded_ids)
-                        {
-                            let id = entry.into_key();
-                            let first = &declarations[&previous];
-                            let related = SourceRange::new(first.source, &first.shape.name.span);
-                            drop(declarations.insert(id.clone(), declaration));
+                        } else {
+                            let members = shape
+                                .kind
+                                .members()
+                                .iter()
+                                .map(|member| (member.name.value.as_str(), &member.name.span))
+                                .collect();
+                            let entry = entry.insert_entry(Declaration {
+                                file_index,
+                                source,
+                                shape,
+                                members,
+                                io_marker: marker,
+                                inherited: BTreeSet::new(),
+                            });
+                            let Some(previous) = root_case_collision(entry.key(), folded_ids)
+                            else {
+                                continue;
+                            };
+                            let id = entry.key().clone();
+                            let related = declarations[&previous].name_range();
                             (
                                 DiagnosticKind::ShapeCaseCollision(id, previous),
                                 Some(related),
                                 false,
                             )
-                        } else {
-                            let _ = entry.insert(declaration);
-                            continue;
                         }
                     }
-                    Entry::Occupied(entry) => {
-                        let first = entry.get();
-                        (
-                            DiagnosticKind::DuplicateShape(entry.key().clone()),
-                            Some(SourceRange::new(first.source, &first.shape.name.span)),
-                            true,
-                        )
-                    }
+                    Entry::Occupied(entry) => (
+                        DiagnosticKind::DuplicateShape(entry.key().clone()),
+                        Some(entry.get().name_range()),
+                        true,
+                    ),
                 };
                 emit(Diagnostic {
                     kind,
@@ -485,15 +496,15 @@ fn collect_applications<'d>(
     defaults: &mut defaults::Sources,
 ) -> traits::Applications {
     let mut effective = traits::Applications::default();
+    effective.seed_io_markers(declarations);
     let applications: Vec<_> = files
         .iter()
         .zip(&mut *file_state)
         .enumerate()
         .map(|(file_index, (&(source, document), state))| {
-            effective.collect(
+            traits::Applications::collect(
                 file_index,
-                source,
-                document,
+                (source, document),
                 Scope::File {
                     namespace: namespace(document),
                     imports: &state.imports,
@@ -525,7 +536,7 @@ fn collect_applications<'d>(
         // Resolve targets against effective root traits before merging member
         // annotations with independent applies. Diagnose misplaced markers now.
         let roots = applications.into_iter().filter_map(|application| {
-            if application.id != mixins::MIXIN && application.target.contains('$') {
+            if application.id != mixins::MIXIN && shape_id::is_member_id(&application.target) {
                 state.member_applications.push(application);
                 return None;
             }
@@ -544,24 +555,117 @@ fn collect_applications<'d>(
 }
 
 fn check_mixin_markers(
+    declarations: &Declarations<'_>,
     traits: &BTreeMap<String, Traits>,
     defaults: &defaults::Sources,
     mut locations: traits::MixinLocations,
     files: &mut [FileState<'_>],
 ) -> mixins::Exclusions {
-    let Ok(mut exclusions) = mixins::mixin_exclusions(traits, &defaults.unresolved, |id, kind| {
-        let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
-        files[file_index].diagnostics.push(Diagnostic {
-            kind,
-            primary,
-            related: None,
-        });
-        Ok::<_, Infallible>(())
-    });
+    let Ok(mut exclusions) = mixins::mixin_exclusions(
+        traits,
+        &defaults.unresolved,
+        |id| operation::is_operation(id, declarations),
+        |id, kind| {
+            let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
+            files[file_index].diagnostics.push(Diagnostic {
+                kind,
+                primary,
+                related: None,
+            });
+            Ok::<_, Infallible>(())
+        },
+    );
     for target in locations.into_keys() {
         let _ = exclusions.entry(target).or_insert(None);
     }
     exclusions
+}
+
+// Without inheritance, resolve each file against borrowed annotations. A strict
+// error can stop assembly before lowering values from unrelated later files.
+fn resolve_unmixed<'d, E>(
+    files: &[(&'d str, &'d Document)],
+    states: &mut [FileState<'d>],
+    declarations: &Declarations<'d>,
+    resolver: &mut target::Resolver<'d, '_>,
+    defaults: &mut defaults::Sources,
+    enum_values: &mut BTreeMap<String, SourceRange>,
+    emit: &mut Emit<'_, E>,
+) -> Result<BTreeMap<String, Traits>, E> {
+    let mut relationships = traits::Relationships::default();
+    for (index, (&file, state)) in files.iter().zip(&*states).enumerate() {
+        let scope = Scope::File {
+            namespace: namespace(file.1),
+            imports: &state.imports,
+        };
+        relationships.index(index, file, scope, declarations);
+    }
+    let mut effective = traits::Applications::default();
+    effective.seed_io_markers(declarations);
+    let mut io_uses = operation::IoUses::default();
+    let mut deferred = Vec::new();
+    for (file_index, (&(source, document), state)) in files.iter().zip(&*states).enumerate() {
+        if deferred.is_empty() {
+            for diagnostic in &state.diagnostics {
+                emit(diagnostic.clone())?;
+            }
+        }
+        let file = FileResolver {
+            file_index,
+            source,
+            namespace: namespace(document),
+            imports: &state.imports,
+            declarations,
+            relationship: &|id, key| relationships.value(id, key, declarations),
+        };
+        let mut syntax = Vec::new();
+        let applications = traits::Applications::collect(
+            file_index,
+            (source, document),
+            file.scope(),
+            declarations,
+            &mut syntax,
+        );
+        effective.merge(
+            file_index,
+            applications,
+            |id| file.has_trait(id, TRAIT_ID) && !file.has_trait(id, mixins::MIXIN),
+            declarations,
+            defaults,
+            &mut syntax,
+        );
+        file.resolve_shapes(document, resolver, &mut io_uses, &mut syntax);
+        file.check_trait_definitions(&mut syntax);
+        // localTraits can name an application in a later file.
+        if effective.has_mixin_markers() {
+            deferred.push(syntax);
+        } else {
+            emit_file_diagnostics(source, document, syntax, emit)?;
+        }
+    }
+    let (traits, locations) = effective.finish(defaults, enum_values);
+    if !deferred.is_empty() {
+        drop(check_mixin_markers(
+            declarations,
+            &traits,
+            defaults,
+            locations,
+            states,
+        ));
+        let first = files.len() - deferred.len();
+        for (index, mut syntax) in (first..).zip(deferred) {
+            let state = &mut states[index];
+            for diagnostic in state.diagnostics.drain(..state.import_count) {
+                if index != first {
+                    emit(diagnostic)?;
+                }
+            }
+            syntax.append(&mut state.diagnostics);
+            let (source, document) = files[index];
+            emit_file_diagnostics(source, document, syntax, emit)?;
+        }
+    }
+    Ok(traits)
 }
 
 fn assemble_model<'d, E>(
@@ -575,26 +679,63 @@ fn assemble_model<'d, E>(
     let parents = mixins::unique_parents(&raw_mixins);
     let order = mixins::index(&parents, &mut declarations, emit)?;
     let mut defaults = defaults::Sources::default();
+    let mut enum_values = BTreeMap::new();
+    let mut resolver = target::Resolver::new(&declarations, folded_ids);
+    let (mut model, ordered) = if parents.is_empty() {
+        let traits = resolve_unmixed(
+            files,
+            &mut file_state,
+            &declarations,
+            &mut resolver,
+            &mut defaults,
+            &mut enum_values,
+            emit,
+        )?;
+        let (mut model, ordered) = resolver.finish();
+        model.traits.extend(traits);
+        (model, ordered)
+    } else {
+        resolve_mixed(
+            files,
+            file_state,
+            &declarations,
+            resolver,
+            (&order, &parents),
+            (&mut defaults, &mut enum_values),
+            emit,
+        )?
+    };
+    model.infer_enum_values(&defaults.failed_enum_values, &defaults.incomplete_mixins);
+    let checked = model.check_enums(&ordered, &enum_values, &defaults, emit)?;
+    model.check_aggregates(&ordered, &defaults, emit)?;
+    model.check_defaults(&ordered, &defaults, &checked, emit)?;
+    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
+    Ok(model)
+}
+
+fn resolve_mixed<'d, E>(
+    files: &[(&'d str, &'d Document)],
+    mut file_state: Vec<FileState<'d>>,
+    declarations: &Declarations<'d>,
+    mut resolver: target::Resolver<'d, '_>,
+    (order, parents): (&[&str], &mixins::Parents<'_>),
+    (defaults, enum_values): (&mut defaults::Sources, &mut BTreeMap<String, SourceRange>),
+    emit: &mut Emit<'_, E>,
+) -> Result<target::Resolution<'d>, E> {
     let effective = collect_applications(
         files,
         &mut file_state,
-        &declarations,
-        &order,
-        &parents,
-        &mut defaults,
+        declarations,
+        order,
+        parents,
+        defaults,
     );
-    let mut enum_values = BTreeMap::new();
-    let (mut traits, locations) = effective.finish(&mut defaults, &mut enum_values);
-    let exclusions = check_mixin_markers(&traits, &defaults, locations, &mut file_state);
-    mixins::inherit_shape_traits(
-        &mut traits,
-        &order,
-        &parents,
-        &exclusions,
-        &mut defaults,
-        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
-    );
-    let mut resolver = target::Resolver::new(&declarations, folded_ids);
+    let (mut traits, locations) = effective.finish(defaults, enum_values);
+    let exclusions =
+        check_mixin_markers(declarations, &traits, defaults, locations, &mut file_state);
+    mixins::inherit_shape_traits(&mut traits, order, parents, &exclusions, defaults, |id| {
+        declarations.get(id).map(|d| d.shape.kind.keyword())
+    });
     let mut io_uses = operation::IoUses::default();
     for (file_index, (&(source, document), state)) in files.iter().zip(&mut file_state).enumerate()
     {
@@ -603,8 +744,13 @@ fn assemble_model<'d, E>(
             source,
             namespace: namespace(document),
             imports: &state.imports,
-            declarations: &declarations,
-            traits: &traits,
+            declarations,
+            relationship: &|id, key| {
+                traits
+                    .get(id)?
+                    .get(key)
+                    .map(operation::TraitValue::of_value)
+            },
         };
         file.resolve_shapes(
             document,
@@ -621,10 +767,10 @@ fn assemble_model<'d, E>(
     model.traits.extend(traits);
     let expansion = mixins::expand(
         &mut model,
-        &order,
-        &parents,
+        order,
+        parents,
         &exclusions,
-        &declarations,
+        declarations,
         &mut rejected,
     );
     let mut members = traits::Applications::default();
@@ -640,34 +786,23 @@ fn assemble_model<'d, E>(
                 .into_iter()
                 .filter(|app| app.is_apply || !rejected.contains(&app.target)),
             |id| has_trait_definition(&model.traits, id) && !model.is_mixin(id),
-            &declarations,
-            &mut defaults,
+            declarations,
+            defaults,
             &mut syntax,
         );
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
     expansion.diagnostics.into_iter().try_for_each(&mut *emit)?;
-    let (member_traits, _) = members.finish(&mut defaults, &mut enum_values);
+    let (member_traits, _) = members.finish(defaults, enum_values);
     model.traits.extend(member_traits);
     defaults.incomplete_mixins = expansion.incomplete;
     for (id, inheritance) in expansion.members {
-        model.inherit_member_traits(id, &inheritance, &mut defaults);
+        model.inherit_member_traits(id, &inheritance, defaults);
     }
     for (_, aggregate) in &mut ordered {
         aggregate.align_members(&model.shapes);
     }
-    model.infer_enum_values(&defaults.failed_enum_values, &defaults.incomplete_mixins);
-    defaults.incomplete_enums = model.check_enums(
-        &ordered,
-        &enum_values,
-        &defaults.failed_enum_values,
-        &defaults.incomplete_mixins,
-        emit,
-    )?;
-    model.check_aggregates(&ordered, &defaults.incomplete_mixins, emit)?;
-    model.check_defaults(&ordered, &defaults, emit)?;
-    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
-    Ok(model)
+    Ok((model, ordered))
 }
 
 fn emit_file_diagnostics<E>(
@@ -705,7 +840,7 @@ struct FileResolver<'a, 'd> {
     namespace: &'a str,
     imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
     declarations: &'a Declarations<'d>,
-    traits: &'a BTreeMap<String, Traits>,
+    relationship: &'a dyn Fn(&str, &str) -> Option<operation::TraitValue>,
 }
 
 impl<'d> FileResolver<'_, 'd> {
@@ -729,7 +864,7 @@ impl<'d> FileResolver<'_, 'd> {
     }
 
     fn has_trait(&self, target: &str, trait_id: &str) -> bool {
-        has_trait(self.traits, target, trait_id)
+        (self.relationship)(target, trait_id).is_some()
     }
 
     fn check_trait_definitions(&self, syntax: &mut Vec<Diagnostic>) {
@@ -791,9 +926,13 @@ impl<'d> FileResolver<'_, 'd> {
         } else {
             resolve_relative_root(&text.value, self.namespace, self.imports, self.declarations)
         };
-        let kind = match root.filter(|_| !target.contains('$')) {
+        let kind = match root.filter(|_| !shape_id::is_member_id(&target)) {
             Some(_)
-                if mixins::is_private_from(self.traits.get(&target), &target, self.namespace) =>
+                if mixins::is_private_from(
+                    self.has_trait(&target, mixins::PRIVATE),
+                    &target,
+                    self.namespace,
+                ) =>
             {
                 DiagnosticKind::UnknownTarget(target)
             }
@@ -855,6 +994,14 @@ fn resolve_imports<'a>(
             continue;
         };
         let id = import.value.as_str();
+        if shape_id::is_member_id(id) {
+            diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::MemberImport(id.to_owned()),
+                primary: SourceRange::new(source, &import.span),
+                related: None,
+            });
+            continue;
+        }
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         match imports.entry(name) {
             Entry::Occupied(entry) => {
