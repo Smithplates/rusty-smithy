@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import or metadata value when applicable.
+    /// Earlier declaration, import, trait application or metadata value when applicable.
     pub related: Option<SourceRange>,
 }
 
@@ -76,6 +76,8 @@ pub enum DiagnosticKind {
     ConflictingImports(String, String),
     /// Declaration and import with the same local name.
     ImportCollision(String, String),
+    /// Import naming a member instead of a root shape.
+    MemberImport(String),
     /// Import naming an undefined shape.
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
@@ -184,8 +186,6 @@ pub enum DiagnosticKind {
     MixinTarget(String),
     /// Resource mixins may only contribute traits.
     MixinResource(String),
-    /// Operation mixins can contribute errors, but not input or output.
-    MixinIo(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
@@ -198,6 +198,8 @@ pub enum DiagnosticKind {
     MixinTrait(String),
     /// An operation marked as a trait definition.
     InvalidOperationTraitDefinition(String),
+    /// An operation's effective mixin trait is not an object.
+    InvalidOperationMixin(String),
     /// Missing shape or member in an apply statement.
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
@@ -255,9 +257,9 @@ impl Diagnostic {
 }
 
 impl fmt::Display for DiagnosticKind {
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
-        reason = "keep the exhaustive diagnostic messages together"
+        reason = "Each diagnostic has one display arm."
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -272,6 +274,7 @@ impl fmt::Display for DiagnosticKind {
             Self::ImportCollision(id, import) => {
                 write!(f, "declaration {id} conflicts with import {import}")
             }
+            Self::MemberImport(id) => write!(f, "cannot import member {id}"),
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
             Self::InvalidRelationship { property, target } => write!(f, "invalid {property} target {target}"),
@@ -332,7 +335,6 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a relationship target"),
             Self::MixinResource(id) => write!(f, "resource mixin {id} cannot define properties"),
-            Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
@@ -340,6 +342,9 @@ impl fmt::Display for DiagnosticKind {
             Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::InvalidOperationTraitDefinition(id) => {
                 write!(f, "{} cannot apply to operation {id}", crate::TRAIT_ID)
+            }
+            Self::InvalidOperationMixin(id) => {
+                write!(f, "expected object for {} on operation {id}", crate::mixins::MIXIN)
             }
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
@@ -377,7 +382,10 @@ impl fmt::Display for DiagnosticKind {
 impl From<Diagnostic> for AssemblyError {
     fn from(diagnostic: Diagnostic) -> Self {
         let message = match (&diagnostic.kind, diagnostic.related) {
-            (DiagnosticKind::MetadataConflict(_), Some(first)) => format!(
+            (
+                DiagnosticKind::MetadataConflict(_) | DiagnosticKind::TraitConflict { .. },
+                Some(first),
+            ) => format!(
                 "{}; first defined in {} at bytes {}..{}",
                 diagnostic.kind, first.source, first.span.start, first.span.end
             ),

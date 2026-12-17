@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 
-use rusty_smithy_ast::{EnumKind, timestamp};
+use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
-    Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedShape, SourceRange,
+    CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
+    MetadataValue as Value, Model, ResolvedShape, SourceRange,
     aggregate::{Aggregate, Origin},
-    enums, member_traits, metadata, prelude,
+    metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -17,7 +17,6 @@ pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
     pub(super) failed_enum_values: HashSet<String>,
-    pub(super) incomplete_enums: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
 }
 
@@ -42,32 +41,26 @@ pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
 }
 
 impl Model {
-    /// Check default values and inheritance after [`Self::validate_aggregates`].
+    /// Check enum wire values, defaults and inheritance after [`Self::validate_aggregates`].
     ///
     /// # Errors
-    /// Returns the first forbidden, incompatible or missing default.
+    /// Returns the first enum wire value error, or the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
-        let sources = Sources::default();
-        for root in self.shapes.keys() {
-            self.visit_defaults(root, &sources, |_, _, kind| match kind {
-                Kind::InvalidBlobEncoding(_) => Ok(()),
-                _ => Err(kind),
-            })?;
-        }
-        Ok(())
+        self.validate_enum_values()?.validate_defaults()
     }
 
     pub(super) fn check_defaults<E>(
         &self,
         ordered: &[(&str, Aggregate<'_>)],
         defaults: &Sources,
+        enum_values: &BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
-            self.visit_defaults(root, defaults, |index, id, kind| {
+            self.visit_defaults(root, defaults, enum_values, |index, id, kind| {
                 let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                     let span = origin.member_name_span(&self.shapes[root], index);
                     SourceRange::new(source, span)
@@ -92,10 +85,11 @@ impl Model {
         Ok(())
     }
 
-    fn visit_defaults<E>(
+    fn visit_defaults<E, T>(
         &self,
         root: &str,
         sources: &Sources,
+        enum_values: &BTreeMap<&str, EnumValues<T>>,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
@@ -106,7 +100,7 @@ impl Model {
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
             && is_known(root)
-            && let Some(kind) = self.default_finding(root, root, value, sources)
+            && let Some(kind) = self.default_finding(root, root, value, enum_values)
         {
             report(None, root, kind)?;
         }
@@ -127,7 +121,7 @@ impl Model {
             }
             if is_known(&id)
                 && let Some(kind) = value
-                    .and_then(|value| self.default_finding(&id, &member.target, value, sources))
+                    .and_then(|value| self.default_finding(&id, &member.target, value, enum_values))
             {
                 let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
                 report(Some(i), &id, kind)?;
@@ -167,12 +161,12 @@ impl Model {
         None
     }
 
-    fn default_finding(
+    fn default_finding<T>(
         &self,
         id: &str,
         target: &str,
         value: &Value,
-        sources: &Sources,
+        enum_values: &BTreeMap<&str, EnumValues<T>>,
     ) -> Option<Kind> {
         let shape = self.shapes.get(target);
         let catalog = prelude::lookup(target);
@@ -187,20 +181,9 @@ impl Model {
         }
         let valid = match (value, shape) {
             (Value::Null, _) => id != target,
-            (_, Some(ResolvedShape::Enum(kind, members))) => {
-                let fits_type = match kind {
-                    EnumKind::String => matches!(value, Value::String(text) if !text.is_empty()),
-                    EnumKind::Integer => enums::integer_value(id, Some(value)).is_ok(),
-                };
-                fits_type
-                    && (sources.incomplete_enums.contains(target)
-                        || sources.incomplete_mixins.contains(target)
-                        || members.iter().any(|member| {
-                            member_traits(&self.traits, target, &member.name)
-                                .and_then(|traits| traits.get(ENUM_VALUE))
-                                .is_some_and(|variant| metadata::are_equal(variant, value))
-                        }))
-            }
+            (_, Some(ResolvedShape::Enum(..))) => enum_values
+                .get(target)
+                .is_some_and(|values| values.allows_default(id, value)),
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
             (Value::Boolean(_), _) => matches!(keyword, "boolean" | "document"),
@@ -237,6 +220,24 @@ impl Model {
             },
         };
         (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
+    }
+}
+
+impl CheckedEnums<'_> {
+    /// Check defaults and inheritance using the collected enum wire values.
+    ///
+    /// # Errors
+    /// Returns the first forbidden, incompatible or missing default.
+    pub fn validate_defaults(&self) -> Result<(), Kind> {
+        let sources = Sources::default();
+        for root in self.model.shapes.keys() {
+            self.model
+                .visit_defaults(root, &sources, &self.values, |_, _, kind| match kind {
+                    Kind::InvalidBlobEncoding(_) => Ok(()),
+                    _ => Err(kind),
+                })?;
+        }
+        Ok(())
     }
 }
 

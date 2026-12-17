@@ -4,7 +4,11 @@ use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use rusty_smithy_ast::SpannedText;
 
-use crate::{Declarations, ImportBinding, RootKind, prelude};
+use crate::{Declarations, ImportBinding, RootKind, SourceRange, prelude};
+
+pub(super) fn is_member_id(id: &str) -> bool {
+    id.contains('$')
+}
 
 // Keep this index separate from exact resolution. Callers check exact duplicates.
 pub(super) fn root_case_collision(id: &str, ids: &mut HashMap<String, String>) -> Option<String> {
@@ -40,23 +44,28 @@ impl<'a> ShapeId<'a> {
     }
 
     fn exists(&self, declarations: &Declarations<'_>, scope: Scope<'_>) -> bool {
-        if let Some(declaration) = declarations.get(self.root) {
-            return self.member.is_none_or(|name| {
-                declaration.member_locations.contains_key(name)
-                    || declaration.inherited.contains_key(name)
-            });
-        }
-        prelude::lookup(self.root).is_some_and(|shape| {
+        if let Some(shape) = prelude::lookup(self.root) {
             let is_visible = match scope {
                 Scope::Metadata => shape.is_public,
                 Scope::File { namespace, .. } => shape.root_kind_from(namespace).is_some(),
             };
-            is_visible
+            return is_visible
                 && self
                     .member
-                    .is_none_or(|name| shape.members.iter().any(|member| member.name == name))
+                    .is_none_or(|name| shape.members.iter().any(|member| member.name == name));
+        }
+        declarations.get(self.root).is_some_and(|declaration| {
+            self.member.is_none_or(|name| {
+                declaration.member_locations.contains_key(name)
+                    || declaration.inherited.contains_key(name)
+            })
         })
     }
+}
+
+pub(super) fn member_range(id: &str, declarations: &Declarations<'_>) -> Option<SourceRange> {
+    let id = ShapeId::split(id);
+    declarations.get(id.root)?.member_range(id.member?)
 }
 
 pub(super) fn resolve_relative_root<'a>(

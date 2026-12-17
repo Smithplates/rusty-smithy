@@ -32,8 +32,10 @@ separate lines, then the indicated body:
 | Named input with `@input("oops")` or named output with `@output("oops")` | Annotation must be an object | Invalid operation target at the reference |
 | Input, output, or error targeting a structure marked `@private("bad")` | Annotation must be an object in IDL and JSON | Invalid operation target at the reference |
 | `@trait operation O {}` or `apply O @trait` | `TraitTarget`; using `@O` also reports `TraitValue` | Invalid trait definition at `@trait`; `@O` reports that `O` is not a trait definition |
+| `@mixin operation O { input := {} }` or named output with `apply O @mixin` | `Model` error at the operation in IDL and JSON | Invalid operation target at the I/O reference; omitted or explicit `smithy.api#Unit` and valid errors remain accepted |
+| `@mixin("bad") operation O {}` or `apply O @mixin("bad")` | Expected object in IDL and JSON | Same rejection, at the explicit annotation in IDL |
 | `operation O { output := {} }` then `string OOutput` | Conflicting definitions | Duplicate ID with both locations |
-| `operation Read { input := {} }` and `structure READINPUT {}` in either order | `ShapeIdConflict` | Duplicate ID at the second declaration, related to the first |
+| `operation Read { input := {} }` and `structure READINPUT {}` in either order | `ShapeIdConflict` on both declarations | `ShapeCaseCollision` at the second declaration, related to the first |
 | `operation O {input := {} }` then `structure OInput {}` | Equivalent duplicate accepted | Strict duplicate policy until model reconciliation |
 | `operation O {input: String}` | Expected whitespace before `}` | [OperationBody](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-OperationBody) permits optional whitespace; assembly rejects the scalar |
 | `operation Read { input: smithy.api#TraitDiffRule }` | `PrivateAccess` outside `smithy.api`; valid in `smithy.api` | Unknown target outside `smithy.api`; valid in `smithy.api` |
@@ -41,6 +43,8 @@ separate lines, then the indicated body:
 | `operation Read { input := { bad: MissingMember } output: MissingOutput }` | Both targets unresolved | Both unresolved in source order; strict assembly returns `MissingMember` |
 | `operation O { input := @Missing @input("bad") {} }` | Unresolved trait, invalid annotation value, and conflict at the synthetic marker's unknown location | Unresolved trait first; conflict at the explicit annotation, related to `input` |
 | `operation O { input := {} }` and `apply OInput @input("bad")` in separate files | Conflict at the explicit `apply` annotation in both file orders | Same primary location, with the generated `input` keyword as the related span; likewise for `output` |
+| `operation O { input := { @required back: A } }` then `structure A { @required field: OInput }` | `OperationInputOutputMisuse` and two `ShapeRecursion` errors | `InvalidMemberTarget` at `OInput`; rejected member edges do not contribute to recursion |
+| `operation O { input := {} }` then `map M { key: OInput, value: String }` | `Target`: map key must target a string | `InvalidMemberTarget` at `OInput`; aggregate validation skips the rejected target |
 
 Rust checks dedicated I/O reuse and direction, but does not emit Java's
 advisory operation naming warnings.

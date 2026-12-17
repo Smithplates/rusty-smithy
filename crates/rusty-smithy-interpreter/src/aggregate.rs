@@ -203,17 +203,17 @@ impl Model {
     pub(super) fn check_aggregates<'a, E>(
         &self,
         aggregates: &'a [(&str, Aggregate<'_>)],
-        incomplete_mixins: &HashSet<String>,
+        defaults: &crate::defaults::Sources,
         emit: &mut Emit<'_, E>,
     ) -> Result<MemberCaseConflicts<'a>, E> {
-        let recursive = self.invalid_recursions(incomplete_mixins);
+        let recursive = self.invalid_recursions(&defaults.incomplete_mixins);
         let mut case_conflicts = MemberCaseConflicts::new();
         for (source, aggregate) in aggregates {
             self.check_aggregate(
                 source,
                 aggregate,
                 &recursive,
-                incomplete_mixins,
+                defaults,
                 &mut case_conflicts,
                 emit,
             )?;
@@ -226,7 +226,7 @@ impl Model {
         source: &str,
         aggregate: &'a Aggregate<'_>,
         recursive: &BTreeSet<&str>,
-        incomplete_mixins: &HashSet<String>,
+        defaults: &crate::defaults::Sources,
         case_conflicts: &mut MemberCaseConflicts<'a>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
@@ -237,8 +237,12 @@ impl Model {
                 Origin::Named(..) => None,
             };
             let shape = rejected.unwrap_or_else(|| &self.shapes[id]);
-            let mut errors =
-                self.aggregate_errors(id, shape, Some(origin), !incomplete_mixins.contains(id));
+            let mut errors = self.aggregate_errors(
+                id,
+                shape,
+                Some(origin),
+                !defaults.incomplete_mixins.contains(id),
+            );
             if rejected.is_none() && recursive.contains(id.as_str()) {
                 errors.push((Position::End, DiagnosticKind::InvalidRecursion(id.clone())));
             }
@@ -247,14 +251,7 @@ impl Model {
                 while let Some((_, child)) =
                     inline.next_if(|(member, _)| Position::Member(*member) < position)
                 {
-                    self.check_aggregate(
-                        source,
-                        child,
-                        recursive,
-                        incomplete_mixins,
-                        case_conflicts,
-                        emit,
-                    )?;
+                    self.check_aggregate(source, child, recursive, defaults, case_conflicts, emit)?;
                 }
                 if rejected.is_none()
                     && let (Position::Member(index), DiagnosticKind::MemberCaseConflict(..)) =
@@ -264,20 +261,18 @@ impl Model {
                 }
                 emit(Diagnostic {
                     primary: SourceRange::new(source, origin.span(shape, position, &kind)),
+                    related: match &kind {
+                        DiagnosticKind::InvalidDefaultTarget(target) => {
+                            defaults.locations.get(target).cloned()
+                        }
+                        _ => None,
+                    },
                     kind,
-                    related: None,
                 })?;
             }
         }
         for (_, child) in inline {
-            self.check_aggregate(
-                source,
-                child,
-                recursive,
-                incomplete_mixins,
-                case_conflicts,
-                emit,
-            )?;
+            self.check_aggregate(source, child, recursive, defaults, case_conflicts, emit)?;
         }
         Ok(())
     }
@@ -382,9 +377,9 @@ impl Model {
     }
 
     fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
-        self.shapes
-            .get(target)
-            .filter(|_| !self.is_trait(target) && !self.is_mixin(target))
+        self.shapes.get(target).filter(|_| {
+            !self.is_trait(target) && !self.is_mixin(target) && !self.is_operation_or_io(target)
+        })
     }
 
     // Leave unresolved and forbidden targets to the resolution diagnostic.
@@ -407,7 +402,6 @@ impl Model {
         if shape.is_unexpected_collection_member(name)
             || shape.is_invalid_unit_target(target)
             || self.is_target_private_from(target, namespace)
-            || self.is_operation_or_io(target)
         {
             return None;
         }

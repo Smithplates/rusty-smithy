@@ -97,13 +97,9 @@ impl Model {
                 .unwrap_or_else(|| {
                     let (root, name) = id.split_once('$').unwrap_or((id, ""));
                     let declaration = &declarations[root];
-                    let (source, text) = declaration
-                        .member_locations
-                        .get(name)
-                        .or_else(|| declaration.inherited.get(name))
-                        .copied()
-                        .unwrap_or((declaration.source, &declaration.shape.name));
-                    SourceRange::new(source, &text.span)
+                    declaration
+                        .member_range(name)
+                        .unwrap_or_else(|| declaration.name_range())
                 });
             emit(Diagnostic {
                 kind,

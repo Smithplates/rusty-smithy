@@ -107,11 +107,17 @@ impl Model {
                         }),
                 );
             } else if let ResolvedShape::Operation(op) = shape {
+                let is_mixin = check_targets && self.is_mixin(id);
                 pending.extend(op.relationships().filter_map(|(role, target)| {
                     ((target != UNIT || role == "errors")
                         && (!check_targets
                             || self
-                                .check_operation_target(crate::mixins::namespace(id), role, target)
+                                .check_operation_target(
+                                    crate::mixins::namespace(id),
+                                    role,
+                                    target,
+                                    is_mixin,
+                                )
                                 .is_ok()))
                     .then_some(target)
                 }));
