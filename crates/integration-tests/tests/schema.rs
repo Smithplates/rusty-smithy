@@ -889,6 +889,38 @@ fn locates_constructed_open_node_in_merged_application(schema: &str, path: &str)
     assert!(report.model.is_none());
 }
 
+#[test_case(false; "duplicate input key")]
+#[test_case(true; "over depth input value")]
+fn rejected_input_does_not_invalidate_operation_output(over_depth: bool) {
+    let source = format!(
+        "{HEADER}operation Get {{ output: Result }}\n@input(foo: 1, bar: 2) structure Result {{}}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected output structure");
+    };
+    let NodeKind::Object(fields) = &mut shape.annotations.traits[0].value.as_mut().unwrap().kind
+    else {
+        panic!("expected input object");
+    };
+    let expected = if over_depth {
+        let value = &mut fields[0].1;
+        *value = (0..MAX_NODE_DEPTH).fold(value.clone(), |child, _| Node {
+            span: child.span.clone(),
+            kind: NodeKind::Array(vec![child]),
+        });
+        DiagnosticKind::NodeDepthExceeded
+    } else {
+        fields[1].0.value = "foo".into();
+        DiagnosticKind::DuplicateTraitObjectKey("foo".into())
+    };
+    let report = assemble_with_diagnostics(&[("constructed", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(finding.kind, expected);
+}
+
 #[test_case(false; "direct shorthand trait with equal values")]
 #[test_case(true; "nested apply trait with a malformed first value")]
 fn rejects_duplicate_keys_in_constructed_trait_nodes(nested: bool) {
