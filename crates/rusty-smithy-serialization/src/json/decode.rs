@@ -19,6 +19,8 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
     }
 
     let mut model = Model {
+        mixins: BTreeMap::new(),
+        inherited: BTreeMap::new(),
         shapes: BTreeMap::new(),
         metadata: root.read_nodes("metadata")?,
         traits: BTreeMap::new(),

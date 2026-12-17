@@ -107,6 +107,11 @@ impl<'a> Graph<'a> {
             }
         }
         for (id, shape) in &model.shapes {
+            if let Some(parents) = model.mixins.get(id) {
+                for parent in parents {
+                    let _ = graph.edge(graph.ids[id], "mixin", parent);
+                }
+            }
             graph.connect(id, shape);
         }
         for index in 0..graph.nodes.len() {

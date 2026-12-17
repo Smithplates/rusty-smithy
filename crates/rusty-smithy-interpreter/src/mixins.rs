@@ -14,6 +14,20 @@ use crate::{
 
 const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents = BTreeMap<String, Vec<String>>;
+
+// Keep every source position until diagnostics have been emitted.
+pub(super) fn direct_parents(parents: &Parents) -> Parents {
+    parents
+        .iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(id, ids)| {
+            (
+                id.clone(),
+                reconcile::unique_parents(ids).cloned().collect(),
+            )
+        })
+        .collect()
+}
 pub(super) type MemberOrigins<'a> = BTreeMap<&'a str, (&'a str, &'a Member)>;
 
 #[derive(Default)]
@@ -330,22 +344,50 @@ pub(super) fn expand<'a, 'd, E>(
     Ok(expansion)
 }
 
-fn inherit_traits(into: &mut Traits, from: &Traits) {
+fn shared_traits(from: &Traits) -> impl Iterator<Item = (&String, &Value)> {
     let local = match from.get(MIXIN) {
         Some(Value::Object(config)) => config.get("localTraits"),
         _ => None,
     };
-    for (id, value) in from {
-        if id == MIXIN
-            || matches!(local, Some(Value::Array(ids)) if ids.iter().any(|v| matches!(v, Value::String(name) if name == id)))
-        {
-            continue;
-        }
-        drop(into.insert(id.clone(), value.clone()));
-    }
+    from.iter().filter(move |&(id, _)| {
+        id != MIXIN
+            && !matches!(local, Some(Value::Array(ids)) if ids.iter().any(|v| matches!(v, Value::String(name) if name == id)))
+    })
 }
 
 impl Model {
+    /// Whether a direct mixin supplies this effective member.
+    #[must_use]
+    pub fn is_inherited_member(&self, id: &str, name: &str) -> bool {
+        self.mixins.contains_key(id) && self.inherited.contains_key(&format!("{id}${name}"))
+    }
+
+    /// Applications introduced by a declaration or `apply`, including explicit overrides.
+    pub fn introduced_traits<'a>(
+        &'a self,
+        target: &str,
+    ) -> impl Iterator<Item = (&'a String, &'a Value)> + use<'a> {
+        let inherited = self.inherited.get(target);
+        self.traits
+            .get(target)
+            .into_iter()
+            .flatten()
+            .filter(move |(id, _)| !inherited.is_some_and(|names| names.contains(*id)))
+    }
+
+    fn add_inherited(&mut self, target: String, inherited: Traits) {
+        let names = self.inherited.entry(target.clone()).or_default();
+        if !inherited.is_empty() {
+            let local = self.traits.entry(target).or_default();
+            for (name, value) in inherited {
+                if let std::collections::btree_map::Entry::Vacant(slot) = local.entry(name) {
+                    let _ = names.insert(slot.key().clone());
+                    let _ = slot.insert(value);
+                }
+            }
+        }
+    }
+
     /// Whether the definition is restricted to use as a mixin.
     #[must_use]
     pub fn is_mixin(&self, id: &str) -> bool {
@@ -358,21 +400,80 @@ impl Model {
     pub(super) fn inherit_shape_traits(&mut self, ordered: &[&str], parents: &Parents) {
         for &id in ordered {
             let mut inherited = Traits::new();
-            let mut seen = BTreeSet::new();
-            for parent in &parents[id] {
-                if seen.insert(parent)
-                    && let Some(values) = self.traits.get(parent).filter(|t| t.contains_key(MIXIN))
-                {
-                    inherit_traits(&mut inherited, values);
+            for parent in reconcile::unique_parents(&parents[id]) {
+                if let Some(values) = self.traits.get(parent).filter(|t| t.contains_key(MIXIN)) {
+                    inherited.extend(
+                        shared_traits(values).map(|(id, value)| (id.clone(), value.clone())),
+                    );
                 }
             }
             if !inherited.is_empty() {
-                let local = self.traits.entry(id.into()).or_default();
-                for (name, value) in inherited {
-                    let _ = local.entry(name).or_insert(value);
+                self.add_inherited(id.into(), inherited);
+            }
+        }
+    }
+
+    /// Check retained relationships before writing a transformed effective model.
+    ///
+    /// # Errors
+    /// Returns an error if expansion would change a member, binding or application.
+    pub fn validate_mixins(&self) -> Result<(), Kind> {
+        let parents = &self.mixins;
+        let ordered = order(parents, |cycle| Err(Kind::MixinCycle(cycle.target.into())))?;
+        let mut inherited = BTreeMap::<String, BTreeMap<&String, &Value>>::new();
+        for id in ordered {
+            let targets = &parents[id];
+            if targets.is_empty() || reconcile::unique_parents(targets).count() != targets.len() {
+                return Err(Kind::MixinConflict(id.into()));
+            }
+            let shape = self
+                .shapes
+                .get(id)
+                .ok_or_else(|| Kind::UnknownTarget(id.into()))?;
+            let mut effective = shape.clone();
+            self.compose(&mut effective, targets, None, |parent, _, member| {
+                let values = inherited
+                    .entry(format!("{id}${}", member.name))
+                    .or_default();
+                if let Some(traits) = self.traits.get(&format!("{parent}${}", member.name)) {
+                    values.extend(traits);
+                }
+            })
+            .map_err(|(index, cause)| cause.diagnostic_kind(id, &targets[index]))?;
+            if effective != *shape {
+                return Err(Kind::MixinConflict(id.into()));
+            }
+            for parent in targets {
+                for (key, value) in shared_traits(&self.traits[parent]) {
+                    let _ = inherited.entry(id.into()).or_default().insert(key, value);
                 }
             }
         }
+        for (target, names) in &self.inherited {
+            let Some(values) = inherited.get(target) else {
+                return Err(Kind::MixinConflict(target.clone()));
+            };
+            if names.iter().any(|name| {
+                values.get(name).is_none_or(|&value| {
+                    self.traits.get(target).and_then(|traits| traits.get(name)) != Some(value)
+                })
+            }) {
+                return Err(Kind::MixinConflict(target.clone()));
+            }
+        }
+        for (target, values) in inherited {
+            if !self.inherited.contains_key(&target)
+                || values.keys().any(|key| {
+                    !self
+                        .traits
+                        .get(&target)
+                        .is_some_and(|traits| traits.contains_key(*key))
+                })
+            {
+                return Err(Kind::MixinConflict(target));
+            }
+        }
+        Ok(())
     }
 
     /// Expand the ordered mixin relationships of a decoded JSON AST.
@@ -390,6 +491,7 @@ impl Model {
                 })?;
         }
         self.infer_enum_values();
+        self.mixins = direct_parents(parents);
         Ok(())
     }
 
@@ -406,29 +508,23 @@ impl Model {
         let mut inherited = BTreeMap::<String, Traits>::new();
         let composed = self.compose(&mut local, parents, shape, |parent, base, field| {
             let values = self.traits.get(&format!("{parent}${}", field.name));
+            let member = inherited.entry(format!("{id}${}", field.name)).or_default();
             // A later implicit string value supersedes an earlier explicit value.
             if matches!(
                 base,
                 ResolvedShape::Enum(rusty_smithy_ast::EnumKind::String, _)
             ) && !values.is_some_and(|traits| traits.contains_key(crate::ENUM_VALUE))
-                && let Some(previous) = inherited.get_mut(&format!("{id}${}", field.name))
             {
-                drop(previous.remove(crate::ENUM_VALUE));
+                drop(member.remove(crate::ENUM_VALUE));
             }
             if let Some(values) = values {
-                inherited
-                    .entry(format!("{id}${}", field.name))
-                    .or_default()
-                    .extend(values.clone());
+                member.extend(values.clone());
             }
         });
         drop(self.shapes.insert(key, local));
         composed?;
         for (target, inherited) in inherited {
-            let values = self.traits.entry(target).or_default();
-            for (name, value) in inherited {
-                let _ = values.entry(name).or_insert(value);
-            }
+            self.add_inherited(target, inherited);
         }
         Ok(())
     }

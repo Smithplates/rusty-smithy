@@ -47,6 +47,10 @@ pub struct Model {
     pub metadata: BTreeMap<String, MetadataValue>,
     /// Nonempty trait sets keyed by absolute shape or member ID.
     pub traits: BTreeMap<String, Traits>,
+    /// Direct mixin IDs per consumer, in first occurrence order.
+    pub mixins: BTreeMap<String, Vec<String>>,
+    /// Inherited trait IDs by target. Inherited members have an entry even without traits.
+    pub inherited: BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 /// A fallible transformation over resolved definitions, without copying the model.
@@ -325,6 +329,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             shapes: resources,
             metadata: BTreeMap::new(),
             traits: applications.take_values(&mut origins),
+            mixins: BTreeMap::new(),
+            inherited: BTreeMap::new(),
         },
         ordered: Vec::new(),
         missing_members: BTreeMap::new(),
@@ -357,6 +363,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         &mut declarations,
         emit,
     )?;
+    model.mixins = mixins::direct_parents(&mixins);
     model.check_enums(&ordered, &origins, emit)?;
     let mut rejected = selector::Rejected::default();
     let mut record = |diagnostic: Diagnostic| {

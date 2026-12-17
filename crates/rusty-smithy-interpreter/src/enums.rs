@@ -17,12 +17,18 @@ impl Model {
         for (root, shape) in &self.shapes {
             if let ResolvedShape::Enum(EnumKind::String, members) = shape {
                 for member in members {
+                    let target = format!("{root}${}", member.name);
                     let _ = self
                         .traits
-                        .entry(format!("{root}${}", member.name))
+                        .entry(target.clone())
                         .or_default()
                         .entry(ENUM_VALUE.into())
-                        .or_insert_with(|| MetadataValue::String(member.name.clone()));
+                        .or_insert_with(|| {
+                            if let Some(names) = self.inherited.get_mut(&target) {
+                                let _ = names.insert(ENUM_VALUE.into());
+                            }
+                            MetadataValue::String(member.name.clone())
+                        });
                 }
             }
         }

@@ -700,6 +700,8 @@ mod tests {
     #[test]
     fn generated_prelude_selectors_parse_and_evaluate() {
         let model = Model {
+            mixins: BTreeMap::new(),
+            inherited: BTreeMap::new(),
             shapes: BTreeMap::new(),
             traits: BTreeMap::new(),
             metadata: BTreeMap::new(),

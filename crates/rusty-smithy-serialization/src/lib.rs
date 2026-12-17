@@ -125,6 +125,7 @@ fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
 fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_shape_identities()
+        .and_then(|()| model.validate_mixins())
         .and_then(|()| model.validate_operation_targets())
         .and_then(|()| model.validate_entities())
         .map_err(|error| error.to_string())?;

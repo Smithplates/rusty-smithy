@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use rusty_smithy_ast::SimpleType;
 use rusty_smithy_interpreter::{
     EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation, Traits,
@@ -16,9 +14,12 @@ pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
         smithy: VERSION,
         metadata: Object(Vec::new()),
         shapes: Object(Vec::new()),
-        traits: &model.traits,
+        model,
     };
     model.visit(&mut output)?;
+    if !model.mixins.is_empty() {
+        output.add_member_applies();
+    }
     sort_metadata_keys(&mut output.metadata.0);
     Ok(output)
 }
@@ -30,7 +31,65 @@ struct JsonModel<'a> {
     metadata: Object<&'a str, JsonNode<'a, true>>,
     shapes: Object<&'a str, JsonShape<'a>>,
     #[serde(skip)]
-    traits: &'a BTreeMap<String, Traits>,
+    model: &'a Model,
+}
+
+impl<'a> JsonModel<'a> {
+    fn add_shape(
+        &mut self,
+        id: &'a str,
+        kind: &'static str,
+        members: Option<MemberIter<'a>>,
+        mut fields: Fields<'a>,
+    ) {
+        let parents = self.model.mixins.get(id);
+        if let Some(parents) = parents {
+            fields.insert(
+                0,
+                (
+                    "mixins",
+                    Field::Targets(parents.iter().map(String::as_str).collect()),
+                ),
+            );
+        }
+        self.shapes.0.push((
+            id,
+            JsonShape {
+                kind,
+                members: members.map(|iter| Members {
+                    iter,
+                    consumer: parents.map(|_| (self.model, id)),
+                }),
+                fields,
+                traits: JsonTraits::introduced(self.model, id),
+            },
+        ));
+    }
+
+    fn add_member_applies(&mut self) {
+        let roots = self.shapes.0.len();
+        for target in self.model.traits.keys() {
+            let Some((id, name)) = target.split_once('$') else {
+                continue;
+            };
+            if self.model.is_inherited_member(id, name)
+                && let Some(traits) = JsonTraits::introduced(self.model, target)
+            {
+                self.shapes.0.push((
+                    target,
+                    JsonShape {
+                        kind: "apply",
+                        members: None,
+                        fields: Vec::new(),
+                        traits: Some(traits),
+                    },
+                ));
+            }
+        }
+        if self.shapes.0.len() != roots {
+            self.shapes.0.sort_unstable_by_key(|(id, _)| *id);
+        }
+    }
 }
 
 fn is_empty<K, V>(object: &Object<K, V>) -> bool {
@@ -83,30 +142,52 @@ impl Serialize for JsonShape<'_> {
     }
 }
 
-struct JsonTraits<'a>(&'a Traits);
+enum JsonTraits<'a> {
+    Member(&'a Traits),
+    Introduced(&'a Model, &'a str),
+}
 
-impl Serialize for JsonTraits<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(
-            self.0
-                .iter()
-                .map(|(id, value)| (id, JsonNode::<true>(value))),
-        )
+impl<'a> JsonTraits<'a> {
+    fn introduced(model: &'a Model, target: &'a str) -> Option<Self> {
+        model
+            .introduced_traits(target)
+            .next()
+            .map(|_| Self::Introduced(model, target))
     }
 }
 
-struct Members<'a>(MemberIter<'a>);
+impl Serialize for JsonTraits<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let entry = |(id, value)| (id, JsonNode::<true>(value));
+        match self {
+            Self::Member(traits) => serializer.collect_map(traits.iter().map(entry)),
+            Self::Introduced(model, target) => {
+                serializer.collect_map(model.introduced_traits(target).map(entry))
+            }
+        }
+    }
+}
+
+struct Members<'a> {
+    iter: MemberIter<'a>,
+    consumer: Option<(&'a Model, &'a str)>,
+}
 
 impl Members<'_> {
     fn iter(&self) -> impl Iterator<Item = (&str, JsonMember<'_>)> {
-        self.0.clone().map(|(member, traits)| {
-            (
+        self.iter.clone().filter_map(|(member, traits)| {
+            if let Some((model, id)) = self.consumer
+                && model.is_inherited_member(id, &member.name)
+            {
+                return None;
+            }
+            Some((
                 member.name.as_str(),
                 JsonMember {
                     target: &member.target,
-                    traits: traits.map(JsonTraits),
+                    traits: traits.map(JsonTraits::Member),
                 },
-            )
+            ))
         })
     }
 }
@@ -138,15 +219,7 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
     }
 
     fn visit_simple(&mut self, id: &'a str, kind: SimpleType) -> Result<(), Self::Error> {
-        self.shapes.0.push((
-            id,
-            JsonShape {
-                kind: kind.keyword(),
-                members: None,
-                fields: Vec::new(),
-                traits: self.traits.get(id).map(JsonTraits),
-            },
-        ));
+        self.add_shape(id, kind.keyword(), None, Vec::new());
         Ok(())
     }
 
@@ -155,28 +228,12 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
         id: &'a str,
         operation: &'a ResolvedOperation,
     ) -> Result<(), Self::Error> {
-        self.shapes.0.push((
-            id,
-            JsonShape {
-                kind: "operation",
-                members: None,
-                fields: crate::operation_fields(operation),
-                traits: self.traits.get(id).map(JsonTraits),
-            },
-        ));
+        self.add_shape(id, "operation", None, crate::operation_fields(operation));
         Ok(())
     }
 
     fn visit_entity(&mut self, id: &'a str, entity: EntityRef<'a>) -> Result<(), Self::Error> {
-        self.shapes.0.push((
-            id,
-            JsonShape {
-                kind: entity.keyword(),
-                members: None,
-                fields: crate::entity_fields(entity),
-                traits: self.traits.get(id).map(JsonTraits),
-            },
-        ));
+        self.add_shape(id, entity.keyword(), None, crate::entity_fields(entity));
         Ok(())
     }
 
@@ -186,15 +243,7 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
         keyword: &'static str,
         members: MemberIter<'a>,
     ) -> Result<(), Self::Error> {
-        self.shapes.0.push((
-            id,
-            JsonShape {
-                kind: keyword,
-                members: Some(Members(members)),
-                fields: Vec::new(),
-                traits: self.traits.get(id).map(JsonTraits),
-            },
-        ));
+        self.add_shape(id, keyword, Some(members), Vec::new());
         Ok(())
     }
 }

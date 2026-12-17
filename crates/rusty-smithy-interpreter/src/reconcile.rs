@@ -289,7 +289,7 @@ pub(super) struct Candidate<'a> {
     pub entity_locations: crate::entity::Locations,
 }
 
-fn unique_parents(parents: &[String]) -> impl Iterator<Item = &String> {
+pub(super) fn unique_parents(parents: &[String]) -> impl Iterator<Item = &String> {
     let mut seen = BTreeSet::new();
     parents.iter().filter(move |&id| seen.insert(id))
 }
