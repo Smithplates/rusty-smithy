@@ -131,6 +131,7 @@ pub(super) struct Graph<'a> {
     pub nodes: Vec<Vertex<'a>>,
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
+    pub has_missing_errors: bool,
     pub string_targets: Vec<usize>,
     missing: Vec<MissingEdge<'a>>,
 }
@@ -345,6 +346,7 @@ impl<'a> Graph<'a> {
                 // Operation and service errors require @error, but the
                 // relationship says nothing about its client/server value.
                 self.push(id, "structure", None);
+                self.has_missing_errors = true;
                 self.nodes[dest].required_trait = Some(crate::operation::ERROR);
                 let _ = self.edge(dest, "trait", crate::operation::ERROR);
                 return dest;
