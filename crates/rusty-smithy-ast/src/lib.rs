@@ -197,8 +197,13 @@ pub struct Shape {
 /// Shape forms supported by the Smithy 2.0 subset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
-    /// Operation properties in source order, without implicit defaults.
-    Operation(Vec<OperationProperty>),
+    /// An operation before resolving relationships and applying defaults.
+    Operation {
+        /// Explicit properties in source order.
+        properties: Vec<OperationProperty>,
+        /// Raw `///` lines in source order, excluding those inside inline structures.
+        documentation: Vec<SpannedText>,
+    },
     /// A scalar declaration.
     Simple(SimpleType),
     /// A structure with explicit member targets.
@@ -245,7 +250,7 @@ impl ShapeKind {
     #[must_use]
     pub fn members(&self) -> &[Member] {
         match self {
-            Self::Simple(_) | Self::Operation(_) => &[],
+            Self::Simple(_) | Self::Operation { .. } => &[],
             Self::Structure { members, .. }
             | Self::Enum { members, .. }
             | Self::List { members, .. }
@@ -259,7 +264,7 @@ impl ShapeKind {
     pub const fn keyword(&self) -> &'static str {
         match self {
             Self::Simple(kind) => kind.keyword(),
-            Self::Operation(_) => "operation",
+            Self::Operation { .. } => "operation",
             Self::Enum { kind, .. } => kind.keyword(),
             Self::Structure { .. } => "structure",
             Self::List { .. } => "list",

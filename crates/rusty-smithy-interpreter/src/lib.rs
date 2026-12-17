@@ -295,6 +295,15 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
 type Declarations<'a> = BTreeMap<String, (usize, &'a Shape)>;
 
+fn is_indexed_declaration(
+    definition: Option<&(usize, &Shape)>,
+    file_index: usize,
+    shape: &Shape,
+) -> bool {
+    definition
+        .is_some_and(|&(index, accepted)| index == file_index && std::ptr::eq(accepted, shape))
+}
+
 struct ImportBinding<'a> {
     target: &'a SpannedText,
     kind: Option<RootKind>,
@@ -310,7 +319,7 @@ enum RootKind {
 fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Option<RootKind> {
     if let Some((_, shape)) = declarations.get(id) {
         return Some(match shape.kind {
-            ShapeKind::Operation(_) => RootKind::Operation,
+            ShapeKind::Operation { .. } => RootKind::Operation,
             _ => RootKind::Data,
         });
     }
@@ -444,15 +453,16 @@ fn assemble_model<'d, E>(
     let file_state = collect_file_state(files, &declarations, &mut effective);
     let mut resolved = BTreeMap::new();
     let mut aggregates = Vec::new();
-    let mut insert = |id, file_index, source, shape: &'d Shape, definition| {
+    let mut insert = |id: String, file_index, source, shape: &'d Shape, definition| {
         // Only the indexed definition participates in aggregate validation.
-        if let Some((declared_id, &(declared_file, declared_shape))) =
-            declarations.get_key_value(&id)
-            && declared_file == file_index
-            && std::ptr::eq(declared_shape, shape)
+        if let Some((declared_id, definition_entry)) = declarations.get_key_value(&id)
+            && is_indexed_declaration(Some(definition_entry), file_index, shape)
             && let Entry::Vacant(entry) = resolved.entry(id)
         {
-            if !matches!(shape.kind, ShapeKind::Simple(_) | ShapeKind::Operation(_)) {
+            if !matches!(
+                shape.kind,
+                ShapeKind::Simple(_) | ShapeKind::Operation { .. }
+            ) {
                 aggregates.push((declared_id.as_str(), source, shape));
             }
             let _ = entry.insert(definition);
@@ -469,6 +479,7 @@ fn assemble_model<'d, E>(
             emit(diagnostic)?;
         }
         let file = FileResolver {
+            file_index,
             source,
             namespace: namespace(document),
             imports: &imports,
@@ -478,31 +489,31 @@ fn assemble_model<'d, E>(
         };
         for shape in top_level_shapes(document) {
             let id = format!("{}#{}", file.namespace, shape.name.value);
-            if matches!(shape.kind, ShapeKind::Operation(_))
-                && !declarations.get(&id).is_some_and(|&(index, accepted)| {
-                    index == file_index && std::ptr::eq(accepted, shape)
-                })
+            if matches!(shape.kind, ShapeKind::Operation { .. })
+                && !is_indexed_declaration(declarations.get(&id), file_index, shape)
             {
                 continue;
             }
             file.check_import_collision(shape, &id, &mut syntax);
             let fields = file.resolve_members(shape, &mut syntax);
             let definition = match &shape.kind {
-                ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
-                    properties,
-                    &file,
-                    &mut io_uses,
-                    &mut |id, shape, fields| {
-                        insert(
-                            id,
-                            file_index,
-                            source,
-                            shape,
-                            ResolvedShape::Structure(fields),
-                        );
-                    },
-                    &mut syntax,
-                )),
+                ShapeKind::Operation { properties, .. } => {
+                    ResolvedShape::Operation(operation::resolve(
+                        properties,
+                        &file,
+                        &mut io_uses,
+                        &mut |id, shape, fields| {
+                            insert(
+                                id,
+                                file_index,
+                                source,
+                                shape,
+                                ResolvedShape::Structure(fields),
+                            );
+                        },
+                        &mut syntax,
+                    ))
+                }
                 ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
                 ShapeKind::Enum { kind, .. } => ResolvedShape::Enum(*kind, fields),
                 ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
@@ -547,6 +558,7 @@ fn has_trait_definition(traits: &BTreeMap<String, Traits>, id: &str) -> bool {
 }
 
 struct FileResolver<'a, 'd> {
+    file_index: usize,
     source: &'a str,
     namespace: &'a str,
     imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,

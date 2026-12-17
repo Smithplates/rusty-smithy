@@ -69,9 +69,8 @@ impl Applications {
                 StatementKind::Shape(shape) => {
                     for (shape, marker) in crate::operation::definitions(shape) {
                         let id = format!("{namespace}#{}", shape.name.value);
-                        if !declarations.get(&id).is_some_and(|&(index, accepted)| {
-                            index == file_index && std::ptr::eq(accepted, shape)
-                        }) {
+                        if !crate::is_indexed_declaration(declarations.get(&id), file_index, shape)
+                        {
                             continue;
                         }
                         if let Some(marker) = marker {

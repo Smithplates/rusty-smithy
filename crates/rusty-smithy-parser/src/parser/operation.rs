@@ -14,6 +14,7 @@ impl Parser<'_> {
         name: &str,
         (input_suffix, output_suffix): (&str, &str),
     ) -> Result<(ShapeKind, usize), ParseError> {
+        let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for operation")?;
         let mut properties = Vec::new();
@@ -21,7 +22,14 @@ impl Parser<'_> {
         loop {
             self.skip_whitespace();
             if self.current.kind == Kind::RightBrace {
-                return Ok((ShapeKind::Operation(properties), self.advance().end));
+                let documentation = self.documentation.split_off(documentation_start);
+                return Ok((
+                    ShapeKind::Operation {
+                        properties,
+                        documentation,
+                    },
+                    self.advance().end,
+                ));
             }
             let key = self.expect(Kind::Identifier, "expected operation property or }")?;
             let keyword = &self.source[key.clone()];
@@ -114,7 +122,7 @@ mod tests {
     #[test_case("output"; "inline response")]
     fn preview_preserves_index_and_decodes_member_trait(role: &str) {
         let source = format!(r#"{{ {role} := {{ @pattern(#re "^\d+$") 1. code: String }} }}"#);
-        let (ShapeKind::Operation(properties), _) = preview(&source)
+        let (ShapeKind::Operation { properties, .. }, _) = preview(&source)
             .parse_operation("Read", ("Input", "Output"))
             .unwrap()
         else {
