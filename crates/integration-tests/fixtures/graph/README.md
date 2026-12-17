@@ -1,0 +1,126 @@
+# Recursive service validation (Smithy 2.0)
+
+`Tree → Read → ReadInput → Node → Branch` reaches `Branch$label`.
+`Node$next` and `Branch$parent` are optional, so both cycles can terminate.
+The [selector](https://smithy.io/2.0/spec/selectors.html) keeps the member
+whose target is a string. Its `@rank(5)` is at the inclusive upper bound.
+
+Java `4a9450b5a32d46e16cec876c0c1c0ec0948d593a` accepted `service.smithy`
+without events. [Rust tests](../../tests/integration/graph.rs) compare the
+assembled model with Java's `model.json` and round-trip Rust JSON and IDL.
+Java writes `range` keys `min,max`; Rust writes `max,min`.
+
+From this directory with JDK 25 and the [pinned classpath](../../../rusty-smithy-interpreter/prelude/README.md#verify-or-regenerate):
+
+```sh
+work=$(mktemp -d)
+java ../assembly/Interchange.java "$work/output" service.smithy
+cmp "$work/output/model.json" model.json
+touch "$work/empty.smithy"
+sed 's/\[Read\]/[Missing]/' service.smithy > "$work/sole.smithy"
+java ../protocol-index/Events.java "$work/empty.smithy" service.smithy "$work/sole.smithy"
+```
+
+The empty definitions file lets `Events.java` assemble each input independently.
+Repeat with these single edits to `service.smithy`. Java events are `ERROR`
+unless noted. Shape IDs omit `example.graph#`.
+
+| Edit | Java event, shape and location | Rust |
+| --- | --- | --- |
+| `label: Integer` | `TraitTarget` Branch$label 42:5 | `InvalidTraitTarget` |
+| `root: String` | `TraitTarget` Branch$label 42:5 | `InvalidTraitTarget` |
+| `operations: []` | `TraitTarget` Branch$label 42:5 | `InvalidTraitTarget` |
+| Delete `)` inside selector string | `Model` rank 4:18 | `InvalidTraitSelector` at decoded offset 43 |
+| `@rank(6)` | `TraitValue.Target.InvalidRange` Branch$label 42:5 | `InvalidTraitValue` |
+| Prefix `label` with `@recommended` | `TraitConflict` Branch$label 44:18 | `ConflictingTraits` on `@recommended` |
+| Require `next` | `ShapeRecursion` Node 34:1 | `InvalidRecursion` on Node |
+| Require `parent` | `ShapeRecursion` Node 34:1 and Branch 40:1 | `InvalidRecursion` on both names |
+| `[Read, Node]` | `Target` Tree 8:1 | `InvalidRelationship` on Node |
+| `[Read, Missing]` | `Target.UnresolvedShape` Tree 8:1; `DANGER SyntacticShapeIdTarget` 10:24 | `UnknownTarget` on Missing |
+
+## Assembly recovery for a broken service operation
+
+Replacing `[Read]` with `[Missing]` produces the same Java relationship
+events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
+`UnknownTarget`. `[ReadOutput]` produces Java `Target` on Tree 8:1 and Rust
+`InvalidRelationship`. Both edits previously caused a second Rust error on
+`@rank(5)` because the service could no longer reach `Branch`.
+
+A selector that only requires the operation role can use a placeholder
+when the unresolved service binding is the sole blocking error. This
+does not require a declared operation or bind any real operation.
+The declared role defeats `service:not(-[operation]-> operation)` even
+when another error blocks repair. In that case a match must also hold
+without the isolated placeholder, so it cannot justify traversal through
+another invalid relationship.
+With `Api.operations: [Missing]` and `Other.operations: [Absent]`, pinned
+Java reports only the two unresolved references and syntactic ID events.
+After both operations are defined, Java reports `TraitTarget` on `Api`
+for the negated selector.
+When multiple operation references share a missing ID, their placeholder
+retains every owner. A resource operation also listed by a service cannot
+match `operation:not(<-[operation]- service)` during recovery.
+
+Assembly retries selectors against a concrete operation only when the broken direct service
+operation is the sole non-selector `Error` or `Danger`, including deferred
+graph and metadata findings.
+That service must have no other direct operation, and exactly one operation
+must be an eligible target. Assembly copies the model, replaces the invalid
+edge and checks the corrected model's service, resource and operation
+relationships, protocol indexes, defaults and trait values, including service closure checks.
+The same selector validation runs on both graphs with separate predicate and
+`:root` caches. If any previously matching application fails on the corrected
+graph, assembly keeps all original selector errors. Otherwise it drops errors
+only for applications that now match and reports the remaining errors in their
+original order. The relationship error still prevents publication. Public
+`validate_trait_selectors` uses the original bindings.
+
+[Java stops after correctness errors](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelValidator.java#L294-L302).
+Rust continues. With `[Read, Missing]` **and** `label: Integer`, Java reports
+only the relationship events; Rust also catches the independent selector
+error. With `[Missing]` and any one of `label: Integer`, `root: String` or
+an additional `operation Other {}`, Java still reports only the relationship
+events. Rust retains `InvalidTraitTarget`: the first two edits still fail
+after replacement and the third makes the replacement ambiguous.
+
+With `Api.operations: [Missing]` and `Read.input: Text`, where `Text` is a
+string, `service -[operation]-> operation -[input]-> string` cannot justify
+`@mark` on `Text`: replacing `Missing` with `Read` would still leave an invalid
+input. Likewise, a string in `Api.resources` cannot justify `@mark` through
+`service:test(-[operation]-> operation) -[resource]-> string`. Pinned Java
+reports `Target` for the wrong-kind edge along with the unresolved-operation
+events in both cases. Rust also reports `InvalidTraitTarget` on `@mark`.
+
+An integer map key cannot justify a match through `map > member[id|member = key]
+> integer`. An invalid or unresolved member target also cannot justify a match
+through `structure:test(> member:not(> *))` merely because the member has no
+resolved edge. With the broken operation binding and either member error, Rust
+keeps `InvalidTraitTarget` alongside both underlying errors. Pinned Java
+reports only relationship events for those broken models and reports
+`TraitTarget` once the operation and member references are fixed.
+
+With `operations: [Missing]`, `resources: [R]`, and
+`resource R { operations: [Read] }`, the selector
+`service -[operation]-> operation ~> structure > member:test(> string)`
+requires a direct service binding. Pinned Java reports `Target.UnresolvedShape`
+and `DANGER SyntacticShapeIdTarget`. Rust reports `UnknownTarget` on `Missing`
+and `InvalidTraitTarget` on `@rank(5)`: replacing `Missing` with `Read` would
+bind `Read` twice (Java reports `SingleOperationBinding` for that replacement).
+The same applies when `R` is nested. If `R` is reachable only through the
+wrong-kind `operations: [R]` edge, replacing that edge introduces no duplicate.
+Java reports `Target`; Rust reports only `InvalidRelationship` on `R`.
+
+On `Read`, `operation:test(<-[operation]- service)` requires a service
+binding and `operation:not(<-[operation]- service)` forbids one. Pinned Java
+reports `TraitTarget` on the first application with `operations: []` and on
+the second with `[Read]`. With `[Missing]`, Java stops after the relationship
+events; Rust also retains `InvalidTraitTarget` on the first application.
+
+For an `@indexed` service and `Read.input: Request`, replacing `[Missing]`
+with `[Read]` makes `Request` match `service ~> structure` but brings its
+unindexed `value` member into the service closure. Rust reports `MissingIndex`
+on that member with `[Read]`; pinned Java with the
+[protocol validator](../protocol-index) reports `IndexedTrait`. With
+`[Missing]`, Rust keeps `InvalidTraitTarget` alongside `UnknownTarget`.
+Adding `@idx(1)` to `value` makes the replacement valid and leaves only
+`UnknownTarget` on `Missing`.

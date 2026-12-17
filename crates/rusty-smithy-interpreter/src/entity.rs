@@ -366,6 +366,35 @@ impl Model {
         Ok(())
     }
 
+    /// Test a single unambiguous replacement without changing the assembled model.
+    pub(super) fn repair_service_operation(&self, id: &str) -> Option<Self> {
+        let ResolvedShape::Service(service) = self.shapes.get(id)? else {
+            return None;
+        };
+        if service.operations.len() != 1 {
+            return None;
+        }
+        let mut candidates = self.shapes.iter().filter(|(target, shape)| {
+            matches!(shape, ResolvedShape::Operation(_))
+                && self.check_relationship(id, "operations", target).is_ok()
+        });
+        let (operation, _) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let mut corrected = self.clone();
+        let Some(ResolvedShape::Service(service)) = corrected.shapes.get_mut(id) else {
+            return None;
+        };
+        service.operations = [operation.clone()].into();
+        corrected.validate_operation_targets().ok()?;
+        corrected.validate_entities().ok()?;
+        corrected.validate_indexes().ok()?;
+        corrected.validate_defaults().ok()?;
+        corrected.validate_trait_values().ok()?;
+        Some(corrected)
+    }
+
     fn check_relationship(
         &self,
         owner: &str,

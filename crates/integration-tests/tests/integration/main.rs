@@ -6,6 +6,7 @@ mod controls;
 mod diagnostics;
 mod entities;
 mod enums;
+mod graph;
 mod headers;
 mod indexes;
 mod inline;

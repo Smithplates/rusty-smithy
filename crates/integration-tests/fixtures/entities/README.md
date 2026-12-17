@@ -33,6 +33,11 @@ on separate lines before each body:
 | Two required members explicitly binding `id` in one structure, even in one of two candidate output lists | `ResourceIdentifierBinding` | Invalid resource field at the duplicate member |
 | `list` output with one explicit identifier and a list of property structures | Model accepted | Model accepted |
 | `properties: {used: String unused: String}` with only `used` in operation output | `ResourceOperationInputOutput` at the resource | Invalid resource field at the second `String` |
+| Only `@notProperty @property(name: "title") label: String` for `title: String` | `ResourceOperationInputOutput` (unused) on ordinary output; accepted on an explicitly marked list element | Same |
+| Excluded alias naming an unknown property alongside real `title: String` on ordinary output | Accepted | Reject the undeclared alias separately from usage |
+| `@required @resourceIdentifier("missing") alias: String` and `title: Integer` for `title: String` | `ResourceOperationInputOutput` for `title` | Reject both the undeclared identifier and wrong target |
+| Two integer members mapped to `title: String` | Two target errors and one property conflict | Same |
+| `read: O operations: [O]` with required resource identifier and `@readonly operation O {}` | One `ResourceIdentifierBinding` | One invalid relationship at `read` |
 | `@trait service S {}` or `@trait resource R {}` | `TraitTarget` | Invalid trait definition at `@trait` |
 | `resource R { resources: [R] }` | `ResourceCycle` | Cycle at the reference |
 | `resource R { read: O }` then `operation O {}` | `ResourceLifecycle` | Missing `readonly` rejects `O` |

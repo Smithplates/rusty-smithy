@@ -1,0 +1,607 @@
+//! Service reachability, recursive data and effective trait validation.
+
+use rusty_smithy_interpreter::{
+    AssemblyReport, DiagnosticKind as Kind, ResolvedShape, Severity, assemble,
+    assemble_with_diagnostics,
+};
+use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use test_case::test_case;
+
+const SERVICE: &str = include_str!("../../fixtures/graph/service.smithy");
+const JAVA: &str = include_str!("../../fixtures/graph/model.json");
+const LABEL: &str = "example.graph#Branch$label";
+const RANK: &str = "example.graph#rank";
+const DIRECT_OPERATION_SELECTOR: &str =
+    "service -[operation]-> operation ~> structure > member:test(> string)";
+
+#[test]
+fn recursive_service_matches_java_and_round_trips() {
+    let doc = parse_document(SERVICE).unwrap();
+    let model = assemble(&[("service.smithy", &doc)]).unwrap();
+    let reloaded = from_json_ast(JAVA).unwrap();
+    assert_eq!(reloaded, model);
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let files = to_idl(&reloaded).unwrap();
+    let rebuilt = parse_document(&files["example.graph.smithy"]).unwrap();
+    assert_eq!(assemble(&[("rebuilt", &rebuilt)]).unwrap(), model);
+}
+
+fn check_errors(source: &str, expected: &[(Kind, &str)]) {
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("service.smithy", &doc)]);
+    check_report(source, report, expected);
+}
+
+fn check_report(source: &str, report: AssemblyReport, expected: &[(Kind, &str)]) {
+    assert!(report.model.is_none(), "{report:?}");
+    let errors: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| {
+            assert_eq!(error.severity(), Severity::Error);
+            assert_eq!(error.primary.source, "service.smithy");
+            (error.kind, &source[error.primary.span])
+        })
+        .collect();
+    assert_eq!(errors, expected);
+}
+
+fn rejected_rank() -> (Kind, &'static str) {
+    (
+        Kind::InvalidTraitTarget {
+            target: LABEL.into(),
+            trait_id: RANK.into(),
+            selector: "service ~> structure > member:test(> string)".into(),
+        },
+        "@rank(5)",
+    )
+}
+
+#[test_case("label: String", "label: Integer", rejected_rank(); "wrong member type")]
+#[test_case("root: Node", "root: String", rejected_rank(); "detached data")]
+#[test_case("[Read]", "[]", rejected_rank(); "unbound operation")]
+#[test_case("> string)", "> string", (Kind::InvalidTraitSelector {
+    trait_id: RANK.into(), offset: 43,
+}, r#"@trait(selector: "service ~> structure > member:test(> string")"#); "malformed selector")]
+#[test_case("@rank(5)", "@rank(6)", (Kind::InvalidTraitValue {
+    target: LABEL.into(), trait_id: RANK.into(), reason: "$: smithy.api#range max 5, found 6".into(),
+}, "@rank(6)"); "rank above maximum")]
+#[test_case("label: String", "@recommended label: String", (Kind::ConflictingTraits {
+    target: LABEL.into(), pairs: vec![("smithy.api#recommended".into(), "smithy.api#required".into())],
+}, "@recommended"); "incompatible member traits")]
+#[test_case("next: Node", "@required next: Node", (Kind::InvalidRecursion("example.graph#Node".into()), "Node"); "required self cycle")]
+#[test_case("[Read]", "[Read, Missing]", (Kind::UnknownTarget("example.graph#Missing".into()), "Missing"); "missing sibling operation")]
+#[test_case("[Read]", "[Missing]", (Kind::UnknownTarget("example.graph#Missing".into()), "Missing"); "missing sole operation")]
+#[test_case("[Read]", "[ReadOutput]", (Kind::InvalidRelationship {
+    property: "operations", target: "example.graph#ReadOutput".into(),
+}, "ReadOutput"); "wrong kind sole operation")]
+#[test_case("[Read]", "[Read, Node]", (Kind::InvalidRelationship {
+    property: "operations", target: "example.graph#Node".into(),
+}, "Node"); "structure as operation")]
+fn reports_one_error(before: &str, after: &str, expected: (Kind, &str)) {
+    check_errors(&SERVICE.replace(before, after), &[expected]);
+}
+
+#[test]
+fn required_mutual_cycle_reports_only_participants() {
+    check_errors(
+        &SERVICE.replace("parent: Node", "@required parent: Node"),
+        &[
+            (Kind::InvalidRecursion("example.graph#Node".into()), "Node"),
+            (
+                Kind::InvalidRecursion("example.graph#Branch".into()),
+                "Branch",
+            ),
+        ],
+    );
+}
+
+#[test_case("[Read, Missing]", "label: String", "label: Integer"; "broken sibling")]
+#[test_case("[Missing]", "label: String", "label: Integer"; "wrong member type")]
+#[test_case("[Missing]", "root: Node", "root: String"; "detached data")]
+#[test_case("[Missing]", "structure Node", "operation Other {}\nstructure Node"; "ambiguous operations")]
+fn preserves_independent_selector_error(operations: &str, before: &str, after: &str) {
+    let source = SERVICE.replace("[Read]", operations).replace(before, after);
+    check_errors(
+        &source,
+        &[
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            rejected_rank(),
+        ],
+    );
+}
+
+#[test_case(
+    "structure Cycle { @required next: Cycle }", Kind::InvalidRecursion("example.graph#Cycle".into());
+    "required recursion"
+)]
+#[test_case(
+    "@mixin structure Cycle with [Cycle] {}", Kind::MixinCycle("example.graph#Cycle".into());
+    "mixin cycle"
+)]
+fn selector_retry_requires_valid_assembly(extra: &str, kind: Kind) {
+    let source = SERVICE.replace("[Read]", "[Missing]");
+    check_errors(
+        &format!("{source}\n{extra}"),
+        &[
+            (kind, "Cycle"),
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            rejected_rank(),
+        ],
+    );
+}
+
+#[test_case(
+    "", "input: Text", "service -[operation]-> operation -[input]-> string",
+    [(Kind::InvalidOperationTarget { property: "input", target: "example#Text".into() }, "Text"), missing_operation()];
+    "invalid operation input"
+)]
+#[test_case(
+    "resources: [Text]", "", "service:test(-[operation]-> operation) -[resource]-> string",
+    [missing_operation(), (Kind::InvalidRelationship { property: "resources", target: "example#Text".into() }, "Text")];
+    "invalid service resource"
+)]
+fn selector_retry_requires_valid_relationships(
+    resources: &str,
+    input: &str,
+    selector: &str,
+    [first, second]: [(Kind, &str); 2],
+) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+
+@trait(selector: "{selector}")
+structure mark {{}}
+
+service Api {{
+    operations: [Missing]
+    {resources}
+}}
+operation Read {{ {input} }}
+@mark
+string Text
+"#
+    );
+    check_errors(
+        &source,
+        &[
+            first,
+            second,
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Text".into(),
+                    trait_id: "example#mark".into(),
+                    selector: selector.into(),
+                },
+                "@mark",
+            ),
+        ],
+    );
+}
+
+#[test_case(
+    "structure Request { table: Table }\nmap Table { key: Number, value: String }\n@mark integer Number",
+    "key: Number", "key: String",
+    " > member > map > member[id|member = key] > integer", "example#Number",
+    (Kind::InvalidMapKey("example#Number".into()), "Number");
+    "wrong kind map key"
+)]
+#[test_case(
+    "@mark structure Request { broken: Read }",
+    "broken: Read", "broken: String",
+    ":test(> member:not(> *))", "example#Request",
+    (Kind::InvalidMemberTarget("example#Read".into()), "Read");
+    "negative traversal over invalid member"
+)]
+#[test_case(
+    "@mark structure Request { broken: Absent }",
+    "broken: Absent", "broken: String",
+    ":test(> member:not(> *))", "example#Request",
+    (Kind::UnknownTarget("example#Absent".into()), "Absent");
+    "negative traversal over unresolved member"
+)]
+fn selector_retry_cannot_rely_on_broken_members(
+    shapes: &str,
+    invalid: &str,
+    valid: &str,
+    traversal: &str,
+    target: &str,
+    member_error: (Kind, &str),
+) {
+    let selector = format!("service -[operation]-> operation -[input]-> structure{traversal}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}")
+structure mark {{}}
+service Api {{ operations: [Missing] }}
+operation Read {{ input: Request }}
+{shapes}
+"#
+    );
+    let rejected = (
+        Kind::InvalidTraitTarget {
+            target: target.into(),
+            trait_id: "example#mark".into(),
+            selector,
+        },
+        "@mark",
+    );
+    check_errors(
+        &source
+            .replace("[Missing]", "[Read]")
+            .replace(invalid, valid),
+        std::slice::from_ref(&rejected),
+    );
+    check_errors(&source, &[member_error, missing_operation(), rejected]);
+}
+
+fn missing_operation() -> (Kind, &'static str) {
+    (Kind::UnknownTarget("example#Missing".into()), "Missing")
+}
+
+#[test_case("metadata key = false\nnamespace example.graph\nstring Repeat", Kind::MetadataConflict("key".into()); "metadata conflict")]
+#[test_case("namespace example.graph\nstring Repeat\nresource R { resources: [R] }", Kind::ResourceCycle("example.graph#R".into()); "deferred resource cycle")]
+fn reconciled_repair_counts_late_errors(extra: &str, late: Kind) {
+    let source = SERVICE.replace("[Read]", "[Missing]").replace(
+        "namespace example.graph",
+        "metadata key = true\nnamespace example.graph\nstring Repeat",
+    );
+    let service = parse_document(&source).unwrap();
+    let other = parse_document(&format!("$version: \"2.0\"\n{extra}")).unwrap();
+    let report = assemble_with_diagnostics(&[("service", &service), ("other", &other)]);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [
+            Kind::UnknownTarget("example.graph#Missing".into()),
+            rejected_rank().0,
+            late
+        ]
+    );
+}
+
+#[test_case("operations: [Missing]", "resource:test(-[operation]-> operation:not(<-[operation]- service))", true; "shared operation cannot lack its service")]
+#[test_case("operations: [Missing]", "resource:test(-[operation]-> operation:test(<-[operation]- service))", false; "shared operation retains its service")]
+#[test_case("put: Missing", "service -[operation]-> operation <-[put]- resource", false; "service reaches resource through shared lifecycle operation")]
+#[test_case("resources: [Missing]", "service -[operation]-> operation <-[resource]- resource", true; "resource role cannot share the operation")]
+fn shared_service_endpoint(binding: &str, selector: &str, rejected: bool) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}")
+structure mark {{}}
+service Api {{ operations: [Missing] }}
+@mark resource R {{ {binding} }}"#
+    );
+    let mut expected = vec![missing_operation(), missing_operation()];
+    if rejected {
+        expected.push((
+            Kind::InvalidTraitTarget {
+                target: "example#R".into(),
+                trait_id: "example#mark".into(),
+                selector: selector.into(),
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &expected);
+}
+
+#[test_case(""; "no declared operations")]
+#[test_case("operation Read {}\noperation Write {}"; "multiple declared operations")]
+fn missing_operation_still_has_a_known_role(operations: &str) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service:test(-[operation]-> operation)") structure mark {{}}
+@mark service Api {{ operations: [Missing] }}
+{operations}"#
+    );
+    check_errors(&source, &[missing_operation()]);
+}
+
+#[test_case("", "service:not(-[operation]-> operation)"; "typed operation defeats negation")]
+#[test_case("operation Read {}", "service:not(:root(service -[operation]-> operation))"; "root sees declared operation before repair")]
+#[test_case("service Other { operations: [Absent] }", "service:not(-[operation]-> operation)"; "blocked repair cannot erase declared operation")]
+fn declared_operation_precedes_negation(extra: &str, selector: &str) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+@mark service Api {{ operations: [Missing] }}
+{extra}"#
+    );
+    let mut expected = vec![missing_operation()];
+    if extra.contains("Absent") {
+        expected.push((Kind::UnknownTarget("example#Absent".into()), "Absent"));
+    }
+    expected.push((
+        Kind::InvalidTraitTarget {
+            target: "example#Api".into(),
+            trait_id: "example#mark".into(),
+            selector: selector.into(),
+        },
+        "@mark",
+    ));
+    check_errors(&source, &expected);
+}
+
+#[test_case("@private", false; "foreign private operation is not a candidate")]
+#[test_case("", true; "foreign public operation makes the repair ambiguous")]
+fn service_repair_respects_visibility(marker: &str, rejected: bool) {
+    let service = parse_document(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "operation:test(<-[operation]- service)") structure bound {}
+service Api { operations: [Missing] }
+@bound operation Read {}"#,
+    )
+    .unwrap();
+    let other = parse_document(&format!(
+        "$version: \"2.0\"\nnamespace other\n{marker} operation Write {{}}"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("service", &service), ("other", &other)]);
+    let mut expected = vec![missing_operation().0];
+    if rejected {
+        expected.push(Kind::InvalidTraitTarget {
+            target: "example#Read".into(),
+            trait_id: "example#bound".into(),
+            selector: "operation:test(<-[operation]- service)".into(),
+        });
+    }
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn selector_retry_cannot_break_a_matching_application() {
+    let source = r#"$version: "2.0"
+namespace example
+
+@trait(selector: "operation:test(<-[operation]- service)")
+structure bound {}
+
+@trait(selector: "operation:not(<-[operation]- service)")
+structure unbound {}
+
+service Api { operations: [Missing] }
+@bound
+@unbound
+operation Read {}
+"#;
+    let bound = (
+        Kind::InvalidTraitTarget {
+            target: "example#Read".into(),
+            trait_id: "example#bound".into(),
+            selector: "operation:test(<-[operation]- service)".into(),
+        },
+        "@bound",
+    );
+    let unbound = (
+        Kind::InvalidTraitTarget {
+            target: "example#Read".into(),
+            trait_id: "example#unbound".into(),
+            selector: "operation:not(<-[operation]- service)".into(),
+        },
+        "@unbound",
+    );
+    check_errors(&source.replace("[Missing]", "[Read]"), &[unbound]);
+    check_errors(
+        &source.replace("[Missing]", "[]"),
+        std::slice::from_ref(&bound),
+    );
+    check_errors(source, &[missing_operation(), bound]);
+}
+
+#[test]
+fn selector_retry_requires_valid_service_indexes() {
+    let source = r#"$version: "2.0"
+namespace example
+use smithy.protocols#indexed
+
+@trait(selector: "service ~> structure")
+structure mark {}
+
+@indexed
+service Api { operations: [Missing] }
+operation Read { input: Request }
+@mark
+structure Request { value: String }
+"#;
+    let protocol =
+        parse_document(include_str!("../../fixtures/protocol-index/indexed.smithy")).unwrap();
+    let check = |source: &str, expected: &[(Kind, &str)]| {
+        let doc = parse_document(source).unwrap();
+        let report =
+            assemble_with_diagnostics(&[("indexed.smithy", &protocol), ("service.smithy", &doc)]);
+        check_report(source, report, expected);
+    };
+    let rejected = (
+        Kind::InvalidTraitTarget {
+            target: "example#Request".into(),
+            trait_id: "example#mark".into(),
+            selector: "service ~> structure".into(),
+        },
+        "@mark",
+    );
+    check(
+        &source.replace("[Missing]", "[Read]"),
+        &[(Kind::MissingIndex("example#Request$value".into()), "value")],
+    );
+    check(
+        &source.replace("[Missing]", "[]"),
+        std::slice::from_ref(&rejected),
+    );
+    check(
+        &source.replace("value: String", "@smithy.protocols#idx(1) value: String"),
+        &[missing_operation()],
+    );
+    check(source, &[missing_operation(), rejected]);
+}
+
+#[test_case("resources: [R]", ""; "direct resource")]
+#[test_case("resources: [Parent]", "\nresource Parent { resources: [R] }"; "nested resource")]
+fn resource_binding_prevents_duplicate_operation_recovery(resources: &str, parent: &str) {
+    let source = SERVICE
+        .replace("[Read]", &format!("[Missing]\n    {resources}"))
+        .replace(
+            "service ~> structure > member:test(> string)",
+            DIRECT_OPERATION_SELECTOR,
+        );
+    let source = format!("{source}\nresource R {{ operations: [Read] }}{parent}");
+    check_errors(
+        &source,
+        &[
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            (
+                Kind::InvalidTraitTarget {
+                    target: LABEL.into(),
+                    trait_id: RANK.into(),
+                    selector: DIRECT_OPERATION_SELECTOR.into(),
+                },
+                "@rank(5)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn resource_reachable_only_through_removed_edge_does_not_block_recovery() {
+    let source = SERVICE.replace("[Read]", "[R]").replace(
+        "service ~> structure > member:test(> string)",
+        DIRECT_OPERATION_SELECTOR,
+    );
+    let source = format!("{source}\nresource R {{ operations: [Read] }}");
+    check_errors(
+        &source,
+        &[(
+            Kind::InvalidRelationship {
+                property: "operations",
+                target: "example.graph#R".into(),
+            },
+            "R",
+        )],
+    );
+}
+
+#[test_case(":root(service ~> structure > member:test(> string))"; "borrowed root results")]
+#[test_case("member:in(:root(service ~> structure > member:test(> string)))"; "cached predicate")]
+fn rechecks_cached_root_and_only_recovers_matching_applications(selector: &str) {
+    let source = SERVICE
+        .replace("[Read]", "[Missing]")
+        .replace("service ~> structure > member:test(> string)", selector)
+        .replace("found: Boolean", "@rank(2) found: Boolean");
+    check_errors(
+        &source,
+        &[
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example.graph#ReadOutput$found".into(),
+                    trait_id: RANK.into(),
+                    selector: selector.into(),
+                },
+                "@rank(2)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn valid_sibling_prevents_replacing_a_wrong_kind_edge() {
+    let selector = "service:not(-[operation]-> structure) ~> structure > member:test(> string)";
+    let source = SERVICE
+        .replace("[Read]", "[Read, Branch]")
+        .replace("service ~> structure > member:test(> string)", selector);
+    check_errors(
+        &source,
+        &[
+            (
+                Kind::InvalidRelationship {
+                    property: "operations",
+                    target: "example.graph#Branch".into(),
+                },
+                "Branch",
+            ),
+            (
+                Kind::InvalidTraitTarget {
+                    target: LABEL.into(),
+                    trait_id: RANK.into(),
+                    selector: selector.into(),
+                },
+                "@rank(5)",
+            ),
+        ],
+    );
+}
+
+#[test_case("service:not(-[operation]-> structure) ~> structure"; "forward")]
+#[test_case("service ~> structure:not(<-[operation]- service)"; "reverse")]
+fn replaces_wrong_kind_edge_instead_of_adding_a_binding(prefix: &str) {
+    let source = SERVICE
+        .replace("[Read]", "[Branch]")
+        .replace("service ~> structure", prefix);
+    check_errors(
+        &source,
+        &[(
+            Kind::InvalidRelationship {
+                property: "operations",
+                target: "example.graph#Branch".into(),
+            },
+            "Branch",
+        )],
+    );
+}
+
+#[test]
+fn multiple_broken_services_do_not_infer_bindings() {
+    let mut source = SERVICE.replace("[Read]", "[Missing]");
+    source.push_str("\nservice Other { version: \"1\" operations: [Absent] }");
+    check_errors(
+        &source,
+        &[
+            (Kind::UnknownTarget("example.graph#Absent".into()), "Absent"),
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            rejected_rank(),
+        ],
+    );
+}
+
+#[test]
+fn public_selector_validation_does_not_recover() {
+    let mut model = from_json_ast(JAVA).unwrap();
+    let ResolvedShape::Service(tree) = model.shapes.get_mut("example.graph#Tree").unwrap() else {
+        panic!()
+    };
+    tree.operations = ["example.graph#Missing".into()].into();
+    assert_eq!(model.validate_trait_selectors(), Err(rejected_rank().0));
+}
