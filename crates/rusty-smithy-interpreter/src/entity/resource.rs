@@ -16,6 +16,7 @@ struct IdentifierBindings<'a> {
 struct PropertyChecks<'a, 'r> {
     unused: &'a mut BTreeSet<&'r str>,
     nested: BTreeSet<(&'r str, PropertySource)>,
+    ambiguous: BTreeSet<&'r str>,
     errors: Vec<String>,
 }
 
@@ -154,6 +155,7 @@ impl Model {
             let mut checks = PropertyChecks {
                 unused: &mut unused,
                 nested: BTreeSet::new(),
+                ambiguous: BTreeSet::new(),
                 errors: Vec::new(),
             };
             let input = self.identifier_bindings(resource, &op.input, false, &mut checks.errors);
@@ -286,8 +288,11 @@ impl Model {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(io) else {
             return;
         };
+        // A second carrier mode cannot disambiguate the same IO structure.
+        if checks.ambiguous.contains(io) {
+            return;
+        }
         let mut nested = None;
-        let mut ambiguous = false;
         let mut candidates = Vec::new();
         for (member, traits) in self.members_with_traits(io, shape) {
             let marked = traits.is_some_and(|t| t.contains_key("smithy.api#nestedProperties"));
@@ -318,10 +323,10 @@ impl Model {
             };
             if marked && nested.replace(target).is_some() {
                 checks.errors.push(member.name.clone());
-                ambiguous = true;
+                let _ = checks.ambiguous.insert(io);
             }
         }
-        if ambiguous {
+        if checks.ambiguous.contains(io) {
             return;
         }
         let (target, source) = match (nested, candidates.as_slice()) {

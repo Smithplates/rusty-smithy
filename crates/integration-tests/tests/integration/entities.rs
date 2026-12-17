@@ -818,6 +818,23 @@ structure Item {{{members}}}"
     assert_resource_fields(&source, errors);
 }
 
+#[test_case("input: Data", &["second"]; "shared carrier input")]
+#[test_case("output: Data", &["second"]; "shared carrier output")]
+#[test_case("input: Data output: Data", &["second"]; "shared carrier structure")]
+#[test_case("input: Data output: Other", &["second", "second"]; "independent carrier structures")]
+fn ambiguous_carrier_markers(sides: &str, errors: &[&str]) {
+    let members = "@nestedProperties first: Items @nestedProperties second: Items";
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} create: O collectionOperations: [O]}}
+operation O {{{sides}}}
+structure Data {{{members}}}
+structure Other {{{members}}}
+list Items {{member: Item}}
+structure Item {{}}"
+    );
+    assert_resource_fields(&source, errors);
+}
+
 #[test_case("input", true, ""; "collection input element")]
 #[test_case("output", true, ""; "collection output element")]
 #[test_case("input", true, "title: String"; "collection element and create input")]
