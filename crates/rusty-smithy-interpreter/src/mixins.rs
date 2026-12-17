@@ -736,16 +736,8 @@ impl Model {
         let is_private = |target: &str, namespace: &str| {
             self.is_target_private_from(target, namespace) || is_directly_private(target, namespace)
         };
-        for (
-            position,
-            &Parent {
-                id: parent, cyclic, ..
-            },
-        ) in parents.iter().enumerate()
-        {
-            if cyclic {
-                continue;
-            }
+        for (position, edge) in parents.iter().enumerate().filter(|(_, edge)| !edge.cyclic) {
+            let parent = edge.id;
             let Some(base) = self.shapes.get(parent) else {
                 inheritance.last_missing_parent = Some(inheritance.parents.len());
                 report(position, Kind::UnknownTarget(parent.into()))?;
