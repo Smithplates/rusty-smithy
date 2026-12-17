@@ -37,7 +37,9 @@ an ID before an adjacent key only at a unique boundary in the final identifier.
 
 An empty string can also touch a quoted key. Rust prefers complete text
 blocks. If the enclosing statement fails, Rust retries ambiguous delimiters
-as empty strings, with a shared limit of 64 retries per statement.
+as empty strings, with a shared limit of 64 retries per statement. If
+later syntax fails, Rust can revisit up to 64 earlier choices because
+block contents may resemble complete statements.
 This also applies to tagged strings. Java requires separation in this example:
 
 ```smithy
