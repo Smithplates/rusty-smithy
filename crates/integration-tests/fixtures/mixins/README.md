@@ -12,6 +12,12 @@ preserve direct mixins and emit overrides as member `apply` entries.
 `../assembly/check.sh` checks the ordered JSON and effective models through
 four alternating Rust/Java hops for each format.
 
+With a string enum mixin in the model, Rust JSON omits inferred `enumValue`
+traits so adding a parent after reload can replace `A` but not `A = "A"`.
+Pinned Java accepts this sparse JSON and writes `"A"` for both cases.
+The effective values agree, but a Java round trip loses the distinction.
+Without a string enum mixin, Rust JSON also writes both values explicitly.
+
 Both implementations accept JSON list and map consumers with inherited members
 only and reject inherited operation errors that are private to another namespace.
 Pinned Java `4a9450b` concatenates repeated array-valued `document` traits.
