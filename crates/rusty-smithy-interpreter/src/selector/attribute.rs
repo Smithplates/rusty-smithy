@@ -837,8 +837,18 @@ impl Attribute<'_> {
         })
     }
 
-    pub(super) fn reads_traits(&self) -> bool {
-        self.reads_trait_path(|_| true)
+    pub(super) fn reads_error_class(&self) -> bool {
+        // Required client and server errors have identical presence and length.
+        match self {
+            Self::Plain(path, comparison) => {
+                comparison.as_ref().is_some_and(|c| c.operator != "?=")
+                    && matches!(
+                        path.as_slice(),
+                        [Key("trait"), Key("error") | Segment::Values]
+                    )
+            }
+            Self::Scoped(..) => self.reads_error_value(),
+        }
     }
 
     fn reads_trait_path(&self, reads_path: impl Fn(&[Segment<'_>]) -> bool) -> bool {
