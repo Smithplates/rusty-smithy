@@ -81,16 +81,28 @@ fn rejects_inconsistent_mixin_transform(change: &str) {
     assert!(to_idl(&model).is_err());
 }
 
-#[test_case("", 1; "inherited operation error")]
-#[test_case("errors: [Problem]", 2; "explicit equal operation error")]
-fn writes_only_introduced_errors(local: &str, occurrences: usize) {
+#[test_case("", None, 1; "inherited operation error")]
+#[test_case("errors: [Problem]", None, 2; "explicit equal operation error")]
+#[test_case("", Some("errors: [Problem]"), 2; "last declaration restates inherited error")]
+#[test_case("errors: [Problem]", Some(""), 1; "last declaration inherits error")]
+fn writes_only_introduced_errors(local: &str, repeated: Option<&str>, occurrences: usize) {
     let source = format!(
         "{HEADER}@error(\"client\") structure Problem {{}}\n\
          @mixin operation Common {{ errors: [Problem] }}\n\
          operation Get with [Common] {{ {local} }}"
     );
     let doc = parse_document(&source).unwrap();
-    let model = assemble(&[("api", &doc)]).unwrap();
+    let repeat = repeated.map(|errors| {
+        parse_document(&format!(
+            "{HEADER}operation Get with [Common] {{ {errors} }}"
+        ))
+        .unwrap()
+    });
+    let mut files = vec![("api", &doc)];
+    if let Some(other) = &repeat {
+        files.push(("repeat", other));
+    }
+    let model = assemble(&files).unwrap();
     let json = to_json_ast(&model).unwrap();
     assert_eq!(json.matches(r#""errors":["#).count(), occurrences);
     assert_eq!(from_json_ast(&json).unwrap(), model);
