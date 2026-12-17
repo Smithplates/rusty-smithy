@@ -439,14 +439,20 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     )?;
     let mut model = resolver.model;
     let ordered = resolver.ordered;
-    let missing_members = resolver.missing_members;
+    let mut missing_members = resolver.missing_members;
     for (id, failed) in resolver.failed_member_targets {
         if let Some(declaration) = declarations.get_mut(&id) {
             declaration.failed_member_targets = failed;
         }
     }
     reconcile::check_generated(roots, &ordered, emit)?;
-    let expansion = selection.apply(&mut model, &mut declarations, &mut effective_origins, emit)?;
+    let expansion = selection.apply(
+        &mut model,
+        &mut declarations,
+        &mut effective_origins,
+        &mut missing_members,
+        emit,
+    )?;
     let unavailable = mixins
         .keys()
         .map(String::as_str)
@@ -461,29 +467,12 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         member_cases,
         emit,
     )?;
-    model.check_enums(&ordered, &origins, emit)?;
-    entity::Locations::check(
-        &entities,
+    let rejected = check_effective_shapes(
         &mut model,
+        &ordered,
+        &origins,
         &declarations,
-        entity::CheckPhase::ResourceFields,
-        Vec::new(),
-        emit,
-    )?;
-    let mut rejected = selector::Rejected::default();
-    model.check_indexes(&declarations, &origins, &entity_graphs, &mut rejected, emit)?;
-    let mut record = |diagnostic: Diagnostic| {
-        rejected.record(&diagnostic.kind);
-        emit(diagnostic)
-    };
-    model.check_aggregates(&ordered, &mut record)?;
-    model.check_defaults(&ordered, &origins, &mut record)?;
-    model.check_trait_values(&origins, &mut record)?;
-    entity::Locations::check(
         &entities,
-        &mut model,
-        &declarations,
-        entity::CheckPhase::Remaining,
         entity_graphs,
         emit,
     )?;
@@ -501,6 +490,44 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     )?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
+}
+
+fn check_effective_shapes<E>(
+    model: &mut Model,
+    ordered: &[(String, &str, aggregate::Origin<'_>)],
+    origins: &traits::Origins,
+    declarations: &Declarations<'_>,
+    entities: &BTreeMap<String, entity::Locations>,
+    entity_graphs: Vec<reconcile::Candidate<'_>>,
+    emit: &mut Emit<'_, E>,
+) -> Result<selector::Rejected, E> {
+    model.check_enums(ordered, origins, emit)?;
+    entity::Locations::check(
+        entities,
+        model,
+        declarations,
+        entity::CheckPhase::ResourceFields,
+        Vec::new(),
+        emit,
+    )?;
+    let mut rejected = selector::Rejected::default();
+    model.check_indexes(declarations, origins, &entity_graphs, &mut rejected, emit)?;
+    let mut record = |diagnostic: Diagnostic| {
+        rejected.record(&diagnostic.kind);
+        emit(diagnostic)
+    };
+    model.check_aggregates(ordered, &mut record)?;
+    model.check_defaults(ordered, origins, &mut record)?;
+    model.check_trait_values(origins, &mut record)?;
+    entity::Locations::check(
+        entities,
+        model,
+        declarations,
+        entity::CheckPhase::Remaining,
+        entity_graphs,
+        emit,
+    )?;
+    Ok(rejected)
 }
 
 fn resolve_shapes<'a, E>(

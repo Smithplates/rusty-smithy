@@ -53,7 +53,10 @@ name. The grammar permits whitespace between those tokens.
 
 Selector recovery restores unresolved edges, shares compatible named
 endpoints by shape ID, and adds anonymous edges after failed mixin expansion.
-Inherited members retain the consumer's namespace and shape name. A recovery
+Inherited members retain the consumer's namespace and shape name and the
+supplier's unresolved target ID. For both `$x` and `apply S$x`, Java
+`4a9450b` reports the unresolved target on both the mixin and consumer.
+Rust reports it once at the original reference. A recovery
 match must survive a concrete data kind where the graph has unknown data
 targets. Applications on unresolved members can also match through these
 concrete kinds directly. Recovery tries one kind at a time across generic
@@ -68,6 +71,9 @@ reference until the target is defined.
 Inequality alternatives are disjunctive. `[trait|(length) != 1, 2]` holds
 for every count, while `!= 1, 1` can fail for an error with only `@error`.
 Java `4a9450b` agrees for resolved errors with one and two traits.
+`[trait|error != client, server]` likewise holds for any required error
+value. Java accepts it and rejects its negation for both resolved values.
+With `i`, `client` and `CLIENT` count as one alternative.
 
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent

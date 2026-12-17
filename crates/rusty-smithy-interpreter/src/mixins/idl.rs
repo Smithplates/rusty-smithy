@@ -209,6 +209,7 @@ impl<'a> IdlSelection<'a> {
         model: &mut Model,
         declarations: &mut Declarations<'_>,
         origins: &mut TraitOrigins<'_>,
+        missing_members: &mut BTreeMap<String, String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<Expansion<'a>, E> {
         let mut expansion = Expansion::default();
@@ -227,7 +228,14 @@ impl<'a> IdlSelection<'a> {
                 let _ = expansion.available.insert(selection.id);
             }
         }
-        model.inherit_members(&self.selected, origins, Some(declarations));
+        model.inherit_members(
+            &self.selected,
+            origins,
+            Some(super::MemberIndex {
+                declarations,
+                missing_members,
+            }),
+        );
         for selection in self.selected {
             let id = selection.id;
             let declaration = &declarations[id];

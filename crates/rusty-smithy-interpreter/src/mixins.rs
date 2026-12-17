@@ -201,12 +201,31 @@ fn inherited_member_origins<'d, 'p>(
     names
 }
 
+struct MemberIndex<'a, 'd> {
+    declarations: &'a mut Declarations<'d>,
+    missing_members: &'a mut BTreeMap<String, String>,
+}
+
 fn index_effective_members(
     selection: &SelectedParents<'_>,
     local: &[ResolvedMember],
     suppliers: &HashMap<&str, &str>,
-    declarations: &mut Declarations<'_>,
+    index: &mut MemberIndex<'_, '_>,
 ) {
+    let MemberIndex {
+        declarations,
+        missing_members,
+    } = index;
+    // Expansion visits suppliers first. An elision has no target ID of its own.
+    if !missing_members.is_empty() {
+        for (name, parent) in suppliers {
+            if let Some(target) = missing_members.get(&format!("{parent}${name}")).cloned() {
+                let _ = missing_members
+                    .entry(format!("{}${name}", selection.id))
+                    .or_insert(target);
+            }
+        }
+    }
     let mut names = inherited_member_origins(
         selection.parents.iter().copied(),
         declarations,
@@ -522,14 +541,14 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn inherit_members(
+    fn inherit_members(
         &mut self,
         selected: &[SelectedParents<'_>],
         origins: &mut TraitOrigins<'_>,
-        mut declarations: Option<&mut Declarations<'_>>,
+        mut index: Option<MemberIndex<'_, '_>>,
     ) {
         for selection in selected {
-            self.inherit(selection, origins, declarations.as_deref_mut());
+            self.inherit(selection, origins, index.as_mut());
         }
         self.infer_enum_values();
     }
@@ -538,7 +557,7 @@ impl Model {
         &mut self,
         selection: &SelectedParents<'_>,
         origins: &mut TraitOrigins<'_>,
-        declarations: Option<&mut Declarations<'_>>,
+        index: Option<&mut MemberIndex<'_, '_>>,
     ) {
         let id = selection.id;
         let local = &self.shapes[id];
@@ -549,9 +568,7 @@ impl Model {
         for &parent in &selection.parents {
             let base = &self.shapes[parent];
             for field in base.members() {
-                if select_member(&mut slots, &mut fields, field, str::is_empty)
-                    && declarations.is_some()
-                {
+                if select_member(&mut slots, &mut fields, field, str::is_empty) && index.is_some() {
                     let _ = suppliers.insert(field.name.as_str(), parent);
                 }
                 let source = format!("{parent}${}", field.name);
@@ -576,8 +593,8 @@ impl Model {
                 }
             }
         }
-        if let Some(declarations) = declarations {
-            index_effective_members(selection, local.members(), &suppliers, declarations);
+        if let Some(index) = index {
+            index_effective_members(selection, local.members(), &suppliers, index);
         }
         for field in local.members() {
             let _ = select_member(&mut slots, &mut fields, field, str::is_empty);
