@@ -47,6 +47,13 @@ collision naming both IDs.
 Java reports `Model` at `depth.smithy:3:38` (fourth opener) and `Target`
 at `key.smithy:3:27` (map opener). Rust's preview parser rejects the fourth
 opener; assembly locates invalid keys at the key target itself.
+Named and inline maps report only the resolution error for an operation
+used as a key, following `5b79eca`. A bad key with a known collection or
+non-string data type still gets a key diagnostic when a different target
+fails to resolve.
+For `field: [Missing] = ["x"]`, both report only the unresolved leaf. With
+`list L { member: Missing }` and `field: L = ["x"]`, Rust also checks the
+default because `L` resolves. Java reports only the unresolved leaf.
 Java's `SyntheticShapeValidator` warns on the reserved prefix. Rust documents
 the recommendation and errors on actual collisions, with both source ranges.
 Generated shapes and members are outside Rust's `apply` lookup, so attempts

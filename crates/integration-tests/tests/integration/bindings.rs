@@ -20,7 +20,7 @@ fn preserves_binding_and_elision(prefix: &str, suffix: &str) {
         panic!()
     };
     let shape = match &shape.kind {
-        ShapeKind::Operation(properties) => {
+        ShapeKind::Operation { properties, .. } => {
             let (OperationPropertyKind::Input(OperationIo::Inline(io))
             | OperationPropertyKind::Output(OperationIo::Inline(io))) = &properties[0].kind
             else {
@@ -344,7 +344,7 @@ fn rejects_synthetic_resource_target_in_public_ast(resource_first: bool) {
     let StatementKind::Shape(operation) = &mut doc.statements[operation_index].kind else {
         panic!("expected Get")
     };
-    let ShapeKind::Operation(properties) = &mut operation.kind else {
+    let ShapeKind::Operation { properties, .. } = &mut operation.kind else {
         panic!("expected operation")
     };
     let OperationPropertyKind::Output(OperationIo::Inline(output)) = &mut properties[0].kind else {
@@ -459,8 +459,8 @@ fn checks_elided_target_visibility(namespace: &str, body: &str, role: &str, defi
 #[test_case("structure S for data#R {id: data#Derived}", "api", "data#Derived"; "explicit leaf with inherited private trait")]
 #[test_case("structure S with [data#Explicit] {id: data#Key}", "api", "data#Key"; "explicit override of private target")]
 #[test_case("use data#Key\noperation O {input := with [data#Nested] {id: Key}}", "api", "Key"; "imported explicit override in inline input")]
-#[test_case("structure S with [data#Fields] {}", "data", "$id"; "inherited only from resource mixin")]
-#[test_case("structure S with [data#Explicit] {}", "data", "id"; "inherited only from explicit parent target")]
+#[test_case("structure S with [data#Fields] {}", "api", "data#Fields"; "inherited only from resource mixin")]
+#[test_case("structure S with [data#Explicit] {}", "api", "data#Explicit"; "inherited only from explicit parent target")]
 #[test_case("operation O {input := with [data#Nested] {$id}}", "api", "$id"; "nested mixin in inline input")]
 #[test_case("structure S for data#R with [data#Fields] {$id}", "api", "$id"; "same private resource and mixin target")]
 #[test_case("resource Empty {}\nstructure S for Empty with [data#Fields] {$id}", "api", "$id"; "private mixin target with no resource field")]
@@ -476,29 +476,45 @@ fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str)
     let files = [("api", &api_doc), ("data", &data_doc)];
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none(), "{report:?}");
-    let [finding] = report.diagnostics.as_slice() else {
-        panic!("{report:?}");
-    };
-    let private = if token == "data#Derived" {
-        "Derived"
+    let (finding, rest) = report.diagnostics.split_first().unwrap();
+    let owner = if body.contains("operation") {
+        "api#OInput"
     } else {
-        "Key"
+        "api#S"
     };
-    assert_eq!(finding.kind, Kind::PrivateTarget(format!("data#{private}")));
+    let inherited = Kind::PrivateInheritedTarget {
+        member: format!("{owner}$id"),
+        target: "data#Key".into(),
+    };
     assert_eq!(finding.primary.source, file);
     let source = if file == "api" { &api } else { data };
     assert_eq!(&source[finding.primary.span.clone()], token);
     if file == "api" {
         assert_eq!(finding.primary.span.start, api.rfind(token).unwrap());
     }
-    let related = finding.related.as_ref().unwrap();
-    if token == "$id" && body.contains("for data#R") {
-        assert_eq!(related.source, "api");
-        assert_eq!(&api[related.span.clone()], "data#R");
+    if token == "$id" {
+        assert_eq!(finding.kind, Kind::PrivateTarget("data#Key".into()));
+        let related = finding.related.as_ref().unwrap();
+        if body.contains("for data#R") {
+            assert_eq!(related.source, "api");
+            assert_eq!(&api[related.span.clone()], "data#R");
+        } else {
+            assert_eq!(related.source, "data");
+            assert_eq!(related.span.start, data.find("Key").unwrap());
+        }
+        assert_eq!(rest, []);
+    } else if token == "data#Fields" || token == "data#Explicit" {
+        assert_eq!(finding.kind, inherited);
+        assert_eq!(rest, []);
     } else {
-        assert_eq!(related.source, "data");
-        assert_eq!(related.span.start, data.find(private).unwrap());
-        assert_eq!(&data[related.span.clone()], private);
+        let target = if token == "Key" { "data#Key" } else { token };
+        assert_eq!(finding.kind, Kind::UnknownTarget(target.into()));
+        if body.contains("with [") {
+            let [parent] = rest else { panic!("{report:?}") };
+            assert_eq!(parent.kind, inherited);
+        } else {
+            assert_eq!(rest, []);
+        }
     }
     let error = assemble(&files).unwrap_err();
     assert_eq!(error.source, file);
@@ -692,10 +708,11 @@ fn recursive_resource_property_converges() {
     assert!(model.traits["ns#S"].contains_key("smithy.api#sensitive"));
 }
 
-#[test]
-fn inconsistent_marker_cycle_terminates() {
+#[test_case(""; "isolated cycle")]
+#[test_case("@mixin structure Base {}\nstructure A with [Base] {next: A}\n"; "unrelated stable recursion")]
+fn inconsistent_marker_cycle_terminates(prefix: &str) {
     let source = format!(
-        "{HEADER}@mixin @input structure Fields {{id: Integer}}\n\
+        "{HEADER}{prefix}@mixin @input structure Fields {{id: Integer}}\n\
          resource R {{identifiers: {{id: String}} properties: {{id: S}}}}\n\
          structure S for R with [Fields] {{$id}}"
     );
@@ -707,6 +724,30 @@ fn inconsistent_marker_cycle_terminates() {
     assert_eq!(finding.kind, Kind::UnstableMixinTargets("ns#S".into()));
     assert_eq!(&source[finding.primary.span.clone()], "S");
     assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+}
+
+#[test_case("private"; "shadowed private")]
+#[test_case("input"; "shadowed input")]
+#[test_case("mixin"; "shadowed mixin")]
+fn resource_candidates_use_the_application_file_scope(marker: &str) {
+    let api = parse_document("namespace api\nstructure S for data#R {$id}").unwrap();
+    let data =
+        parse_document("namespace data\nresource R {identifiers: {id: Key}}\nstring Key").unwrap();
+    let traits =
+        parse_document(&format!("namespace tags\n@trait structure {marker} {{}}")).unwrap();
+    let apply = parse_document(&format!(
+        "namespace data\nuse tags#{marker}\napply Key @{marker}"
+    ))
+    .unwrap();
+    let model = assemble(&[
+        ("api", &api),
+        ("data", &data),
+        ("apply", &apply),
+        ("tags", &traits),
+    ])
+    .unwrap();
+    assert_eq!(model.shapes["api#S"].members()[0].target, "data#Key");
+    assert!(model.traits["data#Key"].contains_key(&format!("tags#{marker}")));
 }
 
 #[test_case("structure S for R with [M] {$id}"; "resource-bound consumer")]
