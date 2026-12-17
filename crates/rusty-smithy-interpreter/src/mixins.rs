@@ -15,7 +15,69 @@ use crate::{
 const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents = BTreeMap<String, Vec<String>>;
 pub(super) type MemberOrigins<'a> = BTreeMap<&'a str, (&'a str, &'a Member)>;
-pub(super) type Failures<'a> = BTreeMap<&'a str, (&'a str, Kind)>;
+
+#[derive(Default)]
+pub(super) struct Expansion<'a> {
+    pub unavailable: BTreeSet<&'a str>,
+    pub failures: BTreeMap<String, BTreeSet<(String, FailureCause)>>,
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum FailureCause {
+    UnknownTarget(String),
+    NotAMixin,
+    MixinKind,
+    Member {
+        // The reported parent conflicts with either an earlier parent or a local member.
+        earlier_parent: Option<String>,
+        name: String,
+        first_target: String,
+        second_target: String,
+        is_elided: bool,
+    },
+}
+
+impl FailureCause {
+    fn member(
+        earlier_parent: Option<&str>,
+        first: &ResolvedMember,
+        second: &ResolvedMember,
+        shape: Option<&Shape>,
+    ) -> Self {
+        Self::Member {
+            earlier_parent: earlier_parent.map(str::to_owned),
+            name: first.name.clone(),
+            first_target: first.target.clone(),
+            second_target: second.target.clone(),
+            is_elided: shape.is_some_and(|shape| elision_span(shape, &first.name).is_some()),
+        }
+    }
+
+    pub(super) fn diagnostic_kind(&self, id: &str, parent: &str) -> Kind {
+        match self {
+            Self::UnknownTarget(target) => Kind::UnknownTarget(target.clone()),
+            Self::NotAMixin => Kind::NotAMixin(parent.into()),
+            Self::MixinKind => Kind::MixinKind(parent.into()),
+            Self::Member {
+                name,
+                first_target,
+                second_target,
+                is_elided,
+                ..
+            } => {
+                if *is_elided {
+                    Kind::ConflictingElision {
+                        member: name.clone(),
+                        first: first_target.clone(),
+                        second: second_target.clone(),
+                    }
+                } else {
+                    Kind::MixinConflict(format!("{id}${name}"))
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn inherited_members<'a>(
     parents: &[String],
@@ -42,21 +104,25 @@ struct Cycle<'a> {
     start_position: usize,
 }
 
-fn order(parents: &Parents) -> Result<Vec<&str>, Cycle<'_>> {
+fn order<'a, E>(
+    parents: &'a Parents,
+    on_cycle: impl FnMut(Cycle<'a>) -> Result<(), E>,
+) -> Result<Vec<&'a str>, E> {
     dependency_order(
         parents.keys().map(String::as_str),
         |id| parents.get(id).map(Vec::as_slice),
-        |_| true,
+        on_cycle,
     )
 }
 
-fn dependency_order<'a>(
+fn dependency_order<'a, E>(
     starts: impl Iterator<Item = &'a str>,
     parents: impl Fn(&str) -> Option<&'a [String]>,
-    is_cycle_target: impl Fn(&str) -> bool,
-) -> Result<Vec<&'a str>, Cycle<'a>> {
+    mut on_cycle: impl FnMut(Cycle<'a>) -> Result<(), E>,
+) -> Result<Vec<&'a str>, E> {
     let mut complete = BTreeSet::new();
     let mut visiting = BTreeSet::new();
+    let mut blocked = BTreeSet::new();
     let mut ordered = Vec::new();
     for start in starts {
         if complete.contains(start) {
@@ -67,23 +133,32 @@ fn dependency_order<'a>(
         while let Some((id, next)) = stack.last_mut() {
             if let Some(parent) = parents(id).and_then(|edges| edges.get(*next)) {
                 *next += 1;
-                if parents(parent).is_some() && !complete.contains(parent.as_str()) {
+                if blocked.contains(parent.as_str()) && complete.contains(parent.as_str()) {
+                    let _ = blocked.insert(*id);
+                } else if parents(parent).is_some() && !complete.contains(parent.as_str()) {
                     if visiting.insert(parent.as_str()) {
                         stack.push((parent, 0));
-                    } else if is_cycle_target(parent) {
-                        return Err(Cycle {
+                    } else {
+                        let _ = blocked.insert(*id);
+                        on_cycle(Cycle {
                             from: id,
                             target: parent,
                             position: *next - 1,
                             start_position: stack[0].1 - 1,
-                        });
+                        })?;
                     }
                 }
             } else {
-                let _ = visiting.remove(*id);
-                let _ = complete.insert(*id);
-                ordered.push(*id);
+                let id = *id;
+                let _ = visiting.remove(id);
+                let _ = complete.insert(id);
                 let _ = stack.pop();
+                if !blocked.contains(id) {
+                    ordered.push(id);
+                } else if let Some(&(consumer, _)) = stack.last() {
+                    // A consumer cannot be expanded before all of its parents.
+                    let _ = blocked.insert(consumer);
+                }
             }
         }
     }
@@ -101,7 +176,13 @@ pub(super) fn repeated_cycle(id: &str, edges: &[String], parents: &Parents) -> O
             }
         },
         // Only a cycle through the replacement uses its outgoing edges.
-        |target| target == id,
+        |cycle| {
+            if cycle.target == id {
+                Err(cycle)
+            } else {
+                Ok(())
+            }
+        },
     )
     .err()
     .map(|cycle| cycle.start_position)
@@ -125,9 +206,9 @@ pub(super) fn index<'a, E>(
     declarations: &mut Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<&'a str>, E> {
-    let ordered = match order(parents) {
-        Ok(ids) => ids,
-        Err(cycle) => {
+    let mut reported = false;
+    let ordered = order(parents, |cycle| {
+        if !reported {
             let declaration = &declarations[cycle.from];
             emit(cycle_diagnostic(
                 declaration.source,
@@ -135,9 +216,10 @@ pub(super) fn index<'a, E>(
                 cycle.target,
                 cycle.position,
             ))?;
-            return Ok(Vec::new());
+            reported = true;
         }
-    };
+        Ok(())
+    })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
     for &id in &ordered {
@@ -147,24 +229,6 @@ pub(super) fn index<'a, E>(
         }
     }
     Ok(ordered)
-}
-
-pub(super) fn member_conflict(
-    id: &str,
-    shape: &Shape,
-    first: &ResolvedMember,
-    second: &ResolvedMember,
-) -> Kind {
-    let name = &first.name;
-    if elision_span(shape, name).is_some() {
-        Kind::ConflictingElision {
-            member: name.clone(),
-            first: first.target.clone(),
-            second: second.target.clone(),
-        }
-    } else {
-        Kind::MixinConflict(format!("{id}${name}"))
-    }
 }
 
 fn elision_span<'a>(shape: &'a Shape, name: &str) -> Option<&'a Range<usize>> {
@@ -202,34 +266,52 @@ pub(super) fn failure_diagnostic(
     }
 }
 
-pub(super) fn expand<'a, E>(
+pub(super) fn expand<'a, 'd, E>(
     model: &mut Model,
     ordered: &[&'a str],
     parents: &'a Parents,
-    declarations: &mut Declarations<'_>,
+    declarations: &mut Declarations<'d>,
+    member_cases: &mut BTreeMap<String, reconcile::MemberCases<'d>>,
     emit: &mut Emit<'_, E>,
-) -> Result<Failures<'a>, E> {
-    let mut failures = Failures::new();
+) -> Result<Expansion<'a>, E> {
+    let mut expansion = Expansion::default();
+    expansion
+        .unavailable
+        .extend(parents.keys().map(String::as_str));
+    for id in ordered {
+        let _ = expansion.unavailable.remove(id);
+    }
     for &id in ordered {
         let declaration = &declarations[id];
-        let conflict = |first: &ResolvedMember, second: &ResolvedMember| {
-            member_conflict(id, declaration.shape, first, second)
-        };
-        let inherited = if let Err((position, kind)) = model.inherit(id, &parents[id], conflict) {
+        if parents[id]
+            .iter()
+            .any(|parent| expansion.unavailable.contains(parent.as_str()))
+        {
+            let _ = expansion.unavailable.insert(id);
+        }
+        let inherited = if let Err((position, cause)) =
+            model.inherit(id, &parents[id], Some(declaration.shape))
+        {
             let parent = &parents[id][position];
+            let kind = cause.diagnostic_kind(id, parent);
             emit(failure_diagnostic(
                 declaration.source,
                 declaration.shape,
                 parent,
                 position,
-                kind.clone(),
+                kind,
                 declarations,
             ))?;
-            drop(failures.insert(id, (parent.as_str(), kind)));
+            let _ = expansion.unavailable.insert(id);
+            let _ = expansion
+                .failures
+                .entry(id.into())
+                .or_default()
+                .insert((parent.clone(), cause));
             MemberOrigins::new()
         } else {
             let inherited = inherited_members(&parents[id], declarations);
-            reconcile::check_inherited_cases(
+            member_cases.entry(id.into()).or_default().check(
                 id,
                 declaration.source,
                 declaration.shape,
@@ -245,7 +327,7 @@ pub(super) fn expand<'a, E>(
         }
     }
     model.infer_enum_values();
-    Ok(failures)
+    Ok(expansion)
 }
 
 fn inherit_traits(into: &mut Traits, from: &Traits) {
@@ -298,13 +380,14 @@ impl Model {
     /// # Errors
     /// Returns the first cycle, missing definition or incompatible mixin.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
-        let ordered = order(parents).map_err(|cycle| Kind::MixinCycle(cycle.target.into()))?;
+        let ordered = order(parents, |cycle| Err(Kind::MixinCycle(cycle.target.into())))?;
         self.inherit_shape_traits(&ordered, parents);
         for id in ordered {
-            self.inherit(id, &parents[id], |field, _| {
-                Kind::MixinConflict(format!("{id}${}", field.name))
-            })
-            .map_err(|(_, kind)| kind)?;
+            self.inherit(id, &parents[id], None)
+                .map_err(|(position, cause)| {
+                    let parent = parents[id].get(position).map_or(id, String::as_str);
+                    cause.diagnostic_kind(id, parent)
+                })?;
         }
         self.infer_enum_values();
         Ok(())
@@ -314,14 +397,14 @@ impl Model {
         &mut self,
         id: &str,
         parents: &[String],
-        conflict: impl FnMut(&ResolvedMember, &ResolvedMember) -> Kind,
-    ) -> Result<(), (usize, Kind)> {
+        shape: Option<&Shape>,
+    ) -> Result<(), (usize, FailureCause)> {
         let (key, mut local) = self
             .shapes
             .remove_entry(id)
-            .ok_or_else(|| (0, Kind::UnknownTarget(id.into())))?;
+            .ok_or_else(|| (0, FailureCause::UnknownTarget(id.into())))?;
         let mut inherited = BTreeMap::<String, Traits>::new();
-        let composed = self.compose(&mut local, parents, conflict, |parent, base, field| {
+        let composed = self.compose(&mut local, parents, shape, |parent, base, field| {
             let values = self.traits.get(&format!("{parent}${}", field.name));
             // A later implicit string value supersedes an earlier explicit value.
             if matches!(
@@ -355,9 +438,9 @@ impl Model {
         &self,
         local: &mut ResolvedShape,
         parents: &[String],
-        mut conflict: impl FnMut(&ResolvedMember, &ResolvedMember) -> Kind,
+        shape: Option<&Shape>,
         mut visit_inherited: impl FnMut(&str, &ResolvedShape, &ResolvedMember),
-    ) -> Result<(), (usize, Kind)> {
+    ) -> Result<(), (usize, FailureCause)> {
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = BTreeSet::new();
         let mut service = ResolvedService::default();
@@ -368,13 +451,13 @@ impl Model {
                 continue;
             }
             let Some(base) = self.shapes.get(parent) else {
-                return Err((position, Kind::UnknownTarget(parent.clone())));
+                return Err((position, FailureCause::UnknownTarget(parent.clone())));
             };
             if !self.is_mixin(parent) {
-                return Err((position, Kind::NotAMixin(parent.clone())));
+                return Err((position, FailureCause::NotAMixin));
             }
             if base.keyword() != local.keyword() {
-                return Err((position, Kind::MixinKind(parent.clone())));
+                return Err((position, FailureCause::MixinKind));
             }
             if let ResolvedShape::Operation(operation) = base {
                 errors.extend(operation.errors.iter().cloned());
@@ -382,9 +465,15 @@ impl Model {
                 service.overlay(base);
             }
             for field in base.members() {
-                if let Some(&(slot, _)) = slots.get(field.name.as_str()) {
+                if let Some(&(slot, earlier)) = slots.get(field.name.as_str()) {
                     if fields[slot].target != field.target {
-                        return Err((position, conflict(&fields[slot], field)));
+                        let cause = FailureCause::member(
+                            Some(&parents[earlier]),
+                            &fields[slot],
+                            field,
+                            shape,
+                        );
+                        return Err((position, cause));
                     }
                 } else {
                     let _ = slots.insert(&field.name, (fields.len(), position));
@@ -396,7 +485,10 @@ impl Model {
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
                 if fields[slot].target != field.target {
-                    return Err((position, conflict(&fields[slot], field)));
+                    return Err((
+                        position,
+                        FailureCause::member(None, &fields[slot], field, shape),
+                    ));
                 }
             } else {
                 fields.push(field.clone());

@@ -307,41 +307,12 @@ fn assemble_model<E>(
         roots,
     } = reconcile::index(files, emit)?;
     let mut applications = traits::Applications::default();
-    let mut bindings = Vec::with_capacity(files.len());
-    let mut mixins = BTreeMap::new();
-    let mut resources = BTreeMap::new();
-    let mut entities = entity::Locations::default();
-    for (&(source, document), shapes) in files.iter().zip(&candidates) {
-        let namespace = namespace(document);
-        let imports = resolve_imports(source, document, &declarations, emit)?;
-        let scope = Scope::File {
-            namespace,
-            imports: &imports,
-        };
-        // Resource fields use the resource file's imports, even for forward bindings.
-        for &shape in shapes
-            .iter()
-            .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
-        {
-            let id = format!("{namespace}#{}", shape.name.value);
-            if declarations
-                .get(&id)
-                .is_some_and(|d| std::ptr::eq(d.shape, shape))
-            {
-                if let ShapeKind::Resource(properties) = &shape.kind {
-                    let resource =
-                        entities.resolve(&id, source, scope, &declarations, properties, false);
-                    drop(resources.insert(id.clone(), resource));
-                }
-                if shape.mixins.is_empty() {
-                    continue;
-                }
-                let parents = reconcile::parents(shape, scope, &declarations);
-                drop(mixins.insert(id, parents));
-            }
-        }
-        bindings.push(imports);
-    }
+    let FileLinks {
+        bindings,
+        mixins,
+        resources,
+        mut entities,
+    } = resolve_file_links(files, &candidates, &declarations, emit)?;
     let order = mixins::index(&mixins, &mut declarations, emit)?;
     for (&(source, document), imports) in files.iter().zip(&bindings) {
         applications.collect(
@@ -384,12 +355,26 @@ fn assemble_model<E>(
     let mut model = resolver.model;
     let ordered = resolver.ordered;
     reconcile::check_generated(roots, &ordered, emit)?;
-    let failures = mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
-    reconcile::check_definitions(repeated, &model, &mixins, &declarations, &failures, emit)?;
-    let mut rejected = check_shape_semantics(&model, &ordered, &origins, &declarations, emit)?;
+    let unexpanded = reconcile::check_definitions(
+        repeated,
+        &mut model,
+        &mixins,
+        &order,
+        &mut declarations,
+        emit,
+    )?;
+    model.check_enums(&ordered, &origins, emit)?;
+    let mut rejected = selector::Rejected::default();
+    let mut record = |diagnostic: Diagnostic| {
+        rejected.record(&diagnostic.kind);
+        emit(diagnostic)
+    };
+    model.check_indexes(&declarations, &origins, &mut record)?;
+    model.check_aggregates(&ordered, &mut record)?;
+    model.check_defaults(&ordered, &origins, &mut record)?;
+    model.check_trait_values(&origins, &mut record)?;
     let before_entities = blocking.get();
-    entities.check(&model, &declarations, &mut rejected, emit)?;
-    // A broken service operation must be the sole blocking finding before selectors.
+    entity::Locations::check(&entities, &model, &declarations, emit)?;
     let only_entity_error = before_entities == 0 && blocking.get() == 1;
     model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
     model.check_selectors(
@@ -397,31 +382,63 @@ fn assemble_model<E>(
         &declarations,
         &invalid_io,
         &rejected,
-        only_entity_error && blocking.get() == 1,
+        selector::Recovery {
+            unavailable: &unexpanded,
+            service: only_entity_error && blocking.get() == 1,
+        },
         emit,
     )?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }
 
-fn check_shape_semantics<E>(
-    model: &Model,
-    ordered: &[(String, &str, aggregate::Origin<'_>)],
-    origins: &traits::Origins,
+#[derive(Default)]
+struct FileLinks<'a> {
+    bindings: Vec<BTreeMap<&'a str, &'a SpannedText>>,
+    mixins: mixins::Parents,
+    resources: BTreeMap<String, ResolvedShape>,
+    entities: BTreeMap<String, entity::Locations>,
+}
+
+fn resolve_file_links<'a, E>(
+    files: &[(&'a str, &'a Document)],
+    candidates: &[Vec<&Shape>],
     declarations: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
-) -> Result<selector::Rejected, E> {
-    model.check_enums(ordered, origins, emit)?;
-    let mut rejected = selector::Rejected::default();
-    let mut record = |diagnostic: Diagnostic| {
-        rejected.record(&diagnostic.kind);
-        emit(diagnostic)
+) -> Result<FileLinks<'a>, E> {
+    let mut links = FileLinks {
+        bindings: Vec::with_capacity(files.len()),
+        ..FileLinks::default()
     };
-    model.check_indexes(declarations, origins, &mut record)?;
-    model.check_aggregates(ordered, &mut record)?;
-    model.check_defaults(ordered, origins, &mut record)?;
-    model.check_trait_values(origins, &mut record)?;
-    Ok(rejected)
+    for (&(source, document), shapes) in files.iter().zip(candidates) {
+        let namespace = namespace(document);
+        let imports = resolve_imports(source, document, declarations, emit)?;
+        let scope = Scope::File {
+            namespace,
+            imports: &imports,
+        };
+        // Resource fields use the resource file's imports, even for forward bindings.
+        for &shape in shapes
+            .iter()
+            .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
+        {
+            let id = format!("{namespace}#{}", shape.name.value);
+            if !std::ptr::eq(declarations[&id].shape, shape) {
+                continue;
+            }
+            if let ShapeKind::Resource(properties) = &shape.kind {
+                let locations = links.entities.entry(id.clone()).or_default();
+                let resource = locations.resolve(source, scope, declarations, properties, false);
+                drop(links.resources.insert(id.clone(), resource));
+            }
+            if !shape.mixins.is_empty() {
+                let parents = reconcile::parents(shape, scope, declarations);
+                drop(links.mixins.insert(id, parents));
+            }
+        }
+        links.bindings.push(imports);
+    }
+    Ok(links)
 }
 
 fn resolve_shapes<'a, E>(
@@ -429,7 +446,7 @@ fn resolve_shapes<'a, E>(
     bindings: Vec<BTreeMap<&'a str, &'a SpannedText>>,
     candidates: Vec<Vec<&'a Shape>>,
     resolver: &mut target::Resolver<'a, '_>,
-    entities: &mut entity::Locations,
+    entities: &mut BTreeMap<String, entity::Locations>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<reconcile::Candidate<'a>>, E> {
     let declarations = resolver.declarations;
@@ -462,6 +479,7 @@ fn resolve_shapes<'a, E>(
             };
             let fields =
                 resolver.resolve_members(source, namespace, &imports, shape, names, emit)?;
+            let mut entity_locations = entity::Locations::default();
             let definition = match &shape.kind {
                 ShapeKind::Resource(properties) => {
                     if is_first {
@@ -470,10 +488,15 @@ fn resolve_shapes<'a, E>(
                             .push((id, source, aggregate::Origin::Named(shape)));
                         continue;
                     }
-                    entities.resolve(&id, source, scope, declarations, properties, false)
+                    entity_locations.resolve(source, scope, declarations, properties, false)
                 }
                 ShapeKind::Service(properties) => {
-                    entities.resolve(&id, source, scope, declarations, properties, true)
+                    let locations = if is_first {
+                        entities.entry(id.clone()).or_default()
+                    } else {
+                        &mut entity_locations
+                    };
+                    locations.resolve(source, scope, declarations, properties, true)
                 }
                 ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
                     properties,
@@ -516,6 +539,7 @@ fn resolve_shapes<'a, E>(
                     definition,
                     parents: parents
                         .unwrap_or_else(|| reconcile::parents(shape, scope, declarations)),
+                    entity_locations,
                 }),
             }
         }
