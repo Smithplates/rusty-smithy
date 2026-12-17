@@ -11,8 +11,9 @@ impl Model {
     /// # Errors
     /// Returns the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
+        let mut patterns = schema::Patterns::new();
         for root in self.shapes.keys() {
-            self.visit_defaults(root, |_, _, kind| match kind {
+            self.visit_defaults(root, &mut patterns, |_, _, kind| match kind {
                 Kind::InvalidBlobEncoding(_) | Kind::ZeroDefaultOutOfRange(..) => Ok(()),
                 _ => Err(kind),
             })?;
@@ -27,11 +28,12 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let location = |id: &str| crate::traits::location(origins, id, ID);
+        let mut patterns = schema::Patterns::new();
         for (root, source, origin) in ordered {
             let Origin::Named(shape) = origin else {
                 continue;
             };
-            self.visit_defaults(root, |index, id, kind| {
+            self.visit_defaults(root, &mut patterns, |index, id, kind| {
                 let primary = location(id).unwrap_or_else(|| {
                     let span = index
                         .and_then(|i| origin.local_member(&self.shapes[root], i))
@@ -53,14 +55,15 @@ impl Model {
         Ok(())
     }
 
-    fn visit_defaults<E>(
-        &self,
+    fn visit_defaults<'a, E>(
+        &'a self,
         root: &str,
+        patterns: &mut schema::Patterns<'a>,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         if let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value)
+            && let Some(kind) = self.default_finding(root, root, value, patterns)
         {
             report(None, root, kind)?;
         }
@@ -69,7 +72,7 @@ impl Model {
             let value = self.default_value(&id);
             let target = &member.target;
             let error = if matches!(shape, ResolvedShape::Structure(_)) {
-                self.member_default_error(&id, target, value)
+                self.member_default_error(&id, target, value, patterns)
             } else {
                 value.map(|_| Kind::InvalidDefaultTarget(id.clone()))
             };
@@ -84,8 +87,14 @@ impl Model {
         self.schema_traits(id).get(ID)
     }
 
-    fn member_default_error(&self, id: &str, target: &str, value: Option<&Value>) -> Option<Kind> {
-        let finding = value.and_then(|value| self.default_finding(id, target, value));
+    fn member_default_error<'a>(
+        &'a self,
+        id: &str,
+        target: &str,
+        value: Option<&Value>,
+        patterns: &mut schema::Patterns<'a>,
+    ) -> Option<Kind> {
+        let finding = value.and_then(|value| self.default_finding(id, target, value, patterns));
         if matches!(value, Some(Value::Null))
             || matches!(
                 finding,
@@ -106,7 +115,13 @@ impl Model {
         finding
     }
 
-    fn default_finding(&self, id: &str, target: &str, value: &Value) -> Option<Kind> {
+    fn default_finding<'a>(
+        &'a self,
+        id: &str,
+        target: &str,
+        value: &Value,
+        patterns: &mut schema::Patterns<'a>,
+    ) -> Option<Kind> {
         let shape = self.shapes.get(target);
         let keyword = shape
             .map(ResolvedShape::keyword)
@@ -128,13 +143,19 @@ impl Model {
             return Some(Kind::InvalidDefaultValue(id.to_owned()));
         }
         let member = (id != target).then(|| self.schema_traits(id));
-        let reason =
-            match schema::constraint_error(keyword, value, self.schema_traits(target), member)? {
-                schema::ConstraintError::InvalidBlobEncoding => {
-                    return Some(Kind::InvalidBlobEncoding(id.to_owned()));
-                }
-                schema::ConstraintError::Violation(reason) => reason,
-            };
+        let reason = match schema::constraint_error(
+            self,
+            patterns,
+            keyword,
+            value,
+            self.schema_traits(target),
+            member,
+        )? {
+            schema::ConstraintError::InvalidBlobEncoding => {
+                return Some(Kind::InvalidBlobEncoding(id.to_owned()));
+            }
+            schema::ConstraintError::Violation(reason) => reason,
+        };
         Some(match value {
             Value::Number(number) if metadata::compare_numbers(number, "0").is_eq() => {
                 Kind::ZeroDefaultOutOfRange(id.to_owned(), reason)

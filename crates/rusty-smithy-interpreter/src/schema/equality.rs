@@ -95,19 +95,13 @@ impl Model {
 
 fn normalize_number(kind: &str, value: &mut Value) {
     if let Value::String(text) = value {
-        let number = if kind == "timestamp" {
-            let Some(date) = defaults::parse_timestamp(text) else {
-                return;
-            };
-            let nanos = i128::from(date.timestamp()) * 1_000_000_000
-                + i128::from(date.timestamp_subsec_nanos());
-            format!("{nanos}e-9")
+        if kind == "timestamp" {
+            if let Some(key) = timestamp_key(text) {
+                *value = key;
+            }
         } else if is_valid_number(text) {
-            std::mem::take(text)
-        } else {
-            return;
-        };
-        *value = Value::Number(number);
+            *value = Value::Number(std::mem::take(text));
+        }
     }
     if let Value::Number(text) = value
         && kind != "bigInteger"
@@ -115,6 +109,34 @@ fn normalize_number(kind: &str, value: &mut Value) {
     {
         text.push_str("e0");
     }
+}
+
+fn timestamp_key(text: &str) -> Option<Value> {
+    let date = defaults::parse_timestamp(text)?;
+    let seconds = date.timestamp();
+    // Keep all accepted fractional digits; the parsed date only carries nanoseconds.
+    let fraction = text
+        .strip_suffix('Z')?
+        .split_once('.')
+        .map_or("", |(_, digits)| digits.trim_end_matches('0'));
+    if date.timestamp_subsec_nanos() >= 1_000_000_000 {
+        // Epoch values cannot represent the intervening leap second.
+        return Some(Value::String(format!("{seconds}:60.{fraction}")));
+    }
+    if fraction.is_empty() {
+        return Some(Value::Number(format!("{seconds}e0")));
+    }
+    if seconds >= 0 {
+        return Some(Value::Number(format!("{seconds}.{fraction}")));
+    }
+    // Convert a negative floor second plus a positive fraction to signed decimal.
+    let last = fraction.len() - 1;
+    let complement: String = fraction
+        .bytes()
+        .enumerate()
+        .map(|(i, digit)| char::from(b'9' - (digit - b'0') + u8::from(i == last)))
+        .collect();
+    Some(Value::Number(format!("-{}.{complement}", -seconds - 1)))
 }
 
 fn normalize_blob(text: &mut String) {

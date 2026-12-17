@@ -64,6 +64,8 @@ with `$version: "2.0"` and `namespace example.weather`:
 | `@trait blob t` / `@t("not base64!")` | Accept | Reject invalid encoding |
 | `@trait @uniqueItems list t { member: Blob }` / `@t(["AA==", "AB"])` | Accept | Same decoded byte |
 | `@trait @uniqueItems list t { member: Timestamp }` / `@t([-0.5, "1969-12-31T23:59:59.500Z"])` | Accept | Same instant |
+| `@trait @uniqueItems list t { member: Timestamp }` / `@t(["2020-01-01T00:00:00.1234567891Z", "2020-01-01T00:00:00.1234567892Z"])` | Reject fractional precision | Accept distinct instants |
+| `@trait @pattern("^.$") string t` / `@t("🌷")` | Match one code point | Flagless ECMAScript needs two UTF-16 code units |
 
 Rust follows the [aggregate rules](https://smithy.io/2.0/spec/aggregate-types.html),
 [length units](https://smithy.io/2.0/spec/constraint-traits.html#length-trait)
@@ -77,8 +79,15 @@ Both accept `@discriminated union U { a: V }` with `structure V {}` and
 resolve the omitted discriminator to `__type`; Java emits an unstable-trait
 warning. Both reject `@range(max:1)` on a float trait applied with `"Infinity"`
 or `"NaN"`, a pattern mismatch, and repeated identical `@uniqueItems` or `@auth`
-entries. Java applies both member and target patterns; Rust uses the member
-pattern when supplied. Rust evaluates ECMAScript patterns in Unicode mode.
+entries. Both accept `@pattern("^foo\\-bar$")` on `"foo-bar"` and reject
+`length` or `range` without either bound. Java applies both member and target
+patterns; Rust uses the member pattern when supplied and compiles each flagless
+ECMAScript pattern once per validation pass.
+
+Both reject malformed absolute `idRef` values and missing shapes when
+`failWhenMissing` is true. Rust checks effective member precedence, absolute
+root and member IDs, and existence; `idRef` selector evaluation is separate.
+Both accept a leap second and the following second as distinct list items.
 
 With the same probe header, `@mixin structure Fields { @required label: String }`,
 `@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`
