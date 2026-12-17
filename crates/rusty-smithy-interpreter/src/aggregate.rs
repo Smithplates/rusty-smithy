@@ -2,12 +2,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
 
-use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, prelude};
+use crate::shape_id::root_case_collision;
+use crate::{
+    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT, prelude,
+};
 
 use crate::defaults::ID as DEFAULT;
 
 pub(super) enum Origin<'a> {
-    Named(&'a Shape),
+    // Rejected member indices in syntax order, including inline operation I/O.
+    Named(&'a Shape, Vec<usize>),
     Inline {
         target: &'a Target,
         span: &'a std::ops::Range<usize>,
@@ -39,7 +43,7 @@ enum Position {
 impl Origin<'_> {
     fn member_target(&self, index: usize) -> Option<&Target> {
         match self {
-            Self::Named(shape) => shape.kind.members().get(index).map(|member| &member.target),
+            Self::Named(shape, _) => shape.kind.members().get(index).map(|member| &member.target),
             Self::Inline { target, .. } => match (target, index) {
                 (Target::List { member, .. }, 0) => Some(member),
                 (Target::Map { key, .. }, 0) => Some(key),
@@ -55,7 +59,7 @@ impl Origin<'_> {
             Position::Start | Position::End => None,
         };
         match self {
-            Self::Named(shape) => {
+            Self::Named(shape, _) => {
                 index
                     .and_then(|i| shape.kind.members().get(i))
                     .map_or(&shape.name.span, |member| {
@@ -83,9 +87,14 @@ impl Model {
     /// Check aggregate constraints after checking unique names and resolving targets.
     ///
     /// # Errors
-    /// Returns the first invalid member set, target type, default target or recursive definition.
+    /// Returns the first case-only ID collision, invalid member set, target type,
+    /// default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
+        let mut folded_ids = HashMap::new();
         for id in self.shapes.keys() {
+            if let Some(previous) = root_case_collision(id, &mut folded_ids) {
+                return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
+            }
             if let Some((_, kind)) = self
                 .aggregate_errors(id, &self.shapes[id], None)
                 .into_iter()
@@ -123,7 +132,7 @@ impl Model {
         if let Some((id, origin)) = &aggregate.definition {
             let rejected = match origin {
                 Origin::Inline { rejected, .. } => rejected.as_ref(),
-                Origin::Named(_) => None,
+                Origin::Named(..) => None,
             };
             let shape = rejected.unwrap_or_else(|| &self.shapes[id]);
             let mut errors = self.aggregate_errors(id, shape, Some(origin));
@@ -156,6 +165,11 @@ impl Model {
         shape: &ResolvedShape,
         origin: Option<&Origin<'_>>,
     ) -> Vec<(Position, DiagnosticKind)> {
+        let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
+        let rejected_members = match origin {
+            Some(Origin::Named(_, rejected)) => rejected.as_slice(),
+            _ => &[],
+        };
         let mut errors = Vec::new();
         if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && self
@@ -175,32 +189,39 @@ impl Model {
                 errors.push((Position::Start, DiagnosticKind::EmptyUnion(id.to_owned())));
                 return errors;
             }
+            ResolvedShape::Enum(_, members) if members.is_empty() => {
+                errors.push((Position::Start, DiagnosticKind::EmptyEnum(id.to_owned())));
+                return errors;
+            }
             _ => &[],
         };
+        let is_enum = matches!(shape, ResolvedShape::Enum(..));
         let mut names = HashSet::new();
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
-            let kind = if !required.is_empty() && !required.contains(&name) {
-                DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
-            } else if matches!(shape, ResolvedShape::Union(_) | ResolvedShape::Enum(..))
-                && !names.insert(name.to_ascii_lowercase())
-            {
+            let kind = if is_enum && target != UNIT {
+                DiagnosticKind::InvalidEnumTarget(format!("{id}${name}"))
+            } else if !names.insert(name.to_ascii_lowercase()) {
                 DiagnosticKind::MemberCaseCollision(format!("{id}${name}"))
-            } else if target == crate::UNIT
-                && !matches!(shape, ResolvedShape::Union(_) | ResolvedShape::Enum(..))
-            {
+            } else if !required.is_empty() && !required.contains(&name) {
+                DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
+            } else if target == UNIT && !is_enum && !matches!(shape, ResolvedShape::Union(_)) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if matches!(shape, ResolvedShape::Map(_))
                 && name == "key"
-                && let Some(non_string) =
-                    self.non_string_target(id, target, origin.and_then(|o| o.member_target(i)))
+                && let Some(non_string) = self.non_string_target(
+                    namespace,
+                    target,
+                    origin.and_then(|o| o.member_target(i)),
+                )
             {
                 DiagnosticKind::InvalidMapKey(non_string.to_owned())
             } else if !matches!(origin, Some(Origin::Inline { .. }))
                 && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(target))
+                    || rejected_members.binary_search(&i).is_err()
+                        && self.is_invalid_structure_default_target(namespace, target))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
             } else {
@@ -219,12 +240,16 @@ impl Model {
         errors
     }
 
-    // Unknown targets are already diagnosed during resolution.
-    pub(super) fn is_invalid_structure_default_target(&self, target: &str) -> bool {
+    // Leave unresolved and forbidden targets to the resolution diagnostic.
+    pub(super) fn is_invalid_structure_default_target(
+        &self,
+        namespace: &str,
+        target: &str,
+    ) -> bool {
         self.shapes.get(target).map_or_else(
             || {
-                prelude::lookup(target).is_some_and(|shape| {
-                    !matches!(shape.kind, "list" | "map")
+                prelude::member_target_from(target, namespace).is_some_and(|shape| {
+                    !matches!(shape.kind, "list" | "map" | "enum" | "intEnum")
                         && SimpleType::from_keyword(shape.kind).is_none()
                 })
             },
@@ -234,7 +259,7 @@ impl Model {
 
     fn non_string_target<'target>(
         &self,
-        container: &str,
+        namespace: &str,
         target: &'target str,
         syntax: Option<&Target>,
     ) -> Option<&'target str> {
@@ -255,12 +280,8 @@ impl Model {
                             | ResolvedShape::Enum(EnumKind::String, _)
                     )
             }
-            None => prelude::lookup(target).is_some_and(|shape| {
-                let namespace = container.split_once('#').map_or("", |(ns, _)| ns);
-                shape.is_visible_from(namespace)
-                    && !shape.is_trait
-                    && !matches!(shape.kind, "string" | "enum")
-            }),
+            None => prelude::member_target_from(target, namespace)
+                .is_some_and(|shape| !matches!(shape.kind, "string" | "enum")),
         };
         is_non_string.then_some(target)
     }
@@ -311,7 +332,11 @@ impl Model {
                         let _ = remaining.insert(id, count);
                     }
                 }
-                ResolvedShape::Union(fields) if !fields.is_empty() => {
+                ResolvedShape::Union(fields) if fields.is_empty() => {
+                    // The empty-union diagnostic already accounts for this failure.
+                    terminating.push(id);
+                }
+                ResolvedShape::Union(fields) => {
                     for field in fields {
                         if matches!(
                             self.shapes.get(&field.target),

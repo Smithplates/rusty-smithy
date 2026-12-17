@@ -1,122 +1,176 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::ops::Range;
 
-use rusty_smithy_ast::{MAX_INLINE_DEPTH, ShapeKind, SpannedText, Target};
+use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, Target};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, ImportBinding, MetadataValue, Model,
-    ResolvedMember, ResolvedShape, RootKind, Scope, ShapeId, SourceRange, UNIT,
+    Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
+    ResolvedShape, SourceRange, UNIT,
     aggregate::{Aggregate, Origin},
-    lookup_root, operation,
+    operation, root_case_collision,
 };
 
 type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
 
 pub(super) struct Resolver<'a, 'd> {
     declarations: &'d Declarations<'a>,
-    // Full folded IDs are for collision checking only; resolution stays case-sensitive.
-    origins: Option<BTreeMap<String, ShapeOrigin<'a>>>,
-    pub model: Model,
+    folded_ids: HashMap<String, String>,
+    origins: BTreeMap<String, ShapeOrigin<'a>>,
+    model: Model,
+    ordered: Vec<(&'a str, Aggregate<'a>)>,
 }
 
 impl<'a, 'd> Resolver<'a, 'd> {
-    pub(super) fn new(declarations: &'d Declarations<'a>, model: Model) -> Self {
+    pub(super) fn new(
+        declarations: &'d Declarations<'a>,
+        folded_ids: HashMap<String, String>,
+    ) -> Self {
         Self {
             declarations,
-            origins: None,
-            model,
+            folded_ids,
+            origins: BTreeMap::new(),
+            model: Model {
+                shapes: BTreeMap::new(),
+                metadata: BTreeMap::new(),
+                traits: BTreeMap::new(),
+            },
+            ordered: Vec::new(),
         }
     }
 
-    fn reserve(
+    pub(super) fn finish(self) -> (Model, Vec<(&'a str, Aggregate<'a>)>) {
+        (self.model, self.ordered)
+    }
+
+    pub(super) fn resolve_shape(
         &mut self,
-        id: &str,
-        source: &'a str,
-        span: &'a Range<usize>,
-    ) -> Option<ShapeOrigin<'a>> {
-        if let Some(&(source, shape)) = self.declarations.get(id) {
-            return Some((source, &shape.name.span));
-        }
-        let origins = self.origins.get_or_insert_with(|| {
-            self.declarations
-                .iter()
-                .map(|(id, &(file, shape))| (id.to_ascii_lowercase(), (file, &shape.name.span)))
-                .collect()
-        });
-        match origins.entry(id.to_ascii_lowercase()) {
-            Entry::Occupied(entry) if !self.model.shapes.contains_key(id) => Some(*entry.get()),
-            Entry::Occupied(_) => None,
-            Entry::Vacant(entry) => {
-                let _ = entry.insert((source, span));
-                None
-            }
-        }
-    }
-
-    fn resolve_leaf<E>(
-        &self,
-        source: &str,
-        namespace: &str,
-        imports: &BTreeMap<&str, ImportBinding<'_>>,
-        text: &SpannedText,
-        is_inline: bool,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<Option<String>, E> {
-        let scope = Scope::File { namespace, imports };
-        let (id, binding) = ShapeId::split(&text.value).resolve(scope, self.declarations);
-        let root = binding.map_or_else(
-            || lookup_root(&id, namespace, self.declarations),
-            |import| import.kind,
-        );
-        let traits = self.model.traits.get(&id);
-        let kind = if matches!(root, Some(RootKind::Trait))
-            || traits.is_some_and(|values| values.contains_key("smithy.api#trait"))
-        {
-            DiagnosticKind::TraitTarget(id.clone())
-        } else if root.is_none() {
-            DiagnosticKind::UnknownTarget(id.clone())
-        } else if self
-            .declarations
-            .get(&id)
-            .is_some_and(|(_, s)| matches!(s.kind, ShapeKind::Operation(_)))
-            || operation::is_io(traits)
-        {
-            DiagnosticKind::InvalidMemberTarget(id.clone())
-        } else {
-            return Ok(Some(id));
+        file: &FileResolver<'_, 'a>,
+        id: String,
+        shape: &'a Shape,
+        io_uses: &mut operation::IoUses,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let (fields, aggregate, rejected) = self.resolve_members(file, shape, diagnostics);
+        let definition = match &shape.kind {
+            ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
+                properties,
+                file,
+                io_uses,
+                &mut |id, shape, diagnostics| {
+                    let (fields, aggregate, rejected) =
+                        self.resolve_members(file, shape, diagnostics);
+                    self.insert_shape(
+                        file.source,
+                        id,
+                        shape,
+                        ResolvedShape::Structure(fields),
+                        aggregate,
+                        rejected,
+                    );
+                },
+                diagnostics,
+            )),
+            ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
+            ShapeKind::Enum { kind, .. } => ResolvedShape::Enum(*kind, fields),
+            ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
+            ShapeKind::List { .. } => ResolvedShape::List(fields),
+            ShapeKind::Map { .. } => ResolvedShape::Map(fields),
+            ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
-        emit(Diagnostic {
-            kind,
-            primary: SourceRange::new(source, &text.span),
-            related: binding.map(|import| SourceRange::new(source, &import.target.span)),
-        })?;
-        // Keep named edges for later diagnostics without interning invalid collections.
-        Ok((!is_inline).then_some(id))
+        self.insert_shape(file.source, id, shape, definition, aggregate, rejected);
     }
 
-    pub(super) fn resolve<E>(
+    fn insert_shape(
         &mut self,
         source: &'a str,
-        namespace: &str,
-        imports: &BTreeMap<&str, ImportBinding<'_>>,
+        id: String,
+        shape: &'a Shape,
+        definition: ResolvedShape,
+        mut aggregate: Aggregate<'a>,
+        rejected: Vec<usize>,
+    ) {
+        // Only the indexed named definition is checked. Keep inline descendants
+        // of duplicates for diagnostics.
+        if let Some(&(_, declared_shape)) = self.declarations.get(&id)
+            && std::ptr::eq(declared_shape, shape)
+            && let Entry::Vacant(entry) = self.model.shapes.entry(id)
+        {
+            aggregate.definition = Some((entry.key().clone(), Origin::Named(shape, rejected)));
+            let _ = entry.insert(definition);
+        }
+        self.ordered.push((source, aggregate));
+    }
+
+    fn resolve_members(
+        &mut self,
+        file: &FileResolver<'_, 'a>,
+        shape: &'a Shape,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (Vec<ResolvedMember>, Aggregate<'a>, Vec<usize>) {
+        let members = shape.kind.members();
+        let mut fields = Vec::with_capacity(members.len());
+        let mut aggregate = Aggregate::default();
+        let mut rejected = Vec::new();
+        for (index, member) in members.iter().enumerate() {
+            let (target, is_rejected, inline) = self.resolve(file, &member.target, 0, diagnostics);
+            aggregate.add_inline(index, inline);
+            if is_rejected {
+                rejected.push(index);
+            }
+            fields.push(ResolvedMember {
+                name: member.name.value.clone(),
+                target,
+            });
+        }
+        (fields, aggregate, rejected)
+    }
+
+    fn reserve(&mut self, id: &str, source: &'a str, span: &'a Range<usize>) -> Option<Diagnostic> {
+        // An exact generated ID is already interned. Named IDs always take precedence.
+        if self.origins.contains_key(id) {
+            return None;
+        }
+        let previous = if self.declarations.contains_key(id) || crate::is_prelude_id(id) {
+            id.to_owned()
+        } else if let Some(previous) = root_case_collision(id, &mut self.folded_ids) {
+            previous
+        } else {
+            let _ = self.origins.insert(id.to_owned(), (source, span));
+            return None;
+        };
+        let related = self
+            .declarations
+            .get(&previous)
+            .map(|&(file, shape)| (file, &shape.name.span))
+            .or_else(|| self.origins.get(&previous).copied());
+        Some(Diagnostic {
+            kind: DiagnosticKind::DuplicateShape(id.to_owned()),
+            primary: SourceRange::new(source, span),
+            related: related.map(|(file, original)| SourceRange::new(file, original)),
+        })
+    }
+
+    fn resolve(
+        &mut self,
+        file: &FileResolver<'_, 'a>,
         target: &'a Target,
         depth: usize,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(Option<String>, Aggregate<'a>), E> {
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (String, bool, Aggregate<'a>) {
         let mut aggregate = Aggregate::default();
         let (first, second, span) = match target {
-            Target::EnumValue(_) => return Ok((Some(UNIT.into()), aggregate)),
+            Target::EnumValue(_) => return (UNIT.into(), false, aggregate),
             Target::Absolute(text) | Target::Relative(text) => {
-                let id = self.resolve_leaf(source, namespace, imports, text, depth > 0, emit)?;
-                return Ok((id, aggregate));
+                let (id, rejected) = file.resolve_member_target(text, diagnostics);
+                return (id, rejected, aggregate);
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
-                emit(Diagnostic {
+                diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::InlineDepthExceeded,
-                    primary: SourceRange::new(source, span),
+                    primary: SourceRange::new(file.source, span),
                     related: None,
-                })?;
-                return Ok((None, aggregate));
+                });
+                return (String::new(), true, aggregate);
             }
             Target::List { member, span } => (("member", member), None, span),
             Target::Map { key, value, span } => (("key", key), Some(("value", value)), span),
@@ -124,12 +178,12 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let mut complete = true;
         let mut members = Vec::with_capacity(1 + usize::from(second.is_some()));
         for (index, (name, child)) in std::iter::once(first).chain(second).enumerate() {
-            let (id, inline) = self.resolve(source, namespace, imports, child, depth + 1, emit)?;
+            let (id, rejected, inline) = self.resolve(file, child, depth + 1, diagnostics);
             aggregate.add_inline(index, inline);
-            complete &= id.is_some();
+            complete &= !rejected;
             members.push(ResolvedMember {
                 name: name.into(),
-                target: id.unwrap_or_default(),
+                target: if rejected { String::new() } else { id },
             });
         }
         let shape = if second.is_some() {
@@ -137,18 +191,14 @@ impl<'a, 'd> Resolver<'a, 'd> {
         } else {
             ResolvedShape::List(members)
         };
-        let id = synthetic_id(namespace, &shape);
-        if complete && let Some((file, original)) = self.reserve(&id, source, span) {
-            emit(Diagnostic {
-                kind: DiagnosticKind::DuplicateShape(id.clone()),
-                primary: SourceRange::new(source, span),
-                related: Some(SourceRange::new(file, original)),
-            })?;
+        let id = synthetic_id(file.namespace, &shape);
+        if complete && let Some(diagnostic) = self.reserve(&id, file.source, span) {
+            diagnostics.push(diagnostic);
             complete = false;
         }
         let rejected = if complete {
             let Entry::Vacant(entry) = self.model.shapes.entry(id.clone()) else {
-                return Ok((Some(id), aggregate));
+                return (id, false, aggregate);
             };
             let _ = entry.insert(shape);
             let _previous = self.model.traits.entry(id.clone()).or_default().insert(
@@ -160,7 +210,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             // Validate rejected collections without adding their edges to the graph.
             Some(shape)
         };
-        let resolved = complete.then(|| id.clone());
+        let resolved = if complete { id.clone() } else { String::new() };
         aggregate.definition = Some((
             id,
             Origin::Inline {
@@ -169,7 +219,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 rejected,
             },
         ));
-        Ok((resolved, aggregate))
+        (resolved, !complete, aggregate)
     }
 }
 
