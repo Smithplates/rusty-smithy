@@ -14,11 +14,13 @@ fn has_member_targets(kind: &str) -> bool {
 enum TargetKind {
     Shape(&'static str),
     StringFamily,
+    Error,
 }
 
 fn target_kind(label: &str) -> TargetKind {
     TargetKind::Shape(match label {
-        "input" | "output" | "error" => "structure",
+        "input" | "output" => "structure",
+        "error" => return TargetKind::Error,
         "member" => "member",
         "resource" => "resource",
         "identifier" => return TargetKind::StringFamily,
@@ -47,6 +49,7 @@ pub(super) struct Vertex<'a> {
     pub id: VertexId,
     pub kind: &'static str,
     pub traits: &'a Traits,
+    pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
     forward: Vec<(&'static str, usize)>,
@@ -136,6 +139,7 @@ impl<'a> Graph<'a> {
             id,
             kind,
             traits,
+            required_trait: None,
             version: None,
             unresolved_member: false,
             forward: Vec::new(),
@@ -204,7 +208,7 @@ impl<'a> Graph<'a> {
                     continue;
                 }
                 TargetKind::Shape(kind) => kind != "dataType" && is_kind(kind, "dataType"),
-                TargetKind::StringFamily => true,
+                TargetKind::StringFamily | TargetKind::Error => true,
             };
             if !target.is_empty() && is_restricted_data {
                 let requirement = data_requirements.entry(target).or_insert(Some(kind));
@@ -279,6 +283,14 @@ impl<'a> Graph<'a> {
         let dest = self.nodes.len();
         let kind = match kind {
             TargetKind::Shape(kind) => kind,
+            TargetKind::Error => {
+                // Operation and service errors require @error, but the
+                // relationship says nothing about its client/server value.
+                self.push(id, "structure", &NO_TRAITS);
+                self.nodes[dest].required_trait = Some(crate::operation::ERROR);
+                let _ = self.edge(dest, "trait", crate::operation::ERROR);
+                return dest;
+            }
             TargetKind::StringFamily => {
                 self.string_targets.push(dest);
                 crate::aggregate::STRING_TARGET_KINDS[0]
