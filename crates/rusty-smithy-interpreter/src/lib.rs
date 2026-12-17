@@ -998,17 +998,17 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         roots: &mut PreparedRoots,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        if self.use_local {
-            let defaults = &mut roots.sources.defaults;
-            defaults.contested_members = expansion.local_mixins.contested_member_targets();
-            if !defaults.contested_members.is_empty()
+        let occurrences = &expansion.local_mixins.occurrences;
+        if self.use_local
+            && (occurrences.needs_default_checks()
                 || declarations.values().any(|d| {
-                    d.has_kind_conflict
-                        || (!d.repeats.is_empty() && matches!(d.shape.kind, ShapeKind::Enum { .. }))
-                })
-            {
-                defaults.track_locals();
-            }
+                    !d.repeats.is_empty() && matches!(d.shape.kind, ShapeKind::Enum { .. })
+                }))
+        {
+            roots
+                .sources
+                .defaults
+                .track_locals(std::rc::Rc::clone(occurrences));
         }
         for (file_index, ((&(source, document), state), mut syntax)) in self
             .files
@@ -1366,7 +1366,12 @@ impl<'d> FileResolver<'_, 'd> {
         remaining.merge(
             self.file_index,
             applications.into_iter().filter(|app| {
-                app.is_apply || app.id == mixins::MIXIN || !rejected.contains(&app.target)
+                app.is_apply
+                    || app.id == mixins::MIXIN
+                    || !local_mixins
+                        .occurrences
+                        .is_rejected(&app.target, self.file_index)
+                        .unwrap_or_else(|| rejected.contains(&app.target))
             }),
             |id| self.has_trait(id, TRAIT_ID),
             (self.declarations, Some(local_mixins)),

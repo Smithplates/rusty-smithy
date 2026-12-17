@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
@@ -23,7 +24,7 @@ pub(super) struct Sources {
     pub(super) incomplete_mixins: HashSet<String>,
     local: Option<HashMap<String, BTreeMap<usize, Vec<LocalDefault>>>>,
     pub(super) enum_wires: LocalWires,
-    pub(super) contested_members: HashSet<String>,
+    pub(super) occurrences: Rc<mixins::Occurrences>,
     checked_defaults: RefCell<HashSet<String>>,
     inherited: HashMap<String, HashMap<usize, InheritedDefault>>,
 }
@@ -45,8 +46,9 @@ struct LocalDefault {
 }
 
 impl Sources {
-    pub(super) fn track_locals(&mut self) {
+    pub(super) fn track_locals(&mut self, occurrences: Rc<mixins::Occurrences>) {
         self.local = Some(HashMap::new());
+        self.occurrences = occurrences;
     }
 
     pub(super) fn record_local(
@@ -72,23 +74,39 @@ impl Sources {
         }
     }
 
-    fn applications(
-        &self,
+    fn applications<'a>(
+        &'a self,
         id: &str,
         occurrence: DeclarationSite<'_, '_>,
-    ) -> impl Iterator<Item = (usize, &LocalDefault)> {
+    ) -> impl Iterator<Item = (usize, &'a LocalDefault)> {
         let (file, declaration) = occurrence;
+        self.applications_with_owner(id, declaration)
+            .filter(move |&(_, owner, _)| owner == file)
+            .map(|(application, _, local)| (application, local))
+    }
+
+    fn applications_with_owner<'a>(
+        &'a self,
+        id: &str,
+        declaration: &Declaration<'_>,
+    ) -> impl Iterator<Item = (usize, usize, &'a LocalDefault)> {
+        let external_owner = self.occurrences.external_owner(id, declaration.file_index);
         self.local
             .as_ref()
             .and_then(|members| members.get(id))
             .into_iter()
             .flatten()
-            .filter(move |&(&application, _)| {
-                application == file
-                    || (file == declaration.file_index
-                        && declaration.in_file(application).is_none())
+            .filter_map(move |(&file, applications)| {
+                let owner = if declaration.in_file(file).is_some() {
+                    file
+                } else {
+                    external_owner?
+                };
+                Some((file, owner, applications))
             })
-            .flat_map(|(&file, applications)| applications.iter().map(move |local| (file, local)))
+            .flat_map(|(file, owner, applications)| {
+                applications.iter().map(move |local| (file, owner, local))
+            })
     }
 
     fn direct_default(
@@ -96,9 +114,12 @@ impl Sources {
         id: &str,
         occurrence: DeclarationSite<'_, '_>,
     ) -> Option<&LocalDefault> {
-        self.applications(id, occurrence)
-            .map(|(_, local)| local)
-            .find(|local| local.complete)
+        let root = id.split_once('$').map_or(id, |(root, _)| root);
+        self.applications_with_owner(id, occurrence.1)
+            .find(|&(_, owner, local)| {
+                local.complete && self.occurrences.are_compatible(root, owner, occurrence.0)
+            })
+            .map(|(_, _, local)| local)
     }
 
     fn inherited_at(&self, id: &str, file: usize) -> Option<&InheritedDefault> {
@@ -171,7 +192,7 @@ impl Sources {
             .checked
             .get(target)?
             .get(&file)
-            .map(std::rc::Rc::as_ref)
+            .map(Rc::as_ref)
     }
 
     fn application_wires(
@@ -466,9 +487,13 @@ pub(super) fn check_occurrence<E>(
         checks,
     };
     let check = |id: &str, target: &str, index: Option<usize>, emit: &mut Emit<'_, E>| {
-        let is_resolved = index
-            .is_none_or(|i| scope.has_local_member_target(id, origin.member_target(definition, i)))
-            && !target.is_empty()
+        let is_resolved = index.is_none_or(|i| {
+            scope.has_local_member_target(
+                id,
+                origin.member_target(definition, i),
+                &checks.0.occurrences,
+            )
+        }) && !target.is_empty()
             && target != crate::UNIT;
         occurrence.check(
             id,
@@ -549,7 +574,7 @@ impl Occurrence<'_, '_, '_> {
                     InheritedDefault::Absent | InheritedDefault::Unavailable => None,
                 };
             }
-            if site.0 != site.1.file_index {
+            if site.0 != site.1.file_index || defaults.occurrences.is_incompatible(target) {
                 return None;
             }
         }
@@ -638,6 +663,10 @@ impl Occurrence<'_, '_, '_> {
         };
         let mut applications = defaults.applications(id, self.owner).peekable();
         if applications.peek().is_none() && is_complete {
+            if !is_member && defaults.direct_default(id, self.owner).is_some() {
+                // The compatible occurrence carrying the shared default checks it.
+                return Ok(());
+            }
             let inherited = match defaults.inherited_at(id, self.owner.0) {
                 Some(InheritedDefault::Unavailable) => return Ok(()),
                 Some(InheritedDefault::Known(value)) => Some(value),
