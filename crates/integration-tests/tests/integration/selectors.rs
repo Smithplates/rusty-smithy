@@ -169,12 +169,45 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not([trait|(length) >= 1]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot negate trait minimum")]
 #[test_case("operation:test(-[error]-> [trait|(length) > 0])", "@mark operation S { errors: [Missing] }", false; "missing error has positive trait count")]
 #[test_case("operation:test(-[error]-> [trait|(length) != 0])", "@mark operation S { errors: [Missing] }", false; "missing error has nonzero trait count")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) < 1]))", "@mark operation S { errors: [Missing] }", false; "trait count cannot fall below one")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) <= 0]))", "@mark operation S { errors: [Missing] }", false; "trait count cannot be nonpositive")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) = 0]))", "@mark operation S { errors: [Missing] }", false; "trait count cannot equal zero")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) = 0, 2]))", "@mark operation S { errors: [Missing] }", true; "trait count may match second alternative")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) <= 1]))", "@mark operation S { errors: [Missing] }", true; "trait count may equal minimum")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) > 1]))", "@mark operation S { errors: [Missing] }", true; "trait count may exceed minimum")]
+#[test_case("operation:test(-[error]-> [trait|(length)|(length) >= 1])", "@mark operation S { errors: [Missing] }", false; "trait count has decimal digits")]
+#[test_case("operation:test(-[error]-> [trait|(length)|(length) = 1])", "@mark operation S { errors: [Missing] }", true; "trait count need not have one digit")]
 #[test_case("operation:test(-[error]-> [trait|(length) = 1])", "@mark operation S { errors: [Missing] }", true; "missing error has no exact trait count")]
 #[test_case("operation:test(-[error]-> [trait|(length) != 2])", "@mark operation S { errors: [Missing] }", true; "missing error may have two traits")]
 #[test_case("operation:test(-[error]-> [trait|(length) != 1, 2])", "@mark operation S { errors: [Missing] }", false; "distinct inequalities cover every trait count")]
 #[test_case("operation:test(-[error]-> [trait|(length) != 1, 1])", "@mark operation S { errors: [Missing] }", true; "repeated inequality can miss the trait count")]
 #[test_case("operation:test(-[error]-> :not([trait|(length) != 1, 2]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive trait count alternatives")]
 #[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [Missing] }", true; "missing error has no known server value")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", false; "error union covers both values")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server], >))", "@mark operation S { errors: [Missing] }", false; "mixed union covers both errors")]
+#[test_case("operation:test(-[error]-> :test(>, [trait|error=server], [trait|error=client]))", "@mark operation S { errors: [Missing] }", false; "mixed test covers both errors")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=client], [trait|error=server], >)))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive mixed union")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=client], >)))", "@mark operation S { errors: [Missing] }", true; "cannot negate possible mixed union")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=other], < service)))", "@mark operation S { errors: [Missing] }", false; "negation requires both local and graph miss")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=other], < operation)))", "@mark operation S { errors: [Missing] }", true; "local miss cannot negate reverse traversal")]
+#[test_case("operation:test(-[error]-> :not(< service))", "@mark operation S { errors: [Missing] }", false; "negated traversal still checks graph")]
+#[test_case("operation:test(-[error]-> :not(< operation))", "@mark operation S { errors: [Missing] }", true; "negated traversal finds operation")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], > [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "traversal cannot complete local error coverage")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server], <) operation)", "@mark operation S { errors: [Missing] }", false; "mixed union still emits reverse neighbors")]
+#[test_case(&format!("operation:test(-[error]-> {}:is([trait|error=client], [trait|error=server]){})", ":test(".repeat(55), ")".repeat(55)), "@mark operation S { errors: [Missing] }", false; "deep local tests share one error choice")]
+#[test_case("operation:not(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive error union")]
+#[test_case("operation:test(-[error]-> :test([trait|error=client], [trait|smithy.api#error=server]))", "@mark operation S { errors: [Missing] }", false; "error test alternatives cover both values")]
+#[test_case("operation:test(-[error]-> :in(:each([trait|(values)=client], :not([trait|error=client]))))", "@mark operation S { errors: [Missing] }", false; "error membership covers complementary arms")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=client], [trait|error=server])))", "@mark operation S { errors: [Missing] }", true; "endpoint cannot negate exhaustive error union")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server][trait|error=client]))", "@mark operation S { errors: [Missing] }", true; "error arm cannot switch values")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server][trait|documentation ?= false]))", "@mark operation S { errors: [Missing] }", true; "error arm cannot assume optional trait absence")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server]:not([trait|documentation])))", "@mark operation S { errors: [Missing] }", true; "negated unknown trait cannot complete an error union")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S with [Missing] {}", false; "missing mixin can supply either error value")]
+#[test_case("operation:not(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S with [Missing] {}", false; "exhaustive union cannot guarantee a mixin edge")]
+#[test_case("operation:test(-[error]-> [trait|error|foo ?= false])", "@mark operation S { errors: [Missing] }", false; "error scalar lacks fields")]
+#[test_case("operation:not(-[error]-> [trait|smithy.api#error|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "cannot negate absent qualified error field")]
+#[test_case("operation:test(-[error]-> [trait|(values)|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "other projected traits may have fields")]
+#[test_case("operation:test(-[error]-> [trait|documentation|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "unknown trait field is not known absent")]
 #[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", false; "both legal error values match")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(first) = client, server])", "@mark operation S { errors: [Missing] }", true; "another trait value may precede error")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first) = smithy.api#error])", "@mark operation S { errors: [Missing] }", true; "another trait key may precede error")]
@@ -312,6 +345,8 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
 #[test_case("[var|e|trait|error != client, server]", false; "projected error differs from one alternative")]
 #[test_case("[var|e|trait|error != client, CLIENT i]", true; "projected folded alternatives may coincide")]
 #[test_case("[var|e|trait|(length) > 0]", false; "projected ordering uses its lower bound")]
+#[test_case("[var|e|trait|(length)|(length) >= 1]", false; "projected count has decimal digits")]
+#[test_case(":is([var|e|trait|error=client], [var|e|trait|error=server])", false; "captured alternatives retain the operation")]
 #[test_case("[@var|e: @{trait|(length)} != 0]", false; "scoped count retains its lower bound")]
 #[test_case("[@: 0 != @{var|e|trait|(length)}]", false; "right projected count retains its lower bound")]
 #[test_case("[@: @{var|input|trait|(length)} != @{var|e|trait|(length)}]", false; "two projections retain the right lower bound")]
@@ -321,6 +356,26 @@ fn projected_missing_error_count(assertion: &str, rejected: bool) {
             "operation $e(-[input,error]->) $input(-[input]->) [var|e|id|name=Missing] {assertion}"
         ),
         "structure Input {}\n@mark operation S { input: Input, errors: [Missing] }",
+        None,
+        rejected,
+    );
+}
+
+#[test_case(":is([trait|error=client], [trait|error=server]) $seen(*)", false; "union retains endpoint for downstream capture")]
+#[test_case(":is([trait|error=client], [var|e|trait|error=server]) $seen(*)", false; "local alternatives share a captured alias")]
+#[test_case(":test([trait|error=client], [var|e|trait|error=server]) $seen(*)", false; "test alternatives share a captured alias")]
+#[test_case(":not([trait|error=client]) $seen(*)", true; "streaming negation needs a definite miss")]
+#[test_case(":not([trait|(length)=0]) $seen(*)", false; "streaming negation recognizes impossible counts")]
+#[test_case(":is([trait|error=client], [trait|error=server], < operation $seen(*)) integer", false; "mixed union still runs traversal writes")]
+#[test_case(":is(*, *) $seen(:not([var|seen]))", true; "repeated local emissions both run downstream writes")]
+#[test_case(":is(:is(*, *), integer) $seen(:not([var|seen]))", true; "nested local emissions both run downstream writes")]
+#[test_case(":is(:is([trait|error=client], integer), [trait|error=server]) $seen(*)", false; "nested arms complete local coverage")]
+#[test_case(":test([trait|error=client], [trait|error=server], $seen(*))", true; "complete test coverage stops before later writes")]
+#[test_case(":not(:is([trait|error=client], < operation $seen(*) integer))", false; "uncertain negation still runs traversal writes")]
+fn streamed_error_effects(steps: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("operation $e(-[error]->) :not(${{e}} {steps} integer) [var|seen]"),
+        "@mark operation S { errors: [Missing] }",
         None,
         rejected,
     );
@@ -397,8 +452,28 @@ fn resolved_error_trait_key_sets(extra: &str, rejected: Option<&str>) {
     );
 }
 
+#[test]
+fn separate_errors_cannot_complete_each_others_union() {
+    let text = marked_selector_source(
+        "operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))",
+        "@mark operation S { errors: [A, B] }",
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let [first, second, error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(&first.kind, DiagnosticKind::UnknownTarget(id) if id == "example#A"));
+    assert!(matches!(&second.kind, DiagnosticKind::UnknownTarget(id) if id == "example#B"));
+    assert!(
+        matches!(&error.kind, DiagnosticKind::InvalidTraitTarget {target, ..} if target == "example#S")
+    );
+    assert_eq!(&text[error.primary.span.clone()], "@mark");
+}
+
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
 #[test_case("operation -[error]-> [trait|error] < member", "operation Go { errors: [Missing] }", false; "compatible member shares the required error vertex")]
+#[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server]) < member", "operation Go { errors: [Missing] }", false; "error union retains shared endpoint for reverse traversal")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]
 #[test_case("service -[operation]-> operation < member", "service Api { operations: [Missing] }", true; "incompatible roles cannot share a missing vertex")]
@@ -903,6 +978,11 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("map:test(> [id|member=key] > :not(string))", "@mark map S { key: Key, value: String }\nstring Key", Some("example#S"); "resolved map key rejects negated string")]
 #[test_case("operation:test(-[error]-> structure)", "@mixin operation Base { errors: [Failure] }\n@error(\"client\") structure Failure {}\n@mark operation S with [Base] {}", None; "valid operation mixin supplies an error edge")]
 #[test_case("operation:test(-[error]-> [trait|error])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "resolved error has required trait")]
+#[test_case("operation:test(-[error]-> [trait|error|(length)|(length)=1])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "resolved error length has one digit")]
+#[test_case("operation:test(-[error]-> [trait|error|(length)|(length)=6])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "length of length differs from original length")]
+#[test_case("[trait|documentation|(length)|(length)=2]", "@mark @documentation(\"0123456789\") string S", None; "two digit documentation length")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server])[trait|error|foo ?= false])", "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "resolved server matches error union and lacks fields")]
+#[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "resolved client cannot match server")]
 #[test_case("operation:test(-[error]-> :not([trait|error]))", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "resolved error fails negated presence")]
 #[test_case("structure:test(> member > dataType)", "@mixin structure Base { x: String }\n@mark structure S with [Base] {}", None; "valid aggregate mixin supplies a member target")]
 #[test_case("[trait|'example#info']", NULL_DOCUMENT_TRAIT, None; "applied null document trait exists")]

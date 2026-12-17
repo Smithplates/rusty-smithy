@@ -35,18 +35,91 @@ pub(super) struct Comparison<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Scope<'a> {
+pub(super) struct Scope<'a> {
     context: Option<&'a Context<'a>>,
-    endpoint: &'a OnceCell<&'a Vertex<'a>>,
+    endpoint: &'a OnceCell<*const ()>,
     error: &'static str,
+}
+
+#[derive(Default)]
+pub(super) struct Coverage {
+    endpoint: OnceCell<*const ()>,
+    client: bool,
+    server: bool,
+}
+
+#[derive(PartialEq)]
+pub(super) enum Arm {
+    Miss,
+    Individual,
+    Combined,
+}
+
+impl Coverage {
+    // Stream arms in order. Emit once when complementary local arms cover
+    // the endpoint; individually guaranteed arms still emit independently.
+    pub(super) fn include(
+        &mut self,
+        context: &Context<'_>,
+        node: &Vertex<'_>,
+        arm: &super::Selector<'_>,
+    ) -> Arm {
+        let [client, server] = choices(Some(context), &self.endpoint, |scope| {
+            arm.local_match(node, scope)
+        })
+        .map(|result| result == Some(true));
+        if client && server {
+            self.client = true;
+            self.server = true;
+            return Arm::Individual;
+        }
+        let complete = self.client && self.server;
+        self.client |= client;
+        self.server |= server;
+        if !complete && self.client && self.server {
+            Arm::Combined
+        } else {
+            Arm::Miss
+        }
+    }
+}
+
+pub(super) fn alternatives(
+    context: Option<&Context<'_>>,
+    check: impl Fn(Scope<'_>) -> Option<bool>,
+) -> Option<bool> {
+    let [client, server] = choices(context, &OnceCell::new(), check);
+    client.filter(|result| Some(*result) == server)
+}
+
+fn choices(
+    context: Option<&Context<'_>>,
+    endpoint: &OnceCell<*const ()>,
+    check: impl Fn(Scope<'_>) -> Option<bool>,
+) -> [Option<bool>; 2] {
+    let scope = Scope {
+        context,
+        endpoint,
+        error: "client",
+    };
+    let client = check(scope);
+    let server = if endpoint.get().is_some() {
+        check(Scope {
+            error: "server",
+            ..scope
+        })
+    } else {
+        client
+    };
+    [client, server]
 }
 
 impl<'a> Scope<'a> {
     fn error_value(self, vertex: &'a Vertex<'a>) -> Part<'a> {
         // Only aliases of the same endpoint share a choice. Retain
         // guaranteed lengths for other errors without branching again.
-        let endpoint = self.endpoint.get_or_init(|| vertex);
-        if std::ptr::eq(*endpoint, vertex) {
+        let identity = std::ptr::from_ref(vertex).cast();
+        if *self.endpoint.get_or_init(|| identity) == identity {
             Part::Text(self.error)
         } else {
             Part::UnknownText(Some(self.error.len()))
@@ -81,6 +154,17 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
+    fn id_property<'a>(id: &'a str, property: &str) -> Option<&'a str> {
+        let (namespace, name) = id.split_once('#')?;
+        let member = name.split_once('$');
+        match property {
+            "namespace" => Some(namespace),
+            "name" => Some(member.map_or(name, |(root, _)| root)),
+            "member" => member.map(|(_, field)| field),
+            _ => None,
+        }
+    }
+
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
         match (self, segment) {
             // Bindings belong to the traversal, even on an anonymous recovery vertex.
@@ -111,8 +195,12 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::RequiredTrait(..), Segment::Length) => out.push(Self::PositiveLength),
             (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
+            (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
+            (
+                Self::RequiredTrait(..) | Self::UnknownLength | Self::PositiveLength,
+                Segment::Length,
+            ) => out.push(Self::PositiveLength),
             (Self::PartialId(_) | Self::UnknownText(None), Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
@@ -143,15 +231,7 @@ impl Part<'_> {
                 out.push(Self::Length(value.chars().count()));
             }
             (Self::Id(id), Key(property)) => {
-                if let Some((namespace, name)) = id.split_once('#') {
-                    let member = name.split_once('$');
-                    match property {
-                        "namespace" => out.push(Self::Text(namespace)),
-                        "name" => out.push(Self::Text(member.map_or(name, |(root, _)| root))),
-                        "member" => out.extend(member.map(|(_, field)| Self::Text(field))),
-                        _ => {}
-                    }
-                }
+                out.extend(Self::id_property(id, property).map(Self::Text));
             }
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::Node(Value::Object(map)), Segment::Keys) => {
@@ -343,21 +423,14 @@ impl Attribute<'_> {
     }
 
     pub(super) fn matches(&self, vertex: &Vertex<'_>, context: Option<&Context<'_>>) -> bool {
-        let endpoint = OnceCell::new();
-        let check = |error| {
-            self.matches_shape(
-                vertex,
-                Scope {
-                    context,
-                    endpoint: &endpoint,
-                    error,
-                },
-            )
-        };
-        check("client") && (endpoint.get().is_none() || check("server"))
+        alternatives(context, |scope| self.matches_shape(vertex, scope)) == Some(true)
     }
 
-    fn matches_shape<'a>(&'a self, vertex: &'a Vertex<'a>, scope: Scope<'a>) -> bool {
+    pub(super) fn matches_shape<'a>(
+        &'a self,
+        vertex: &'a Vertex<'a>,
+        scope: Scope<'a>,
+    ) -> Option<bool> {
         let root = Part::Shape(vertex, scope);
         match self {
             Self::Plain(path, comparison) => {
@@ -365,27 +438,33 @@ impl Attribute<'_> {
                     && vertex.required_trait.is_none()
                     && comparison.is_none()
                 {
-                    return vertex
-                        .traits
-                        .is_some_and(|map| trait_value(map, id).is_some());
+                    return Some(
+                        vertex
+                            .traits
+                            .is_some_and(|map| trait_value(map, id).is_some()),
+                    );
                 }
-                let Some(lhs) = Resolved::resolve(root, path) else {
-                    return false;
-                };
-                comparison
-                    .as_ref()
-                    .map_or_else(|| !lhs.parts.is_empty(), |test| test.matches(&lhs, root))
+                let lhs = Resolved::resolve(root, path)?;
+                comparison.as_ref().map_or_else(
+                    || Some(!lhs.parts.is_empty()),
+                    |test| test.result(&lhs, root),
+                )
             }
             // Bind once per element, not once per assertion.
             Self::Scoped(path, assertions) => {
-                Resolved::resolve(root, path).is_some_and(|resolved| {
-                    resolved.parts.into_iter().any(|scope| {
-                        assertions.iter().all(|(lhs, test)| {
-                            lhs.resolve(scope)
-                                .is_some_and(|value| test.matches(&value, scope))
-                        })
-                    })
-                })
+                let resolved = Resolved::resolve(root, path)?;
+                let matched = super::local_result(
+                    resolved.parts.into_iter().map(|scope| {
+                        super::local_result(
+                            assertions
+                                .iter()
+                                .map(|(lhs, test)| test.result(&lhs.resolve(scope)?, scope)),
+                            false,
+                        )
+                    }),
+                    true,
+                );
+                matched.filter(|matched| *matched || !resolved.incomplete)
             }
         }
     }
@@ -401,7 +480,36 @@ impl Operand<'_> {
 }
 
 impl Comparison<'_> {
-    fn matches<'a>(&'a self, lhs: &Resolved<'a>, scope: Part<'a>) -> bool {
+    fn result(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> Option<bool> {
+        if self.matches(lhs, scope) {
+            return Some(true);
+        }
+        if lhs.incomplete {
+            return None;
+        }
+        if let [Part::PositiveLength] = lhs.parts.as_slice() {
+            let impossible = self.values.iter().all(|value| {
+                let Operand::Literal(text) = value else {
+                    return false;
+                };
+                match self.operator {
+                    "=" => !is_positive_length_text(text),
+                    "<" | "<=" => !compare(
+                        &Part::Length(1),
+                        &Part::Text(text),
+                        self.operator,
+                        self.insensitive,
+                    ),
+                    "?=" => true,
+                    _ => false,
+                }
+            });
+            return impossible.then_some(false);
+        }
+        (!lhs.parts.iter().any(Part::is_unknown)).then_some(false)
+    }
+
+    fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
         if self.operator == "!=" {
             let has_required_value = lhs.parts.iter().any(|part| {
@@ -520,7 +628,7 @@ fn is_positive_length_text(text: &str) -> bool {
     matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
 }
 
-fn compare<'a>(a: &Part<'a>, b: &Part<'a>, operator: &str, insensitive: bool) -> bool {
+fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     // Only the lower bound is known. Never substitute it for an exact count.
     if matches!(a, Part::PositiveLength) && matches!(operator, ">" | ">=") {
         return compare(&Part::Length(1), b, operator, insensitive);

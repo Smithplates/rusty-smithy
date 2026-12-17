@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use super::{
-    Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk, graph::Vertex, is_kind,
+    Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
+    attribute::{Arm, Coverage, alternatives},
+    graph::Vertex,
+    is_kind,
 };
 
 impl Step<'_> {
@@ -56,6 +59,7 @@ struct PredicateEffect<'a> {
 
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
+    has_errors: bool,
     bindings: Rc<Bindings<'a>>,
     writes: usize,
     // Predicate addresses are stable for the lifetime of the borrowed selector.
@@ -82,7 +86,7 @@ struct Frame<'a> {
 
 enum Source<'a> {
     Shapes(Shapes<'a>),
-    Union(usize, std::slice::Iter<'a, Selector<'a>>),
+    Union(usize, std::slice::Iter<'a, Selector<'a>>, Coverage),
     Recursive(&'a [Step<'a>], VecDeque<usize>, Matches),
     TopDown(&'a [Predicate<'a>], Walk<'a>),
 }
@@ -125,13 +129,30 @@ impl<'a> Frame<'a> {
         let receiver = Some(index);
         match &mut self.source {
             Source::Shapes(values) => Some((values.next()?, self.tail)),
-            Source::Union(i, args) => {
+            Source::Union(i, args, coverage) => {
                 self.seen.clear();
                 self.reads.clear();
+                let node = &context.graph.nodes[*i];
+                let arg = loop {
+                    let arg = args.next()?;
+                    if !context.has_errors || !arg.is_local() {
+                        break arg;
+                    }
+                    match coverage.include(context, node, arg) {
+                        Arm::Miss => {}
+                        // Nested unions can emit multiple times before a write.
+                        Arm::Individual
+                            if arg.steps.iter().any(|step| matches!(step, Step::Union(_))) =>
+                        {
+                            break arg;
+                        }
+                        _ => return Some((*i, self.tail)),
+                    }
+                };
                 Some((
                     *i,
                     Path {
-                        steps: &args.next()?.steps,
+                        steps: &arg.steps,
                         receiver,
                     },
                 ))
@@ -185,6 +206,9 @@ impl<'a> Frame<'a> {
 pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) -> Matches {
     let mut context = Context {
         graph,
+        has_errors: graph.nodes[graph.root_count..]
+            .iter()
+            .any(|node| node.required_trait.is_some()),
         bindings: Rc::default(),
         writes: 0,
         predicates: BTreeMap::new(),
@@ -332,8 +356,29 @@ impl<'a> Context<'a> {
                     }
                     Step::Type(name) => is_kind(graph.nodes[i].kind, name),
                     Step::Attribute(attr) => attr.matches(&graph.nodes[i], Some(self)),
-                    Step::Test(args) => args.iter().any(|arg| self.test(i, arg, false)),
-                    Step::Not(arg) => !self.test(i, arg, false),
+                    Step::Test(args) => {
+                        let mut coverage = Coverage::default();
+                        args.iter().any(|arg| {
+                            if self.has_errors && arg.selector.is_local() {
+                                coverage.include(self, &graph.nodes[i], &arg.selector) != Arm::Miss
+                            } else {
+                                self.test(i, arg, false)
+                            }
+                        })
+                    }
+                    Step::Not(arg) | Step::In(arg)
+                        if self.has_errors && arg.selector.is_local() =>
+                    {
+                        alternatives(Some(self), |scope| step.local_match(&graph.nodes[i], scope))
+                            == Some(true)
+                    }
+                    Step::Not(arg) => {
+                        let possible = self.has_errors
+                            && alternatives(Some(self), |scope| {
+                                arg.selector.local_match(&graph.nodes[i], scope)
+                            }) != Some(false);
+                        !self.test(i, arg, false) && !possible
+                    }
                     Step::In(arg) => self.test(i, arg, true),
                     _ => {
                         let owner = &mut pending[path.receiver.unwrap_or(0)];
@@ -374,7 +419,7 @@ impl<'a> Context<'a> {
                 let values = Rc::clone(self.bindings.get(name)?);
                 Source::Shapes(Box::new(shared_shapes(values)))
             }
-            Step::Union(args) => Source::Union(i, args.iter()),
+            Step::Union(args) => Source::Union(i, args.iter(), Coverage::default()),
             // A receiver or a downstream write can observe discovery order.
             // Only split the seed from the frontier for a read-only tail.
             Step::Recursive(arg, cache)

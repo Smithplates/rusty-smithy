@@ -9,7 +9,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
     indexes, traits,
 };
-use graph::Graph;
+use graph::{Graph, Vertex};
 
 mod attribute;
 mod graph;
@@ -135,6 +135,21 @@ enum Step<'a> {
     TopDown(Vec<Predicate<'a>>),
 }
 
+// An unknown arm cannot prove a match or its negation. A true alternative
+// decides a union; a false filter decides a sequence.
+fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> Option<bool> {
+    let mut result = Some(!decisive);
+    for value in results {
+        if value == Some(decisive) {
+            return value;
+        }
+        if value.is_none() {
+            result = None;
+        }
+    }
+    result
+}
+
 impl Step<'_> {
     fn is_simple_filter(&self) -> bool {
         matches!(self, Self::Type(_) | Self::Attribute(_))
@@ -144,6 +159,40 @@ impl Step<'_> {
     fn is_single_filter(&self) -> bool {
         (self.is_simple_filter() || matches!(self, Self::Test(_) | Self::Not(_) | Self::In(_)))
             && !self.uses_variables()
+    }
+
+    // Local arms either retain their input or emit nothing. Keep one error
+    // value through the entire expression, never across a traversal.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Type(_) | Self::Attribute(_) => true,
+            Self::Union(args) => args.iter().all(Selector::is_local),
+            Self::Test(args) => args.iter().all(|arg| arg.selector.is_local()),
+            Self::Not(arg) | Self::In(arg) => arg.selector.is_local(),
+            _ => false,
+        }
+    }
+
+    fn local_match(&self, node: &Vertex<'_>, error: attribute::Scope<'_>) -> Option<bool> {
+        match self {
+            Self::Type(name) => Some(is_kind(node.kind, name)),
+            Self::Attribute(attr) => attr.matches_shape(node, error),
+            Self::Union(args) => {
+                local_result(args.iter().map(|arg| arg.local_match(node, error)), true)
+            }
+            Self::Test(args) => local_result(
+                args.iter().map(|arg| arg.selector.local_match(node, error)),
+                true,
+            ),
+            // No local output does not rule out a traversal match.
+            Self::Not(arg) if arg.selector.is_local() => {
+                arg.selector.local_match(node, error).map(|value| !value)
+            }
+            Self::Not(_) => None,
+            Self::In(arg) => arg.selector.local_match(node, error),
+            // Traversals contribute only to graph evaluation.
+            _ => Some(false),
+        }
     }
 
     fn is_filter(&self) -> bool {
@@ -158,6 +207,19 @@ impl Step<'_> {
             | Self::In(_) => true,
             _ => false,
         }
+    }
+}
+
+impl Selector<'_> {
+    fn is_local(&self) -> bool {
+        self.steps.iter().all(Step::is_local)
+    }
+
+    fn local_match(&self, node: &Vertex<'_>, error: attribute::Scope<'_>) -> Option<bool> {
+        local_result(
+            self.steps.iter().map(|step| step.local_match(node, error)),
+            false,
+        )
     }
 }
 
@@ -430,6 +492,44 @@ impl Graph<'_> {
     }
 
     fn advance(&self, step: &Step<'_>, mut current: Rc<Matches>, goal: Goal) -> Output {
+        if matches!(
+            step,
+            Step::Attribute(_) | Step::Union(_) | Step::Test(_) | Step::Not(_) | Step::In(_)
+        ) && current
+            .range(self.root_count..)
+            .any(|&i| self.nodes[i].required_trait.is_some())
+        {
+            let local = step.is_local();
+            let mut retained = Matches::new();
+            Rc::make_mut(&mut current).retain(|&i| {
+                let node = &self.nodes[i];
+                if node.required_trait.is_none() {
+                    return true;
+                }
+                // Negation needs both a definite local miss and a graph miss.
+                if let Step::Not(arg) = step
+                    && !local
+                {
+                    return attribute::alternatives(None, |scope| {
+                        arg.selector.local_match(node, scope)
+                    }) == Some(false);
+                }
+                if attribute::alternatives(None, |scope| step.local_match(node, scope))
+                    == Some(true)
+                {
+                    let _ = retained.insert(i);
+                }
+                // Mixed unions can also emit vertices reached by traversal.
+                !local
+            });
+            let mut output = self.advance_graph(step, current, goal);
+            Rc::make_mut(&mut output.local).extend(retained);
+            return output;
+        }
+        self.advance_graph(step, current, goal)
+    }
+
+    fn advance_graph(&self, step: &Step<'_>, mut current: Rc<Matches>, goal: Goal) -> Output {
         let mut fixed = Fixed::new();
         match step {
             Step::Type(name) => {
