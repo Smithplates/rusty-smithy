@@ -218,6 +218,7 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required @property(name:\"value\") id: String}}", "resource field value"; "input identifier alias cannot supply property")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {@required @property(name:\"value\") id: String}", "resource field value"; "element identifier alias cannot supply property")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(42) key: String}", "resource field key"; "nested property cannot hide malformed identifier")]
+#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(\"\") key: String}", "resource field key"; "nested property cannot hide empty identifier")]
 fn rejects_invalid_graph(body: &str, reason: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
     let error = assemble(&[("api", &doc)]).unwrap_err();
@@ -395,6 +396,7 @@ operation Get {{output := {{
 #[test_case("service S {operations: [O]}\noperation O {output: Data}\nstructure Data {item: Unit}\nstring Unit"; "implicit unit omitted")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {@required @property(name:\"value\") id: String value: String}"; "element identifier alias does not duplicate property")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(\"id\") key: String}"; "nested property can carry valid explicit identifier")]
+#[test_case("resource A {resources:[L Shared]}\nresource B {resources:[R Shared]}\nresource L {}\nresource R {}\nresource Shared {resources:[Tail]}\nresource Tail {}"; "independent forks may share a tail")]
 fn round_trips_entities(body: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
@@ -588,6 +590,50 @@ fn validates_mutated_deep_graph_without_recursing() {
             .unwrap_err()
             .contains("containment cycle")
     );
+}
+
+#[test_case("A", "B"; "first shared ancestor forks again")]
+#[test_case("B", "A"; "second shared ancestor forks again")]
+fn detects_reconvergence_after_independent_paths_join(fork: &str, other: &str) {
+    let source = format!(
+        "{HEADER}resource {fork} {{resources:[Shared Tail]}}\nresource {other} {{resources:[Shared Leaf]}}\nresource Leaf {{}}\nresource Shared {{resources:[Tail]}}\nresource Tail {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("overlap", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::MultipleBindings("ns#Tail".into())
+    );
+}
+
+#[test_case(100, 1; "forks above one diamond")]
+#[test_case(0, 100; "chain of diamonds")]
+#[test_case(3, 4; "forks above multiple diamonds")]
+fn reports_each_duplicate_resource_binding_once(forks: usize, diamonds: usize) {
+    let mut source = HEADER.to_owned();
+    for i in 0..forks + diamonds {
+        writeln!(source, "resource R{i} {{resources: [R{} A{i}]}}", i + 1).unwrap();
+        if i < forks {
+            writeln!(source, "resource A{i} {{}}").unwrap();
+        } else {
+            writeln!(source, "resource A{i} {{resources: [R{}]}}", i + 1).unwrap();
+        }
+    }
+    writeln!(source, "resource R{} {{}}", forks + diamonds).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("diamonds", &doc)]);
+    assert_eq!(report.diagnostics.len(), diamonds);
+    for (index, diagnostic) in report.diagnostics.iter().enumerate() {
+        let name = format!("R{}", forks + index + 1);
+        assert_eq!(
+            diagnostic.kind,
+            DiagnosticKind::MultipleBindings(format!("ns#{name}"))
+        );
+        assert_eq!(&source[diagnostic.primary.span.clone()], name);
+    }
 }
 
 #[test_case(1500, ""; "linear tail")]
