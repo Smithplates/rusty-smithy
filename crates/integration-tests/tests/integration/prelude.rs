@@ -253,7 +253,11 @@ fn retains_required_trait_member_and_private_constraint() {
         .iter()
         .find(|member| member.name == "uri")
         .unwrap();
-    assert_eq!(uri.traits, r#"{"smithy.api#required":{}}"#);
+    assert!(uri.traits.contains(r#""smithy.api#required":{}"#));
+    assert!(
+        uri.traits
+            .contains(r#""smithy.api#documentation":"The URI pattern"#)
+    );
     let target = prelude::lookup(uri.target).unwrap();
     assert!(!target.is_public);
     assert!(target.traits.contains(r#""smithy.api#length":{"min":1}"#));

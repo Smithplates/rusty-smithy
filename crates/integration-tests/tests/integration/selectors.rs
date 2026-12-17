@@ -174,6 +174,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("service:not(-[operation]->)", "@mark service S with [Missing] {}", false; "unknown mixin need not supply an operation")]
 #[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
 #[test_case("operation:test(-[error]-> [trait|error])", "@mark operation S { errors: [Missing] }", false; "missing error guarantees trait presence")]
+#[test_case("operation:test(-[error]-> [@: 0 < @{trait|(length)}])", "@mark operation S { errors: [Missing] }", false; "scoped error count has a lower bound on the right")]
+#[test_case("operation:test(-[error]-> [@: 1 != @{trait|(length)}])", "@mark operation S { errors: [Missing] }", true; "scoped error count might equal one")]
 #[test_case("operation:test(-[error]-> [trait|(length) >= 1])", "@mark operation S { errors: [Missing] }", false; "missing error guarantees one or more traits")]
 #[test_case("operation:test(-[error]-> :not([trait|(length) >= 1]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot negate trait minimum")]
 #[test_case("operation:test(-[error]-> [trait|(length) > 0])", "@mark operation S { errors: [Missing] }", false; "missing error has positive trait count")]
@@ -259,6 +261,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(values)|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "other projected traits may have fields")]
 #[test_case("operation:test(-[error]-> [trait|documentation|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "unknown trait field is not known absent")]
 #[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", false; "both legal error values match")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(first) = client, server])", "@mark operation S { errors: [Missing] }", true; "another trait value may precede error")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first) = smithy.api#error])", "@mark operation S { errors: [Missing] }", true; "another trait key may precede error")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)])", "@mark operation S { errors: [Missing] }", false; "error guarantees a first trait key")]
 #[test_case("operation:not(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", true; "cannot negate both legal error values")]
 #[test_case("operation:test(-[error]-> [trait|error=CLIENT, SERVER i])", "@mark operation S { errors: [Missing] }", false; "fold both error alternatives")]
 #[test_case("operation:test(-[error]-> [trait|(values)^=cl, se])", "@mark operation S { errors: [Missing] }", false; "projected error prefixes cover both values")]
@@ -266,12 +271,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:not(-[error]-> [trait|error!=other])", "@mark operation S { errors: [Missing] }", true; "both legal values differ from other")]
 #[test_case("operation:not(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", false; "client is not guaranteed under negation")]
 #[test_case("operation:test(-[error]-> [trait|error != client, server])", "@mark operation S { errors: [Missing] }", false; "distinct inequalities cover every error value")]
+#[test_case("operation:test(-[error]-> [@trait: @{error} != client, server])", "@mark operation S { errors: [Missing] }", false; "scoped alternatives cover every error value")]
+#[test_case("operation:test(-[error]-> [@trait: @{error} != client, CLIENT i])", "@mark operation S { errors: [Missing] }", true; "scoped folded alternatives can coincide")]
 #[test_case("operation:not(-[error]-> [trait|error != client, server])", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive error inequalities")]
 #[test_case("operation:test(-[error]-> :not([trait|error != client, server]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot negate exhaustive alternatives")]
 #[test_case("operation:not(-[error]-> [trait|error != client, server])", "@mark operation S with [Missing] {}", false; "unknown mixin need not supply an error")]
 #[test_case("operation:test(-[error]-> [trait|error != client, CLIENT i])", "@mark operation S { errors: [Missing] }", true; "case folded error alternatives can coincide")]
 #[test_case("operation:test(-[error]-> [trait|(values) != client, CLIENT])", "@mark operation S { errors: [Missing] }", false; "case sensitive alternatives cover projected error text")]
 #[test_case("operation:test(-[error]-> [trait|error|(length) = 6])", "@mark operation S { errors: [Missing] }", false; "missing error value has length six")]
+#[test_case("operation:test(-[error]-> [@trait: @{error|(length)} = 6])", "@mark operation S { errors: [Missing] }", false; "scoped missing error value has length six")]
 #[test_case("operation:not(-[error]-> [trait|error|(length) = 6])", "@mark operation S { errors: [Missing] }", true; "cannot negate missing error value length")]
 #[test_case("operation:test(-[error]-> [trait|error|(length) != 6])", "@mark operation S { errors: [Missing] }", true; "missing error value cannot have another length")]
 #[test_case("operation:test(-[error]-> [trait|error|(length) != 1, 2])", "@mark operation S { errors: [Missing] }", false; "error length differs from both alternatives")]
@@ -283,6 +291,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(length) > 1])", "@mark operation S { errors: [Missing] }", true; "missing error need not have extra traits")]
 #[test_case("operation:test(-[error]-> :not([trait|error]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot lack error trait")]
 #[test_case("operation:test(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", true; "missing error has no known client value")]
+#[test_case("operation $e(-[error]->) [@var|e: @{trait|error} ?= true && @{trait|(keys)} = smithy.api#error]", "@mark operation S { errors: [Missing] }", false; "captured missing error exposes required trait and key")]
+#[test_case("operation $e(-[error]->) [var|e] [var|e|trait|sensitive ?= false]", "@mark operation S { errors: [Missing] }", true; "required error does not prove other traits absent")]
+#[test_case("operation $e(-[error]->) [var|e|trait|error=client] [var|e|id|name=Missing]", "@error(\"client\") structure Known {}\n@mark operation S { errors: [Known, Missing] }", false; "known error value survives partial capture")]
 #[test_case("service:test(-[error]-> [trait|smithy.api#error ?= true])", "@mark service S { errors: [Missing] }", false; "missing service error requires qualified trait")]
 #[test_case("operation:test(-[error]-> -[trait]-> [id=smithy.api#error])", "@mark operation S { errors: [Missing] }", false; "missing error exposes required trait edge")]
 #[test_case("operation:test(-[input]-> string)", "@mark operation S { input: Missing }", true; "required input kind cannot match")]
@@ -292,13 +303,38 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(-[mixin]-> structure)[id|name=Other]", "@mark structure S with [Missing] {}", true; "missing direct mixin cannot repair a wrong suffix")]
 #[test_case("structure:test(> member)", "@mark structure S with [Missing] {}", false; "failed mixin can supply a member")]
 #[test_case("structure:test(> member[id|member=''])", "@mark structure S with [Missing] {}", true; "failed mixin cannot supply an empty member name")]
+#[test_case("structure $fields(> member) [var|fields|id='']", "@mark structure S with [Missing] {}", true; "captured placeholder has no empty ID")]
+#[test_case("structure $fields(> member) [var|fields='']", "@mark structure S with [Missing] {}", true; "anonymous member projection has no text")]
+#[test_case("structure $fields(> member) [var|fields|(first)='']", "@mark structure S with [Missing] {}", true; "first anonymous member has no text")]
+#[test_case("structure $fields(> member) [var|fields]", "@mark structure S with [Missing] {}", false; "anonymous member still satisfies capture presence")]
+#[test_case("structure $f(> member) [@: @{var|f} {!=} @{var|f}]", "@mark structure S with [Missing] {}", true; "anonymous capture cannot prove self inequality")]
+#[test_case("structure $s(*) :test(> member [var|s])", "@mark structure S with [Missing] {}", false; "anonymous member reads outer capture")]
+#[test_case("structure $s(*) :test(> member [@var|s: @{id|name}=S])", "@mark structure S with [Missing] {}", false; "anonymous member scopes over captured owner")]
+#[test_case("structure $s(*) :test(> member [@: S = @{var|s|id|name}])", "@mark structure S with [Missing] {}", false; "anonymous member reads scoped capture operand")]
+#[test_case("structure $s(*) $fields(> member) [@var|fields: @{var|s|id|name}=S]", "@mark structure S with [Missing] {}", false; "captured anonymous member retains outer bindings")]
+#[test_case("structure $s(*) :test(> member [@: @{var|s|id|name}=S && @{id}=''])", "@mark structure S with [Missing] {}", true; "scope with capture does not invent anonymous ID")]
+#[test_case("structure $s(*) :test(> member [@: @{var|s|id|name}=S && @{id|member} ?= false])", "@mark structure S with [Missing] {}", true; "unavailable member name cannot prove absence alongside a capture")]
+#[test_case("structure $fields(> member) [var|fields] [var|fields|id|member ?= false]", "@mark structure S with [Missing] {}", true; "unavailable projected member name cannot prove absence")]
+#[test_case("structure $fields(> member) [@var|fields: @{id|member} ?= false]", "@mark structure S with [Missing] {}", true; "captured anonymous member cannot prove name absence")]
+#[test_case("structure $s(*) :test(> member [@: @{var|s|id|member} ?= false])", "@mark structure S with [Missing] {}", false; "known owner can prove member name absence")]
+#[test_case("structure $s(*) :test(> member [@: @{var|s|id} {!=} @{id|member}])", "@mark structure S with [Missing] {}", true; "unavailable right operand cannot prove set inequality")]
 #[test_case("structure:test(> member:not([id|namespace]))", "@mark structure S with [Missing] {}", true; "inherited member always has a namespace")]
 #[test_case("structure:test(> member:not(:is([id|name=S], [id|member])))", "@mark structure S with [Missing] {}", true; "inherited member has the consumer name and a member name")]
 #[test_case("structure:test(> member:not([id|namespace=other]))", "@mark structure S with [Missing] {}", false; "inherited member keeps the consumer namespace")]
+#[test_case("structure:test(> member[@id: @{name} = S && @{member|(length)} ?= true])", "@mark structure S with [Missing] {}", false; "partial scoped id retains owner and member length existence")]
+#[test_case("structure:test(> member[@id: @{member} != x])", "@mark structure S with [Missing] {}", true; "unknown member cannot prove inequality")]
+#[test_case("structure:test(> member > [@: @{id|name} ?= true && @{id|namespace} ?= true])", "@mark structure S with [Missing] {}", false; "anonymous target has name and namespace")]
+#[test_case("structure:test(> member > [@id: @{name} {!=} x])", "@mark structure S with [Missing] {}", true; "unknown name cannot prove set inequality")]
+#[test_case("structure:test(> member[trait|sensitive ?= false])", "@mark structure S with [Missing] {}", true; "inherited traits are not known absent")]
+#[test_case("operation:test(-[input]-> [@: @{trait|sensitive} ?= false])", "@mark operation S { input: Missing }", true; "known missing id does not establish trait absence")]
+#[test_case("operation:test(-[input]-> [@: x {!=} @{trait|(keys)}])", "@mark operation S { input: Missing }", true; "unavailable right projection cannot prove set inequality")]
 #[test_case("structure:test(> member) [id|name=Other]", "@mark structure S with [Missing] {}", true; "failed mixin cannot change consumer id")]
 #[test_case("resource:test(-[put]->) [trait|sensitive]", "@mark resource S { put: Missing }", true; "missing put cannot supply an owner trait")]
 #[test_case("resource:test(-[put]->)", "resource Other { put: Missing }\n@mark resource S {}", true; "missing put belongs to another resource")]
 #[test_case("operation:test(:root([id=example#Missing]))", "resource R { put: Missing }\n@mark operation S {}", true; "unresolved endpoints are not root shapes")]
+#[test_case("operation $s(*) :test(:root([id=example#Missing]))", "resource R { put: Missing }\n@mark operation S {}", true; "bound root excludes placeholders")]
+#[test_case("operation $s(-[input]-> structure) [var|s|id|name=Missing]", "@mark operation S { input: Missing }", false; "captured input reaches recovery placeholder")]
+#[test_case(":topdown(*) operation <-[operation]- service", "@mark service S { operations: [Missing] }", false; "recovery rebuilds shared subtree cache")]
 #[test_case("structure:test(> member >)", "@mark structure S { x: Missing }", false; "missing member target still has an edge")]
 #[test_case("structure:test(> member > dataType)", "@mark structure S { x: Missing }", false; "missing member target is data")]
 #[test_case("structure:test(> member > simpleType)", "@mark structure S { x: Missing }", true; "missing member target has no known concrete category")]
@@ -310,6 +346,13 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("map:test(> [id|member=key] > :not(string))", "@mark map S { key: Missing, value: String }", true; "missing map key cannot be nonstring")]
 #[test_case("map:test(> [id|member=value] > :not(string))", "@mark map S { key: String, value: Missing }", false; "missing map value could be nonstring")]
 #[test_case("service:test(-[operation]-> operation)", "@mark service S with [Missing] {}", false; "failed service mixin can supply an operation")]
+#[test_case("service $ops(-[operation]-> operation) [var|ops='']", "@mark service S with [Missing] {}", true; "anonymous operation has no capture text")]
+#[test_case("service $ops(-[operation]-> operation) [var|ops|id='']", "@mark service S with [Missing] {}", true; "anonymous operation has no capture ID")]
+#[test_case("structure $targets(> member > dataType) [var|targets]", "@mark structure S { x: Missing }", false; "captured missing member target is present")]
+#[test_case("structure $targets(> member > dataType) [var|targets|id|name=Missing]", "@mark structure S { x: Missing }", false; "captured missing target retains its name")]
+#[test_case("structure $targets(> member > dataType) [var|targets|id|name=Other]", "@mark structure S { x: Missing }", true; "captured missing target cannot change its name")]
+#[test_case("structure $targets(> member > dataType) [var|targets='example#Missing']", "@mark structure S { x: Missing }", false; "captured missing target retains its absolute ID")]
+#[test_case("structure $targets(> member > dataType) [var|targets='']", "@mark structure S { x: Missing }", true; "captured missing target cannot have empty text")]
 #[test_case("service:test(-[resource]-> resource)", "@mark service S with [Missing] {}", false; "failed service mixin can supply a resource")]
 #[test_case("service:test(-[error]-> structure)", "@mark service S with [Missing] {}", false; "failed service mixin can supply an error")]
 #[test_case("service:test(-[operation]-> resource)", "@mark service S with [Missing] {}", true; "failed service mixin cannot supply an incompatible operation")]
@@ -320,6 +363,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> operation)", "@mark operation S with [Missing] {}", true; "failed operation mixin cannot supply an incompatible error")]
 #[test_case("operation:test(-[input,output]->)", "@mark operation S with [Missing] {}", true; "failed operation mixin cannot supply io")]
 #[test_case("structure:test(> member >)", "@mark structure S with [Missing] {}", false; "failed aggregate mixin can supply a member target")]
+#[test_case("structure $s(*) :test(> member > dataType [var|s|id|name=S])", "@mark structure S with [Missing] {}", false; "anonymous inherited target can read captured owner")]
 #[test_case("structure:test(> member > operation)", "@mark structure S with [Missing] {}", true; "failed aggregate mixin cannot supply an operation target")]
 #[test_case("enum:test(> member >)", "@mark enum S with [Missing] { X }", true; "failed enum mixin cannot supply a member target")]
 fn incomplete_relationship_preserves_independent_errors(
@@ -328,6 +372,153 @@ fn incomplete_relationship_preserves_independent_errors(
     rejected: bool,
 ) {
     check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test_case("[var|t|trait|sensitive]", false; "known trait survives unavailable traits")]
+#[test_case("[@var|t|trait: @{sensitive} ?= true]", false; "known trait scope survives unavailable traits")]
+#[test_case("[var|t|trait|documentation ?= false]", true; "unavailable traits cannot establish absence")]
+#[test_case("[@: @{var|t|trait|(keys)} {!=} @{var|unset}]", true; "partial keys cannot establish set inequality")]
+fn mixed_target_projection(assertion: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("structure $t(> member >) [var|t|id|name=Missing] {assertion}"),
+        "@sensitive string Known\n@mark structure S { a: Known, b: Missing }",
+        None,
+        rejected,
+    );
+}
+
+#[test_case("[var|e|trait|(length) != 0]", false; "projected count retains its lower bound")]
+#[test_case("[var|e|trait|error|(length) = 6]", false; "projected required error has known length")]
+#[test_case("[var|e|trait|error = client, server]", false; "capture covers both legal errors")]
+#[test_case("[var|e|trait|error = client]", true; "capture need not be client")]
+#[test_case(":not([var|e|trait|error = client, server])", true; "capture cannot negate exhaustive alternatives")]
+#[test_case("[@var|e: @{trait|error} ^= cl, se && @{trait|error} != other]", false; "scoped capture covers both error prefixes")]
+#[test_case("[@var|e: @{trait|error} ^= cl, se && @{trait|error} != server]", true; "scoped capture must also satisfy server assertion")]
+#[test_case("[@: @{var|e|trait|error} = CLIENT, SERVER i]", false; "scoped operand folds both captured error values")]
+#[test_case("[@: @{var|e|trait|(values)} {=} @{var|e|trait|error}]", true; "extra trait values prevent complete set equality")]
+#[test_case("[var|e|trait|(keys)|(first)]", false; "required trait supplies a first captured key")]
+#[test_case("[var|e|trait|(keys)|(first) = smithy.api#error]", true; "first captured key need not be error")]
+#[test_case("[var|e|trait|(values)|(length) = 6]", false; "projected trait values include the required error")]
+#[test_case("[var|e|trait|(values)|(first)|(length) = 6]", true; "an unknown trait may precede the error")]
+#[test_case("[var|e|trait|error != client, server]", false; "projected error differs from one alternative")]
+#[test_case("[var|e|trait|error != client, CLIENT i]", true; "projected folded alternatives may coincide")]
+#[test_case("[var|e|trait|(length) > 0]", false; "projected ordering uses its lower bound")]
+#[test_case("[var|e|trait|(length)|(length) >= 1]", false; "projected count has decimal digits")]
+#[test_case(":is([var|e|trait|error=client], [var|e|trait|error=server])", false; "captured alternatives retain the operation")]
+#[test_case("[@var|e: @{trait|(length)} != 0]", false; "scoped count retains its lower bound")]
+#[test_case("[@: 0 != @{var|e|trait|(length)}]", false; "right projected count retains its lower bound")]
+#[test_case("[@: @{var|input|trait|(length)} != @{var|e|trait|(length)}]", false; "two projections retain the right lower bound")]
+fn projected_missing_error_count(assertion: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!(
+            "operation $e(-[input,error]->) $input(-[input]->) [var|e|id|name=Missing] {assertion}"
+        ),
+        "structure Input {}\n@mark operation S { input: Input, errors: [Missing] }",
+        None,
+        rejected,
+    );
+}
+
+#[test_case(":is([trait|error=client], [trait|error=server]) $seen(*)", false; "union retains endpoint for downstream capture")]
+#[test_case(":is([trait|error=client], [trait|error=server] < operation) :is(< operation, operation) $seen(operation)", false; "converged suffix writes the declaring operation")]
+#[test_case("< operation :is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(< operation, operation) $seen(operation)", false; "nested streamed arms converge beyond the outer union")]
+#[test_case("< operation :is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(structure, operation) $seen(*)", true; "distinct nested results cannot supply a write")]
+#[test_case(":is(:is([trait|error=client], [trait|error=server] < operation), blob) * :is(< operation, operation) * $seen(operation)", false; "nested error arms share a wildcard continuation")]
+#[test_case(":is([trait|error=client] :root(operation), [trait|error=server] < operation) $seen(operation)", false; "streamed root and traversal agree")]
+#[test_case(":is(:root(*) operation, blob) $seen(operation)", false; "shared raw root retains the streaming filter")]
+#[test_case(":is([trait|error=client], [trait|error=server] < operation, -[trait]->) :is(< operation, operation, [id=smithy.api#error]) $seen(operation)", true; "later traversal overwrites a converged emission")]
+#[test_case(":is([trait|error=client], [trait|error=server] < operation) :is([trait|error=server] < operation, operation) $seen(*)", true; "streamed suffix cannot switch error values")]
+#[test_case(":test([trait|error=client] < operation, [trait|error=server] -[trait]->) $seen(*)", false; "streamed existence permits different witnesses")]
+#[test_case(":not(:not(< operation)) $seen(*)", false; "streamed double negation finds operation")]
+#[test_case(":is(*, [trait|error=client], [trait|error=server] < operation) :is(< operation, operation) $seen(:not([var|seen]))", false; "guaranteed traversal is not emitted twice by recovery")]
+#[test_case(":is([trait|error=client], [var|e|trait|error=server]) $seen(*)", false; "local alternatives share a captured alias")]
+#[test_case(":test([trait|error=client], [var|e|trait|error=server]) $seen(*)", false; "test alternatives share a captured alias")]
+#[test_case(":not([trait|error=client]) $seen(*)", true; "streaming negation needs a definite miss")]
+#[test_case(":not([trait|(length)=0]) $seen(*)", false; "streaming negation recognizes impossible counts")]
+#[test_case(":is([trait|error=client], [trait|error=server], < operation $seen(*)) integer", false; "mixed union still runs traversal writes")]
+#[test_case(":is(*, *) $seen(:not([var|seen]))", true; "repeated local emissions both run downstream writes")]
+#[test_case(":is(:is(*, *), integer) $seen(:not([var|seen]))", true; "nested local emissions both run downstream writes")]
+#[test_case(":is(:is([trait|error=client], integer), [trait|error=server]) $seen(*)", false; "nested arms complete local coverage")]
+#[test_case(":test([trait|error=client], [trait|error=server], $seen(*))", true; "complete test coverage stops before later writes")]
+#[test_case(":not(:is([trait|error=client], < operation $seen(*) integer))", false; "uncertain negation still runs traversal writes")]
+fn streamed_error_effects(steps: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("operation $e(-[error]->) :not(${{e}} {steps} integer) [var|seen]"),
+        "@mark operation S { errors: [Missing] }",
+        None,
+        rejected,
+    );
+}
+
+#[test_case("A", false; "aliases of a missing error share its value")]
+#[test_case("B", true; "distinct missing errors can differ")]
+fn captured_error_identity(other: &str, rejected: bool) {
+    let text = marked_selector_source(
+        &format!(
+            "operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name={other}]) [@: @{{var|a|trait|error}} = @{{var|b|trait|error}}]"
+        ),
+        "@mark operation S { errors: [A, B] }",
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    assert_eq!(
+        report.diagnostics.len(),
+        2 + usize::from(rejected),
+        "{report:?}"
+    );
+    assert!(
+        matches!(&report.diagnostics[0].kind, DiagnosticKind::UnknownTarget(id) if id == "example#A")
+    );
+    assert!(
+        matches!(&report.diagnostics[1].kind, DiagnosticKind::UnknownTarget(id) if id == "example#B")
+    );
+    if rejected {
+        assert!(
+            matches!(&report.diagnostics[2].kind, DiagnosticKind::InvalidTraitTarget { target, .. } if target == "example#S")
+        );
+    }
+}
+
+#[test_case("1", true; "lower bound cannot distinguish a possible count")]
+#[test_case("1, 2", false; "distinct alternatives cover every positive count")]
+#[test_case("1, 0", false; "later alternative is outside the lower bound")]
+fn projected_required_trait_count_inequality(alternatives: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("operation $e(-[error]->) [var|e|trait|(length) != {alternatives}]"),
+        "@mark operation S { errors: [Missing] }",
+        None,
+        rejected,
+    );
+}
+
+const ERROR_KEY_SCOPE: &str = "operation $e(-[error]->) $known(:root([id=example#OnlyError]))";
+const ERROR_KEY_COMPARISON: &str = "[@: @{var|e|trait|(keys)} {=} @{var|known|trait|(keys)}]";
+
+#[test_case("[var|e|trait|(keys) = smithy.api#error]", false; "required key witnesses scalar equality")]
+#[test_case("[var|e|trait|(keys)|name = error]", false; "required key retains ID properties")]
+#[test_case("[var|e|trait|(keys)|(first) = smithy.api#error]", true; "required key need not be first")]
+#[test_case(ERROR_KEY_COMPARISON, true; "unknown additional trait keys prevent exact set equality")]
+fn missing_error_trait_keys(assertion: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("{ERROR_KEY_SCOPE} {assertion}"),
+        "@error(\"client\") structure OnlyError {}\n@mark operation S { errors: [Missing] }",
+        None,
+        rejected,
+    );
+}
+
+#[test_case("", None; "resolved singleton keys match")]
+#[test_case("@sensitive", Some("example#S"); "resolved extra key breaks equality")]
+fn resolved_error_trait_key_sets(extra: &str, rejected: Option<&str>) {
+    check_marked_selector(
+        &format!("{ERROR_KEY_SCOPE} {ERROR_KEY_COMPARISON}"),
+        &format!(
+            "@error(\"client\") structure OnlyError {{}}\n\
+             @error(\"client\") {extra} structure Failure {{}}\n\
+             @mark operation S {{ errors: [Failure] }}"
+        ),
+        rejected,
+    );
 }
 
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
@@ -541,6 +732,13 @@ fn rejects_prelude_target(body: &str) {
 #[test_case("[trait|example#mark]"; "custom trait")]
 #[test_case("[id=example#mark] <-[trait]-"; "explicit trait edge")]
 #[test_case("[trait|(keys)|namespace=example]"; "trait keys projection")]
+#[test_case("[@: @{id} = example#S]"; "current shape scope")]
+#[test_case("[@id: 'S' = @{name} && @{namespace} = other, EXAMPLE i]"; "literal lhs and alternatives")]
+#[test_case("[@trait|length: @{min} > 1.9999999999999999999999 && @{max} ?= false]"; "numeric and absent relative fields")]
+#[test_case("[@: @{id|name} = z, @{id|name}]"; "relative rhs alternative")]
+#[test_case("string:test(:root([id=smithy.api#required][trait|documentation *= 'as required']))"; "prelude root documentation")]
+#[test_case("string:test(:root([id=smithy.api#http] > member[id|member=method][trait|documentation = 'The HTTP method of the operation.']))"; "prelude member documentation")]
+#[test_case("string:test(:root([id=smithy.api#required] -[trait]-> [id=smithy.api#documentation]))"; "prelude documentation edge")]
 #[test_case("[id=example#T] :recursive(>) string"; "recursive result")]
 #[test_case(&format!("{}string{}", ":test(".repeat(63), ")".repeat(63)); "deep valid predicate")]
 fn custom_selector_matches_root(selector: &str) {
@@ -553,27 +751,54 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case(":not(string, blob)"; "incorrect arity")]
 #[test_case("structure > member["; "truncated")]
 #[test_case("[trait|foo =]"; "missing value")]
+#[test_case("[trait|(fir st)]"; "split property identifier")]
+#[test_case("[id|(first)]"; "first is not an id property")]
+#[test_case("[trait|'(first)']"; "quoted function is not a trait id")]
+#[test_case("[trait|(first) ?= false]"; "first is not a trait map property")]
 #[test_case("[id|name = _]"; "underscore only identifier")]
 #[test_case("[id = example#1]"; "qualified id starts with digit")]
 #[test_case("[trait|range|min > 01]"; "leading zero in number")]
+#[test_case("$x()"; "empty capture")]
+#[test_case("$x(*) ${x"; "unterminated variable reference")]
+#[test_case("${}"; "missing variable name")]
+#[test_case("$x(*, string)"; "capture with multiple arguments")]
 #[test_case("[trait|range|min > 1e+]"; "incomplete signed exponent")]
 #[test_case("[trait|range|min > 1.]"; "missing fractional digits")]
 #[test_case("[trait|'not an id' ?= false]"; "invalid quoted trait id")]
-#[test_case("[trait|'bad..ns#info']"; "invalid quoted trait namespace")]
 #[test_case("[trait|'example#info$']"; "empty quoted member suffix")]
 #[test_case("[trait|'example#info$1']"; "invalid quoted member identifier")]
 #[test_case("[trait|'example#info$foo$bar']"; "multiple quoted member suffixes")]
 #[test_case("[trait|example#info$foo]"; "unquoted member suffix")]
 #[test_case("[id|name|( length name )=1]"; "attribute function expects one identifier")]
-#[test_case("[trait|1]"; "numeric trait key")]
-#[test_case("$x(*)"; "unsupported variable")]
-#[test_case("[@: @{id} = 'a#B']"; "unsupported scoped assertion")]
+#[test_case("[@id @{name} = S]"; "missing scope colon")]
+#[test_case("[@:]"; "empty assertion")]
+#[test_case("[@: @{} = x]"; "empty relative path")]
+#[test_case("[@id: @{bogus} ?= false]"; "unknown relative id property")]
+#[test_case("[var|s|id|bogus ?= false]"; "unknown captured id property")]
+#[test_case("[var|s|bogus ?= false]"; "unknown captured shape property")]
+#[test_case("[var|s|service|bogus ?= false]"; "unknown captured service property")]
+#[test_case("[@var|s|trait|(keys): @{bogus} ?= false]"; "unknown captured trait id property")]
+#[test_case("[var|s|(first)|id|bogus ?= false]"; "unknown id property after first shape")]
+#[test_case("[var|s|id|(first)|bogus ?= false]"; "unknown property after first id")]
+#[test_case("[var|s|id|name|(first)|bogus ?= false]"; "unknown property after first projected text")]
+#[test_case("[@var|s: @{id|bogus} ?= false]"; "unknown scoped captured property")]
+#[test_case("[@var|s|id: @{name} = @{bogus}]"; "unknown scoped captured rhs")]
+#[test_case("[@var|s|id: @{(first)|name}=A]"; "scoped id already consumes projection")]
+#[test_case("[@: @{var|s|var|t|id|bogus} ?= false]"; "nested captured id property")]
+#[test_case("[@: @{id = x]"; "unclosed relative path")]
+#[test_case("[@: @{id|} = x]"; "trailing relative separator")]
+#[test_case("[@: @{id}]"; "missing assertion operator")]
+#[test_case("[@: @{id} = ]"; "missing assertion rhs")]
+#[test_case("[@: a = b,]"; "trailing assertion comma")]
+#[test_case("[@: a = a & b = b]"; "single ampersand")]
+#[test_case("[@: a = a &&]"; "dangling conjunction")]
+#[test_case("[@: a {>} b]"; "invalid set operator")]
 #[test_case("operation -[]->"; "empty relationship")]
 #[test_case("operation -[error,]->"; "missing relationship after comma")]
 #[test_case("operation <-[not-valid]-"; "malformed relationship identifier")]
 #[test_case(&format!("{}*{}", ":test(".repeat(100), ")".repeat(100)); "depth limit")]
 fn malformed_definition_is_reported_once(selector: &str) {
-    check_malformed_selector(selector, "@mark string A\n@mark string B");
+    let _ = check_malformed_selector(selector, "@mark string A\n@mark string B");
 }
 
 #[test]
@@ -584,22 +809,41 @@ fn selector_at_nesting_limit() {
 
 #[test]
 fn unused_definition_with_invalid_trait_key() {
-    check_malformed_selector("[trait|'not an id' ?= false]", "string S");
+    assert_eq!(
+        check_malformed_selector("[trait|'not an id' ?= false]", "string S"),
+        7
+    );
 }
 
-fn check_malformed_selector(selector: &str, body: &str) {
+#[test_case("[trait|1]", 7; "numeric trait key")]
+#[test_case("[trait|'bad..ns#info']", 7; "invalid quoted trait namespace")]
+#[test_case("[@trait: @{'bad..ns#info'} = x]", 11; "invalid scoped trait namespace")]
+#[test_case("[@trait: @{1} = x]", 11; "numeric scoped trait key")]
+#[test_case("[@: x = @{trait|  1}]", 18; "relative trait path with whitespace")]
+#[test_case("[@var|s|trait: @{'example#Foo$bar$baz'} = x]", 17; "invalid member ID in captured trait scope")]
+#[test_case("[@var|s|trait: @{'Foo$1'} = x]", 17; "invalid relative member ID in captured trait scope")]
+#[test_case("[id = @{id}]", 6; "relative operand outside scope")]
+#[test_case("$s(*) [var|s|trait|(length)|bogus ?= false]", 28; "unknown property on captured trait length")]
+fn invalid_attribute_offset(selector: &str, expected: usize) {
+    assert_eq!(check_malformed_selector(selector, "string S"), expected);
+}
+
+fn check_malformed_selector(selector: &str, body: &str) -> usize {
     let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
-    assert!(
-        matches!(report.diagnostics.as_slice(), [error] if matches!(error.kind, DiagnosticKind::InvalidTraitSelector { .. })),
-        "{report:?}"
-    );
+    match report.diagnostics.as_slice() {
+        [error] if let DiagnosticKind::InvalidTraitSelector { offset, .. } = error.kind => offset,
+        _ => panic!("{report:?}"),
+    }
 }
 
 #[test_case("structure > member:test(> string)"; "predicate keeps member")]
 #[test_case(":unknown(*)"; "unknown function yields nothing")]
 #[test_case("string[trait|example#missing]"; "missing attribute")]
+#[test_case("[@trait|example#missing: @{a} ?= false]"; "absent scope cannot match absence")]
+#[test_case("[@: @{id|name} = s i && @{id|name} = s]"; "case flag limited to assertion")]
+#[test_case("[@: @{id|member} != x]"; "missing operand fails inequality")]
 #[test_case("string >"; "empty traversal")]
 fn custom_selector_excludes_root(selector: &str) {
     check_marked_selector(selector, MARKED_STRING, Some("example#S"));
@@ -617,6 +861,9 @@ fn cross_file_applications_share_a_selector() {
 }
 
 #[test_case("member:test(> string)", "", false; "missing target could be a string")]
+#[test_case("member $m(*) :test(> string [var|m|id|member=x])", "", false; "typed recovery reads captured member")]
+#[test_case("member $m(*) :test(> string [var|m|id|member=y])", "", true; "typed recovery preserves captured name mismatch")]
+#[test_case("member $target(> operation) [var|target]", "", true; "typed recovery cannot capture an operation target")]
 #[test_case("member:not(>)", "", true; "declared member has an edge")]
 #[test_case("member:not(> dataType)", "", true; "declared member target is data")]
 #[test_case("member:not(> string)", "", false; "declared member target might not be string")]
@@ -801,6 +1048,7 @@ fn merged_numbers_have_stable_selector_text(first: &str, second: &str) {
 #[test_case("[trait|range|min *= 'e+401' i]", "10.00e400", None; "scientific text is normalized")]
 #[test_case("[trait|range|min = '1E+3']", "1e3", Some("example#S"); "string comparison keeps operand spelling")]
 #[test_case("[trait|range|min = 0.0]", "-0e10", None; "decimal negative zero is stable")]
+#[test_case("$s(*) [var|s|trait|range|min = 1000.0]", "1e3", None; "captured trait number uses canonical text")]
 #[test_case("[trait|range|min = 0]", "-0", None; "integer negative zero is stable")]
 #[test_case("[trait|range|min = -1E-1000000000000000000000000000000000000000]", "-0.10e-999999999999999999999999999999999999999", None; "unbounded negative exponent borrows")]
 #[test_case("[trait|range|min = 1E+1000000000000000000000000000000000000000]", "10e999999999999999999999999999999999999999", None; "unbounded positive exponent carries")]
@@ -815,6 +1063,7 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 
 #[test_case("enum > member :not(>)", "enum E { @mark X }", None; "enum member has no outgoing target")]
 #[test_case("[trait|enum]", "@mark enum E { X }", None; "enum exposes synthetic trait")]
+#[test_case("enum $e(*) [var|e|trait|enum] [@var|e: @{trait|smithy.api#enum|(values)|value}=X]", "@mark enum E { X }", None; "captured enum supports both aliases")]
 #[test_case("[trait|smithy.api#enum|(values)|value=x]", "@mark enum E { X = \"x\"\n}", None; "qualified enum projects explicit value")]
 #[test_case("[trait|(length)=1]", "@mark enum E { X }", Some("example#E"); "synthetic trait contributes to count")]
 #[test_case("[trait|(keys)=smithy.synthetic#enum][trait|(length)=2]", "@mark enum E { X }", None; "synthetic key counted once")]
@@ -834,14 +1083,24 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[service|id|name|(length) = 3]", "@mark service Api {}", None; "service name length")]
 #[test_case("[service|id|namespace|(length) = 7]", "@mark service Api {}", None; "service namespace length")]
 #[test_case("[service|version = '']", "@mark service Api {}", None; "omitted service version is empty")]
+#[test_case("[@service: @{id|name} = Api && @{version} = 1]", "@mark service Api { version: \"1\" }", None; "service scope preserves version and id")]
 #[test_case("[service|version ?= false]", "@mark string S", None; "nonservice has no version")]
+#[test_case("[id|name|(first) ?= false]", "@mark string S", None; "first on id name is absent")]
+#[test_case("[id|(length)|(first) ?= false]", "@mark string S", None; "first on numeric length is absent")]
+#[test_case("[id|(length)|(length)|(first) ?= false]", "@mark string S", None; "first after repeated lengths is absent")]
+#[test_case("[service|version|(first) ?= false]", r#"@mark service Api { version: "1" }"#, None; "first on service version is absent")]
+#[test_case("[service|id|namespace|(first)|(length)]", "@mark service Api {}", Some("example#Api"); "empty scalar result stays absent")]
 #[test_case("[trait|example#info|x ?= false]", "@trait structure info { x: Document }\n@info(x: null) @mark string S", None; "null field is absent")]
 #[test_case("[trait|example#info|x = '']", "@trait structure info { x: Document }\n@info(x: null) @mark string S", Some("example#S"); "null field is not empty text")]
 #[test_case("[trait|example#info|x|(values)]", "@trait structure info { x: Document }\n@info(x: [null]) @mark string S", None; "null element keeps projection present")]
 #[test_case("[trait|example#info|x|(values) = '']", "@trait structure info { x: Document }\n@info(x: [null]) @mark string S", Some("example#S"); "null element is not empty text")]
 #[test_case("[trait|example#info|x|(values) = 'yes']", "@trait structure info { x: Document }\n@info(x: [null, \"yes\"]) @mark string S", None; "nonnull projected value still matches")]
 #[test_case("[trait|'length']", MARKED_STRING, None; "quoted relative trait id")]
+#[test_case("[trait|(keys)|(first)|namespace = example]", "@mark string S", None; "first projected trait id retains namespace")]
 #[test_case("[trait|'example#info$foo' ?= false]", MARKED_STRING, None; "quoted member shape id")]
+#[test_case("[trait|'info$foo' ?= false]", MARKED_STRING, None; "quoted relative member shape id")]
+#[test_case("$s(*) [@var|s|trait: @{'info$foo'} ?= false]", MARKED_STRING, None; "relative member ID in captured trait scope")]
+#[test_case("$s(*) [@var|s|trait: @{'example#info$foo'} ?= false]", MARKED_STRING, None; "absolute member ID in captured trait scope")]
 #[test_case("[id|name|( length )=1]", MARKED_STRING, None; "space around attribute function name")]
 #[test_case("string : test(*)", MARKED_STRING, None; "space after selector function prefix")]
 #[test_case("string :\t test( : each( *) )", MARKED_STRING, None; "whitespace in nested selector functions")]
@@ -868,6 +1127,7 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("operation:test(-[error]-> [trait|error|(length)|(length)=6])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "length of length differs from original length")]
 #[test_case("[trait|documentation|(length)|(length)=2]", "@mark @documentation(\"0123456789\") string S", None; "two digit documentation length")]
 #[test_case("[trait|documentation|(length)|(length)=2]", "@mark @documentation(\"😀😀😀😀😀\") string S", None; "five supplementary characters have two digit UTF16 length")]
+#[test_case("string $s(*) [var|s|trait|documentation|(length)=2]", "@mark @documentation(\"😀\") string S", None; "captured documentation counts UTF16 units")]
 #[test_case("[trait|documentation|(length)=5]", "@mark @documentation(\"😀😀😀😀😀\") string S", Some("example#S"); "selector length does not count Unicode scalars")]
 #[test_case("member:in(:recursive(>))", "structure S { @mark next: S }", None; "recursive membership expands a nonmatching frontier")]
 #[test_case("member:in(> <-[trait]-)", "structure S { @mark next: String }", Some("example#S$next"); "reverse membership respects relationship labels")]
@@ -903,6 +1163,24 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[id=example#A] ~> [id=example#A]", SELF_CYCLE, Some("example#A"); "closure excludes its own start on a cycle")]
 #[test_case("structure ~> [id=example#A]", SELF_CYCLE, None; "closure includes a start reached from another start")]
 #[test_case("[id=example#S] ~> [id=example#mark]", MARKED_STRING, Some("example#S"); "closure skips trait edges")]
+#[test_case("service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", None; "topdown stops before child writes")]
+#[test_case("structure :test(~> :is([id|member=b], string) $s(*)) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "closure visits siblings before descendants")]
+#[test_case("structure $x(> member) :test(${x} $s(*) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", None; "write invalidates read continuation")]
+#[test_case("structure $x(> member) :test(${x} :test($s(*)) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", None; "nested write invalidates read continuation")]
+#[test_case("structure $x(> member) :test(${x} ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", None; "failed suffix writes require replay")]
+#[test_case("structure $x(> member) :not(${x} ${x} $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "failed reads leave the last member bound")]
+#[test_case("structure $x(> member) :not(${x} $s(integer) ${x} $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "replayed read restores the final binding after reset")]
+#[test_case("structure $x(> member) :test(${x} * ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", None; "filtered read retries with changed input bindings")]
+#[test_case("structure $x(> member) :test(${x} ${x} $s(*) member) [var|s|id|member=a]", "@mark structure A { a: String, b: String }", None; "successful reads stop at the first write")]
+#[test_case("structure $x(> member) :test(${x} $s(*) > string :test([var|s|id|member=b]))", "@mark structure A { a: String, b: String }", None; "shared predicate input sees next binding generation")]
+#[test_case("structure $x(> member) :test(${x} > string :test(:is([var|s], $s(*) integer)))", "@mark structure A { a: String, b: String }", None; "failed predicate writes are visible on retry")]
+#[test_case("service :test(:topdown(*, $s(*) integer) operation) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", Some("example#Api"); "topdown resumes after rejected parent")]
+#[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", None; "failed predicate on A cannot hide B")]
+#[test_case("structure $s(*) :test(:recursive(:is(:root([id=example#B]), integer)) [@: @{id} = @{var|s|id}]) ${s}", "structure A {}\n@mark structure B {}", None; "recursive seed rejected for A still matches B")]
+#[test_case("structure $s(*) > member > string:test(${s} [id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", None; "shared string predicate retries for B")]
+#[test_case("structure :not(:recursive(:recursive(> member) :is(*, *)) $s(:not([var|s])) integer) [var|s]", "@mark structure A { a: String }", None; "outer closure deduplicates union emissions before capture")]
+#[test_case("structure :not(:is(*, *) $s(integer) :test($s(*)) integer) [var|s]", "@mark structure A {}", None; "successful predicate restores capture after reset")]
+#[test_case("structure :not(:is(*, *) $s(integer) :test($s(*) integer)) [var|s]", "@mark structure A {}", None; "failed predicate restores capture after reset")]
 #[test_case(NESTED_SET, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "nested set resolved client")]
 #[test_case(&format!("{ERROR_ROOT} :is(< operation, operation)"), "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "error root resolved client")]
 #[test_case(&format!("{ERROR_ROOT} :is(< operation, operation)"), "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "error root resolved server")]
@@ -911,6 +1189,93 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case(NESTED_MEMBERSHIP, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "nested membership resolved server")]
 fn selector_review_boundaries(selector: &str, body: &str, rejected: Option<&str>) {
     check_marked_selector(selector, body, rejected);
+}
+
+#[test_case("resource", ""; "simple qualification")]
+#[test_case("$s(*) resource", ""; "qualification with capture")]
+#[test_case("resource", "service Other { resources: [R] }"; "second start reaches shared operation through qualified resource")]
+fn topdown_first_visit_fixes_qualification(qualifier: &str, other: &str) {
+    let text = format!(
+        "$version: \"2.0\"\nnamespace example\n@trait(selector: \"service :topdown({qualifier}) operation\") structure mark {{}}\n\
+         service Api {{ operations: [Get] resources: [R] }}\n{other}\nresource R {{ operations: [Get] }}\n@mark operation Get {{}}"
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let [binding, rest @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(&binding.kind, DiagnosticKind::MultipleBindings(id) if id == "example#Get"));
+    if !other.is_empty() {
+        assert!(rest.is_empty(), "{report:?}");
+        return;
+    }
+    let [selector] = rest else {
+        panic!("{report:?}");
+    };
+    assert!(
+        matches!(&selector.kind, DiagnosticKind::InvalidTraitTarget { target, .. } if target == "example#Get")
+    );
+    assert_eq!(&text[selector.primary.span.clone()], "@mark");
+}
+
+#[test_case("$x(*)", true; "capture preserves input")]
+#[test_case("[@: @{var|x} = x]", false; "unset scoped variable does not match text")]
+#[test_case("structure $s(*) > member ${s}", true; "return to starting shape")]
+#[test_case("structure $s(*) > member[id|member=b] ${s}", false; "no cross shape leakage")]
+#[test_case("structure $s(*) > member > string:test(${s} [id|name=A]) ${s}", true; "nested predicate reads capture")]
+#[test_case("structure $s(*) > member > string:test(${s} [id|name=B]) ${s}", false; "shared vertex has distinct capture contexts")]
+#[test_case("structure $s(*) :root(${s})", false; "root does not import captures")]
+#[test_case("structure :test($s(*)) ${s}", true; "capture from predicate")]
+#[test_case("structure $fields(> member) [var|fields|id|member=a]", true; "variable projection")]
+#[test_case("structure $s(*) [@: @{var|s|id} = @{id}]", true; "scoped variable projection")]
+#[test_case("structure $s(*) [var|s|id|(first)|name=A]", true; "first projected id retains properties")]
+#[test_case("structure $s(*) [@var|s|(first): @{id|name}=A]", true; "first shape establishes scope")]
+#[test_case("structure $s(*) [var|s|id|name|(first)|(length)=1]", true; "first projected text retains length")]
+#[test_case("structure $s(*) [var|s|(first)|id|name|(first) ?= false]", true; "second first acts on scalar")]
+#[test_case("structure :is($s(*) > member, ${s})", true; "shared union context")]
+#[test_case("structure ${unknown}", false; "undefined capture yields no shapes")]
+#[test_case("structure $s(*) $s(> member) ${s}", false; "overwrite capture")]
+#[test_case("structure $s(> integer) [var|s ?= false]", true; "empty projection is absent")]
+#[test_case("structure > member $owner(< structure) > string ${owner}", true; "capture after traversal")]
+#[test_case("structure :test($s(*) integer, ${s}) [var|s]", true; "failed alternative keeps its write")]
+#[test_case("structure :test(:is($s(*), $s(integer))) [var|s]", true; "stop on first predicate emission")]
+#[test_case("structure :not(:recursive(:recursive($s(:not([var|s])) > member)) integer) [var|s]", true; "nested closure repeats member capture writes")]
+#[test_case("structure :not(:recursive(:recursive($s(:not([var|s])) > member) member) integer) [var|s]", true; "filtered nested closure repeats member capture writes")]
+#[test_case("structure :test(:recursive(:is($s(*), $s(integer)))) [var|s]", true; "recursive stops before sibling writes")]
+#[test_case("structure :test(:recursive(:is($s(integer), $s(*)))) [var|s]", false; "recursive keeps first empty capture")]
+#[test_case("structure :not(:recursive(:is($s(*) integer, structure > member, structure :root([id=example#B]))) integer) [var|s|id|member=b]", true; "recursive expands discoveries FIFO")]
+#[test_case("structure $s(:is(*, > member)) :test(${s} $s(integer) member)", true; "active read survives replacement")]
+#[test_case("member $owner(< structure) ${owner}", true; "unmarked member selects its owner")]
+#[test_case(":is(integer, :is(string, member $owner(< structure) ${owner}))", true; "nested union can change targets")]
+#[test_case("structure $s(*) :in(:root(integer))", false; "bound root membership requires same shape")]
+#[test_case("structure $s(*) :test(:root(string $s(*))) :in(${s})", true; "root cannot overwrite outer capture")]
+#[test_case("structure :test(:root([id=example#B]) structure $s(*)) [var|s|id|name=B]", true; "root suffix writes to outer capture")]
+#[test_case("structure $s(*) :root([id=example#B]) [@: @{var|s|id|name}=A] ${s}", true; "scoped root suffix reads outer capture")]
+#[test_case("structure :test(:root([id=example#A]) :is(> member, *) $s(*)) [var|s|id|member=a]", true; "root suffix preserves first discovery before write")]
+#[test_case("structure $s(*) :test(:root([id=example#A]) [@: @{id} = @{var|s|id}])", true; "root predicate reads scoped right operand")]
+#[test_case("structure :test(:is($s(*), $s(integer)) :root(structure)) [var|s]", true; "fixed suffix stops before later writes")]
+#[test_case("structure :not(:is($s(*), $s(integer)) :root([id=example#Missing])) [var|s]", false; "empty fixed suffix resumes later writes")]
+#[test_case("structure $s(*) :in(:recursive(:is(:root(${s}), :root(integer))))", false; "fixed recursive union isolates root captures")]
+#[test_case("structure $s(*) :in(:recursive(:is(:root(integer), ${s})))", true; "recursive union reads outer capture")]
+#[test_case("structure $s(*) :in(:recursive(:is(:root([id=example#B]), ${s} [id|name=B])))", false; "recursive seed cannot bypass a capture filter")]
+#[test_case("structure :test(:recursive(:is(:root([id=example#B]), $s(*)))) [var|s]", false; "recursive seed stops before a later capture")]
+#[test_case("structure $s(*) :in(:recursive(:is(:root([id=example#B]), structure)) [var|s] [id|name=A])", true; "filtered seed still checks the local frontier")]
+#[test_case("structure $s(*) :test(:recursive(:is(:root([id=example#B]), structure)) [@: @{id} = @{var|s|id}] [id|name=B])", false; "recursive seed rechecks the current binding")]
+#[test_case("structure :test(:recursive(:is(structure, :root([id=example#B]))) $s(*)) [var|s|id|name=A]", true; "recursive local arm precedes seed before a write")]
+#[test_case("structure :test(:is(:recursive(:is(structure, :root([id=example#B])))) $s(*)) [var|s|id|name=A]", true; "union receiver preserves discovery order before a write")]
+#[test_case("structure $s(*) [@var|s: @{id|name}=A && @{var|s|id|name}=A]", true; "captured shapes retain variables")]
+#[test_case("structure [@: @{var|missing} {=} @{var|unset}]", true; "unset variables are empty projections")]
+#[test_case("structure [@: @{var|missing|(first)} {=} @{var|unset}]", false; "first consumes an empty capture")]
+#[test_case("structure [@: @{var|missing|id|(first)} {=} @{var|unset}]", false; "first consumes an empty projected property")]
+#[test_case("structure $s(*) [@: @{var|s|id|member|(first)} {=} @{var|unset}]", false; "first after all projected properties disappear")]
+#[test_case("structure $ s ( * ) $ { s }", true; "variable whitespace")]
+#[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", false; "root output cannot reuse predicate result across bindings")]
+fn variable_selectors(selector: &str, accepted: bool) {
+    check_marked_selector(
+        selector,
+        "@mark structure A { a: String }\nstructure B { b: String }",
+        (!accepted).then_some("example#A"),
+    );
 }
 
 fn marked_selector_source(selector: &str, body: &str) -> String {
@@ -953,16 +1318,177 @@ fn check_marked_selector(selector: &str, body: &str, rejected: Option<&str>) {
     }
 }
 
+#[test_case(r#"["z","a"]"#, "(values)|(first) = z", true; "array order")]
+#[test_case(r#"["z","a"]"#, "(values)|(first) = a", false; "not any element")]
+#[test_case("[]", "(values)|(first) ?= false", true; "empty projection")]
+#[test_case(r#"[null,"z"]"#, "(values)|(first) ?= false", true; "leading null is absent")]
+#[test_case(r#"[[],["z","a"]]"#, "(values)|(values)|(first) = z", true; "flatten nested projections")]
+#[test_case(r#"[{}, {name:"z"}]"#, "(values)|name|(first) = z", true; "drop missing fields before selecting")]
+#[test_case(r#"[{}, {name:"z"}]"#, "(values)|(first)|name = z", false; "select before field lookup")]
+#[test_case(r#"["z"]"#, "(values)|(first)|(first) ?= false", true; "selection consumes projection")]
+#[test_case(r#"["z"]"#, "(first) ?= false", true; "array is not a projection")]
+#[test_case("{k: 1}", "(keys)|(first) = k", true; "object keys")]
+#[test_case(r#"["z"]"#, r"( values )|( \nfirst\t) = z", true; "whitespace around property identifiers")]
+#[test_case(r#"[{"(first)":"z"}]"#, "(values)|'(first)' = z", true; "quoted first on projection")]
+#[test_case(r#"{"(first)":"z"}"#, "(first) = z", false; "first cannot fall back to a field")]
+#[test_case(r#"{"(keys)":"z"}"#, "'(keys)' = z", true; "quoted keys")]
+#[test_case(r#"{"(values)":"z",other:"a"}"#, "'(values)' = a", false; "quoted values excludes other fields")]
+#[test_case(r#"{"(length)":"z"}"#, r#"\"(length)\" = z"#, true; "double quoted length")]
+fn selects_document_path(value: &str, path: &str, accepted: bool) {
+    check_document_selector(value, &format!("[trait|example#info|x|{path}]"), accepted);
+}
+
+#[test]
+fn quoted_scope_and_relative_keys() {
+    check_document_selector(
+        r#"{"(values)":[{"(first)":"z","(keys)":"z","(length)":"y"}]}"#,
+        "[@trait|example#info|x|'(values)'|(values): @{'(first)'} = @{'(keys)'} && @{'(length)'} = y]",
+        true,
+    );
+}
+
+#[test_case(r#"[{}, {a:"yes",b:"yes"}]"#, true; "one element satisfies both")]
+#[test_case(r#"[{a:"yes"},{b:"yes"}]"#, false; "cannot combine separate elements")]
+#[test_case("[]", false; "empty projected scope")]
+#[test_case(r#"[{a:"yes",b:"no"}]"#, false; "second assertion fails")]
+fn scoped_conjunction(value: &str, accepted: bool) {
+    check_document_selector(
+        value,
+        "[@trait|example#info|x|(values): @{a} = yes && @{b} = yes]",
+        accepted,
+    );
+}
+
+#[test_case("@{a} ?= @{yes|(values)}", true; "projected true")]
+#[test_case("@{a} ?= TRUE i", true; "case insensitive existence")]
+#[test_case("@{a} ?= TRUE", false; "case sensitive existence")]
+#[test_case("@{missing} ?= FALSE i", true; "case insensitive absence")]
+#[test_case("@{a} ?= @{no|(values)}", false; "projected false with present field")]
+#[test_case("@{missing} ?= @{no|(values)}", true; "projected false with missing field")]
+#[test_case("@{a} ?= @{both|(values)}", true; "later projected boolean")]
+#[test_case("@{missing} ?= @{empty|(values)}", false; "empty rhs has no booleans")]
+fn projected_existence_operands(assertion: &str, accepted: bool) {
+    check_document_selector(
+        r#"{a:"x",yes:[true],no:[false],both:[false,true],empty:[]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+#[test_case("@{a|(values)} {=} @{c|(values)} i", true; "set equality ignores duplicates")]
+#[test_case("@{a|(values)} {=} @{b|(values)}, @{c|(values)} i", true; "set membership reuses lhs across alternatives")]
+#[test_case("@{b|(values)} {=} @{d|(values)}", true; "set equality ignores order")]
+#[test_case("@{c|(values)} {!=} @{a|(values)} i", false; "equal projections fail inequality")]
+#[test_case("a {!=} a", true; "scalar operands are not equal sets")]
+#[test_case("@{d|(values)} {<} @{a|(values)}", false; "missing subset element")]
+#[test_case("@{empty|(values)} {<} @{a|(values)}", true; "empty projection is a subset")]
+#[test_case("@{missing|(values)} {<} @{a|(values)}", false; "missing field is not a projection")]
+#[test_case("@{a|(values)} {!=} @{b|(values)}", true; "different projections")]
+#[test_case("@{a|(values)} {<} @{b|(values)}", true; "subset")]
+#[test_case("@{a|(values)} {<<} @{b|(values)}", true; "proper subset")]
+#[test_case("@{a|(values)} {<<} @{c|(values)} i", false; "equal sets not proper subset")]
+#[test_case("@{a|(values)|(first)} {=} @{a|(values)}", false; "first consumes projection")]
+#[test_case("@{empty|(values)|(first)} {=} @{empty|(values)}", false; "first consumes empty projection")]
+#[test_case("@{empty|(values)|name|(first)} {=} @{empty|(values)}", false; "first after empty projected lookup")]
+#[test_case("@{a|(values)} = @{b|(values)}", true; "scalar comparison crosses projections")]
+#[test_case("@{b|(values)} != @{b|(values)}", true; "existential inequality")]
+#[test_case("@{a|(length)} = 1, @{b|(length)}", true; "computed rhs alternative")]
+fn scoped_operands(assertion: &str, accepted: bool) {
+    check_document_selector(
+        r#"{a:["x","x"],b:["y","x"],c:["X"],d:["x","y"],empty:[]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+#[test_case("@{b|(values)} {=} @{b|(values)} i", false; "null never equals null")]
+#[test_case("@{b|(values)} = @{onlyNull|(values)}", false; "scalar equality skips projected nulls")]
+#[test_case("@{b|(values)} != @{a|(values)} i", false; "left null cannot prove inequality")]
+#[test_case("@{onlyNull|(values)} != @{a|(values)}", false; "no comparable left value")]
+#[test_case("@{a|(values)} != @{onlyNull|(values)}", false; "right null cannot prove inequality")]
+#[test_case("@{b|(values)} {<} @{a|(values)} i", false; "null prevents subset")]
+#[test_case("@{a|(values)} {<<} @{b|(values)} i", true; "extra null prevents reverse subset")]
+#[test_case("@{b|(values)} {!=} @{b|(values)}", true; "null prevents case sensitive equality")]
+fn scoped_null_membership(assertion: &str, accepted: bool) {
+    check_document_selector(
+        r#"{a:["x"],b:[null,"X"],onlyNull:[null]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+#[test_case("{=}", "item", true; "set equality")]
+#[test_case("=", "other", false; "disjoint scalar equality")]
+#[test_case("=", "item", true; "overlapping scalar equality")]
+fn large_case_insensitive_projection_equality(operator: &str, prefix: &str, accepted: bool) {
+    let mut left = String::new();
+    let mut right = String::new();
+    for index in 0..8000 {
+        write!(left, "\"Item{index}\",").unwrap();
+        write!(right, "\"{prefix}{}\",", 7999 - index).unwrap();
+    }
+    check_document_selector(
+        &format!("{{a:[{left}],b:[{right}]}}"),
+        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
+        accepted,
+    );
+}
+
+#[test_case("item", false; "equal after case folding")]
+#[test_case("other", true; "last value differs")]
+fn large_duplicate_projection_inequality(last: &str, accepted: bool) {
+    let left = "\"Item\",".repeat(8000);
+    let right = "\"item\",".repeat(7999);
+    check_document_selector(
+        &format!(r#"{{a:[{left}],b:[{right}"{last}"]}}"#),
+        "[@trait|example#info|x: @{a|(values)} != @{b|(values)} i]",
+        accepted,
+    );
+}
+
+#[test_case("@{a|(values)} != '1.0'", false; "inequality compares normalized number to string")]
+#[test_case("@{a|(values)} {=} @{b|(values)}", true; "set equality normalizes number text")]
+#[test_case("@{a|(values)} = @{b|(values)}", true; "scalar equality normalizes number text")]
+#[test_case("@{a|(values)} = 1e0", false; "literal operand keeps exponent spelling")]
+#[test_case("@{a|(values)} = 1.0 && @{b|(values)} = 1.0", true; "both nodes render as decimal")]
+#[test_case("@{a|(values)} >= @{b|(values)} && @{a|(values)} <= @{b|(values)}", true; "numeric ordering ignores spelling")]
+fn scoped_number_lexemes(assertion: &str, accepted: bool) {
+    check_document_selector(
+        "{a:[1e0],b:[1.0]}",
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+fn check_document_selector(value: &str, selector: &str, accepted: bool) {
+    check_marked_selector(
+        selector,
+        &format!("@trait structure info {{ x: Document }}\n@info(x: {value}) @mark string S"),
+        (!accepted).then_some("example#S"),
+    );
+}
+
+#[test_case(":is(integer, :is(blob, string $s(*))) :in(:root(string))"; "nested filter union with bound root membership")]
+#[test_case("string $x(:root(string)) :in(${x})"; "captured root membership")]
 #[test_case("string:in(:root(string))"; "terminal root")]
 #[test_case("string:in(:root(string) string)"; "root with suffix")]
+#[test_case("string $x(:root(string) string) :in(${x})"; "captured root with suffix")]
+#[test_case("string $x(:recursive(:is(:root(string), :root(number))) string) :in(${x})"; "captured fixed recursive suffix")]
+#[test_case("string $s(*) :in(:recursive(:is(:root(number), :root(string))) string)"; "bound fixed recursive suffix")]
+#[test_case("string :in($s(*) :recursive(:is(:root(number), :root(string))) string) [var|s]"; "predicate write before fixed recursive suffix")]
+#[test_case("string $x($s(*) :recursive(:root(string))) :in(${x}) [var|s]"; "nested capture before fixed recursive suffix")]
 #[test_case("string:in(:is(:root(string)))"; "single root union")]
 #[test_case("string:in(:recursive(:root(string)))"; "recursive root")]
 #[test_case("string:in(:recursive(string :root(string)))"; "recursive root behind a filter")]
 #[test_case("string:in(:each(:recursive(:is(:root(number), :root(string))) string))"; "nested recursive root union with suffix")]
 #[test_case(&format!("string:in({MIXED_UNION})"); "mixed cached and local union")]
 #[test_case(&format!("string:in({RECURSIVE_MIXED_UNION})"); "recursive mixed cached and local union")]
+#[test_case(&format!("string $s(*) :in({RECURSIVE_MIXED_UNION}) [var|s]"); "independent recursive seed in a bound predicate")]
+#[test_case("string $s(*) :not(:recursive(:is(:root(string), string)) [var|s] integer)"; "failed bound suffix shares recursive seed")]
+#[test_case(&format!("string $s({RECURSIVE_MIXED_UNION}) :in(${{s}})"); "independent recursive seed in a capture")]
 #[test_case("string:in(:recursive(:each(:recursive(:is(:root(string[id|name^=S]), string[trait|sensitive])) string)))"; "nested recursive mixed union")]
 #[test_case("string:in(string :is(:root(string), string[trait|sensitive]) string)"; "mixed union after a prefix with a suffix")]
+#[test_case("string $s(*) :in(string :is(:root(string), string[trait|sensitive]) string) [var|s]"; "bound selector reuses independent mixed predicate after prefix")]
 #[test_case("string:in(:is(string :is(:root(string), string[trait|sensitive]) string, blob) string)"; "nested prefixed union arm with a shared suffix")]
 #[test_case("string:in(:each(string :recursive(:is(:root(string), string[trait|sensitive])), blob) string)"; "nested prefixed recursive arm with a shared suffix")]
 #[test_case("string:in(string :recursive(:each(:root(string), string[trait|sensitive])) string)"; "mixed recursion after a prefix with a suffix")]
@@ -1103,6 +1629,120 @@ fn overlapping_closures_across_many_starts(selector: &str) {
     }
     body.push_str("structure S0 { tail: End }");
     check_marked_selector(selector, &body, None);
+}
+
+#[test]
+fn nested_predicates_share_failed_reads() {
+    let nested = format!("{}integer{}", ":test(${x} ".repeat(40), ")".repeat(40));
+    check_marked_selector(
+        &format!("structure $x(> member) {nested}"),
+        "@mark structure A { a: String, b: String }",
+        Some("example#A"),
+    );
+}
+
+#[test_case(14; "depth fourteen")]
+#[test_case(20; "depth twenty")]
+#[test_case(32; "depth thirty two")]
+fn nested_failed_predicates_restore_last_member(depth: usize) {
+    let nested = format!(
+        "{}integer{}",
+        ":test(${x} $s(*) ".repeat(depth),
+        ")".repeat(depth)
+    );
+    check_marked_selector(
+        &format!("structure $x(> member) :not({nested}) [var|s|id|member=b]"),
+        "@mark structure A { a: String, b: String }",
+        None,
+    );
+}
+
+#[test_case(32; "first sixty four predicate effects")]
+#[test_case(33; "recurring states after saturation")]
+#[test_case(128; "repeat eviction preserves final writes")]
+fn nested_failed_predicates_reuse_late_effects(members: usize) {
+    let mut body = String::from("@mark structure A {\n");
+    for i in 0..members {
+        writeln!(body, "m{i:03}: String").unwrap();
+    }
+    body.push('}');
+    let depth = 26;
+    let nested = format!(
+        "{}integer{}",
+        ":test(${x} $s(*) ".repeat(depth),
+        ")".repeat(depth)
+    );
+    check_marked_selector(
+        &format!(
+            "structure $x(> member [id|member=m000,m001]) \
+             :not(> member $m(*) {nested}) [var|s|id|member=m001] [var|m|id|member=m{:03}]",
+            members - 1
+        ),
+        &body,
+        None,
+    );
+}
+
+#[test_case(":topdown(*)"; "every resource qualifies")]
+#[test_case(":topdown([id|name=R9999])"; "late ancestor qualifies already visited descendants")]
+fn topdown_shares_deep_resource_subtrees(selector: &str) {
+    let mut body = String::from("@mark resource R0 {}\n");
+    for i in 1..=9999 {
+        writeln!(body, "resource R{i} {{ resources: [R{}] }}", i - 1).unwrap();
+    }
+    check_marked_selector(selector, &body, None);
+}
+
+#[test_case("${x} ", ""; "read only")]
+#[test_case("${x} $s(*) ", ""; "alternating capture after every read")]
+#[test_case("${x} ", "$s(integer) "; "redundant empty capture")]
+#[test_case("${x} ", "$s(${x}) "; "redundant nonempty capture")]
+#[test_case("${x} ", "$s(*) "; "alternating member capture")]
+#[test_case("${x} * ", "$s(*) "; "alternating writes across wildcard separated reads")]
+#[test_case("${x} [id|member] :test(member) ", "$s(*) "; "alternating writes across filtered reads")]
+fn repeated_variable_reads_share_failed_continuations(read: &str, store: &str) {
+    let reads = read.repeat(40);
+    check_marked_selector(
+        &format!("structure $x(> member) :not({reads}{store}integer)"),
+        "@mark structure A { a: String, b: String }",
+        None,
+    );
+}
+
+#[test_case(":is"; "union branch")]
+#[test_case(":recursive"; "recursive argument")]
+fn nested_failed_reads_preserve_last_write(receiver: &str) {
+    let reads = "${x} * $s(*) ".repeat(40);
+    check_marked_selector(
+        &format!("structure $x(> member) :not({receiver}({reads}integer)) [var|s|id|member=b]"),
+        "@mark structure A { a: String, b: String }",
+        None,
+    );
+}
+
+#[test_case("${a} $last(${m}) integer"; "uncached read states still apply late writes")]
+#[test_case("${a} :test($last(${m}) integer)"; "uncached predicate states still apply late writes")]
+fn uncached_states_still_apply_late_writes(tail: &str) {
+    let mut body = String::from("@mark structure A {\n");
+    for i in 100..200 {
+        writeln!(body, "m{i}: String").unwrap();
+    }
+    body.push('}');
+    check_marked_selector(
+        &format!("structure $a(*) :not(> member $m(*) {tail}) [var|last|id|member=m199]"),
+        &body,
+        None,
+    );
+}
+
+#[test]
+fn variable_predicate_stops_on_deep_fanout() {
+    let steps = "${all} ".repeat(4096);
+    check_marked_selector(
+        &format!("structure $all(:root(*)) :test({steps})"),
+        "@mark structure A {}",
+        None,
+    );
 }
 
 #[test]

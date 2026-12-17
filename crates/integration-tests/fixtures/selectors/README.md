@@ -27,16 +27,17 @@ as an `apply` on `Request$id`. Rust compares the expanded models.
 The [selector subset](https://smithy.io/2.0/spec/selectors.html) covers the
 generated prelude constraints, shape categories, all selector functions,
 forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
-paths including `(keys)`, `(values)` and `(length)`. Unknown functions
-yield no shapes as specified. Variables, scoped assertions, other attribute
-functions are errors. Unknown relationship identifiers match no edges;
+paths including `(keys)`, `(values)`, `(first)` and `(length)`. Unknown functions
+yield no shapes as specified. Unsupported attribute functions are errors.
+Unknown relationship identifiers match no edges;
 Java also logs a warning. Each consumer retains a direct `mixin` edge to
 each declared parent. `>` selects direct parents, `<` selects direct
 consumers, and `~>` reaches ancestors transitively.
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
-over the model. The prelude catalog excludes documentation and synthetic
-traits, so they are unavailable on prelude shapes.
+over the model. The prelude catalog excludes synthetic traits but retains
+documentation. Pinned Java and Rust both match `[trait|documentation]`
+on `smithy.api#required` and `smithy.api#http$method`.
 
 Like Java `4a9450b`, the selector graph derives `smithy.synthetic#enum`
 from effective string enum members and exposes `smithy.api#enum` as a lookup
@@ -61,13 +62,6 @@ notation for nonzero decimals outside `0.001 <= abs(value) < 10000000`.
 Java's rendering follows the backing number type and can retain scale or
 spell the exponent differently. Numeric ordering is exact; interchange
 retains the original number lexeme.
-
-The [selector grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
-distinguishes quoted path values from function properties. Rust looks up
-`'(length)'`, `'(keys)'`, and `'(values)'` as literal object keys. Pinned
-Java dispatches them as functions even when quoted and rejects whitespace
-inside attribute-function parentheses or after `:` before a selector-function
-name. The grammar permits whitespace between those tokens.
 
 Declared edges participate in traversal before negation. Rust rejects
 `member:not(>)` on a structure member and `resource:not(-[put]-> operation)`
@@ -101,6 +95,12 @@ for every count, while `!= 1, 1` can fail for an error with only `@error`.
 Java `4a9450b` agrees for resolved errors with one and two traits.
 `[trait|error != client, server]` likewise holds for any required error
 value. Rust checks the entire comparison against both legal values.
+An attribute can read the same unresolved error through multiple captures.
+Those aliases share a value. Rust checks the first such endpoint as both
+`client` and `server`, retaining only the guaranteed length for other
+unresolved errors in the same attribute. This bounds evaluation to two
+passes. The required trait guarantees a first key, but other traits can
+sort before it and prevent a complete set comparison.
 Java accepts `= client, server`, `= CLIENT, SERVER i` and projected
 `[trait|(values)^=cl, se]` for both resolved errors. It rejects the
 negation of `!= other` for both. With `i`, `client` and `CLIENT` count
@@ -147,3 +147,159 @@ the decimal text `6` has one digit. Java rejects `=6` at the second length.
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
 mismatches, such as a wrong member name on an unresolved member.
+
+## Function property syntax
+
+The [Smithy 2.0 grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
+allows whitespace between tokens. `SelectorFunctionProperty` has three
+tokens: `(`, an identifier and `)`. Rust accepts `( first )` but rejects
+`(fir st)`. Pinned Java rejects both and also rejects whitespace after
+`:` before a selector-function name.
+
+## Quoted property names
+
+The [selector grammar](https://smithy.io/2.0/spec/selectors.html#grammar)
+distinguishes `SelectorValue` from `SelectorFunctionProperty`. Rust looks up
+`'(first)'`, `'(keys)'`, `'(values)'` and `'(length)'` as literal object keys.
+For `x: [{"(first)":"z"}]`, `x|(values)|'(first)' = z` matches in Rust.
+Pinned Java's [parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/selector/SelectorParser.java#L615-L633)
+stores both forms as the same string, so Java selects the object instead.
+Conversely, for `x: {"(first)":"z"}`, Java resolves `x|(first)` to the
+literal field `z`. Rust returns absence because the object is not a projection.
+
+## First projected value
+
+[Smithy projections](https://smithy.io/2.0/spec/selectors.html#projection-attribute)
+are unordered, even when derived from arrays. Use `(first)` only when the
+projection is known to contain exactly one value.
+
+The [trait attribute](https://smithy.io/2.0/spec/selectors.html#trait-attribute)
+accepts `(keys)`, `(values)`, `(length)` or a trait ID. Rust and pinned Java
+reject `[trait|(first)]`. Use `[trait|(keys)|(first)]` to select a projected ID.
+
+For `@info(x: ["z","a"]) @mark string S`, pinned Java and Rust accept `@mark`
+with selector `[trait|example#info|x|(values)|(first) = z]` and reject it
+for `= a` (Java: `TraitTarget`). Both implementations flatten nested
+projections before selecting. An empty projection or a leading null gives
+an absent value. Applying `(first)` directly to an array also yields absence.
+
+An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
+[service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
+is text, not a projection. Both implementations match `[id|name|(first) ?= false]`
+and `[service|version|(first) ?= false]`. Further access on the
+[empty value](https://smithy.io/2.0/spec/selectors.html#empty-attributes)
+still yields absence. The `id` and `service` objects themselves do not list
+`(first)` as a valid property.
+
+Object order differs: for `{z: 0, a: 1}`, Java selects `z` from `(keys)`;
+Rust selects `a` because resolved object keys are sorted.
+
+## Scoped assertions
+
+`[@: @{id} = example.weather#S]` binds the current shape. A path after
+`@` binds its result instead. Each `@{...}` starts from that same value.
+Commas separate alternatives; `i` applies only to its comparison.
+
+Pinned Java accepted `@mark` on `S` in `example.weather` with:
+
+```smithy
+@trait(selector: "[@trait|example.weather#info|x|(values): @{a} = yes && @{b} = yes]")
+structure mark {}
+@trait structure info { x: Document }
+@info(x: [{a:"yes",b:"yes"}]) @mark string S
+```
+
+Splitting the fields across `[{a:"yes"},{b:"yes"}]` produced `TraitTarget`
+at `@mark`: one projected element must satisfy every assertion. A missing
+scope also fails, even if the assertion tests absence with `?= false`.
+Java rejected `@{}` and a dangling `&&` while creating the trait. Rust
+reports `InvalidTraitSelector` once per malformed definition.
+
+Scalar comparisons test any pair of projected values. Set operators compare
+whole projections: `{<}` subset, `{<<}` proper subset, `{=}` equality,
+`{!=}` negated equality. Java accepted `["x","x"]` as a proper subset of
+`["x","y"]` and equal to `["X"]` with `i`. An empty projection is a subset;
+a missing field is not. Scalars never satisfy set equality, so `a {!=} a`
+matches in both implementations.
+
+Projected nulls never match, even against another null. With `a:["x"]`
+and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
+@{b|(values)} i` and reject equality of `b` with itself.
+
+For `@{a} ?= @{b|(values)}`, Rust checks each projected boolean against
+the presence of `a`, following the [projection comparison rules](https://smithy.io/2.0/spec/selectors.html#projection-attribute).
+Pinned Java compares the whole right operand's string representation
+and ignores `i` for `?=`. Rust treats `?=` as a string comparator, so
+`@{a} ?= TRUE i` matches a present field but `@{a} ?= TRUE` does not.
+
+Rust consumes the projection even for `[]|(values)|(first)`, so the
+absent result cannot equal an empty set under `{=}`. Pinned Java stops
+at the empty projection and still compares it as a set.
+
+### Numeric spelling
+
+For `x: {a:[1e0],b:[1.0]}`, Rust and pinned Java render both nodes as
+`1.0`. Both accept `[@trait|example.weather#info|x: @{a|(values)} {=} @{b|(values)}]`
+and reject `@{a|(values)} = 1e0` because the literal operand keeps its
+spelling. Rust preserves the original number lexemes during interchange.
+
+## Variables
+
+`$s(*)` captures the current shape without replacing it. `${s}` emits the
+captured set. `[var|s|id|name=A]` tests the captured shapes' names. An
+unset variable yields an empty projection. Bindings reset for each starting
+shape. Nested predicates share writes, but `:root` evaluates in isolation.
+
+For a missing error, Rust follows nested union arms through their shared
+suffix to the next binding access. A capture there sees only common
+outputs. Pinned Java `4a9450b` accepts the `streamed_error_effects` cases
+for nested convergence, wildcard continuation and root/traversal agreement
+with either a resolved client or server error.
+
+The [named probes](../../tests/integration/selectors.rs) use this body
+under `$version: "2.0"` and `namespace example`:
+
+```smithy
+@trait(selector: "structure $s(*) > member ${s}") structure mark {}
+@mark structure A { a: String }
+structure B { b: String }
+```
+
+Pinned Java and Rust accept the selector above. Filtering the member with
+`[id|member=b]` rejects `@mark` (Java `TraitTarget` at 4:1). Both members
+target `String`; a predicate there must still see the correct starting
+shape. `structure :test(:is($s(*), $s(integer))) [var|s]` succeeds because
+the first emission ends the test before the second branch can clear `s`.
+
+Pinned Java also accepts `structure :test(:recursive(:is($s(*), $s(integer)))) [var|s]`.
+Reversing the alternatives produces `TraitTarget` at 4:1. Each discovery
+reaches the predicate immediately; recursive expansion follows FIFO order.
+With `@mark service Api { operations: [Get] }` and `operation Get {}`,
+`service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]` succeeds.
+Adding `operation` inside the test after `:topdown` makes it fail: the
+child overwrites `s` only if the parent did not end the test.
+
+For `service :topdown(resource) operation`, binding `Get` directly to
+`Api` and through resource `R` leaves `Get` unqualified on its first visit.
+Java reports `TraitTarget` and `SingleOperationBinding` on `@mark operation Get {}`.
+
+With `@mark structure A { a: String, b: String }`, pinned Java accepts
+`structure :test(~> :is([id|member=b], string) $s(*)) [var|s|id|member=b]`.
+The [walker](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/neighbor/Walker.java#L158-L195)
+visits both members before `String`. `:topdown` instead visits descendants
+before siblings.
+
+`structure $s(*) [var|s|id|(first)|name=A]` selects `A`. Replacing
+`name=A` with `bogus ?= false` throws `SelectorException` in Java, as
+does `[@var|s: @{id|bogus} ?= false]`. Rust reports `InvalidTraitSelector`
+at definition time, even for an unset variable. Each scoped operand starts
+on one element, so `[@var|s|id: @{(first)|name}=A]` is invalid too.
+
+Rust rejects `[@: @{var|missing|(first)} {=} @{var|unset}]`: `(first)`
+consumes even an empty projection, so the left operand is absent. Pinned
+Java accepts it. Its [path lookup](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/selector/AttributeValue.java#L62-L75)
+stops at the empty projection before applying `(first)`.
+
+Adding `service Other { resources: [R] }` to the shared `Get` example
+above removes `TraitTarget` in both implementations. The second service
+reaches `Get` through `R` first. The duplicate binding error remains.
