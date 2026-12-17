@@ -549,6 +549,7 @@ impl Graph<'_> {
 
     fn possible_targets(
         &self,
+        stripped: &OnceCell<Option<Self>>,
         selector: &str,
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
@@ -557,7 +558,7 @@ impl Graph<'_> {
         // A declared operation defeats negation, but cannot alone justify
         // a positive match when another error blocks recovery.
         if !matches.is_empty()
-            && let Some(graph) = self.without_blocked_operations()
+            && let Some(graph) = stripped.get_or_init(|| self.without_blocked_operations())
             && let Ok(steps) = parser::parse(selector)
         {
             let independent = graph.typed_targets(selector, &steps, applications);
@@ -1219,7 +1220,9 @@ impl Model {
             }
         }
         let graph = OnceCell::new();
+        let stripped = OnceCell::new();
         let incomplete = OnceCell::new();
+        let stripped_incomplete = OnceCell::new();
         for (selector, group) in groups {
             let applications = group.applications;
             let steps = match parser::parse(selector) {
@@ -1244,7 +1247,7 @@ impl Model {
                 continue;
             }
             let graph = graph.get_or_init(|| Graph::new(self, recovery));
-            let matches = graph.possible_targets(selector, &steps, &applications);
+            let matches = graph.possible_targets(&stripped, selector, &steps, &applications);
             let incomplete = || {
                 incomplete
                     .get_or_init(|| {
@@ -1264,7 +1267,12 @@ impl Model {
                     let rescued = recovered.get_or_init(|| {
                         let graph = incomplete()?;
                         let steps = parser::parse(selector).ok()?;
-                        Some(graph.possible_targets(selector, &steps, &applications))
+                        Some(graph.possible_targets(
+                            &stripped_incomplete,
+                            selector,
+                            &steps,
+                            &applications,
+                        ))
                     });
                     if rescued.as_ref().is_some_and(|set| set.contains(&index)) {
                         continue;
