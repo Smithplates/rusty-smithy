@@ -158,17 +158,22 @@ pub(super) fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
                     .zip(right)
                     .all(|(left, right)| are_equal(left, right))
         }
-        (MetadataValue::Object(left), MetadataValue::Object(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|((left_key, left), (right_key, right))| {
-                        left_key == right_key && are_equal(left, right)
-                    })
-        }
+        (MetadataValue::Object(left), MetadataValue::Object(right)) => objects_equal(left, right),
         _ => left == right,
     }
+}
+
+pub(super) fn objects_equal(
+    left: &BTreeMap<String, MetadataValue>,
+    right: &BTreeMap<String, MetadataValue>,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|((left_key, left), (right_key, right))| {
+                left_key == right_key && are_equal(left, right)
+            })
 }
 
 #[derive(Debug)]

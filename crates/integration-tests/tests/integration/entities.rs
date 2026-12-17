@@ -211,6 +211,8 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {value: Integer}", "resource field value"; "explicit list element mismatch")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} list: All}\n@readonly operation All {output := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {title: String @required @resourceIdentifier(\"other\") alias: String}", "resource field other"; "explicit list element rejects foreign identifier")]
 #[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {@required @resourceIdentifier(\"other\") a: String @required @resourceIdentifier(\"other\") b: String}", "resource field other"; "inferred list element rejects duplicate foreign identifier")]
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {items: Items others: Others}}\nlist Items {member: Item}\nlist Others {member: Other}\nstructure Other {}\nstructure Item {@required @resourceIdentifier(\"other\") a: String @required @resourceIdentifier(\"other\") b: String}", "resource field other"; "ambiguous list output rejects duplicate explicit identifiers")]
+#[test_case("structure Item {@required @resourceIdentifier(\"id\") a: String @required b: String}\napply Item$b @resourceIdentifier(\"id\")", "resource field id"; "unbound structure rejects duplicate applied identifier")]
 #[test_case("service S {operations: [O] rename: {\"ns#O\": \"Other\"}}\noperation O {}", "invalid service rename"; "operation rename")]
 #[test_case("service S {resources: [R] rename: {\"ns#R\": \"Other\"}}\nresource R {}", "invalid service rename"; "resource rename")]
 #[test_case("service S {rename: {\"ns#Data\": \"Other\"}}\nstructure Data {}", "invalid service rename"; "unreachable rename")]
@@ -262,13 +264,35 @@ fn locates_unused_property_with_shared_target(fields: &str) {
 #[test_case("structure Name {}", "structure name {}", false; "case insensitive structure collision")]
 #[test_case("string Name", "string name", true; "compatible simple")]
 #[test_case("string Name", "@sensitive string name", false; "incompatible traits")]
+#[test_case("enum Name { A }", "enum name { A }", true; "matching enums")]
+#[test_case("enum Name { A }", "enum name { B }", true; "enum member names do not affect shape traits")]
+#[test_case("intEnum Name { A = 1\n}", "intEnum name { A = 1\n}", true; "matching integer enums")]
+#[test_case("intEnum Name { A = 1\n}", "intEnum name { A = 2\n}", true; "integer enum values do not affect shape traits")]
+#[test_case("enum Name { A }", "intEnum name { A = 1\n}", false; "different enum kinds")]
+#[test_case("enum Name { A }", "string name", false; "enum and string")]
+#[test_case("intEnum Name { A = 1\n}", "integer name", false; "integer enum and integer")]
+#[test_case("enum Name { A }", "@sensitive enum name { A }", false; "different enum shape traits")]
+#[test_case("list Name { member: A }\nenum A { X }", "list name { member: B }\nenum B { Y }", true; "compatible lists of enums")]
+#[test_case("list Name { @range(min: 1.0) member: Double }", "list name { @range(min: 1.00) member: Double }", true; "equivalent list member traits")]
+#[test_case("list Name { @range(min: 1.0) member: Double }", "list name { @range(min: 2.00) member: Double }", false; "different list member traits")]
 #[test_case("list Name { member: String }", "list name { member: String }", true; "compatible lists")]
 #[test_case("list Name { member: PrimitiveInteger }", "list name { member: PrimitiveInteger }", true; "compatible lists of prelude primitives")]
 #[test_case("list Name { member: String }", "list name { member: Float }", false; "incompatible lists")]
 fn follows_recursive_data_in_service_closure(left: &str, right: &str, valid: bool) {
     let api = parse_document(&format!("{HEADER}service S {{resources: [R]}}\nresource R {{operations: [O]}}\noperation O {{output: Data}}\nstructure Data {{next: Data a: Name b: other#name}}\n{left}")).unwrap();
+    check_closure(&api, right, valid);
+}
+
+#[test_case("1.00", true; "equivalent decimal defaults")]
+#[test_case("1.01", false; "different decimal defaults")]
+fn compares_numeric_defaults_in_service_closure(value: &str, valid: bool) {
+    let api = parse_document(&format!("{HEADER}service S {{operations: [Get]}}\noperation Get {{output := {{a: Name = null\nb: other#name = null\n}}}}\n@default(1.0) double Name")).unwrap();
+    check_closure(&api, &format!("@default({value}) double name"), valid);
+}
+
+fn check_closure(api: &rusty_smithy_ast::Document, right: &str, valid: bool) {
     let other = parse_document(&format!("$version: \"2.0\"\nnamespace other\n{right}")).unwrap();
-    let report = assemble_with_diagnostics(&[("api", &api), ("other", &other)]);
+    let report = assemble_with_diagnostics(&[("api", api), ("other", &other)]);
     assert_eq!(report.model.is_some(), valid, "{report:?}");
     if !valid {
         assert!(matches!(
@@ -322,6 +346,7 @@ operation Get {{output := {{
 #[test_case("resource R {identifiers: {k: String} properties: {title: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {title: String}"; "list element property")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {title: String @required @resourceIdentifier(\"other\") alias: String}\nresource Other {identifiers: {other: String} properties: {title: String} read: GetOther}\n@readonly operation GetOther {input: Item}"; "inferred list element shares another resource identifier")]
 #[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {@required @resourceIdentifier(\"other\") a: String}"; "inferred list element accepts single foreign identifier")]
+#[test_case("resource R {identifiers: {id: String} list: All}\n@readonly operation All {output := {items: Items others: Others}}\nlist Items {member: Item}\nlist Others {member: Other}\nstructure Item {@required @resourceIdentifier(\"other\") a: String}\nstructure Other {@required @resourceIdentifier(\"other\") b: String}"; "ambiguous list output scopes explicit identifiers per structure")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {value: Integer}"; "inferred list element mismatch")]
 #[test_case("resource R {identifiers: {id: String} collectionOperations: [Batch]}\noperation Batch {input := {@required unrelated: String}}"; "collection can omit identifiers with unrelated fields")]
 #[test_case("resource R {identifiers: {id: String} properties: {title: String} read: Get list: All}\n@readonly operation Get {input := {@required id: String} output: Item}\n@readonly operation All {output := {@nestedProperties item: Item}}\nstructure Item {title: String}"; "single plain collection marker is advisory")]
