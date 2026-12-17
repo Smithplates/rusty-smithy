@@ -14,12 +14,12 @@ impl Parser<'_> {
         name: &str,
         document: &Document,
     ) -> Result<(ShapeKind, usize), ParseError> {
-        self.skip_whitespace(|_| {});
+        self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for operation")?;
         let mut properties = Vec::new();
         let mut seen = HashSet::new();
         loop {
-            self.skip_whitespace(|_| {});
+            self.skip_whitespace();
             if self.current.kind == Kind::RightBrace {
                 return Ok((ShapeKind::Operation(properties), self.advance().end));
             }
@@ -37,7 +37,7 @@ impl Parser<'_> {
                     message: "duplicate operation property",
                 });
             }
-            self.skip_whitespace(|_| {});
+            self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected colon after operation property")?;
             let start = key.start;
             let kind = match keyword {
@@ -65,7 +65,7 @@ impl Parser<'_> {
         key: Range<usize>,
     ) -> Result<OperationIo, ParseError> {
         if self.current.kind != Kind::Equals {
-            self.skip_whitespace(|_| {});
+            self.skip_whitespace();
             return self.operation_target().map(OperationIo::Named);
         }
         let _ = self.advance();
@@ -76,8 +76,8 @@ impl Parser<'_> {
                 message: "invalid generated operation shape name",
             });
         }
-        self.skip_whitespace(|_| {});
-        let annotations = self.parse_annotations(|_| {})?;
+        self.skip_whitespace();
+        let annotations = self.parse_annotations()?;
         let resource = self.parse_resource_binding()?;
         let (mixins, _) = self.parse_mixins(key.end)?;
         let (kind, _) = self.parse_member_shape("structure")?;
@@ -91,11 +91,11 @@ impl Parser<'_> {
     }
 
     fn parse_errors(&mut self) -> Result<Vec<SpannedText>, ParseError> {
-        self.skip_whitespace(|_| {});
+        self.skip_whitespace();
         let _ = self.expect(Kind::LeftBracket, "expected [ before operation errors")?;
         let mut errors = Vec::new();
         loop {
-            self.skip_whitespace(|_| {});
+            self.skip_whitespace();
             if self.current.kind == Kind::RightBracket {
                 let _ = self.advance();
                 return Ok(errors);
