@@ -73,6 +73,9 @@ enum Part<'a> {
     },
     EnumList,
     EnumEntry,
+    EnumKey {
+        includes_required: bool,
+    },
     EnumFieldValue,
     Tags,
     UnknownNode,
@@ -135,6 +138,21 @@ fn project_partial_traits<'a>(
 }
 
 impl<'a> Part<'a> {
+    const REQUIRED_ENUM_KEYS: [&str; 2] = ["name", "value"];
+    const OPTIONAL_ENUM_KEYS: [&str; 3] = ["documentation", "deprecated", "tags"];
+
+    fn enum_keys(self) -> Option<impl Iterator<Item = &'static str>> {
+        let Self::EnumKey { includes_required } = self else {
+            return None;
+        };
+        let required = includes_required.then_some(Self::REQUIRED_ENUM_KEYS);
+        Some(
+            Self::OPTIONAL_ENUM_KEYS
+                .into_iter()
+                .chain(required.into_iter().flatten()),
+        )
+    }
+
     fn may_lack_text(&self) -> bool {
         matches!(self, Self::Node(Value::Null) | Self::UnknownNode)
     }
@@ -196,8 +214,10 @@ impl<'a> Part<'a> {
         match segment {
             Segment::Length => out.push(Self::UnknownLength(2)),
             Segment::Keys => {
-                out.extend([Self::Text("name"), Self::Text("value")]);
-                let _ = optional.get_or_insert(Self::UnknownIdentifier);
+                out.extend(Self::REQUIRED_ENUM_KEYS.map(Self::Text));
+                let _ = optional.get_or_insert(Self::EnumKey {
+                    includes_required: false,
+                });
             }
             Segment::Values => {
                 out.extend([Self::UnknownIdentifier, Self::NonemptyText]);
@@ -218,6 +238,16 @@ impl<'a> Part<'a> {
         }
     }
 
+    fn project_id(vertex: &'a Vertex<'a>) -> Self {
+        match &vertex.id {
+            VertexId::Known(id) => Part::Id(id),
+            VertexId::InheritedMember(owner) => Part::PartialId(Member(owner)),
+            VertexId::Anonymous => Part::PartialId(Root {
+                exclude_error: false,
+            }),
+        }
+    }
+
     fn descend(
         self,
         segment: Segment<'_>,
@@ -226,13 +256,7 @@ impl<'a> Part<'a> {
     ) -> Option<()> {
         match (self, segment) {
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
-                out.push(match &vertex.id {
-                    VertexId::Known(id) => Self::Id(id),
-                    VertexId::InheritedMember(owner) => Self::PartialId(Member(owner)),
-                    VertexId::Anonymous => Self::PartialId(Root {
-                        exclude_error: false,
-                    }),
-                });
+                out.push(Self::project_id(vertex));
             }
             (Self::Shape(vertex, error), Key("trait")) => {
                 out.push(Self::trait_map(vertex, error)?);
@@ -263,6 +287,11 @@ impl<'a> Part<'a> {
             (Self::EnumList, Segment::Values) => out.push(Self::EnumEntry),
             (Self::Tags, Segment::Values) => out.push(Self::UnknownText),
             (Self::EnumEntry, segment) => Self::project_enum_entry(segment, out, optional),
+            (Self::EnumKey { .. }, Segment::Length) => out.extend(
+                self.enum_keys()
+                    .and_then(|keys| keys.map(str::len).min())
+                    .map(Self::UnknownLength),
+            ),
             (Self::UnknownText, Segment::Length) => out.push(Self::UnknownLength(0)),
             (
                 Self::PartialTraits {
@@ -340,6 +369,7 @@ impl<'a> Part<'a> {
             }
             Self::PartialId(_)
             | Self::UnknownText
+            | Self::EnumKey { .. }
             | Self::EnumFieldValue
             | Self::NonemptyText
             | Self::UnknownIdentifier
@@ -354,6 +384,7 @@ impl<'a> Part<'a> {
         matches!(
             self,
             Self::PartialId(_)
+                | Self::EnumKey { .. }
                 | Self::NonemptyText
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
@@ -419,6 +450,7 @@ impl<'a> Part<'a> {
             }
             Self::Node(Value::Null)
             | Self::PartialId(_)
+            | Self::EnumKey { .. }
             | Self::UnknownText
             | Self::EnumFieldValue
             | Self::NonemptyText
@@ -444,6 +476,9 @@ impl<'a> Part<'a> {
     fn text_equals(self, expected: &str, insensitive: bool) -> Option<bool> {
         if let Some(text) = self.text(insensitive) {
             return Some(text == expected);
+        }
+        if let Some(mut keys) = self.enum_keys() {
+            return (!keys.any(|key| key == expected)).then_some(false);
         }
         let possible = match self {
             // The comparison has already folded the expected text if needed.
@@ -474,6 +509,14 @@ impl<'a> Part<'a> {
         if let Some(text) = other.text(insensitive) {
             return self.text_equals(&text, insensitive);
         }
+        if let Some((mut keys, candidate)) = self
+            .enum_keys()
+            .map(|keys| (keys, other))
+            .or_else(|| other.enum_keys().map(|keys| (keys, self)))
+        {
+            return (!keys.any(|key| candidate.text_equals(key, insensitive) != Some(false)))
+                .then_some(false);
+        }
         let compatible = match (self, other) {
             (Self::PartialId(Member(a)), Self::PartialId(Member(b))) => {
                 id_owners_match(a, b, insensitive)
@@ -491,6 +534,9 @@ impl<'a> Part<'a> {
     }
 
     fn guarantees_fragment(self, expected: &str, operator: &str, insensitive: bool) -> bool {
+        if let Some(mut keys) = self.enum_keys() {
+            return keys.all(|key| matches_fragment(key, expected, operator));
+        }
         if expected.is_empty() {
             return self.has_nonempty_unknown_text();
         }
@@ -535,7 +581,13 @@ impl<'a> Resolved<'a> {
                     if matches!(other, Part::UnknownNode) {
                         parts.clear();
                     } else if let Some(first) = parts.first_mut() {
-                        *first = other;
+                        *first = if matches!(other, Part::EnumKey { .. }) {
+                            Part::EnumKey {
+                                includes_required: true,
+                            }
+                        } else {
+                            other
+                        };
                         optional = None;
                     }
                 }
@@ -609,14 +661,14 @@ impl<'a> Resolved<'a> {
         let mut index = ProjectionIndex {
             texts: HashSet::new(),
             has_null: false,
-            has_unknown: false,
+            unknown: Vec::new(),
             optional: self.optional,
         };
         for part in &self.parts {
             if let Some(text) = part.text(insensitive) {
                 let _ = index.texts.insert(text);
             } else if part.has_unknown_text() {
-                index.has_unknown = true;
+                index.unknown.push(*part);
             } else {
                 index.has_null = true;
             }
@@ -628,31 +680,37 @@ impl<'a> Resolved<'a> {
 struct ProjectionIndex<'a> {
     texts: HashSet<Cow<'a, str>>,
     has_null: bool,
-    has_unknown: bool,
+    unknown: Vec<Part<'a>>,
     optional: Option<Part<'a>>,
 }
 
 impl ProjectionIndex<'_> {
     fn subset_of(&self, other: &Self, insensitive: bool) -> Option<bool> {
-        // Any required value missing on the right disproves the subset.
         // Null never matches, including against another null.
-        let known_subset = self.texts.is_subset(&other.texts);
-        let missing_text = || {
-            !known_subset
-                && other.optional.is_none_or(|part| {
-                    self.texts
-                        .difference(&other.texts)
-                        .any(|text| part.text_equals(text, insensitive) == Some(false))
-                })
-        };
-        if self.has_null
-            || !other.has_unknown
-                && (missing_text()
-                    || self.has_unknown && other.texts.is_empty() && other.optional.is_none())
-        {
+        if self.has_null {
             return Some(false);
         }
-        (known_subset && !self.has_unknown && self.optional.is_none()).then_some(true)
+        // Keep concrete comparisons hash-indexed; recovery domains only
+        // participate when a required value has no known match.
+        let possible = other.unknown.iter().copied().chain(other.optional);
+        let mut missing = self.texts.difference(&other.texts).peekable();
+        let known_subset = missing.peek().is_none();
+        if missing.any(|text| {
+            possible
+                .clone()
+                .all(|part| part.text_equals(text, insensitive) == Some(false))
+        }) || self.unknown.iter().any(|part| {
+            possible
+                .clone()
+                .all(|candidate| part.text_equality(candidate, insensitive) == Some(false))
+                && other
+                    .texts
+                    .iter()
+                    .all(|text| part.text_equals(text, insensitive) == Some(false))
+        }) {
+            return Some(false);
+        }
+        (known_subset && self.unknown.is_empty() && self.optional.is_none()).then_some(true)
     }
 }
 
@@ -1340,6 +1398,12 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
             && a.text_equality(*b, insensitive) != Some(operator == "!=");
     }
     if matches!(operator, "^=" | "$=" | "*=") {
+        if let Some(mut keys) = a.enum_keys() {
+            return keys.any(|key| may_compare(&Part::Text(key), b, operator, insensitive));
+        }
+        if let Some(mut keys) = b.enum_keys() {
+            return keys.any(|key| may_compare(a, &Part::Text(key), operator, insensitive));
+        }
         let Some(expected) = b.text(insensitive) else {
             return may_match_unknown_fragment(a, b, operator, insensitive);
         };

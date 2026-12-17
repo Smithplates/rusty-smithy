@@ -56,9 +56,11 @@ For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 positive length, and the entry has at least two keys. Neither entry has
 documentation. During recovery, documentation may be text, deprecation
 may be `true`, and tags may be a nonempty array. Other fields are absent.
+The key projection allows only those optional fields and the required `name`
+and `value` fields. Its first key is at least four characters long.
 Java rejects an empty wire value with `EnumShape`, and matches both the
 synthetic list and its entry objects against `''` in plain and scoped
-comparisons.
+comparisons. A projected name cannot be a subset of those empty texts.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
