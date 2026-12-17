@@ -56,6 +56,35 @@ fn model(source: &str) -> Model {
     assemble(&[("example.smithy", &doc)]).unwrap()
 }
 
+#[test_case("structure S {", "S", ""; "named structure")]
+#[test_case("operation Read { input := {", "ReadInput", "}"; "inline input")]
+fn preserves_default_after_retrying_member_annotation(open: &str, shape: &str, close: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace demo\n@trait document t\n{open}\n\
+         /// retained\n@t(x:\"\"\"\ny\":\"\"\"\n) !\n\"\"\") value: String = \"kept\"\n}}{close}"
+    );
+    let assembled = model(&source);
+    let traits = &assembled.traits[&format!("demo#{shape}$value")];
+    assert_eq!(
+        traits["demo#t"],
+        MetadataValue::Object(
+            [
+                ("x".into(), MetadataValue::String(String::new())),
+                ("\ny".into(), MetadataValue::String(") !\n".into())),
+            ]
+            .into()
+        )
+    );
+    assert_eq!(
+        traits["smithy.api#documentation"],
+        MetadataValue::String("retained".into())
+    );
+    assert_eq!(
+        traits["smithy.api#default"],
+        MetadataValue::String("kept".into())
+    );
+}
+
 #[test]
 fn matches_java_blob_warning_without_losing_model() {
     let source = include_str!("../fixtures/defaults/blob.smithy");

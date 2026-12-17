@@ -259,6 +259,9 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
 #[test_case("\n", "", "\"\"\"\nfoo: // text\"\"\"", &NodeKind::String("foo: // text".into()); "comment-like block before shape statement")]
 #[test_case("\n", "", "\"\"\"\nfoo: [// text\"\"\"", &NodeKind::String("foo: [// text".into()); "unmatched bracket and comment in block")]
 #[test_case("\n", "", "\"\"\"\nfoo: \"text\"\"\"", &NodeKind::String("foo: \"text".into()); "unmatched quote in block")]
+#[test_case("\n", "", "\"\"\"\n) !\n\"\"\"", &NodeKind::String(") !\n".into()); "provisional close before invalid token")]
+#[test_case("\n", "", "\"\"\"\n) @other string !\n\"\"\"", &NodeKind::String(") @other string !\n".into()); "provisional close before incomplete annotated shape")]
+#[test_case("\n", "", "\"\"\"\n) string T !\n\"\"\"", &NodeKind::String(") string T !\n".into()); "provisional close before invalid statement end")]
 fn parses_adjacent_empty_string_and_multiline_key(
     line_break: &str,
     space: &str,
@@ -285,6 +288,147 @@ fn parses_adjacent_empty_string_and_multiline_key(
     assert_eq!(second.value, key.replace("\r\n", "\n"));
     assert_eq!(&source[second.span.clone()], quoted_key);
     assert_eq!(&flag.kind, expected);
+}
+
+#[test_case("0 z:", ""; "later block")]
+#[test_case("0 z:[[", "]]"; "later nested array block")]
+#[test_case("[", "]"; "array block in adjacent pair")]
+fn retries_multiline_key_before_block(before: &str, after: &str) {
+    let source =
+        format!("{HEADER}@t(x:\"\"\"\ny\":{before}\"\"\"\nfoo: !\n\"\"\"{after}) string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S")
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    assert_eq!(entries[0].1.string_value(), Some(""));
+    assert_eq!(entries[1].0.value, "\ny");
+    let mut value = &entries.last().unwrap().1;
+    for _ in after.chars() {
+        let NodeKind::Array(values) = &value.kind else {
+            panic!("expected array")
+        };
+        value = &values[0];
+    }
+    assert_eq!(value.string_value(), Some("foo: !\n"));
+}
+
+#[test]
+fn splits_multiline_keys_on_both_sides_of_complete_block() {
+    let source = format!(
+        "{HEADER}@t(a:\"\"\"\nb\":0 c:\"\"\"\nfoo: !\n\"\"\"\n\
+         d:\"\"\"\ne\":1\n\"\"\"\n\
+         f:\"\"\"\ng\":2 h:\"\"\"\nbar: !\n\"\"\") string S"
+    );
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S")
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    let keys: Vec<_> = entries.iter().map(|(key, _)| key.value.as_str()).collect();
+    assert_eq!(keys, ["a", "\nb", "c", "d", "f", "\ng", "h"]);
+    assert_eq!(entries[3].1.string_value(), Some("e\":1\n"));
+}
+
+#[test_case(7, "d"; "seven unrelated alternatives")]
+#[test_case(80, "\"\\u0064\""; "decoded duplicate beyond retry budget")]
+fn retries_block_that_exposed_original_key(count: usize, duplicate: &str) {
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}@t(x:\"\"\"\ny\":0 z:\"\"\"\nd:0 // \"\"\"\n");
+    for i in 0..count {
+        writeln!(
+            source,
+            "a{i}:\"\"\"\nb{i}\":0 c{i}:\"\"\"\nd{i}:0 // \"\"\""
+        )
+        .unwrap();
+    }
+    write!(source, "{duplicate}:1) string S").unwrap();
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S")
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    assert_eq!(entries.len(), 4 + 2 * count);
+    assert_eq!(entries[0].1.string_value(), Some(""));
+    assert_eq!(entries[2].1.string_value(), Some("d:0 //"));
+    assert_eq!(entries.last().unwrap().0.value, "d");
+}
+
+#[test]
+fn retries_second_duplicate_when_first_block_cannot_split() {
+    let source = format!(
+        "{HEADER}/// attached\n@t(a:\"\"\"\nb\":!\n\"\"\" d:0 x:\"\"\"\ny\":0 z:\"\"\"\nd:1 // \"\"\"\n) string S"
+    );
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[3].kind else {
+        panic!("expected S")
+    };
+    assert_eq!(
+        shape.annotations.documentation.as_ref().unwrap().value,
+        "attached"
+    );
+    assert_eq!(doc.dangling_documentation, []);
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    assert_eq!(entries[0].1.string_value(), Some("b\":!\n"));
+    assert_eq!(entries[2].1.string_value(), Some(""));
+    assert_eq!(entries[4].1.string_value(), Some("d:1 //"));
+}
+
+#[test_case("apply S ", ""; "single apply")]
+#[test_case("apply S { ", " }"; "apply block")]
+#[test_case("structure S { ", " member: String }"; "structure member")]
+fn checks_enclosing_trait_boundary(prefix: &str, suffix: &str) {
+    let source = format!("{HEADER}{prefix}@t(x:\"\"\"\ny\":\"\"\"\n) !\n\"\"\"){suffix}");
+    let doc = parse_document(&source).unwrap();
+    let traits = match &doc.statements[2].kind {
+        StatementKind::Apply { traits, .. } => traits,
+        StatementKind::Shape(shape) => {
+            let ShapeKind::Structure { members, .. } = &shape.kind else {
+                panic!("expected structure")
+            };
+            &members[0].annotations.traits
+        }
+        _ => panic!("expected apply or structure"),
+    };
+    let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+        panic!("expected shorthand")
+    };
+    assert_eq!(entries[1].1.string_value(), Some(") !\n"));
+}
+
+#[test_case("!"; "invalid next statement")]
+#[test_case("string T\n!"; "complete statement before invalid token")]
+#[test_case("/// not documentation\nstring T"; "apparent documented declaration")]
+fn retries_block_after_provisional_statement(content: &str) {
+    let source = format!("{HEADER}apply S @t(x:\"\"\"\ny\":\"\"\"\n)\n{content}\n\"\"\")");
+    let doc = parse_document(&source).unwrap();
+    let [_, _, statement] = doc.statements.as_slice() else {
+        panic!("unexpected statements: {:?}", doc.statements);
+    };
+    let StatementKind::Apply { traits, .. } = &statement.kind else {
+        panic!("expected apply");
+    };
+    let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+        panic!("expected shorthand");
+    };
+    assert_eq!(
+        entries[1].1.string_value(),
+        Some(format!(")\n{content}\n").as_str())
+    );
+    assert_eq!(doc.dangling_documentation, []);
 }
 
 #[test]
@@ -1153,6 +1297,21 @@ fn reports_first_file_target_before_second_file_import() {
         DiagnosticKind::UnknownImport("other#Missing".into())
     );
     assert_eq!(assemble(&files).unwrap_err().span, target.primary.span);
+}
+
+#[test]
+fn stops_at_first_target_before_lowering_later_tag_arrays() {
+    let first = format!("{HEADER}structure S {{ m: Missing }}");
+    let target = parse_document(&first).unwrap();
+    let tags = "\"tag\",".repeat(16_384);
+    let application = parse_document(&format!("{HEADER}apply S @tags([{tags}])")).unwrap();
+    let names: Vec<_> = (0..64).map(|index| format!("tags-{index}")).collect();
+    let files: Vec<_> = std::iter::once(("first", &target))
+        .chain(names.iter().map(|name| (name.as_str(), &application)))
+        .collect();
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, "first");
+    assert_eq!(&first[error.span], "Missing");
 }
 
 #[test]

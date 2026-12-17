@@ -8,12 +8,14 @@ use rusty_smithy_ast::{
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, IndexedShape,
     MetadataValue as Value, ResolvedShape, Scope, SourceRange, TRAIT_ID, Traits, UNIT, defaults,
-    enums, metadata, namespace, prelude, shape_id,
+    enums, metadata, namespace, operation, prelude, shape_id,
 };
+
+type LocatedTraits = BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>;
 
 #[derive(Default)]
 pub(super) struct Applications {
-    values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
+    values: LocatedTraits,
     failed_values: HashMap<&'static str, HashSet<String>>,
 }
 
@@ -30,7 +32,37 @@ struct File<'a> {
     scope: Scope<'a>,
     declarations: &'a Declarations<'a>,
     failed_values: &'a mut HashMap<&'static str, HashSet<String>>,
-    definitions: &'a HashSet<String>,
+    values: &'a LocatedTraits,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    Relationships,
+    Remaining,
+}
+
+impl Phase {
+    fn visits(self, traits: &[Trait]) -> bool {
+        self == Self::Remaining || traits.iter().any(is_relationship_spelling)
+    }
+
+    fn includes(self, is_root: bool, id: &str) -> bool {
+        (is_root && operation::is_relationship_trait(id)) == (self == Self::Relationships)
+    }
+
+    fn may_include(self, is_root: bool, annotation: &Trait) -> bool {
+        self == Self::Remaining || (is_root && is_relationship_spelling(annotation))
+    }
+}
+
+fn is_relationship_spelling(annotation: &Trait) -> bool {
+    let name = annotation.id.value.as_str();
+    operation::is_relationship_trait(name)
+        || matches!(
+            name,
+            "trait" | "input" | "output" | "mixin" | "private" | "error"
+        )
 }
 
 fn index_trait(index: &SpannedText) -> Trait {
@@ -66,7 +98,7 @@ impl Applications {
         (source, document): (&str, &Document),
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
-        definitions: &HashSet<String>,
+        phase: Phase,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
         let mut applications = Vec::new();
@@ -75,13 +107,17 @@ impl Applications {
             scope,
             declarations,
             failed_values: &mut self.failed_values,
-            definitions,
+            values: &self.values,
+            phase,
         };
         let namespace = namespace(document);
         for statement in &document.statements {
             match &statement.kind {
                 StatementKind::Shape(shape) => {
-                    for (shape, _) in crate::operation::definitions(shape) {
+                    for (shape, _) in operation::definitions(shape) {
+                        if !phase.visits(&shape.annotations.traits) {
+                            continue;
+                        }
                         let Some(id) =
                             accepted_shape_id(file_index, namespace, shape, declarations)
                         else {
@@ -95,10 +131,12 @@ impl Applications {
                             &mut applications,
                             diagnostics,
                         );
-                        file.attach_members(&id, shape, &mut applications, diagnostics);
+                        if phase == Phase::Remaining {
+                            file.attach_members(&id, shape, &mut applications, diagnostics);
+                        }
                     }
                 }
-                StatementKind::Apply { target, traits, .. } => {
+                StatementKind::Apply { target, traits, .. } if phase.visits(traits) => {
                     let (id, exists, import) =
                         shape_id::resolve(&target.value, scope, declarations);
                     let kind = if !exists {
@@ -109,11 +147,13 @@ impl Applications {
                         file.attach(&id, None, traits, None, &mut applications, diagnostics);
                         continue;
                     };
-                    diagnostics.push(Diagnostic {
-                        kind,
-                        primary: SourceRange::new(source, &target.span),
-                        related: import.map(|target| SourceRange::new(source, &target.span)),
-                    });
+                    if phase == Phase::Remaining {
+                        diagnostics.push(Diagnostic {
+                            kind,
+                            primary: SourceRange::new(source, &target.span),
+                            related: import.map(|target| SourceRange::new(source, &target.span)),
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -400,10 +440,11 @@ impl File<'_> {
             source,
             scope,
             declarations,
-            definitions,
+            values,
+            phase,
             ..
         } = *self;
-        if let Some(doc) = documentation {
+        if let Some(doc) = documentation.filter(|_| phase == Phase::Remaining) {
             applications.push(Application {
                 target: target.to_owned(),
                 id: "smithy.api#documentation".into(),
@@ -418,11 +459,21 @@ impl File<'_> {
                     && index.value.parse::<i32>().is_ok()
             })
             .map(index_trait);
-        for annotation in traits.iter().chain(&shorthand) {
+        let root = !shape_id::is_member_id(target);
+        for annotation in traits
+            .iter()
+            .chain(&shorthand)
+            .filter(|annotation| phase.may_include(root, annotation))
+        {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
+            if !phase.includes(root, &id) {
+                continue;
+            }
             let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_trait) = if let Some(declaration) = declarations.get(&id) {
-                let is_trait = definitions.contains(&id);
+                let is_trait = values
+                    .get(&id)
+                    .is_some_and(|traits| traits.contains_key(TRAIT_ID));
                 if !is_trait {
                     diagnostics.push(Diagnostic {
                         kind: Kind::NotATrait(id.clone()),
@@ -516,57 +567,4 @@ fn accepted_shape_id(
 ) -> Option<String> {
     let id = format!("{namespace}#{}", shape.name.value);
     crate::is_indexed_declaration(declarations.get(&id), file_index, shape).then_some(id)
-}
-
-pub(super) fn discover_definitions(
-    file_index: usize,
-    source: &str,
-    document: &Document,
-    scope: Scope<'_>,
-    declarations: &Declarations<'_>,
-    definitions: &mut HashSet<String>,
-) {
-    let namespace = namespace(document);
-    let is_marker = |annotation: &Trait| {
-        let name = annotation.id.value.as_str();
-        if !matches!(name, "trait" | TRAIT_ID) {
-            return false;
-        }
-        let (id, exists, _) = shape_id::resolve(name, scope, declarations);
-        // An unresolved marker argument invalidates the application. Report it in file order.
-        exists
-            && id == TRAIT_ID
-            && annotation.value.as_ref().is_none_or(|node| {
-                matches!(
-                    metadata::resolve_node(source, node, scope, declarations, &mut |_| Err(())),
-                    Ok(Some(_))
-                )
-            })
-    };
-    for statement in &document.statements {
-        match &statement.kind {
-            StatementKind::Shape(root) => {
-                for (shape, _) in crate::operation::definitions(root) {
-                    if !matches!(shape.kind, ShapeKind::Operation { .. })
-                        && shape.annotations.traits.iter().any(is_marker)
-                        && let Some(id) =
-                            accepted_shape_id(file_index, namespace, shape, declarations)
-                    {
-                        let _ = definitions.insert(id);
-                    }
-                }
-            }
-            StatementKind::Apply { target, traits, .. } if traits.iter().any(is_marker) => {
-                let (id, exists, _) = shape_id::resolve(&target.value, scope, declarations);
-                if exists
-                    && declarations.get(&id).is_some_and(|declaration| {
-                        !matches!(declaration.shape.kind, ShapeKind::Operation { .. })
-                    })
-                {
-                    let _ = definitions.insert(id);
-                }
-            }
-            _ => {}
-        }
-    }
 }

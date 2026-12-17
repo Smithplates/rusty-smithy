@@ -6,13 +6,14 @@ use rusty_smithy_ast::{
     SpannedText,
 };
 
-use super::{Kind, ParseError, Parser};
+use super::{BlockChoices, Kind, ParseError, Parser};
 
 impl Parser<'_> {
     pub(super) fn parse_operation(
         &mut self,
         name: &str,
         (input_suffix, output_suffix): (&str, &str),
+        choices: &mut BlockChoices,
     ) -> Result<(ShapeKind, usize), ParseError> {
         let documentation_start = self.documentation.len();
         self.skip_whitespace();
@@ -49,8 +50,8 @@ impl Parser<'_> {
             let _ = self.expect(Kind::Colon, "expected colon after operation property")?;
             let start = key.start;
             let kind = match keyword {
-                "input" => Property::Input(self.parse_io(name, input_suffix, key)?),
-                "output" => Property::Output(self.parse_io(name, output_suffix, key)?),
+                "input" => Property::Input(self.parse_io(name, input_suffix, key, choices)?),
+                "output" => Property::Output(self.parse_io(name, output_suffix, key, choices)?),
                 _ => Property::Errors(self.parse_errors()?),
             };
             properties.push(OperationProperty {
@@ -65,6 +66,7 @@ impl Parser<'_> {
         operation: &str,
         suffix: &str,
         key: Range<usize>,
+        choices: &mut BlockChoices,
     ) -> Result<OperationIo, ParseError> {
         if self.current.kind != Kind::Equals {
             self.skip_whitespace();
@@ -80,8 +82,8 @@ impl Parser<'_> {
         }
         let documentation_start = self.documentation.len();
         self.skip_whitespace();
-        let annotations = self.parse_annotations()?;
-        let (kind, _) = self.parse_member_shape("structure", documentation_start)?;
+        let annotations = self.parse_annotations(choices)?;
+        let (kind, _) = self.parse_member_shape("structure", documentation_start, choices)?;
         Ok(OperationIo::Inline(Box::new(Shape {
             name: SpannedText { value, span: key },
             annotations,
@@ -125,7 +127,9 @@ mod tests {
         }} }}"#
         );
         let (ShapeKind::Operation { properties, .. }, _) = preview(&source)
-            .parse_operation("Read", ("Input", "Output"))
+            .with_block_choices(|parser, choices| {
+                parser.parse_operation("Read", ("Input", "Output"), choices)
+            })
             .unwrap()
         else {
             panic!()

@@ -13,6 +13,12 @@ use crate::{
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
 const MIXIN: &str = "smithy.api#mixin";
+const PRIVATE: &str = "smithy.api#private";
+const ERROR: &str = "smithy.api#error";
+
+pub(super) fn is_relationship_trait(id: &str) -> bool {
+    matches!(id, TRAIT_ID | INPUT | OUTPUT | MIXIN | PRIVATE | ERROR)
+}
 
 /// Absolute operation relationships, independent of inline or named syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +92,7 @@ fn validate_target<'a>(
     };
     let is_optional_marker =
         |value: Option<&MetadataValue>| matches!(value, None | Some(MetadataValue::Object(_)));
-    let private = trait_value("smithy.api#private");
+    let private = trait_value(PRIVATE);
     if !is_optional_marker(private) {
         return Err(invalid_target());
     }
@@ -101,7 +107,7 @@ fn validate_target<'a>(
     }) else {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
-    let error = trait_value("smithy.api#error");
+    let error = trait_value(ERROR);
     if is_structure
         && !has_trait(TRAIT_ID)
         && !has_trait(MIXIN)
