@@ -35,6 +35,11 @@ on separate lines. `R` below is `resource R {identifiers: {id: String}}`.
 | `R` then `structure S for R {$Id}` | `Model` at 4:20 | Missing target at `$Id`. |
 | `R` then `structure S for R {id: Integer}` | Accepted | Keep `Integer`. |
 | Add `properties: {id: Integer}` to `R`, then `structure S for R {$id}` | `ResourceIdentifier` and unused property at 3:1 | Also report conflicting targets at `$id`. |
+| `R` then `operation O {input :=for R {$id } }` or `operation O {input := @sensitive()for R {$id } }` | Accepted | `ForResource` requires a space or tab immediately before `for`. |
+| `R` then `structure S for R {x: String$id}` | Unresolved target `smithy.api#String$id` | Reject the member-qualified target. |
+| `R` then `structure S for R {@required$id}` | Expected member name | Reject: `$id` is part of the trait ID. |
+
+Both accept `x: String $id` and `@required()$id` as members in `S for R`.
 
 The [IDL grammar](https://smithy.io/2.0/spec/idl.html#smithy-idl-abnf)
 allows `ForResource` on all aggregates. Java also accepted union, list
@@ -49,3 +54,7 @@ on lines 3 and 4, `structure S with [A B] {$id}` produces `Model` at 5:25.
 With `B` and `R` instead, `structure S for R with [B] {$id}` produces `Model`
 at 5:29. Rust highlights `$id` and links the conflicting parent. Java rejects
 identifiers directly on a resource mixin; inherit resource traits only.
+
+If `R` instead targets `Unknown` and `S` uses `[A]`, Java reports the unresolved
+ID and a mixin conflict. Rust reports the unresolved target and compares only
+resolved candidates.
