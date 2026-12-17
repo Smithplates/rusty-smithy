@@ -217,8 +217,7 @@ impl Parser<'_> {
             if !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
                 || self.source[next.span.end..].starts_with("\"\"")
                 || self.is_followed_by_colon(next.span.end)
-                || (self.current.kind == Kind::TextBlock
-                    && !self.starts_later_block(&self.source[next.span.end..]))
+                || (self.current.kind == Kind::TextBlock && !self.starts_later_block(context))
             {
                 return false;
             }
@@ -231,24 +230,22 @@ impl Parser<'_> {
     }
 
     fn adjacent_key(&self, end: usize) -> bool {
-        let Some(rest) = after_trivia(&self.source[end..]).strip_prefix(':') else {
-            return false;
-        };
-        self.current.kind != Kind::TextBlock
-            || !self.shorthand_boundary(self.current.span.end)
-            || self.starts_later_block(rest)
-    }
-
-    // Only reinterpret a closing delimiter if the next value starts
-    // exactly there. Punctuation inside its block is not a boundary.
-    fn starts_later_block(&self, rest: &str) -> bool {
-        let start = self.source.len() - after_trivia(rest).len();
-        if start + 3 != self.current.span.end {
+        if !self.is_followed_by_colon(end) {
             return false;
         }
+        self.current.kind != Kind::TextBlock
+            || !self.shorthand_boundary(self.current.span.end)
+            || self.starts_later_block(NodeContext::TraitShorthand)
+    }
+
+    // Look ahead one block from the ambiguous delimiter, not one value
+    // from the empty string: intervening array elements are permitted.
+    fn starts_later_block(&self, context: NodeContext) -> bool {
         let token = |start| next_token(self.source, start, self.supports_2_1_syntax());
-        let block = token(start);
-        if block.kind != Kind::TextBlock {
+        let block = token(self.current.span.end - 3);
+        if block.kind != Kind::TextBlock
+            || (context == NodeContext::TraitShorthand && !self.shorthand_boundary(block.span.end))
+        {
             return false;
         }
         // Preserve successive complete blocks when the apparent closer

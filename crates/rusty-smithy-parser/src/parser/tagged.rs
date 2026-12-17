@@ -308,16 +308,21 @@ mod tests {
         assert_eq!(&source[next.span.clone()], quoted);
     }
 
-    #[test_case("!"; "punctuation")]
-    #[test_case("]"; "closing bracket")]
-    fn multiline_array_string_before_block(body: &str) {
-        let source = format!("metadata x=[#re\"\"\"\nnext\" \"\"\"\n{body}\n\"\"\"]");
+    #[test_case("!", ""; "punctuation")]
+    #[test_case("]", ""; "closing bracket")]
+    #[test_case("!", "0"; "intervening number")]
+    fn multiline_array_string_before_block(body: &str, between: &str) {
+        let source = format!("metadata x=[#re\"\"\"\nnext\" {between} \"\"\"\n{body}\n\"\"\"]");
         let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
             panic!("expected array");
         };
-        let [empty, next, block] = values.as_slice() else {
-            panic!("expected three values")
+        let [empty, next, middle @ .., block] = values.as_slice() else {
+            panic!("expected adjacent strings and a block")
         };
+        assert_eq!(middle.len(), usize::from(!between.is_empty()));
+        if let Some(number) = middle.first() {
+            assert_eq!(number.kind, NodeKind::Number(between.into()));
+        }
         assert_eq!(empty.kind, NodeKind::String(String::new()));
         assert_eq!(next.kind, NodeKind::String("\nnext".into()));
         assert_eq!(block.kind, NodeKind::String(format!("{body}\n")));

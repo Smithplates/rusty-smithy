@@ -299,10 +299,11 @@ fn complete_shorthand_blocks_with_key_like_content() {
     assert_eq!(b.kind, NodeKind::String("foo: !\n".into()));
 }
 
-#[test_case("", 1; "end of trait")]
-#[test_case("\nz:\"\"\"w\":0", 3; "adjacent empty string and key after block")]
-fn prefers_complete_shorthand_text_block(suffix: &str, count: usize) {
-    let block = "\"\"\"\ny\":false\n\"\"\"";
+#[test_case("false", "", 1; "end of trait")]
+#[test_case("false", "\nz:\"\"\"w\":0", 3; "adjacent empty string and key after block")]
+#[test_case("", "\nz:\"\"\"w\":0", 3; "trailing colon before adjacent empty string and key")]
+fn prefers_complete_shorthand_text_block(content: &str, suffix: &str, count: usize) {
+    let block = format!("\"\"\"\ny\":{content}\n\"\"\"");
     let source = format!("{HEADER}@t(x:{block}{suffix}) string S");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements[2].kind else {
@@ -315,7 +316,7 @@ fn prefers_complete_shorthand_text_block(suffix: &str, count: usize) {
     assert_eq!(entries.len(), count);
     let (key, value) = &entries[0];
     assert_eq!(key.value, "x");
-    assert_eq!(value.kind, NodeKind::String("y\":false\n".into()));
+    assert_eq!(value.kind, NodeKind::String(format!("y\":{content}\n")));
     assert_eq!(&source[value.span.clone()], block);
 }
 
