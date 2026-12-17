@@ -111,7 +111,11 @@ pub(super) struct Vertex<'a> {
 
 impl Vertex<'_> {
     pub(super) fn requires_error(&self) -> bool {
-        self.required_trait == Some(crate::operation::ERROR)
+        self.requires_trait(crate::operation::ERROR)
+    }
+
+    pub(super) fn requires_trait(&self, id: &str) -> bool {
+        self.required_trait == Some(id)
     }
 
     pub(super) fn edges(&self, reverse: bool) -> &[(&'static str, usize)] {
@@ -131,7 +135,7 @@ pub(super) struct Graph<'a> {
     pub root_count: usize,
     pub has_missing_errors: bool,
     pub has_required_traits: bool,
-    unavailable_mixins: Option<&'a BTreeSet<&'a str>>,
+    pub has_incomplete_mixins: bool,
     trait_definitions: OnceCell<Vec<usize>>,
     pub string_targets: Vec<usize>,
     pub uncertain_edges: BTreeSet<(usize, &'static str, usize)>,
@@ -225,7 +229,17 @@ impl<'a> Graph<'a> {
             }
         }
         if let Some(recovery) = recovery {
-            graph.unavailable_mixins = Some(recovery.unavailable_mixins);
+            for id in recovery.unavailable_mixins {
+                if let Some(&i) = graph.ids.get(*id)
+                    && model.schema_traits(id).contains_key(crate::mixins::MIXIN)
+                {
+                    // The local marker and its edge already exist. Inheritance
+                    // can add traits without replacing local applications.
+                    graph.nodes[i].required_trait = Some(crate::mixins::MIXIN);
+                    graph.has_incomplete_mixins = true;
+                    graph.has_required_traits = true;
+                }
+            }
             for (owner, errors) in recovery.missing_errors {
                 if let Some(&source) = graph.ids.get(owner) {
                     for target in errors {
@@ -316,6 +330,15 @@ impl<'a> Graph<'a> {
             .filter(move |&&(label, next)| {
                 label == "resource" && self.edge_is_evidence(index, label, next, true, evidence)
             });
+        let additional_traits = (!reverse
+            && labels.contains(&"trait")
+            && evidence.allows_inherited_traits()
+            && node.requires_trait(crate::mixins::MIXIN))
+        .then(|| self.trait_definitions())
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&next| !node.forward.contains(&("trait", next)));
         node.edges(reverse)
             .iter()
             .filter(move |&&(label, next)| {
@@ -324,6 +347,7 @@ impl<'a> Graph<'a> {
             })
             .chain(owners)
             .map(|&(_, next)| next)
+            .chain(additional_traits)
     }
 
     pub(super) fn edge_is_evidence(
@@ -341,11 +365,6 @@ impl<'a> Graph<'a> {
             } else {
                 (index, label, next)
             })
-    }
-
-    pub(super) fn has_incomplete_mixins(&self, index: usize) -> bool {
-        matches!((&self.nodes[index].id, self.unavailable_mixins),
-            (VertexId::Known(id), Some(ids)) if ids.contains(id.as_str()))
     }
 
     pub(super) fn trait_definitions(&self) -> &[usize] {
@@ -465,6 +484,7 @@ impl<'a> Graph<'a> {
                 .or_insert_with(|| self.placeholder(VertexId::Known(target.into()), kind));
             // A compatible member reference may have created this vertex first.
             if label == "mixin" && self.nodes[dest].required_trait.is_none() {
+                self.has_incomplete_mixins = true;
                 self.require_trait(dest, crate::mixins::MIXIN);
             }
             self.link(owner, label, dest);

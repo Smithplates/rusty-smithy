@@ -644,6 +644,12 @@ impl Composition<'_, '_> {
     }
 }
 impl Inheritance<'_> {
+    // A target conflict preserves the member slot, but not the edge.
+    fn mark_ambiguous(&mut self, field: &mut ResolvedMember) {
+        field.target.clear();
+        let _ = self.ambiguous.insert(field.name.clone());
+    }
+
     fn record_declarations(
         &mut self,
         members: &[ResolvedMember],
@@ -1374,9 +1380,7 @@ impl Model {
                     Ok(true) => *origin = position,
                     Ok(false) => {}
                     Err(kind) => {
-                        // No parent wins a target conflict. Keep the slot, not the edge.
-                        fields[*slot].target.clear();
-                        let _ = inheritance.ambiguous.insert(field.name.clone());
+                        inheritance.mark_ambiguous(&mut fields[*slot]);
                         report(position, kind, None)?;
                     }
                 }
@@ -1391,8 +1395,7 @@ impl Model {
                 {
                     // A rejected override leaves the inherited target intact.
                     if matches!(kind, Kind::ConflictingElision { .. }) {
-                        fields[slot].target.clear();
-                        let _ = inheritance.ambiguous.insert(field.name.clone());
+                        inheritance.mark_ambiguous(&mut fields[slot]);
                     }
                     report(position, kind, Some(&field.target))?;
                 }

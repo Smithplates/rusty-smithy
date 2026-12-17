@@ -151,7 +151,7 @@ impl<'a> Parser<'a> {
                         .count()
             }),
             steps,
-            continuations: Default::default(),
+            continuations: Box::default(),
             error_continuations: super::ErrorCache {
                 position,
                 ..super::ErrorCache::default()

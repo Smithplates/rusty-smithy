@@ -103,9 +103,8 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText(Option<usize>),
-    UnknownLength,
-    PositiveLength,
-    Traits(&'a Traits),
+    AtLeast(usize),
+    Traits(&'a Traits, bool),
     RequiredTrait(&'a str, &'a Vertex<'a>, Scope<'a>),
     PartialObject,
     UnknownTraits,
@@ -149,14 +148,9 @@ impl<'a> Part<'a> {
                 Self::UnknownText(length(self).filter(|len| Some(*len) == length(other)))
             }
             (Self::Length(a), Self::Length(b)) if a == b => self,
-            (
-                Self::Length(1..) | Self::PositiveLength,
-                Self::Length(1..) | Self::PositiveLength,
-            ) => Self::PositiveLength,
-            (
-                Self::Length(_) | Self::UnknownLength | Self::PositiveLength,
-                Self::Length(_) | Self::UnknownLength | Self::PositiveLength,
-            ) => Self::UnknownLength,
+            (Self::Length(a) | Self::AtLeast(a), Self::Length(b) | Self::AtLeast(b)) => {
+                Self::AtLeast(a.min(b))
+            }
             _ => Self::UnknownNode,
         }
     }
@@ -165,7 +159,7 @@ impl<'a> Part<'a> {
         matches!(
             (self, segment),
             (
-                Self::Traits(_)
+                Self::Traits(..)
                     | Self::RequiredTrait(..)
                     | Self::PartialObject
                     | Self::UnknownTraits
@@ -188,6 +182,44 @@ impl<'a> Part<'a> {
         }
     }
 
+    fn descend_map(
+        self,
+        map: &'a Traits,
+        segment: Segment<'_>,
+        out: &mut Vec<Self>,
+        optional: &mut Option<Self>,
+    ) {
+        let is_traits = matches!(self, Self::Traits(..));
+        let is_open = matches!(self, Self::Traits(_, true));
+        match segment {
+            Segment::Keys if is_traits => {
+                out.extend(map.keys().map(|id| Self::Id(id)));
+                *optional = is_open.then_some(Self::PartialId(None));
+            }
+            Segment::Keys => out.extend(map.keys().map(|key| Self::Text(key))),
+            Segment::Values => {
+                out.extend(map.values().map(Self::Node));
+                *optional = is_open.then_some(Self::UnknownNode);
+            }
+            Segment::Length if is_open => out.push(Self::AtLeast(map.len())),
+            Segment::Length => out.push(Self::Length(map.len())),
+            Key(name) => {
+                let value = if is_traits {
+                    trait_value(map, name)
+                } else {
+                    map.get(name)
+                };
+                match value {
+                    Some(Value::Null) => {}
+                    Some(value) => out.push(Self::Node(value)),
+                    None if is_open => *optional = Some(Self::UnknownNode),
+                    None => {}
+                }
+            }
+            Segment::First => {}
+        }
+    }
+
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>, optional: &mut Option<Self>) {
         match (self, segment) {
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
@@ -197,13 +229,15 @@ impl<'a> Part<'a> {
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex, scope), Key("trait")) => match vertex.required_trait {
-                Some(id) => out.push(Self::RequiredTrait(id, vertex, scope)),
-                None => match vertex.traits.as_deref() {
-                    Some(map) => out.push(Self::Traits(map)),
-                    None => out.push(Self::UnknownTraits),
-                },
-            },
+            (Self::Shape(vertex, scope), Key("trait")) => {
+                out.push(match (vertex.traits.as_deref(), vertex.required_trait) {
+                    (Some(map), _) => {
+                        Self::Traits(map, vertex.requires_trait(crate::mixins::MIXIN))
+                    }
+                    (None, Some(id)) => Self::RequiredTrait(id, vertex, scope),
+                    (None, None) => Self::UnknownTraits,
+                });
+            }
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
@@ -213,17 +247,13 @@ impl<'a> Part<'a> {
             }
             (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
-            (
-                Self::RequiredTrait(..)
-                | Self::PartialId(_)
-                | Self::UnknownLength
-                | Self::PositiveLength,
-                Segment::Length,
-            ) => out.push(Self::PositiveLength),
+            (Self::RequiredTrait(..) | Self::PartialId(_) | Self::AtLeast(_), Segment::Length) => {
+                out.push(Self::AtLeast(1));
+            }
             (
                 Self::UnknownText(None) | Self::PartialObject | Self::UnknownTraits,
                 Segment::Length,
-            ) => out.push(Self::UnknownLength),
+            ) => out.push(Self::AtLeast(0)),
             (Self::RequiredTrait(id, ..), Segment::Keys) => {
                 // A first key exists, but additional keys can sort before this ID.
                 // Unknown keys are still IDs, not arbitrary object values.
@@ -248,12 +278,11 @@ impl<'a> Part<'a> {
             }
             (Self::PartialId(Some(id)), Key(property @ ("namespace" | "name")))
             | (Self::Id(id), Key(property)) => out.extend(Self::id_component(id, property)),
-            (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::UnknownTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
             (Self::PartialObject | Self::UnknownNode, Segment::Keys) => {
                 *optional = Some(Self::UnknownText(None));
             }
-            (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength),
+            (Self::UnknownNode, Segment::Length) => *optional = Some(Self::AtLeast(0)),
             (Self::RequiredTrait(..), Key(_))
             | (
                 Self::PartialObject | Self::UnknownTraits | Self::UnknownNode,
@@ -261,14 +290,8 @@ impl<'a> Part<'a> {
             ) => {
                 *optional = Some(Self::UnknownNode);
             }
-            (Self::Node(Value::Object(map)), Segment::Keys) => {
-                out.extend(map.keys().map(|key| Self::Text(key)));
-            }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), Segment::Values) => {
-                out.extend(map.values().map(Self::Node));
-            }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), Segment::Length) => {
-                out.push(Self::Length(map.len()));
+            (Self::Traits(map, _) | Self::Node(Value::Object(map)), _) => {
+                self.descend_map(map, segment, out, optional);
             }
             (Self::Node(Value::Array(items)), Segment::Values) => {
                 out.extend(items.iter().map(Self::Node));
@@ -276,23 +299,13 @@ impl<'a> Part<'a> {
             (Self::Node(Value::Array(items)), Segment::Length) => {
                 out.push(Self::Length(items.len()));
             }
-            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), Key(name)) => {
-                let node = if matches!(part, Self::Traits(_)) {
-                    trait_value(map, name)
-                } else {
-                    map.get(name)
-                };
-                // A null field is absent; a projection can still contain null elements.
-                out.extend(node.filter(|v| !matches!(v, Value::Null)).map(Self::Node));
-            }
             _ => {}
         }
     }
 
     fn minimum_length(self) -> Option<usize> {
         match self {
-            Self::UnknownLength => Some(0),
-            Self::PositiveLength => Some(1),
+            Self::AtLeast(minimum) => Some(minimum),
             _ => None,
         }
     }
@@ -304,10 +317,10 @@ impl<'a> Part<'a> {
             }
             Self::PartialId(_)
             | Self::UnknownText(_)
-            | Self::UnknownLength
-            | Self::PositiveLength
+            | Self::AtLeast(_)
             | Self::UnknownNode
             | Self::UnknownTraits
+            | Self::Traits(_, true)
             | Self::RequiredTrait(..) => true,
             _ => false,
         }
@@ -351,10 +364,9 @@ impl<'a> Part<'a> {
             Self::Node(Value::Null)
             | Self::PartialId(_)
             | Self::UnknownText(_)
-            | Self::UnknownLength
+            | Self::AtLeast(_)
             | Self::UnknownNode
-            | Self::UnknownTraits
-            | Self::PositiveLength => return None,
+            | Self::UnknownTraits => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             _ => "",
         };
@@ -545,7 +557,11 @@ impl Attribute<'_> {
                     && let Some(map) = vertex.traits.as_deref()
                     && comparison.is_none()
                 {
-                    return Some(trait_value(map, id).is_some());
+                    return if trait_value(map, id).is_some() {
+                        Some(true)
+                    } else {
+                        (!vertex.requires_trait(crate::mixins::MIXIN)).then_some(false)
+                    };
                 }
                 let lhs = Resolved::resolve(root, path);
                 comparison
@@ -653,10 +669,7 @@ impl Comparison<'_> {
             let has_required_value = lhs.parts.iter().any(|part| {
                 matches!(
                     part,
-                    Part::PartialId(_)
-                        | Part::UnknownText(_)
-                        | Part::UnknownLength
-                        | Part::PositiveLength
+                    Part::PartialId(_) | Part::UnknownText(_) | Part::AtLeast(_)
                 )
             });
             if lhs.projected || has_required_value {
@@ -746,7 +759,11 @@ impl Comparison<'_> {
 
 fn is_possible_length(text: &str, minimum: usize) -> bool {
     (minimum == 0 && text == "0")
-        || matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+        || (matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+            && (minimum < 2
+                || text
+                    .parse::<usize>()
+                    .map_or(true, |length| length >= minimum)))
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {

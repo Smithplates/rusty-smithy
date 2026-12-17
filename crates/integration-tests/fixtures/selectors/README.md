@@ -40,6 +40,15 @@ not the absence of `@error`. The equivalent `:not(-[trait]-> [id=smithy.api#erro
 uses the same rule. Recovery considers other known trait definitions only
 as possible destinations, not as actual edges or ordinary neighbors.
 
+Java `4a9450b` accepts a plain grandparent for both
+`structure:not(-[mixin]-> [trait|documentation])` and its equivalent
+`-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`
+when the grandparent supplies documentation. The same holds when an
+operation follows its input and both mixin edges before testing the trait
+edge. With the grandparent missing, Java reports model errors. Rust also
+rejects the negation: the reached supplier may inherit documentation.
+Local trait values and the supplier's own `@mixin` configuration remain known.
+
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes synthetic traits but retains

@@ -944,8 +944,9 @@ impl<'a> Context<'a> {
         loop {
             let endpoint = OnceCell::new();
             let outcomes = choices(Some(self), &endpoint, |scope| step.local_match(node, scope));
-            let allow_unknown = evidence.is_possible()
-                && (!evidence.is_ordinary() || node.required_trait.is_some());
+            let allow_unknown = (evidence.is_possible()
+                && (!evidence.is_ordinary() || node.required_trait.is_some()))
+                || (evidence.probes_mixins() && node.requires_trait(crate::mixins::MIXIN));
             let [client, server] = outcomes.map(|hit| hit.unwrap_or(allow_unknown));
             if client == server {
                 if allow_unknown && outcomes.contains(&None) {
