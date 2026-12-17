@@ -2034,7 +2034,10 @@ impl Graph<'_> {
         state: ErrorState,
         evidence: Evidence,
     ) -> Vec<(ErrorState, Guard)> {
-        let mode = if evidence == Evidence::Ordinary && state.1 != ErrorValue::Unassigned {
+        let mode = if evidence == Evidence::Ordinary
+            && (state.1 != ErrorValue::Unassigned
+                || matches!(step, Step::Not(_)) && self.has_unassigned_optional_error(state))
+        {
             Evidence::Definite
         } else {
             evidence
@@ -2047,7 +2050,7 @@ impl Graph<'_> {
                     mode
                 };
                 return self
-                    .top_down(args, &Matches::from([state.0]), evidence)
+                    .top_down(args, [state], evidence)
                     .into_iter()
                     .map(|(end, witness)| (end, Guard::positive(witness)))
                     .collect();
@@ -2283,8 +2286,9 @@ impl Graph<'_> {
                     });
             }
             Step::TopDown(args) => {
+                let starts = current.iter().map(|&i| (i, ErrorValue::Unassigned));
                 current = Rc::new(
-                    self.top_down(args, &current, Evidence::Ordinary)
+                    self.top_down(args, starts, Evidence::Ordinary)
                         .into_iter()
                         .map(|((i, _), _)| i)
                         .collect(),
@@ -2355,18 +2359,21 @@ impl Graph<'_> {
     fn top_down(
         &self,
         args: &[Predicate<'_>],
-        current: &Matches,
+        current: impl IntoIterator<Item = ErrorState>,
         evidence: Evidence,
     ) -> Vec<(ErrorState, Witness)> {
-        let mut pending: Vec<_> = current.iter().map(|&i| (i, Witness::Fail)).collect();
+        let mut pending: Vec<_> = current
+            .into_iter()
+            .map(|state| (state, Witness::Fail))
+            .collect();
         let mut incoming = BTreeMap::new();
         let mut result = BTreeMap::new();
-        while let Some((i, inherited)) = pending.pop() {
-            let node = &self.nodes[i];
+        while let Some((state, inherited)) = pending.pop() {
+            let node = &self.nodes[state.0];
             if !is_kind(node.kind, "serviceType") {
                 continue;
             }
-            let inherited = match incoming.entry(i) {
+            let inherited = match incoming.entry(state) {
                 Entry::Vacant(entry) => entry.insert(inherited),
                 Entry::Occupied(mut entry) => {
                     let combined = entry.get().clone().or(inherited, evidence);
@@ -2377,7 +2384,6 @@ impl Graph<'_> {
                     entry.into_mut()
                 }
             };
-            let state = (i, ErrorValue::Unassigned);
             let mut matched = inherited.clone();
             if matched != Witness::Pass {
                 matched = matched.or(
@@ -2398,7 +2404,7 @@ impl Graph<'_> {
             }
             pending.extend(
                 node.neighbors(false, &["resource", "operation"])
-                    .map(|next| (next, matched.clone())),
+                    .map(|next| ((next, ErrorValue::Unassigned), matched.clone())),
             );
             drop(result.insert(state, matched));
         }
