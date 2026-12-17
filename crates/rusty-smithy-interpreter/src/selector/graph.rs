@@ -167,25 +167,97 @@ impl ReverseChecks {
 
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Traversal {
-    scope: usize,
+    scope: Scope,
     // Zero is the deferred service lane. It can discover new destinations.
     destination: Option<usize>,
     // A later fork must validate the same witness as the earlier one.
-    blocked_resources: Option<Rc<BTreeSet<usize>>>,
+    resource_history: ResourceHistory,
     has_unchecked_resources: bool,
 }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope {
+    #[default]
+    Unscoped,
+    Provisional(usize),
+    Established(usize),
+}
+
+impl Scope {
+    fn provisional(scope: usize) -> Self {
+        if scope == 0 {
+            Self::Unscoped
+        } else {
+            Self::Provisional(scope)
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum ResourceHistory {
+    #[default]
+    Clear,
+    Exact(Rc<BTreeSet<usize>>),
+    Overflow,
+}
+
+impl ResourceHistory {
+    fn exclude(&mut self, scope: usize) {
+        match self {
+            Self::Clear => *self = Self::Exact(Rc::new(BTreeSet::from([scope]))),
+            Self::Exact(blocked) if !blocked.contains(&scope) => {
+                let _ = Rc::make_mut(blocked).insert(scope);
+            }
+            Self::Exact(_) | Self::Overflow => {}
+        }
+    }
+
+    fn blocks(&self, scope: usize) -> bool {
+        scope != 0
+            && match self {
+                Self::Clear => false,
+                Self::Exact(blocked) => blocked.contains(&scope),
+                Self::Overflow => true,
+            }
+    }
+}
+
+// Reserve one exact slot for the empty history. Bound new histories before
+// interning, including those built inside an error layer or union arm.
+const EXACT_RESOURCE_HISTORIES: usize = 4;
+type ReversePosition = (usize, Scope, Option<usize>, bool);
 
 #[derive(Clone, Default)]
 struct ReverseContexts {
     ids: BTreeMap<Traversal, usize>,
     values: Vec<Traversal>,
+    histories: BTreeMap<ReversePosition, BTreeSet<Rc<BTreeSet<usize>>>>,
 }
 
-type ReversePosition = (usize, usize, Option<usize>, bool);
-type ResourceExclusions = Option<Rc<BTreeSet<usize>>>;
-
-#[derive(Default)]
-pub(super) struct ReverseFrontier(BTreeMap<ReversePosition, Vec<ResourceExclusions>>);
+impl ReverseContexts {
+    fn bound_history(&mut self, origin: usize, traversal: &mut Traversal) {
+        let ResourceHistory::Exact(blocked) = &traversal.resource_history else {
+            return;
+        };
+        let histories = self
+            .histories
+            .entry((
+                origin,
+                traversal.scope,
+                traversal.destination,
+                traversal.has_unchecked_resources,
+            ))
+            .or_default();
+        if histories.contains(blocked) {
+            return;
+        }
+        if histories.len() < EXACT_RESOURCE_HISTORIES - 1 {
+            let _ = histories.insert(Rc::clone(blocked));
+        } else {
+            traversal.resource_history = ResourceHistory::Overflow;
+        }
+    }
+}
 
 struct ContainmentOrder {
     resources: Vec<usize>,
@@ -421,43 +493,6 @@ impl<'a> Graph<'a> {
         retry
     }
 
-    pub(super) fn uses_resource_histories(&self) -> bool {
-        !self.resource_checks.active.is_empty() && !self.has_missing_errors
-    }
-
-    pub(super) fn admit_reverse_expansion(
-        &self,
-        index: usize,
-        frontier: &mut ReverseFrontier,
-    ) -> bool {
-        let (origin, context) = self.vertex_layout().position(index);
-        let path = self.traversal(context);
-        let exclusions = frontier
-            .0
-            .entry((
-                origin,
-                path.scope,
-                path.destination,
-                path.has_unchecked_resources,
-            ))
-            .or_default();
-        let subset = |a: &ResourceExclusions, b: &ResourceExclusions| {
-            a.as_ref()
-                .is_none_or(|set| b.as_ref().is_some_and(|other| set.is_subset(other)))
-        };
-        if exclusions
-            .iter()
-            .any(|previous| subset(previous, &path.blocked_resources))
-        {
-            return false;
-        }
-        // At the same position, a path with fewer exclusions can continue
-        // anywhere the more restricted path could. Keep incomparable witnesses.
-        exclusions.retain(|previous| !subset(&path.blocked_resources, previous));
-        exclusions.push(path.blocked_resources);
-        true
-    }
-
     fn containment_evidence(
         &self,
         model: &Model,
@@ -687,15 +722,17 @@ impl<'a> Graph<'a> {
         evidence: Evidence,
     ) -> impl Iterator<Item = usize> + 'b {
         let layout = self.vertex_layout();
-        let (origin, mut context) = layout.position(index);
-        if self.nodes[origin].kind == "service" {
-            context = self.root_scope(origin);
+        let (origin, context) = layout.position(index);
+        let mut traversal = self.traversal(context);
+        if self.has_scopes() && self.nodes[origin].kind == "service" {
+            traversal.scope = Scope::Established(self.root_scope(origin));
+        } else if !reverse && let Scope::Provisional(scope) = traversal.scope {
+            traversal.scope = Scope::Established(scope);
         }
-        let traversal = self.traversal(context);
-        let scoped_rejections = traversal
-            .scope
-            .checked_sub(1)
-            .map(|i| &self.scope_rejections[i]);
+        let scoped_rejections = match traversal.scope {
+            Scope::Established(scope) if scope != 0 => Some(&self.scope_rejections[scope - 1]),
+            _ => None,
+        };
         self.nodes[origin]
             .edges(reverse)
             .iter()
@@ -731,8 +768,10 @@ impl<'a> Graph<'a> {
                     {
                         return None;
                     }
-                    if next_traversal.scope == 0 {
-                        next_traversal.scope = scope;
+                    if self.nodes[next].kind == "resource"
+                        && !matches!(next_traversal.scope, Scope::Established(_))
+                    {
+                        next_traversal.scope = Scope::provisional(scope);
                     }
                 }
                 let rejected = check_reverse
@@ -748,7 +787,7 @@ impl<'a> Graph<'a> {
                 }
             })
             .flat_map(move |(next, traversal, rejected)| {
-                let first = layout.index(next, self.context(traversal.clone()));
+                let first = layout.index(next, self.context(next, traversal.clone()));
                 std::iter::once(first).chain(rejected.into_iter().flat_map(move |rejected| {
                     let traversal = traversal.clone();
                     self.service_checks
@@ -758,7 +797,7 @@ impl<'a> Graph<'a> {
                         .map(move |&scope| {
                             let mut candidate = traversal.clone();
                             candidate.destination = Some(scope);
-                            layout.index(next, self.context(candidate))
+                            layout.index(next, self.context(next, candidate))
                         })
                 }))
             })
@@ -770,24 +809,16 @@ impl<'a> Graph<'a> {
             // Keep exact exclusions only for forks actually visited by this query.
             for &scope in rejected {
                 if checks.active.contains(&scope) {
-                    let blocked = traversal.blocked_resources.get_or_insert_with(Rc::default);
-                    let _ = Rc::make_mut(blocked).insert(scope);
+                    traversal.resource_history.exclude(scope);
                 } else {
                     traversal.has_unchecked_resources = true;
                 }
             }
         }
-        if traversal
-            .blocked_resources
-            .as_ref()
-            .is_some_and(|blocked| blocked.contains(&scope))
-        {
-            return false;
-        }
         if traversal.has_unchecked_resources {
             let _ = checks.observe(scope);
         }
-        true
+        !traversal.resource_history.blocks(scope)
     }
 
     fn root_scope(&self, root: usize) -> usize {
@@ -798,7 +829,7 @@ impl<'a> Graph<'a> {
         let width = self.scope_rejections.len() + 1;
         if context < width {
             Traversal {
-                scope: context,
+                scope: Scope::provisional(context),
                 ..Traversal::default()
             }
         } else {
@@ -806,14 +837,19 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn context(&self, traversal: Traversal) -> usize {
+    fn context(&self, origin: usize, mut traversal: Traversal) -> usize {
         if traversal.destination.is_none()
-            && traversal.blocked_resources.is_none()
+            && traversal.resource_history == ResourceHistory::Clear
             && !traversal.has_unchecked_resources
         {
-            return traversal.scope;
+            match traversal.scope {
+                Scope::Unscoped => return 0,
+                Scope::Provisional(scope) => return scope,
+                Scope::Established(_) => {}
+            }
         }
         let mut contexts = self.reverse_contexts.borrow_mut();
+        contexts.bound_history(origin, &mut traversal);
         if let Some(&context) = contexts.ids.get(&traversal) {
             return context;
         }
@@ -1088,7 +1124,10 @@ fn relationship_label(role: &'static str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeMap, BTreeSet, BindingScopes, Graph, Rc, VertexId};
+    use super::{
+        BTreeMap, BTreeSet, BindingScopes, EXACT_RESOURCE_HISTORIES, Evidence, Graph, Rc,
+        ResourceHistory, Scope, VertexId,
+    };
     use crate::selector::parser;
 
     #[test]
@@ -1125,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn recursive_reverse_traversal_does_not_expand_stricter_fork_histories() {
+    fn recursive_reverse_traversal_bounds_fork_histories_before_interning() {
         let size = 64;
         let mut graph = Graph::default();
         graph.push(VertexId::Known("example#Child".into()), "resource", None);
@@ -1151,6 +1190,33 @@ mod tests {
         assert!(graph.activate_reverse_checks());
         assert_eq!(graph.resource_checks.active.len(), size);
         assert_eq!(*graph.evaluate_targets(&parse(), &[]), BTreeSet::from([0]));
-        assert_eq!(graph.reverse_contexts.borrow().values.len(), size);
+        let contexts = graph.reverse_contexts.borrow();
+        assert!(
+            contexts
+                .histories
+                .values()
+                .all(|paths| paths.len() < EXACT_RESOURCE_HISTORIES)
+        );
+        assert!(contexts.values.len() <= graph.root_count * (EXACT_RESOURCE_HISTORIES + 1));
+        let overflow = contexts
+            .values
+            .iter()
+            .position(|path| {
+                path.scope == Scope::Unscoped && path.resource_history == ResourceHistory::Overflow
+            })
+            .unwrap_or_else(|| panic!("fixture must overflow the exact history bound"));
+        drop(contexts);
+        let child = graph
+            .vertex_layout()
+            .index(0, graph.scope_rejections.len() + 1 + overflow);
+        let lower = Evidence::ORDINARY;
+        let upper = graph.negated_evidence(lower);
+        let reaches_parent = |mode| {
+            graph
+                .neighbors(child, true, &["resource"], mode)
+                .any(|i| graph.origin(i) == 1)
+        };
+        assert!(!reaches_parent(lower));
+        assert!(reaches_parent(upper));
     }
 }

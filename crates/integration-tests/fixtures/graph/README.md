@@ -213,10 +213,20 @@ A reverse walk introduces concrete service destination scopes only after it
 reaches them. A recursive walk confined to operations and resources has no service
 destination lanes. A resource fork also checks reverse paths against its
 rejected child bindings. Successive forks check the same path, and another
-root can still reach the shared child. At a converged recursive position,
-a path with more exclusions need not be expanded again. Pinned Java reports
-`ResourceCycle` for the fork once `Missing` is defined; Rust reports
-`MultipleBindings` and rejects the dependent trait target during recovery.
+root can still reach the shared child. A reverse walk can replace a
+provisional resource scope at each ancestor. The next forward edge pins
+that scope, and a service's scope survives detours until another service
+is reached.
+
+Malformed-model recovery keeps up to four exact resource histories per
+traversal position, including the empty history, plus one overflow state.
+Overflow preserves forward traversal, unscoped reverse edges, and service
+destination checks. It cannot prove a checked reverse path into a scoped
+resource or prove that such a path is absent under negation. This limit can
+discard a valid witness in malformed models with many competing paths.
+Pinned Java reports `ResourceCycle` for the fork once `Missing` is defined;
+Rust reports `MultipleBindings` and rejects the dependent trait target
+during recovery.
 
 An owner reached only through a wrong-kind relationship cannot claim an
 operation for selector evidence. Changing the name of that owner does not
