@@ -710,7 +710,11 @@ fn check_cases(
 }
 
 impl ResolvedShape {
-    fn is_equivalent(&self, other: &Self, (left, right): (&Rejections, &Rejections)) -> bool {
+    pub(super) fn is_equivalent(
+        &self,
+        other: &Self,
+        (left, right): (&Rejections, &Rejections),
+    ) -> bool {
         if self == other && left == right {
             return true;
         }
