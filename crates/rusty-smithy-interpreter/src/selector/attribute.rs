@@ -257,10 +257,15 @@ impl Attribute<'_> {
         };
         if matches!(
             scalar,
-            Some(Part::PartialId(_) | Part::UnknownText { nonempty: true })
+            Some(
+                Part::PartialId(_)
+                    | Part::UnknownText { nonempty: true }
+                    | Part::UnknownLength
+                    | Part::PositiveLength
+            )
         ) && self.values.contains(&"")
         {
-            // Comparisons use any operand. An absent key matches none of them.
+            // Even zero renders as nonempty text. Absence matches no operand.
             match self.operator {
                 "=" if self.values.iter().all(|value| value.is_empty()) => return Some(false),
                 "!=" | "^=" | "$=" | "*=" => return (!parts.is_empty()).then_some(true),
