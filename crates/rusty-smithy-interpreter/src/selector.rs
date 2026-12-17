@@ -214,10 +214,19 @@ impl Output {
         Self::union([self, shared].into_iter())
     }
 
-    fn choose(id: usize, mut pair: [Self; 2], goal: Goal, cache: &mut ErrorCache) -> Self {
-        for branch in &mut pair {
-            branch.pending = None;
+    // A traversal can revisit a pinned endpoint, including through a root.
+    // Discharge that pin before dropping paths requiring another assumption.
+    fn assuming(mut self, id: usize, value: usize) -> Self {
+        if let Some(paths) = self.pending.take()
+            && let Some(pair) = paths.get(&id)
+        {
+            return Self::union([self, pair[value].clone()].into_iter());
         }
+        self
+    }
+
+    fn choose(id: usize, [client, server]: [Self; 2], goal: Goal, cache: &mut ErrorCache) -> Self {
+        let pair = [client.assuming(id, 0), server.assuming(id, 1)];
         let [client, server] = &pair;
         let mut shared = client.clone().common(server.clone(), goal, cache);
         if client != server {
@@ -435,7 +444,7 @@ impl Step<'_> {
         match self {
             Self::Union(args) => ErrorFlow::union(args).branches,
             Self::Root(_, arg, _) => arg.error_flow().branches,
-            Self::Recursive(arg, _) => arg.needs_recursive_choices(false),
+            Self::Recursive(arg, _) => arg.needs_error_choices(false),
             _ => false,
         }
     }
@@ -579,7 +588,7 @@ impl Selector<'_> {
         self.steps.iter().any(Step::reads_error_value)
     }
 
-    fn needs_recursive_choices(&self, starts_at_error: bool) -> bool {
+    fn needs_error_choices(&self, starts_at_error: bool) -> bool {
         self.reads_error_value() && (starts_at_error || self.error_flow().reaches_error)
     }
 
@@ -590,11 +599,19 @@ impl Selector<'_> {
                 // A shared target can also be reached through a member or
                 // property, or backwards from the required trait.
                 Step::Recursive(arg, _) => {
-                    flow.branches = arg.needs_recursive_choices(flow.reaches_error);
+                    flow.branches = arg.needs_error_choices(flow.reaches_error);
                     flow.reaches_error = true;
                 }
                 Step::Neighbor(..) | Step::Closure | Step::TopDown(_) => {
                     flow.reaches_error = true;
+                }
+                Step::Test(args) => {
+                    flow.reaches_error |= args
+                        .iter()
+                        .any(|arg| arg.selector.error_flow().reaches_error);
+                }
+                Step::In(arg) => {
+                    flow.reaches_error |= arg.selector.error_flow().reaches_error;
                 }
                 Step::Root(_, arg, _) => {
                     // A root resets the vertex, but reaching it may still
@@ -715,6 +732,7 @@ fn frontier_index(vertices: usize, (i, value): ErrorState) -> usize {
 // the same branches. Union arms share both their input and their suffix.
 enum Layer {
     Paths(Vec<(ErrorState, Vec<ErrorState>)>),
+    Predicates(Vec<(ErrorState, Witness)>),
     Choices(States, Evidence, usize),
     Union(Vec<Vec<Self>>),
     Root(Seed, States, States),
@@ -840,6 +858,13 @@ impl Layer {
                     .filter(|(state, _)| inputs.contains(state))
                     .flat_map(|(_, path)| path.iter().copied())
                     .collect(),
+                Self::Predicates(filters) => filters
+                    .iter()
+                    .filter_map(|(state, witness)| {
+                        (matches!(witness, Witness::Pass) && inputs.contains(state))
+                            .then_some(*state)
+                    })
+                    .collect(),
                 Self::Choices(..) => continue,
                 Self::Union(arms) => {
                     let ends = arms
@@ -889,6 +914,7 @@ impl Layer {
     fn can_fold(&self, fold_roots: bool) -> bool {
         match self {
             Self::Paths(_) => true,
+            Self::Predicates(_) => !self.has_choices(),
             Self::Recursive(plan, _) => !plan.has_choices,
             Self::Union(arms) => arms
                 .iter()
@@ -946,6 +972,9 @@ impl Layer {
     fn has_choices(&self) -> bool {
         match self {
             Self::Choices(..) => true,
+            Self::Predicates(filters) => filters
+                .iter()
+                .any(|(_, w)| matches!(w, Witness::Conditional(_))),
             Self::Union(arms) => arms.iter().flatten().any(Self::has_choices),
             Self::Recursive(plan, _) => plan.has_choices,
             Self::Paths(_) | Self::Root(..) => false,
@@ -961,6 +990,10 @@ impl Layer {
                     Some(starts) if !starts.is_empty() => plan.closure(outputs, goal, starts),
                     _ => plan.resolve(outputs, goal),
                 },
+                Self::Predicates(filters) => filters
+                    .iter()
+                    .map(|(state, witness)| (*state, witness.apply(|| outputs[state].clone())))
+                    .collect(),
                 Self::Paths(paths) => paths
                     .iter()
                     .map(|(state, path)| {
@@ -1028,14 +1061,70 @@ impl Layer {
     }
 }
 
+// A positive predicate retains its input. A conditional match gates the
+// suffix on the same pin, rather than forwarding the predicate's endpoint.
+#[derive(Clone)]
+enum Witness {
+    Pass,
+    Fail,
+    Conditional(Rc<Vec<(usize, usize)>>),
+}
+
+impl Witness {
+    fn from_output(output: &Output, goal: Goal) -> Self {
+        if goal.satisfied(output) {
+            return Self::Pass;
+        }
+        let mut pins = Vec::new();
+        if let Some(paths) = &output.pending {
+            for (&id, pair) in paths.iter() {
+                match pair.each_ref().map(|branch| goal.satisfied(branch)) {
+                    [true, true] => return Self::Pass,
+                    [true, false] => pins.push((id, 0)),
+                    [false, true] => pins.push((id, 1)),
+                    [false, false] => {}
+                }
+            }
+        }
+        if pins.is_empty() {
+            Self::Fail
+        } else {
+            Self::Conditional(Rc::new(pins))
+        }
+    }
+
+    fn apply(&self, suffix: impl FnOnce() -> Output) -> Output {
+        match self {
+            Self::Pass => suffix(),
+            Self::Fail => Output::default(),
+            Self::Conditional(pins) => {
+                let output = suffix();
+                let paths = pins
+                    .iter()
+                    .map(|&(id, value)| {
+                        let mut pair = [Output::default(), Output::default()];
+                        pair[value] = output.clone().assuming(id, value);
+                        (id, pair)
+                    })
+                    .collect();
+                Output {
+                    pending: Some(Rc::new(paths)),
+                    ..Output::default()
+                }
+            }
+        }
+    }
+}
+
 // Nested predicates can revisit the same vertex along many paths. Cache
 // only the answer per assumption; root continuations are shared by all.
 struct Predicate<'a> {
     selector: Selector<'a>,
-    results: RefCell<BTreeMap<(ErrorState, bool), Option<bool>>>,
+    results: RefCell<BTreeMap<(ErrorState, usize), Option<bool>>>,
     // Keep only the latest binding generation for each input.
     binding_results: RefCell<BTreeMap<usize, (usize, bool)>>,
     ordinary: RefCell<BTreeMap<(usize, usize), bool>>,
+    witnesses: RefCell<BTreeMap<(ErrorState, usize), Witness>>,
     mixin_continuations: [RefCell<ErrorCache>; 2],
     definite_continuations: [RefCell<ErrorCache>; 2],
     possible_continuations: [RefCell<ErrorCache>; 2],
@@ -1048,6 +1137,7 @@ impl<'a> Predicate<'a> {
             results: RefCell::default(),
             binding_results: RefCell::default(),
             ordinary: RefCell::default(),
+            witnesses: RefCell::default(),
             mixin_continuations: Default::default(),
             definite_continuations: Default::default(),
             possible_continuations: Default::default(),
@@ -1062,13 +1152,7 @@ impl<'a> Predicate<'a> {
             .entry((i, evidence.index()))
             .or_insert_with(|| {
                 if evidence.probes_mixins() {
-                    return goal.satisfied(&graph.resolve_errors(
-                        States::from([(i, None)]),
-                        &self.selector.steps,
-                        goal,
-                        evidence,
-                        Some(&self.mixin_continuations[evidence.edge_index()]),
-                    ));
+                    return goal.satisfied(&self.resolve(graph, (i, None), goal, evidence));
                 }
                 goal.satisfied(&graph.evaluate(
                     &self.selector,
@@ -1097,29 +1181,31 @@ impl<'a> Predicate<'a> {
         goal: Goal,
         evidence: Evidence,
     ) -> Option<bool> {
-        let edge = evidence.edge_index();
         *self
             .results
             .borrow_mut()
-            .entry((state, evidence.include_excluded_edges))
+            .entry((state, evidence.index()))
             .or_insert_with(|| {
                 if let [step] = self.selector.steps.as_slice()
                     && step.is_single_filter()
                 {
                     return graph.error_filter(state, step, evidence);
                 }
-                let matches = |errors, cache: &RefCell<ErrorCache>| {
-                    goal.satisfied(&graph.resolve_errors(
-                        States::from([state]),
-                        &self.selector.steps,
-                        goal,
-                        Evidence { errors, ..evidence },
-                        Some(cache),
-                    ))
+                let definite = Evidence {
+                    errors: ErrorEvidence::Definite,
+                    ..evidence
                 };
-                if matches(ErrorEvidence::Definite, &self.definite_continuations[edge]) {
+                let mut output = self.resolve(graph, state, goal, definite);
+                if let Some(value) = state.1 {
+                    output = output.assuming(state.0, usize::from(value == "server"));
+                }
+                let possible = Evidence {
+                    errors: ErrorEvidence::Possible,
+                    ..evidence
+                };
+                if goal.satisfied(&output) {
                     Some(true)
-                } else if matches(ErrorEvidence::Possible, &self.possible_continuations[edge]) {
+                } else if goal.satisfied(&self.resolve(graph, state, goal, possible)) {
                     None
                 } else {
                     Some(false)
@@ -1146,6 +1232,54 @@ impl<'a> Predicate<'a> {
                 .insert(i, (generation, result));
         }
         result
+    }
+
+    fn resolve(
+        &self,
+        graph: &Graph<'_>,
+        state: ErrorState,
+        goal: Goal,
+        evidence: Evidence,
+    ) -> Output {
+        let edge = evidence.edge_index();
+        let cache = match evidence.errors {
+            ErrorEvidence::Ordinary => &self.selector.error_continuations[edge],
+            ErrorEvidence::MixinPossible => &self.mixin_continuations[edge],
+            ErrorEvidence::Definite => &self.definite_continuations[edge],
+            ErrorEvidence::Possible => &self.possible_continuations[edge],
+        };
+        graph.resolve_errors(
+            States::from([state]),
+            &self.selector.steps,
+            goal,
+            evidence,
+            Some(cache),
+        )
+    }
+
+    fn witness(
+        &self,
+        graph: &Graph<'_>,
+        state: ErrorState,
+        goal: Goal,
+        evidence: Evidence,
+    ) -> Witness {
+        let mode = if evidence.is_ordinary() && state.1.is_none() {
+            evidence
+        } else {
+            Evidence {
+                errors: ErrorEvidence::Definite,
+                ..evidence
+            }
+        };
+        self.witnesses
+            .borrow_mut()
+            .entry((state, mode.index()))
+            .or_insert_with(|| {
+                let output = self.resolve(graph, state, goal, mode);
+                Witness::from_output(&output, goal)
+            })
+            .clone()
     }
 }
 
@@ -1683,7 +1817,7 @@ impl Graph<'_> {
             let inputs = std::mem::take(states);
             if let Step::Recursive(arg, _) = step
                 && !evidence.allows_unknown_errors()
-                && arg.needs_recursive_choices(false)
+                && arg.needs_error_choices(false)
             {
                 let plan = self.recursive_plan(inputs, arg, evidence, plans);
                 states.extend(plan.ends.iter().copied());
@@ -1715,6 +1849,31 @@ impl Graph<'_> {
         evidence: Evidence,
         fixed: &RootAnswers,
     ) -> Layer {
+        let predicate = match step {
+            Step::Test(args) => match args.as_slice() {
+                [arg] => Some((arg, false)),
+                _ => None,
+            },
+            Step::In(arg) => Some((arg.as_ref(), true)),
+            _ => None,
+        };
+        if let Some((arg, membership)) = predicate
+            && !evidence.allows_unknown_errors()
+            && arg.selector.needs_error_choices(false)
+        {
+            let filters = inputs
+                .into_iter()
+                .map(|state| {
+                    let goal = Goal::predicate(state.0, membership);
+                    let witness = arg.witness(self, state, goal, evidence);
+                    if !matches!(witness, Witness::Fail) {
+                        let _ = states.insert(state);
+                    }
+                    (state, witness)
+                })
+                .collect();
+            return Layer::Predicates(filters);
+        }
         let mut paths = Vec::new();
         let mut roots = BTreeMap::new();
         for state in inputs {

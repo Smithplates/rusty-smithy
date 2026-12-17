@@ -301,6 +301,18 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:not(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive error union")]
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, false; "parallel traversals cover one error")]
 #[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server])", MISSING_ERROR, false; "variadic test covers one error")]
+#[test_case("operation:test(:test(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])", MISSING_ERROR, false; "nested test complements traversal")]
+#[test_case("operation:test(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, false; "two nested tests cover one error")]
+#[test_case(&format!("operation:test({}-[error]-> [trait|error=client]{}, -[error]-> [trait|error=server])", ":test(".repeat(55), ")".repeat(55)), MISSING_ERROR, false; "deep nested tests preserve traversal witness")]
+#[test_case("operation:not(:test(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server])))", MISSING_ERROR, true; "cannot negate exhaustive nested tests")]
+#[test_case("operation:test(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=client]))", MISSING_ERROR, true; "nested client alone remains conditional")]
+#[test_case("operation:test(:test(-[error]-> [trait|error=client]) structure, -[error]-> [trait|error=server])", MISSING_ERROR, true; "nested test filters its input rather than emitting witness")]
+#[test_case("operation:in(:is(:in(-[error]-> [trait|error=client] < operation), :test(-[error]-> [trait|error=server])))", MISSING_ERROR, false; "nested membership complements nested test")]
+#[test_case("operation:test(:in(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])", MISSING_ERROR, true; "nested membership rejects a different witness")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :root(operation -[error]-> [trait|error=client]), [trait|error=server]))", MISSING_ERROR, false; "client pin discharges same root endpoint")]
+#[test_case("operation:test(-[error]-> :test(:is([trait|error=client] :root(operation -[error]-> [trait|error=client]), [trait|error=server])))", MISSING_ERROR, false; "pinned predicate discharges same root endpoint")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :root(operation -[error]-> [trait|error=server]), [trait|error=server]))", MISSING_ERROR, true; "client pin cannot discharge server root")]
+#[test_case("operation:test(-[error]-> :is([trait|error=server] :test(:root(operation -[error]-> [trait|error=server])), [trait|error=client]))", MISSING_ERROR, false; "server pin discharges nested root test")]
 #[test_case("operation:not(:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, true; "cannot negate exhaustive variadic test")]
 #[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=client])", MISSING_ERROR, true; "variadic client alone remains conditional")]
 #[test_case("operation:in(:is(:recursive(-[error]-> [trait|error=client]) < operation, -[error]-> [trait|error=server] < operation))", MISSING_ERROR, false; "recursive client completes membership")]
@@ -746,6 +758,8 @@ fn streaming_error_choices(second: &str, rejected: bool) {
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])", true; "variadic test needs same error")]
 #[test_case("operation:in(:is(:recursive(-[error]-> [id|name=A][trait|error=client]) < operation, -[error]-> [id|name=B][trait|error=server] < operation))", true; "recursive membership needs same error")]
 #[test_case("operation:test(:is(:root(operation -[error]-> [id|name=A][trait|error=client]), :root(operation -[error]-> [id|name=B][trait|error=server])))", true; "root alternatives need same error")]
+#[test_case("operation:test(:test(-[error]-> [id|name=A][trait|error=client]), :test(-[error]-> [id|name=B][trait|error=server]))", true; "nested tests need same error")]
+#[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :root(operation -[error]-> [id|name=B][trait|error=client]), [trait|error=server]))", true; "client pin cannot discharge different root endpoint")]
 fn conditional_error_pair(selector: &str, rejected: bool) {
     let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
     let document = parse_document(&text).unwrap();
