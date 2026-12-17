@@ -298,6 +298,18 @@ fn member_origin<'a>(
 }
 
 impl<'a> Expansion<'a> {
+    pub(super) fn inheritance_consumers(&self) -> HashMap<&'a str, Vec<&'a str>> {
+        let mut consumers = HashMap::<_, Vec<_>>::new();
+        for (child, inheritance) in &self.members {
+            // Leaves can still supply resource fields to other consumers.
+            let _ = consumers.entry(*child).or_default();
+            for &parent in &inheritance.parents {
+                consumers.entry(parent).or_default().push(*child);
+            }
+        }
+        consumers
+    }
+
     pub(super) fn locate_member_trait_diagnostics(
         &self,
         declarations: &Declarations<'a>,
