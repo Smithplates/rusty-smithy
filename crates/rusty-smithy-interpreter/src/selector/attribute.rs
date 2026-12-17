@@ -200,6 +200,10 @@ impl Attribute<'_> {
             ("^=" | "$=" | "*=", _) if self.values.contains(&"") => Some(true),
             ("", _) => Some(true),
             ("?=", _) => Some(self.values.contains(&"true")),
+            (
+                "<" | "<=" | ">" | ">=",
+                Part::PartialId(_) | Part::UnknownIdentifier | Part::UnknownNamespace,
+            ) => Some(false),
             (_, Part::UnknownLength(minimum)) => self.length_bound_match(minimum),
             _ => None,
         }
