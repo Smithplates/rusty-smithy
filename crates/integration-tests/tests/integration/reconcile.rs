@@ -146,7 +146,8 @@ fn partial_witness_private_elision(reverse: bool) {
 fn preserves_first_operation_error_order(reverse: bool, parents: &str) {
     let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
     let errors = doc(
-        "@error(\"client\") structure A {}\n@error(\"server\") structure B {}\n@mixin operation Base {}",
+        "@error(\"client\") structure A {}\n@error(\"server\") structure B {}\n\
+         @error(\"client\") structure C {}\n@mixin operation Base { errors: [C] }",
     );
     let a = doc(&format!("operation O {parents} {{ errors: [A B] }}"));
     let b = doc(&format!("operation O {parents} {{ errors: [B A] }}"));
@@ -162,7 +163,15 @@ fn preserves_first_operation_error_order(reverse: bool, parents: &str) {
     if reverse {
         expected.reverse();
     }
-    assert_eq!(op.errors, expected);
+    if parents.is_empty() {
+        assert_eq!(op.errors, expected);
+    } else {
+        assert_eq!(op.errors, ["example#C", expected[0], expected[1]]);
+        let ResolvedShape::Operation(local) = &model.introduced_bindings["example#O"] else {
+            panic!("expected introduced operation bindings");
+        };
+        assert_eq!(local.errors, expected);
+    }
     assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
     let output = to_idl(&model).unwrap();
     let reload = parse_document(&output["example.smithy"]).unwrap();
