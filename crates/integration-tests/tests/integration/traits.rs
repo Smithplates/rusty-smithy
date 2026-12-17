@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
@@ -639,6 +639,31 @@ fn merges_repeated_trait_values(id: &str, first: &str, second: &str, expected: &
     let application = parse_document(&format!("{HEADER}apply S @{id}({second})")).unwrap();
     let model = assemble(&[("declaration", &declaration), ("application", &application)]).unwrap();
     assert_eq!(&model.traits["example.traits#S"][id], expected);
+}
+
+#[test_case("string T", "T", None; "ordinary target")]
+#[test_case("operation Read { input := {} }", "ReadInput", Some("smithy.api#input"); "inline input")]
+fn coalesces_large_repeated_applications(declaration: &str, target: &str, marker: Option<&str>) {
+    let declaration = parse_document(&format!("{HEADER}{declaration}")).unwrap();
+    let text = "x".repeat(4 * 1024 * 1024);
+    let application = parse_document(&format!(
+        r#"{HEADER}apply {target} @documentation("{text}")"#
+    ))
+    .unwrap();
+    // Reuse one parsed document so the test stresses assembly rather than parsing.
+    let sources: Vec<_> = (0..64).map(|index| format!("apply-{index}")).collect();
+    let mut files: Vec<_> = sources
+        .iter()
+        .map(|source| (source.as_str(), &application))
+        .collect();
+    files.push(("declaration", &declaration));
+    let model = assemble(&files).unwrap();
+    let traits = &model.traits[&format!("example.traits#{target}")];
+    assert_eq!(traits["smithy.api#documentation"], Value::String(text));
+    assert_eq!(traits.len(), 1 + usize::from(marker.is_some()));
+    if let Some(marker) = marker {
+        assert_eq!(traits[marker], Value::Object(BTreeMap::new()));
+    }
 }
 
 #[test]
