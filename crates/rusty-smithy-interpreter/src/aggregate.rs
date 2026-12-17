@@ -68,6 +68,7 @@ impl Model {
 
     fn aggregate_errors(&self, id: &str) -> Vec<(Option<usize>, DiagnosticKind)> {
         let shape = &self.shapes[id];
+        let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
         if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && self
@@ -98,12 +99,12 @@ impl Model {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
             } else if matches!(shape, ResolvedShape::Map(_))
                 && name == "key"
-                && self.is_non_string_target(id, target)
+                && self.is_non_string_target(namespace, target)
             {
                 DiagnosticKind::InvalidMapKey(target.clone())
             } else if traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(target))
+                    || self.is_invalid_structure_default_target(namespace, target))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
             } else {
@@ -119,11 +120,11 @@ impl Model {
         errors
     }
 
-    // Unknown targets are already diagnosed during resolution.
-    fn is_invalid_structure_default_target(&self, target: &str) -> bool {
+    // Leave unresolved and forbidden targets to the resolution diagnostic.
+    fn is_invalid_structure_default_target(&self, namespace: &str, target: &str) -> bool {
         self.shapes.get(target).map_or_else(
             || {
-                prelude::lookup(target).is_some_and(|shape| {
+                prelude::member_target_from(target, namespace).is_some_and(|shape| {
                     !matches!(shape.kind, "list" | "map" | "enum" | "intEnum")
                         && SimpleType::from_keyword(shape.kind).is_none()
                 })
@@ -133,18 +134,14 @@ impl Model {
     }
 
     // Leave unresolved and forbidden targets to the resolution diagnostic.
-    fn is_non_string_target(&self, container: &str, target: &str) -> bool {
+    fn is_non_string_target(&self, namespace: &str, target: &str) -> bool {
         match self.shapes.get(target) {
             Some(shape) => {
                 !self.is_trait(target)
                     && !matches!(shape, ResolvedShape::Simple(SimpleType::String))
             }
-            None => prelude::lookup(target).is_some_and(|shape| {
-                let namespace = container.split_once('#').map_or("", |(ns, _)| ns);
-                shape.is_visible_from(namespace)
-                    && !shape.is_trait
-                    && !matches!(shape.kind, "string" | "enum")
-            }),
+            None => prelude::member_target_from(target, namespace)
+                .is_some_and(|shape| !matches!(shape.kind, "string" | "enum")),
         }
     }
 
@@ -230,8 +227,54 @@ impl Model {
                 }
             }
         }
-        remaining.into_keys().collect()
+        parents.retain(|target, dependents| {
+            dependents.retain(|id| remaining.contains_key(id));
+            remaining.contains_key(target) && !dependents.is_empty()
+        });
+        cyclic_aggregates(&parents)
     }
+}
+
+fn cyclic_aggregates<'a>(parents: &HashMap<&'a str, Vec<&'a str>>) -> BTreeSet<&'a str> {
+    // Finishing order over dependency edges, then reverse traversal to isolate
+    // strongly connected components. Acyclic dependents also fail to terminate.
+    let mut seen = HashSet::new();
+    let mut finished = Vec::new();
+    let mut stack = Vec::new();
+    let mut targets: HashMap<&str, Vec<&str>> = HashMap::new();
+    for &start in parents.keys() {
+        stack.push((start, false));
+        while let Some((id, exiting)) = stack.pop() {
+            if exiting {
+                finished.push(id);
+            } else if seen.insert(id) {
+                let _ = targets.entry(id).or_default();
+                stack.push((id, true));
+                for &parent in parents.get(id).into_iter().flatten() {
+                    targets.entry(parent).or_default().push(id);
+                    stack.push((parent, false));
+                }
+            }
+        }
+    }
+
+    let mut cyclic = BTreeSet::new();
+    let mut pending = Vec::new();
+    let mut component = Vec::new();
+    for root in finished.into_iter().rev() {
+        pending.push(root);
+        while let Some(id) = pending.pop() {
+            if let Some(edges) = targets.remove(id) {
+                component.push(id);
+                pending.extend(edges);
+            }
+        }
+        if component.len() > 1 || parents.get(root).is_some_and(|edges| edges.contains(&root)) {
+            cyclic.extend(&component);
+        }
+        component.clear();
+    }
+    cyclic
 }
 
 fn is_required(traits: Option<&Traits>) -> bool {
