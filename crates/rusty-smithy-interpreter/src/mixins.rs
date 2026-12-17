@@ -760,6 +760,10 @@ impl Model {
             let Some(shape) = replay.shapes.get_mut(id) else {
                 return Err(Kind::MixinConflict(id.clone()));
             };
+            // Composition deduplicates across parents and would hide local duplicates.
+            if let ResolvedShape::Operation(operation) = local {
+                operation.validate_unique_errors(id)?;
+            }
             shape.clone_from(local);
         }
         for (target, names) in &self.inherited {
