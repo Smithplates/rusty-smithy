@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import or metadata value when applicable.
+    /// Related declaration, reference, or metadata value, when available.
     pub related: Option<SourceRange>,
 }
 

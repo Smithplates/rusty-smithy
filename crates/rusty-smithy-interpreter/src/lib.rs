@@ -287,12 +287,13 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, imports, mixin dependencies, trait
-/// collection, mixin parent selection, trait definitions, shape resolution,
-/// mixin expansion and enum values. Resource identifier and property targets
-/// are checked next, before indexes, aggregates, defaults and trait values.
-/// Remaining entity checks follow trait values, then declared trait conflicts
-/// and metadata.
+/// After declaration indexing, imports, mixin dependency checks, and trait
+/// collection, parent selection reports any unstable mixin target cycles.
+/// Trait definition checks and shape resolution precede buffered parent
+/// findings and mixin expansion. Enum values and resource identifier and
+/// property targets are checked before indexes, aggregates, defaults, and
+/// trait values. Remaining entity checks, declared trait conflicts, and
+/// metadata follow.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();

@@ -179,10 +179,9 @@ fn check_effective_target_visibility<E>(
                 };
                 (source, span)
             };
-            let related = local
-                .filter(|member| matches!(member.target, Target::Elided(_)))
-                .and(declaration.shape.resource.as_ref())
-                .map(|binding| SourceRange::new(source, &binding.target.span));
+            let related = declarations
+                .get(&field.target)
+                .map(|target| SourceRange::new(target.source, &target.shape.name.span));
             emit(Diagnostic {
                 kind: Kind::PrivateTarget(field.target.clone()),
                 primary: SourceRange::new(source, span),

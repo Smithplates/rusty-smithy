@@ -442,6 +442,9 @@ fn checks_elided_target_visibility(namespace: &str, body: &str, role: &str, defi
         assert_eq!(finding.kind, Kind::PrivateTarget("data#Key".into()));
         assert_eq!(finding.primary.source, "api");
         assert_eq!(&source[finding.primary.span.clone()], "$id");
+        let binding = finding.related.as_ref().unwrap();
+        assert_eq!(binding.source, "api");
+        assert_eq!(&source[binding.span.clone()], "data#R");
         assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
     }
 }
@@ -454,7 +457,8 @@ fn checks_elided_target_visibility(namespace: &str, body: &str, role: &str, defi
 #[test_case("structure S with [data#Explicit] {}", "data", "id"; "inherited only from explicit parent target")]
 #[test_case("operation O {input := with [data#Nested] {$id}}", "api", "$id"; "nested mixin in inline input")]
 #[test_case("structure S for data#R with [data#Fields] {$id}", "api", "$id"; "same private resource and mixin target")]
-#[test_case("resource Empty {}\nstructure S for Empty with [data#Explicit] {$id}", "api", "$id"; "private mixin target with no resource field")]
+#[test_case("resource Empty {}\nstructure S for Empty with [data#Fields] {$id}", "api", "$id"; "private mixin target with no resource field")]
+#[test_case("resource Empty {}\noperation O {input := for Empty with [data#Explicit] {$id}}", "api", "$id"; "private mixin target in inline input with no resource field")]
 fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str) {
     let api = format!("namespace api\n{body}");
     let data = "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
@@ -471,6 +475,15 @@ fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str)
     assert_eq!(finding.primary.source, file);
     let source = if file == "api" { &api } else { data };
     assert_eq!(&source[finding.primary.span.clone()], token);
+    let related = finding.related.as_ref().unwrap();
+    if body.contains("for data#R") {
+        assert_eq!(related.source, "api");
+        assert_eq!(&api[related.span.clone()], "data#R");
+    } else {
+        assert_eq!(related.source, "data");
+        assert_eq!(related.span.start, data.find("Key").unwrap());
+        assert_eq!(&data[related.span.clone()], "Key");
+    }
     let error = assemble(&files).unwrap_err();
     assert_eq!(error.source, file);
     assert_eq!(error.span, finding.primary.span);
@@ -491,13 +504,31 @@ fn checks_recovered_mixin_target_visibility(field: &str, resource_error: &Kind, 
     assert_eq!(privacy.kind, Kind::PrivateTarget("data#Key".into()));
     assert_eq!(privacy.primary.source, "api");
     assert_eq!(&api[privacy.primary.span.clone()], "$id");
-    let binding = privacy.related.as_ref().unwrap();
-    assert_eq!(binding.source, "api");
-    assert_eq!(&api[binding.span.clone()], "R");
+    let related = privacy.related.as_ref().unwrap();
+    assert_eq!(related.source, "data");
+    assert_eq!(related.span.start, data.find("Key").unwrap());
+    assert_eq!(&data[related.span.clone()], "Key");
     assert_eq!(&resource.kind, resource_error);
     assert_eq!(resource.primary.source, "api");
     assert_eq!(&api[resource.primary.span.clone()], token);
     assert_eq!(assemble(&files).unwrap_err().span, privacy.primary.span);
+}
+
+#[test_case("structure S with [Unknown] {x: Missing}"; "named structure")]
+#[test_case("operation O {input := with [Unknown] {x: Missing}}"; "inline input")]
+fn reports_shape_resolution_before_buffered_parent_findings(body: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [member, parent] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(member.kind, Kind::UnknownTarget("ns#Missing".into()));
+    assert_eq!(parent.kind, Kind::UnknownTarget("ns#Unknown".into()));
+    assert_eq!(&source[member.primary.span.clone()], "Missing");
+    assert_eq!(&source[parent.primary.span.clone()], "Unknown");
+    assert_eq!(assemble(&files).unwrap_err().span, member.primary.span);
 }
 
 #[test_case("structure S with [A B]", "B"; "two inherited targets")]
