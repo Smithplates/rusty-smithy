@@ -121,7 +121,7 @@ type RejectedTargets = BTreeSet<Vec<String>>;
 type RejectedMembers = BTreeMap<String, RejectedTargets>;
 type ComparisonTarget<'a> = (&'a str, Option<&'a RejectedTargets>);
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Rejections {
     // Consumed during composition, before comparing rejected target identities.
     pub ambiguous: HashSet<String>,
@@ -503,12 +503,8 @@ pub(super) fn compare(
     {
         let first = &declarations[&id];
         let edges = mixins::distinct(&raw, |parent| cyclic.contains(parent));
-        let same_parents = parents
-            .get(id.as_str())
-            .into_iter()
-            .flatten()
-            .map(|p| p.id)
-            .eq(edges.iter().map(|p| p.id));
+        let same_parents =
+            mixins::has_same_parents(parents.get(id.as_str()).map(Vec::as_slice), &edges);
         let mut origins = HashMap::new();
         let mut complete = true;
         if !edges.is_empty() {
@@ -533,7 +529,13 @@ pub(super) fn compare(
                 model.shapes.get_mut(&id).expect("indexed shape"),
                 &mut definition,
             );
-            origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
+            origins = inheritance.member_origins(
+                model,
+                declarations,
+                &expansion.origins,
+                rejected,
+                |parent| composition.local_mixins.definition(parent, file_index),
+            );
         }
         model.check_candidate_aggregate(
             &id,
@@ -571,18 +573,32 @@ pub(super) fn compare(
             });
         }
         let local_file = selected.is_none().then_some(file_index);
-        let scope = (declarations, local_file);
-        let Ok(()) = locations.check(
-            declarations,
-            |_| local_file,
-            |report| model.check_candidate(&id, &definition, scope, report),
-            &mut |d| {
-                findings.push(d);
-                Ok::<_, Infallible>(())
-            },
+        check_candidate_entities(
+            model,
+            (&id, &definition, &locations),
+            (declarations, local_file),
+            &mut findings,
         );
     }
     findings
+}
+
+fn check_candidate_entities(
+    model: &Model,
+    (id, definition, locations): (&str, &ResolvedShape, &entity::Locations),
+    scope: (&Declarations<'_>, Option<usize>),
+    findings: &mut Vec<Diagnostic>,
+) {
+    let (declarations, local_file) = scope;
+    let Ok(()) = locations.check(
+        declarations,
+        |_| local_file,
+        |report| model.check_candidate(id, definition, scope, report),
+        &mut |d| {
+            findings.push(d);
+            Ok::<_, Infallible>(())
+        },
+    );
 }
 
 fn canonical_spellings(

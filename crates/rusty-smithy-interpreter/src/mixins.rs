@@ -16,6 +16,9 @@ use crate::{
     traits::{Origin, Relationships},
 };
 
+mod local;
+pub(super) use local::LocalMixins;
+
 pub(super) const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
 pub(super) type Exclusions = HashMap<String, MixinMarker>;
@@ -64,6 +67,14 @@ pub(super) fn distinct(parents: &[String], is_cyclic: impl Fn(&str) -> bool) -> 
             })
         })
         .collect()
+}
+
+pub(super) fn has_same_parents(first: Option<&[Parent<'_>]>, other: &[Parent<'_>]) -> bool {
+    first
+        .into_iter()
+        .flatten()
+        .map(|parent| parent.id)
+        .eq(other.iter().map(|parent| parent.id))
 }
 
 pub(super) fn cyclic_parent_ids<'a>(parents: &Parents<'a>) -> HashSet<&'a str> {
@@ -304,6 +315,7 @@ pub(super) struct Inheritance<'a> {
 }
 
 pub(super) struct Expansion<'a> {
+    pub(super) local_mixins: LocalMixins,
     pub(super) private_bindings: PrivateBindings,
     pub(super) members: Vec<(&'a str, Inheritance<'a>)>,
     pub(super) incomplete: HashSet<String>,
@@ -311,7 +323,7 @@ pub(super) struct Expansion<'a> {
     pub(super) origins: MemberOrigins<'a>,
     pub(super) conflicts: HashSet<(&'a str, &'a str)>,
     pub(super) failures: Failures,
-    pub(super) conflicting_elisions: HashSet<(&'a str, &'a str)>,
+    conflicting_elisions: Vec<(&'a str, &'a str, &'a str)>,
 }
 
 pub(super) type Failures = HashSet<(String, Vec<String>, Kind, Option<String>)>;
@@ -342,13 +354,28 @@ impl<'a> Expansion<'a> {
         &self,
         model: &Model,
         declarations: &Declarations<'a>,
-        contributions: &mut HashMap<(&'a str, &'a str), HashSet<&'a str>>,
+        contributions: &mut crate::binding::Contributions<'a>,
     ) {
+        use crate::binding::Contribution;
+        contributions.extend(
+            self.conflicting_elisions
+                .iter()
+                .map(|&(owner, name, parent)| Contribution::Conflict(owner, name, parent)),
+        );
         for &(id, ref inheritance) in &self.members {
-            let names = &declarations[id].inherited;
-            for (parent, field) in inheritance.supplied_targets(model) {
-                if let Some(&name) = names.get(field.name.as_str()) {
-                    let _ = contributions.entry((id, name)).or_default().insert(parent);
+            let declaration = &declarations[id];
+            let local_parent =
+                |parent: &str| self.local_mixins.definition(parent, declaration.file_index);
+            for (parent, field) in inheritance.supplied_targets(model, local_parent) {
+                if declaration.inherited.contains(field.name.as_str())
+                    || local_parent(parent).is_some()
+                {
+                    let _ = contributions.insert(Contribution::Inherited {
+                        owner: id,
+                        name: field.name.clone(),
+                        parent,
+                        target: field.target.clone(),
+                    });
                 }
             }
         }
@@ -407,11 +434,24 @@ fn elision_spans(shape: &rusty_smithy_ast::Shape) -> HashMap<&str, &Range<usize>
         .collect()
 }
 
+fn is_directly_private(
+    target: &str,
+    consumer_namespace: &str,
+    relationships: &Relationships<'_>,
+    declarations: &Declarations<'_>,
+) -> bool {
+    // Unmixed targets may still have unlowered annotations in later files.
+    namespace(target) != consumer_namespace
+        && relationships
+            .value(target, "smithy.api#private", declarations)
+            .is_some()
+}
+
 pub(super) fn expand<'a>(
     model: &mut Model,
     ordered: &[&'a str],
     parents: &Parents<'a>,
-    (exclusions, syntax): (&Exclusions, &[Vec<Diagnostic>]),
+    (exclusions, syntax, local_mixins): (&Exclusions, &[Vec<Diagnostic>], LocalMixins),
     declarations: &Declarations<'a>,
     relationships: &Relationships<'_>,
     (rejected, rejections, comparing): (
@@ -427,7 +467,7 @@ pub(super) fn expand<'a>(
     let mut origins = MemberOrigins::new();
     let mut conflicts = HashSet::new();
     let mut failures = Failures::default();
-    let mut conflicting_elisions = HashSet::new();
+    let mut conflicting_elisions = Vec::new();
     let mut private_bindings = PrivateBindings::new();
     for (file, diagnostics) in syntax.iter().enumerate() {
         for diagnostic in diagnostics {
@@ -455,6 +495,7 @@ pub(super) fn expand<'a>(
             exclusions,
             rejections,
             private_bindings: &private_bindings,
+            local_mixins: &local_mixins,
         };
         let inheritance = composition.compose(
             model,
@@ -476,12 +517,14 @@ pub(super) fn expand<'a>(
         if !inheritance.ambiguous.is_empty() {
             let elisions = elision_spans(declaration.shape);
             // Block every eligible supplier, including those that agreed before the conflict.
-            for (parent, field) in inheritance.supplied_targets(model) {
+            for (parent, field) in inheritance.supplied_targets(model, |id| {
+                local_mixins.definition(id, declaration.file_index)
+            }) {
                 if inheritance.ambiguous.contains(&field.name)
                     && let Some((&name, _)) = elisions.get_key_value(field.name.as_str())
                 {
                     let _ = conflicts.insert((id, parent));
-                    let _ = conflicting_elisions.insert((id, name));
+                    conflicting_elisions.push((id, name, parent));
                 }
             }
         }
@@ -489,13 +532,17 @@ pub(super) fn expand<'a>(
         {
             let _ = incomplete.remove(id);
         }
-        let inherited_origins = inheritance.member_origins(model, declarations, &origins, rejected);
+        let inherited_origins =
+            inheritance.member_origins(model, declarations, &origins, rejected, |id| {
+                local_mixins.definition(id, declaration.file_index)
+            });
         if !inherited_origins.is_empty() {
             drop(origins.insert(id, inherited_origins));
         }
         members.push((id, inheritance));
     }
     Expansion {
+        local_mixins,
         private_bindings,
         members,
         incomplete: incomplete.into_iter().map(str::to_owned).collect(),
@@ -513,6 +560,7 @@ pub(super) struct Composition<'a, 'd> {
     pub exclusions: &'a Exclusions,
     pub rejections: &'a HashMap<String, Rejections>,
     pub private_bindings: &'a PrivateBindings,
+    pub local_mixins: &'a LocalMixins,
 }
 impl Composition<'_, '_> {
     pub(super) fn compose<'a>(
@@ -530,16 +578,8 @@ impl Composition<'_, '_> {
             exclusions,
             rejections: identities,
             private_bindings,
+            local_mixins,
         } = *self;
-        // Unmixed targets may still have unlowered annotations in later files.
-        let is_directly_private = |target: &str, namespace: &str| {
-            target
-                .split_once('#')
-                .is_some_and(|(ns, _)| ns != namespace)
-                && relationships
-                    .value(target, "smithy.api#private", declarations)
-                    .is_some()
-        };
         let elisions = elision_spans(shape);
         let mut original = rejections
             .as_ref()
@@ -549,7 +589,10 @@ impl Composition<'_, '_> {
             id,
             edges,
             exclusions,
-            is_directly_private,
+            (
+                |target, ns| is_directly_private(target, ns, relationships, declarations),
+                |parent| local_mixins.definition(parent, file),
+            ),
             (
                 &elisions,
                 rejections
@@ -616,10 +659,11 @@ impl Composition<'_, '_> {
             },
         );
         if let Some((original, rejections)) = original.zip(rejections) {
-            let accepted = inheritance
-                .parents
-                .iter()
-                .filter_map(|p| identities.get(*p));
+            let accepted = inheritance.parents.iter().filter_map(|p| {
+                local_mixins
+                    .rejections(p, file)
+                    .or_else(|| identities.get(*p))
+            });
             original.merge(model.shapes[id].members(), rejections, accepted);
         }
         inheritance
@@ -636,15 +680,16 @@ impl Inheritance<'_> {
             && edges.iter().all(|parent| !incomplete(parent.id))
     }
 
-    pub(super) fn member_origins<'d>(
+    pub(super) fn member_origins<'d, 'm>(
         &self,
-        model: &Model,
+        model: &'m Model,
         declarations: &Declarations<'d>,
         origins: &MemberOrigins<'d>,
         rejected: &HashSet<String>,
+        local_parent: impl Fn(&str) -> Option<&'m ResolvedShape>,
     ) -> HashMap<&'d str, MemberOrigin<'d>> {
         let mut inherited_origins = HashMap::new();
-        for (parent, field) in self.supplied_targets(model) {
+        for (parent, field) in self.supplied_targets(model, local_parent) {
             if !self.ambiguous.contains(&field.name)
                 && let Some((name, origin)) =
                     member_origin(parent, &field.name, declarations, origins, rejected)
@@ -981,7 +1026,7 @@ impl Model {
                 id,
                 &parents[id],
                 &exclusions,
-                |_, _| false,
+                (|_, _| false, |_| None),
                 (&HashMap::new(), HashSet::new()),
                 |_, kind, _| Err(kind),
             )?;
@@ -1067,15 +1112,15 @@ impl Model {
         Ok(())
     }
 
-    fn parent_shape(
+    fn parent_shape<'m>(
         &self,
         id: &str,
         local: &ResolvedShape,
-        parent: &str,
+        (parent, base): (&str, Option<&'m ResolvedShape>),
         exclusions: &Exclusions,
         inheritance: &mut Inheritance<'_>,
-    ) -> Result<Option<&ResolvedShape>, Kind> {
-        let Some(base) = self.shapes.get(parent) else {
+    ) -> Result<Option<&'m ResolvedShape>, Kind> {
+        let Some(base) = base else {
             if !crate::is_prelude_id(parent) {
                 inheritance.last_missing_parent = Some(inheritance.parents.len());
             }
@@ -1105,12 +1150,15 @@ impl Model {
         Ok(Some(base))
     }
 
-    fn inherit<'a, E>(
+    fn inherit<'a, 'm, E>(
         &mut self,
         id: &str,
         parents: &[Parent<'a>],
         exclusions: &Exclusions,
-        is_directly_private: impl Fn(&str, &str) -> bool,
+        (is_directly_private, local_parent): (
+            impl Fn(&str, &str) -> bool,
+            impl Fn(&str) -> Option<&'m ResolvedShape>,
+        ),
         (elisions, ambiguous): (&HashMap<&str, &Range<usize>>, HashSet<String>),
         mut report: impl FnMut(usize, Kind, Option<&str>) -> Result<(), E>,
     ) -> Result<Inheritance<'a>, E> {
@@ -1134,14 +1182,16 @@ impl Model {
         let mut private_elisions = HashSet::new();
         for (position, edge) in parents.iter().enumerate().filter(|(_, edge)| !edge.cyclic) {
             let parent = edge.id;
-            let base = match self.parent_shape(id, local, parent, exclusions, &mut inheritance) {
-                Ok(Some(base)) => base,
-                Ok(None) => continue,
-                Err(kind) => {
-                    report(position, kind, None)?;
-                    continue;
-                }
-            };
+            let base = local_parent(parent).or_else(|| self.shapes.get(parent));
+            let base =
+                match self.parent_shape(id, local, (parent, base), exclusions, &mut inheritance) {
+                    Ok(Some(base)) => base,
+                    Ok(None) => continue,
+                    Err(kind) => {
+                        report(position, kind, None)?;
+                        continue;
+                    }
+                };
             inheritance.parents.push(parent);
             if let ResolvedShape::Operation(operation) = base {
                 Self::inherit_operation_errors(
@@ -1375,9 +1425,11 @@ impl<'a> Inheritance<'a> {
     fn supplied_targets<'m>(
         &self,
         model: &'m Model,
+        local_parent: impl Fn(&str) -> Option<&'m ResolvedShape>,
     ) -> impl Iterator<Item = (&'a str, &'m ResolvedMember)> {
         self.parents.iter().flat_map(move |&parent| {
-            model.shapes[parent]
+            local_parent(parent)
+                .unwrap_or_else(|| &model.shapes[parent])
                 .members()
                 .iter()
                 .filter_map(move |field| {

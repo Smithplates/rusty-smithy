@@ -950,6 +950,7 @@ fn assemble_pass<'d, E>(
     ));
     let selected = graph.as_ref().and_then(|checks| checks.selected);
     let private_bindings = std::mem::take(&mut expansion.private_bindings);
+    let local_mixins = std::mem::take(&mut expansion.local_mixins);
     let comparisons = reconcile::compare(
         candidates,
         &mut model,
@@ -961,6 +962,7 @@ fn assemble_pass<'d, E>(
             exclusions: &exclusions,
             rejections: &rejections,
             private_bindings: &private_bindings,
+            local_mixins: &local_mixins,
         },
         &rejected,
         (&sources.defaults, selected),
@@ -985,10 +987,7 @@ fn assemble_pass<'d, E>(
         (&expansion, &rejected),
         &mut record,
     )?;
-    // Replacing a mixin binding would also change its expanded consumers.
-    let repair = service.as_deref().filter(|&owner| {
-        !blocked && errors == 1 && !parents.values().flatten().any(|parent| parent.id == owner)
-    });
+    let repair = service.as_deref().filter(|_| !blocked && errors == 1);
     check_selectors_and_metadata(
         &mut model,
         files,
@@ -1145,15 +1144,23 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
             roots.sources.member_target_failures =
                 std::mem::take(&mut resolver.member_target_failures);
-            let participating = std::mem::take(&mut resolver.candidates);
+            let contributions = std::mem::take(&mut resolver.contributions);
             let mut resolution = resolver.finish();
             let (model, _, _, candidates, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
+            let local_mixins = mixins::LocalMixins::build(
+                model,
+                parents,
+                if self.use_local { candidates } else { &[] },
+                declarations,
+                (&roots.exclusions, self.relationships),
+                rejections,
+            );
             let mut expansion = mixins::expand(
                 model,
                 self.order,
                 parents,
-                (&roots.exclusions, &roots.syntax),
+                (&roots.exclusions, &roots.syntax, local_mixins),
                 declarations,
                 self.relationships,
                 (&mut rejected, rejections, !candidates.is_empty()),
@@ -1166,7 +1173,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                     &expansion,
                     model,
                     declarations,
-                    participating,
+                    contributions,
                     marker_edges,
                 )
             {
@@ -1271,7 +1278,11 @@ fn validate_relationships<'a, E>(
         &mut |d| collect(d, emit),
     )?;
     model.check_conflicts(location, sources, emit)?;
-    Ok(service.filter(|_| findings.is_none_or(|events| events.is_empty())))
+    Ok(service.filter(|owner| {
+        findings.is_none_or(|events| events.is_empty())
+            // Replacing a mixin binding would also change its expanded consumers.
+            && !parents.values().flatten().any(|parent| parent.id == owner.as_str())
+    }))
 }
 
 fn validate_expansion<'a, E>(

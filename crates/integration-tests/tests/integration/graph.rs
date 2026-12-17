@@ -939,6 +939,12 @@ resource R {{ {role}: Read }}
 #[test_case("@mixin ", "collectionOperations: [Read]", "-[collectionOperation]-> operation", true; "mixin collection operation")]
 #[test_case("@mixin ", "read: Read", "-[read]-> operation", true; "mixin lifecycle operation")]
 #[test_case("", "operations: [Read]", "-[operation]-> operation", false; "ordinary resource operation")]
+#[test_case("", "operations: [Read]", ":topdown(*) operation", false; "topdown reaches an eligible operation")]
+#[test_case(
+    "@mixin ", "operations: [Read]",
+    ":is(:topdown(*) operation, :not(:topdown(*) operation) :root(operation[id|name=Read]))",
+    true; "topdown excludes a rejected operation but sees it under negation"
+)]
 #[test_case(
     "@mixin ", "operations: [Read]",
     ":is(-[operation]-> operation, :not(-[operation]-> operation) :root(operation[id|name=Read]))",
