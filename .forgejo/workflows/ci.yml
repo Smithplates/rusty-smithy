@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    if: >-
+      forgejo.event_name == 'pull_request' ||
+      (!forgejo.event.deleted && (forgejo.ref == 'refs/heads/main' || startsWith(forgejo.ref, 'refs/tags/')))
+    runs-on: docker
+    container: rust:1-bookworm
+    steps:
+      - name: Check out event commit with full history
+        env:
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+        run: |
+          git init
+          git remote add origin "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git"
+          git -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$FORGEJO_TOKEN"; }; f' \
+            fetch --tags origin '+refs/heads/*:refs/remotes/origin/*' "$FORGEJO_REF"
+          git checkout --detach "$FORGEJO_SHA"
+      - name: Install formatting and lint tools
+        run: |
+          timeout 300 rustup component add --toolchain "$RUST_VERSION" rustfmt clippy
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$FORGEJO_ENV"
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Reject new exact structural duplicates
+        env:
+          BASE: ${{ forgejo.event.pull_request.base.sha || forgejo.event.before }}
+        run: |
+          if [[ "$FORGEJO_REF" == refs/tags/* || "$BASE" =~ ^0+$ ]]; then
+            BASE=HEAD^
+          fi
+          cargo xtask code-search duplicates --delta "$BASE..HEAD" \
+            --threshold 1 --ignore-matches ignore-matches.txt --fail-on-match
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked --workspace --all-features --all-targets
+      - name: Run doc tests
+        run: cargo test --locked --workspace --all-features --doc
+      - name: Validate tag and publish Forgejo release
+        if: forgejo.event_name == 'push' && startsWith(forgejo.ref, 'refs/tags/')
+        env:
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+        run: |
+          if ! command -v python3 >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
+          tag=$(python3 scripts/release-tag.py "$FORGEJO_REF_NAME")
+          python3 scripts/forgejo-release.py "$tag"
