@@ -43,6 +43,7 @@ fn model(source: &str) -> Model {
 #[test_case("@length(max: 1) @default(\"AAA\") blob B"; "unpadded blob exceeds decoded length")]
 #[test_case("@pattern(\"^B\") string T\nstructure S { @length(min: 1) v: T = \"A\"\n}"; "unrelated constraint retains target pattern")]
 #[test_case("@enum([{value: \"ok\"}]) string T\nstructure S { v: T = \"bad\"\n}"; "deprecated enum on member target")]
+#[test_case(r#"@idRef(failWhenMissing: true) @default("a#Missing") string T"#; "idRef missing shape")]
 fn rejects_constrained_default(body: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
@@ -143,6 +144,56 @@ fn mixed_bounds_report_only_the_malformed_trait(
     }
 }
 
+#[test_case("selector"; "numeric selector")]
+#[test_case("errorMessage"; "numeric error message")]
+fn malformed_id_ref_defaults_report_the_trait(field: &str) {
+    let header = "$version: \"2.0\"\nnamespace a\n";
+    let shape = r#"@default("a#Missing") string T"#;
+    let annotation = format!("@idRef(failWhenMissing: true, {field}: 1)");
+    let source = format!("{header}{annotation} {shape}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("constraints", &doc)];
+    let reason = format!("$.{field}: expected string");
+    let error = assemble(&files).unwrap_err();
+    assert!(error.message.contains(&reason), "{error:?}");
+    assert_eq!(&source[error.span], annotation);
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d]
+            if matches!(&d.kind, Kind::InvalidTraitValue { trait_id, .. }
+                if trait_id == "smithy.api#idRef")),
+        "{report:?}"
+    );
+
+    let mut assembled = model(&format!("{header}{shape}"));
+    let json = to_json_ast(&assembled).unwrap().replace(
+        r#""smithy.api#default":"a#Missing""#,
+        &format!(
+            r#""smithy.api#default":"a#Missing","smithy.api#idRef":{{"failWhenMissing":true,"{field}":1}}"#
+        ),
+    );
+    drop(
+        assembled.traits.get_mut("a#T").unwrap().insert(
+            "smithy.api#idRef".into(),
+            MetadataValue::Object(
+                [
+                    ("failWhenMissing".into(), MetadataValue::Boolean(true)),
+                    (field.into(), MetadataValue::Number("1".into())),
+                ]
+                .into(),
+            ),
+        ),
+    );
+    for error in [
+        from_json_ast(&json).unwrap_err(),
+        to_json_ast(&assembled).unwrap_err(),
+        to_idl(&assembled).unwrap_err(),
+    ] {
+        assert!(error.contains(&reason), "{error}");
+    }
+}
+
 #[test]
 fn repeated_deprecated_enum_misses_use_each_effective_definition() {
     let doc = parse_document(concat!(
@@ -175,9 +226,31 @@ fn repeated_deprecated_enum_misses_use_each_effective_definition() {
     );
 }
 
+#[test_case(0; "first wire value")]
+#[test_case(255; "last wire value")]
+fn repeated_deprecated_enum_hits_round_trip(wire: usize) {
+    use std::fmt::Write;
+
+    let mut source = String::from("$version: \"2.0\"\nnamespace a\n@enum([\n");
+    for i in 0..256 {
+        writeln!(source, "{{value: \"v{i}\", name: \"V{i}\"}},").unwrap();
+    }
+    source.push_str("]) string T\nstructure S {\n");
+    for i in 0..256 {
+        writeln!(source, "m{i}: T = \"v{wire}\"").unwrap();
+    }
+    source.push('}');
+    let assembled = model(&source);
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+}
+
 #[test_case("@length(max: 1) @default(\"AA==\") blob B"; "decoded bytes")]
 #[test_case("@length(max: 1) @default(\"🌷\") string S"; "unicode scalar")]
 #[test_case("@range(min: 2) integer N\nstructure S { @range(min: 1) n: N = 1\n}"; "member supersedes target range")]
+#[test_case("@idRef(failWhenMissing: true) string T\nstructure S { @idRef v: T = \"a#Missing\"\n}"; "member supersedes target idRef")]
 fn applies_effective_constraints(body: &str) {
     let assembled = model(&format!("$version: \"2.0\"\nnamespace a\n{body}"));
     assert_eq!(

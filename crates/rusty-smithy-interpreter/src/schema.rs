@@ -1,7 +1,7 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use rusty_smithy_parser::is_valid_number;
@@ -23,8 +23,9 @@ const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 #[derive(Default)]
 pub(super) struct ValidationCache<'a> {
     patterns: HashMap<&'a str, Result<regress::Regex, regress::Error>>,
-    // Key by the borrowed trait node's identity; the model is immutable during a pass.
-    enum_definitions: HashMap<*const Value, bool>,
+    // Key by trait node identity; the model is immutable during a pass.
+    enum_values: HashMap<*const Value, HashSet<&'a str>>,
+    prelude_definitions: HashMap<(&'static str, *const Value), bool>,
 }
 
 struct Catalog {
@@ -424,12 +425,17 @@ pub(super) fn constraint_error<'a>(
         ("string" | "enum", Value::String(text)) => {
             if kind == "string"
                 && let Some(definitions) = effective(ENUM)
-                && let Some(error) = deprecated_enum_error(definitions, value, cache)
+                && let Some(values) = cache.enum_wire_values(definitions)
+                && !values.contains(text.as_str())
+                && cache.is_valid_prelude_trait(ENUM, definitions)
             {
-                return Some(error);
+                return Some(ConstraintError::Violation(format!(
+                    "expected a wire value from {ENUM}"
+                )));
             }
             if kind == "string"
-                && let Some(Value::Object(config)) = effective(ID_REF)
+                && let Some(definition @ Value::Object(config)) = effective(ID_REF)
+                && cache.is_valid_prelude_trait(ID_REF, definition)
                 && let Some(reason) = id_ref_error(model, text, config)
             {
                 return Some(ConstraintError::Violation(reason));
@@ -472,41 +478,6 @@ pub(super) fn constraint_error<'a>(
     bound_error(RANGE, bounds, node_text(value)?)
 }
 
-fn deprecated_enum_error<'a>(
-    definitions: &'a Value,
-    value: &Value,
-    cache: &mut ValidationCache<'a>,
-) -> Option<ConstraintError> {
-    // The enum schema is entirely in the prelude.
-    static PRELUDE: Model = Model {
-        shapes: BTreeMap::new(),
-        metadata: BTreeMap::new(),
-        traits: BTreeMap::new(),
-    };
-    let Value::Array(items) = definitions else {
-        return None;
-    };
-    if items
-        .iter()
-        .any(|item| matches!(item, Value::Object(fields) if fields.get("value") == Some(value)))
-    {
-        return None;
-    }
-
-    // Leave malformed enum definitions to trait validation.
-    let key = std::ptr::from_ref(definitions);
-    let valid = if let Some(&valid) = cache.enum_definitions.get(&key) {
-        valid
-    } else {
-        let valid = PRELUDE
-            .visit_trait_value(ENUM, ENUM, definitions, cache, reject_invalid_trait)
-            .is_ok();
-        let _ = cache.enum_definitions.insert(key, valid);
-        valid
-    };
-    valid.then(|| ConstraintError::Violation(format!("expected a wire value from {ENUM}")))
-}
-
 // The Java decoder allows omitted padding but rejects partial or extra padding.
 fn base64_len(text: &str) -> Option<usize> {
     let data = text.trim_end_matches('=');
@@ -523,6 +494,48 @@ impl<'a> ValidationCache<'a> {
         self.patterns.entry(pattern).or_insert_with(|| {
             regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), "")
         })
+    }
+
+    fn enum_wire_values(&mut self, definitions: &'a Value) -> Option<&HashSet<&'a str>> {
+        let Value::Array(items) = definitions else {
+            return None;
+        };
+        Some(
+            self.enum_values
+                .entry(std::ptr::from_ref(definitions))
+                .or_insert_with(|| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let Value::Object(fields) = item else {
+                                return None;
+                            };
+                            let Value::String(value) = fields.get("value")? else {
+                                return None;
+                            };
+                            Some(value.as_str())
+                        })
+                        .collect()
+                }),
+        )
+    }
+
+    fn is_valid_prelude_trait(&mut self, id: &'static str, value: &'a Value) -> bool {
+        // Leave malformed definitions and unknown field warnings to trait validation.
+        static PRELUDE: Model = Model {
+            shapes: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            traits: BTreeMap::new(),
+        };
+        let key = (id, std::ptr::from_ref(value));
+        if let Some(&valid) = self.prelude_definitions.get(&key) {
+            return valid;
+        }
+        let valid = PRELUDE
+            .visit_trait_value(id, id, value, self, reject_invalid_trait)
+            .is_ok();
+        let _ = self.prelude_definitions.insert(key, valid);
+        valid
     }
 }
 
