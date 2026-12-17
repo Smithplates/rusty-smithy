@@ -1870,6 +1870,41 @@ fn disputed_mixin_default_skips_dependent_checks(body: &str, target: &str) {
     assert_only_conflict(body, target, "smithy.api#default");
 }
 
+const LOCAL_DEFAULT: &str = "(localTraits: [default])";
+
+#[test_case("", LOCAL_DEFAULT, "M"; "export first")]
+#[test_case(LOCAL_DEFAULT, "", "M"; "exclusion first")]
+#[test_case("", LOCAL_DEFAULT, "Base, M"; "uncertain export after known default")]
+#[test_case(LOCAL_DEFAULT, "", "Base, M"; "uncertain exclusion after known default")]
+#[test_case("", LOCAL_DEFAULT, "Mid"; "transitive export")]
+#[test_case(LOCAL_DEFAULT, "", "Mid"; "transitive exclusion")]
+fn disputed_default_export_skips_dependent_checks(first: &str, second: &str, parents: &str) {
+    let body = format!(
+        "@mixin{first} @default(0) integer M\napply M @mixin{second}\n\
+         @mixin @default(1) integer Base\n@mixin integer Mid with [M]\n\
+         @range(min: 2) integer N with [{parents}]\nstructure S {{ n: N }}"
+    );
+    assert_only_conflict(&body, "a#M", "smithy.api#mixin");
+}
+
+#[test_case("", "M, Base"; "later parent")]
+#[test_case("@default(2)", "M"; "local override")]
+fn settled_default_after_disputed_export(local: &str, parents: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@mixin @default(0) integer M\n\
+         apply M @mixin{LOCAL_DEFAULT}\n@mixin @default(2) integer Base\n\
+         {local} integer N with [{parents}]\nstructure S {{ n: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("conflict", &doc)]);
+    assert!(
+        matches!(report.diagnostics.as_slice(), [conflict, mismatch]
+            if matches!(conflict.kind, Kind::TraitConflict { .. })
+                && mismatch.kind == Kind::DefaultMismatch("a#S$n".into())),
+        "{report:?}"
+    );
+}
+
 fn assert_only_conflict(body: &str, expected_target: &str, expected_trait: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();

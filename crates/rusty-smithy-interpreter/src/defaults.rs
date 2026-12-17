@@ -27,7 +27,7 @@ pub(super) struct Sources {
 impl Sources {
     fn is_default_known(&self, root: &str, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
         // A local application settles provisional inheritance, but not a conflict.
-        !cache.constraint_status(id).has_failed(ID)
+        !cache.constraint_status(id).is_unavailable(ID)
             && (self.locations.contains_key(id)
                 || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id)))
     }
