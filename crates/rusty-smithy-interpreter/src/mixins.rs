@@ -790,7 +790,9 @@ impl Model {
         for (position, edge) in parents.iter().enumerate().filter(|(_, edge)| !edge.cyclic) {
             let parent = edge.id;
             let Some(base) = self.shapes.get(parent) else {
-                inheritance.last_missing_parent = Some(inheritance.parents.len());
+                if !crate::is_prelude_id(parent) {
+                    inheritance.last_missing_parent = Some(inheritance.parents.len());
+                }
                 report(position, Kind::UnknownTarget(parent.into()))?;
                 continue;
             };
