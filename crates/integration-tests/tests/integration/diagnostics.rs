@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::fs;
 
-use rusty_smithy_ast::{ShapeKind, StatementKind, Target};
+use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, SourceRange, assemble, assemble_with_diagnostics,
 };
@@ -253,6 +253,36 @@ fn rejected_prelude_shape_cannot_define_a_metadata_target() {
     assert_eq!(strict.source, duplicate.primary.source);
     assert_eq!(strict.span, duplicate.primary.span);
     assert_eq!(strict.message, "duplicate shape ID smithy.api#String");
+}
+
+#[test]
+fn preserves_malformed_metadata_target_spelling_in_public_ast() {
+    let prefix = "$version: \"2.0\"\n// café\nmetadata ref = ";
+    let mut document = parse_document(&format!("{prefix}String")).unwrap();
+    let StatementKind::Metadata { value, .. } = &mut document.statements.last_mut().unwrap().kind
+    else {
+        panic!("expected metadata");
+    };
+    let NodeKind::ShapeId(id) = &mut value.kind else {
+        panic!("expected shape ID");
+    };
+    id.push_str("$bad#member");
+
+    let report = assemble_with_diagnostics(&[("test.smithy", &document)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownMetadataTarget("String$bad#member".into())
+    );
+    assert_eq!(error.primary.source, "test.smithy");
+    assert_eq!(
+        error.primary.span,
+        prefix.len()..prefix.len() + "String".len()
+    );
+    assert!(error.related.is_none());
 }
 
 #[test]
