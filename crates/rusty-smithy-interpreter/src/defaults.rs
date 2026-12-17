@@ -227,12 +227,8 @@ impl Model {
                 id.to_owned(),
             )));
         }
-        let member =
-            (id != target).then(|| (self.schema_traits(id), cache.has_incomplete_enum(id)));
-        let target = (
-            self.schema_traits(target),
-            cache.has_incomplete_enum(target),
-        );
+        let member = (id != target).then(|| (self.schema_traits(id), cache.constraint_status(id)));
+        let target = (self.schema_traits(target), cache.constraint_status(target));
         let error = schema::constraint_error(self, cache, keyword, value, |key| {
             schema::effective_constraint(key, member, target)
         })?;
