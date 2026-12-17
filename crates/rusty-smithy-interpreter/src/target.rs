@@ -33,6 +33,7 @@ pub(super) struct Resolver<'a, 'd> {
     unknown_ancestors: HashSet<String>,
     cyclic_parents: HashSet<&'d str>,
     repeats: Vec<Candidate<'a>>,
+    has_repeats: bool,
     rejections: HashMap<String, Rejections>,
 }
 
@@ -83,6 +84,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             unknown_ancestors,
             cyclic_parents: mixins::cyclic_parent_ids(parents),
             repeats: Vec::new(),
+            has_repeats: declarations.values().any(|d| !d.repeats.is_empty()),
             rejections: HashMap::new(),
         }
     }
@@ -177,9 +179,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 locations,
             });
         } else if first && let Entry::Vacant(entry) = self.model.shapes.entry(id) {
-            if rejections != Rejections::default()
-                && !self.declarations[entry.key()].repeats.is_empty()
-            {
+            if self.has_repeats && rejections != Rejections::default() {
                 drop(self.rejections.insert(entry.key().clone(), rejections));
             }
             aggregate.definition =
@@ -278,12 +278,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     continue;
                 }
             }
-            if rejected
-                && self
-                    .declarations
-                    .get(id)
-                    .is_some_and(|d| !d.repeats.is_empty())
-            {
+            if rejected && self.has_repeats {
                 rejections.record_member(name, &member.target, file, rejected_fields);
             }
             if rejected && inherited && parents.is_none() {

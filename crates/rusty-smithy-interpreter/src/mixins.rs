@@ -402,7 +402,11 @@ pub(super) fn expand<'a>(
     exclusions: &Exclusions,
     declarations: &Declarations<'a>,
     relationships: &Relationships<'_>,
-    (rejected, rejections): (&mut HashSet<String>, &mut HashMap<String, Rejections>),
+    (rejected, rejections, comparing): (
+        &mut HashSet<String>,
+        &mut HashMap<String, Rejections>,
+        bool,
+    ),
 ) -> Expansion<'a> {
     // Cyclic and failed parents leave consumers incomplete.
     let mut incomplete: HashSet<_> = parents.keys().copied().collect();
@@ -411,26 +415,31 @@ pub(super) fn expand<'a>(
     let mut origins = MemberOrigins::new();
     let mut conflicts = HashSet::new();
     let mut failures = Failures::default();
-    let composition = Composition {
-        declarations,
-        relationships,
-        exclusions,
-    };
     for &id in ordered {
         let edges = &parents[id];
         let declaration = &declarations[id];
         let start = diagnostics.len();
+        // Unique intermediate mixins can supply identities to repeated shapes.
+        let mut local = comparing.then(|| rejections.remove(id).unwrap_or_default());
+        let composition = Composition {
+            declarations,
+            relationships,
+            exclusions,
+            rejections,
+        };
         let (inheritance, failed) = composition.compose(
             model,
             id,
             edges,
             (declaration.source, declaration.shape),
-            (
-                rejected,
-                (!declaration.repeats.is_empty()).then(|| rejections.entry(id.into()).or_default()),
-            ),
+            (rejected, local.as_mut()),
             (&mut diagnostics, &mut failures),
         );
+        if let Some(local) = local
+            && local != Rejections::default()
+        {
+            drop(rejections.insert(id.into(), local));
+        }
         conflicts.extend(failed);
         if diagnostics.len() == start
             && inheritance.parents.len() == edges.len()
@@ -459,6 +468,7 @@ pub(super) struct Composition<'a, 'd> {
     pub declarations: &'a Declarations<'d>,
     pub relationships: &'a Relationships<'a>,
     pub exclusions: &'a Exclusions,
+    pub rejections: &'a HashMap<String, Rejections>,
 }
 impl Composition<'_, '_> {
     pub(super) fn compose<'a>(
@@ -474,6 +484,7 @@ impl Composition<'_, '_> {
             declarations,
             relationships,
             exclusions,
+            rejections: identities,
         } = *self;
         let mut conflicts = HashSet::new();
         // Unmixed targets may still have unlowered annotations in later files.
@@ -501,10 +512,10 @@ impl Composition<'_, '_> {
                 let mut span = &shape.mixins[parent.position].span;
                 // Recovery can leave the same effective slot after different
                 // failed overrides. Compare the original resolved targets.
+                if let Some(original) = &mut original {
+                    original.capture(&kind);
+                }
                 if !declarations[id].repeats.is_empty() {
-                    if let Some(original) = &mut original {
-                        original.capture(&kind);
-                    }
                     let key = (
                         id.to_owned(),
                         edges.iter().map(|p| p.id.to_owned()).collect(),
@@ -547,7 +558,11 @@ impl Composition<'_, '_> {
             },
         );
         if let Some((original, rejections)) = original.zip(rejections) {
-            original.merge(model.shapes[id].members(), rejections);
+            let accepted = inheritance
+                .parents
+                .iter()
+                .filter_map(|p| identities.get(*p));
+            original.merge(model.shapes[id].members(), rejections, accepted);
         }
         // Block every supplier, including parents that agreed before the conflict.
         if !inheritance.ambiguous.is_empty() && !elisions.is_empty() {
