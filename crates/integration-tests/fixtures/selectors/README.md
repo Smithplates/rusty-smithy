@@ -261,8 +261,11 @@ length can contain or end in `01`, but cannot start with `0`.
 
 Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
 its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
-Rust retains these facts and the positive length bound for unresolved errors
-because `@error` guarantees a key. An unresolved input may have no keys:
+Java accepts `>= 3` and `!= 2` on the first key length of a client error.
+With `@B` as the only trait in namespace `a`, `a#B` has length three;
+its namespace and name each have length one. Rust retains these lower bounds
+for unresolved errors because `@error` guarantees a key. A length of two is
+impossible, but `2` can start a longer length. An unresolved input may have no keys:
 absence matches neither `= ''` nor `!= ''`.
 
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
@@ -363,6 +366,15 @@ Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals
 itself as a set. This does not make projections containing null reflexive.
 Java `4a9450b` confirms these cases in resolved models.
+
+An identical required numeric scalar matches `<=` and `>=` but cannot
+match `<` or `>`. A required scalar also matches its own prefix, suffix,
+and substring. These shortcuts do not replace pairwise projection
+comparisons: distinct projected lengths can still satisfy `<`.
+
+An inherited member cannot match an incompatible owner prefix or an
+invalid member name continuation. An absolute root ID needs at least
+three characters; Java `4a9450b` confirms the bound on `a#b`.
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}

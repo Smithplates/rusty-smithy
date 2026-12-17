@@ -254,10 +254,10 @@ impl<'a> Part<'a> {
             (Self::PartialId(Some(owner)), Segment::Length) => {
                 out.push(Self::UnknownLength(owner.encode_utf16().count() + 2));
             }
+            (Self::PartialId(None), Segment::Length) => out.push(Self::UnknownLength(3)),
             (
                 Self::RequiredTrait(..)
                 | Self::NonemptyText
-                | Self::PartialId(None)
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
                 | Self::UnknownLength(_),
@@ -817,37 +817,53 @@ impl Comparison<'_> {
         if lhs.has_parts() == Some(false) {
             return Some(false);
         }
-        if self.operator == "="
-            && source.is_some_and(|source| self.values.contains(source))
-            && lhs.parts.iter().any(|part| !part.is_nullable())
-        {
+        if source.is_some_and(|source| self.values.contains(source)) && self.matches_self(lhs) {
             return Some(true);
         }
-        let mut values = self.values.iter().map(|value| value.resolve(scope));
+        let values = self.values.iter().map(|value| value.resolve(scope));
         if self.matches(lhs, values.clone()) {
             return Some(true);
         }
         let lhs_uncertain = lhs.is_uncertain();
+        let is_same_scalar =
+            |value: &Operand<'_>| lhs.projection == Projection::Absent && source == Some(value);
         if matches!(
             self.operator,
             "=" | "<" | "<=" | ">" | ">=" | "^=" | "$=" | "*="
         ) {
-            let possible = values.any(|rhs| {
+            let possible = self.values.iter().zip(values).any(|(value, rhs)| {
+                if matches!(self.operator, "<" | ">") && is_same_scalar(value) {
+                    return false;
+                }
                 lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false, self.insensitive)
                     || rhs.may_match_unknown(lhs, self.operator, true, self.insensitive)
             });
             return (!possible).then_some(false);
         }
         let uncertain = self.values.iter().zip(values).any(|(value, rhs)| {
-            if self.operator == "!="
-                && lhs.projection == Projection::Absent
-                && source == Some(value)
-            {
+            if self.operator == "!=" && is_same_scalar(value) {
                 return false;
             }
             rhs.has_parts() != Some(false) && (lhs_uncertain || rhs.is_uncertain())
         });
         (!uncertain).then_some(false)
+    }
+
+    fn matches_self(&self, lhs: &Resolved<'_>) -> bool {
+        if self.operator == "=" {
+            return lhs.parts.iter().any(|part| !part.is_nullable());
+        }
+        let [part] = lhs.parts.as_slice() else {
+            return false;
+        };
+        if lhs.projection != Projection::Absent || part.is_nullable() {
+            return false;
+        }
+        match self.operator {
+            "<=" | ">=" => part.minimum_length().is_some() || part.number().is_some(),
+            "^=" | "$=" | "*=" => true,
+            _ => false,
+        }
     }
 
     fn matches<'a>(
@@ -964,6 +980,15 @@ fn is_possible_id_fragment(text: &str, operator: &str, namespace: bool) -> bool 
     first_possible && last_possible && components.all(is_valid_identifier)
 }
 
+fn inherited_id_prefix(owner: &str, insensitive: bool) -> String {
+    let mut prefix = owner.to_owned();
+    if insensitive {
+        prefix.make_ascii_lowercase();
+    }
+    prefix.push('$');
+    prefix
+}
+
 fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     if operator == "=" {
         return a.text_equality(*b, insensitive) != Some(false);
@@ -980,6 +1005,13 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
             Part::UnknownLength(_) => expected.as_bytes().iter().all(u8::is_ascii_digit),
             Part::UnknownIdentifier | Part::UnknownNamespace => {
                 is_possible_id_fragment(&expected, operator, matches!(a, Part::UnknownNamespace))
+            }
+            Part::PartialId(Some(owner)) if operator == "^=" => {
+                let prefix = inherited_id_prefix(owner, insensitive);
+                prefix.starts_with(expected.as_ref())
+                    || expected
+                        .strip_prefix(&prefix)
+                        .is_some_and(|member| is_possible_id_fragment(member, operator, false))
             }
             _ => a.has_unknown_text() || compare(a, b, operator, insensitive),
         };
@@ -1032,13 +1064,7 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
         if let Part::PartialId(Some(owner)) = a
             && operator == "^="
         {
-            let mut prefix = if insensitive {
-                owner.to_ascii_lowercase()
-            } else {
-                (*owner).to_owned()
-            };
-            prefix.push('$');
-            return prefix.starts_with(expected.as_ref());
+            return inherited_id_prefix(owner, insensitive).starts_with(expected.as_ref());
         }
     }
     // Only the lower bound is known. Never substitute it for an exact count.
@@ -1077,7 +1103,36 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::{Part, Resolved, Segment};
+    use super::{Part, Resolved, Segment, may_compare};
+
+    fn inherited_prefix_is_possible(prefix: &str, insensitive: bool) -> bool {
+        may_compare(
+            &Part::PartialId(Some("example#S")),
+            &Part::Text(prefix),
+            "^=",
+            insensitive,
+        )
+    }
+
+    #[test]
+    fn inherited_prefix_excludes_a_different_owner() {
+        assert!(!inherited_prefix_is_possible("other#", false));
+    }
+
+    #[test]
+    fn inherited_prefix_excludes_an_invalid_folded_member_start() {
+        assert!(!inherited_prefix_is_possible("EXAMPLE#s$6", true));
+    }
+
+    #[test]
+    fn inherited_prefix_excludes_an_invalid_member_continuation() {
+        assert!(!inherited_prefix_is_possible("example#S$x.", false));
+    }
+
+    #[test]
+    fn inherited_prefix_allows_a_compatible_underscored_member_start() {
+        assert!(inherited_prefix_is_possible("example#S$_", false));
+    }
 
     fn subset_of_unknown_trait_keys(text: &str, insensitive: bool) -> Option<bool> {
         let lhs = Resolved::resolve(Part::Text(text), &[]);
