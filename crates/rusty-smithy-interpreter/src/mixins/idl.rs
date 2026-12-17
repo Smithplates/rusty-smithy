@@ -133,20 +133,13 @@ impl IdlSelection<'_> {
         model: &mut Model,
         declarations: &mut Declarations<'_>,
         origins: &mut TraitOrigins<'_>,
-        private_resource_elisions: &HashMap<String, HashMap<String, String>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         for diagnostic in self.diagnostics {
             emit(diagnostic)?;
         }
         model.inherit_members(&self.selected, origins, Some(declarations));
-        check_effective_target_visibility(
-            model,
-            declarations,
-            &self.selected,
-            private_resource_elisions,
-            emit,
-        )
+        check_effective_target_visibility(model, declarations, &self.selected, emit)
     }
 }
 
@@ -154,16 +147,18 @@ fn check_effective_target_visibility<E>(
     model: &Model,
     declarations: &Declarations<'_>,
     selected: &[SelectedParents<'_>],
-    private_resource_elisions: &HashMap<String, HashMap<String, String>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for selection in selected {
         let id = selection.id;
         let declaration = &declarations[id];
         let local = declaration.shape.kind.members();
-        let rejected = private_resource_elisions.get(id);
         for field in model.shapes[id].members() {
-            if rejected.and_then(|fields| fields.get(&field.name)) == Some(&field.target)
+            if declaration
+                .failed_elisions
+                .get(field.name.as_str())
+                .and_then(Option::as_ref)
+                == Some(&field.target)
                 || !model.is_private_target(&field.target, id)
             {
                 continue;

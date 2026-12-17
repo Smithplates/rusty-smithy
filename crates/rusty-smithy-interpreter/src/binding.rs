@@ -13,6 +13,12 @@ pub(super) enum Binding<'a> {
     Resource(String, &'a Range<usize>),
 }
 
+pub(super) enum Elision {
+    Resolved(String),
+    Inherited,
+    Failed(Option<String>),
+}
+
 impl<'a> Binding<'a> {
     pub(super) fn resolve<E>(
         shape: &'a Shape,
@@ -56,19 +62,19 @@ impl<'a> Binding<'a> {
 
     pub(super) fn target<E>(
         &self,
-        resolver: &mut Resolver<'_, '_>,
+        resolver: &Resolver<'_, '_>,
         owner: &str,
         name: &str,
         skip_missing: bool,
         location: (&str, &Range<usize>),
         emit: &mut Emit<'_, E>,
-    ) -> Result<Option<String>, E> {
+    ) -> Result<Elision, E> {
         let (resource, related) = match self {
-            Self::Invalid => return Ok(None),
+            Self::Invalid => return Ok(Elision::Failed(None)),
             Self::Unbound => (None, None),
             Self::Resource(id, binding) => {
                 let Some(ResolvedShape::Resource(resource)) = resolver.model.shapes.get(id) else {
-                    return Ok(None);
+                    return Ok(Elision::Failed(None));
                 };
                 (Some(resource), Some((id, binding)))
             }
@@ -98,26 +104,20 @@ impl<'a> Binding<'a> {
             },
             (Some(target), _) | (_, Some(target)) => {
                 if !resolver.model.is_private_target(target, owner) {
-                    return Ok(Some(target.clone()));
-                }
-                // Keep inaccessible resource candidates out of mixin selection.
-                if resolver.unknown_mixin_ancestors.is_some() {
-                    drop(
-                        resolver
-                            .private_resource_elisions
-                            .entry(owner.into())
-                            .or_default()
-                            .insert(name.into(), target.clone()),
-                    );
+                    return Ok(Elision::Resolved(target.clone()));
                 }
                 Kind::PrivateTarget(target.clone())
             }
             // Entity validation reports invalid fields at the resource declaration.
             (None, None) if identifier.is_some() || property.is_some() => {
-                return Ok(None);
+                return Ok(Elision::Failed(None));
             }
-            (None, None) if skip_missing => return Ok(None),
+            (None, None) if skip_missing => return Ok(Elision::Inherited),
             (None, None) => Kind::MissingElision(name.into()),
+        };
+        let private_target = match &kind {
+            Kind::PrivateTarget(target) => Some(target.clone()),
+            _ => None,
         };
         let (source, span) = location;
         emit(Diagnostic {
@@ -125,6 +125,6 @@ impl<'a> Binding<'a> {
             primary: SourceRange::new(source, span),
             related: related.map(|(_, binding)| SourceRange::new(source, binding)),
         })?;
-        Ok(None)
+        Ok(Elision::Failed(private_target))
     }
 }

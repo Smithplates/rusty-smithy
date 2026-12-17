@@ -4,13 +4,14 @@ use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember,
-    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, operation, prelude,
+    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, binding::Elision,
+    operation, prelude,
 };
 
 pub(super) struct Resolver<'a, 'd> {
     pub declarations: &'d Declarations<'a>,
     pub unknown_mixin_ancestors: Option<&'d HashSet<&'d str>>,
-    pub private_resource_elisions: HashMap<String, HashMap<String, String>>,
+    pub failed_elisions: HashMap<String, HashMap<&'a str, Option<String>>>,
     pub model: Model,
     pub ordered: Vec<(String, &'a str, Origin<'a>)>,
 }
@@ -21,7 +22,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             declarations,
             model,
             unknown_mixin_ancestors: None,
-            private_resource_elisions: HashMap::new(),
+            failed_elisions: HashMap::new(),
             ordered: Vec::new(),
         }
     }
@@ -92,23 +93,38 @@ impl<'a, 'd> Resolver<'a, 'd> {
         for member in members {
             let target = if let Target::Elided(span) = &member.target {
                 let name = &member.name.value;
-                let inherited = self
-                    .declarations
-                    .get(id)
-                    .is_some_and(|d| d.inherited.contains_key(name.as_str()));
-                let target = binding.target(
+                let declaration = self.declarations.get(id);
+                let inherited =
+                    declaration.is_some_and(|d| d.inherited.contains_key(name.as_str()));
+                match binding.target(
                     self,
                     id,
                     name,
                     inherited || has_unknown_mixin,
                     (source, span),
                     emit,
-                )?;
-                if target.is_none() && inherited {
-                    // The mixin pass supplies the effective slot, target and inherited traits.
-                    continue;
+                )? {
+                    Elision::Resolved(target) => Some(target),
+                    Elision::Inherited if inherited => continue,
+                    Elision::Inherited => None,
+                    Elision::Failed(private_target) => {
+                        if inherited {
+                            if self.unknown_mixin_ancestors.is_some()
+                                && declaration.is_some_and(|d| std::ptr::eq(d.shape, shape))
+                            {
+                                drop(
+                                    self.failed_elisions
+                                        .entry(id.into())
+                                        .or_default()
+                                        .insert(name, private_target),
+                                );
+                            }
+                            // Recover the slot from a mixin without replacing its origin.
+                            continue;
+                        }
+                        None
+                    }
                 }
-                target
             } else {
                 self.resolve(source, namespace, imports, &member.target, 0, emit)?
             };

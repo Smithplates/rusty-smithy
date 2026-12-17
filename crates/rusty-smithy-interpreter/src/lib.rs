@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -312,6 +312,8 @@ struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
     inherited: BTreeMap<&'a str, (&'a str, &'a rusty_smithy_ast::Member)>,
+    // Elisions skipped in favor of inheritance, with any already-diagnosed private target.
+    failed_elisions: HashMap<&'a str, Option<String>>,
 }
 
 fn index_declarations<'a, E>(
@@ -329,6 +331,7 @@ fn index_declarations<'a, E>(
                         source,
                         shape,
                         inherited: BTreeMap::new(),
+                        failed_elisions: HashMap::new(),
                     });
                     continue;
                 }
@@ -431,14 +434,12 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
     let mut model = resolver.model;
     let ordered = resolver.ordered;
-    let private_resource_elisions = resolver.private_resource_elisions;
-    selection.apply(
-        &mut model,
-        &mut declarations,
-        &mut effective_origins,
-        &private_resource_elisions,
-        emit,
-    )?;
+    for (id, failed) in resolver.failed_elisions {
+        if let Some(declaration) = declarations.get_mut(&id) {
+            declaration.failed_elisions = failed;
+        }
+    }
+    selection.apply(&mut model, &mut declarations, &mut effective_origins, emit)?;
     model.check_enums(&ordered, &origins, emit)?;
     entities.check(
         &model,

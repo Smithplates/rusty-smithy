@@ -515,6 +515,10 @@ fn missing_inherited_index_points_at_defining_file(parents: &str, expected_sourc
 #[test_case("data#Nested", "@mixin structure Nested with [Good broken#Bad] {}", Some(("bad", "broken")), "good", "$id"; "transitive recovery")]
 #[test_case("data#Nested", "@mixin structure Nested with [Good] {id: Missing}", Some(("nested", "data")), "good", "$id"; "transitive unresolved local override")]
 #[test_case("data#Nested", "@mixin structure Nested with [Good] {id: Key}", None, "nested", "id"; "transitive agreeing local override")]
+#[test_case("data#Nested", "resource Bad {identifiers: {id: Missing}}\n@mixin structure Nested for Bad with [Good] {$id}", Some(("nested", "data")), "good", "$id"; "transitive failed resource elision")]
+#[test_case("data#Nested", "@mixin structure Nested with [Good] {$id}", None, "nested", "$id"; "transitive successful mixin elision")]
+#[test_case("data#Nested", "resource Other {identifiers: {other: String}}\n@mixin structure Nested for Other with [Good] {$id}", None, "nested", "$id"; "transitive mixin elision without matching resource field")]
+#[test_case("data#Nested", "@mixin structure Nested for R with [Good] {$id}", None, "nested", "$id"; "transitive agreeing resource elision")]
 #[test_case("data#Good data#Agree", "", None, "agree", "id"; "agreeing later parent")]
 #[test_case("data#Agree data#Good", "", None, "good", "$id"; "reversed agreeing parents")]
 fn diagnostics_follow_effective_member_origin(
@@ -551,31 +555,30 @@ fn diagnostics_follow_effective_member_origin(
     let files: Vec<_> = parsed.iter().map(|(name, doc)| (*name, doc)).collect();
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
+    let mut locations = report.diagnostics;
     let source = |file| sources.iter().find(|(name, _)| *name == file).unwrap().1;
-    let locations = if let Some((file, namespace)) = unknown {
-        let (error, rest) = report.diagnostics.split_first().unwrap();
-        assert_eq!(
-            error.kind,
-            DiagnosticKind::UnknownTarget(format!("{namespace}#Missing"))
-        );
+    if let Some((file, namespace)) = unknown {
+        let kind = DiagnosticKind::UnknownTarget(format!("{namespace}#Missing"));
+        let position = locations
+            .iter()
+            .position(|error| error.kind == kind)
+            .unwrap();
+        let error = locations.remove(position);
         assert_eq!(error.primary.source, file);
         assert_eq!(&source(file)[error.primary.span.clone()], "Missing");
-        rest
-    } else {
-        &report.diagnostics
-    };
-    let [privacy, index] = locations else {
-        panic!("{report:?}")
+    }
+    let [privacy, index] = locations.as_slice() else {
+        panic!("{locations:?}")
     };
     assert_eq!(
         privacy.kind,
         DiagnosticKind::PrivateTarget("data#Key".into())
     );
     assert_eq!(index.kind, DiagnosticKind::MissingIndex("api#S$id".into()));
+    assert_eq!(index.primary, privacy.primary);
     let start = source(expected_source).rfind(token).unwrap();
     assert_eq!(privacy.primary.source, expected_source);
     assert_eq!(privacy.primary.span, start..start + token.len());
-    assert_eq!(index.primary, privacy.primary);
 }
 
 #[test_case(false, "@idx(1)", None; "consumer apply completes inherited service closure")]

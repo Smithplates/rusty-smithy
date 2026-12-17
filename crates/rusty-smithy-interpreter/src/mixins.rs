@@ -146,6 +146,7 @@ fn index_effective_members(
         let name = member.name.value.as_str();
         // A local redeclaration is the origin for descendants unless its target failed.
         if !unresolved.contains(name)
+            && !declaration.failed_elisions.contains_key(name)
             && let Some(origin) = names.get_mut(name)
         {
             *origin = (declaration.source, member);
