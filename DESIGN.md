@@ -40,9 +40,9 @@ out of the AST, parser and interpreter.
 
 The offline [prelude catalog](crates/rusty-smithy-interpreter/prelude/README.md)
 includes public data shapes, trait schemas and private dependencies. Only
-public data shapes can be member targets. Assembly rejects
-duplicate shape IDs even for equivalent definitions; merging equivalent
-definitions and general model validation are deferred.
+public data shapes can be member targets. Assembly merges traits from
+equivalent declarations across files and keeps the first declaration's
+member order. It rejects same-file duplicates and incompatible definitions.
 
 ## Mixins
 
