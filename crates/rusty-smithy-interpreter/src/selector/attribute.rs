@@ -39,7 +39,7 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText,
+    UnknownText(Option<usize>),
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
@@ -78,19 +78,25 @@ impl Part<'_> {
                 out.push(Self::Length(id.chars().count()));
             }
             (Self::RequiredTrait(_), Segment::Length) => out.push(Self::PositiveLength),
-            (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
+            (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
+            (Self::PartialId(_) | Self::UnknownText(None), Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::RequiredTrait(id), Segment::Keys) => out.push(Self::Id(id)),
-            (Self::RequiredTrait(id), Key(name)) => {
-                if id != name && id.strip_prefix("smithy.api#") != Some(name) {
+            (Self::RequiredTrait(id), Key(_) | Segment::Values) => {
+                if let Key(name) = segment
+                    && id != name
+                    && id.strip_prefix("smithy.api#") != Some(name)
+                {
                     return None;
                 }
-                out.push(Self::UnknownText);
+                // Both possible error values, client and server, have six characters.
+                out.push(Self::UnknownText(Some("client".len())));
             }
-            (Self::RequiredTrait(_), Segment::Values)
-            | (Self::PartialId(Some(_)), Key("member"))
-            | (Self::PartialId(None), Key("namespace" | "name")) => out.push(Self::UnknownText),
+            (Self::PartialId(Some(_)), Key("member"))
+            | (Self::PartialId(None), Key("namespace" | "name")) => {
+                out.push(Self::UnknownText(None));
+            }
             (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
                 Self::Id(owner).descend(segment, out)?;
             }
@@ -144,7 +150,7 @@ impl Part<'_> {
         match self {
             Self::Shape(vertex) | Self::Service(vertex) => !matches!(vertex.id, VertexId::Known(_)),
             Self::PartialId(_)
-            | Self::UnknownText
+            | Self::UnknownText(_)
             | Self::UnknownLength
             | Self::PositiveLength
             | Self::RequiredTrait(_) => true,
@@ -189,7 +195,7 @@ impl Part<'_> {
             }
             Self::Node(Value::Null)
             | Self::PartialId(_)
-            | Self::UnknownText
+            | Self::UnknownText(_)
             | Self::UnknownLength
             | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
@@ -316,7 +322,7 @@ impl Comparison<'_> {
         if self.operator == "!="
             && let [
                 unknown @ (Part::PartialId(_)
-                | Part::UnknownText
+                | Part::UnknownText(_)
                 | Part::UnknownLength
                 | Part::PositiveLength),
             ] = lhs.parts.as_slice()
