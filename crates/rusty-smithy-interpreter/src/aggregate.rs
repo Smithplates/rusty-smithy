@@ -133,22 +133,27 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         }
     }
 
-    pub(super) fn contested_kind(self, target: &str) -> Option<&'static str> {
+    pub(super) fn contested_shape(self, target: &str) -> Option<(usize, &'d Shape)> {
         let Self::Local(declarations, file, _) = self else {
             return None;
         };
         let declaration = declarations.get(target)?;
-        let shape = declaration.in_file(file)?;
-        declaration.has_kind_conflict.then(|| shape.kind.keyword())
+        declaration
+            .has_kind_conflict
+            .then_some((file, declaration.in_file(file)?))
     }
 
-    pub(super) fn has_canonical_kind(self, target: &str, kind: &str) -> bool {
-        let Self::Local(declarations, _, _) = self else {
+    pub(super) fn contested_kind(self, target: &str) -> Option<&'static str> {
+        Some(self.contested_shape(target)?.1.kind.keyword())
+    }
+
+    pub(super) fn is_first_declaration(self, target: &str) -> bool {
+        let Self::Local(declarations, file, _) = self else {
             return false;
         };
         declarations
             .get(target)
-            .is_some_and(|declaration| declaration.shape.kind.keyword() == kind)
+            .is_some_and(|declaration| declaration.file_index == file)
     }
 
     pub(super) fn member_default_kind(
@@ -162,9 +167,9 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         };
         match syntax {
             Some(Target::Absolute(_) | Target::Relative(_)) => self.contested_kind(target),
-            // Inheritance and resource binding have already resolved this
-            // occurrence. Do not check an elision whose fallback was rejected.
-            Some(Target::Elided(_)) if !rejected.contains(id) => self.contested_kind(target),
+            // Composition already resolved inherited members and elisions.
+            // Do not use a fallback target from a rejected elision.
+            None | Some(Target::Elided(_)) if !rejected.contains(id) => self.contested_kind(target),
             _ => None,
         }
     }
