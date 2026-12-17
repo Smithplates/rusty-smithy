@@ -34,7 +34,7 @@ pub(super) struct Comparison<'a> {
 
 #[derive(Clone, Copy)]
 enum Part<'a> {
-    Shape(&'a Vertex<'a>, &'static str),
+    Shape(&'a Vertex<'a>, Option<&'a str>),
     Service(&'a Vertex<'a>),
     Id(&'a str),
     PartialId(Option<&'a str>),
@@ -43,7 +43,7 @@ enum Part<'a> {
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
-    RequiredTrait(&'a str, &'static str),
+    RequiredTrait(&'a str, &'a str),
     Node(&'a Value),
     Length(usize),
 }
@@ -67,7 +67,7 @@ impl Part<'_> {
                 });
             }
             (Self::Shape(vertex, value), Key("trait")) => out.push(match vertex.required_trait {
-                Some(id) => Self::RequiredTrait(id, value),
+                Some(id) => Self::RequiredTrait(id, value?),
                 None => Self::Traits(vertex.traits?),
             }),
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
@@ -212,6 +212,7 @@ impl Part<'_> {
 struct Resolved<'a> {
     parts: Vec<Part<'a>>,
     projected: bool,
+    incomplete: bool,
 }
 
 impl<'a> Resolved<'a> {
@@ -221,6 +222,7 @@ impl<'a> Resolved<'a> {
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
+        let mut incomplete = false;
         for &segment in path {
             if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
@@ -238,7 +240,8 @@ impl<'a> Resolved<'a> {
                     Segment::Keys | Segment::Values
                 ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
             );
-            if projected
+            incomplete |= projected && matches!(parts.as_slice(), [Part::RequiredTrait(..)]);
+            if incomplete
                 && matches!(parts.as_slice(), [Part::RequiredTrait(..)])
                 && path.iter().any(|s| matches!(s, Segment::First))
             {
@@ -254,7 +257,15 @@ impl<'a> Resolved<'a> {
             }
             parts = next;
         }
-        Some(Self { parts, projected })
+        // Other projected traits can still supply a field missing on @error.
+        if incomplete && parts.is_empty() {
+            return None;
+        }
+        Some(Self {
+            parts,
+            projected,
+            incomplete,
+        })
     }
 
     fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
@@ -283,12 +294,25 @@ impl ProjectionIndex<'_> {
 }
 
 impl Attribute<'_> {
-    pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
-        self.matches_shape(vertex, "client")
-            && (vertex.required_trait.is_none() || self.matches_shape(vertex, "server"))
+    pub(super) fn error_match(&self, vertex: &Vertex<'_>, error: &str) -> Option<bool> {
+        let matched = self.matches(vertex, Some(error));
+        let path = match self {
+            Self::Plain(path, _) | Self::Scoped(path, _) => path.as_slice(),
+        };
+        // Unavailable traits may supply other keys, values and fields.
+        if !matched
+            && matches!(path, [Key("trait"), ..])
+            && !matches!(
+                path,
+                [Key("trait"), Key("error" | crate::operation::ERROR), ..]
+            )
+        {
+            return None;
+        }
+        Some(matched)
     }
 
-    fn matches_shape(&self, vertex: &Vertex<'_>, error: &'static str) -> bool {
+    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> bool {
         let root = Part::Shape(vertex, error);
         match self {
             Self::Plain(path, comparison) => {
@@ -382,7 +406,10 @@ impl Comparison<'_> {
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
             let left = lhs.index(self.insensitive);
             return values.any(|rhs| {
-                if lhs.parts.iter().chain(&rhs.parts).any(Part::is_unknown) {
+                if lhs.incomplete
+                    || rhs.incomplete
+                    || lhs.parts.iter().chain(&rhs.parts).any(Part::is_unknown)
+                {
                     return false;
                 }
                 let (Some(a), Some(b)) = (&left, rhs.index(self.insensitive)) else {
