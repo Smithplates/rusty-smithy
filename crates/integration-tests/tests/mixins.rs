@@ -162,3 +162,178 @@ fn diamond_fixes_first_slot_and_inherits_later_traits(parents: &str, expected: &
     assert!(model.traits["example#S$x"].contains_key("smithy.api#required"));
     assert!(model.traits["example#S$a"].contains_key("smithy.api#required"));
 }
+
+#[test_case("A B", "", "S"; "two inherited spellings")]
+#[test_case("A", "X: String", "X"; "local spelling conflicts with inherited")]
+fn idl_rejects_case_colliding_members(parents: &str, members: &str, primary: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure A {{ x: String }}\n@mixin structure B {{ X: String }}\nstructure S with [{parents}] {{ {members} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &doc)]);
+    assert!(report.model.is_none());
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        diagnostic.kind,
+        Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into())
+    );
+    assert_eq!(&source[diagnostic.primary.span.clone()], primary);
+}
+
+#[test_case(r#"[{"target":"example#A"},{"target":"example#B"}]"#, "{}"; "two inherited spellings")]
+#[test_case(r#"[{"target":"example#A"}]"#, r#"{"X":{"target":"smithy.api#String"}}"#; "local spelling conflicts with inherited")]
+fn json_rejects_case_colliding_members(parents: &str, members: &str) {
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#A":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},"members":{{"x":{{"target":"smithy.api#String"}}}}}},
+            "example#B":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},"members":{{"X":{{"target":"smithy.api#String"}}}}}},
+            "example#S":{{"type":"structure","mixins":{parents},"members":{members}}}
+        }}}}"#
+    );
+    let error = from_json_ast(&json).unwrap_err();
+    assert_eq!(
+        error,
+        Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into()).to_string()
+    );
+}
+
+#[test_case("Mark", true; "inherited trait definition")]
+#[test_case("Base", false; "direct mixin trait")]
+fn validates_effective_trait_definitions(applied: &str, valid: bool) {
+    let source = format!(
+        "{HEADER}@trait @mixin structure Base {{}}\nstructure Mark with [Base] {{}}\n@{applied} string Target"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &doc)]);
+    let trait_id = format!("example#{applied}");
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#Base":{{"type":"structure","traits":{{"smithy.api#mixin":{{}},"smithy.api#trait":{{}}}}}},
+            "example#Mark":{{"type":"structure","mixins":[{{"target":"example#Base"}}]}},
+            "example#Target":{{"type":"string","traits":{{"{trait_id}":{{}}}}}}
+        }}}}"#
+    );
+    let decoded = from_json_ast(&json);
+    if valid {
+        let model = report.model.unwrap();
+        assert_eq!(model, decoded.unwrap());
+        assert!(model.traits["example#Target"].contains_key(&trait_id));
+    } else {
+        assert!(report.model.is_none());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one finding: {:?}", report.diagnostics);
+        };
+        assert_eq!(diagnostic.kind, Kind::MixinTrait(trait_id));
+        assert_eq!(&source[diagnostic.primary.span.clone()], applied);
+        assert_eq!(decoded.unwrap_err(), diagnostic.kind.to_string());
+    }
+}
+
+#[test_case("other", "Base", true; "same namespace local private")]
+#[test_case("example", "Base", false; "cross namespace local private")]
+#[test_case("example", "Derived", false; "cross namespace inherited private")]
+#[test_case("example", "Public", true; "cross namespace after filtering private")]
+fn checks_effective_mixin_visibility(namespace: &str, parent: &str, valid: bool) {
+    let base = "$version: \"2.0\"\nnamespace other\n\
+        @private @mixin(localTraits: [private]) string Base\n\
+        @private @mixin string Shared\n\
+        @mixin string Derived with [Shared]\n\
+        @mixin string Public with [Base]";
+    let base = parse_document(base).unwrap();
+    let source = format!("namespace {namespace}\nstring S with [other#{parent}]");
+    let consumer = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("consumer", &consumer), ("base", &base)]);
+    let consumer_id = format!("{namespace}#S");
+    let parent_id = format!("other#{parent}");
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "other#Base":{{"type":"string","traits":{{"smithy.api#private":{{}},"smithy.api#mixin":{{"localTraits":["smithy.api#private"]}}}}}},
+            "other#Shared":{{"type":"string","traits":{{"smithy.api#private":{{}},"smithy.api#mixin":{{}}}}}},
+            "other#Derived":{{"type":"string","traits":{{"smithy.api#mixin":{{}}}},"mixins":[{{"target":"other#Shared"}}]}},
+            "other#Public":{{"type":"string","traits":{{"smithy.api#mixin":{{}}}},"mixins":[{{"target":"other#Base"}}]}},
+            "{consumer_id}":{{"type":"string","mixins":[{{"target":"{parent_id}"}}]}}
+        }}}}"#
+    );
+    let decoded = from_json_ast(&json);
+    if valid {
+        let model = report.model.unwrap();
+        assert_eq!(model, decoded.unwrap());
+        assert!(!model.traits.contains_key(&consumer_id));
+    } else {
+        assert!(report.model.is_none());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one finding: {:?}", report.diagnostics);
+        };
+        assert_eq!(&source[diagnostic.primary.span.clone()], parent_id);
+        assert_eq!(diagnostic.related.as_ref().unwrap().source, "base");
+        assert_eq!(diagnostic.kind, Kind::PrivateMixin(parent_id));
+        assert_eq!(decoded.unwrap_err(), diagnostic.kind.to_string());
+    }
+}
+
+#[test]
+fn cycle_keeps_independent_mixin_diagnostics() {
+    let source = format!(
+        "{HEADER}@mixin structure Loop with [Loop] {{}}\n\
+        structure Dependent with [Loop Absent] {{}}\n\
+        @mixin structure M {{ x: String }}\n\
+        structure S with [M] {{}}\n\
+        apply S$x @required\n\
+        structure T with [Missing] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("test", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [cycle, missing] = report.diagnostics.as_slice() else {
+        panic!("expected cycle and missing mixin: {:?}", report.diagnostics);
+    };
+    assert_eq!(cycle.kind, Kind::MixinCycle("example#Loop".into()));
+    assert_eq!(&source[cycle.primary.span.clone()], "Loop");
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+    assert_eq!(assemble(&files).unwrap_err().span, cycle.primary.span);
+}
+
+#[test_case(r#""smithy.api#tags":["one"]"#, r#""smithy.api#tags":["two"]"#, "tags", false, Ok(Value::Array(vec![Value::String("one".into()), Value::String("two".into())])); "array concatenation")]
+#[test_case(r#""smithy.api#tags":["one"]"#, r#""smithy.api#tags":["two"]"#, "tags", true, Ok(Value::Array(vec![Value::String("two".into()), Value::String("one".into())])); "array concatenation apply first")]
+#[test_case(r#""smithy.api#documentation":"same""#, r#""smithy.api#documentation":"same""#, "documentation", false, Ok(Value::String("same".into())); "equal value coalesces")]
+#[test_case(r#""smithy.api#documentation":"one""#, r#""smithy.api#documentation":"two""#, "documentation", false, Err("conflicting trait smithy.api#documentation on example#S$x"); "conflicting value")]
+#[test_case(r#""smithy.api#tags":["one"],"smithy.api#tags":["one"]"#, r#""smithy.api#tags":["two"]"#, "tags", false, Err("duplicate key"); "duplicate trait key")]
+fn json_merges_explicit_member_traits(
+    inline: &str,
+    apply: &str,
+    trait_name: &str,
+    apply_first: bool,
+    expected: Result<Value, &str>,
+) {
+    let base = r#""example#Base":{"type":"structure","traits":{"smithy.api#mixin":{}},"members":{
+        "x":{"target":"smithy.api#String","traits":{"smithy.api#tags":["base"],"smithy.api#documentation":"base"}}}}"#;
+    let shape = format!(
+        r#""example#S":{{"type":"structure","mixins":[{{"target":"example#Base"}}],"members":{{
+            "x":{{"target":"smithy.api#String","traits":{{{inline}}}}}}}}}"#
+    );
+    let applied = format!(r#""example#S$x":{{"type":"apply","traits":{{{apply}}}}}"#);
+    let entries = if apply_first {
+        [base, &applied, &shape]
+    } else {
+        [base, &shape, &applied]
+    };
+    let json = format!(r#"{{"smithy":"2","shapes":{{{}}}}}"#, entries.join(","));
+    let result = from_json_ast(&json);
+    match expected {
+        Ok(value) => {
+            let model = result.unwrap();
+            assert_eq!(
+                model.traits["example#S$x"][&format!("smithy.api#{trait_name}")],
+                value
+            );
+        }
+        Err(reason) => {
+            let error = result.unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+}

@@ -4,7 +4,7 @@ use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, operation, prelude,
+    SourceRange, UNIT, mixins::is_private_from, operation, prelude,
 };
 
 mod closure;
@@ -26,7 +26,7 @@ pub struct ResolvedService {
 }
 
 impl ResolvedService {
-    // Apply parents in declaration order, then the consumer's own properties.
+    // Apply parents in declaration order. The consumer's version is handled separately.
     pub(super) fn overlay(&mut self, later: &Self) {
         if later
             .version
@@ -231,7 +231,7 @@ impl Model {
                     continue;
                 }
                 for (role, target) in relationships {
-                    if let Err(kind) = self.check_relationship(role, target) {
+                    if let Err(kind) = self.check_relationship(id, role, target) {
                         report(id, role, target, kind)?;
                     }
                 }
@@ -252,6 +252,7 @@ impl Model {
 
     fn check_relationship(
         &self,
+        owner: &str,
         property: &'static str,
         target: &str,
     ) -> Result<(), DiagnosticKind> {
@@ -261,6 +262,13 @@ impl Model {
         }
         if shape.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
+        }
+        if self
+            .traits
+            .get(target)
+            .is_some_and(|traits| is_private_from(traits, target, owner))
+        {
+            return Err(DiagnosticKind::PrivateTarget(target.into()));
         }
         let valid = match property {
             "resources" => matches!(shape, Some(ResolvedShape::Resource(_))),

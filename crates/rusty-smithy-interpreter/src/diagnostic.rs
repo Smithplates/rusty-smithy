@@ -78,6 +78,8 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
+    /// A service or resource directly targets a private shape in another namespace.
+    PrivateTarget(String),
     /// Invalid service or resource relationship.
     InvalidRelationship {
         /// Property keyword.
@@ -130,6 +132,10 @@ pub enum DiagnosticKind {
     MixinKind(String),
     /// An inherited member resolves to incompatible targets.
     MixinConflict(String),
+    /// Two effective member IDs differ only in case.
+    MemberCaseConflict(String, String),
+    /// A `with` clause references a private mixin in a different namespace.
+    PrivateMixin(String),
     /// A mixin cannot be an ordinary relationship target.
     MixinTarget(String),
     /// Resource mixins may only contribute traits.
@@ -144,6 +150,8 @@ pub enum DiagnosticKind {
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
     NotATrait(String),
+    /// A mixin used as a trait.
+    MixinTrait(String),
     /// Missing shape or member in an apply statement.
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
@@ -225,6 +233,9 @@ impl fmt::Display for DiagnosticKind {
             Self::ResourceCycle(id) => write!(f, "resource containment cycle through {id}"),
             Self::MultipleBindings(id) => write!(f, "multiple bindings for {id}"),
             Self::InvalidResourceField(name) => write!(f, "invalid resource field {name}"),
+            Self::PrivateTarget(id) => {
+                write!(f, "cannot target private shape {id} across namespaces")
+            }
             Self::InvalidMemberTarget(id) => write!(
                 f,
                 "service, resource, operation or dedicated input/output {id} cannot be a member target"
@@ -249,6 +260,12 @@ impl fmt::Display for DiagnosticKind {
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
             Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
             Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
+            Self::MemberCaseConflict(id, earlier) => {
+                write!(f, "member {id} conflicts with {earlier} by case")
+            }
+            Self::PrivateMixin(id) => {
+                write!(f, "private mixin {id} cannot be used outside its namespace")
+            }
             Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a relationship target"),
             Self::MixinResource(id) => write!(f, "resource mixin {id} cannot define properties"),
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
@@ -256,6 +273,7 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
+            Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
             Self::InvalidEnumValue(id, expected) => {

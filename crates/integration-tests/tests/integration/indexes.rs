@@ -387,6 +387,51 @@ fn missing_inherited_index_points_at_defining_file(parents: &str, expected_sourc
     assert_eq!(error.primary.span, start..start + "name".len());
 }
 
+#[test_case("@idx(1)", None; "consumer apply completes inherited service closure")]
+#[test_case("@idx(2)", Some(("@idx(2)", DiagnosticKind::IndexGap("example#Request$name".into(), 1, 1))); "consumer apply locates inherited member gap")]
+#[test_case("", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "indexed service checks inherited operation")]
+fn checks_indexes_through_inherited_service_operation(
+    annotation: &str,
+    expected: Option<(&str, DiagnosticKind)>,
+) {
+    let application = if annotation.is_empty() {
+        String::new()
+    } else {
+        format!("apply Request$name {annotation}")
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+use smithy.protocols#idx
+use smithy.protocols#indexed
+@mixin structure Fields {{ name: String }}
+structure Request with [Fields] {{}}
+operation Read {{ input: Request }}
+@mixin service Routes {{ operations: [Read] }}
+@indexed service Api with [Routes] {{}}
+{application}"#
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    if let Some((span, kind)) = expected {
+        assert!(report.model.is_none());
+        let [error] = report.diagnostics.as_slice() else {
+            panic!("{:?}", report.diagnostics);
+        };
+        assert_eq!(error.kind, kind);
+        assert_eq!(error.primary.source, "doc");
+        assert_eq!(&source[error.primary.span.clone()], span);
+    } else {
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let model = report.model.unwrap();
+        assert_eq!(
+            rusty_smithy_serialization::from_json_ast(&to_json_ast(&model).unwrap()).unwrap(),
+            model
+        );
+    }
+}
+
 #[test]
 fn conflicting_explicit_index_has_both_spans() {
     let source = EXPLICIT.replace("name:", "2. name:");

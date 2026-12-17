@@ -6,7 +6,7 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    Model, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
 };
 
 #[derive(Default)]
@@ -239,26 +239,8 @@ impl Applications {
         Ok(())
     }
 
-    pub(super) fn finish<E>(
-        self,
-        locations: &mut Locations,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<BTreeMap<String, Traits>, E> {
-        for (id, primary) in self.pending {
-            if !self
-                .values
-                .get(&id)
-                .is_some_and(|values| values.contains_key("smithy.api#trait"))
-            {
-                emit(Diagnostic {
-                    kind: Kind::NotATrait(id),
-                    primary,
-                    related: None,
-                })?;
-            }
-        }
-        Ok(self
-            .values
+    pub(super) fn finish(&mut self, locations: &mut Locations) -> BTreeMap<String, Traits> {
+        std::mem::take(&mut self.values)
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
@@ -280,6 +262,28 @@ impl Applications {
                         .collect(),
                 )
             })
-            .collect())
+            .collect()
+    }
+
+    pub(super) fn check_definitions<E>(
+        self,
+        model: &Model,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        for (id, primary) in self.pending {
+            let kind = if !model.has_trait_definition(&id) {
+                Kind::NotATrait(id)
+            } else if model.is_mixin(&id) {
+                Kind::MixinTrait(id)
+            } else {
+                continue;
+            };
+            emit(Diagnostic {
+                kind,
+                primary,
+                related: None,
+            })?;
+        }
+        Ok(())
     }
 }
