@@ -60,15 +60,39 @@ enum TargetKind {
 }
 
 fn target_kind(label: &str) -> TargetKind {
-    TargetKind::Shape(match label {
+    label_target(label).expect("declared relationship has a target kind")
+}
+
+fn label_target(label: &str) -> Option<TargetKind> {
+    Some(TargetKind::Shape(match label {
         "input" | "output" => "structure",
-        "error" => return TargetKind::Error,
+        "error" => return Some(TargetKind::Error),
         "member" => "member",
         "resource" => "resource",
-        "identifier" => return TargetKind::StringFamily,
+        "identifier" => return Some(TargetKind::StringFamily),
         "" | "property" => "dataType",
-        _ => "operation",
-    })
+        "operation" | "collectionOperation" | "instanceOperation" => "operation",
+        _ if rusty_smithy_ast::Lifecycle::from_keyword(label).is_some() => "operation",
+        _ => return None,
+    }))
+}
+
+pub(super) fn permits_destination(labels: &[&str], kind: &str, input: bool, owner: bool) -> bool {
+    if kind == "member" {
+        return owner && (labels.is_empty() || labels.contains(&"member"));
+    }
+    labels.is_empty()
+        || labels.iter().any(|&label| match label {
+            "mixin" => input, // A mixin has the same kind as its consumer.
+            "trait" => crate::traits::can_define_trait(kind),
+            "bound" => matches!(kind, "service" | "resource"),
+            _ => match label_target(label) {
+                Some(TargetKind::Shape(target)) => is_kind(kind, target),
+                Some(TargetKind::Error) => kind == "structure",
+                Some(TargetKind::StringFamily) => is_kind(kind, "string"),
+                None => false,
+            },
+        })
 }
 
 #[derive(Clone, Copy)]
