@@ -14,6 +14,28 @@ use test_case::test_case;
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.schema\n";
 const SCHEMA: &str = include_str!("../fixtures/traits/schema.smithy");
 
+#[test_case("documentation", "tags"; "early local trait")]
+#[test_case("tags", "documentation"; "deferred trait")]
+fn preserves_both_mixin_application_origins(local: &str, other: &str) {
+    let root = parse_document(&format!(
+        "{HEADER}@mixin(localTraits: [{local}]) structure M {{}}"
+    ))
+    .unwrap();
+    let early = parse_document(&format!("{HEADER}apply M @{local}(1)")).unwrap();
+    let late = parse_document(&format!("{HEADER}apply M @{other}(1)")).unwrap();
+    let report = assemble_with_diagnostics(&[("root", &root), ("early", &early), ("late", &late)]);
+    let mut sources = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| {
+            matches!(d.kind, DiagnosticKind::InvalidTraitValue { .. })
+                .then_some(d.primary.source.as_str())
+        })
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    assert_eq!(sources, ["early", "late"], "{report:?}");
+}
+
 #[test]
 fn validates_length_after_concatenating_applications() {
     let doc = parse_document(SCHEMA).unwrap();
@@ -267,48 +289,51 @@ fn reports_inherited_indexed_on_non_service_at_its_origin() {
     );
 }
 
-#[test_case("", "requires min or max"; "missing bounds")]
-#[test_case("(min: false)", "$.min: expected bigDecimal"; "malformed bound")]
-#[test_case("(min: false, max: 1)", "$.min: expected bigDecimal"; "malformed minimum with usable maximum")]
-#[test_case("(min: 1, max: \"NaN\")", "$.max: expected bigDecimal"; "malformed maximum with usable minimum")]
-fn reports_invalid_range_without_rejecting_nan_again(annotation: &str, expected: &str) {
-    let source = format!("{HEADER}@trait @range{annotation} double t\n@t(\"NaN\") string S");
+#[test_case("range", "double", "\"NaN\"", "requires min or max"; "missing bounds")]
+#[test_case("range(min: false)", "double", "\"NaN\"", "$.min: expected bigDecimal"; "malformed bound")]
+#[test_case("range(min: false, max: 1)", "double", "\"NaN\"", "$.min: expected bigDecimal"; "malformed minimum with usable maximum")]
+#[test_case("range(min: 1, max: \"NaN\")", "double", "\"NaN\"", "$.max: expected bigDecimal"; "malformed maximum with usable minimum")]
+#[test_case("length(min: false, max: 1)", "string", "\"wide\"", "$.min: expected long"; "malformed minimum suppresses maximum violation")]
+#[test_case("length(min: 2, max: 1.5)", "string", "\"x\"", "$.max: expected long"; "fractional maximum suppresses minimum violation")]
+#[test_case("length(max:-1)", "string", "\"x\"", "max must be nonnegative"; "negative length")]
+#[test_case("length(min:2,max:1)", "string", "\"x\"", "min 2 exceeds max 1"; "reversed length")]
+#[test_case("range(min:2,max:1)", "integer", "1", "min 2 exceeds max 1"; "reversed range")]
+#[test_case("range(min:128)", "byte", "1", "128 does not fit byte"; "out of type range")]
+#[test_case("range(min:2,max:128)", "byte", "1", "128 does not fit byte"; "invalid peer suppresses usable minimum")]
+fn invalid_bounds_report_only_the_definition(bounds: &str, kind: &str, wire: &str, reason: &str) {
+    let source =
+        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} {kind} t\n@t({wire}) string Z");
     let doc = parse_document(&source).unwrap();
-    let report = assemble_with_diagnostics(&[("range", &doc)]);
+    let report = assemble_with_diagnostics(&[("bounds", &doc)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
-    assert_eq!(
-        &source[finding.primary.span.clone()],
-        format!("@range{annotation}")
-    );
+    assert_eq!(&source[finding.primary.span.clone()], format!("@{bounds}"));
+    let constraint = bounds.split_once('(').map_or(bounds, |(name, _)| name);
     assert!(
-        matches!(
-            &finding.kind,
-            DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
-                if trait_id == "smithy.api#range" && reason.contains(expected)
-        ),
+        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason: actual, .. }
+            if trait_id == &format!("smithy.api#{constraint}") && actual.contains(reason)),
         "{finding:?}"
     );
 }
 
-#[test_case("(min: false, max: 1)", "\"wide\"", "$.min: expected long"; "malformed minimum suppresses maximum violation")]
-#[test_case("(min: 2, max: 1.5)", "\"x\"", "$.max: expected long"; "fractional maximum suppresses minimum violation")]
-fn reports_invalid_length_without_rejecting_trait_again(bounds: &str, wire: &str, expected: &str) {
-    let source = format!("{HEADER}@trait @length{bounds} string t\n@t({wire}) string S");
+#[test_case("range(min:2)", "1", "range min 2"; "valid bound checks both applications")]
+#[test_case("range(min:128)", "false", "expected byte"; "invalid bound preserves node type checks")]
+fn independent_application_errors_survive(bounds: &str, wire: &str, reason: &str) {
+    let source =
+        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} byte t\n@t({wire}) string Z");
     let doc = parse_document(&source).unwrap();
-    let report = assemble_with_diagnostics(&[("length", &doc)]);
-    let [finding] = report.diagnostics.as_slice() else {
-        panic!("{:?}", report.diagnostics);
-    };
+    let report = assemble_with_diagnostics(&[("bounds", &doc)]);
     assert_eq!(
-        &source[finding.primary.span.clone()],
-        format!("@length{bounds}")
-    );
-    assert!(
-        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
-            if trait_id == "smithy.api#length" && reason.starts_with(expected)),
-        "{finding:?}"
+        report
+            .diagnostics
+            .iter()
+            .filter(|finding| matches!(&finding.kind,
+        DiagnosticKind::InvalidTraitValue { reason: actual, .. } if actual.contains(reason)))
+            .count(),
+        2,
+        "{:?}",
+        report.diagnostics
     );
 }
 

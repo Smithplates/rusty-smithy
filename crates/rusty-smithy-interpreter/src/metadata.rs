@@ -347,16 +347,7 @@ pub(super) fn compare_values(left: &MetadataValue, right: &MetadataValue) -> Ord
             .map(|(left, right)| compare_values(left, right))
             .find(|order| !order.is_eq())
             .unwrap_or_else(|| left.len().cmp(&right.len())),
-        (Object(left), Object(right)) => left
-            .iter()
-            .zip(right)
-            .map(|((left_key, left), (right_key, right))| {
-                left_key
-                    .cmp(right_key)
-                    .then_with(|| compare_values(left, right))
-            })
-            .find(|order| !order.is_eq())
-            .unwrap_or_else(|| left.len().cmp(&right.len())),
+        (Object(left), Object(right)) => compare_objects(left, right),
         (String(left), String(right)) => left.cmp(right),
         (Boolean(left), Boolean(right)) => left.cmp(right),
         _ => {
@@ -371,6 +362,21 @@ pub(super) fn compare_values(left: &MetadataValue, right: &MetadataValue) -> Ord
             kind(left).cmp(&kind(right))
         }
     }
+}
+
+pub(super) fn compare_objects(
+    left: &BTreeMap<String, MetadataValue>,
+    right: &BTreeMap<String, MetadataValue>,
+) -> Ordering {
+    left.iter()
+        .zip(right)
+        .map(|((left_key, left), (right_key, right))| {
+            left_key
+                .cmp(right_key)
+                .then_with(|| compare_values(left, right))
+        })
+        .find(|order| !order.is_eq())
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
 }
 
 #[derive(Debug)]
