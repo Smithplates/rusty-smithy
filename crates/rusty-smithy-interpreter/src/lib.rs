@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -19,7 +19,7 @@ pub mod prelude;
 mod shape_id;
 mod target;
 mod traits;
-use shape_id::{Scope, ShapeId, root_case_collision};
+use shape_id::{Scope, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use enums::{ENUM_VALUE, EnumValues, UNIT};
@@ -113,21 +113,36 @@ impl<'model> Iterator for MemberIter<'model> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let member = self.members.next()?;
-        let traits = self.traits.get(&format!("{}${}", self.id, member.name));
+        let traits = member_traits(self.traits, self.id, &member.name);
         Some((member, traits))
     }
+}
+
+fn member_traits<'model>(
+    traits: &'model BTreeMap<String, Traits>,
+    id: &str,
+    name: &str,
+) -> Option<&'model Traits> {
+    traits.get(&format!("{id}${name}"))
 }
 
 impl Model {
     /// Whether this ID defines a public prelude trait or a user trait.
     #[must_use]
     pub fn is_trait(&self, id: &str) -> bool {
-        prelude::lookup(id).is_some_and(|shape| shape.is_public && shape.is_trait)
-            || self.shapes.contains_key(id)
-                && self
-                    .traits
-                    .get(id)
-                    .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+        self.trait_kind(id).is_some()
+    }
+
+    /// The Smithy type keyword of a public prelude trait or an effective user trait.
+    #[must_use]
+    pub fn trait_kind(&self, id: &str) -> Option<&'static str> {
+        if let Some(shape) = prelude::lookup(id).filter(|shape| shape.is_public && shape.is_trait) {
+            return Some(shape.kind);
+        }
+        if !has_trait_definition(&self.traits, id) {
+            return None;
+        }
+        self.shapes.get(id).map(ResolvedShape::keyword)
     }
 
     /// Visit metadata by key, then user shapes by absolute ID.
@@ -289,7 +304,16 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 }
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
-type Declarations<'a> = BTreeMap<String, (&'a str, &'a Shape)>;
+type Declarations<'a> = BTreeMap<String, (usize, &'a Shape)>;
+
+fn is_indexed_declaration(
+    definition: Option<&(usize, &Shape)>,
+    file_index: usize,
+    shape: &Shape,
+) -> bool {
+    definition
+        .is_some_and(|&(index, accepted)| index == file_index && std::ptr::eq(accepted, shape))
+}
 
 struct ImportBinding<'a> {
     target: &'a SpannedText,
@@ -303,22 +327,20 @@ enum RootKind {
     Operation,
 }
 
+impl RootKind {
+    fn of_declaration(shape: &Shape) -> Self {
+        match shape.kind {
+            ShapeKind::Operation { .. } => Self::Operation,
+            _ => Self::Data,
+        }
+    }
+}
+
 fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Option<RootKind> {
     if let Some((_, shape)) = declarations.get(id) {
-        return Some(match shape.kind {
-            ShapeKind::Operation(_) => RootKind::Operation,
-            _ => RootKind::Data,
-        });
+        return Some(RootKind::of_declaration(shape));
     }
-    prelude::lookup(id)
-        .filter(|shape| shape.is_visible_from(namespace))
-        .map(|shape| {
-            if shape.is_trait {
-                RootKind::Trait
-            } else {
-                RootKind::Data
-            }
-        })
+    prelude::lookup(id).and_then(|shape| shape.root_kind_from(namespace))
 }
 
 fn index_declarations<'a, E>(
@@ -327,41 +349,120 @@ fn index_declarations<'a, E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<Declarations<'a>, E> {
     let mut declarations = Declarations::new();
-    for &(source, document) in files {
+    for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
-        for shape in shapes(document) {
-            let id = format!("{namespace}#{}", shape.name.value);
-            let (kind, related) = match declarations.entry(id) {
-                Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                    let collision = root_case_collision(entry.key(), folded_ids)
-                        .map(|previous| (entry.key().clone(), previous));
-                    let _ = entry.insert((source, shape));
-                    let Some((id, previous)) = collision else {
-                        continue;
-                    };
-                    let related = declarations
-                        .get(&previous)
-                        .map(|&(first, original)| SourceRange::new(first, &original.name.span));
-                    (DiagnosticKind::ShapeCaseCollision(id, previous), related)
+        for root in top_level_shapes(document) {
+            for (shape, marker) in operation::definitions(root) {
+                let id = format!("{namespace}#{}", shape.name.value);
+                let (kind, related, rejected) = match declarations.entry(id) {
+                    Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
+                        let Some(previous) = root_case_collision(entry.key(), folded_ids) else {
+                            let _ = entry.insert((file_index, shape));
+                            continue;
+                        };
+                        let id = entry.into_key();
+                        let related = declarations.get(&previous).map(|&(first, original)| {
+                            SourceRange::new(files[first].0, &original.name.span)
+                        });
+                        // Only a user collision has an earlier declaration; prelude aliases stay unbound.
+                        let rejected = related.is_none();
+                        if !rejected {
+                            let _ = declarations.insert(id.clone(), (file_index, shape));
+                        }
+                        (
+                            DiagnosticKind::ShapeCaseCollision(id, previous),
+                            related,
+                            rejected,
+                        )
+                    }
+                    Entry::Occupied(entry) => {
+                        let &(first, original) = entry.get();
+                        (
+                            DiagnosticKind::DuplicateShape(entry.key().clone()),
+                            Some(SourceRange::new(files[first].0, &original.name.span)),
+                            true,
+                        )
+                    }
+                    Entry::Vacant(entry) => {
+                        (DiagnosticKind::DuplicateShape(entry.into_key()), None, true)
+                    }
+                };
+                emit(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, &shape.name.span),
+                    related,
+                })?;
+                if marker.is_none() && rejected {
+                    break;
                 }
-                Entry::Occupied(entry) => {
-                    let &(first, original) = entry.get();
-                    (
-                        DiagnosticKind::DuplicateShape(entry.key().clone()),
-                        Some(SourceRange::new(first, &original.name.span)),
-                    )
-                }
-                Entry::Vacant(entry) => (DiagnosticKind::DuplicateShape(entry.into_key()), None),
-            };
-            emit(Diagnostic {
-                kind,
-                primary: SourceRange::new(source, &shape.name.span),
-                related,
-            })?;
+            }
         }
     }
 
     Ok(declarations)
+}
+
+struct FileState<'d> {
+    imports: BTreeMap<&'d str, ImportBinding<'d>>,
+    import_count: usize,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn collect_file_state<'d>(
+    files: &[(&'d str, &'d Document)],
+    declarations: &Declarations<'_>,
+    effective: &mut traits::Applications,
+) -> Vec<FileState<'d>> {
+    let mut file_state = Vec::with_capacity(files.len());
+    for (file_index, &(source, document)) in files.iter().enumerate() {
+        let namespace = namespace(document);
+        let mut diagnostics = Vec::new();
+        let imports = resolve_imports(source, document, namespace, declarations, &mut diagnostics);
+        let import_count = diagnostics.len();
+        let applications = effective.collect(
+            file_index,
+            source,
+            document,
+            Scope::File {
+                namespace,
+                imports: &imports,
+            },
+            declarations,
+            &mut diagnostics,
+        );
+        file_state.push((
+            FileState {
+                imports,
+                import_count,
+                diagnostics,
+            },
+            applications,
+        ));
+    }
+    // `apply` can mark a user trait in any file, after uses of that trait.
+    let trait_definitions: HashSet<_> = file_state
+        .iter()
+        .flat_map(|(_, applications)| applications)
+        .filter(|application| {
+            application.id == TRAIT_ID && declarations.contains_key(&application.target)
+        })
+        .map(|application| application.target.clone())
+        .collect();
+    file_state
+        .into_iter()
+        .map(|(mut state, applications)| {
+            state.diagnostics.retain(|diagnostic| {
+                !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if trait_definitions.contains(id))
+            });
+            effective.merge(
+                applications,
+                &trait_definitions,
+                declarations,
+                &mut state.diagnostics,
+            );
+            state
+        })
+        .collect()
 }
 
 fn assemble_model<'d, E>(
@@ -370,52 +471,43 @@ fn assemble_model<'d, E>(
 ) -> Result<Model, E> {
     let mut folded_ids = HashMap::new();
     let declarations = index_declarations(files, &mut folded_ids, emit)?;
-    let mut applications = traits::Applications::default();
-    let mut file_state = Vec::with_capacity(files.len());
-    for &(source, document) in files {
-        let namespace = namespace(document);
-        let mut diagnostics = Vec::new();
-        let imports = resolve_imports(source, document, namespace, &declarations, &mut diagnostics);
-        let import_count = diagnostics.len();
-        applications.collect(
-            source,
-            document,
-            Scope::File {
-                namespace,
-                imports: &imports,
-            },
-            &declarations,
-            &mut diagnostics,
-        );
-        file_state.push((imports, import_count, diagnostics));
-    }
+    let mut effective = traits::Applications::default();
+    let file_state = collect_file_state(files, &declarations, &mut effective);
     let mut resolver = target::Resolver::new(&declarations, folded_ids);
     let mut io_uses = operation::IoUses::default();
-    for (&(source, document), (imports, import_count, mut syntax)) in files.iter().zip(file_state) {
+    for (file_index, (&(source, document), state)) in files.iter().zip(file_state).enumerate() {
+        let FileState {
+            imports,
+            import_count,
+            diagnostics: mut syntax,
+        } = state;
         for diagnostic in syntax.drain(..import_count) {
             emit(diagnostic)?;
         }
-        // Discard provisional findings for shapes marked by `@trait` in any file.
-        syntax.retain(|diagnostic| {
-            !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if applications.is_trait_definition(id))
-        });
         let file = FileResolver {
+            file_index,
             source,
             namespace: namespace(document),
             imports: &imports,
             declarations: &declarations,
-            applications: &applications,
+            applications: &effective,
+            files,
         };
         for shape in top_level_shapes(document) {
             let id = format!("{}#{}", file.namespace, shape.name.value);
+            if matches!(shape.kind, ShapeKind::Operation { .. })
+                && !is_indexed_declaration(declarations.get(&id), file_index, shape)
+            {
+                continue;
+            }
             file.check_import_collision(shape, &id, &mut syntax);
             resolver.resolve_shape(&file, id, shape, &mut io_uses, &mut syntax);
         }
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
-    applications.resolve_enums(files, emit)?;
-    let (traits, defaults) = applications.into_traits();
     let (mut model, ordered) = resolver.finish();
+    effective.resolve_enums(&ordered, emit)?;
+    let (traits, defaults) = effective.into_traits();
     model.traits.extend(traits);
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &defaults, emit)?;
@@ -440,12 +532,22 @@ fn emit_file_diagnostics<E>(
     syntax.into_iter().try_for_each(emit)
 }
 
+const TRAIT_ID: &str = "smithy.api#trait";
+
+fn has_trait_definition(traits: &BTreeMap<String, Traits>, id: &str) -> bool {
+    traits
+        .get(id)
+        .is_some_and(|values| values.contains_key(TRAIT_ID))
+}
+
 struct FileResolver<'a, 'd> {
+    file_index: usize,
     source: &'d str,
     namespace: &'a str,
     imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
     declarations: &'a Declarations<'d>,
     applications: &'a traits::Applications,
+    files: &'a [(&'d str, &'d Document)],
 }
 
 impl FileResolver<'_, '_> {
@@ -469,43 +571,44 @@ impl FileResolver<'_, '_> {
     fn resolve_member_target(
         &self,
         text: &SpannedText,
+        is_absolute: bool,
+        is_inline_leaf: bool,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (String, bool) {
-        let id = ShapeId::split(&text.value);
-        let (target, import) = id.resolve(self.scope(), self.declarations);
-        let root = match (id.is_root(), import) {
-            (true, Some(binding)) => binding.kind,
-            (true, None) => lookup_root(&target, self.namespace, self.declarations),
-            (false, _) => None,
-        };
-        let kind = if root.is_none() {
-            DiagnosticKind::UnknownTarget(target.clone())
-        } else if matches!(root, Some(RootKind::Trait))
-            || self.applications.is_trait_definition(&target)
-        {
-            DiagnosticKind::TraitTarget(target.clone())
-        } else if matches!(root, Some(RootKind::Operation))
-            || operation::is_io(|id| self.applications.has_trait(&target, id))
-        {
-            DiagnosticKind::InvalidMemberTarget(target.clone())
+        let (target, root, import) = if is_absolute {
+            (
+                text.value.clone(),
+                lookup_root(&text.value, self.namespace, self.declarations),
+                None,
+            )
+        } else if is_inline_leaf && text.value.contains('$') {
+            // Inline leaves retain the import location even for a rejected member ID.
+            let (id, _, import) = shape_id::resolve(&text.value, self.scope(), self.declarations);
+            (id, None, import)
         } else {
-            return (target, false);
+            resolve_relative_root(&text.value, self.namespace, self.imports, self.declarations)
+        };
+        let kind = match root.filter(|_| !target.contains('$')) {
+            Some(RootKind::Trait) => DiagnosticKind::TraitTarget(target),
+            Some(_) if self.applications.has_trait(&target, TRAIT_ID) => {
+                DiagnosticKind::TraitTarget(target)
+            }
+            Some(kind)
+                if matches!(kind, RootKind::Operation)
+                    || operation::is_io(|id| self.applications.has_trait(&target, id)) =>
+            {
+                DiagnosticKind::InvalidMemberTarget(target)
+            }
+            Some(_) => return (target, false),
+            None => DiagnosticKind::UnknownTarget(target),
         };
         diagnostics.push(Diagnostic {
             kind,
             primary: SourceRange::new(self.source, &text.span),
-            related: import.map(|binding| SourceRange::new(self.source, &binding.target.span)),
+            related: import.map(|target| SourceRange::new(self.source, &target.span)),
         });
-        // Keep known IDs for aggregate recovery. An unknown ID could later
-        // match a generated shape that was outside member target lookup.
-        (
-            if root.is_some() {
-                target
-            } else {
-                String::new()
-            },
-            true,
-        )
+        // A rejected spelling must not become an edge to a generated shape.
+        (String::new(), true)
     }
 }
 
@@ -518,11 +621,6 @@ fn namespace(document: &Document) -> &str {
             _ => None,
         })
         .unwrap_or_default()
-}
-
-fn shapes(document: &Document) -> impl Iterator<Item = &Shape> {
-    top_level_shapes(document)
-        .flat_map(|shape| operation::definitions(shape).map(|(definition, _)| definition))
 }
 
 fn top_level_shapes(document: &Document) -> impl Iterator<Item = &Shape> {
@@ -549,37 +647,38 @@ fn resolve_imports<'a>(
         };
         let id = import.value.as_str();
         let name = id.split_once('#').map_or(id, |(_, name)| name);
-        if let Some(previous) = imports.get(name) {
-            diagnostics.push(Diagnostic {
-                kind: DiagnosticKind::ConflictingImports(
-                    id.to_owned(),
-                    previous.target.value.clone(),
-                ),
-                primary: SourceRange::new(source, &import.span),
-                related: Some(SourceRange::new(source, &previous.target.span)),
-            });
-            continue;
-        }
-        let kind = lookup_root(id, namespace, declarations);
-        let _ = imports.insert(
-            name,
-            ImportBinding {
-                target: import,
-                kind,
-            },
-        );
-        if kind.is_none() {
-            diagnostics.push(Diagnostic {
-                kind: DiagnosticKind::UnknownImport(id.to_owned()),
-                primary: SourceRange::new(source, &import.span),
-                related: None,
-            });
+        match imports.entry(name) {
+            Entry::Occupied(entry) => {
+                let previous = entry.get();
+                diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::ConflictingImports(
+                        id.to_owned(),
+                        previous.target.value.clone(),
+                    ),
+                    primary: SourceRange::new(source, &import.span),
+                    related: Some(SourceRange::new(source, &previous.target.span)),
+                });
+            }
+            Entry::Vacant(entry) => {
+                let kind = lookup_root(id, namespace, declarations);
+                let _ = entry.insert(ImportBinding {
+                    target: import,
+                    kind,
+                });
+                if kind.is_none() {
+                    diagnostics.push(Diagnostic {
+                        kind: DiagnosticKind::UnknownImport(id.to_owned()),
+                        primary: SourceRange::new(source, &import.span),
+                        related: None,
+                    });
+                }
+            }
         }
     }
     imports
 }
 
-/// Whether an absolute root ID is reserved by the prelude, including private shapes.
+/// Whether an absolute root ID exactly matches a prelude shape, including private shapes.
 #[must_use]
 pub fn is_prelude_id(id: &str) -> bool {
     prelude::lookup(id).is_some()
