@@ -13,6 +13,28 @@ use test_case::test_case;
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.schema\n";
 const SCHEMA: &str = include_str!("../fixtures/traits/schema.smithy");
 
+#[test_case("documentation", "tags"; "early local trait")]
+#[test_case("tags", "documentation"; "deferred trait")]
+fn preserves_both_mixin_application_origins(local: &str, other: &str) {
+    let root = parse_document(&format!(
+        "{HEADER}@mixin(localTraits: [{local}]) structure M {{}}"
+    ))
+    .unwrap();
+    let early = parse_document(&format!("{HEADER}apply M @{local}(1)")).unwrap();
+    let late = parse_document(&format!("{HEADER}apply M @{other}(1)")).unwrap();
+    let report = assemble_with_diagnostics(&[("root", &root), ("early", &early), ("late", &late)]);
+    let mut sources = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| {
+            matches!(d.kind, DiagnosticKind::InvalidTraitValue { .. })
+                .then_some(d.primary.source.as_str())
+        })
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    assert_eq!(sources, ["early", "late"], "{report:?}");
+}
+
 #[test]
 fn validates_length_after_concatenating_applications() {
     let doc = parse_document(SCHEMA).unwrap();
