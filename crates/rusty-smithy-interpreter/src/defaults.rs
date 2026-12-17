@@ -20,6 +20,15 @@ pub(super) struct Sources {
 }
 
 impl Sources {
+    pub(super) fn has_unproven_relationships(
+        &self,
+        id: &str,
+        omitted_dependencies: Option<&std::collections::BTreeSet<String>>,
+    ) -> bool {
+        omitted_dependencies.is_some_and(|ids| ids.contains(id))
+            && self.incomplete_mixins.contains(id)
+    }
+
     fn is_default_known(&self, root: &str, id: &str) -> bool {
         // A successful local application takes precedence over provisional inheritance.
         self.locations.contains_key(id)

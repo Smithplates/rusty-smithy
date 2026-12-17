@@ -332,6 +332,17 @@ impl<'a> Part<'a> {
         is_valid_number(&text).then_some(text)
     }
 
+    fn may_have_unknown_number(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownText(_)
+                | Self::NonemptyText
+                | Self::UnknownNode
+                | Self::UnknownLength
+                | Self::PositiveLength
+        )
+    }
+
     fn text(&self, insensitive: bool) -> Option<Cow<'_, str>> {
         if let Self::Node(Value::Number(number)) = self
             && is_valid_number(number)
@@ -385,6 +396,7 @@ impl<'a> Part<'a> {
         let possible = match self {
             // The comparison has already folded the expected text if needed.
             Self::PartialId(None) => is_valid_absolute_root_id(expected),
+            Self::NonemptyText => !expected.is_empty(),
             _ => self.minimum_length().map_or_else(
                 || self.has_unknown_text(),
                 |bound| is_possible_length(expected, bound),
@@ -497,31 +509,27 @@ impl<'a> Resolved<'a> {
         )
     }
 
-    // A projected length can have any value from the weakest bound upward.
-    fn may_match_unknown(&self, other: &Self, operator: &str, reversed: bool) -> bool {
-        let mut minimum = None;
-        let required = self.parts.iter().map(|part| (part, false));
-        let optional = self.optional.iter().map(|part| (part, true));
-        for (part, optional) in required.chain(optional) {
-            if let Some(bound) = part.minimum_length() {
-                minimum = Some(minimum.map_or(bound, |n: usize| n.min(bound)));
-            } else if optional || part.has_unknown_text() {
-                return other.has_parts() != Some(false);
-            }
-        }
-        minimum.is_some_and(|bound| {
-            other.parts.iter().chain(&other.optional).any(|part| {
-                part.has_unknown_text()
-                    || match (operator, reversed) {
-                        ("=", _) => part
-                            .text(false)
-                            .is_some_and(|text| is_possible_length(&text, bound)),
-                        ("<" | "<=", false) => compare(&Part::Length(bound), part, operator, false),
-                        (">" | ">=", true) => compare(part, &Part::Length(bound), operator, false),
-                        _ => part.number().is_some(),
-                    }
+    fn may_match_unknown(
+        &self,
+        other: &Self,
+        operator: &str,
+        reversed: bool,
+        insensitive: bool,
+    ) -> bool {
+        self.parts
+            .iter()
+            .filter(|part| part.has_unknown_text())
+            .chain(&self.optional)
+            .any(|part| {
+                other.parts.iter().chain(&other.optional).any(|candidate| {
+                    let (a, b) = if reversed {
+                        (candidate, part)
+                    } else {
+                        (part, candidate)
+                    };
+                    may_compare(a, b, operator, insensitive)
+                })
             })
-        })
     }
 
     fn index(&self, insensitive: bool) -> ProjectionIndex<'_> {
@@ -725,8 +733,8 @@ impl Comparison<'_> {
         let lhs_uncertain = lhs.is_uncertain();
         if matches!(self.operator, "=" | "<" | "<=" | ">" | ">=") {
             let possible = values.any(|rhs| {
-                lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false)
-                    || rhs.may_match_unknown(lhs, self.operator, true)
+                lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false, self.insensitive)
+                    || rhs.may_match_unknown(lhs, self.operator, true, self.insensitive)
             });
             return (!possible).then_some(false);
         }
@@ -784,29 +792,33 @@ impl Comparison<'_> {
         if count == 0 && !has_required_value {
             return false;
         }
-        let minimum = lhs
-            .parts
-            .iter()
-            .filter_map(|part| part.minimum_length())
-            .max();
         let mut first = None;
-        let single = left.texts.iter().next();
+        let single = (count == 1).then(|| left.texts.iter().next()).flatten();
         values.any(|rhs| {
             rhs.parts.iter().any(|part| {
-                if let Some(lower) = part.minimum_length() {
-                    return count > 1
-                        || single.is_some_and(|text| !is_possible_length(text, lower));
-                }
                 let Some(text) = part.text(self.insensitive) else {
-                    return false;
+                    return part.has_unknown_text()
+                        && (count > 1 && part.minimum_length().is_some()
+                            || single.is_some_and(|text| {
+                                part.text_equals(text, self.insensitive) == Some(false)
+                            }));
                 };
+                if count > 1 || (count == 1 && !left.texts.contains(&text)) {
+                    return true;
+                }
+                if !has_required_value {
+                    return false;
+                }
                 // Even an unknown required value cannot equal two distinct texts.
-                count > 1
-                    || (has_required_value
-                        && minimum.is_some_and(|m| !is_possible_length(&text, m)))
-                    || (has_required_value
-                        && first.get_or_insert_with(|| text.to_string()) != text.as_ref())
-                    || (count == 1 && !left.texts.contains(&text))
+                if let Some(previous) = &first {
+                    return previous != &text;
+                }
+                let differs = lhs.parts.iter().any(|value| {
+                    value.has_unknown_text()
+                        && value.text_equals(&text, self.insensitive) == Some(false)
+                });
+                first = Some(text.into_owned());
+                differs
             })
         })
     }
@@ -817,7 +829,60 @@ fn is_possible_length(text: &str, minimum: usize) -> bool {
         || matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
 }
 
+fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+    if operator == "=" {
+        if let Some(text) = a.text(insensitive) {
+            return b.text_equals(&text, insensitive) != Some(false);
+        }
+        if let Some(text) = b.text(insensitive) {
+            return a.text_equals(&text, insensitive) != Some(false);
+        }
+        return a.has_unknown_text() && b.has_unknown_text();
+    }
+
+    // When a lower bound is the most favorable possible value, test that bound.
+    let a_number = a.number().or_else(|| {
+        if matches!(operator, "<" | "<=") {
+            a.minimum_length()
+                .map(|bound| Cow::Owned(bound.to_string()))
+        } else {
+            None
+        }
+    });
+    let b_number = b.number().or_else(|| {
+        if matches!(operator, ">" | ">=") {
+            b.minimum_length()
+                .map(|bound| Cow::Owned(bound.to_string()))
+        } else {
+            None
+        }
+    });
+    match (a_number, b_number) {
+        (Some(left), Some(right)) => compare_numbers(&left, &right, operator),
+        (left, right) => {
+            (left.is_some() || a.may_have_unknown_number())
+                && (right.is_some() || b.may_have_unknown_number())
+        }
+    }
+}
+
+fn compare_numbers(left: &str, right: &str, operator: &str) -> bool {
+    let order = metadata::compare_numbers(left, right);
+    match operator {
+        "<" => order.is_lt(),
+        "<=" => order.is_le(),
+        ">" => order.is_gt(),
+        _ => order.is_ge(),
+    }
+}
+
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+    if matches!(operator, "^=" | "$=" | "*=")
+        && matches!(a, Part::PartialId(_) | Part::NonemptyText)
+        && b.text(insensitive).as_deref() == Some("")
+    {
+        return true;
+    }
     // Only the lower bound is known. Never substitute it for an exact count.
     if let Some(minimum) = a.minimum_length()
         && matches!(operator, ">" | ">=")
@@ -829,27 +894,23 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
     {
         return compare(a, &Part::Length(minimum), operator, insensitive);
     }
-    if operator == "!="
-        && let Some((minimum, other)) = a
-            .minimum_length()
-            .map(|m| (m, b))
-            .or_else(|| b.minimum_length().map(|m| (m, a)))
-    {
-        return other
-            .text(insensitive)
-            .is_some_and(|text| !is_possible_length(&text, minimum));
+    if operator == "!=" {
+        if a.has_unknown_text() {
+            return b
+                .text(insensitive)
+                .is_some_and(|text| a.text_equals(&text, insensitive) == Some(false));
+        }
+        if b.has_unknown_text() {
+            return a
+                .text(insensitive)
+                .is_some_and(|text| b.text_equals(&text, insensitive) == Some(false));
+        }
     }
     if matches!(operator, "<" | "<=" | ">" | ">=") {
         let (Some(left), Some(right)) = (a.number(), b.number()) else {
             return false;
         };
-        let order = metadata::compare_numbers(&left, &right);
-        return match operator {
-            "<" => order.is_lt(),
-            "<=" => order.is_le(),
-            ">" => order.is_gt(),
-            _ => order.is_ge(),
-        };
+        return compare_numbers(&left, &right, operator);
     }
     let (Some(text), Some(expected)) = (a.text(insensitive), b.text(insensitive)) else {
         return false;

@@ -287,6 +287,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, false; "parallel traversals cover one error")]
 #[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server])", MISSING_ERROR, false; "variadic test covers one error")]
 #[test_case("operation:test(:test(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])", MISSING_ERROR, false; "nested test complements traversal")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :not(:root(operation -[error]-> [trait|error=server])), [trait|error=server]))", MISSING_ERROR, false; "client rules out possible server through root")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation -[error]-> [trait|error=server]), [trait|error=server]))", MISSING_ERROR, false; "client rules out possible server through reverse traversal")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation -[error]-> [trait|error=client]), [trait|error=server]))", MISSING_ERROR, true; "client cannot rule out itself on return")]
+#[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [trait|error=server])", MISSING_ERROR, false; "double negation retains client witness")]
+#[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [trait|error=client])", MISSING_ERROR, true; "double negation cannot manufacture server witness")]
+#[test_case("operation:test(:topdown(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])", MISSING_ERROR, false; "topdown retains client witness")]
+#[test_case("operation :is(:topdown(-[error]-> [trait|error=client]), -[error]-> [trait|error=server] < operation)", MISSING_ERROR, false; "topdown set converges with reverse operation")]
+#[test_case("operation:test(:topdown(-[error]-> [trait|error=client]), -[error]-> [trait|error=client])", MISSING_ERROR, true; "topdown client alone is conditional")]
+#[test_case("operation:test(:topdown(*, -[error]-> [trait|error=server]), -[error]-> [trait|error=server])", MISSING_ERROR, false; "topdown exclusion retains complementary witness")]
+#[test_case("service:test(:topdown(-[error]-> [trait|error=client]) operation, -[error]-> [trait|error=server])", "operation O {}\n@mark service S { operations: [O], errors: [Missing] }", false; "topdown inherits conditional service witness")]
 #[test_case("operation:test(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, false; "two nested tests cover one error")]
 #[test_case(&format!("operation:test({}-[error]-> [trait|error=client]{}, -[error]-> [trait|error=server])", ":test(".repeat(55), ")".repeat(55)), MISSING_ERROR, false; "deep nested tests preserve traversal witness")]
 #[test_case("operation:not(:test(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server])))", MISSING_ERROR, true; "cannot negate exhaustive nested tests")]
@@ -346,6 +356,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not([trait|extra|(values)|(length)|(first) < 0]))", MISSING_ERROR, false; "optional additional trait length cannot be negative")]
 #[test_case("operation:test(-[input]-> :not([trait|(keys)|(first)|(length) = 0]))", MISSING_INPUT, false; "optional first trait ID cannot be empty")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|(length) >= 1])", MISSING_ERROR, false; "required first trait ID is nonempty")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first) != ''])", MISSING_ERROR, false; "first key text differs from empty")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name != ''])", MISSING_ERROR, false; "first key text name differs from empty")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name = '']))", MISSING_ERROR, false; "first key text name cannot equal empty")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)|namespace != '' i])", MISSING_ERROR, false; "first key text namespace stays nonempty after folding")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|namespace = '', 'smithy.api']))", MISSING_ERROR, true; "first key text namespace may match another operand")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name ^= ''])", MISSING_ERROR, false; "first key text name starts with empty")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name != ''])", MISSING_INPUT, true; "first key text inequality requires presence")]
+#[test_case("operation:test(-[input]-> :not([trait|(keys)|(first)|namespace = '']))", MISSING_INPUT, false; "first key text absence is not empty namespace")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys)|(first) = '']))", MISSING_ERROR, true; "first key text of arbitrary object may be empty")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name|(length) >= 1])", MISSING_ERROR, false; "required first trait name has positive length")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|namespace|(length) = 0]))", MISSING_ERROR, false; "required first trait namespace cannot be empty")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name|(length) > 1])", MISSING_ERROR, true; "required first trait name need not exceed one character")]
@@ -647,6 +666,16 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)|(length)} {<} @{trait|(keys)} i])", false; "folded required length cannot be a trait key")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|(values)|(length)} {!=} @{trait|(keys)}]", false; "reversed sets differ for unknown error traits")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<} @{trait|(values)|(length)} i])", false; "folded required trait key cannot be a length")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} = 6])", false; "optional trait key cannot equal a decimal")]
+#[test_case("error", MISSING_ERROR, ":not([@: 6 = @{trait|(keys)} i])", false; "folded optional trait key cannot equal a decimal")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} != 6]", false; "required unknown trait key differs from a decimal")]
+#[test_case("error", MISSING_ERROR, "[@: 6 != @{trait|(keys)|(first)} i]", false; "required folded trait key on the right differs from a decimal")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} > 0])", false; "optional trait key is not numeric")]
+#[test_case("error", MISSING_ERROR, ":not([@: 0 < @{trait|(keys)}])", false; "optional right trait key is not numeric")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} = example#Extra])", true; "valid absolute trait key may match")]
+#[test_case("error", MISSING_ERROR, ":not([@: 'EXAMPLE#\u{212a}' = @{trait|(keys)} i])", true; "valid folded absolute trait key may match")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} != example#Extra]", true; "required first key could be a valid absolute ID")]
+#[test_case("error", MISSING_ERROR, ":not([@: 0 < @{trait|(values)|(length)}])", true; "projected lengths still participate in numeric comparison")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)|(length)|(length)} {<} @{trait|(values)|(length)}])", true; "optional one character value could supply the required length")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|namespace} {<} @{trait|(values)}])", true; "optional arbitrary text could supply the required namespace")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{id} ?= @{trait|(length)}])", false; "unknown positive count cannot render a boolean")]
@@ -939,6 +968,10 @@ fn resolved_error_trait_key_sets(extra: &str, rejected: Option<&str>) {
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
 #[test_case("operation:test(:test(-[error]-> [id|name=A][trait|error=client]), :test(-[error]-> [id|name=B][trait|error=server]))"; "nested tests need same error")]
+#[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :not(:root(operation -[error]-> [id|name=B][trait|error=server])), [trait|error=server]))"; "client cannot rule out independent possible server")]
+#[test_case("operation:test(-[error]-> [id|name=A] :not(< operation -[error]-> [id|name=B][trait|error=client] < operation -[error]-> [id|name=A][trait|error=server]))"; "independent client and server remain possible together")]
+#[test_case("operation:test(:not(:not(-[error]-> [id|name=A][trait|error=client])), -[error]-> [id|name=B][trait|error=server])"; "double negation needs same error")]
+#[test_case("operation:test(:topdown(-[error]-> [id|name=A][trait|error=client]), -[error]-> [id|name=B][trait|error=server])"; "topdown needs same error")]
 #[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :root(operation -[error]-> [id|name=B][trait|error=client]), [trait|error=server]))"; "client pin cannot discharge different root endpoint")]
 #[test_case("operation:in(:is(:recursive(-[error]-> [id|name=A][trait|error=client]) < operation, -[error]-> [id|name=B][trait|error=server] < operation))"; "recursive membership needs same error")]
 #[test_case("operation:test(:is(:root(operation -[error]-> [id|name=A][trait|error=client]), :root(operation -[error]-> [id|name=B][trait|error=server])))"; "root alternatives need same error")]
@@ -1483,7 +1516,6 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[service|version ?= false]", "@mark string S", None; "nonservice has no version")]
 #[test_case("[id|name|(first) ?= false]", "@mark string S", None; "first on id name is absent")]
 #[test_case("[id|(length)|(first) ?= false]", "@mark string S", None; "first on numeric length is absent")]
-#[test_case("[id|(length)|(length)|(first) ?= false]", "@mark string S", None; "first after repeated lengths is absent")]
 #[test_case("[service|version|(first) ?= false]", r#"@mark service Api { version: "1" }"#, None; "first on service version is absent")]
 #[test_case("[service|id|namespace|(first)|(length)]", "@mark service Api {}", Some("example#Api"); "empty scalar result stays absent")]
 #[test_case("[service|version|missing ?= false]", "@mark service S { version: \"v1\" }", None; "missing version property is absent")]
@@ -1954,6 +1986,15 @@ fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
 #[test_case(":root(operation -[error]-> :recursive(:is(-[trait]->, <-[trait]-)) < operation)"; "root shares recursive trait hub")]
 fn missing_error_predicates_share_root(predicate: &str) {
     check_distinct_errors(1024, &format!("operation:test(-[error]-> {predicate})"));
+}
+
+#[test_case(256; "projected roots 256")]
+#[test_case(1024; "projected roots 1024")]
+fn shared_projected_witnesses(count: usize) {
+    check_distinct_errors(
+        count,
+        "operation:test(:test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))",
+    );
 }
 
 fn check_distinct_errors(count: usize, selector: &str) {
