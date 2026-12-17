@@ -371,6 +371,21 @@ enum Step<'a> {
 }
 
 impl Step<'_> {
+    fn permits_kind(&self, kind: &str, input: bool, owner: bool) -> bool {
+        match self {
+            Self::Neighbor(false, labels) if kind == "member" => {
+                owner && (labels.is_empty() || labels.contains(&"member"))
+            }
+            Self::Neighbor(false, labels) => {
+                labels.is_empty() || labels.iter().any(|&label| label != "member")
+            }
+            Self::TopDown(_) => is_kind(kind, "serviceType"),
+            step if step.is_filter() => input && step.kind_filter(kind) != Some(false),
+            // Other traversals can reach the kind from a different input.
+            _ => true,
+        }
+    }
+
     fn kind_filter(&self, kind: &str) -> Option<bool> {
         match self {
             Self::Type(name) => Some(is_kind(kind, name)),
@@ -431,32 +446,48 @@ impl ErrorFlow {
     }
 }
 
+// Only a forward member edge needs the kind of the previous vertex.
+#[derive(Clone, Copy, Default)]
+struct KindMatches {
+    target: bool,
+    owner: bool,
+}
+
+impl KindMatches {
+    const ALL: Self = Self {
+        target: true,
+        owner: true,
+    };
+}
+
 impl Selector<'_> {
     // Inspect only syntax, never applications: a selector can read its own
     // trait. Filters constrain the same vertex, traversal changes it.
     fn permits_output(&self, kind: &str, owner: Option<&str>) -> bool {
-        let mut kind = kind;
-        for step in self.steps.iter().rev() {
-            match step {
-                Step::Union(arms) => return arms.iter().any(|arm| arm.permits_output(kind, owner)),
-                Step::Root(_, arg, _) => return arg.permits_output(kind, owner),
-                Step::Neighbor(false, labels) if kind == "member" => {
-                    let Some(parent) = owner else { return true };
-                    if !labels.is_empty() && !labels.contains(&"member") {
-                        return false;
+        self.output_kinds(kind, owner, KindMatches::ALL).target
+    }
+
+    fn output_kinds(&self, kind: &str, owner: Option<&str>, mut input: KindMatches) -> KindMatches {
+        for step in &self.steps {
+            input = match step {
+                Step::Union(arms) => {
+                    // Every arm inherits the same prefix, including nested unions.
+                    let mut union = KindMatches::default();
+                    for arm in arms {
+                        let output = arm.output_kinds(kind, owner, input);
+                        union.target |= output.target;
+                        union.owner |= output.owner;
                     }
-                    kind = parent;
+                    union
                 }
-                Step::TopDown(_) => return is_kind(kind, "serviceType"),
-                step if step.is_filter() => {
-                    if step.kind_filter(kind) == Some(false) {
-                        return false;
-                    }
-                }
-                _ => break,
-            }
+                Step::Root(_, arg, _) => arg.output_kinds(kind, owner, KindMatches::ALL),
+                _ => KindMatches {
+                    target: step.permits_kind(kind, input.target, input.owner),
+                    owner: owner.is_none_or(|parent| step.permits_kind(parent, input.owner, true)),
+                },
+            };
         }
-        true
+        input
     }
 
     // A predicate tests its input, not the kind reached after a traversal.
@@ -501,21 +532,36 @@ impl Selector<'_> {
 
     // Local gates retain the input vertex. Once their outcomes agree,
     // roots and their projected predicates have the same existence answer.
-    // A traversal or membership check still needs the actual input.
-    fn presence_gates(&self, graph: &Graph<'_>, i: usize, gates: &mut Vec<Option<bool>>) -> bool {
+    // A union before a suffix must also preserve the input in every arm.
+    fn presence_gates(
+        &self,
+        graph: &Graph<'_>,
+        i: usize,
+        gates: &mut Vec<Option<bool>>,
+        preserve_input: bool,
+    ) -> bool {
         for (index, step) in self.steps.iter().enumerate() {
             match step {
-                Step::Root(..) => return true,
+                Step::Root(..) => return !preserve_input,
                 Step::Type(_) | Step::Attribute(_) => {
                     gates.push(graph.error_filter((i, None), step));
                 }
-                Step::Test(arg) | Step::Not(arg) => {
-                    if !arg.steps.presence_gates(graph, i, gates) {
+                Step::Test(arg) | Step::Not(arg) | Step::In(arg) => {
+                    if !arg
+                        .steps
+                        .presence_gates(graph, i, gates, matches!(step, Step::In(_)))
+                    {
                         return false;
                     }
                 }
-                Step::Union(args) if index + 1 == self.steps.len() => {
-                    return args.iter().all(|arm| arm.presence_gates(graph, i, gates));
+                Step::Union(args) => {
+                    let local = preserve_input || index + 1 < self.steps.len();
+                    if !args
+                        .iter()
+                        .all(|arm| arm.presence_gates(graph, i, gates, local))
+                    {
+                        return false;
+                    }
                 }
                 _ => return false,
             }
@@ -922,10 +968,11 @@ impl Layer {
                         let branch = |value| {
                             let choice = (state.0, Some(value));
                             let mut output = outputs[&choice].clone();
-                            // Discharge only the assumption introduced here.
-                            // A fresh traversal can return to the same vertex.
+                            // A local filter may split a fresh recursive exit.
+                            // Release only this split so the suffix can test
+                            // the endpoint under its enclosing assumption.
                             let assumed = frontier_index(*vertices, choice);
-                            if *evidence != Evidence::Possible && output.local.contains(&assumed) {
+                            if output.local.contains(&assumed) {
                                 let local = Rc::make_mut(&mut output.local);
                                 let _ = local.remove(&assumed);
                                 let _ = local.insert(state.0);
@@ -934,15 +981,8 @@ impl Layer {
                         };
                         let client = branch("client");
                         let server = branch("server");
-                        // Only an exploratory frontier needs both raw states.
-                        // Predicates must still distinguish which value made
-                        // a possible match before applying an enclosing pin.
-                        let output = if *evidence == Evidence::Possible && matches!(goal, Goal::Set)
-                        {
-                            Output::union([client, server].into_iter())
-                        } else {
-                            Output::choose(state.0, [client, server], goal, cache, *evidence)
-                        };
+                        let output =
+                            Output::choose(state.0, [client, server], goal, cache, *evidence);
                         (state, output)
                     })
                     .collect(),
@@ -1157,7 +1197,7 @@ impl<'a> Predicate<'a> {
         let key = if matches!(goal, Goal::Exists)
             && (state.0 < graph.root_count
                 || matches!(self.steps.steps.first(), Some(Step::Root(..))))
-            && self.steps.presence_gates(graph, state.0, &mut gates)
+            && self.steps.presence_gates(graph, state.0, &mut gates, false)
         {
             Projection::Gates(gates)
         } else {
@@ -2158,6 +2198,13 @@ impl Model {
                 .origins
                 .get(target)
                 .and_then(|values| values.get(id));
+            // Aggregate validation checked this application against its local
+            // target kind. The merged graph may contain a conflicting kind.
+            if id == defaults::ID
+                && site.is_some_and(|origin| sources.defaults.checked_at(target, origin).is_some())
+            {
+                return Ok(());
+            }
             let primary = site
                 .filter(|site| !site.is_inherited)
                 .map(|site| site.first.clone())

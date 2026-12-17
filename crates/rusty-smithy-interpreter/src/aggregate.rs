@@ -278,7 +278,7 @@ impl Model {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
             if let Some((_, kind)) = self
-                .aggregate_errors(id, &self.shapes[id], None, true, MapKeys::Model)
+                .aggregate_errors(id, &self.shapes[id], None, true, (MapKeys::Model, None))
                 .into_iter()
                 .next()
             {
@@ -345,7 +345,7 @@ impl Model {
                 shape,
                 Some(origin),
                 !defaults.incomplete_mixins.contains(id),
-                map_keys,
+                (map_keys, Some(defaults)),
             );
             if matches!(origin, Origin::Inline { reused: true, .. }) {
                 // Interning retains one graph shape, but each map key has a source.
@@ -417,9 +417,13 @@ impl Model {
         findings: &mut Vec<Diagnostic>,
     ) {
         let origin = Origin::Named(NamedOrigin::new(shape));
-        for (position, kind) in
-            self.aggregate_errors(id, definition, Some(&origin), complete, map_keys)
-        {
+        for (position, kind) in self.aggregate_errors(
+            id,
+            definition,
+            Some(&origin),
+            complete,
+            (map_keys, Some(defaults)),
+        ) {
             let related = match &kind {
                 // Resolution and cross-declaration comparison already link these spans.
                 DiagnosticKind::MemberCaseConflict(..) => continue,
@@ -457,7 +461,7 @@ impl Model {
         shape: &ResolvedShape,
         origin: Option<&Origin<'_>>,
         has_complete_members: bool,
-        map_keys: MapKeys<'_, '_>,
+        (map_keys, defaults): (MapKeys<'_, '_>, Option<&crate::defaults::Sources>),
     ) -> Vec<(Position, DiagnosticKind)> {
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
@@ -521,14 +525,16 @@ impl Model {
                 DiagnosticKind::InvalidMapKey(non_string.to_owned())
             } else if !matches!(origin, Some(Origin::Inline { .. }))
                 && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
-                && (!matches!(shape, ResolvedShape::Structure(_))
-                    || map_keys.local_kind(target, syntax).map_or_else(
-                        || self.is_invalid_structure_default_target(namespace, target),
-                        is_invalid_structure_default_kind,
-                    ))
+                && let Some(member_id) = self.invalid_member_default(
+                    (id, name),
+                    shape,
+                    (namespace, target),
+                    syntax,
+                    (map_keys, defaults),
+                )
                 && (!is_enum || reported_enum_defaults.insert(name))
             {
-                DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
+                DiagnosticKind::InvalidDefaultTarget(member_id)
             } else {
                 continue;
             };
@@ -545,6 +551,28 @@ impl Model {
             }
         }
         errors
+    }
+
+    fn invalid_member_default(
+        &self,
+        (id, name): (&str, &str),
+        shape: &ResolvedShape,
+        (namespace, target): (&str, &str),
+        syntax: Option<&Target>,
+        (scope, defaults): (MapKeys<'_, '_>, Option<&crate::defaults::Sources>),
+    ) -> Option<String> {
+        if matches!(shape, ResolvedShape::Structure(_))
+            && let Some(kind) = scope.local_kind(target, syntax)
+        {
+            // A merged default may come from a file with a different target kind.
+            let member = format!("{id}${name}");
+            return (is_invalid_structure_default_kind(kind)
+                && defaults
+                    .is_some_and(|defaults| !scope.local_defaults(defaults, &member).is_empty()))
+            .then_some(member);
+        }
+        self.forbids_aggregate_default(shape, namespace, Some(target))
+            .then(|| format!("{id}${name}"))
     }
 
     fn default_origin(

@@ -51,6 +51,11 @@ Negating it on the member gives `TraitTarget`. Missing parents give Java
 model errors. Rust checks optional applications against selector kinds
 and member containers, leaving attribute-dependent matches open.
 
+Java `4a9450b` rejects a trait on an input structure for `string`, `string
+:is(*)`, and `structure -[member]->`. Nested identity arms keep the same
+restriction. `operation :is(*, -[input]-> structure)` and `operation
+-[member, input]->` both accept the input through the `input` edge.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`
@@ -209,6 +214,11 @@ projected root. For `:not(< operation :recursive(:test(-[error]->
 Java rejects a documented client but accepts an undocumented client and
 both servers. Replacing `:test` with `:topdown` gives the same results.
 Rust retains the documented-client possibility through recursion.
+Moving the server test after `:recursive(-[error]-> structure)` still
+accepts both values in Java `4a9450b`, as do an unfiltered edge and the
+filters `[trait|error]`, `:test(structure)` and `:is(structure, blob)`.
+Testing for client instead rejects the client. Both values also pass with
+`:is(operation, service)` before the first projected root.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing

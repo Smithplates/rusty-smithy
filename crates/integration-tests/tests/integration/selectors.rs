@@ -315,6 +315,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not(< operation :recursive(:topdown(-[error]-> [trait|documentation][trait|error=other])) operation))", MISSING_ERROR, false; "possible recursive topdown rejects impossible value")]
 #[test_case("operation:test([id|name=A] :test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))", "@mark operation A {}\n@mark operation S { errors: [Missing] }", true; "passing gate cannot supply a failing gate")]
 #[test_case("operation:test([id|name=Z] :test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))", "@mark operation S { errors: [Missing] }\n@mark operation Z {}", true; "failing gate cannot hide a passing gate")]
+#[test_case("operation:test(:is([id|name=A], service) :test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))", "@mark operation A {}\n@mark operation S { errors: [Missing] }", true; "union gate distinguishes passing and failing operations")]
+#[test_case("operation:test(:each(service, :is([id|name=Z], blob)) :test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))", "@mark operation S { errors: [Missing] }\n@mark operation Z {}", true; "nested union gate distinguishes failing and passing operations")]
+#[test_case("operation:test(:is(< service, service) :test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))", "@mark operation A {}\n@mark operation S { errors: [Missing] }\nservice Api { operations: [A] }", true; "traversing union gate depends on actual neighbors")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation -[error]-> [trait|error=client]), [trait|error=server]))", MISSING_ERROR, true; "client cannot rule out itself on return")]
 #[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [trait|error=server])", MISSING_ERROR, false; "double negation retains client witness")]
 #[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [trait|error=client])", MISSING_ERROR, true; "double negation cannot manufacture server witness")]
@@ -541,6 +544,22 @@ fn incomplete_relationship_preserves_independent_errors(
 }
 
 #[test_case(":is(operation, string)", false; "union excludes structure")]
+#[test_case("string", false; "string excludes structure")]
+#[test_case("string :is(*)", false; "identity union preserves string prefix")]
+#[test_case("string :is(:is(*, structure), :test(*))", false; "nested filters preserve string prefix")]
+#[test_case("string :is(*) :is(*, [trait|documentation])", false; "chained unions preserve string prefix")]
+#[test_case("structure :is(:is(string, *))", true; "nested identity keeps compatible prefix")]
+#[test_case("operation :is(*, -[input]-> structure)", true; "mixed union traversal can reach structure")]
+#[test_case("operation :is(:is(*, -[input]->), string)", true; "nested traversal can leave original kind")]
+#[test_case("operation :is(*, -[input]-> string)", false; "incompatible traversal does not rescue identity arm")]
+#[test_case("operation :is(*, :test(-[input]-> structure))", false; "predicate traversal retains operation input")]
+#[test_case("structure -[member]->", false; "member edge cannot output structure")]
+#[test_case("structure -[member, member]->", false; "repeated member label still requires member")]
+#[test_case("operation :is(*, -[member]->)", false; "member edge does not rescue incompatible union prefix")]
+#[test_case("operation -[member, input]->", true; "mixed labels can output structure")]
+#[test_case("member <-[member]-", true; "reverse member traversal can reach a container")]
+#[test_case("string :is(:root(structure), *)", true; "root arm can reset incompatible prefix")]
+#[test_case("operation :is(-[input]->, *) string", false; "suffix still filters mixed union outputs")]
 #[test_case(":not(aggregateType)", false; "negated category excludes structure")]
 #[test_case(":test(string, member > string)", false; "predicate excludes incompatible starts")]
 #[test_case("operation -[input]-> structure", true; "traversal constrains output not starting kind")]
@@ -557,12 +576,42 @@ fn optional_trait_target_kinds(rule: &str, rejected: bool) {
     );
 }
 
+#[test_case("structure -[member]->", true; "member label reaches structure member")]
+#[test_case("structure :is(:is(-[member]->), string)", true; "nested member arm keeps compatible owner")]
+#[test_case("union :is(:is(-[member]->), string)", false; "nested member arm checks preceding owner")]
+#[test_case("union :is(*, structure) -[member]->", false; "identity cannot change member owner")]
+fn optional_trait_member_kinds(rule: &str, rejected: bool) {
+    let body = format!(
+        "@trait(selector: \"{rule}\") structure custom {{}}\n@mark structure S with [Missing] {{ x: String }}"
+    );
+    check_incomplete_relationship(
+        "structure:not(> [id='example#S$x'] [trait|example#custom])",
+        &body,
+        None,
+        rejected,
+    );
+}
+
+#[test_case("-[error]->", "server", false; "unfiltered recursive error")]
+#[test_case("-[error]-> structure", "server", false; "structure keeps recursive error pin")]
+#[test_case("-[error]-> [trait|error]", "server", false; "required trait keeps recursive error pin")]
+#[test_case("-[error]-> :test(structure)", "server", false; "predicate keeps recursive error pin")]
+#[test_case("-[error]-> :is(structure, blob)", "server", false; "union keeps recursive error pin")]
+#[test_case("-[error]-> structure", "client", true; "matching recursive error remains possible")]
+fn recursive_error_suffix(body: &str, value: &str, rejected: bool) {
+    let selector = format!(
+        "operation:test(-[error]-> :is([trait|error=client] :not(< operation :recursive({body}) [trait|error={value}]), [trait|error=server]))"
+    );
+    check_incomplete_relationship(&selector, MISSING_ERROR, None, rejected);
+}
+
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
 #[test_case("operation:test(:test(-[error]-> [id|name=A][trait|error=client]), :test(-[error]-> [id|name=B][trait|error=server]))"; "nested tests need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :not(:root(operation -[error]-> [id|name=B][trait|error=server])), [trait|error=server]))"; "client cannot rule out independent possible server")]
 #[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :not(< operation :recursive(-[error]-> [id|name=B][trait|error=server]) structure), [trait|error=server]))"; "client cannot rule out independent recursive server")]
+#[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :not(< operation :recursive(-[error]-> structure) [id|name=B][trait|error=server]), [trait|error=server]))"; "recursive suffix cannot rule out independent server")]
 #[test_case("operation:test(-[error]-> [id|name=A] :not(< operation -[error]-> [id|name=B][trait|error=client] < operation -[error]-> [id|name=A][trait|error=server]))"; "independent client and server remain possible together")]
 #[test_case("operation:test(:not(:not(-[error]-> [id|name=A][trait|error=client])), -[error]-> [id|name=B][trait|error=server])"; "double negation needs same error")]
 #[test_case("operation:test(:topdown(-[error]-> [id|name=A][trait|error=client]), -[error]-> [id|name=B][trait|error=server])"; "topdown needs same error")]
@@ -1268,6 +1317,10 @@ fn missing_error_predicates_share_root(predicate: &str) {
 #[test_case(512, "operation "; "gated projections 512")]
 #[test_case(1024, "operation "; "gated projections 1024")]
 #[test_case(1024, "operation [id|namespace=example] "; "multiple projection gates")]
+#[test_case(256, ":is(operation, service) "; "union projections 256")]
+#[test_case(512, ":is(operation, service) "; "union projections 512")]
+#[test_case(1024, ":is(operation, service) "; "union projections 1024")]
+#[test_case(1024, ":each(:is(operation, service) [id|namespace=example], blob) "; "nested union projections")]
 fn shared_projected_witnesses(count: usize, gate: &str) {
     check_distinct_errors(
         count,

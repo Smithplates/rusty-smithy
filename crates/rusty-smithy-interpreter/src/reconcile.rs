@@ -130,6 +130,10 @@ pub(super) struct Rejections {
 }
 
 impl Rejections {
+    pub(super) fn has_rejected_member(&self, name: &str) -> bool {
+        self.members.contains_key(name)
+    }
+
     fn rejected_members(&self, id: &str) -> HashSet<String> {
         self.members
             .keys()
