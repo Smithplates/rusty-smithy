@@ -255,8 +255,11 @@ length can contain or end in `01`, but cannot start with `0`.
 
 Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
 its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
-Rust retains these facts and the positive length bound for unresolved errors
-because `@error` guarantees a key. An unresolved input may have no keys:
+Java accepts `>= 3` and `!= 2` on the first key length of a client error.
+With `@B` as the only trait in namespace `a`, `a#B` has length three;
+its namespace and name each have length one. Rust retains these lower bounds
+for unresolved errors because `@error` guarantees a key. A length of two is
+impossible, but `2` can start a longer length. An unresolved input may have no keys:
 absence matches neither `= ''` nor `!= ''`.
 
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
