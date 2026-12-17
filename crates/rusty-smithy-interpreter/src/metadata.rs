@@ -253,7 +253,7 @@ impl<E> NodeResolver<'_, '_, E> {
         if !exists {
             let kind = match self.scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
-                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
+                Scope::File(_) => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
             };
             self.valid &= matches!(context, IdContext::ConflictId);
             (self.emit)(Diagnostic {
@@ -274,7 +274,7 @@ impl<E> NodeResolver<'_, '_, E> {
         let mut first_keys = BTreeMap::new();
         let mut fields = BTreeMap::new();
         for (key, value) in entries {
-            if matches!(self.scope, Scope::File { .. })
+            if matches!(self.scope, Scope::File(_))
                 && entries.len() > 1
                 && let Some(first) = duplicate_key(&mut first_keys, key)
             {
