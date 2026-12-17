@@ -936,18 +936,10 @@ fn assemble_pass<'d, E>(
         roots,
         &mut model,
         &declarations,
+        &parents,
         (&expansion, &rejected),
         &mut record,
     )?;
-    drop(mixins::inherit_shape_traits(
-        &mut model.traits,
-        &order,
-        &parents,
-        &exclusions,
-        &mut sources,
-        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
-        |id| !operation::is_relationship_trait(id),
-    ));
     let selected = graph.as_ref().and_then(|checks| checks.selected);
     if selected.is_none() {
         expansion.local_mixins.check_enum_occurrences(
@@ -1058,6 +1050,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         roots: PreparedRoots,
         model: &mut Model,
         declarations: &Declarations<'d>,
+        parents: &mixins::Parents<'a>,
         (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
         emit: &mut Emit<'_, E>,
     ) -> Result<(mixins::Exclusions, ValidationSources), E> {
@@ -1104,6 +1097,15 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         for (target, values) in traits {
             model.traits.entry(target).or_default().extend(values);
         }
+        drop(mixins::inherit_shape_traits(
+            &mut model.traits,
+            self.order,
+            parents,
+            &exclusions,
+            &mut sources,
+            |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+            |id| !operation::is_relationship_trait(id),
+        ));
         Ok((exclusions, sources))
     }
 

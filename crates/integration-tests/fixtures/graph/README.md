@@ -187,6 +187,13 @@ conflicting service does not change either direct or double-negated matches
 from the other service. With `Missing` defined, pinned Java reports
 `SingleOperationBinding` only in the conflicting closure for both names.
 
+Direct and root-based witnesses from several services can coexist even when
+a third service rejects a binding on a shared resource. Duplicate containment
+likewise affects only the closure with both paths; cycles still invalidate
+their back edges in every closure. Pinned Java reports `SingleOperationBinding`
+or `SingleResourceBinding` in the conflicting service after the unresolved
+operations are defined, without a `TraitTarget` on the valid witnesses.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`

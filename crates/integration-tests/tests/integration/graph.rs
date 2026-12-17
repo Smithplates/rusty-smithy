@@ -1223,26 +1223,104 @@ apply {target} @mark
     check_errors(&source, &errors);
 }
 
-#[test]
-fn declared_operation_evidence_keeps_witnesses_from_multiple_closures() {
-    check_errors(
+#[test_case("", "-[resource]-> resource -[operation]-> operation[id|name=Sibling]"; "two conflicting closures can supply distinct witnesses")]
+#[test_case("service C { operations: [Sibling], resources: [R] }", "-[resource]-> resource -[operation]-> operation[id|name=Sibling]"; "overlapping closure cannot hide the direct witness")]
+#[test_case("service C { operations: [Sibling], resources: [R] }", "-[resource]-> resource:not(:not(-[operation]-> operation[id|name=Sibling])) :root(operation[id|name=Sibling])"; "overlapping closure cannot hide the double-negated witness")]
+fn declared_operation_evidence_keeps_witnesses_from_multiple_closures(extra: &str, suffix: &str) {
+    let source = format!(
         r#"$version: "2.0"
 namespace example
-@trait(selector: "service[id|name=A]:test(-[operation]-> operation[id|name=Missing]):test(:root(service[id|name=B] -[operation]-> operation[id|name=Absent])) -[resource]-> resource -[operation]-> operation[id|name=Sibling]")
-structure mark {}
-service A { operations: [Missing, Read], resources: [R] }
-service B { operations: [Absent, Write], resources: [S] }
-resource R { operations: [Read, Sibling] }
-resource S { operations: [Write] }
-operation Read {}
-operation Write {}
-@mark operation Sibling {}
+@trait(selector: "service[id|name=A]:test(-[operation]-> operation[id|name=Missing]):test(:root(service[id|name=B] -[operation]-> operation[id|name=Absent])) {suffix}")
+structure mark {{}}
+service A {{ operations: [Missing, Read], resources: [R] }}
+service B {{ operations: [Absent, Write], resources: [S] }}
+resource R {{ operations: [Read, Sibling] }}
+resource S {{ operations: [Write] }}
+operation Read {{}}
+operation Write {{}}
+@mark operation Sibling {{}}
+{extra}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+        (Kind::MultipleBindings("example#Write".into()), "Write"),
+    ];
+    if !extra.is_empty() {
+        errors.push((Kind::MultipleBindings("example#Sibling".into()), "Sibling"));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("Other", "-[resource]-> resource -[resource]-> resource", false; "another service's duplicate containment cannot hide a child")]
+#[test_case("Other", "-[resource]-> resource:not(:not(-[resource]-> resource[id|name=Child])) :root(resource[id|name=Child])", false; "another service's duplicate containment cannot hide a double-negated child")]
+#[test_case("A", "-[resource]-> resource[id|name=R] -[resource]-> resource", true; "duplicate containment is rejected within its closure")]
+#[test_case("A", "-[resource]-> resource[id|name=R]:not(-[resource]-> resource[id|name=Child]) :root(resource[id|name=Child])", true; "duplicate containment still defeats single negation")]
+#[test_case("A", "-[resource]-> resource[id|name=R]:not(:not(-[resource]-> resource[id|name=Child])) :root(resource[id|name=Child])", true; "double negation cannot supply a duplicate child")]
+#[test_case("A", "-[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Leaf] <-[resource]- resource[id|name=R] -[resource]-> resource[id|name=Child]", true; "reverse traversal cannot escape the containment scope")]
+fn declared_operation_evidence_scopes_duplicate_containment(
+    service: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let witness = if service == "Other" {
+        MISSING_OPERATION_TEST
+    } else {
+        ":test(:root(service[id|name=Other] -[operation]-> operation[id|name=Missing]))"
+    };
+    let selector = format!("service[id|name={service}]{witness} {suffix}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Other {{ operations: [Missing, Absent], resources: [R] }}
+resource R {{ resources: [Child, Leaf] }}
+@mark resource Child {{}}
+resource Leaf {{}}
+service A {{ resources: [R, Child] }}
 "#,
+    );
+    let mut errors = vec![
+        (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+        missing_operation(),
+        (Kind::MultipleBindings("example#Child".into()), "Child"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Child".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case(":in"; "scoped resource is still a member of a set containing its original shape")]
+#[test_case(":test"; "scoped resource can be returned as a trait target")]
+fn declared_operation_evidence_preserves_scoped_resource_identity(predicate: &str) {
+    let selector = format!(
+        "service[id|name=A]:test(:root(service[id|name=Other] -[operation]-> operation[id|name=Missing])) -[resource]-> resource[id|name=R]{predicate}(:root(service[id|name=Other] -[resource]-> resource))"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Other {{ operations: [Missing], resources: [R] }}
+@mark resource R {{ resources: [Child] }}
+resource Child {{}}
+service A {{ resources: [R, Child] }}
+"#
+    );
+    check_errors(
+        &source,
         &[
             missing_operation(),
-            (Kind::UnknownTarget("example#Absent".into()), "Absent"),
-            (Kind::MultipleBindings("example#Read".into()), "Read"),
-            (Kind::MultipleBindings("example#Write".into()), "Write"),
+            (Kind::MultipleBindings("example#Child".into()), "Child"),
         ],
     );
 }
