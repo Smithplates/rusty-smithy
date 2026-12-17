@@ -126,6 +126,10 @@ resolved values. Rust evaluates local prefixes with the same choice until
 traversal. For example, `[trait|error=client] < operation` and
 `[trait|error=server] < operation` together always reach the declaring
 operation. Coverage is checked separately for each missing error.
+Java `4a9450b` accepts `operation:test(:is(-[error]-> [trait|error=client],
+-[error]-> [trait|error=server]))` and rejects its `:not` counterpart
+for both resolved values. Rust also combines these traversals when they
+reach the same unresolved error.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
