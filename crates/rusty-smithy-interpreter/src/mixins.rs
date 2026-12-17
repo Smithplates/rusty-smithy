@@ -1,6 +1,8 @@
 //! Only `with` edges participate in the dependency order, never data targets.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rusty_smithy_ast::is_valid_absolute_root_id;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
@@ -114,19 +116,34 @@ pub(super) fn expand<E>(
     Ok(())
 }
 
-fn inherit_traits(into: &mut Traits, from: &Traits) {
-    let local = match from.get(MIXIN) {
-        Some(Value::Object(config)) => config.get("localTraits"),
-        _ => None,
+fn local_traits(config: &Value, applied: &Traits) -> Result<HashSet<String>, String> {
+    let Value::Object(config) = config else {
+        return Err("expected an object".into());
     };
-    for (id, value) in from {
-        if id == MIXIN
-            || matches!(local, Some(Value::Array(ids)) if ids.iter().any(|v| matches!(v, Value::String(name) if name == id)))
-        {
-            continue;
-        }
-        drop(into.insert(id.clone(), value.clone()));
-    }
+    let Some(local) = config.get("localTraits") else {
+        return Ok(HashSet::new());
+    };
+    let Value::Array(ids) = local else {
+        return Err("expected localTraits to be an array".into());
+    };
+    ids.iter()
+        .map(|id| {
+            let Value::String(id) = id else {
+                return Err("localTraits entries must be strings".into());
+            };
+            if !is_valid_absolute_root_id(id) {
+                return Err(format!(
+                    "localTraits entry {id:?} must be an absolute trait ID"
+                ));
+            }
+            if !applied.contains_key(id) {
+                return Err(format!(
+                    "localTraits entry {id} must be applied directly to the mixin"
+                ));
+            }
+            Ok(id.clone())
+        })
+        .collect()
 }
 
 fn is_private_from(traits: &Traits, parent: &str, consumer: &str) -> bool {
@@ -155,12 +172,30 @@ fn check_parent<'a>(
 }
 
 // Operation and data targets depend on effective input, output and error traits.
-pub(super) fn inherit_shape_traits(
+pub(super) fn inherit_shape_traits<E>(
     traits: &mut BTreeMap<String, Traits>,
     ordered: &[&str],
     parents: &Parents,
     keyword: impl Fn(&str) -> Option<&'static str>,
-) {
+    mut invalid: impl FnMut(&str, Kind) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut exclusions = HashMap::new();
+    for (id, applied) in traits.iter() {
+        if let Some(config) = applied.get(MIXIN) {
+            match local_traits(config, applied) {
+                Ok(local) => {
+                    drop(exclusions.insert(id.clone(), local));
+                }
+                Err(reason) => invalid(
+                    id,
+                    Kind::InvalidMixinTrait {
+                        target: id.clone(),
+                        reason,
+                    },
+                )?,
+            }
+        }
+    }
     for &id in ordered {
         let Some(local_kind) = keyword(id) else {
             continue;
@@ -169,11 +204,17 @@ pub(super) fn inherit_shape_traits(
         let mut seen = BTreeSet::new();
         for parent in &parents[id] {
             if seen.insert(parent)
+                && let Some(local) = exclusions.get(parent)
                 && let Some(parent_kind) = keyword(parent)
                 && let Ok(values) =
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
-                inherit_traits(&mut inherited, values);
+                inherited.extend(
+                    values
+                        .iter()
+                        .filter(|(trait_id, _)| *trait_id != MIXIN && !local.contains(*trait_id))
+                        .map(|(trait_id, value)| (trait_id.clone(), value.clone())),
+                );
             }
         }
         if !inherited.is_empty() {
@@ -183,20 +224,25 @@ pub(super) fn inherit_shape_traits(
             }
         }
     }
+    Ok(())
 }
 
 impl Model {
     /// Expand the ordered mixin relationships of a decoded JSON AST.
     ///
     /// # Errors
-    /// Returns the first cycle, missing definition, private or incompatible mixin.
+    /// Returns the first cycle, invalid mixin trait, missing definition, private or incompatible mixin.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
         let ordered = order(parents, |id, pos| {
             Err(Kind::MixinCycle(parents[id][pos].clone()))
         })?;
-        inherit_shape_traits(&mut self.traits, &ordered, parents, |id| {
-            self.shapes.get(id).map(ResolvedShape::keyword)
-        });
+        inherit_shape_traits(
+            &mut self.traits,
+            &ordered,
+            parents,
+            |id| self.shapes.get(id).map(ResolvedShape::keyword),
+            |_, kind| Err(kind),
+        )?;
         for id in ordered {
             self.inherit(id, &parents[id]).map_err(|(_, kind)| kind)?;
         }

@@ -5,6 +5,27 @@
 
 use std::ops::Range;
 
+/// Returns whether `value` matches the Smithy identifier grammar.
+///
+/// Identifiers start with an ASCII letter or one or more underscores followed
+/// by an ASCII letter or digit. Remaining characters may also be underscores.
+#[must_use]
+pub fn is_valid_identifier(value: &str) -> bool {
+    !value.starts_with(|ch: char| ch.is_ascii_digit())
+        && !value.trim_start_matches('_').is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Returns whether `value` is an absolute shape ID without a member suffix.
+#[must_use]
+pub fn is_valid_absolute_root_id(value: &str) -> bool {
+    value.split_once('#').is_some_and(|(namespace, name)| {
+        namespace.split('.').all(is_valid_identifier) && is_valid_identifier(name)
+    })
+}
+
 /// A single file, before import lookup or model assembly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {

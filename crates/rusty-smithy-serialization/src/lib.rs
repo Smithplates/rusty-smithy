@@ -6,6 +6,7 @@ mod json;
 
 use std::collections::HashSet;
 
+use rusty_smithy_ast::is_valid_absolute_root_id;
 use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape,
     UNIT, is_prelude_id, prelude,
@@ -35,13 +36,10 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
-        let Some((namespace, name)) = id.split_once('#') else {
+        if !id.contains('#') {
             return Err(format!("expected absolute shape ID: {id}"));
-        };
-        if !namespace.split('.').all(is_valid_identifier)
-            || !is_valid_identifier(name)
-            || is_prelude_id(id)
-        {
+        }
+        if !is_valid_absolute_root_id(id) || is_prelude_id(id) {
             return Err(format!("invalid user shape ID: {id}"));
         }
         if let ResolvedShape::Enum(kind, members) = shape {

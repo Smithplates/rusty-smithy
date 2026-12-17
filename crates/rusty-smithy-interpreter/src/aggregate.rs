@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{EnumKind, Member, Shape, SimpleType, Target};
@@ -5,23 +6,51 @@ use rusty_smithy_ast::{EnumKind, Member, Shape, SimpleType, Target};
 use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, prelude};
 
 pub(super) enum Origin<'a> {
-    Named(&'a Shape),
+    Named(NamedOrigin<'a>),
     Inline(&'a Target, &'a std::ops::Range<usize>),
 }
 
-impl Origin<'_> {
-    pub(super) fn local_member(&self, shape: &ResolvedShape, index: usize) -> Option<&Member> {
-        let Self::Named(source) = self else {
-            return None;
-        };
-        let members = source.kind.members();
-        if source.mixins.is_empty() {
-            return members.get(index);
+pub(super) struct NamedOrigin<'a> {
+    shape: &'a Shape,
+    mixed_members: OnceCell<HashMap<&'a str, &'a Member>>,
+}
+
+impl<'a> NamedOrigin<'a> {
+    pub(super) const fn new(shape: &'a Shape) -> Self {
+        Self {
+            shape,
+            mixed_members: OnceCell::new(),
         }
-        let name = &shape.members().get(index)?.name;
-        members.iter().find(|m| m.name.value == *name)
     }
 
+    fn local_member(&self, shape: &ResolvedShape, index: usize) -> Option<&'a Member> {
+        if self.shape.mixins.is_empty() {
+            return self.shape.kind.members().get(index);
+        }
+        let name = &shape.members().get(index)?.name;
+        // Effective positions can differ from the positions in the declaration.
+        let members = self.mixed_members.get_or_init(|| {
+            let mut index = HashMap::new();
+            for member in self.shape.kind.members() {
+                let _ = index.entry(member.name.value.as_str()).or_insert(member);
+            }
+            index
+        });
+        members.get(name.as_str()).copied()
+    }
+
+    pub(super) fn member_name_span(
+        &self,
+        shape: &ResolvedShape,
+        index: Option<usize>,
+    ) -> &'a std::ops::Range<usize> {
+        index
+            .and_then(|i| self.local_member(shape, i))
+            .map_or(&self.shape.name.span, |member| &member.name.span)
+    }
+}
+
+impl Origin<'_> {
     fn span(
         &self,
         resolved: &ResolvedShape,
@@ -29,8 +58,8 @@ impl Origin<'_> {
         kind: &DiagnosticKind,
     ) -> &std::ops::Range<usize> {
         match self {
-            Self::Named(shape) => index.and_then(|i| self.local_member(resolved, i)).map_or(
-                &shape.name.span,
+            Self::Named(origin) => index.and_then(|i| origin.local_member(resolved, i)).map_or(
+                &origin.shape.name.span,
                 |member| {
                     if matches!(
                         kind,

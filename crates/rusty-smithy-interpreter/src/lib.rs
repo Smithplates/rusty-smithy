@@ -362,18 +362,33 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     }
     let mut defaults = BTreeMap::new();
     let mut enum_values = BTreeMap::new();
+    let mut mixin_locations = BTreeMap::new();
     let mut resolver = target::Resolver {
         declarations: &declarations,
         model: Model {
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),
-            traits: applications.finish(&mut defaults, &mut enum_values),
+            traits: applications.finish(&mut [
+                (defaults::ID, &mut defaults),
+                (ENUM_VALUE, &mut enum_values),
+                (mixins::MIXIN, &mut mixin_locations),
+            ]),
         },
         ordered: Vec::new(),
     };
-    mixins::inherit_shape_traits(&mut resolver.model.traits, &order, &mixins, |id| {
-        declarations.get(id).map(|d| d.shape.kind.keyword())
-    });
+    mixins::inherit_shape_traits(
+        &mut resolver.model.traits,
+        &order,
+        &mixins,
+        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+        |id, kind| {
+            emit(Diagnostic {
+                kind,
+                primary: mixin_locations[id].clone(),
+                related: None,
+            })
+        },
+    )?;
     applications.check_definitions(&resolver.model, emit)?;
     resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;
@@ -453,7 +468,7 @@ fn resolve_shapes<'a, E>(
                 resolver.ordered.push((
                     entry.key().clone(),
                     source,
-                    aggregate::Origin::Named(shape),
+                    aggregate::Origin::Named(aggregate::NamedOrigin::new(shape)),
                 ));
                 let _ = entry.insert(definition);
             }

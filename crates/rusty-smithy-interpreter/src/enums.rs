@@ -36,18 +36,14 @@ impl Model {
     ) -> Result<(), E> {
         for (root, source, origin) in ordered {
             let resolved = &self.shapes[root];
-            let (Origin::Named(shape), ResolvedShape::Enum(kind, members)) = (origin, resolved)
+            let (Origin::Named(origin), ResolvedShape::Enum(kind, members)) = (origin, resolved)
             else {
                 continue;
             };
-            // Mixed enums may need a local name scan to locate an effective member.
             let locate = |index: usize| {
                 let id = format!("{root}${}", members[index].name);
                 locations.get(&id).cloned().unwrap_or_else(|| {
-                    let span = origin
-                        .local_member(resolved, index)
-                        .map_or(&shape.name.span, |m| &m.name.span);
-                    SourceRange::new(source, span)
+                    SourceRange::new(source, origin.member_name_span(resolved, Some(index)))
                 })
             };
             let mut values = EnumValues::new(*kind);

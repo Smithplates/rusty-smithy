@@ -29,15 +29,12 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         for (root, source, origin) in ordered {
-            let Origin::Named(shape) = origin else {
+            let Origin::Named(origin) = origin else {
                 continue;
             };
             self.visit_defaults(root, |index, id, kind| {
                 let primary = locations.get(id).cloned().unwrap_or_else(|| {
-                    let span = index
-                        .and_then(|i| origin.local_member(&self.shapes[root], i))
-                        .map_or(&shape.name.span, |m| &m.name.span);
-                    SourceRange::new(source, span)
+                    SourceRange::new(source, origin.member_name_span(&self.shapes[root], index))
                 });
                 let related = if matches!(kind, Kind::DefaultMismatch(_)) {
                     index.and_then(|i| {

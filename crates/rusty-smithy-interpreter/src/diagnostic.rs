@@ -109,6 +109,13 @@ pub enum DiagnosticKind {
     MixinCycle(String),
     /// The referenced shape is not marked with `@mixin`.
     NotAMixin(String),
+    /// Invalid configuration of the `@mixin` trait.
+    InvalidMixinTrait {
+        /// Shape marked with the trait.
+        target: String,
+        /// Invalid configuration detail.
+        reason: String,
+    },
     /// Mixin and consuming shape have different types.
     MixinKind(String),
     /// An inherited member resolves to incompatible targets.
@@ -210,6 +217,9 @@ impl fmt::Display for DiagnosticKind {
             Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
             Self::MixinCycle(id) => write!(f, "cyclic mixin dependency on {id}"),
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
+            Self::InvalidMixinTrait { target, reason } => {
+                write!(f, "invalid @mixin on {target}: {reason}")
+            }
             Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
             Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),
             Self::MemberCaseConflict(id, earlier) => {

@@ -233,18 +233,16 @@ impl Applications {
 
     pub(super) fn finish(
         &mut self,
-        defaults: &mut BTreeMap<String, SourceRange>,
-        enum_values: &mut BTreeMap<String, SourceRange>,
+        locations: &mut [(&str, &mut BTreeMap<String, SourceRange>)],
     ) -> BTreeMap<String, Traits> {
         std::mem::take(&mut self.values)
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
-                if let Some((_, location)) = values.get(crate::defaults::ID) {
-                    drop(defaults.insert(target.clone(), location.clone()));
-                }
-                if let Some((_, location)) = values.get(ENUM_VALUE) {
-                    drop(enum_values.insert(target.clone(), location.clone()));
+                for (trait_id, spans) in &mut *locations {
+                    if let Some((_, location)) = values.get(*trait_id) {
+                        drop(spans.insert(target.clone(), location.clone()));
+                    }
                 }
                 (
                     target,
