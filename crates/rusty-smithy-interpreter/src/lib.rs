@@ -6,7 +6,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, EnumKind, Shape, ShapeKind, SimpleType, SpannedText, StatementKind,
+    Document, EntityPropertyKind, EnumKind, Shape, ShapeKind, SimpleType, SpannedText,
+    StatementKind,
 };
 
 mod aggregate;
@@ -412,6 +413,23 @@ impl<'a> Declaration<'a> {
 
     fn is_first(&self, file_index: usize, shape: &Shape) -> bool {
         self.file_index == file_index && std::ptr::eq(self.shape, shape)
+    }
+
+    fn has_single_authored_operation(&self) -> bool {
+        // Resolved operation sets and reconciled findings both erase repeats.
+        std::iter::once(self.shape)
+            .chain(self.repeats.values().copied())
+            .filter_map(|shape| match &shape.kind {
+                ShapeKind::Service(properties) => Some(properties),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|property| match &property.kind {
+                EntityPropertyKind::Operations(ids) => Some(ids.len()),
+                _ => None,
+            })
+            .sum::<usize>()
+            == 1
     }
 
     fn name_range(&self) -> SourceRange {
@@ -1139,7 +1157,9 @@ fn validate_relationships<'a, E>(
             model.check_entity_targets(
                 |target| declarations.contains_key(target),
                 &mut |id, edge, kind| {
-                    if entities.has_local_service_operation(model, parents, id, edge) {
+                    if entities.has_local_service_operation(model, parents, id, edge)
+                        && declarations[id].has_single_authored_operation()
+                    {
                         service = Some(id.to_owned());
                     }
                     report(id, edge, kind)

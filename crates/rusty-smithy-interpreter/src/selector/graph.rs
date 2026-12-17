@@ -207,32 +207,41 @@ impl<'a> Graph<'a> {
         }
         let mut valid = None;
         for (id, shape) in &model.shapes {
-            let mut strip = |role, target: &str| {
+            let mut mark_uncertain = |source, label, target: &str| {
                 if let Some(&dest) = self.ids.get(target) {
                     let _ = valid
                         .get_or_insert_with(|| self.clone())
                         .uncertain_edges
-                        .insert((self.ids[id], relationship_label(role), dest));
+                        .insert((source, label, dest));
                 }
             };
+            let namespace = crate::mixins::namespace(id);
             if let Some(entity) = shape.entity() {
                 for edge in entity.relationships() {
                     if model
                         .check_relationship(id, edge.role, edge.target)
                         .is_err()
                     {
-                        strip(edge.role, edge.target);
+                        mark_uncertain(self.ids[id], relationship_label(edge.role), edge.target);
                     }
                 }
             } else if let ResolvedShape::Operation(op) = shape {
-                let namespace = crate::mixins::namespace(id);
                 let is_mixin = model.is_mixin(id);
                 for (role, target) in op.relationships() {
                     if model
                         .check_operation_target(namespace, role, target, is_mixin)
                         .is_err()
                     {
-                        strip(role, target);
+                        mark_uncertain(self.ids[id], relationship_label(role), target);
+                    }
+                }
+            } else if let ResolvedShape::Map(members) = shape {
+                for member in members {
+                    if shape.is_map_key(&member.name)
+                        && let Some(target) =
+                            model.non_string_target(namespace, &member.target, None)
+                    {
+                        mark_uncertain(self.ids[&format!("{id}${}", member.name)], "", target);
                     }
                 }
             }

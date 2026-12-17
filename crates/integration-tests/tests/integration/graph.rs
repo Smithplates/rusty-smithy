@@ -449,6 +449,61 @@ string Text
     );
 }
 
+const MISSING_OPERATION_TEST: &str = ":test(-[operation]-> operation[id|name=Missing])";
+
+#[test_case("integer", MISSING_OPERATION_TEST, "key", ">", true; "placeholder cannot rely on a wrong kind map key")]
+#[test_case("string", MISSING_OPERATION_TEST, "key", ">", false; "placeholder can rely on a valid map key")]
+#[test_case("integer", "", "key", ">", false; "independent match does not cascade")]
+#[test_case("integer", MISSING_OPERATION_TEST, "value", ">", false; "a valid value edge to the same shape survives")]
+#[test_case(
+    "integer", MISSING_OPERATION_TEST, "key",
+    ":is(> integer, :not(> integer) :root(integer[id|name=Number]))",
+    true; "excluding a map key edge cannot create a negative match"
+)]
+fn declared_operation_evidence_checks_map_keys(
+    kind: &str,
+    operation_test: &str,
+    member: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{operation_test} -[operation]-> operation -[input]-> structure > member > map > member[id|member={member}] {suffix}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Request }}
+structure Request {{ table: Table }}
+map Table {{ key: Number, value: {value} }}
+@mark {kind} Number
+"#,
+        value = if member == "value" {
+            "Number"
+        } else {
+            "String"
+        },
+    );
+    let mut errors = Vec::new();
+    if kind == "integer" {
+        errors.push((Kind::InvalidMapKey("example#Number".into()), "Number"));
+    }
+    errors.push(missing_operation());
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Number".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case(
     "structure Request { table: Table }\nmap Table { key: Number, value: String }\n@mark integer Number",
     "key: Number", "key: String",
@@ -508,6 +563,46 @@ operation Read {{ input: Request }}
 
 fn missing_operation() -> (Kind, &'static str) {
     (Kind::UnknownTarget("example#Missing".into()), "Missing")
+}
+
+#[test_case("Missing", "", false; "single authored reference permits repair")]
+#[test_case("Missing", "service Api { operations: [Missing] }", true; "repeated service binding blocks repair")]
+#[test_case("Missing", "service Api { operations: [example#Missing] }", true; "absolute repeat also blocks repair")]
+#[test_case("Missing, Missing", "", true; "duplicate list entries block repair")]
+fn hypothetical_repair_requires_one_authored_reference(
+    operations: &str,
+    extra: &str,
+    rejected: bool,
+) {
+    let selector = "operation:test(<-[operation]- service)";
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure bound {{}}
+service Api {{ operations: [{operations}] }}
+@bound operation Read {{}}
+string Other
+"#
+    );
+    let service = parse_document(&source).unwrap();
+    let other = parse_document(&format!(
+        "$version: \"2.0\"\nnamespace example\nstring Other\n{extra}"
+    ))
+    .unwrap();
+    let report =
+        assemble_with_diagnostics(&[("service.smithy", &service), ("other.smithy", &other)]);
+    let mut errors = vec![missing_operation()];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Read".into(),
+                trait_id: "example#bound".into(),
+                selector: selector.into(),
+            },
+            "@bound",
+        ));
+    }
+    check_report(&source, report, &errors);
 }
 
 #[test_case("metadata key = false\nnamespace example.graph\nstring Repeat", Kind::MetadataConflict("key".into()); "metadata conflict")]

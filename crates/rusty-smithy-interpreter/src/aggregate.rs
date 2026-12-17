@@ -130,7 +130,7 @@ impl ResolvedShape {
         target == UNIT && !matches!(self, Self::Union(_) | Self::Enum(..))
     }
 
-    fn is_map_key(&self, name: &str) -> bool {
+    pub(super) fn is_map_key(&self, name: &str) -> bool {
         matches!(self, Self::Map(_)) && name == "key"
     }
 }
@@ -500,7 +500,7 @@ impl Model {
             .is_some_and(is_string_kind)
     }
 
-    fn non_string_target<'target>(
+    pub(super) fn non_string_target<'target>(
         &self,
         namespace: &str,
         target: &'target str,
