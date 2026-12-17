@@ -13,7 +13,7 @@ use rusty_smithy_ast::{
 
 use crate::lexer::{Kind, Token, next_token};
 
-use self::node::NodeContext;
+use self::node::{BlockChoices, NodeContext};
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -90,8 +90,10 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             }
             parser.parse_apply()?
         } else {
-            let annotations = parser.parse_annotations()?;
-            parser.parse_shape(has_namespace, annotations)?
+            parser.with_block_choices(|parser, choices| {
+                let annotations = parser.parse_annotations(choices)?;
+                parser.parse_shape(has_namespace, annotations, choices)
+            })?
         };
         statements.push(statement);
         parser.finish_statement(&mut statements)?;
@@ -201,14 +203,30 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn finish_statement(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
-        self.skip_space();
+    fn require_statement_end(&self) -> Result<(), ParseError> {
+        let token = if self.current.kind == Kind::Space {
+            &next_token(
+                self.source,
+                self.current.span.end,
+                self.supports_2_1_syntax(),
+            )
+        } else {
+            &self.current
+        };
         if !matches!(
-            self.current.kind,
+            token.kind,
             Kind::Newline | Kind::Comment | Kind::Documentation | Kind::Eof
         ) {
-            return Err(self.error("expected a line break"));
+            return Err(ParseError {
+                span: token.span.clone(),
+                message: "expected a line break",
+            });
         }
+        Ok(())
+    }
+
+    fn finish_statement(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
+        self.require_statement_end()?;
         self.skip_whitespace();
         statements.extend(self.documentation.drain(..).map(documentation_statement));
         Ok(())
@@ -264,6 +282,7 @@ impl<'a> Parser<'a> {
         &mut self,
         has_namespace: bool,
         annotations: Annotations,
+        choices: &mut BlockChoices,
     ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
             "apply" => return Err(self.error("cannot annotate an apply statement")),
@@ -291,7 +310,7 @@ impl<'a> Parser<'a> {
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), name_span.end)
         } else {
-            self.parse_aggregate(&self.source[keyword])?
+            self.parse_aggregate(&self.source[keyword], choices)?
         };
         Ok(Statement {
             span: start..end,
@@ -303,7 +322,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_aggregate(&mut self, keyword: &str) -> Result<(ShapeKind, usize), ParseError> {
+    fn parse_aggregate(
+        &mut self,
+        keyword: &str,
+        choices: &mut BlockChoices,
+    ) -> Result<(ShapeKind, usize), ParseError> {
         let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for aggregate")?;
@@ -314,7 +337,7 @@ impl<'a> Parser<'a> {
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
-            let annotations = self.parse_annotations()?;
+            let annotations = self.parse_annotations(choices)?;
             let index = self.parse_member_index()?;
             let name = self.expect(Kind::Identifier, "expected member name")?;
             if !member_names.insert(&self.source[name.clone()]) {
@@ -418,7 +441,7 @@ impl<'a> Parser<'a> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.parse_unique_key(&mut keys, "duplicate control key")?;
+            let key = self.parse_unique_key(|key| keys.insert(key), "duplicate control key")?;
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
@@ -489,8 +512,9 @@ mod tests {
     #[test_case("123456789012345678901234567890", "  "; "unbounded syntax")]
     fn preserves_member_index(digits: &str, gap: &str) {
         let input = format!("{{ @required {digits}.{gap}name: String }}");
-        let (ShapeKind::Structure { members, .. }, _) =
-            preview(&input).parse_aggregate("structure").unwrap()
+        let (ShapeKind::Structure { members, .. }, _) = preview(&input)
+            .with_block_choices(|parser, choices| parser.parse_aggregate("structure", choices))
+            .unwrap()
         else {
             panic!("expected structure");
         };
@@ -512,7 +536,9 @@ mod tests {
     #[test_case("1. @required ", "@"; "trait after index")]
     fn rejects_invalid_member_index(prefix: &str, token: &str) {
         let input = format!("{{ {prefix}name: String }}");
-        let error = preview(&input).parse_aggregate("structure").unwrap_err();
+        let error = preview(&input)
+            .with_block_choices(|parser, choices| parser.parse_aggregate("structure", choices))
+            .unwrap_err();
         assert_eq!(&input[error.span], token);
     }
 

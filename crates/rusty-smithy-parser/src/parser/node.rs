@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
@@ -18,6 +18,8 @@ pub(super) enum NodeContext {
 pub(super) struct BlockChoices {
     splits: Vec<usize>,
     alternative: Option<usize>,
+    preferred: Option<usize>,
+    deferred: Vec<(usize, usize)>,
 }
 
 impl BlockChoices {
@@ -29,14 +31,33 @@ impl BlockChoices {
         false
     }
 
-    // Try the last remaining block as an empty string. Its new continuation
-    // may tokenize differently, so discard all later choices.
+    // A duplicate can disappear by hiding either occurrence. Try the block
+    // that exposed the first key before enumerating unrelated later splits.
     fn retry(&mut self) -> bool {
-        let Some(start) = self.alternative.take() else {
+        let next = self.alternative.take();
+        let preferred = self.preferred.take();
+        if let Some(&(first, later)) = self.deferred.last()
+            && next.is_none_or(|start| start < first)
+        {
+            // Backtracking past the first key: try hiding the second one
+            // before touching any earlier blocks.
+            let _ = self.deferred.pop();
+            self.splits.retain(|&offset| offset < first);
+            self.splits.push(later);
+        } else if let Some(start) = next {
+            if let Some(first) = preferred
+                && first < start
+                && self.splits.last().is_none_or(|&last| last < first)
+            {
+                self.deferred.push((first, start));
+                self.splits.push(first);
+            } else {
+                self.splits.retain(|&offset| offset < start);
+                self.splits.push(start);
+            }
+        } else {
             return false;
-        };
-        self.splits.retain(|&offset| offset < start);
-        self.splits.push(start);
+        }
         true
     }
 }
@@ -72,15 +93,12 @@ impl Parser<'_> {
 
     pub(super) fn parse_unique_key(
         &mut self,
-        keys: &mut HashSet<String>,
+        insert: impl FnOnce(String) -> bool,
         duplicate_message: &'static str,
     ) -> Result<SpannedText, ParseError> {
         let key = self.decode_current_key()?;
-        if !keys.insert(key.value.clone()) {
-            return Err(ParseError {
-                span: key.span,
-                message: duplicate_message,
-            });
+        if !insert(key.value.clone()) {
+            return Err(self.error(duplicate_message));
         }
         let _ = self.advance();
         Ok(key)
@@ -96,38 +114,38 @@ impl Parser<'_> {
         decode_string(self.text()).ok_or_else(|| self.error(message))
     }
 
-    // One budget for the entire argument, including all nested arrays.
     pub(super) fn parse_node(&mut self, context: NodeContext) -> Result<Node, ParseError> {
+        self.with_block_choices(|parser, choices| parser.parse_value(0, context, choices))
+    }
+
+    // Keep alternatives until the enclosing statement parses. Members,
+    // traits and nested arrays all share the same retry budget.
+    pub(super) fn with_block_choices<T>(
+        &mut self,
+        parse: impl Fn(&mut Self, &mut BlockChoices) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
         const MAX_RETRIES: usize = 64;
         let start = self.current.span.start;
         let docs = self.documentation.len();
-        let dangling = self.dangling_documentation.len();
+        // An annotation can consume the last pending documentation group.
+        let dangling = self.dangling_documentation.len().saturating_sub(1);
+        let last = self.dangling_documentation.last().cloned();
         let adjacent = self.adjacent_documentation;
         let mut choices = BlockChoices::default();
         let mut first_error = None;
         let mut retries = 0;
         loop {
-            let result = if context == NodeContext::TraitShorthand {
-                self.parse_object(1, context, &mut choices)
-            } else {
-                self.parse_value(0, context, &mut choices)
-            };
-            let error = match result {
-                Ok(node) => {
-                    // A closing bracket or parenthesis inside a later block
-                    // can look like the end of the entire argument.
-                    let end = if context == NodeContext::TraitShorthand {
-                        self.current.span.end
-                    } else {
-                        node.span.end
-                    };
-                    if choices.alternative.is_none()
-                        || !after_trivia(&self.source[end..]).starts_with("\"\"\"")
-                    {
-                        return Ok(node);
+            let result = parse(self, &mut choices).and_then(|value| {
+                if choices.alternative.is_some() || !choices.deferred.is_empty() {
+                    self.require_statement_end()?;
+                    if after_trivia(&self.source[self.current.span.start..]).starts_with("\"\"\"") {
+                        return Err(self.error("unexpected text block after statement"));
                     }
-                    self.error("unexpected text block after node")
                 }
+                Ok(value)
+            });
+            let error = match result {
+                Ok(value) => return Ok(value),
                 Err(error) => error,
             };
             if retries == MAX_RETRIES || !choices.retry() {
@@ -137,6 +155,7 @@ impl Parser<'_> {
             let _ = first_error.get_or_insert(error);
             self.documentation.truncate(docs);
             self.dangling_documentation.truncate(dangling);
+            self.dangling_documentation.extend(last.clone());
             self.adjacent_documentation = adjacent;
             self.current = next_token(self.source, start, self.supports_2_1_syntax());
         }
@@ -220,13 +239,16 @@ impl Parser<'_> {
         Ok(node)
     }
 
-    pub(super) fn parse_trait_value(&mut self) -> Result<Node, ParseError> {
+    pub(super) fn parse_trait_value(
+        &mut self,
+        choices: &mut BlockChoices,
+    ) -> Result<Node, ParseError> {
         if matches!(self.current.kind, Kind::Identifier | Kind::Quoted)
             && self.is_followed_by_colon(self.current.span.end)
         {
-            self.parse_node(NodeContext::TraitShorthand)
+            self.parse_object(1, NodeContext::TraitShorthand, choices)
         } else {
-            self.parse_node(NodeContext::Ordinary)
+            self.parse_value(0, NodeContext::Ordinary, choices)
         }
     }
 
@@ -244,9 +266,19 @@ impl Parser<'_> {
         let start = self.current.span.start;
         let mut end = start;
         let mut entries = Vec::new();
-        let mut keys = HashSet::new();
+        let mut keys = HashMap::new();
         while self.current.kind != closing {
-            let key = self.parse_unique_key(&mut keys, "duplicate object key")?;
+            let key = self.parse_unique_key(
+                |key| {
+                    let origin = choices.alternative.filter(|&offset| offset >= start);
+                    if let Some(first) = keys.insert(key, origin) {
+                        choices.preferred = first;
+                        return false;
+                    }
+                    true
+                },
+                "duplicate object key",
+            )?;
             self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace();
