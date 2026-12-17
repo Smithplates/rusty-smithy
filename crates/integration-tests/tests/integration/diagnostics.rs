@@ -3,17 +3,18 @@
 use std::fmt::Write;
 use std::fs;
 
-use rusty_smithy_ast::StatementKind;
+use rusty_smithy_ast::{NodeKind, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, SourceRange, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use test_case::test_case;
 
+/// Project a Rust byte offset to Java's one-based line and UTF-16 column.
 pub(super) fn position(source: &str, offset: usize) -> String {
     let prefix = &source[..offset];
     let line = prefix.matches('\n').count() + 1;
-    let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+    let column = prefix.rsplit('\n').next().unwrap().encode_utf16().count() + 1;
     format!("{line}:{column}")
 }
 
@@ -90,9 +91,25 @@ fn matches_java_severity_and_location(case: &str, usable: bool) {
                     );
                 }
                 // Java anchors these single-member fixtures at the member name.
-                let member = source.find("x: ").unwrap();
-                assert_eq!(span.start, member + "x: ".len());
-                ("Target.UnresolvedShape", member)
+                let members = document
+                    .statements
+                    .iter()
+                    .find_map(|statement| {
+                        let StatementKind::Shape(shape) = &statement.kind else {
+                            return None;
+                        };
+                        let members = shape.kind.members();
+                        (!members.is_empty()).then_some(members)
+                    })
+                    .unwrap();
+                let [member] = members else {
+                    panic!("expected one member");
+                };
+                let Target::Relative(target) = &member.target else {
+                    panic!("expected a relative target");
+                };
+                assert_eq!(*span, target.span);
+                ("Target.UnresolvedShape", member.name.span.start)
             }
             other => panic!("unexpected finding {other:?}"),
         };
@@ -131,6 +148,54 @@ fn links_name_collisions_to_the_first_binding(body: &str, original: &str, repeat
 }
 
 #[test]
+fn rejects_member_import_matching_a_malformed_public_ast_declaration() {
+    let prefix = "$version: \"2.0\"\n// café\nnamespace consumer\nuse ";
+    let mut consumer = parse_document(&format!("{prefix}provider#Data")).unwrap();
+    let mut provider =
+        parse_document("$version: \"2.0\"\nnamespace provider\nstring Data").unwrap();
+    let files = [
+        ("consumer.smithy", &consumer),
+        ("provider.smithy", &provider),
+    ];
+    assert!(assemble(&files).is_ok());
+
+    let StatementKind::Use(import) = &mut consumer.statements.last_mut().unwrap().kind else {
+        panic!("expected an import");
+    };
+    import.value.push_str("$member");
+    let StatementKind::Shape(shape) = &mut provider.statements.last_mut().unwrap().kind else {
+        panic!("expected a shape declaration");
+    };
+    shape.name.value.push_str("$member");
+
+    let files = [
+        ("consumer.smithy", &consumer),
+        ("provider.smithy", &provider),
+    ];
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.source, "consumer.smithy");
+    assert_eq!(
+        strict.span,
+        prefix.len()..prefix.len() + "provider#Data".len()
+    );
+    assert_eq!(strict.message, "cannot import member provider#Data$member");
+
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        Kind::MemberImport("provider#Data$member".into())
+    );
+    assert_eq!(error.severity(), Severity::Error);
+    assert_eq!(error.primary.source, strict.source);
+    assert_eq!(error.primary.span, strict.span);
+    assert!(error.related.is_none());
+}
+
+#[test]
 fn links_each_use_of_a_missing_import_to_one_warning() {
     let source = "$version: \"2.0\"\nnamespace test\nuse missing#String\nstructure S { a: String b: String }";
     let document = parse_document(source).unwrap();
@@ -157,6 +222,32 @@ fn links_each_use_of_a_missing_import_to_one_warning() {
     }
     let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.source, warning.primary.source);
+    assert_eq!(strict.span, warning.primary.span);
+    assert_eq!(strict.message, "unknown import missing#String");
+}
+
+#[test]
+fn conflicting_import_keeps_the_first_unresolved_binding() {
+    let source = "$version: \"2.0\"\nnamespace test\nuse missing#String\nuse smithy.api#String\nstructure S { a: String }";
+    let document = parse_document(source).unwrap();
+    let files = [("test", &document)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [warning, collision, target] = report.diagnostics.as_slice() else {
+        panic!("expected one warning, one collision, and one target error");
+    };
+    assert_eq!(warning.kind, Kind::UnknownImport("missing#String".into()));
+    assert_eq!(warning.severity(), Severity::Warning);
+    assert_eq!(
+        collision.kind,
+        Kind::ConflictingImports("smithy.api#String".into(), "missing#String".into())
+    );
+    assert_eq!(collision.severity(), Severity::Error);
+    assert_eq!(collision.related.as_ref(), Some(&warning.primary));
+    assert_eq!(target.kind, Kind::UnknownTarget("missing#String".into()));
+    assert_eq!(target.severity(), Severity::Error);
+    assert_eq!(target.related.as_ref(), Some(&warning.primary));
+    let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.span, warning.primary.span);
     assert_eq!(strict.message, "unknown import missing#String");
 }
@@ -234,6 +325,36 @@ fn rejected_prelude_shape_cannot_define_a_metadata_target() {
     assert_eq!(strict.source, duplicate.primary.source);
     assert_eq!(strict.span, duplicate.primary.span);
     assert_eq!(strict.message, "duplicate shape ID smithy.api#String");
+}
+
+#[test]
+fn preserves_malformed_metadata_target_spelling_in_public_ast() {
+    let prefix = "$version: \"2.0\"\n// café\nmetadata ref = ";
+    let mut document = parse_document(&format!("{prefix}String")).unwrap();
+    let StatementKind::Metadata { value, .. } = &mut document.statements.last_mut().unwrap().kind
+    else {
+        panic!("expected metadata");
+    };
+    let NodeKind::ShapeId(id) = &mut value.kind else {
+        panic!("expected shape ID");
+    };
+    id.push_str("$bad#member");
+
+    let report = assemble_with_diagnostics(&[("test.smithy", &document)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownMetadataTarget("String$bad#member".into())
+    );
+    assert_eq!(error.primary.source, "test.smithy");
+    assert_eq!(
+        error.primary.span,
+        prefix.len()..prefix.len() + "String".len()
+    );
+    assert!(error.related.is_none());
 }
 
 #[test]

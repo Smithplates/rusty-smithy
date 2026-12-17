@@ -27,6 +27,13 @@ on separate lines before each body:
 | `service S { version: 1 }` | `Model` at 3:22 | Syntax error at `1` |
 | `resource R { read: String }` | `Target` at 3:1 | Invalid relationship at `String` |
 | `resource R { identifiers: { k: Integer } }` | `Target` | Invalid relationship at `Integer` |
+| Identifier targeting an operation or a dedicated input/output structure | `Target` | Invalid relationship at the target ID |
+| Identifier targeting a custom string or string enum | Model accepted | Model accepted |
+| Required matching member with `@resourceIdentifier(42)` | `Model` at the trait value | Invalid resource field; no implicit binding |
+| Two required output members explicitly binding `id` on `list` or `collectionOperations` | `ResourceIdentifierBinding` | Invalid resource field at the operation reference |
+| `list` output with one explicit identifier and a list of property structures | Model accepted | Model accepted |
+| `properties: {used: String unused: String}` with only `used` in operation output | `ResourceOperationInputOutput` at the resource | Invalid resource field at the second `String` |
+| `@trait service S {}` or `@trait resource R {}` | `TraitTarget` | Invalid trait definition at `@trait` |
 | `resource R { resources: [R] }` | `ResourceCycle` | Cycle at the reference |
 | `resource R { read: O }` then `operation O {}` | `ResourceLifecycle` | Missing `readonly` rejects `O` |
 | `service S { operations: [Missing] }` | `SyntacticShapeIdTarget` and `Target.UnresolvedShape` | One unknown-target error |

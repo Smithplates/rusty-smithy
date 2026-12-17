@@ -126,10 +126,9 @@ fn normalize_number(kind: &str, value: &mut Value) {
 }
 
 fn timestamp_key(text: &str) -> Option<Value> {
-    let date = parse_timestamp(text)?;
-    let seconds = date.timestamp();
+    let (seconds, millis) = parse_timestamp(text)?;
     let fraction = timestamp_fraction(text);
-    if date.timestamp_subsec_nanos() >= 1_000_000_000 {
+    if millis >= 1000 {
         // Epoch values cannot represent the intervening leap second.
         return Some(Value::String(format!("{seconds}:60.{fraction}")));
     }
