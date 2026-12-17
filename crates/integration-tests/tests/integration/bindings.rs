@@ -750,13 +750,35 @@ fn resource_candidates_use_the_application_file_scope(marker: &str) {
     assert!(model.traits["data#Key"].contains_key(&format!("tags#{marker}")));
 }
 
-#[test_case("structure S for R with [M] {$id}"; "resource-bound consumer")]
-#[test_case("structure S with [Keys M] {$id}"; "elided mixin consumer")]
-fn conflicting_elision_blocks_inherited_input_trait(consumer: &str) {
+#[test_case("data#A B"; "private first")]
+#[test_case("B data#A"; "private last")]
+#[test_case("data#A data#C"; "same private target twice")]
+fn checks_each_elided_parent_target(parents: &str) {
+    let api =
+        format!("{HEADER}@mixin structure B {{id: Integer}}\nstructure S with [{parents}] {{$id}}");
+    let doc = parse_document(&api).unwrap();
+    let data = parse_document(
+        "namespace data\n@private string Key\n@mixin structure A {id: Key}\n@mixin structure C {id: Key}",
+    ).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc), ("data", &data)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.kind, Kind::PrivateTarget("data#Key".into()));
+    assert_eq!(&api[finding.primary.span.clone()], "$id");
+}
+
+#[test_case("structure S for R with [M] {$id}", "M"; "resource-bound consumer")]
+#[test_case("structure S with [Keys M] {$id}", "M"; "elided mixin consumer")]
+#[test_case("structure S with [M Keys] {$id}", "Keys"; "input supplies first target")]
+#[test_case("structure S with [M Other Keys] {$id}", "Keys"; "input agrees with another provider")]
+#[test_case("structure S with [Other Keys M] {$id}", "Keys"; "input after conflict")]
+fn conflicting_elision_blocks_inherited_input_trait(consumer: &str, related: &str) {
     let source = format!(
         "{HEADER}resource R {{identifiers: {{id: String}}}}\n\
          @mixin structure Keys for R {{$id}}\n\
          @mixin @input structure M {{id: Integer}}\n\
+         @mixin structure Other {{id: Integer}}\n\
          {consumer}\nstructure View {{value: S}}"
     );
     let doc = parse_document(&source).unwrap();
@@ -767,7 +789,10 @@ fn conflicting_elision_blocks_inherited_input_trait(consumer: &str) {
     };
     assert!(matches!(finding.kind, Kind::ConflictingElision { .. }));
     assert_eq!(&source[finding.primary.span.clone()], "$id");
-    assert_eq!(&source[finding.related.as_ref().unwrap().span.clone()], "M");
+    assert_eq!(
+        &source[finding.related.as_ref().unwrap().span.clone()],
+        related
+    );
 }
 
 #[test_case("structure S for R with [A] {$id}", None; "unresolved resource target")]

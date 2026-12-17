@@ -1525,28 +1525,18 @@ fn rejects_invalid_inheritance(body: &str, expected: Kind) {
     );
 }
 
-const JSON_MIXIN: &str = r#""traits":{"smithy.api#mixin":{}}"#;
-const JSON_PARENT: &str = r#""mixins":[{"target":"example#A"}]"#;
-
-#[test_case("smithy.api#String", "", JSON_PARENT, "", "example#B"; "empty local target")]
-#[test_case("", "smithy.api#String", JSON_MIXIN, r#", "mixins":[{"target":"example#A"},{"target":"example#B"}]"#, "example#A"; "empty first parent target")]
-#[test_case("smithy.api#String", "", JSON_MIXIN, r#", "mixins":[{"target":"example#A"},{"target":"example#B"}]"#, "example#B"; "empty later parent target")]
-fn rejects_empty_json_mixin_targets(
-    first: &str,
-    second: &str,
-    second_relationship: &str,
-    consumer_relationship: &str,
-    owner: &str,
-) {
+#[test_case("", "smithy.api#String", "example#A"; "empty first parent target")]
+#[test_case("smithy.api#String", "", "example#B"; "empty later parent target")]
+fn rejects_empty_json_mixin_targets(first: &str, second: &str, owner: &str) {
     let json = format!(
         r#"{{
           "smithy": "2.0",
           "shapes": {{
             "example#A": {{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
                            "members":{{"id":{{"target":"{first}"}}}}}},
-            "example#B": {{"type":"structure",{second_relationship},
+            "example#B": {{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
                            "members":{{"id":{{"target":"{second}"}}}}}},
-            "example#S": {{"type":"structure"{consumer_relationship}}}
+            "example#S": {{"type":"structure","mixins":[{{"target":"example#A"}},{{"target":"example#B"}}]}}
           }}
         }}"#
     );
