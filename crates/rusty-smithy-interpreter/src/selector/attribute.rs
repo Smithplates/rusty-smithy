@@ -220,7 +220,9 @@ impl Attribute<'_> {
         // give those scalars fields or collection projections.
         let incomplete = vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
-            && !matches!(path, [Segment::Keys, Name("name" | "namespace"), next, ..] if *next != Segment::Length)
+            && !(vertex.required_trait.is_some()
+                && matches!(path, [Segment::Keys, ..])
+                && parts.is_empty())
             && !path
                 .windows(2)
                 .any(|pair| pair[0] == Segment::Length && pair[1] != Segment::Length);
