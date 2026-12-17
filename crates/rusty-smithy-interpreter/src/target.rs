@@ -193,6 +193,32 @@ impl<'a, 'd> Resolver<'a, 'd> {
         )
     }
 
+    fn inherits_member(
+        &self,
+        file: &FileResolver<'_, 'a>,
+        id: &str,
+        shape: &Shape,
+        parents: Option<&[String]>,
+        name: &str,
+    ) -> bool {
+        let Some(parents) = parents else {
+            return self.declarations[id].inherited.contains(name);
+        };
+        parents.iter().any(|p| {
+            self.declarations.get(p).is_some_and(|d| {
+                (d.inherited.contains(name) || d.members.contains_key(name))
+                    && crate::mixins::check_parent(
+                        id,
+                        shape.kind.keyword(),
+                        p,
+                        d.shape.kind.keyword(),
+                        file.traits.get(p),
+                    )
+                    .is_ok()
+            })
+        })
+    }
+
     fn resolve_members(
         &mut self,
         file: &FileResolver<'_, 'a>,
@@ -212,26 +238,9 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let binding = file.binding(shape, &self.model, diagnostics);
         for (index, member) in members.iter().enumerate() {
             let name = member.name.value.as_str();
-            let inherited = is_mixed
-                && parents.map_or_else(
-                    || self.declarations[id].inherited.contains(name),
-                    |parents| {
-                        parents.iter().any(|p| {
-                            self.declarations.get(p).is_some_and(|d| {
-                                (d.inherited.contains(name) || d.members.contains_key(name))
-                                    && crate::mixins::check_parent(
-                                        id,
-                                        shape.kind.keyword(),
-                                        p,
-                                        d.shape.kind.keyword(),
-                                        file.traits.get(p),
-                                    )
-                                    .is_ok()
-                            })
-                        })
-                    },
-                );
+            let inherited = is_mixed && self.inherits_member(file, id, shape, parents, name);
             let start = diagnostics.len();
+            let mut rejected_fields = Vec::new();
             let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
                 let result = file.elide(
                     &binding,
@@ -244,7 +253,10 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 let (target, rejected) = match result {
                     Elision::Resolved(id) => (id, false),
                     Elision::Inherited => (String::new(), false),
-                    Elision::Failed => (String::new(), true),
+                    Elision::Failed(fields) => {
+                        rejected_fields = fields;
+                        (String::new(), true)
+                    }
                 };
                 (target, rejected, Aggregate::default())
             } else if matches!(member.target, Target::EnumValue(_))
@@ -289,7 +301,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     .get(id)
                     .is_some_and(|d| !d.repeats.is_empty())
             {
-                rejections.record_member(name, &member.target, file);
+                rejections.record_member(name, &member.target, file, rejected_fields);
             }
             if rejected && inherited && parents.is_none() {
                 let _ = self
