@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
 
@@ -20,6 +21,17 @@ pub enum MetadataValue {
     Array(Vec<Self>),
     /// Values keyed by literal name.
     Object(BTreeMap<String, Self>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum NodeIssue<'a> {
+    Depth,
+    Number(&'a str),
+}
+
+pub(super) enum NodeStep<'a> {
+    Field(&'a str),
+    Index(usize),
 }
 
 pub(super) fn assemble_metadata<E>(
@@ -61,6 +73,65 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
+    /// Validate number spellings and container nesting throughout a resolved node.
+    ///
+    /// # Errors
+    /// Returns the first invalid number or container beyond the nesting limit.
+    pub fn validate_node(&self) -> Result<(), String> {
+        self.visit_node_issues(0, &mut Vec::new(), &mut |_, issue| {
+            Err(match issue {
+                NodeIssue::Depth => {
+                    format!(
+                        "node nesting exceeds {} containers",
+                        rusty_smithy_ast::MAX_NODE_DEPTH
+                    )
+                }
+                NodeIssue::Number(text) => format!("invalid node number: {text}"),
+            })
+        })
+    }
+
+    pub(super) fn node_issue(&self, depth: usize) -> Option<NodeIssue<'_>> {
+        match self {
+            Self::Array(_) | Self::Object(_) if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
+                Some(NodeIssue::Depth)
+            }
+            Self::Number(text) if !is_valid_number(text) => Some(NodeIssue::Number(text)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn visit_node_issues<'a, E>(
+        &'a self,
+        depth: usize,
+        path: &mut Vec<NodeStep<'a>>,
+        report: &mut impl FnMut(&[NodeStep<'a>], NodeIssue<'a>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(issue) = self.node_issue(depth) {
+            return report(path, issue);
+        }
+        let mut visit_child = |step, child: &'a Self| {
+            path.push(step);
+            let result = child.visit_node_issues(depth + 1, path, report);
+            let _ = path.pop();
+            result
+        };
+        match self {
+            Self::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    visit_child(NodeStep::Index(index), child)?;
+                }
+            }
+            Self::Object(fields) => {
+                for (name, child) in fields {
+                    visit_child(NodeStep::Field(name), child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Concatenate arrays or retain equal values. Return `false` on conflict
     /// and leave the original value unchanged.
     pub fn merge(&mut self, other: Self) -> bool {

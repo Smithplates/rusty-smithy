@@ -420,13 +420,11 @@ impl<'model, E> Visitor<'model, '_, E> {
         let Some(shape) = self.model.schema(id) else {
             return Ok(());
         };
-        if depth > rusty_smithy_ast::MAX_NODE_DEPTH {
-            return self.invalid(format!("{path}: excessive node nesting"));
+        if shape.kind == "document" {
+            return self.visit_open_node(value, path, depth);
         }
-        if let Value::Number(text) = value
-            && !is_valid_number(text)
-        {
-            return self.invalid(format!("{path}: invalid number {text:?}"));
+        if let Some(issue) = value.node_issue(depth) {
+            return self.invalid(node_issue_reason(path, issue));
         }
         let valid = match (shape.kind, value) {
             ("list", _) => matches!(value, Value::Array(_)),
@@ -441,7 +439,6 @@ impl<'model, E> Visitor<'model, '_, E> {
                     .enums
                     .contains(self.model, shape.id, kind, shape.members, value)
             }
-            ("document", _) => return Ok(()),
             ("timestamp", Value::String(text)) => parse_timestamp(text).is_some(),
             ("timestamp", Value::Number(text)) => {
                 // From 0001-01-01 inclusive to 10000-01-01 exclusive.
@@ -500,6 +497,32 @@ impl<'model, E> Visitor<'model, '_, E> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn visit_open_node(&mut self, value: &Value, path: &str, depth: usize) -> Result<(), E> {
+        use std::fmt::Write as _;
+
+        value.visit_node_issues(depth, &mut Vec::new(), &mut |steps, issue| {
+            if depth == 0
+                && let Some(metadata::NodeStep::Index(index)) = steps.first()
+            {
+                self.index = Some(*index);
+            }
+            let mut path = path.to_owned();
+            for step in steps {
+                match step {
+                    metadata::NodeStep::Field(name)
+                        if rusty_smithy_ast::is_valid_identifier(name) =>
+                    {
+                        write!(path, ".{name}")
+                    }
+                    metadata::NodeStep::Field(name) => write!(path, "[{name:?}]"),
+                    metadata::NodeStep::Index(index) => write!(path, "[{index}]"),
+                }
+                .expect("writing to String cannot fail");
+            }
+            self.invalid(node_issue_reason(&path, issue))
+        })
     }
 
     fn collection(
@@ -582,19 +605,24 @@ impl<'model, E> Visitor<'model, '_, E> {
         if recognized == entries.len() {
             return Ok(());
         }
-        for name in entries.keys() {
+        for (name, value) in entries {
             if self.cache.member(shape, name).is_none() {
+                let path = format!("{path}.{name}");
+                self.visit_open_node(value, &path, depth + 1)?;
                 (self.report)(
                     self.index,
-                    Kind::UnknownTraitField(
-                        self.target.into(),
-                        self.id.into(),
-                        format!("{path}.{name}"),
-                    ),
+                    Kind::UnknownTraitField(self.target.into(), self.id.into(), path),
                 )?;
             }
         }
         Ok(())
+    }
+}
+
+fn node_issue_reason(path: &str, issue: metadata::NodeIssue<'_>) -> String {
+    match issue {
+        metadata::NodeIssue::Depth => format!("{path}: excessive node nesting"),
+        metadata::NodeIssue::Number(text) => format!("{path}: invalid number {text:?}"),
     }
 }
 

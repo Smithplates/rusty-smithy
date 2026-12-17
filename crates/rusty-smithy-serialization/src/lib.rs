@@ -11,7 +11,6 @@ use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation,
     ResolvedShape, UNIT, is_prelude_id, prelude,
 };
-use rusty_smithy_parser::is_valid_number;
 
 pub use idl::to_idl;
 pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
@@ -197,7 +196,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
     model
         .metadata
         .values()
-        .try_for_each(|value| validate_value(value, 0))
+        .try_for_each(MetadataValue::validate_node)
 }
 
 fn validate_applications(
@@ -231,30 +230,10 @@ fn validate_applications(
             if model.is_mixin(id) {
                 return Err(DiagnosticKind::MixinTrait(id.clone()).to_string());
             }
-            validate_value(value, 0)?;
+            value.validate_node()?;
         }
     }
     Ok(())
-}
-
-fn validate_value(value: &MetadataValue, depth: usize) -> Result<(), String> {
-    match value {
-        MetadataValue::Object(_) | MetadataValue::Array(_)
-            if depth >= rusty_smithy_ast::MAX_NODE_DEPTH =>
-        {
-            Err("node nesting exceeds 64 containers".into())
-        }
-        MetadataValue::Object(entries) => entries
-            .values()
-            .try_for_each(|value| validate_value(value, depth + 1)),
-        MetadataValue::Array(items) => items
-            .iter()
-            .try_for_each(|value| validate_value(value, depth + 1)),
-        MetadataValue::Number(text) if !is_valid_number(text) => {
-            Err(format!("invalid node number: {text}"))
-        }
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]

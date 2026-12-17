@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fmt::Write};
 
+use rusty_smithy_ast::{MAX_NODE_DEPTH, NodeKind, StatementKind};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Severity, assemble, assemble_with_diagnostics,
 };
@@ -613,6 +614,29 @@ fn rejects_invalid_values_across_interchange(
     )])),
     "$[\"entry\"].amount"; "decimal in map union value"
 )]
+#[test_case(
+    "@trait document t", r#"[{"some.key":1}]"#, "+1",
+    MetadataValue::Array(vec![MetadataValue::Object(BTreeMap::from([(
+        "some.key".into(), MetadataValue::Number("+1".into())
+    )]))]),
+    "$[0][\"some.key\"]"; "nested number in open Document"
+)]
+#[test_case(
+    "@trait structure t { doc: Document }", "{doc:{item:1}}", "01",
+    MetadataValue::Object(BTreeMap::from([(
+        "doc".into(), MetadataValue::Object(BTreeMap::from([(
+            "item".into(), MetadataValue::Number("01".into())
+        )]))
+    )])),
+    "$.doc.item"; "nested number in Document member"
+)]
+#[test_case(
+    "@trait structure t {}", "{}", "1e+",
+    MetadataValue::Object(BTreeMap::from([(
+        "unknown".into(), MetadataValue::Array(vec![MetadataValue::Number("1e+".into())])
+    )])),
+    "$.unknown[0]"; "nested number in unknown field"
+)]
 fn rejects_malformed_constructed_trait_numbers(
     schema: &str,
     valid: &str,
@@ -636,6 +660,110 @@ fn rejects_malformed_constructed_trait_numbers(
     let wire_error = format!("invalid node number: {token}");
     assert_eq!(to_idl(&model).unwrap_err(), wire_error);
     assert_eq!(to_json_ast(&model).unwrap_err(), wire_error);
+}
+
+#[test_case("", MAX_NODE_DEPTH, MetadataValue::Null, true; "64 arrays with a scalar leaf")]
+#[test_case("", MAX_NODE_DEPTH, MetadataValue::Object(BTreeMap::new()), false; "65 containers with an empty object leaf")]
+#[test_case("doc", MAX_NODE_DEPTH - 1, MetadataValue::Null, true; "64 containers across a typed parent")]
+#[test_case("doc", MAX_NODE_DEPTH, MetadataValue::Null, false; "65 containers across a typed parent")]
+#[test_case("unknown", MAX_NODE_DEPTH - 1, MetadataValue::Null, true; "64 containers through unknown field")]
+#[test_case("unknown", MAX_NODE_DEPTH, MetadataValue::Null, false; "65 containers through unknown field")]
+fn constructed_open_nodes_share_wire_depth_limit(
+    field: &str,
+    arrays: usize,
+    leaf: MetadataValue,
+    accepted: bool,
+) {
+    let schema = match field {
+        "" => "document t",
+        "doc" => "structure t { doc: Document }",
+        _ => "structure t {}",
+    };
+    let doc = parse_document(&format!("{HEADER}@trait {schema}\n@t({{}}) string S")).unwrap();
+    let mut model = assemble(&[("depth", &doc)]).unwrap();
+    let value = (0..arrays).fold(leaf, |child, _| MetadataValue::Array(vec![child]));
+    let value = if field.is_empty() {
+        value
+    } else {
+        MetadataValue::Object(BTreeMap::from([(field.into(), value)]))
+    };
+    *model
+        .traits
+        .get_mut("example.schema#S")
+        .unwrap()
+        .get_mut("example.schema#t")
+        .unwrap() = value;
+    if accepted {
+        model.validate_trait_values().unwrap();
+        assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+        let idl = to_idl(&model).unwrap();
+        let doc = parse_document(&idl["example.schema.smithy"]).unwrap();
+        let report = assemble_with_diagnostics(&[("round-trip", &doc)]);
+        if field == "unknown" {
+            let [finding] = report.diagnostics.as_slice() else {
+                panic!("{:?}", report.diagnostics);
+            };
+            assert_eq!(finding.severity(), Severity::Warning);
+            assert!(
+                matches!(&finding.kind, DiagnosticKind::UnknownTraitField(_, _, path) if path == "$.unknown")
+            );
+        } else {
+            assert_eq!(report.diagnostics.as_slice(), []);
+        }
+        assert_eq!(report.model.unwrap(), model);
+    } else {
+        let path = if field.is_empty() {
+            "$".into()
+        } else {
+            format!("$.{field}")
+        };
+        let path = path + &"[0]".repeat(MAX_NODE_DEPTH - usize::from(!field.is_empty()));
+        assert_eq!(
+            model.validate_trait_values(),
+            Err(DiagnosticKind::InvalidTraitValue {
+                target: "example.schema#S".into(),
+                trait_id: "example.schema#t".into(),
+                reason: format!("{path}: excessive node nesting"),
+            })
+        );
+        let wire_error = format!("node nesting exceeds {MAX_NODE_DEPTH} containers");
+        assert_eq!(to_idl(&model).unwrap_err(), wire_error);
+        assert_eq!(to_json_ast(&model).unwrap_err(), wire_error);
+    }
+}
+
+#[test_case("document t", "$[1][0]"; "open root array")]
+#[test_case("list t { member: Document }", "$[1][0]"; "typed root array")]
+fn locates_constructed_open_node_in_merged_application(schema: &str, path: &str) {
+    let definition =
+        parse_document(&format!("{HEADER}@trait {schema}\n@t([[1]]) string S")).unwrap();
+    let application = format!("{HEADER}apply S @t([[2]])");
+    let mut doc = parse_document(&application).unwrap();
+    let StatementKind::Apply { traits, .. } = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected apply statement");
+    };
+    let NodeKind::Array(items) = &mut traits[0].value.as_mut().unwrap().kind else {
+        panic!("expected trait array");
+    };
+    let NodeKind::Array(nested) = &mut items[0].kind else {
+        panic!("expected nested array");
+    };
+    nested[0].kind = NodeKind::Number("+2".into());
+    let report = assemble_with_diagnostics(&[("definition", &definition), ("application", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(finding.primary.source, "application");
+    assert_eq!(&application[finding.primary.span.clone()], "@t([[2]])");
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::InvalidTraitValue {
+            target: "example.schema#S".into(),
+            trait_id: "example.schema#t".into(),
+            reason: format!("{path}: invalid number \"+2\""),
+        }
+    );
+    assert!(report.model.is_none());
 }
 
 #[test]
@@ -926,7 +1054,7 @@ fn validates_wide_objects_and_orders_unknown_fields() {
 
 #[test]
 fn traverses_recursive_schema_to_node_depth_limit() {
-    let depth = rusty_smithy_ast::MAX_NODE_DEPTH;
+    let depth = MAX_NODE_DEPTH;
     let value = format!(
         "{}{{}}{}",
         "{child:".repeat(depth - 1),

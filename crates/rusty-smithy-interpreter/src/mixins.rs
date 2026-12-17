@@ -2,16 +2,41 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry};
 
-use rusty_smithy_ast::is_valid_absolute_root_id;
+use rusty_smithy_ast::{Document, is_valid_absolute_root_id};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
+    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, ImportBinding, MetadataValue as Value,
+    Model, ResolvedMember, ResolvedService, ResolvedShape, Scope, ShapeId, SourceRange, Traits,
     indexes::{IDX, IndexLocations, is_constructible_trait},
+    shapes,
 };
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
 type Parents = BTreeMap<String, Vec<String>>;
+
+pub(super) fn collect_parents(
+    document: &Document,
+    namespace: &str,
+    imports: &BTreeMap<&str, ImportBinding<'_>>,
+    declarations: &Declarations<'_>,
+    mixins: &mut Parents,
+) {
+    let scope = Scope::File { namespace, imports };
+    for shape in shapes(document).filter(|s| !s.mixins.is_empty()) {
+        let id = format!("{namespace}#{}", shape.name.value);
+        if declarations
+            .get(&id)
+            .is_some_and(|d| std::ptr::eq(d.shape, shape))
+        {
+            let parents = shape
+                .mixins
+                .iter()
+                .map(|m| ShapeId::split(&m.value).resolve(scope, declarations).0)
+                .collect();
+            drop(mixins.insert(id, parents));
+        }
+    }
+}
 
 fn distinct_parents(parents: &[String]) -> impl Iterator<Item = (usize, &String)> {
     let mut seen = BTreeSet::new();

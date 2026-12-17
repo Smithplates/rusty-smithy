@@ -314,8 +314,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
 /// Findings follow declaration indexing, imports, mixin dependencies, traits, member
-/// targets, mixin expansion, enum values, indexes, aggregates, defaults, trait values,
-/// entities, then metadata.
+/// targets, mixin expansion, enum values, aggregates, defaults, the entity graph,
+/// indexes, trait values, resource bindings, then metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -418,24 +418,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     for &(source, document) in files {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, namespace, &declarations, emit)?;
-        let scope = Scope::File {
-            namespace,
-            imports: &imports,
-        };
-        for shape in shapes(document).filter(|s| !s.mixins.is_empty()) {
-            let id = format!("{namespace}#{}", shape.name.value);
-            if declarations
-                .get(&id)
-                .is_some_and(|d| std::ptr::eq(d.shape, shape))
-            {
-                let parents = shape
-                    .mixins
-                    .iter()
-                    .map(|m| ShapeId::split(&m.value).resolve(scope, &declarations).0)
-                    .collect();
-                drop(mixins.insert(id, parents));
-            }
-        }
+        mixins::collect_parents(document, namespace, &imports, &declarations, &mut mixins);
         bindings.push(imports);
     }
     let order = mixins::index(&mixins, &mut declarations, emit)?;
