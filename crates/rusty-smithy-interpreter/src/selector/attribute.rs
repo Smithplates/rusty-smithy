@@ -25,7 +25,7 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText { nonempty: bool },
-    LengthAtLeast(&'static str),
+    UnknownLength(usize),
     Traits(&'a Traits),
     PartialTraits(Option<(&'a str, &'a str)>),
     OptionalTraits,
@@ -56,21 +56,25 @@ impl Part<'_> {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Length) => out.push(Self::Length(n.to_string().len())),
+            (Self::UnknownLength(minimum), Length) => {
+                out.push(Self::UnknownLength(minimum.to_string().len()));
+            }
+            (Self::PartialId(Some(owner)), Length) => {
+                // The consumer ID is followed by '$' and a nonempty member name.
+                out.push(Self::UnknownLength(owner.encode_utf16().count() + 2));
+            }
             // An absolute ID contains at least a namespace, '#', and a name.
-            (Self::PartialId(_), Length) => out.push(Self::LengthAtLeast("3")),
-            (
-                Self::PartialTraits(Some(_))
-                | Self::UnknownText { nonempty: true }
-                | Self::LengthAtLeast(_),
-                Length,
-            ) => out.push(Self::LengthAtLeast("1")),
+            (Self::PartialId(None), Length) => out.push(Self::UnknownLength(3)),
+            (Self::PartialTraits(Some(_)) | Self::UnknownText { nonempty: true }, Length) => {
+                out.push(Self::UnknownLength(1));
+            }
             (
                 Self::PartialTraits(None)
                 | Self::UnknownText { nonempty: false }
                 | Self::OptionalTraits
                 | Self::UnknownNode,
                 Length,
-            ) => out.push(Self::LengthAtLeast("0")),
+            ) => out.push(Self::UnknownLength(0)),
             (Self::PartialId(Some(_)), Name("member"))
             | (Self::PartialId(None), Name("namespace" | "name")) => {
                 out.push(Self::UnknownText { nonempty: true });
@@ -135,7 +139,8 @@ impl Part<'_> {
 }
 
 impl Attribute<'_> {
-    fn length_bound_match(&self, minimum: &str) -> Option<bool> {
+    fn length_bound_match(&self, minimum: usize) -> Option<bool> {
+        let minimum = minimum.to_string();
         let digits = |value: &&str| value.as_bytes().iter().all(u8::is_ascii_digit);
         let possible = |value: &&str| {
             if value.starts_with('0') {
@@ -144,12 +149,12 @@ impl Attribute<'_> {
             // A nonzero prefix can gain digits, even when it is below the bound.
             !value.is_empty()
                 && digits(value)
-                && (self.operator == "^=" || !metadata::compare_numbers(value, minimum).is_lt())
+                && (self.operator == "^=" || !metadata::compare_numbers(value, &minimum).is_lt())
         };
         match self.operator {
             ">" | ">=" if !self.values.iter().any(|value| is_valid_number(value)) => Some(false),
-            ">" | ">=" => self.compare(minimum).then_some(true),
-            "<" | "<=" => (!self.compare(minimum)).then_some(false),
+            ">" | ">=" => self.compare(&minimum).then_some(true),
+            "<" | "<=" => (!self.compare(&minimum)).then_some(false),
             "=" | "^=" => (!self.values.iter().any(possible)).then_some(false),
             "$=" | "*=" => (!self.values.iter().any(digits)).then_some(false),
             "!=" => self
@@ -265,7 +270,7 @@ impl Attribute<'_> {
         if matches!(
             scalar,
             Some(
-                Part::PartialId(_) | Part::UnknownText { nonempty: true } | Part::LengthAtLeast(_)
+                Part::PartialId(_) | Part::UnknownText { nonempty: true } | Part::UnknownLength(_)
             )
         ) && self.values.contains(&"")
         {
@@ -276,11 +281,8 @@ impl Attribute<'_> {
                 _ => {}
             }
         }
-        if let Some(Part::LengthAtLeast(minimum)) = scalar {
-            // Absence also misses, so only a negative result survives an optional path.
-            return self
-                .length_bound_match(minimum)
-                .filter(|matched| !matched || !parts.is_empty());
+        if let [Part::UnknownLength(minimum)] = parts {
+            return self.length_bound_match(*minimum);
         }
         let matched = match self.operator {
             "" => !parts.is_empty(),
@@ -298,7 +300,7 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) => false,
-                Part::PartialId(_) | Part::UnknownText { .. } | Part::LengthAtLeast(_) => {
+                Part::PartialId(_) | Part::UnknownText { .. } | Part::UnknownLength(_) => {
                     self.operator == "!="
                         && self.values.first().is_some_and(|first| self.compare(first))
                 }
@@ -306,9 +308,15 @@ impl Attribute<'_> {
                 _ => self.compare(""),
             }),
         };
-        // Other traits can supply additional keys, values and fields.
-        if !matched && optional.is_some() && !self.selects_error() {
-            return None;
+        if !matched
+            && let Some(other) = optional
+            && !self.selects_error()
+        {
+            // Optional entries can rescue a miss only if their bounds allow it.
+            return match other {
+                Part::UnknownLength(minimum) => self.length_bound_match(minimum).filter(|m| !m),
+                _ => None,
+            };
         }
         Some(matched)
     }

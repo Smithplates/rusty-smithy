@@ -262,6 +262,12 @@ for unresolved errors because `@error` guarantees a key. A length of two is
 impossible, but `2` can start a longer length. An unresolved input may have no keys:
 absence matches neither `= ''` nor `!= ''`.
 
+Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
+On an unresolved error, neither the required key nor any additional key
+can have length two. Java also counts an inherited `x` on `example#S` as
+`example#S$x` (11 characters). With an unresolved mixin, Rust uses the
+consumer ID plus `$` and one character as the minimum member ID length.
+
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
 is text, not a projection. Both implementations match `[id|name|(first) ?= false]`
