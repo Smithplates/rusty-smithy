@@ -1081,29 +1081,6 @@ impl Graph<'_> {
         Self::union_states(states, &layers, goal, cache, |state| state.0)
     }
 
-    fn error_results<'a>(
-        &self,
-        mut states: States,
-        sections: impl IntoIterator<Item = &'a [Step<'a>]>,
-        goal: Goal,
-        evidence: Evidence,
-        cache: &mut ErrorCache,
-    ) -> Results {
-        let mut layers = Vec::new();
-        let mut plans = Plans::new();
-        for steps in sections {
-            layers.extend(self.error_layers(
-                &mut states,
-                steps,
-                evidence,
-                &cache.roots,
-                goal,
-                &mut plans,
-            ));
-        }
-        Self::resolve_states(states, &layers, goal, cache, |state| state.0)
-    }
-
     fn union_states(
         states: States,
         layers: &[Layer],
@@ -1118,16 +1095,6 @@ impl Graph<'_> {
             };
         }
         Layer::aggregate(layers, &Self::state_outputs(states, index), goal, cache)
-    }
-
-    fn resolve_states(
-        states: States,
-        layers: &[Layer],
-        goal: Goal,
-        cache: &mut ErrorCache,
-        index: impl Fn(ErrorState) -> usize,
-    ) -> Results {
-        Layer::resolve(layers, &Self::state_outputs(states, index), goal, cache)
     }
 
     fn state_outputs(states: States, index: impl Fn(ErrorState) -> usize) -> Results {

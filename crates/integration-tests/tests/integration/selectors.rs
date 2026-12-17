@@ -467,6 +467,17 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 
 #[test_case(PINNED_TOPDOWN, false; "pinned member prevents topdown disqualification")]
 #[test_case(PINNED_NEGATION, false; "pinned member defeats inner negation")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) :not([var|e] :not(-[error]-> [trait|error=client]))", false; "pure traversal sees pinned client")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) :not([var|e] :not(:root(operation -[error]-> [trait|error=client])))", false; "isolated root sees pinned client")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) :not([var|e] :root(operation :not(-[error]-> [trait|error=client])))", false; "rooted exclusion contradicts client pin")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) :not([var|e] :root(operation :not(-[error]-> [trait|error=server])))", true; "rooted exclusion permits client pin")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) :not([var|e] :not(:root(operation [var|e] -[error]-> [trait|error=client])))", true; "root cannot see outer capture")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) :not([var|e] :not(-[error]-> [trait|error=server]))", true; "pure traversal misses opposite pin")]
+#[test_case("operation :is(-[error]-> [trait|error=client] < operation, -[error]-> [trait|error=server] < operation) $x(*) [var|x]", false; "traversed arms converge before capture")]
+#[test_case("operation :test(-[error]-> [trait|error=client] < operation, -[error]-> [trait|error=server] < operation) $x(*) [var|x]", false; "traversed predicates cover both values")]
+#[test_case("operation :is(-[error]-> [trait|error=client], -[error]-> [trait|error=server] < operation) :is(< operation, operation) $x(*) [var|x]", false; "pure suffix converges before capture")]
+#[test_case("operation :is(-[error]-> [trait|error=client], -[error]-> [trait|error=server] < operation) $x(*) [var|x]", true; "distinct outputs cannot guarantee capture")]
+#[test_case("operation :test(-[error]-> [trait|error=client], -[error]-> [trait|error=server] < service) $x(*) [var|x]", true; "missing server witness prevents capture")]
 #[test_case(RETURNED_OPERATION, false; "operation remembers originating client")]
 #[test_case("operation $e(-[error]-> [trait|error=client, server] [trait|sensitive]) [var|e]", true; "unknown filter cannot prove captured presence")]
 #[test_case("operation $e(-[error]-> [trait|error=client] [trait|sensitive]) :not(-[error]-> [trait|error=client] :not(${e}))", true; "pinning client cannot prove an unrelated filter")]
@@ -565,7 +576,20 @@ fn streaming_error_choices(second: &str, rejected: bool) {
     let selector = format!(
         "operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name={second}]) :not([var|a|trait|error=client] [var|b|trait|error=server] $x(*))"
     );
-    let text = marked_selector_source(&selector, "@mark operation S { errors: [A, B] }");
+    conditional_error_pair(&selector, rejected);
+}
+
+#[test_case("operation $e(:is(-[error]-> [id|name=A] [trait|error=client], -[error]-> [id|name=B] [trait|error=server]) < operation) :not(${e} :test(-[error]-> [id|name=A] [trait|error=server]) :test(-[error]-> [id|name=B] [trait|error=client]))", false; "neither captured alternative survives")]
+#[test_case("operation $e(:is(-[error]-> [id|name=A] [trait|error=client], -[error]-> [id|name=B] [trait|error=server]) < operation) :not(${e} :test(-[error]-> [id|name=A] [trait|error=server]) :test(-[error]-> [id|name=B] [trait|error=server]))", true; "second captured alternative survives")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :not([@: @{var|a|trait|error}=client && @{var|b|trait|error}=server] [var|b|trait|error=client])", false; "second scoped pin contradicts projection")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :not([@: @{var|a|trait|error}=client && @{var|b|trait|error}=server] [var|b|trait|error=server])", true; "second scoped pin agrees with projection")]
+#[test_case("operation $e(-[error]->) :not([var|e|trait|(length)=0])", false; "all projected counts are positive")]
+#[test_case("operation $e(-[error]->) :not([@: 0 = @{var|e|trait|(length)}])", false; "reversed equality respects projected counts")]
+#[test_case("operation $e(-[error]->) :not([@: 1 > @{var|e|trait|(length)}])", false; "reversed ordering respects projected counts")]
+#[test_case("operation $e(-[error]->) :not([var|e|trait|(length)=0, 1])", true; "one possible count defeats negation")]
+#[test_case("operation :test(-[error]-> [id|name=A] [trait|error=client], -[error]-> [id|name=B] [trait|error=server]) $x(*) [var|x]", true; "different endpoints cannot cover a test")]
+fn conditional_error_pair(selector: &str, rejected: bool) {
+    let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
     let [a, b, rest @ ..] = report.diagnostics.as_slice() else {
@@ -576,9 +600,10 @@ fn streaming_error_choices(second: &str, rejected: bool) {
     assert_eq!(rest.len(), usize::from(rejected), "{report:?}");
     if let Some(error) = rest.first() {
         assert!(matches!(
-            error.kind,
-            DiagnosticKind::InvalidTraitTarget { .. }
+            &error.kind,
+            DiagnosticKind::InvalidTraitTarget { target, .. } if target == "example#S"
         ));
+        assert_eq!(&text[error.primary.span.clone()], "@mark");
     }
 }
 
@@ -681,30 +706,12 @@ fn streamed_error_effects(steps: &str, rejected: bool) {
 #[test_case("A", false; "aliases of a missing error share its value")]
 #[test_case("B", true; "distinct missing errors can differ")]
 fn captured_error_identity(other: &str, rejected: bool) {
-    let text = marked_selector_source(
+    conditional_error_pair(
         &format!(
             "operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name={other}]) [@: @{{var|a|trait|error}} = @{{var|b|trait|error}}]"
         ),
-        "@mark operation S { errors: [A, B] }",
+        rejected,
     );
-    let document = parse_document(&text).unwrap();
-    let report = assemble_with_diagnostics(&[("test", &document)]);
-    assert_eq!(
-        report.diagnostics.len(),
-        2 + usize::from(rejected),
-        "{report:?}"
-    );
-    assert!(
-        matches!(&report.diagnostics[0].kind, DiagnosticKind::UnknownTarget(id) if id == "example#A")
-    );
-    assert!(
-        matches!(&report.diagnostics[1].kind, DiagnosticKind::UnknownTarget(id) if id == "example#B")
-    );
-    if rejected {
-        assert!(
-            matches!(&report.diagnostics[2].kind, DiagnosticKind::InvalidTraitTarget { target, .. } if target == "example#S")
-        );
-    }
 }
 
 #[test_case("1", true; "lower bound cannot distinguish a possible count")]
@@ -757,18 +764,7 @@ fn resolved_error_trait_key_sets(extra: &str, rejected: Option<&str>) {
 #[test_case("operation $e(:is(-[error]-> [id|name=A] [trait|error=client], -[error]-> [id|name=B] [trait|error=server]) < operation) [var|e]"; "independent conditions cannot prove captured presence")]
 #[test_case("operation $e(-[error]-> [id|name=A] [trait|error=client] < operation) :not(${e} -[error]-> [id|name=B] [trait|error=server])"; "originating client does not constrain another error")]
 fn separate_errors_cannot_complete_each_others_union(selector: &str) {
-    let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
-    let document = parse_document(&text).unwrap();
-    let report = assemble_with_diagnostics(&[("test", &document)]);
-    let [first, second, error] = report.diagnostics.as_slice() else {
-        panic!("{report:?}")
-    };
-    assert!(matches!(&first.kind, DiagnosticKind::UnknownTarget(id) if id == "example#A"));
-    assert!(matches!(&second.kind, DiagnosticKind::UnknownTarget(id) if id == "example#B"));
-    assert!(
-        matches!(&error.kind, DiagnosticKind::InvalidTraitTarget {target, ..} if target == "example#S")
-    );
-    assert_eq!(&text[error.primary.span.clone()], "@mark");
+    conditional_error_pair(selector, true);
 }
 
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
