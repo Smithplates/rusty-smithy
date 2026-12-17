@@ -5,8 +5,9 @@ by production. Each row groups related rules and cites the checks they share.
 Links point to test sources. Run `cargo test --locked --workspace FILTER`
 with a test name from the source. For Java comparisons, use the
 [assembly runner](../assembly/check.sh) and [named-aggregate checks][java-aggregates].
-The three **2.1** rows require version
-`2.1` or bare `2`.
+The **2.1** rows require version `2.1` or bare `2`. They include the
+[hex tag grammar](https://smithy.io/2.0/spec/idl.html#hex-tag) defined
+separately from the main ABNF.
 
 | Productions | Positive example and projection | Near miss and diagnostic |
 | --- | --- | --- |
@@ -20,6 +21,7 @@ The three **2.1** rows require version
 | `QuotedText`, `QuotedChar`, `EscapedChar`, `UnicodeEscape`, `Hex`, `Escape` | [Quoted token ranges][lexer], [escapes and surrogate decoding][literal] | [Non-hex Unicode and invalid key escape spans and messages][lexical] |
 | `TextBlock`, `TextBlockContent`, `ThreeDquotes` | [CRLF normalization, indentation and raw range][lexical] | [Parser spans and messages for missing opening newline, two closing quotes and invalid escape][rust-block-errors]; [pinned Java opener and closer diagnostics][java-block-errors] |
 | **2.1:** `TaggedStringLiteral`, `RawQuotedText`, `RawQuotedChar`, `RawTextBlock`, `RawTextBlockContent` | [Tagged quoted strings and raw blocks vs ordinary values][tagged] | [Parser spans and messages for missing opening newline, two closing quotes, malformed raw quoted strings and invalid tag payloads][rust-raw-block-errors]; [pinned Java 2.1 opener and closer diagnostics][java-block-errors]; [2.0 rejection at `#`][nodes] |
+| **2.1:** `HexContent`, `HexPair` | [Hex block resumes after a comment][hex-content] | [Space, comma or comment splitting a pair][hex-pair] |
 | `NamespaceStatement`, `UseSection`, `UseStatement` | [Namespace and ordered import ranges][headers] | [Empty component, unqualified or member import][parser] |
 | `ShapeStatements`, `ShapeOrApplyStatement`, `ShapeStatement`, `Shape` | [Declaration, singular apply and block apply order][traits] | [Annotated apply or late import][traits] |
 | `SimpleShape`, `SimpleTypeName` | [Each keyword through JSON reload][shapes] | [Uppercase keyword spans and `expected supported shape type` in `parses_simple_shape_keywords`][shapes] |
@@ -99,4 +101,6 @@ The three **2.1** rows require version
 [rust-raw-block-errors]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L565-L602
 [shapes]: ../../tests/integration/shapes.rs
 [tagged]: ../../../rusty-smithy-parser/src/parser/tagged.rs
+[hex-content]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L534-L541
+[hex-pair]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L584-L587
 [traits]: ../../tests/integration/traits.rs

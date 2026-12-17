@@ -354,6 +354,10 @@ fn ordinary_control_recovery_bounds_container_depth(depth: usize, message: &str,
 #[test_case(MALFORMED_CONTROL_BEFORE_AMBIGUOUS_TAG, "2", 12..13, "expected node value"; "retry complete array tag with early and late bare major")]
 #[test_case("$x:[#re\"ok\" ! String#re \"\"\"\nnext\" \"\"\"\n}\n\"\"\"]\n", "2.1", 12..13, "expected node value"; "retry tag initially parsed as a qualified ID")]
 #[test_case("$x:[#re\"ok\" ! #re\"\"\"\nnext\" \"\"\"\n}\n$version:\"2.0\"\n\"\"\"]\n", "2.1", 12..13, "expected node value"; "retried array tag before a block hiding legacy version")]
+#[test_case("$x:#re\"ok\"\n$y:\"\\q\"\n", "2.1", 14..18, "invalid string literal"; "closed invalid escape before explicit minor")]
+#[test_case("$x:#re\"ok\"\n$y:\"\\q\"\n", "2", 14..18, "invalid string literal"; "closed invalid escape before bare major")]
+#[test_case("$x:#re\"ok\"\n$y:\"\"\"\n\\q\n\"\"\"\n", "2.1", 14..24, "invalid string literal"; "closed invalid block before explicit minor")]
+#[test_case("$x:#re\"ok\"\n$y:\"\"\"\n\\q\n\"\"\"\n", "2", 14..24, "invalid string literal"; "closed invalid block before bare major")]
 fn diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
@@ -616,19 +620,12 @@ fn numeric_tag_body_uses_declared_grammar(
     assert_eq!(error.span, span);
 }
 
-#[test_case("2.1"; "explicit minor")]
-#[test_case("2"; "bare major")]
-fn invalid_nested_tag_before_late_version(version: &str) {
-    let source = format!("$extra: [#hex \"zz\"]\n$version: \"{version}\"");
-    let error = parse_document(&source).unwrap_err();
-    assert_eq!(error.message, "expected hexadecimal byte pairs");
-    assert_eq!(&source[error.span], "\"zz\"");
-}
-
-#[test_case("2.1"; "explicit minor")]
-#[test_case("2"; "bare major")]
-fn later_version_does_not_allow_legacy_tokenization(version: &str) {
-    let source = format!("$extra: [String#hex\"zz\"]\n$version: \"{version}\"");
+#[test_case("#hex \"zz\"", "2.1"; "nested tag explicit minor")]
+#[test_case("#hex \"zz\"", "2"; "nested tag bare major")]
+#[test_case("String#hex\"zz\"", "2.1"; "no legacy tokenization explicit minor")]
+#[test_case("String#hex\"zz\"", "2"; "no legacy tokenization bare major")]
+fn invalid_nested_tag_before_late_version(value: &str, version: &str) {
+    let source = format!("$extra: [{value}]\n$version: \"{version}\"");
     let error = parse_document(&source).unwrap_err();
     assert_eq!(error.message, "expected hexadecimal byte pairs");
     assert_eq!(&source[error.span], "\"zz\"");

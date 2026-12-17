@@ -824,9 +824,15 @@ impl<'a> Parser<'a> {
         let mut recovery_start = start;
         let mut recoverable = duplicate;
         let value = self.parse_control_delimiter().and_then(|()| {
-            // A container can supply its own boundary even if an element
-            // fails to parse. A malformed scalar has no such boundary.
-            recoverable |= matches!(self.current.kind, Kind::LeftBracket | Kind::LeftBrace);
+            match self.current.kind {
+                Kind::LeftBracket | Kind::LeftBrace => recoverable = true,
+                // A closed string has a lexical boundary even if decoding fails.
+                Kind::Quoted | Kind::TextBlock => {
+                    recovery_start = self.current.span.end;
+                    recoverable = true;
+                }
+                _ => {}
+            }
             let value = self.parse_node(context)?;
             if let Err(error) = self.require_statement_end() {
                 // Keep the grammar's value boundary so adjacent strings
