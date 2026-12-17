@@ -26,7 +26,8 @@ on separate lines unless noted. `/` separates files.
 | `structure S { z: String a: Integer }` / reversed members | `Model` error | Merge, first order |
 | `map S { value: Integer key: String }` / reversed members | Merge | Merge, first order |
 | `operation O { errors: [A B] }` / reversed errors | Merge, identical JSON in both orders | Merge, first error order |
-| Equivalent mixin `M` reverses its structure members or operation errors; the consumer is co-located with one declaration | Structure `M` conflicts in both orders. Operation `M` merges and serializes errors in the same order both times. | Compatible `M` and the consumer both keep the first effective order in either run |
+| `@mixin operation M { errors: [A B] }` / reversed errors beside `operation O with [M] {}` | `M` and `O` followed the last declaration in `getErrorsSet()`; IDL and JSON wrote `[A B]` in both orders | Both follow the first declaration. As in Java, `O` introduces no errors. |
+| Equivalent structure mixin `M` reverses its members beside a consumer | Structure `M` conflicts in both orders. | `M` and the consumer both keep the first effective order. |
 | `operation S with [b#M] {}` / same with `errors: [b#E]`, where `M` supplies private `b#E` | Equivalent duplicate note and `PrivateAccess` in both orders | `PrivateInheritedOperationError` and `UnknownTarget`, no conflict in either order |
 | Same pair with explicit private `b#Other` instead | `Model` conflict in both orders | Also `IncompatibleShape` in both orders |
 | Private `b#E` inherited from `b#M` through `a#Bridge` into `b#S`, repeated with explicit `errors: [E]` | Equivalent duplicate note and `PrivateAccess` on `Bridge` only | `PrivateInheritedOperationError` on `Bridge` only; compare accepted and rejected IDs together without restoring rejected edges |

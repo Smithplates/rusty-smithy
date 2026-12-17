@@ -832,6 +832,15 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case(":is(operation, string)", false; "union excludes structure")]
 #[test_case("string", false; "string excludes structure")]
 #[test_case("string :is(*)", false; "identity union preserves string prefix")]
+#[test_case(":test(:is(*) string)", false; "test checks string after identity union")]
+#[test_case(":not(:is(*) structure)", false; "negation checks structure after identity union")]
+#[test_case(":in(:is(*) string)", false; "membership checks string after identity union")]
+#[test_case(":test(:is(:each(*, string), :test(> member)) string)", false; "nested local predicate union preserves input")]
+#[test_case(":not(:is(operation, *) :is(structure, service) aggregateType)", false; "chained local unions keep definite predicate match")]
+#[test_case(":test(:is(*, [trait|documentation]) structure)", true; "local union permits compatible suffix")]
+#[test_case(":not(:is([trait|documentation], string) structure)", true; "unknown local arm cannot guarantee match")]
+#[test_case(":test(:is(*, >) member)", true; "traversing arm can change predicate suffix kind")]
+#[test_case(":test(:is(:is(*, :root(string)), blob) string)", true; "nested root arm need not preserve input")]
 #[test_case("string :is(:is(*, structure), :test(*))", false; "nested filters preserve string prefix")]
 #[test_case("string :is(*) :is(*, [trait|documentation])", false; "chained unions preserve string prefix")]
 #[test_case("structure :is(:is(string, *))", true; "nested identity keeps compatible prefix")]
@@ -841,6 +850,15 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("operation :is(*, :test(-[input]-> structure))", false; "predicate traversal retains operation input")]
 #[test_case("structure -[member]->", false; "member edge cannot output structure")]
 #[test_case("structure -[member, member]->", false; "repeated member label still requires member")]
+#[test_case("structure -[member, operation]->", false; "member and operation cannot emit structure")]
+#[test_case("structure -[member, unknown]->", false; "unknown label cannot broaden member destinations")]
+#[test_case("service -[operation, resource]->", false; "entity relationships exclude structure")]
+#[test_case("resource -[identifier, read, collectionOperation, instanceOperation, bound]->", false; "resource bindings and identifiers exclude structure")]
+#[test_case("operation -[unknown, output]->", true; "unknown label cannot hide output structure")]
+#[test_case("operation -[operation, error]->", true; "mixed error label permits structure")]
+#[test_case("resource -[identifier, property]->", true; "property permits structure data target")]
+#[test_case("structure -[member, mixin]->", true; "mixed mixin label keeps structure kind")]
+#[test_case("string -[member, trait]->", true; "trait link may reach structure definition")]
 #[test_case("operation :is(*, -[member]->)", false; "member edge does not rescue incompatible union prefix")]
 #[test_case("operation -[member, input]->", true; "mixed labels can output structure")]
 #[test_case("member <-[member]-", true; "reverse member traversal can reach a container")]
@@ -980,7 +998,20 @@ fn scoped_incomplete_traits(edge: &str, body: &str, filter: &str, rejected: bool
     );
 }
 
+#[test_case("service -[member, operation]->", "operation S with [Missing] {}", true; "operation survives mixed member labels")]
+#[test_case("resource -[unknown, read]->", "operation S with [Missing] {}", true; "lifecycle survives unknown label")]
+#[test_case("resource -[member, instanceOperation]->", "operation S with [Missing] {}", true; "instance operation alias retains operation")]
+#[test_case("resource -[member, collectionOperation]->", "operation S with [Missing] {}", true; "collection operation retains operation")]
+#[test_case("structure -[member, unknown]->", "operation S with [Missing] {}", false; "unknown label cannot invent an operation")]
+#[test_case("resource -[member, identifier]->", "enum S with [Missing] { A }", true; "identifier permits string enum destination")]
+fn optional_trait_mixed_destinations(rule: &str, target: &str, rejected: bool) {
+    let body = format!("@trait(selector: \"{rule}\") structure custom {{}}\n@mark {target}");
+    check_incomplete_relationship(":not([trait|example#custom])", &body, None, rejected);
+}
+
 #[test_case("structure -[member]->", true; "member label reaches structure member")]
+#[test_case("structure -[operation, member]->", true; "operation label does not exclude members")]
+#[test_case("structure -[unknown, member]->", true; "unknown label does not exclude members")]
 #[test_case("structure :is(:is(-[member]->), string)", true; "nested member arm keeps compatible owner")]
 #[test_case("union :is(:is(-[member]->), string)", false; "nested member arm checks preceding owner")]
 #[test_case("union :is(*, structure) -[member]->", false; "identity cannot change member owner")]

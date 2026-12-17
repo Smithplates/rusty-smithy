@@ -463,12 +463,7 @@ fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> 
 impl Step<'_> {
     fn permits_kind(&self, kind: &str, input: bool, owner: bool) -> bool {
         match self {
-            Self::Neighbor(false, labels) if kind == "member" => {
-                owner && (labels.is_empty() || labels.contains(&"member"))
-            }
-            Self::Neighbor(false, labels) => {
-                labels.is_empty() || labels.iter().any(|&label| label != "member")
-            }
+            Self::Neighbor(false, labels) => graph::permits_destination(labels, kind, input, owner),
             Self::TopDown(_) => is_kind(kind, "serviceType"),
             step if step.is_filter() => input && step.kind_filter(kind) != Some(false),
             // Other traversals can reach the kind from a different input.
@@ -486,6 +481,18 @@ impl Step<'_> {
             Self::Not(arg) => arg.selector.kind_test(kind).map(|matched| !matched),
             Self::Union(arms) => local_result(arms.iter().map(|arm| arm.kind_test(kind)), true),
             _ => None,
+        }
+    }
+
+    fn preserves_input(&self) -> bool {
+        match self {
+            Self::Union(arms) => arms
+                .iter()
+                .all(|arm| arm.steps.iter().all(Self::preserves_input)),
+            _ => {
+                self.is_simple_filter()
+                    || matches!(self, Self::Test(_) | Self::Not(_) | Self::In(_))
+            }
         }
     }
 
@@ -694,7 +701,7 @@ impl Selector<'_> {
         }
         let mut result = Some(true);
         for step in &self.steps {
-            if !step.is_filter() {
+            if !step.preserves_input() {
                 return None;
             }
             match step.kind_filter(kind) {

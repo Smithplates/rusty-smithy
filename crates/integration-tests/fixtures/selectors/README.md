@@ -56,6 +56,11 @@ Java `4a9450b` rejects a trait on an input structure for `string`, `string
 restriction. `operation :is(*, -[input]-> structure)` and `operation
 -[member, input]->` both accept the input through the `input` edge.
 
+Java `4a9450b` rejects `:test(:is(*) string)` and `:not(:is(*) structure)`
+on that structure. The identity arm preserves the predicate input.
+`structure -[member, operation]->` and `structure -[member, unknown]->`
+also reject it. Java warns about `unknown`; it adds no destinations.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`

@@ -532,11 +532,7 @@ pub(super) fn compare(
         let mut local_rejected = candidate_rejections.rejected_members(&id);
         if !edges.is_empty() {
             // Expand only this declaration against the settled parent definitions.
-            let mut swap_candidate = |model: &mut Model| {
-                let slot = model.shapes.get_mut(&id).expect("indexed shape");
-                std::mem::swap(slot, &mut definition);
-            };
-            swap_candidate(model);
+            swap_candidate(model, &id, &mut definition);
             let start = findings.len();
             let inheritance = composition.compose(
                 model,
@@ -548,7 +544,7 @@ pub(super) fn compare(
             );
             complete = start == findings.len()
                 && inheritance.is_complete(&edges, |p| expansion.incomplete.contains(p));
-            swap_candidate(model);
+            swap_candidate(model, &id, &mut definition);
             origins = inheritance.member_origins(
                 model,
                 declarations,
@@ -605,6 +601,11 @@ pub(super) fn compare(
         );
     }
     findings
+}
+
+fn swap_candidate(model: &mut Model, id: &str, definition: &mut ResolvedShape) {
+    let canonical = model.shapes.get_mut(id).expect("indexed shape");
+    std::mem::swap(canonical, definition);
 }
 
 fn check_candidate_entities(
