@@ -416,6 +416,19 @@ pub(super) struct Candidate<'a> {
     pub rejections: Rejections,
 }
 
+fn same_parent_order(
+    parents: &mixins::Parents<'_>,
+    id: &str,
+    edges: &[mixins::Parent<'_>],
+) -> bool {
+    parents
+        .get(id)
+        .into_iter()
+        .flatten()
+        .map(|p| p.id)
+        .eq(edges.iter().map(|p| p.id))
+}
+
 pub(super) fn compare(
     candidates: Vec<Candidate<'_>>,
     model: &mut Model,
@@ -445,12 +458,6 @@ pub(super) fn compare(
     {
         let first = &declarations[&id];
         let edges = mixins::distinct(&raw, |parent| cyclic.contains(parent));
-        let same_parents = parents
-            .get(id.as_str())
-            .into_iter()
-            .flatten()
-            .map(|p| p.id)
-            .eq(edges.iter().map(|p| p.id));
         let local = model
             .introduced_bindings
             .contains_key(&id)
@@ -460,10 +467,13 @@ pub(super) fn compare(
         if !edges.is_empty() {
             // Expand only this declaration against the settled parent definitions.
             let mut local_rejected = HashSet::new();
-            std::mem::swap(
-                model.shapes.get_mut(&id).expect("indexed shape"),
-                &mut definition,
-            );
+            let mut swap_candidate = |model: &mut Model| {
+                std::mem::swap(
+                    model.shapes.get_mut(&id).expect("indexed shape"),
+                    &mut definition,
+                );
+            };
+            swap_candidate(model);
             let start = findings.len();
             let (inheritance, _) = composition.compose(
                 model,
@@ -475,10 +485,7 @@ pub(super) fn compare(
             );
             complete = start == findings.len()
                 && inheritance.is_complete(&edges, |p| expansion.incomplete.contains(p));
-            std::mem::swap(
-                model.shapes.get_mut(&id).expect("indexed shape"),
-                &mut definition,
-            );
+            swap_candidate(model);
             origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
         }
         model.check_candidate_aggregate(
@@ -491,7 +498,7 @@ pub(super) fn compare(
         );
         let canonical = &model.shapes[&id];
         let rejections = composition.rejections.get(&id).unwrap_or(&empty);
-        if !same_parents
+        if !same_parent_order(parents, &id, &edges)
             || !canonical.is_equivalent(&definition, (rejections, &candidate_rejections))
         {
             let names = cases.entry(id.clone()).or_insert_with(|| {
