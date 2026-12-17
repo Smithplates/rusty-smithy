@@ -21,38 +21,91 @@ pub(super) enum Elision {
     Failed,
 }
 
+// A member can affect another member only through inheritance, or by
+// blocking a particular parent whose marker governs target eligibility.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub(super) enum Decision {
-    LocalField,
-    ForeignField,
-    Visibility,
+enum Slot<'a> {
+    Member(&'a str),
+    Marker(&'static str),
+    Parent(&'a str),
 }
 
-impl Decision {
-    fn uses(self, marker: &str) -> bool {
-        match self {
-            Self::LocalField => marker != operation::PRIVATE,
-            Self::ForeignField => true,
-            Self::Visibility => marker == operation::PRIVATE,
+type Node<'a> = (&'a str, Slot<'a>);
+type Consumers<'a> = HashMap<Node<'a>, Vec<Node<'a>>>;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(super) enum Contribution<'a> {
+    Target {
+        owner: String,
+        name: &'a str,
+        target: &'a str,
+        crosses_namespace: bool,
+    },
+    Inherited {
+        owner: &'a str,
+        name: &'a str,
+        parent: &'a str,
+        target: String,
+    },
+    Conflict(&'a str, &'a str, &'a str),
+    Marker(&'a str, &'a str, &'static str),
+}
+
+impl Contribution<'_> {
+    fn connect<'a>(&'a self, consumers: &mut Consumers<'a>) {
+        use Slot::{Marker, Member, Parent};
+        let mut edge = |from, to| consumers.entry(from).or_default().push(to);
+        match *self {
+            Self::Target {
+                ref owner,
+                name,
+                target,
+                crosses_namespace,
+            } => {
+                for marker in operation::ELISION_MARKERS {
+                    if marker != operation::PRIVATE || crosses_namespace {
+                        edge((target, Marker(marker)), (owner, Member(name)));
+                    }
+                }
+            }
+            Self::Inherited {
+                owner,
+                name,
+                parent,
+                ref target,
+            } => {
+                let member = (owner, Member(name));
+                edge((parent, Member(name)), member);
+                for source in [parent, target.as_str()] {
+                    if mixins::namespace(source) != mixins::namespace(owner) {
+                        edge((source, Marker(operation::PRIVATE)), member);
+                    }
+                }
+            }
+            Self::Conflict(owner, name, parent) => {
+                edge((owner, Member(name)), (owner, Parent(parent)));
+            }
+            Self::Marker(parent, owner, name) => {
+                let marker = (owner, Marker(name));
+                edge((owner, Parent(parent)), marker);
+                edge((parent, Marker(name)), marker);
+                if mixins::namespace(parent) != mixins::namespace(owner) {
+                    edge((parent, Marker(operation::PRIVATE)), marker);
+                }
+            }
         }
     }
 }
 
-pub(super) type Candidates<'a> = HashSet<(String, &'a str, &'a str, Decision)>;
-type Marker<'a> = (&'a str, &'static str);
+pub(super) type Contributions<'a> = HashSet<Contribution<'a>>;
 
 #[derive(Default)]
 pub(super) struct MarkerRounds<'a> {
     round: usize,
     checkpoint: HashSet<(&'a str, &'a str)>,
     varying: HashSet<(&'a str, &'a str)>,
-    checkpoint_elisions: HashSet<(&'a str, &'a str)>,
-    varying_elisions: HashSet<(&'a str, &'a str)>,
-    checkpoint_candidates: Candidates<'a>,
-    varying_candidates: Candidates<'a>,
-    checkpoint_markers: mixins::MarkerEdges<'a>,
-    varying_markers: mixins::MarkerEdges<'a>,
-    contributions: HashMap<(&'a str, &'a str), HashSet<&'a str>>,
+    checkpoint_contributions: Contributions<'a>,
+    varying_contributions: Contributions<'a>,
 }
 
 pub(super) enum MarkerStep {
@@ -70,7 +123,7 @@ impl<'a> MarkerRounds<'a> {
         expansion: &mixins::Expansion<'a>,
         model: &Model,
         declarations: &crate::Declarations<'a>,
-        mut candidates: Candidates<'a>,
+        mut contributions: Contributions<'a>,
         marker_edges: mixins::MarkerEdges<'a>,
     ) -> MarkerStep {
         let mut changed = false;
@@ -98,40 +151,23 @@ impl<'a> MarkerRounds<'a> {
         // Allow a full dependency chain to settle before the fallback window.
         let unstable = self.checkpoint == expansion.conflicts
             || (self.round.is_power_of_two() && self.round / 2 > parents.len());
-        let checkpoint = !unstable && self.round.is_power_of_two();
-        if checkpoint {
-            self.contributions.clear();
-        }
-        // An eligible provider can be absent in the repeating phase. Keep
-        // only edges that actually supplied this member during the window.
-        expansion.record_contributions(
-            model,
-            declarations,
-            parents,
-            &mut self.contributions,
-            &mut candidates,
+        expansion.record_contributions(model, declarations, &mut contributions);
+        contributions.extend(
+            marker_edges
+                .into_iter()
+                .map(|(parent, id, name)| Contribution::Marker(parent, id, name)),
         );
-        if checkpoint {
+        if !unstable && self.round.is_power_of_two() {
             self.checkpoint.clone_from(&expansion.conflicts);
             self.varying.clear();
-            self.checkpoint_elisions
-                .clone_from(&expansion.conflicting_elisions);
-            self.varying_elisions.clear();
-            self.checkpoint_candidates = candidates;
-            self.varying_candidates.clear();
-            self.checkpoint_markers = marker_edges;
-            self.varying_markers.clear();
+            self.checkpoint_contributions = contributions;
+            self.varying_contributions.clear();
         } else {
-            // Persistent mixin disagreements do not depend on resource markers.
-            self.varying_elisions.extend(
-                self.checkpoint_elisions
-                    .symmetric_difference(&expansion.conflicting_elisions),
-            );
-            self.varying_markers
-                .extend(self.checkpoint_markers.symmetric_difference(&marker_edges));
-            self.varying_candidates.extend(
-                self.checkpoint_candidates
-                    .symmetric_difference(&candidates)
+            // Include disappearing contributions, but never a stable target
+            // that merely agrees with one side of a changing conflict.
+            self.varying_contributions.extend(
+                self.checkpoint_contributions
+                    .symmetric_difference(&contributions)
                     .cloned(),
             );
         }
@@ -148,75 +184,25 @@ impl<'a> MarkerRounds<'a> {
         MarkerStep::Retry
     }
 
-    // Trace the same member back through the providers of changing conflicts.
-    fn elision_providers(
-        &self,
-        consumers: &mut HashMap<&'a str, Vec<&'a str>>,
-        markers: &mut Vec<Marker<'a>>,
-    ) -> HashSet<(&'a str, &'a str)> {
-        let mut providers = self.varying_elisions.clone();
-        let mut pending: Vec<_> = providers.iter().copied().collect();
-        while let Some((id, name)) = pending.pop() {
-            for &parent in self.contributions.get(&(id, name)).into_iter().flatten() {
-                consumers.entry(parent).or_default().push(id);
-                if mixins::namespace(parent) != mixins::namespace(id) {
-                    markers.push((parent, operation::PRIVATE));
-                }
-                if providers.insert((parent, name)) {
-                    pending.push((parent, name));
-                }
-            }
-        }
-        providers
-    }
-
-    // Follow only markers consulted by a changing target or visibility check.
-    fn consumers(&self) -> HashMap<&str, Vec<&str>> {
-        let mut consumers = HashMap::<_, Vec<_>>::new();
-        let mut markers = Vec::new();
-        let providers = self.elision_providers(&mut consumers, &mut markers);
-        let mut winners = HashMap::<_, Vec<_>>::new();
-        for &(parent, child, marker) in &self.varying_markers {
-            winners.entry((child, marker)).or_default().push(parent);
-        }
-        for (id, name, target, decision) in &self.varying_candidates {
-            if !providers.contains(&(id.as_str(), name)) {
-                continue;
-            }
-            let mut affected = false;
-            for marker in operation::ELISION_MARKERS {
-                if decision.uses(marker) && winners.contains_key(&(*target, marker)) {
-                    affected = true;
-                    markers.push((*target, marker));
-                }
-            }
-            if affected {
-                consumers.entry(target).or_default().push(id);
-            }
-        }
-        while let Some((child, marker)) = markers.pop() {
-            for parent in winners.remove(&(child, marker)).into_iter().flatten() {
-                consumers.entry(parent).or_default().push(child);
-                markers.push((parent, marker));
-                if mixins::namespace(parent) != mixins::namespace(child) {
-                    markers.push((parent, operation::PRIVATE));
-                }
-            }
-        }
-        consumers
-    }
-
     pub(super) fn unstable_root(&self) -> &str {
         let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
-        let consumers = self.consumers();
+        let mut consumers = Consumers::new();
+        for contribution in &self.varying_contributions {
+            contribution.connect(&mut consumers);
+        }
         let mut downstream = HashSet::new();
         let mut origins = BTreeSet::new();
         crate::graph::visit_components(&consumers, |component, cyclic| {
             if !component.iter().any(|id| downstream.contains(id)) {
-                if !cyclic || !component.iter().any(|id| changed.contains(id)) {
+                if !cyclic || !component.iter().any(|(id, _)| changed.contains(id)) {
                     return;
                 }
-                origins.extend(component.iter().copied().filter(|id| changed.contains(id)));
+                origins.extend(
+                    component
+                        .iter()
+                        .map(|&(id, _)| id)
+                        .filter(|id| changed.contains(id)),
+                );
             }
             for id in component {
                 downstream.extend(consumers.get(id).into_iter().flatten().copied());
@@ -305,7 +291,7 @@ impl FileResolver<'_, '_> {
         model: &Model,
         (name, span): (&str, &Range<usize>),
         inherited: bool,
-        mut participate: impl FnMut(&str, Decision),
+        mut participate: impl FnMut(&str, bool),
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Elision {
         let mut related = None;
@@ -339,14 +325,7 @@ impl FileResolver<'_, '_> {
                         report(Kind::PrivateTarget((*target).clone()), related.clone());
                         return false;
                     }
-                    let namespace = mixins::namespace(target);
-                    let decision =
-                        if namespace == self.namespace && namespace == mixins::namespace(id) {
-                            Decision::LocalField
-                        } else {
-                            Decision::ForeignField
-                        };
-                    participate(target, decision);
+                    participate(target, mixins::namespace(target) != mixins::namespace(id));
                     true
                 });
                 match (visible.next(), visible.next()) {

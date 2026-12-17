@@ -7,7 +7,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
     ResolvedShape, SourceRange, UNIT,
     aggregate::{Aggregate, NamedOrigin, Origin},
-    binding::Elision,
+    binding::{Contribution, Contributions, Elision},
     is_indexed_declaration, operation, root_case_collision,
 };
 
@@ -27,7 +27,7 @@ pub(super) struct Resolver<'a: 'p, 'd, 'p> {
     pub(super) overrides: crate::mixins::Overrides,
     entities: crate::entity::Locations,
     parents: &'d crate::mixins::Parents<'p>,
-    pub(super) candidates: crate::binding::Candidates<'p>,
+    pub(super) contributions: Contributions<'p>,
 }
 
 impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
@@ -65,7 +65,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             overrides: crate::mixins::Overrides::default(),
             entities,
             parents,
-            candidates: HashSet::new(),
+            contributions: HashSet::new(),
         }
     }
 
@@ -171,25 +171,29 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 && self.declarations[id]
                     .inherited
                     .contains(member.name.value.as_str());
+            let parents = self.parents;
+            let participate =
+                |contributions: &mut Contributions<'p>, target: &str, foreign_resource: bool| {
+                    if indexed
+                        && !local_names.contains(member.name.value.as_str())
+                        && let Some((&target, _)) = parents.get_key_value(target)
+                    {
+                        let _ = contributions.insert(Contribution::Target {
+                            owner: id.to_owned(),
+                            name: &member.name.value,
+                            target,
+                            crosses_namespace: foreign_resource
+                                || crate::mixins::namespace(target) != file.namespace,
+                        });
+                    }
+                };
             let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
                 let result = file.elide(
                     &binding,
                     &self.model,
                     (&member.name.value, span),
                     inherited || (is_mixed && self.declarations[id].has_unknown_ancestor),
-                    |target, decision| {
-                        if indexed
-                            && !local_names.contains(member.name.value.as_str())
-                            && let Some((&target, _)) = self.parents.get_key_value(target)
-                        {
-                            let _ = self.candidates.insert((
-                                id.to_owned(),
-                                member.name.value.as_str(),
-                                target,
-                                decision,
-                            ));
-                        }
-                    },
+                    |target, foreign| participate(&mut self.contributions, target, foreign),
                     diagnostics,
                 );
                 let (target, rejected) = match result {
@@ -215,7 +219,11 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 // Preserve a malformed member without inventing a Unit edge.
                 (String::new(), true, Aggregate::default())
             } else {
-                self.resolve(file, &member.target, 0, diagnostics)
+                let (target, rejected, inline) = self.resolve(file, &member.target, 0, diagnostics);
+                if !rejected {
+                    participate(&mut self.contributions, &target, false);
+                }
+                (target, rejected, inline)
             };
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it
