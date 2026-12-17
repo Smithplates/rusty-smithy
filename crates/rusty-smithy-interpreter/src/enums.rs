@@ -98,9 +98,6 @@ impl Model {
                     .and_then(|traits| traits.get(ENUM_VALUE));
                 if let Err((kind, related)) = values.check(&id, value, i) {
                     let related = related.copied().map(locate);
-                    if matches!(kind, DiagnosticKind::InvalidEnumValue(..)) {
-                        values.incomplete = true;
-                    }
                     emit(Diagnostic {
                         kind,
                         primary: locate(i),
@@ -119,8 +116,8 @@ impl Model {
 pub struct EnumValues<T> {
     kind: EnumKind,
     seen: BTreeMap<String, T>,
-    // Assembly can still check default types when a member has no usable value.
-    pub(super) incomplete: bool,
+    // An unusable wire value prevents membership checks, but not type checks.
+    incomplete: bool,
 }
 
 impl<T> EnumValues<T> {
@@ -144,7 +141,10 @@ impl<T> EnumValues<T> {
         value: Option<&MetadataValue>,
         location: T,
     ) -> Result<(), (DiagnosticKind, Option<&T>)> {
-        let key = self.key(id, value).map_err(|kind| (kind, None))?;
+        let key = self.key(id, value).map_err(|kind| {
+            self.incomplete = true;
+            (kind, None)
+        })?;
         match self.seen.entry(key.into_owned()) {
             Entry::Vacant(entry) => {
                 let _ = entry.insert(location);
