@@ -972,6 +972,11 @@ fn scoped_incomplete_traits(edge: &str, body: &str, filter: &str, rejected: bool
 #[test_case("enum :not([trait|enum|(values)|name|(length) = 0])", false; "enum entry name cannot have zero length")]
 #[test_case("enum [trait|enum|(values)|value|(length)|(length) >= 1]", false; "enum entry wire length has a digit")]
 #[test_case("enum [trait|(values)|(values)|name ?= true]", false; "enum entry survives trait value projection")]
+#[test_case("enum [@trait: @{(values)|(values)|name|(first)} ?= true]", false; "first projected enum name is guaranteed after filtering nulls")]
+#[test_case("enum :not([@trait: @{(values)|(values)|name|(first)} ?= false])", false; "cannot prove absence of the first filtered enum name")]
+#[test_case("enum :not([@trait: @{(values)|(values)|name|(first)} ?= true])", true; "negation rejects guaranteed first enum name")]
+#[test_case("enum [@trait: @{(values)|(values)|(first)} ?= true]", true; "unfiltered optional values can introduce a leading null")]
+#[test_case("enum [@trait: @{(values)|(values)|unknown|(first)} ?= true]", true; "filtering nulls alone does not guarantee a field")]
 #[test_case("enum [trait|enum|(values)|(values)=X]", true; "enum entry projection invents no field text")]
 #[test_case("enum [trait|enum|(values)|name=X]", true; "enum entry name is unknown")]
 #[test_case("enum :not([trait|enum|(values)|value=wire])", true; "enum entry cannot exclude a wire value")]
@@ -2437,6 +2442,9 @@ fn comparable_projection_reflexivity(operator: &str, values: &str, accepted: boo
 #[test_case(r#"{"a":[null,"value"]}"#, "@{a|(values)|(first)} = @{a|(values)}", false; "null first element is not a text member")]
 #[test_case(r#"{"a":["value",null]}"#, "@{a|(values)|(first)} = @{a|(values)}", true; "known first text matches despite a later null")]
 #[test_case(r#"{"a":[]}"#, "@{a|(values)} = @{a|(values)|(first)}", false; "empty array has no first member")]
+#[test_case(r#"{"a":[null,{"name":null},{"name":"later"}]}"#, "@{a|(values)|name|(first)} = later", true; "property lookup skips null elements and fields")]
+#[test_case(r#"{"a":[{"name":null},{}]}"#, "@{a|(values)|name|(first)} ?= false", true; "filtered properties can leave an empty projection")]
+#[test_case(r#"{"a":[{"name":[null,"later"]}]}"#, "@{a|(values)|name|(values)|(first)} ?= false", true; "nested values can reintroduce a leading null after filtering")]
 fn first_projection_comparison(value: &str, assertion: &str, accepted: bool) {
     check_document_selector(
         value,

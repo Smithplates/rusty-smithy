@@ -358,6 +358,9 @@ with selector `[trait|example#info|x|(values)|(first) = z]` and reject it
 for `= a` (Java: `TraitTarget`). Both implementations flatten nested
 projections before selecting. An empty projection or a leading null gives
 an absent value. Applying `(first)` directly to an array also yields absence.
+Named property lookups drop missing and null fields before `(first)`.
+This preserves the guaranteed name from a synthetic enum entry even when
+other trait values are unknown. A subsequent `(values)` can project nulls again.
 
 Java `4a9450b` accepts `[trait|(values)|(length)|(first)]` and
 `[trait|(values)|(first)|(first) ?= false]` on resolved client and server

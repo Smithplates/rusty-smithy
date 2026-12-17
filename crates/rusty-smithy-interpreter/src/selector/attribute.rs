@@ -93,7 +93,9 @@ enum Part<'a> {
     Finite(FiniteDomain),
     EnumFieldValue,
     Tags,
-    UnknownNode,
+    UnknownNode {
+        nullable: bool,
+    },
     Node(&'a Value),
     Length(usize),
 }
@@ -133,7 +135,7 @@ fn project_partial_traits<'a>(
         }
         Segment::Values => {
             out.extend(entries.map(|(_, value)| value));
-            *optional = Some(Part::UnknownNode);
+            *optional = Some(Part::UnknownNode { nullable: true });
         }
         Segment::Length => out.push(Part::UnknownLength(entries.count())),
         Key(name) if !name.contains('$') => {
@@ -145,7 +147,7 @@ fn project_partial_traits<'a>(
             if let Some(value) = entries.find_map(|(key, value)| (key == id).then_some(value)) {
                 out.push(value);
             } else if id != ERROR {
-                *optional = Some(Part::UnknownNode);
+                *optional = Some(Part::UnknownNode { nullable: false });
             }
         }
         _ => {}
@@ -231,7 +233,10 @@ impl<'a> Part<'a> {
     }
 
     fn may_lack_text(&self) -> bool {
-        matches!(self, Self::Node(Value::Null) | Self::UnknownNode)
+        matches!(
+            self,
+            Self::Node(Value::Null) | Self::UnknownNode { nullable: true }
+        )
     }
 
     fn has_synthetic_enum(self) -> bool {
@@ -260,7 +265,7 @@ impl<'a> Part<'a> {
             | (Self::EnumList | Self::Tags | Self::Node(Value::Array(_)), Segment::Values) => {
                 Projection::Present
             }
-            (Self::UnknownNode, Segment::Keys | Segment::Values)
+            (Self::UnknownNode { .. }, Segment::Keys | Segment::Values)
             | (Self::EnumFieldValue, Segment::Values) => Projection::Possible,
             _ => Projection::Absent,
         }
@@ -389,14 +394,17 @@ impl<'a> Part<'a> {
             (Self::PartialId(Member(id)), Key(property @ ("namespace" | "name")))
             | (Self::Id(id), Key(property)) => out.extend(Self::id_component(id, property)),
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::EnumFieldValue, Segment::Values) | (Self::UnknownNode, Segment::Keys) => {
+            (Self::EnumFieldValue, Segment::Values) | (Self::UnknownNode { .. }, Segment::Keys) => {
                 *optional = Some(Self::UnknownText);
             }
-            (Self::UnknownNode | Self::EnumFieldValue, Segment::Length) => {
+            (Self::UnknownNode { .. } | Self::EnumFieldValue, Segment::Length) => {
                 *optional = Some(Self::UnknownLength(0));
             }
-            (Self::UnknownNode, Segment::Values | Key(_)) => {
-                *optional = Some(Self::UnknownNode);
+            (Self::UnknownNode { .. }, Segment::Values | Key(_)) => {
+                // Named lookups filter nulls; (values) can project them again.
+                *optional = Some(Self::UnknownNode {
+                    nullable: matches!(segment, Segment::Values),
+                });
             }
             (Self::Node(Value::Object(map)), Segment::Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -449,7 +457,7 @@ impl<'a> Part<'a> {
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
             | Self::UnknownLength(_)
-            | Self::UnknownNode => true,
+            | Self::UnknownNode { .. } => true,
             _ => false,
         }
     }
@@ -502,7 +510,7 @@ impl<'a> Part<'a> {
             Self::UnknownText
                 | Self::NonemptyText
                 | Self::EnumFieldValue
-                | Self::UnknownNode
+                | Self::UnknownNode { .. }
                 | Self::UnknownLength(_)
         )
     }
@@ -541,7 +549,7 @@ impl<'a> Part<'a> {
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
             | Self::UnknownLength(_)
-            | Self::UnknownNode => return None,
+            | Self::UnknownNode { .. } => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             Self::Traits(_)
             | Self::PartialTraits { .. }
@@ -671,7 +679,7 @@ impl<'a> Resolved<'a> {
                 // An earlier result may change the identity of the first
                 // element. Only an unfiltered node can be a leading null.
                 if let Some(other) = optional {
-                    if matches!(other, Part::UnknownNode) {
+                    if other.may_lack_text() {
                         parts.clear();
                     } else if let Some(first) = parts.first_mut() {
                         *first = if let Part::Finite(FiniteDomain::EnumKey { measure, .. }) = other
