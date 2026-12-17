@@ -27,3 +27,16 @@ With the same header, Java joins `/// first\n\n/// second\nstring A`
 as `"first\nsecond"`. Rust follows [immediate placement](https://smithy.io/2.0/spec/idl.html#documentation-comment):
 warn on `first`, attach `second`. For `string A /// inline\nstring B`,
 Java warns; Rust preserves the raw inline token without treating it as documentation.
+
+With `@trait document t` and `string A` declared, Java rejects
+`@t(x:Ab:false) string S` at the second colon and accepts `@t(x:A b:false) string S`.
+Rust follows the [TraitStructure ABNF](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-TraitStructure),
+which permits adjacent pairs. After keyword and exponent precedence, Rust splits
+an ID before an adjacent key only at a unique boundary in the final identifier.
+`Abc:` needs an explicit separator because both `A bc:` and `Ab c:` are valid.
+
+`TraitStatements = *(Trait [WS])` permits adjacency at a token boundary.
+Rust and pinned Java consume the whole [trait ID](https://smithy.io/2.0/spec/model.html#shape-id-abnf):
+`@tstring S` and `structure S { @ta: String }` fail at `S` and `:`.
+Both accept the spaced forms and the delimited forms `@t()string S` and
+`structure S { @t()a: String }`.

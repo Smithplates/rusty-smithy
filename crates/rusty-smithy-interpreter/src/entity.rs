@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle, SpannedText};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, mixins::is_private_from, operation, prelude,
+    Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, SourceRange, UNIT,
+    mixins::is_private_from, operation, prelude, shape_id,
 };
 
 mod closure;
@@ -123,7 +123,7 @@ impl Locations {
     ) -> ResolvedShape {
         let locations = self.0.entry(id.into()).or_default();
         let mut resolve = |role, text: &SpannedText| {
-            let (target, _) = ShapeId::split(&text.value).resolve(scope, declarations);
+            let (target, _, _) = shape_id::resolve(&text.value, scope, declarations);
             let _ = locations
                 .entry((role, target.clone()))
                 .or_insert_with(|| SourceRange::new(source, &text.span));
@@ -259,11 +259,8 @@ impl Model {
         if shape.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
         }
-        if self
-            .traits
-            .get(target)
-            .is_some_and(|traits| is_private_from(traits, target, owner))
-        {
+        let namespace = crate::mixins::namespace(owner);
+        if is_private_from(self.traits.get(target), target, namespace) {
             return Err(DiagnosticKind::PrivateTarget(target.into()));
         }
         let valid = match property {
@@ -271,6 +268,7 @@ impl Model {
             "errors" => operation::validate_target(
                 property,
                 target,
+                namespace,
                 shape.map(|s| matches!(s, ResolvedShape::Structure(_))),
                 self.traits.get(target),
             )

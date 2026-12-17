@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
 
-use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, SourceRange, shape_id};
 
 /// A resolved node in metadata or a trait application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub(super) fn assemble_metadata<E>(
                 }
                 Entry::Occupied(mut entry) => {
                     let (previous, first_source, first_span) = entry.get_mut();
-                    if !previous.merge(resolved) {
+                    if !previous.merge(resolved, true) {
                         emit(Diagnostic {
                             kind: DiagnosticKind::MetadataConflict(key.value.clone()),
                             primary: SourceRange::new(source, &value.span),
@@ -60,11 +60,19 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
-    /// Concatenate arrays or retain equal values. Return `false` on conflict
-    /// and leave the original value unchanged.
-    pub fn merge(&mut self, other: Self) -> bool {
+    /// Merge applications of the same trait using its Smithy type keyword.
+    ///
+    /// Concatenate list and set arrays. For other values, retain the original
+    /// if both are equal. Return `false` on conflict without changing it.
+    #[must_use]
+    pub fn merge_trait(&mut self, other: Self, kind: Option<&str>) -> bool {
+        self.merge(other, matches!(kind, Some("list" | "set")))
+    }
+
+    /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.
+    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> bool {
         match (self, other) {
-            (Self::Array(previous), Self::Array(values)) => {
+            (Self::Array(previous), Self::Array(values)) if concatenate_arrays => {
                 previous.extend(values);
                 true
             }
@@ -82,8 +90,8 @@ pub(super) fn resolve_node<E>(
 ) -> Result<Option<MetadataValue>, E> {
     let mut valid = true;
     let value = lower_node(node, &mut |value, span| {
-        let (id, _) = ShapeId::split(value).resolve(scope, shapes);
-        if !ShapeId::split(&id).exists(shapes) {
+        let (id, exists, import) = shape_id::resolve(value, scope, shapes);
+        if !exists {
             valid = false;
             let kind = match scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
@@ -92,7 +100,7 @@ pub(super) fn resolve_node<E>(
             emit(Diagnostic {
                 kind,
                 primary: SourceRange::new(source, span),
-                related: None,
+                related: import.map(|target| SourceRange::new(source, &target.span)),
             })?;
         }
         Ok::<_, E>(id)
@@ -176,6 +184,37 @@ impl<'a> NumberParts<'a> {
             power_offset: trailing_zeros as i128 - fraction.len() as i128,
         }
     }
+
+    fn magnitude(&self) -> (i128, &str) {
+        let digits = self.coefficient.trim_matches('0');
+        if digits.is_empty() {
+            return (i128::MIN, digits);
+        }
+        let exponent = if self.exponent.is_empty() {
+            0
+        } else {
+            self.exponent.parse::<i128>().unwrap_or_else(|_| {
+                // An exponent this large cannot be offset by the coefficient.
+                if self.exponent.starts_with('-') {
+                    i128::MIN
+                } else {
+                    i128::MAX
+                }
+            })
+        };
+        // Compare the decimal point position first, then the significant digits.
+        (
+            exponent.saturating_add(self.power_offset + digits.len() as i128),
+            digits,
+        )
+    }
+}
+
+// The lower bound is negative and the upper bound is positive.
+pub(super) fn is_number_within_bounds(number: &str, lower: &str, upper: &str) -> bool {
+    let number = NumberParts::split(number);
+    let bound = NumberParts::split(if number.is_negative { lower } else { upper });
+    number.magnitude() <= bound.magnitude()
 }
 
 fn are_numbers_equal(left: &str, right: &str) -> bool {
