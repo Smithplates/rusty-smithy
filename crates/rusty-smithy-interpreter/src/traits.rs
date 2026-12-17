@@ -49,9 +49,12 @@ fn forbidden_trait_definition_kind(target: &str, declarations: &Declarations<'_>
     }
 }
 
+type ApplicationValues = BTreeMap<String, BTreeMap<String, (Value, Origin)>>;
+
 #[derive(Default)]
 pub(super) struct Applications {
-    values: BTreeMap<String, BTreeMap<String, (Value, Origin)>>,
+    values: ApplicationValues,
+    enum_groups: HashMap<usize, ApplicationValues>,
     arrays: HashMap<String, HashMap<String, ArrayEvidence>>,
     incomplete: HashMap<String, HashMap<String, PartialEvidence>>,
     mixin_locations: MixinLocations,
@@ -502,30 +505,27 @@ fn check_before_merge(
     }
 }
 
-fn record_local_enum_wire(
+fn enum_wire_group(
     application: &Application,
     file: usize,
     (declarations, local_mixins): (&Declarations<'_>, Option<&LocalMixins<'_>>),
     defaults: &mut defaults::Sources,
-) -> bool {
+) -> (bool, Option<usize>) {
     if application.id != ENUM_VALUE {
-        return false;
+        return (false, None);
     }
     let Some((root, _)) = application.target.split_once('$') else {
-        return false;
+        return (false, None);
     };
     let Some(declaration) = declarations.get(root) else {
-        return false;
+        return (false, None);
     };
     let occurrence = declaration.in_file(file);
-    if defaults.tracks_locals()
-        && matches!(
-            declaration.shape_for(Some(file)).kind,
-            ShapeKind::Enum { .. }
-        )
+    if occurrence.is_none()
+        && defaults.tracks_locals()
+        && matches!(declaration.shape.kind, ShapeKind::Enum { .. })
     {
-        defaults.enum_wires.record(
-            occurrence.map(|_| file),
+        defaults.enum_wires.record_shared(
             &application.target,
             match &application.value {
                 ApplicationValue::Complete(value) => Some(value),
@@ -534,13 +534,14 @@ fn record_local_enum_wire(
             Origin::new(application.location.clone(), file, false),
         );
     }
-    // Keep values from incompatible declarations available only to their
-    // occurrence checks.
-    occurrence.is_some_and(|shape| {
-        shape.kind.keyword() != declaration.shape.kind.keyword()
-            || local_mixins
-                .is_some_and(|mixins| mixins.has_incompatible_enum_occurrence(root, file))
-    })
+    let group = local_mixins.and_then(|mixins| {
+        mixins
+            .enum_group(root, file)
+            .filter(|&group| Some(group) != mixins.enum_group(root, declaration.file_index))
+    });
+    let different_kind =
+        occurrence.is_some_and(|shape| shape.kind.keyword() != declaration.shape.kind.keyword());
+    (different_kind || group.is_some(), group)
 }
 
 impl Applications {
@@ -848,7 +849,7 @@ impl Applications {
             if application.is_user_trait_reference && !is_trait(&application.id) {
                 continue;
             }
-            let local_only_wire = record_local_enum_wire(
+            let (local_only_wire, enum_group) = enum_wire_group(
                 &application,
                 file_index,
                 (declarations, local_mixins),
@@ -857,17 +858,13 @@ impl Applications {
             if self.reject_invalid_application(
                 &application,
                 (declarations, file_index),
-                local_only_wire,
+                (local_only_wire, enum_group),
                 sources,
                 diagnostics,
             ) {
                 continue;
             }
-            if local_only_wire {
-                if !matches!(application.value, ApplicationValue::Complete(_)) {
-                    continue;
-                }
-            } else {
+            if !local_only_wire {
                 self.record_evidence(&mut application, file_index, sources, diagnostics);
             }
             let Application {
@@ -896,7 +893,9 @@ impl Applications {
                     .defaults
                     .record_local(file_index, &target, &value, &location);
             }
-            let values = if local_only_wire {
+            let values = if let Some(group) = enum_group {
+                self.enum_groups.entry(group).or_default()
+            } else if local_only_wire {
                 &mut local_enum_values
             } else {
                 &mut self.values
@@ -921,6 +920,9 @@ impl Applications {
                         }
                         diagnostics.push(entry.get().1.conflict(&target, entry.key(), &location));
                         if local_only_wire {
+                            if let Some(group) = enum_group {
+                                sources.defaults.enum_wires.dispute(group, target);
+                            }
                             continue;
                         }
                         sources.dispute_trait(entry.key(), target.clone());
@@ -942,29 +944,38 @@ impl Applications {
         &mut self,
         application: &Application,
         scope: (&Declarations<'_>, usize),
-        local_only_wire: bool,
+        (local_only_wire, enum_group): (bool, Option<usize>),
         sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> bool {
-        let Some(kind) = check_before_merge(
+        let kind = check_before_merge(
             &application.id,
             &application.target,
             application.value.known_root(),
             scope,
-        ) else {
-            return false;
-        };
-        diagnostics.push(Diagnostic {
-            kind,
-            primary: application.location.clone(),
-            related: None,
-        });
+        );
+        let invalid = kind.is_some();
+        if let Some(kind) = kind {
+            diagnostics.push(Diagnostic {
+                kind,
+                primary: application.location.clone(),
+                related: None,
+            });
+        }
+        let complete = matches!(application.value, ApplicationValue::Complete(_));
         if local_only_wire {
-            return true;
+            let unavailable = invalid || !complete;
+            if unavailable && let Some(group) = enum_group {
+                sources
+                    .defaults
+                    .enum_wires
+                    .note_unavailable(group, &application.target);
+            }
+            return unavailable;
         }
         // Partial containers still contribute settled paths. A rejected
         // complete wire cannot settle them or displace a valid assignment.
-        if !matches!(application.value, ApplicationValue::Complete(_)) {
+        if !invalid || !complete {
             return false;
         }
         if application.id == ENUM_VALUE {
@@ -979,6 +990,16 @@ impl Applications {
         self,
         sources: &mut ValidationSources,
     ) -> (BTreeMap<String, Traits>, MixinLocations) {
+        for (group, values) in self.enum_groups {
+            for (target, mut traits) in values {
+                if let Some((value, origin)) = traits.remove(ENUM_VALUE) {
+                    sources
+                        .defaults
+                        .enum_wires
+                        .finish_group_wire(group, target, value, origin);
+                }
+            }
+        }
         for (target, ids) in self.incomplete {
             for (id, evidence) in ids {
                 if (id != ENUM_VALUE && CONSTRAINTS.contains(&id.as_str()))
