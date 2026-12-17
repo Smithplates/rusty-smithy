@@ -289,6 +289,47 @@ fn id_ref_default_misses_preserve_diagnostics(reference: &str, config: &str, rea
     );
 }
 
+#[test_case("@default(\"a#Missing\") enum E { REF = \"a#Missing\"\n}", "a#E"; "enum root")]
+#[test_case("enum E { REF = \"a#Missing\"\n}\nstructure S { ref: E = \"a#Missing\"\n}", "a#S$ref"; "member targeting enum")]
+fn checks_enum_id_ref_defaults_at_public_boundaries(body: &str, target: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let constrained = format!("{source}\napply {target} @idRef(failWhenMissing: true)");
+    let accepted = model(&format!("{constrained}\nstring Missing"));
+    assert_eq!(
+        from_json_ast(&to_json_ast(&accepted).unwrap()).unwrap(),
+        accepted
+    );
+    assert_eq!(model(&to_idl(&accepted).unwrap()["a.smithy"]), accepted);
+
+    let doc = parse_document(&constrained).unwrap();
+    let report = assemble_with_diagnostics(&[("constraints", &doc)]);
+    let reason = r#"shape ID "a#Missing" does not exist"#;
+    assert!(report.model.is_none());
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d]
+            if matches!(&d.kind, Kind::DefaultConstraint(id, message)
+                if id == target && message == reason)),
+        "{report:?}"
+    );
+
+    let mut assembled = model(&source);
+    let json = to_json_ast(&assembled).unwrap().replace(
+        r#""smithy.api#default":"a#Missing""#,
+        r#""smithy.api#default":"a#Missing","smithy.api#idRef":{"failWhenMissing":true}"#,
+    );
+    drop(assembled.traits.get_mut(target).unwrap().insert(
+        "smithy.api#idRef".into(),
+        MetadataValue::Object([("failWhenMissing".into(), MetadataValue::Boolean(true))].into()),
+    ));
+    for error in [
+        from_json_ast(&json).unwrap_err(),
+        to_json_ast(&assembled).unwrap_err(),
+        to_idl(&assembled).unwrap_err(),
+    ] {
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 #[test_case("@length(max: 1) @default(\"AA==\") blob B"; "decoded bytes")]
 #[test_case("@length(max: 1) @default(\"🌷\") string S"; "unicode scalar")]
 #[test_case("@range(min: 2) integer N\nstructure S { @range(min: 1) n: N = 1\n}"; "member supersedes target range")]
@@ -359,6 +400,37 @@ fn checks_shared_large_range(fraction: &str, accepted: bool) {
                     && source[d.primary.span.clone()] == actual),
             "{report:?}"
         );
+    }
+}
+
+#[test_case("1e+", "3", "1000", true; "padded positive exponent at maximum")]
+#[test_case("1e-", "", "1", true; "padded negative zero exponent")]
+#[test_case("10e+", "999999999999999999999999999999999999999", "1e1000000000000000000000000000000000000000", true; "padded huge exponent with carry")]
+#[test_case("1e-", "1000000000000000000000000000000000000000", "1e-999999999999999999999999999999999999999", false; "padded huge negative exponent preserves diagnostic")]
+fn checks_shared_range_with_padded_exponent(
+    prefix: &str,
+    exponent: &str,
+    actual: &str,
+    accepted: bool,
+) {
+    let limit = format!("{prefix}{}{exponent}", "0".repeat(1024));
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@range(max: {limit}) bigDecimal T\n\
+         structure S {{\nfirst: T = -1\nsecond: T = {actual}\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let result = assemble(&[("range", &doc)]);
+    if accepted {
+        assert!(result.is_ok(), "{result:?}");
+    } else {
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(&format!("smithy.api#range max {limit}, found {actual}")),
+            "{error:?}"
+        );
+        assert_eq!(source[error.span], *actual);
     }
 }
 

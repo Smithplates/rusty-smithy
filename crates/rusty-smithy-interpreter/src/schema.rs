@@ -436,8 +436,7 @@ pub(super) fn constraint_error<'a>(
                     "expected a wire value from {ENUM}"
                 )));
             }
-            if kind == "string"
-                && let Some(definition @ Value::Object(config)) = effective(ID_REF)
+            if let Some(definition @ Value::Object(config)) = effective(ID_REF)
                 && cache.is_valid_prelude_trait(ID_REF, definition)
                 && let Some(reason) = cache.id_ref_error(model, text, config)
             {

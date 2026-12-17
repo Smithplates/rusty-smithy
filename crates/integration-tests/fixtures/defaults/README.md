@@ -40,5 +40,7 @@ value constraints.
 Rust uses the [trait value rules](../traits/README.md) for defaults too:
 member constraints replace the same trait on the target. Java checks both.
 Rust measures decoded blob bytes and Unicode scalar values; Java measures
-Base64 text and UTF-16 units. Rust checks pattern and length on string enum
-values; the Java pin skips them. Both check integer enum ranges.
+Base64 text and UTF-16 units. Rust checks pattern, length and `idRef` on
+string enum defaults; the Java pin skips them, accepting declared enum wire
+values that name missing shapes even with `failWhenMissing: true`.
+Both check integer enum ranges.

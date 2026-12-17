@@ -173,6 +173,7 @@ pub(super) struct NumberParts<'a> {
     is_negative: bool,
     digits: String,
     exponent: &'a str,
+    exponent_sign: i8,
     power_offset: i128,
 }
 
@@ -180,6 +181,10 @@ impl<'a> NumberParts<'a> {
     pub(super) fn split(number: &'a str) -> Self {
         let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, ""));
         let is_decimal = !exponent.is_empty() || mantissa.contains('.');
+        let exponent_digits = exponent
+            .strip_prefix(['+', '-'])
+            .unwrap_or(exponent)
+            .trim_start_matches('0');
         let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
         let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
         let mut digits = [whole, fraction].concat();
@@ -192,7 +197,12 @@ impl<'a> NumberParts<'a> {
             is_decimal,
             is_negative: mantissa.starts_with('-'),
             digits,
-            exponent,
+            exponent: exponent_digits,
+            exponent_sign: if exponent.starts_with('-') && !exponent_digits.is_empty() {
+                -1
+            } else {
+                1
+            },
             power_offset: trailing_zeros as i128 - fraction.len() as i128,
         }
     }
@@ -233,7 +243,8 @@ impl NumberParts<'_> {
         let offset = self.power_offset + self.digits.len() as i128
             - other.power_offset
             - other.digits.len() as i128;
-        let magnitude = compare_powers(self.exponent, other.exponent, offset)
+        let magnitude = self
+            .compare_powers(other, offset)
             .then_with(|| self.digits.cmp(&other.digits));
         if self.is_negative {
             magnitude.reverse()
@@ -241,32 +252,32 @@ impl NumberParts<'_> {
             magnitude
         }
     }
-}
 
-fn compare_powers(left: &str, right: &str, offset: i128) -> Ordering {
-    // Compare powers digit by digit, without parsing or expanding the exponents.
-    let width = left.len().max(right.len());
-    let mut carry = offset;
-    let mut nonzero = false;
-    for (left, right) in exponent_digits(left)
-        .zip(exponent_digits(right))
-        .take(width)
-    {
-        carry += left - right;
-        nonzero |= carry % 10 != 0;
-        carry = carry.div_euclid(10);
+    fn compare_powers(&self, other: &Self, offset: i128) -> Ordering {
+        // Compare powers digit by digit, without parsing or expanding the exponents.
+        let width = self.exponent.len().max(other.exponent.len());
+        let mut carry = offset;
+        let mut nonzero = false;
+        for (left, right) in self
+            .exponent_digits()
+            .zip(other.exponent_digits())
+            .take(width)
+        {
+            carry += left - right;
+            nonzero |= carry % 10 != 0;
+            carry = carry.div_euclid(10);
+        }
+        carry.cmp(&0).then(nonzero.cmp(&false))
     }
-    carry.cmp(&0).then(nonzero.cmp(&false))
-}
 
-fn exponent_digits(exponent: &str) -> impl Iterator<Item = i128> {
-    let sign = if exponent.starts_with('-') { -1 } else { 1 };
-    exponent
-        .trim_start_matches(['+', '-'])
-        .bytes()
-        .rev()
-        .map(move |digit| sign * (i128::from(digit) - i128::from(b'0')))
-        .chain(std::iter::repeat(0))
+    fn exponent_digits(&self) -> impl Iterator<Item = i128> {
+        let sign = i128::from(self.exponent_sign);
+        self.exponent
+            .bytes()
+            .rev()
+            .map(move |digit| sign * (i128::from(digit) - i128::from(b'0')))
+            .chain(std::iter::repeat(0))
+    }
 }
 
 #[cfg(test)]
