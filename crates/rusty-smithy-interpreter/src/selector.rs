@@ -41,6 +41,7 @@ struct Selector<'a> {
     continuations: Cache,
 }
 
+#[derive(Clone)]
 struct Output {
     local: Rc<Matches>,
     fixed: Fixed,
@@ -49,6 +50,37 @@ struct Output {
 impl Output {
     fn collect(self) -> Rc<Matches> {
         union_outputs(std::iter::once(self.local).chain(self.fixed.into_values()))
+    }
+}
+
+#[derive(Default)]
+struct RecursiveCache {
+    closures: Cache,
+    filtered: Cache,
+    local: RefCell<Frontiers>,
+}
+
+#[derive(Default)]
+struct Frontiers {
+    completed: BTreeMap<Rc<Matches>, Output>,
+    size: usize,
+}
+
+impl Frontiers {
+    fn remember(&mut self, starts: Rc<Matches>, output: &Output, vertices: usize) {
+        // Count stored indices and shared root handles, not just queries:
+        // retaining every suffix of a long chain would take quadratic space.
+        let cost = starts.len() + output.local.len() + output.fixed.len();
+        let budget = 4 * vertices;
+        if cost > budget {
+            return;
+        }
+        if self.size + cost > budget {
+            self.completed.clear();
+            self.size = 0;
+        }
+        self.size += cost;
+        drop(self.completed.insert(starts, output.clone()));
     }
 }
 
@@ -85,12 +117,6 @@ impl Goal {
 struct Group<'a> {
     definitions: Vec<&'a str>,
     applications: Vec<(&'a str, &'a str)>,
-}
-
-#[derive(Default)]
-struct RecursiveCache {
-    closures: Cache,
-    filtered: Cache,
 }
 
 enum Step<'a> {
@@ -438,7 +464,18 @@ impl Graph<'_> {
                 current = Rc::default();
             }
             Step::Recursive(arg, cache) => {
-                return self.frontier(arg, current, Some(&cache.closures), goal);
+                if let Some(output) = cache.local.borrow().completed.get(&current) {
+                    return output.clone();
+                }
+                let output = self.frontier(arg, Rc::clone(&current), Some(&cache.closures), goal);
+                // Successful predicate searches can stop before the full closure.
+                if !goal.satisfied(&output) {
+                    cache
+                        .local
+                        .borrow_mut()
+                        .remember(current, &output, self.nodes.len());
+                }
+                return output;
             }
             Step::TopDown(args) => {
                 let mut output = Matches::new();

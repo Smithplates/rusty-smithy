@@ -8,6 +8,11 @@ use super::{
     attribute::{Attribute, Comparison, Operand, Segment, Segment::Key},
 };
 
+fn is_filtered_closure(steps: &[Step<'_>]) -> bool {
+    let mut traversals = steps.iter().filter(|step| !step.is_filter());
+    matches!(traversals.next(), Some(Step::Recursive(..))) && traversals.next().is_none()
+}
+
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
     let mut parser = Parser(text);
     match parser.sequence(0) {
@@ -93,7 +98,16 @@ impl<'a> Parser<'a> {
                 }
                 Step::Type(name)
             };
-            steps.push(step);
+            match step {
+                // Restricting either endpoint of a transitive relation to a
+                // filter preserves transitivity, but repeating it can change bindings.
+                Step::Recursive(arg, _)
+                    if arg.stream_len == 0 && is_filtered_closure(&arg.steps) =>
+                {
+                    steps.extend(arg.steps);
+                }
+                _ => steps.push(step),
+            }
             self.skip_space();
         }
         (!steps.is_empty()).then(|| Selector {
@@ -149,15 +163,7 @@ impl<'a> Parser<'a> {
             "not" | "in" | "recursive" | "root" if arguments.len() != 1 => None,
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
-            "recursive" => {
-                let mut arg = arguments.pop()?;
-                // Repeating a closure can change bindings, but not a pure reachability set.
-                if arg.stream_len == 0 && matches!(arg.steps.as_slice(), [Step::Recursive(..)]) {
-                    arg.steps.pop()
-                } else {
-                    Some(Step::Recursive(arg, RecursiveCache::default()))
-                }
-            }
+            "recursive" => Some(Step::Recursive(arguments.pop()?, RecursiveCache::default())),
             "root" => Some(Step::Root(self.0.len(), arguments.pop()?, OnceCell::new())),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),

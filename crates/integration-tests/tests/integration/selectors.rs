@@ -157,6 +157,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(length) != 0])", "@mark operation S { errors: [Missing] }", false; "missing error has nonzero trait count")]
 #[test_case("operation:test(-[error]-> [trait|(length) = 1])", "@mark operation S { errors: [Missing] }", true; "missing error has no exact trait count")]
 #[test_case("operation:test(-[error]-> [trait|(length) != 2])", "@mark operation S { errors: [Missing] }", true; "missing error may have two traits")]
+#[test_case("operation:test(-[error]-> [trait|(length) != 1, 2])", "@mark operation S { errors: [Missing] }", false; "distinct inequalities cover every trait count")]
+#[test_case("operation:test(-[error]-> [trait|(length) != 1, 1])", "@mark operation S { errors: [Missing] }", true; "repeated inequality can miss the trait count")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) != 1, 2]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive trait count alternatives")]
 #[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [Missing] }", true; "missing error has no known server value")]
 #[test_case("operation:test(-[error]-> [trait|(length) <= 1])", "@mark operation S { errors: [Missing] }", true; "missing error has no trait upper bound")]
 #[test_case("operation:test(-[error]-> [trait|(length) > 1])", "@mark operation S { errors: [Missing] }", true; "missing error need not have extra traits")]
@@ -806,6 +809,7 @@ fn topdown_first_visit_fixes_qualification(qualifier: &str, other: &str) {
 #[test_case("structure :test($s(*) integer, ${s}) [var|s]", true; "failed alternative keeps its write")]
 #[test_case("structure :test(:is($s(*), $s(integer))) [var|s]", true; "stop on first predicate emission")]
 #[test_case("structure :not(:recursive(:recursive($s(:not([var|s])) > member)) integer) [var|s]", true; "nested closure repeats member capture writes")]
+#[test_case("structure :not(:recursive(:recursive($s(:not([var|s])) > member) member) integer) [var|s]", true; "filtered nested closure repeats member capture writes")]
 #[test_case("structure :test(:recursive(:is($s(*), $s(integer)))) [var|s]", true; "recursive stops before sibling writes")]
 #[test_case("structure :test(:recursive(:is($s(integer), $s(*)))) [var|s]", false; "recursive keeps first empty capture")]
 #[test_case("structure :not(:recursive(:is($s(*) integer, structure > member, structure :root([id=example#B]))) integer) [var|s|id|member=b]", true; "recursive expands discoveries FIFO")]
@@ -1055,17 +1059,34 @@ fn cached_root_membership_across_many_applications(selector: &str) {
     check_marked_selector(selector, &body, None);
 }
 
+fn nested_selector(depth: usize, prefix: &str, step: &str) -> String {
+    format!(
+        "{}{step}{}",
+        format!(":recursive({prefix}").repeat(depth),
+        ")".repeat(depth)
+    )
+}
+
 #[test_case(16, ""; "depth sixteen")]
 #[test_case(18, ""; "depth eighteen")]
 #[test_case(20, ""; "depth twenty")]
 #[test_case(30, "string "; "filtered closures do not reexpand starts")]
 fn nested_recursive_filter(depth: usize, prefix: &str) {
     let selector = format!(
-        "[id=example#S] {}string{}",
-        format!(":recursive({prefix}").repeat(depth),
-        ")".repeat(depth)
+        "[id=example#S] {}",
+        nested_selector(depth, prefix, "string")
     );
     check_marked_selector(&selector, "@mark string S", None);
+}
+
+#[test_case(14, "* "; "wildcard depth fourteen")]
+#[test_case(18, "* "; "wildcard depth eighteen")]
+#[test_case(30, "[id|namespace=example] "; "namespace filter depth thirty")]
+#[test_case(30, ":is(member, structure) "; "branching prefix depth thirty")]
+#[test_case(30, "> "; "neighbor prefix depth thirty")]
+fn nested_recursive_cycle(depth: usize, prefix: &str) {
+    let selector = format!("[id=example#S] {}", nested_selector(depth, prefix, ">"));
+    check_marked_selector(&selector, "@mark structure S { @mark next: S }", None);
 }
 
 #[test]
@@ -1085,14 +1106,15 @@ fn recursive_membership_misses_fixed_and_local_results() {
     );
 }
 
-#[test]
-fn overlapping_closures_across_many_starts() {
+#[test_case("structure ~> [id=example#End]"; "all structure starts")]
+#[test_case(&format!("[id=example#S2047] {} [id=example#End]", nested_selector(30, "[id|namespace=example] ", ">")); "nested filtered closures on a long path")]
+fn overlapping_closures_across_many_starts(selector: &str) {
     let mut body = String::from("@mark structure End {}\n");
     for index in 1..2048 {
         writeln!(body, "structure S{index} {{ tail: S{} }}", index - 1).unwrap();
     }
     body.push_str("structure S0 { tail: End }");
-    check_marked_selector("structure ~> [id=example#End]", &body, None);
+    check_marked_selector(selector, &body, None);
 }
 
 #[test]
