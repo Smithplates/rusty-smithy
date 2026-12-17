@@ -750,6 +750,10 @@ fn assemble_model<'d, E>(
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
     expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
+    let (traits, _) = remaining.finish(&mut defaults, &mut enum_values);
+    for (target, values) in traits {
+        model.traits.entry(target).or_default().extend(values);
+    }
     // Do not copy unrelated trait payloads into consumers before strict
     // assembly has had a chance to stop at a syntax or expansion error.
     mixins::inherit_shape_traits(
@@ -765,7 +769,6 @@ fn assemble_model<'d, E>(
         &mut model,
         &mut ordered,
         expansion,
-        remaining,
         &mut defaults,
         &mut enum_values,
         emit,
@@ -779,15 +782,10 @@ fn validate_expansion<E>(
     model: &mut Model,
     ordered: &mut [(&str, aggregate::Aggregate<'_>)],
     expansion: mixins::Expansion<'_>,
-    remaining: traits::Applications,
     defaults: &mut defaults::Sources,
     enum_values: &mut BTreeMap<String, SourceRange>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
-    let (traits, _) = remaining.finish(defaults, enum_values);
-    for (target, values) in traits {
-        model.traits.entry(target).or_default().extend(values);
-    }
     defaults.incomplete_mixins = expansion.incomplete;
     for (id, inheritance) in expansion.members {
         model.inherit_member_traits(id, &inheritance, defaults);
