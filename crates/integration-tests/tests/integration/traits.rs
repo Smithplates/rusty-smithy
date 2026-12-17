@@ -409,6 +409,28 @@ fn checks_enclosing_trait_boundary(prefix: &str, suffix: &str) {
     assert_eq!(entries[1].1.string_value(), Some(") !\n"));
 }
 
+#[test_case("!"; "invalid next statement")]
+#[test_case("string T\n!"; "complete statement before invalid token")]
+#[test_case("/// not documentation\nstring T"; "apparent documented declaration")]
+fn retries_block_after_provisional_statement(content: &str) {
+    let source = format!("{HEADER}apply S @t(x:\"\"\"\ny\":\"\"\"\n)\n{content}\n\"\"\")");
+    let doc = parse_document(&source).unwrap();
+    let [_, _, statement] = doc.statements.as_slice() else {
+        panic!("unexpected statements: {:?}", doc.statements);
+    };
+    let StatementKind::Apply { traits, .. } = &statement.kind else {
+        panic!("expected apply");
+    };
+    let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+        panic!("expected shorthand");
+    };
+    assert_eq!(
+        entries[1].1.string_value(),
+        Some(format!(")\n{content}\n").as_str())
+    );
+    assert_eq!(doc.dangling_documentation, []);
+}
+
 #[test]
 fn shorthand_retry_discards_provisional_documentation() {
     let source =
