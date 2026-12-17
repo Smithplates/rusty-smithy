@@ -84,7 +84,9 @@ fn compares_file_gate(feature: Feature, version: &str) {
         Tagged => assert_eq!(model.metadata["k"], MetadataValue::String("YQ==".into())),
         Inline => {
             let id = &model.shapes["demo#S"].members()[0].target;
-            assert_eq!(model.shapes[id].members()[0].target, "smithy.api#String");
+            let list = &model.shapes[id];
+            assert_eq!(list.keyword(), "list");
+            assert_eq!(list.members()[0].target, "smithy.api#String");
             assert!(model.traits[id].contains_key("smithy.api#synthetic"));
         }
         Index => assert_eq!(
