@@ -179,6 +179,58 @@ const HIDDEN_VERSION_AFTER_ADJACENT_STRINGS: &str =
     "$x:#re\"ok\"\n$x:[\"\"\"abc\" ! \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]\n";
 const HIDDEN_VERSION_IN_AMBIGUOUS_BLOCK: &str =
     "$x:#re\"ok\"\n$x:[! \"\"\"\nabc\"]\n$version:\"2.1\"\n\"\"\"]\n";
+const INVALID_ARRAY_STRING: &str = r#"$x:[#re"ok""\q"]"#;
+const INVALID_OBJECT_STRING: &str = r#"$x:{a:#re"ok" b:"\q"}"#;
+const INVALID_ARRAY_WITH_HIDDEN_VERSION: &str =
+    "$x:[#re\"ok\" \"\\q\" \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]";
+
+#[test_case(INVALID_ARRAY_STRING, "2.1", r#""\q""#, "invalid string literal"; "invalid array string with explicit minor")]
+#[test_case(INVALID_ARRAY_STRING, "2", r#""\q""#, "invalid string literal"; "invalid array string with bare major")]
+#[test_case(INVALID_OBJECT_STRING, "2.1", r#""\q""#, "invalid string literal"; "invalid object string with explicit minor")]
+#[test_case(INVALID_OBJECT_STRING, "2", r#""\q""#, "invalid string literal"; "invalid object string with bare major")]
+#[test_case(r#"$x:{a:#re"ok" b 1}"#, "2.1", "1", "expected : after object key"; "missing colon in object")]
+#[test_case(r#"$x:[#re"ok" 01]"#, "2.1", "01", "expected node value"; "invalid number in array")]
+#[test_case(r#"$x:#re"ok" !"#, "2.1", "!", "expected a line break"; "trailing syntax after valid tag")]
+#[test_case(INVALID_ARRAY_WITH_HIDDEN_VERSION, "2", r#""\q""#, "invalid string literal"; "real declaration after hidden version")]
+fn ordinary_control_syntax_error_matches_early_version(
+    control: &str,
+    version: &str,
+    token: &str,
+    message: &str,
+) {
+    let declaration = format!("$version:\"{version}\"\n");
+    let early = parse_document(&format!("{declaration}{control}\n")).unwrap_err();
+    let late = parse_document(&format!("{control}\n{declaration}")).unwrap_err();
+    let start = control.find(token).unwrap();
+    assert_eq!(late.message, message);
+    assert_eq!(late.span, start..start + token.len());
+    assert_eq!(early.message, message);
+    let early_start = declaration.len() + start;
+    assert_eq!(early.span, early_start..early_start + token.len());
+}
+
+#[test_case(INVALID_ARRAY_WITH_HIDDEN_VERSION, ""; "hidden latest without a real version")]
+#[test_case(INVALID_ARRAY_WITH_HIDDEN_VERSION, "$version:\"2.0\"\n"; "hidden latest before real legacy version")]
+#[test_case("$x:{a:#re\"ok\" b:!\n$version:\"2.1\"\n}", ""; "apparent declaration inside malformed object")]
+#[test_case("$x:[#re\"ok\" !", "$version:\"2.1\"\n"; "unclosed array before version")]
+#[test_case("$x:[#re\"ok\" !}", "$version:\"2.1\"\n"; "mismatched closer before version")]
+#[test_case("$x:[#re\"ok\" !] $other:1", "$version:\"2.1\"\n"; "same-line control after malformed array")]
+fn ordinary_control_recovery_requires_a_real_boundary(control: &str, tail: &str) {
+    let error = parse_document(&format!("{control}\n{tail}")).unwrap_err();
+    assert_eq!(error.message, "tagged string literals require Smithy 2.1");
+    assert_eq!(&control[error.span], "#");
+}
+
+#[test_case(rusty_smithy_ast::MAX_NODE_DEPTH, "expected node value", "!"; "at the recovery depth limit")]
+#[test_case(rusty_smithy_ast::MAX_NODE_DEPTH + 1, "tagged string literals require Smithy 2.1", "#"; "above the recovery depth limit")]
+fn ordinary_control_recovery_bounds_container_depth(depth: usize, message: &str, token: &str) {
+    let open = "[".repeat(depth - 1);
+    let close = "]".repeat(depth);
+    let source = format!("$x:[#re\"ok\" !{open}0{close}\n$version:\"2.1\"\n");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], token);
+}
 
 #[test_case(DUPLICATE_OBJECT_KEY, "2.1", 14..15, "duplicate object key"; "object key with explicit minor")]
 #[test_case(DUPLICATE_OBJECT_KEY, "2", 14..15, "duplicate object key"; "object key with bare major")]

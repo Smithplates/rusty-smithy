@@ -9,8 +9,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Annotations, Document, EnumKind, Member, Node, NodeKind, ResourceBinding, Shape, ShapeKind,
-    SimpleType, SpannedText, Statement, StatementKind, Target, Version,
+    Annotations, Document, EnumKind, MAX_NODE_DEPTH, Member, Node, NodeKind, ResourceBinding,
+    Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind, Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
@@ -737,10 +737,12 @@ impl<'a> Parser<'a> {
     }
 
     // Only the speculative 2.1 pass can defer an error while locating the version.
+    fn can_defer_control_error(&self) -> bool {
+        matches!(self.control_pass, ControlPass::DiscoverVersion) && self.control_version.is_none()
+    }
+
     fn defer_control_error(&mut self, error: ParseError) -> Result<(), ParseError> {
-        if !matches!(self.control_pass, ControlPass::DiscoverVersion)
-            || self.control_version.is_some()
-        {
+        if !self.can_defer_control_error() {
             return Err(error);
         }
         let _ = self.control_error.get_or_insert(error);
@@ -820,7 +822,11 @@ impl<'a> Parser<'a> {
         // A prior deferred error doesn't let this control skip its own syntax errors.
         let previous_error = self.control_error.take();
         let mut recovery_start = start;
+        let mut recoverable = duplicate;
         let value = self.parse_control_delimiter().and_then(|()| {
+            // A container can supply its own boundary even if an element
+            // fails to parse. A malformed scalar has no such boundary.
+            recoverable |= matches!(self.current.kind, Kind::LeftBracket | Kind::LeftBrace);
             let value = self.parse_node(context)?;
             if let Err(error) = self.require_statement_end() {
                 // Keep the grammar's value boundary so adjacent strings
@@ -830,16 +836,20 @@ impl<'a> Parser<'a> {
                     || !self.is_followed_by_colon(value.span.end)
                 {
                     recovery_start = value.span.end;
+                    recoverable = true;
                 }
                 return Err(error);
             }
             Ok(value)
         });
         let value_error = self.control_error.take();
-        let can_recover = duplicate || value_error.is_some();
+        let can_recover = self.can_defer_control_error() && (recoverable || value_error.is_some());
         self.control_error = previous_error.or(value_error);
         match value {
-            Err(_) if can_recover && self.recover_control_boundary(recovery_start) => Ok(None),
+            Err(error) if can_recover && self.recover_control_boundary(recovery_start) => {
+                self.defer_control_error(error)?;
+                Ok(None)
+            }
             result => result.map(Some),
         }
     }
@@ -898,6 +908,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 _ => {}
+            }
+            if delimiters.len() > MAX_NODE_DEPTH {
+                return false;
             }
             identifier_end = (token.kind == Kind::Identifier).then_some(offset);
         }
