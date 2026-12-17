@@ -176,13 +176,11 @@ impl<'a> Parser<'a> {
     fn attribute(&mut self) -> Option<Attribute<'a>> {
         let scoped = self.take("@");
         self.skip_space();
-        let path = if scoped && self.0.starts_with(':') {
-            Vec::new()
+        let (path, scope) = if scoped && self.0.starts_with(':') {
+            (Vec::new(), PathKind::Shape)
         } else {
-            let first = Key(self.identifier()?);
-            self.path(first)?
+            self.path(PathKind::Shape, true)?
         };
-        let scope = PathKind::Shape.resolve(&path)?;
         let attribute = if scoped {
             self.take(":").then_some(())?;
             let mut assertions = Vec::new();
@@ -204,18 +202,32 @@ impl<'a> Parser<'a> {
         self.take("]").then_some(attribute)
     }
 
-    fn path(&mut self, first: Segment<'a>) -> Option<Vec<Segment<'a>>> {
-        let mut path = vec![first];
-        self.skip_space();
-        while self.take("|") {
-            path.push(self.segment()?);
+    fn path(&mut self, mut kind: PathKind, root: bool) -> Option<(Vec<Segment<'a>>, PathKind)> {
+        let mut path = Vec::new();
+        // A scoped assertion starts on one element, not the enclosing projection.
+        let mut projected = false;
+        loop {
             self.skip_space();
+            let start = self.0;
+            let segment = if root && path.is_empty() {
+                Key(self.identifier()?)
+            } else {
+                self.segment()?
+            };
+            let Some(next) = kind.descend(segment, &mut projected) else {
+                self.0 = start;
+                return None;
+            };
+            kind = next;
+            path.push(segment);
+            self.skip_space();
+            if !self.take("|") {
+                return Some((path, kind));
+            }
         }
-        Some(path)
     }
 
     fn segment(&mut self) -> Option<Segment<'a>> {
-        self.skip_space();
         if !self.take("(") {
             return self.literal().map(Key);
         }
@@ -235,10 +247,8 @@ impl<'a> Parser<'a> {
     fn operand(&mut self, scope: Option<PathKind>) -> Option<Operand<'a>> {
         self.skip_space();
         let value = if self.take("@{") {
-            let first = self.segment()?;
-            let path = self.path(first)?;
+            let (path, _) = self.path(scope?, false)?;
             self.take("}").then_some(())?;
-            let _ = scope?.resolve(&path)?;
             Operand::Path(path)
         } else {
             Operand::Literal(self.literal()?)
@@ -319,37 +329,33 @@ enum PathKind {
 }
 
 impl PathKind {
-    // A scoped assertion starts on one element, not the enclosing projection.
-    fn resolve(mut self, path: &[Segment<'_>]) -> Option<Self> {
-        let mut projected = false;
-        for &segment in path {
-            if projected && matches!(segment, Segment::First) {
-                projected = false;
-                continue;
-            }
-            self = match (self, segment) {
-                (Self::Shape, Key("var")) => Self::Variables,
-                (Self::Variables, Key(_)) => {
-                    projected = true;
-                    Self::Shape
-                }
-                (Self::Shape, Key("service")) => Self::Service,
-                (Self::Shape, Key("trait")) => Self::Traits,
-                (Self::Traits, Segment::Keys) => {
-                    projected = true;
-                    Self::Id
-                }
-                (Self::Traits, Key(name)) => Parser(name).is_trait_id().then_some(Self::Dynamic)?,
-                (Self::Traits, Segment::Values | Segment::Length) => Self::Dynamic,
-                (Self::Shape | Self::Service, Key("id")) => Self::Id,
-                (Self::Service, Key("version"))
-                | (Self::Id, Key("name" | "member" | "namespace")) => Self::Text,
-                (Self::Id | Self::Text, Segment::Length) => Self::Length,
-                (Self::Text | Self::Length, Segment::First) => Self::Absent,
-                (Self::Dynamic | Self::Absent, _) => return Some(self),
-                _ => return None,
-            };
+    fn descend(self, segment: Segment<'_>, projected: &mut bool) -> Option<Self> {
+        if *projected && matches!(segment, Segment::First) {
+            *projected = false;
+            return Some(self);
         }
-        Some(self)
+        Some(match (self, segment) {
+            (Self::Shape, Key("var")) => Self::Variables,
+            (Self::Variables, Key(_)) => {
+                *projected = true;
+                Self::Shape
+            }
+            (Self::Shape, Key("service")) => Self::Service,
+            (Self::Shape, Key("trait")) => Self::Traits,
+            (Self::Traits, Segment::Keys) => {
+                *projected = true;
+                Self::Id
+            }
+            (Self::Traits, Key(name)) => Parser(name).is_trait_id().then_some(Self::Dynamic)?,
+            (Self::Traits, Segment::Values | Segment::Length) => Self::Dynamic,
+            (Self::Shape | Self::Service, Key("id")) => Self::Id,
+            (Self::Service, Key("version")) | (Self::Id, Key("name" | "member" | "namespace")) => {
+                Self::Text
+            }
+            (Self::Id | Self::Text, Segment::Length) => Self::Length,
+            (Self::Text | Self::Length, Segment::First) => Self::Absent,
+            (Self::Dynamic | Self::Absent, _) => self,
+            _ => return None,
+        })
     }
 }
