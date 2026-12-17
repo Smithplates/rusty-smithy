@@ -23,6 +23,14 @@ impl Vertex<'_> {
         } else {
             &self.forward
         };
+        let instance = self.kind == "resource" && labels.contains(&"instanceOperation");
+        // Java's deprecated bound selector follows incoming resource
+        // bindings in both directions, never ordinary operation bindings.
+        let owners = (self.kind == "resource" && labels.contains(&"bound"))
+            .then_some(&self.reverse)
+            .into_iter()
+            .flatten()
+            .filter(|(label, _)| *label == "resource");
         edges
             .iter()
             .filter(move |(label, _)| {
@@ -30,8 +38,11 @@ impl Vertex<'_> {
                     *label != "trait"
                 } else {
                     labels.contains(label)
+                        || (instance
+                            && matches!(*label, "operation" | "read" | "update" | "delete" | "put"))
                 }
             })
+            .chain(owners)
             .map(|&(_, index)| index)
     }
 }

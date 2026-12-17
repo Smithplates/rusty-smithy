@@ -29,10 +29,17 @@ generated prelude constraints, shape categories, all selector functions,
 forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
 paths including `(keys)`, `(values)` and `(length)`. Unknown functions
 yield no shapes as specified. Variables, scoped assertions, other attribute
-functions and unsupported relationship labels are errors. Java accepts
-unknown labels with a warning. The resolved model expands mixins without
+functions are errors. Unknown relationship identifiers match no edges;
+Java also logs a warning. The resolved model expands mixins without
 retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
-Nesting is capped at 64 levels including
-the outer expression (Java: 100). Traversal uses visited sets, not recursion
+Nesting is capped at 100 levels including the outer expression, matching
+Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
 traits, so they are unavailable on prelude shapes.
+
+Pinned Java's deprecated `bound` label selects a resource's containing
+service or resource in either direction. `instanceOperation` starts only
+at resources and includes ordinary operations, put, read, update and delete.
+For `resource R { read: Get }`, `resource -[instanceOperation]->` selects
+`Get`, but `operation <-[instanceOperation]-` does not select `R`.
+Neither synthetic label adds edges to unlabeled traversal.

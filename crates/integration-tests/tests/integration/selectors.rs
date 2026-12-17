@@ -238,10 +238,18 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[trait|1]"; "numeric trait key")]
 #[test_case("$x(*)"; "unsupported variable")]
 #[test_case("[@: @{id} = 'a#B']"; "unsupported scoped assertion")]
-#[test_case("operation -[bogus]->"; "unknown relationship")]
-#[test_case(&format!("{}*{}", ":not(".repeat(200), ")".repeat(200)); "depth limit")]
+#[test_case("operation -[]->"; "empty relationship")]
+#[test_case("operation -[error,]->"; "missing relationship after comma")]
+#[test_case("operation <-[not-valid]-"; "malformed relationship identifier")]
+#[test_case(&format!("{}*{}", ":test(".repeat(100), ")".repeat(100)); "depth limit")]
 fn malformed_definition_is_reported_once(selector: &str) {
     check_malformed_selector(selector, "@mark string A\n@mark string B");
+}
+
+#[test]
+fn selector_at_nesting_limit() {
+    let selector = format!("{}*{}", ":test(".repeat(99), ")".repeat(99));
+    check_marked_selector(&selector, MARKED_STRING, None);
 }
 
 #[test]
@@ -311,6 +319,18 @@ fn service_graph_selects_operation(selector: &str) {
 #[test_case("service :topdown(*) operation", "Query", false; "collection operation excluded from topdown")]
 #[test_case("resource -[collectionOperation]-> operation", "Query", true; "direct collection operation edge")]
 #[test_case("resource -[operation]-> operation", "Query", false; "collection edge is not ordinary operation edge")]
+#[test_case("resource -[future]->", "Get", false; "unknown relationship emits nothing")]
+#[test_case("resource -[future,read]->", "Read", true; "unknown label does not suppress known label")]
+#[test_case("operation <-[future,read]-", "R", true; "reverse unknown and known labels")]
+#[test_case("resource -[bound]->", "Api", true; "deprecated resource owner")]
+#[test_case("resource <-[bound]-", "Api", true; "deprecated bound ignores direction")]
+#[test_case("operation -[bound]->", "R", false; "operations do not emit bound")]
+#[test_case("resource -[instanceOperation]->", "Read", true; "instance lifecycle binding")]
+#[test_case("resource -[instanceOperation]->", "Get", true; "ordinary instance binding")]
+#[test_case("resource -[instanceOperation]->", "Query", false; "collection is not an instance binding")]
+#[test_case("operation <-[instanceOperation]-", "R", false; "instance binding starts at resource only")]
+#[test_case("resource -[bound,instanceOperation,collectionOperation]->", "Query", true; "synthetic and regular labels coexist")]
+#[test_case("resource >", "Api", false; "unlabeled edge excludes synthetic bound")]
 fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
     let body = format!(
         "service Api {{ resources: [R] }}\nresource R {{ identifiers: {{ id: String }} operations: [Get] read: Read collectionOperations: [Query] }}\n\
