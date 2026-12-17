@@ -238,8 +238,8 @@ Further probes on the same Java pin:
 | 2.1 | `[T]` with imports from different namespaces | Conflict | Conflict |
 | 2.1 | `1. x: String` / `@smithy.protocols#idx(1) x: String` | Merge; `2` conflicts | Same |
 
-The 2.1 cases reuse the [inline](../inline) and [index](../indexes) AST
-fixtures behind the public version gate.
+The [inline](../inline) and [index](../indexes) cases parse the original
+syntax. The nested collection case pairs explicit 2.1 with bare 2.
 
 [Target elision](https://smithy.io/2.0/spec/idl.html#target-elision) uses the
 declaring shape's resource and mixins before definitions are compared. The

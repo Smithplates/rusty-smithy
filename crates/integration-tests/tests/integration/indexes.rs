@@ -154,7 +154,7 @@ fn reconciles_indexed_bindings_like_java(reverse: bool) {
     let protocol = parse_document(PROTOCOL).unwrap();
     let bindings =
         parse_document(include_str!("../../fixtures/reconcile/bindings.smithy")).unwrap();
-    let elided = indexed(include_str!("../../fixtures/reconcile/elided.smithy"), "1");
+    let elided = parse_document(include_str!("../../fixtures/reconcile/elided.smithy")).unwrap();
     let explicit =
         parse_document(include_str!("../../fixtures/reconcile/explicit.smithy")).unwrap();
     let mut files = [
@@ -190,10 +190,7 @@ fn reconciles_indexed_bindings_like_java(reverse: bool) {
 #[test_case("resource R {identifiers: {x: String}}\nstructure S for R { 1. $x }", "2", true; "conflict elision last")]
 fn reconciles_indexes_on_repeated_shapes(body: &str, explicit: &str, reverse: bool) {
     let protocol = parse_document(PROTOCOL).unwrap();
-    let short = indexed(
-        &format!("$version: \"2.1\"\nnamespace example\n{body}"),
-        "1",
-    );
+    let short = parse_document(&format!("$version: \"2.1\"\nnamespace example\n{body}")).unwrap();
     let long = parse_document(&format!("$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\nstructure S {{ @idx({explicit}) x: String }}")).unwrap();
     let mut files = [("short", &short), ("long", &long), ("protocol", &protocol)];
     if reverse {

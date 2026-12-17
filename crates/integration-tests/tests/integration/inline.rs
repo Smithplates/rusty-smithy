@@ -947,14 +947,14 @@ fn inline_leaf_references_remain_case_sensitive() {
 #[test_case(false; "imported first")]
 #[test_case(true; "absolute first")]
 fn reconciles_nested_collections_after_resolution(reverse: bool) {
-    let imported = fixture(
+    let imported = parse_document(
         "$version: \"2.1\"\nnamespace example\nuse b#T\nstructure S { x: {String: [T]} }",
-        &["{String: [T]}"],
-    );
-    let absolute = fixture(
-        "$version: \"2.1\"\nnamespace example\nstructure S { x: {smithy.api#String: [b#T]} }",
-        &["{smithy.api#String: [b#T]}"],
-    );
+    )
+    .unwrap();
+    let absolute = parse_document(
+        "$version: \"2\"\nnamespace example\nstructure S { x: {smithy.api#String: [b#T]} }",
+    )
+    .unwrap();
     let types = parse_document("$version: \"2.0\"\nnamespace b\nstring T").unwrap();
     let mut files = [
         ("imported", &imported),
@@ -1013,12 +1013,10 @@ fn compares_rejected_inline_targets(reverse: bool, other: &str, conflict: bool) 
 #[test_case("{String: [T]}"; "nested map")]
 fn rejects_distinct_synthetic_targets(target: &str) {
     let file = |ns| {
-        fixture(
-            &format!(
-                "$version: \"2.1\"\nnamespace example\nuse {ns}#T\nstructure S {{ x: {target} }}"
-            ),
-            &[target],
-        )
+        parse_document(&format!(
+            "$version: \"2.1\"\nnamespace example\nuse {ns}#T\nstructure S {{ x: {target} }}"
+        ))
+        .unwrap()
     };
     let a = file("a");
     let b = file("b");
