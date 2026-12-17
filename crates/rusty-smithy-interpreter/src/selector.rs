@@ -4,7 +4,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::rc::Rc;
 
-use crate::aggregate::STRING_TARGET_KINDS;
+use crate::aggregate::{MemberCaseConflicts, STRING_TARGET_KINDS};
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
     ValidationSources, defaults, indexes,
@@ -2367,6 +2367,7 @@ pub(super) struct Recovery<'a> {
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
     pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
     pub member_target_failures: &'a BTreeMap<String, crate::target::MemberTargetFailure>,
+    pub member_case_conflicts: &'a MemberCaseConflicts<'a>,
 }
 
 /// Keep selector checks from repeating a more specific application error.
@@ -2406,7 +2407,7 @@ impl Model {
         &self,
         sources: &ValidationSources,
         declarations: &Declarations<'_>,
-        rejected: &Rejected,
+        (rejected, member_case_conflicts): (&Rejected, &MemberCaseConflicts<'_>),
         service: Option<&str>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
@@ -2414,6 +2415,7 @@ impl Model {
             service,
             missing_errors: &sources.io_uses.missing_errors,
             member_target_failures: &sources.member_target_failures,
+            member_case_conflicts,
             unavailable_mixins: &sources
                 .defaults
                 .incomplete_mixins

@@ -528,6 +528,113 @@ string Text
 
 const MISSING_OPERATION_TEST: &str = ":test(-[operation]-> operation[id|name=Missing])";
 
+#[test_case("Integer", "", ":test(> number)", true; "invalid identifier cannot supply a number")]
+#[test_case("Integer", "", ":is(:test(> number), :not(> *))", true; "invalid identifier still defeats negation")]
+#[test_case("Absent", "", ":test(> [id=example#Absent] string)", false; "unresolved identifier preserves its identity and string role")]
+#[test_case("String", "", ":test(> string)", false; "valid identifier supports the missing operation path")]
+#[test_case("String", "operation Missing {}", ":test(> number)", true; "repair exposes the incompatible selector")]
+#[test_case("String", "operation Missing {}", ":test(> string)", false; "repaired model accepts the compatible selector")]
+fn declared_operation_evidence_checks_elided_identifiers(
+    identifier: &str,
+    operation: &str,
+    predicate: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure > member{predicate}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+resource R {{ identifiers: {{ id: {identifier} }} }}
+structure Input for R {{ @mark $id }}
+{operation}
+"#
+    );
+    let mut errors = Vec::new();
+    if operation.is_empty() {
+        errors.push(missing_operation());
+    }
+    match identifier {
+        "Integer" => errors.push((
+            Kind::InvalidRelationship {
+                property: "identifiers",
+                target: "smithy.api#Integer".into(),
+            },
+            identifier,
+        )),
+        "Absent" => errors.push((Kind::UnknownTarget("example#Absent".into()), identifier)),
+        _ => {}
+    }
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Input$id".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    if errors.is_empty() {
+        let doc = parse_document(&source).unwrap();
+        drop(assemble(&[("service.smithy", &doc)]).unwrap());
+    } else {
+        check_errors(&source, &errors);
+    }
+}
+
+#[test_case("foo: Integer, Foo: Text", "> member[id|member=Foo] > string", true; "case conflict cannot support the target")]
+#[test_case("foo: Text, Foo: Text", "> member[id|member=foo] > string", false; "accepted spelling keeps the shared target")]
+#[test_case("foo: Integer, Foo: Text, other: Text", "> member[id|member=other] > string", false; "valid sibling keeps the shared target")]
+#[test_case(
+    "foo: Integer, Foo: Text, other: Text",
+    ":is(> member[id|member=Foo] > string, :not(> member[id|member=Foo] > string) > member[id|member=other] > string)",
+    true; "case conflict remains possible under negation"
+)]
+#[test_case("code: Integer, Foo: Text", "> member[id|member=Foo] > string", false; "distinct spelling supports the target")]
+fn declared_operation_evidence_checks_member_case_conflicts(
+    members: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure {suffix}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+structure Input {{ {members} }}
+@mark string Text
+"#
+    );
+    let mut errors = Vec::new();
+    if members.starts_with("foo:") {
+        errors.push((
+            Kind::MemberCaseConflict("example#Input$Foo".into(), "example#Input$foo".into()),
+            "Foo",
+        ));
+    }
+    errors.push(missing_operation());
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Text".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("integer", MISSING_OPERATION_TEST, "key", ">", true; "placeholder cannot rely on a wrong kind map key")]
 #[test_case("string", MISSING_OPERATION_TEST, "key", ">", false; "placeholder can rely on a valid map key")]
 #[test_case("integer", "", "key", ">", false; "independent match does not cascade")]

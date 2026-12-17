@@ -296,16 +296,22 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         (failure, diagnostic): (Option<MemberTargetFailure>, Option<&Diagnostic>),
         rejected_fields: &[String],
     ) {
+        let is_known = |provider: &str| {
+            self.declarations.contains_key(provider) || crate::is_prelude_id(provider)
+        };
         let failure = failure.or_else(|| {
             match (&member.target, rejected_fields, diagnostic.map(|d| &d.kind)) {
                 // Elision errors are reported at the resource. A single distinct,
                 // undeclared provider can still identify the member's endpoint.
                 (Target::Elided(_), [provider, others @ ..], _)
-                    if others.iter().all(|other| other == provider)
-                        && !self.declarations.contains_key(provider)
-                        && !crate::is_prelude_id(provider) =>
+                    if others.iter().all(|other| other == provider) && !is_known(provider) =>
                 {
                     Some(MemberTargetFailure::Unresolved(provider.clone()))
+                }
+                (Target::Elided(_), fields @ [_, ..], _)
+                    if fields.iter().all(|provider| is_known(provider)) =>
+                {
+                    Some(MemberTargetFailure::Rejected)
                 }
                 (_, _, Some(DiagnosticKind::UnknownTarget(missing))) => {
                     Some(MemberTargetFailure::Unresolved(missing.clone()))

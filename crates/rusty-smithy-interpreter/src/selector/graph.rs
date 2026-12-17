@@ -9,7 +9,7 @@ use crate::{
     entity::ResourceBindingReport, prelude, shape_id::ShapeId, target::MemberTargetFailure,
 };
 
-use super::{Evidence, is_kind};
+use super::{Evidence, Recovery, is_kind};
 
 pub(super) const SYNTHETIC_ENUM: &str = "smithy.synthetic#enum";
 
@@ -127,7 +127,7 @@ pub(super) struct Graph<'a> {
     pub string_targets: Vec<usize>,
     pub uncertain_edges: BTreeSet<Edge>,
     declared_operations: Vec<(usize, usize)>,
-    rejected_member_edges: Vec<(usize, usize)>,
+    rejected_member_edges: Vec<Edge>,
     missing: Vec<MissingEdge<'a>>,
     root_scopes: BTreeMap<usize, usize>,
     scope_rejections: Vec<Rc<ScopeRejections>>,
@@ -348,7 +348,7 @@ impl VertexLayout {
 }
 
 impl<'a> Graph<'a> {
-    pub(super) fn new(model: &'a Model, recovery: Option<&'a super::Recovery<'_>>) -> Self {
+    pub(super) fn new(model: &'a Model, recovery: Option<&'a Recovery<'_>>) -> Self {
         let mut graph = Self::default();
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
@@ -409,7 +409,7 @@ impl<'a> Graph<'a> {
             }
         }
         graph.link_declared(recovery.map(|r| r.member_target_failures));
-        if recovery.is_some_and(|r| r.service.is_none()) {
+        if let Some(recovery) = recovery.filter(|r| r.service.is_none()) {
             for dest in graph.root_count..graph.nodes.len() {
                 for &(label, owner) in &graph.nodes[dest].reverse {
                     if label == "operation" && graph.nodes[owner].kind == "service" {
@@ -417,8 +417,62 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
+            if !graph.declared_operations.is_empty() {
+                graph.record_member_case_conflicts(model, recovery);
+            }
         }
         graph
+    }
+
+    fn record_member_case_conflicts(&mut self, model: &Model, recovery: &Recovery<'_>) {
+        for (&id, positions) in recovery.member_case_conflicts {
+            let members = model.shapes[id].members();
+            // Caller-edited ASTs can repeat an exact name. These occurrences
+            // share a vertex, so keep edges supported by the accepted member.
+            let accepted: BTreeMap<_, _> = members
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !positions.contains(index))
+                .map(|(_, member)| (member.name.as_str(), member.target.as_str()))
+                .collect();
+            let rejected: BTreeSet<_> = positions
+                .iter()
+                .map(|&index| members[index].name.as_str())
+                .collect();
+            for name in rejected {
+                let member_id = format!("{id}${name}");
+                let source = self.ids[&member_id];
+                let supported = accepted.get(name).map(|&target| {
+                    if target.is_empty()
+                        && let Some(MemberTargetFailure::Unresolved(target)) =
+                            recovery.member_target_failures.get(&member_id)
+                    {
+                        target.as_str()
+                    } else {
+                        target
+                    }
+                });
+                if supported.is_none() {
+                    self.rejected_member_edges
+                        .push((self.ids[id], "member", source));
+                }
+                self.rejected_member_edges.extend(
+                    self.nodes[source]
+                        .edges(false)
+                        .iter()
+                        .filter(|&&(label, dest)| {
+                            label.is_empty()
+                                && supported.is_none_or(|target| match &self.nodes[dest].id {
+                                    VertexId::Known(id) | VertexId::InheritedMember(id) => {
+                                        id != target
+                                    }
+                                    VertexId::Anonymous => !target.is_empty(),
+                                })
+                        })
+                        .map(|&(_, dest)| (source, "", dest)),
+                );
+            }
+        }
     }
 
     pub(super) fn evidence_graphs(&self, model: &Model) -> Option<[Self; 2]> {
@@ -490,11 +544,7 @@ impl<'a> Graph<'a> {
             valid
                 .get_or_insert_with(|| self.clone())
                 .uncertain_edges
-                .extend(
-                    self.rejected_member_edges
-                        .iter()
-                        .map(|&(owner, target)| (owner, "", target)),
-                );
+                .extend(self.rejected_member_edges.iter().copied());
         }
         let (scopes, direct) = valid
             .as_ref()
@@ -1096,7 +1146,7 @@ impl<'a> Graph<'a> {
                         Some(MemberTargetFailure::Rejected)
                     )
                 {
-                    self.rejected_member_edges.push((owner, dest));
+                    self.rejected_member_edges.push((owner, label, dest));
                 }
                 continue;
             }
@@ -1274,6 +1324,7 @@ mod tests {
             unavailable_mixins: &BTreeSet::new(),
             missing_errors: &BTreeMap::new(),
             member_target_failures: &BTreeMap::new(),
+            member_case_conflicts: &BTreeMap::new(),
         };
         let graph = Graph::new(&model, Some(&recovery));
         let [_, valid] = graph

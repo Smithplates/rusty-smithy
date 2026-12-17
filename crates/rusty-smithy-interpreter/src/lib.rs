@@ -973,10 +973,10 @@ fn assemble_pass<'d, E>(
         &rejected,
         ((&sources.defaults, &checked), selected),
     );
-    let checks = validate_expansion(
+    let case_conflicts = validate_expansion(
         &model,
         &ordered,
-        (&expansion, &sources, checked),
+        (&expansion, &sources, &checked),
         (&declarations, &rejected, selected),
         graph.as_ref().map(|checks| &*checks.incomplete),
         &mut record,
@@ -986,8 +986,8 @@ fn assemble_pass<'d, E>(
         &model,
         &declarations,
         (&entities, &parents, graph),
-        &sources,
-        checks,
+        (&sources, &case_conflicts),
+        checked,
         (&expansion, &rejected),
         &mut record,
     )?;
@@ -997,7 +997,7 @@ fn assemble_pass<'d, E>(
         files,
         &declarations,
         &sources,
-        &invalid,
+        (&invalid, &case_conflicts),
         repair,
         output,
     )?;
@@ -1009,7 +1009,7 @@ fn check_selectors_and_metadata<E>(
     files: &[(&str, &Document)],
     declarations: &Declarations<'_>,
     sources: &ValidationSources,
-    invalid: &selector::Rejected,
+    checks: (&selector::Rejected, &aggregate::MemberCaseConflicts<'_>),
     repair: Option<&str>,
     output: &mut Emit<'_, E>,
 ) -> Result<(), E> {
@@ -1024,10 +1024,10 @@ fn check_selectors_and_metadata<E>(
             .iter()
             .all(|d| d.severity() == Severity::Warning)
             .then_some(owner);
-        model.check_selectors(sources, declarations, invalid, retry, output)?;
+        model.check_selectors(sources, declarations, checks, retry, output)?;
         metadata.into_iter().try_for_each(output)?;
     } else {
-        model.check_selectors(sources, declarations, invalid, None, output)?;
+        model.check_selectors(sources, declarations, checks, None, output)?;
         model.metadata = metadata::assemble_metadata(files, declarations, output)?;
     }
     Ok(())
@@ -1221,11 +1221,6 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
     }
 }
 
-struct ExpansionChecks<'a> {
-    case_conflicts: aggregate::MemberCaseConflicts<'a>,
-    enums: BTreeMap<&'a str, EnumValues<usize>>,
-}
-
 fn validate_relationships<'a, E>(
     model: &Model,
     declarations: &Declarations<'a>,
@@ -1234,8 +1229,8 @@ fn validate_relationships<'a, E>(
         &mixins::Parents<'_>,
         Option<reconcile::GraphChecks<'_>>,
     ),
-    sources: &ValidationSources,
-    checks: ExpansionChecks<'_>,
+    (sources, case_conflicts): (&ValidationSources, &aggregate::MemberCaseConflicts<'_>),
+    enums: BTreeMap<&str, EnumValues<usize>>,
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<String>, E> {
@@ -1279,11 +1274,11 @@ fn validate_relationships<'a, E>(
     model.check_indexes(
         location,
         sources,
-        &checks.case_conflicts,
+        case_conflicts,
         incomplete.as_deref(),
         emit,
     )?;
-    model.check_trait_values(sources, checks.enums, emit)?;
+    model.check_trait_values(sources, enums, emit)?;
     entities.check(
         declarations,
         |_| None,
@@ -1340,15 +1335,15 @@ fn validate_expansion<'a, E>(
     (expansion, sources, checked): (
         &mixins::Expansion<'_>,
         &ValidationSources,
-        BTreeMap<&'a str, EnumValues<usize>>,
+        &BTreeMap<&str, EnumValues<usize>>,
     ),
     (declarations, rejected, selected): (&Declarations<'_>, &HashSet<String>, Option<&[bool]>),
     incomplete: Option<&BTreeSet<String>>,
     emit: &mut Emit<'_, E>,
-) -> Result<ExpansionChecks<'a>, E> {
+) -> Result<aggregate::MemberCaseConflicts<'a>, E> {
     let case_conflicts = model.check_aggregates(
         ordered,
-        (&sources.defaults, &checked),
+        (&sources.defaults, checked),
         (declarations, selected, rejected),
         incomplete,
         &mut |mut d| {
@@ -1367,11 +1362,8 @@ fn validate_expansion<'a, E>(
             emit(d)
         },
     )?;
-    model.check_defaults(ordered, sources, &checked, emit)?;
-    Ok(ExpansionChecks {
-        case_conflicts,
-        enums: checked,
-    })
+    model.check_defaults(ordered, sources, checked, emit)?;
+    Ok(case_conflicts)
 }
 
 fn emit_file_diagnostics<E>(
