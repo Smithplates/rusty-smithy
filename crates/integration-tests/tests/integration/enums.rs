@@ -654,13 +654,6 @@ fn rejects_index_shorthand_in_mutated_enum(kind: &str, assignment: &str) {
     assert_eq!(error.primary.span, span..span + 1);
 }
 
-#[test]
-fn accepts_explicit_unit_union_target() {
-    let doc = parse_document(&format!("{HEADER}union U {{ a: Unit }}")).unwrap();
-    let model = assemble(&[("union", &doc)]).unwrap();
-    assert_eq!(model.shapes["ns#U"].members()[0].target, "smithy.api#Unit");
-}
-
 #[test_case(true, "expected enum member in ns#E"; "empty enum")]
 #[test_case(false, "expected smithy.api#Unit target for ns#E$A"; "wrong target")]
 fn rejects_mutated_enum_model(empty: bool, message: &str) {

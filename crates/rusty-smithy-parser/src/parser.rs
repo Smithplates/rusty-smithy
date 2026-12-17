@@ -3,7 +3,7 @@ mod operation;
 mod tagged;
 mod traits;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -47,6 +47,28 @@ impl std::error::Error for ParseError {}
 /// versions, duplicate names or more than 64 nested node containers.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let mut parser = Parser::new(source);
+    let first = parse_statements(&mut parser);
+    if first.is_ok() {
+        return first;
+    }
+    // A block can contain an entire apparent statement, including its line
+    // break. Reconsider completed statements only if the document fails.
+    for _ in 0..node::MAX_RETRIES {
+        if !parser.retry_statement() {
+            break;
+        }
+        parser = Parser {
+            alternatives: parser.alternatives,
+            ..Parser::new(source)
+        };
+        if let Ok(doc) = parse_statements(&mut parser) {
+            return Ok(doc);
+        }
+    }
+    first
+}
+
+fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
     parser.skip_whitespace();
     let mut statements = parser
         .documentation
@@ -111,7 +133,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         document.statements.push(statement);
         parser.finish_statement(&mut document.statements)?;
     }
-    document.dangling_documentation = parser.dangling_documentation;
+    document.dangling_documentation = std::mem::take(&mut parser.dangling_documentation);
     Ok(document)
 }
 
@@ -129,6 +151,7 @@ struct Parser<'a> {
     documentation: Vec<SpannedText>,
     dangling_documentation: Vec<Range<usize>>,
     adjacent_documentation: Option<usize>,
+    alternatives: BTreeMap<usize, BlockChoices>,
     #[cfg(test)]
     preview_2_1: bool,
 }
@@ -142,6 +165,7 @@ impl<'a> Parser<'a> {
             documentation: Vec::new(),
             dangling_documentation: Vec::new(),
             adjacent_documentation: None,
+            alternatives: BTreeMap::new(),
             #[cfg(test)]
             preview_2_1: false,
         }
