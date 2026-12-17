@@ -244,7 +244,7 @@ impl<'a> Parser<'a> {
 
     fn selector(position: usize, mut steps: Vec<Step<'a>>) -> Selector<'a> {
         // Apply the immediate type filter before reaching a reverse scope.
-        // A service discarded by the filter never needs a destination lane.
+        // A service discarded by the filter never needs a scope check.
         let mut next_kind = None;
         for step in steps.iter_mut().rev() {
             if let Step::Neighbor(true, _, kind) = step {

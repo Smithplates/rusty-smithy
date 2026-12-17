@@ -1326,8 +1326,8 @@ impl Graph<'_> {
         }
         let mut graph = self.clone();
         let mut selected = graph.evaluate_targets(selector, applications);
-        // Unassigned reverse paths initially admit any unrequested scope.
-        // Replay with concrete lanes only for scopes the selector encounters.
+        // Reverse paths initially admit scopes that have not been checked.
+        // Replay with exact exclusions for scopes the selector encounters.
         while graph.activate_reverse_checks() {
             let Ok(steps) = parser::parse(source) else {
                 break;
