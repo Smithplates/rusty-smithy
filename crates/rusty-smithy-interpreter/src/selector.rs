@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use crate::aggregate::STRING_TARGET_KINDS;
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
-    indexes, traits,
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
+    ValidationSources, defaults, indexes,
 };
 use graph::Graph;
 
@@ -793,6 +793,7 @@ fn constraint(traits: &Traits) -> Option<&str> {
 
 pub(super) struct Recovery<'a> {
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
+    pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
     pub missing_members: &'a BTreeMap<String, String>,
 }
 
@@ -804,8 +805,13 @@ impl Rejected {
     pub(super) fn record(&mut self, kind: &DiagnosticKind) {
         let (target, id) = match kind {
             DiagnosticKind::InvalidDefaultTarget(target) => (target, defaults::ID),
-            DiagnosticKind::IndexTarget(target) => (target, indexes::IDX),
-            DiagnosticKind::IndexedTarget(target) => (target, indexes::INDEXED),
+            DiagnosticKind::InvalidMixinTrait { target, .. } => (target, crate::mixins::MIXIN),
+            DiagnosticKind::IndexTarget(target) | DiagnosticKind::IndexRange(target) => {
+                (target, indexes::IDX)
+            }
+            DiagnosticKind::IndexedTarget(target) | DiagnosticKind::InvalidIndexedValue(target) => {
+                (target, indexes::INDEXED)
+            }
             DiagnosticKind::InvalidTraitValue {
                 target, trait_id, ..
             } => (target, trait_id.as_str()),
@@ -826,30 +832,50 @@ impl Model {
 
     pub(super) fn check_selectors<E>(
         &self,
-        origins: &traits::Origins,
+        sources: &ValidationSources,
         declarations: &Declarations<'_>,
-        invalid_io: &BTreeSet<String>,
         rejected: &Rejected,
-        recovery: &Recovery<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_selectors(Some(recovery), |target, id, kind| {
+        let recovery = Recovery {
+            missing_errors: &sources.io_uses.missing_errors,
+            missing_members: &sources.missing_members,
+            unavailable_mixins: &sources
+                .defaults
+                .incomplete_mixins
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        };
+        self.visit_selectors(Some(&recovery), |target, id, kind| {
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(
                     id,
                     "smithy.api#input" | "smithy.api#output" | "smithy.api#error"
-                ) && invalid_io.contains(target))
+                ) && sources.io_uses.invalid_targets.contains(target))
             {
                 return Ok(());
             }
-            let primary = traits::location(origins, target, id)
-                .or_else(|| traits::declaration_location(declarations, target));
+            let site = sources
+                .origins
+                .get(target)
+                .and_then(|values| values.get(id));
+            let primary = site
+                .filter(|site| !site.is_inherited)
+                .map(|site| site.first.clone())
+                .or_else(|| {
+                    declarations
+                        .get(crate::shape_id::ShapeId::split(target).root)
+                        .map(crate::Declaration::name_range)
+                });
             if let Some(primary) = primary {
                 emit(Diagnostic {
                     kind,
                     primary,
-                    related: None,
+                    related: site
+                        .filter(|site| site.is_inherited)
+                        .map(|site| site.first.clone()),
                 })?;
             }
             Ok(())
@@ -904,7 +930,7 @@ impl Model {
             if selector == "*" || applications.is_empty() {
                 continue;
             }
-            let graph = graph.get_or_init(|| Graph::new(self, recovery.map(|r| r.missing_members)));
+            let graph = graph.get_or_init(|| Graph::new(self, recovery));
             let matches = graph.possible_targets(selector, &steps, &applications);
             let incomplete = || {
                 incomplete

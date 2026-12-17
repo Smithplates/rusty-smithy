@@ -26,3 +26,16 @@ finite alternative, but the structure has no structure-only cycle.
 Compare error severity, category, line and count. Java points to the shape
 keyword for `Target`, `Union` and `ShapeRecursion`, and to the member name
 for `UnitType`. Rust marks the offending target or the shape name.
+
+Both reject case-only root and member collisions and forbidden `@default`
+targets. Both accept `Severity` as a map key and structure member default
+target within `smithy.api`, and report only `Union` when an acyclic
+structure requires an empty union. If another union targets that structure,
+Java also reports `ShapeRecursion` for the dependent union; Rust suppresses it.
+For `union Wrapper { only: Loop }` and `union Loop { next: Loop }`, Java reports
+both unions; Rust reports only `Loop`.
+For a self-recursive union with a forbidden `@input` alternative, Java also
+reports recursion on the union. Rust suppresses that cascade and still reports
+an independent required structure cycle.
+Java reports unknown list and map fields as warnings; Rust rejects them.
+Rust marks the later case collision; Java reports both IDs.

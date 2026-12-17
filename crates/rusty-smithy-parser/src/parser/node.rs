@@ -1,38 +1,195 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{IdContext, Kind, ParseError, Parser, decode_string, next_token};
+use super::{Kind, ParseError, Parser, next_token};
+use crate::lexer::{after_trivia, has_known_tagged_literal_prefix, tagged_literal_name};
+use crate::literal::decode_string;
+
+pub(super) const MAX_RETRIES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NodeContext {
+    ArrayElement,
+    Ordinary,
+    TraitShorthand,
+    OperationSuffix,
+}
+
+#[derive(Default)]
+pub(super) struct BlockChoices {
+    splits: Vec<usize>,
+    alternative: Option<usize>,
+    preferred: Option<usize>,
+    deferred: Vec<(usize, usize)>,
+}
+
+impl BlockChoices {
+    fn should_split(&mut self, start: usize) -> bool {
+        if self.splits.binary_search(&start).is_ok() {
+            return true;
+        }
+        self.alternative = Some(start);
+        false
+    }
+
+    // A duplicate can disappear by hiding either occurrence. Try the block
+    // that exposed the first key before enumerating unrelated later splits.
+    fn retry(&mut self) -> bool {
+        let next = self.alternative.take();
+        let preferred = self.preferred.take();
+        if let Some(&(first, later)) = self.deferred.last()
+            && next.is_none_or(|start| start < first)
+        {
+            // Backtracking past the first key: try hiding the second one
+            // before touching any earlier blocks.
+            let _ = self.deferred.pop();
+            self.splits.retain(|&offset| offset < first);
+            self.splits.push(later);
+        } else if let Some(start) = next {
+            if let Some(first) = preferred
+                && first < start
+                && self.splits.last().is_none_or(|&last| last < first)
+            {
+                self.deferred.push((first, start));
+                self.splits.push(first);
+            } else {
+                self.splits.retain(|&offset| offset < start);
+                self.splits.push(start);
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+}
 
 impl Parser<'_> {
+    pub(super) fn retry_statement(&mut self) -> bool {
+        while let Some(mut entry) = self.alternatives.last_entry() {
+            if entry.get_mut().retry() {
+                return true;
+            }
+            drop(entry.remove());
+        }
+        false
+    }
+
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after metadata")?;
-        let key = self.parse_key()?;
+        let key = self.decode_current_key()?;
+        let _ = self.advance();
         self.skip_space();
         let _ = self.expect(Kind::Equals, "expected = after metadata key")?;
         self.skip_space();
-        let value = self.parse_node(0)?;
+        let value = self.parse_node(NodeContext::Ordinary)?;
         Ok(Statement {
             span: start..value.span.end,
             kind: StatementKind::Metadata { key, value },
         })
     }
 
-    pub(super) fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
-        let value = if self.current.kind == Kind::Identifier {
-            self.text().to_owned()
-        } else {
-            self.quoted_text()
-                .ok_or_else(|| self.error("expected identifier or quoted key"))?
-        };
-        Ok(SpannedText {
-            value,
-            span: self.advance(),
-        })
+    fn decode_current_key(&self) -> Result<SpannedText, ParseError> {
+        const EXPECTED_KEY: &str = "expected identifier or quoted key";
+        let span = self.current.span.clone();
+        match self.current.kind {
+            Kind::Identifier => Ok(self.name(span)),
+            Kind::Quoted => Ok(SpannedText {
+                value: self.decode_current_string(EXPECTED_KEY)?,
+                span,
+            }),
+            _ => Err(self.error(EXPECTED_KEY)),
+        }
     }
 
-    pub(super) fn parse_node(&mut self, depth: usize) -> Result<Node, ParseError> {
+    pub(super) fn parse_unique_key(
+        &mut self,
+        insert: impl FnOnce(String) -> bool,
+        duplicate_message: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        let key = self.decode_current_key()?;
+        if !insert(key.value.clone()) {
+            return Err(self.error(duplicate_message));
+        }
+        let _ = self.advance();
+        Ok(key)
+    }
+
+    pub(super) fn decode_current_string(
+        &self,
+        message: &'static str,
+    ) -> Result<String, ParseError> {
+        if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
+            return Err(self.error(message));
+        }
+        decode_string(self.text()).ok_or_else(|| self.error(message))
+    }
+
+    pub(super) fn parse_node(&mut self, context: NodeContext) -> Result<Node, ParseError> {
+        self.with_block_choices(|parser, choices| parser.parse_value(0, context, choices))
+    }
+
+    // Keep alternatives until the enclosing statement parses. Members,
+    // traits and nested arrays all share the same retry budget.
+    pub(super) fn with_block_choices<T>(
+        &mut self,
+        parse: impl Fn(&mut Self, &mut BlockChoices) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let start = self.current.span.start;
+        let docs = self.documentation.len();
+        // An annotation can consume the last pending documentation group.
+        let dangling = self.dangling_documentation.len().saturating_sub(1);
+        let last = self.dangling_documentation.last().cloned();
+        let adjacent = self.adjacent_documentation;
+        let mut choices = self.alternatives.remove(&start).unwrap_or_default();
+        let mut first_error = None;
+        let mut retries = 0;
+        loop {
+            let result = parse(self, &mut choices).and_then(|value| {
+                if choices.alternative.is_some() || !choices.deferred.is_empty() {
+                    self.require_statement_end()?;
+                    if after_trivia(&self.source[self.current.span.start..]).starts_with("\"\"\"") {
+                        return Err(self.error("unexpected text block after statement"));
+                    }
+                }
+                Ok(value)
+            });
+            let error = match result {
+                Ok(value) => {
+                    if choices.alternative.is_some()
+                        || !choices.deferred.is_empty()
+                        || !choices.splits.is_empty()
+                    {
+                        drop(self.alternatives.insert(start, choices));
+                    }
+                    return Ok(value);
+                }
+                Err(error) => error,
+            };
+            if retries == MAX_RETRIES || !choices.retry() {
+                return Err(first_error.unwrap_or(error));
+            }
+            retries += 1;
+            let _ = first_error.get_or_insert(error);
+            self.documentation.truncate(docs);
+            self.dangling_documentation.truncate(dangling);
+            self.dangling_documentation.extend(last.clone());
+            self.adjacent_documentation = adjacent;
+            self.current = next_token(self.source, start, self.supports_2_1_syntax());
+        }
+    }
+
+    pub(super) fn parse_value(
+        &mut self,
+        depth: usize,
+        context: NodeContext,
+        choices: &mut BlockChoices,
+    ) -> Result<Node, ParseError> {
+        const EXPECTED_SUFFIX: &str = "expected string for operation suffix";
+        if context == NodeContext::TraitShorthand {
+            self.split_shorthand_token(choices);
+        }
         let start = self.current.span.start;
         let kind = match self.current.kind {
             Kind::LeftBrace | Kind::LeftBracket if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
@@ -41,78 +198,143 @@ impl Parser<'_> {
             Kind::LeftBracket => {
                 let _ = self.advance();
                 let mut values = Vec::new();
-                self.skip_whitespace(|_| {});
+                let mut opener = None;
+                self.skip_whitespace();
                 while self.current.kind != Kind::RightBracket {
-                    values.push(self.parse_node(depth + 1)?);
-                    self.skip_whitespace(|_| {});
+                    let token = self.current.kind;
+                    let value = self.parse_value(depth + 1, NodeContext::ArrayElement, choices)?;
+                    let end = value.span.end;
+                    // A malformed tagged block can expose valid nodes between
+                    // its embedded quotes. Check the closing run on this array's
+                    // parsed values, not by scanning through nested containers.
+                    if matches!(token, Kind::Hash | Kind::Quoted)
+                        && let Some((_, body)) = self.source[value.span.clone()].split_once('"')
+                    {
+                        let tail = &self.source[end..];
+                        // Only exact triples pair. Four quotes can be two empty values.
+                        if let Some(start) = opener {
+                            if !body.starts_with('"')
+                                && tail.starts_with("\"\"")
+                                && !tail.starts_with("\"\"\"")
+                            {
+                                return Err(super::tagged::invalid_block_opening(start));
+                            }
+                        } else if token == Kind::Hash
+                            && body == "\""
+                            && tail.starts_with('"')
+                            && !tail.starts_with("\"\"")
+                        {
+                            opener = Some(end - 2);
+                        }
+                    }
+                    values.push(value);
+                    self.skip_whitespace();
+                    if self.current.span.start != end {
+                        opener = None;
+                    }
                 }
-                let _ = self.advance();
                 NodeKind::Array(values)
             }
             Kind::LeftBrace => {
                 let _ = self.advance();
-                self.skip_whitespace(|_| {});
-                let object = self.parse_object(depth + 1, Kind::RightBrace)?;
-                let _ = self.advance();
-                object.kind
+                self.skip_whitespace();
+                self.parse_object(depth + 1, NodeContext::Ordinary, choices)?
+                    .kind
             }
             Kind::Quoted | Kind::TextBlock => {
-                let value = decode_string(self.text())
-                    .ok_or_else(|| self.error("invalid string literal"))?;
-                let _ = self.advance();
-                NodeKind::String(value)
+                NodeKind::String(self.decode_current_string("invalid string literal")?)
             }
-            Kind::Number => {
-                let value = self.text().to_owned();
-                let _ = self.advance();
-                NodeKind::Number(value)
+            Kind::Number if context == NodeContext::OperationSuffix => {
+                return Err(self.error(EXPECTED_SUFFIX));
             }
-            Kind::Identifier => self.parse_node_identifier()?,
-            Kind::Hash if !self.supports_2_1_syntax() => {
+            Kind::Number => NodeKind::Number(self.text().to_owned()),
+            Kind::Identifier
+                if context == NodeContext::ArrayElement
+                    && self.supports_2_1_syntax()
+                    && has_known_tagged_literal_prefix(&self.source[self.current.span.end..]) =>
+            {
+                identifier_kind(self.text())
+            }
+            Kind::Identifier => {
+                let mut id = self.parse_root_or_member_id("expected node value")?;
+                if context == NodeContext::TraitShorthand
+                    && self.is_followed_by_colon(id.end)
+                    && let Some(boundary) = shorthand_id_boundary(&self.source[id.clone()])
+                {
+                    id.end = id.start + boundary;
+                    self.current.span.end = id.end;
+                }
+                identifier_kind(&self.source[id])
+            }
+            Kind::Hash if self.supports_2_1_syntax() => {
+                self.parse_tagged_literal(context, choices)?
+            }
+            Kind::Hash if tagged_literal_name(&self.source[start..]).is_some() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
-            Kind::Hash => self.parse_tagged_literal()?,
             _ => return Err(self.error("expected node value")),
         };
-        Ok(Node {
-            span: start..self.current.span.start,
+        let node = Node {
+            span: start..self.current.span.end,
             kind,
-        })
-    }
-
-    pub(super) fn parse_trait_value(&mut self) -> Result<Node, ParseError> {
-        if matches!(self.current.kind, Kind::Identifier | Kind::Quoted) {
-            let mut next = next_token(self.source, self.current.span.end);
-            while next.kind.is_whitespace() {
-                next = next_token(self.source, next.span.end);
-            }
-            if next.kind == Kind::Colon {
-                return self.parse_object(1, Kind::RightParen);
-            }
+        };
+        if context == NodeContext::OperationSuffix && node.string_value().is_none() {
+            return Err(ParseError {
+                span: node.span,
+                message: EXPECTED_SUFFIX,
+            });
         }
-        self.parse_node(0)
+        let _ = self.advance();
+        Ok(node)
     }
 
-    fn parse_object(&mut self, depth: usize, closing: Kind) -> Result<Node, ParseError> {
+    pub(super) fn parse_trait_value(
+        &mut self,
+        choices: &mut BlockChoices,
+    ) -> Result<Node, ParseError> {
+        if matches!(self.current.kind, Kind::Identifier | Kind::Quoted)
+            && self.is_followed_by_colon(self.current.span.end)
+        {
+            self.parse_object(1, NodeContext::TraitShorthand, choices)
+        } else {
+            self.parse_value(0, NodeContext::Ordinary, choices)
+        }
+    }
+
+    fn parse_object(
+        &mut self,
+        depth: usize,
+        context: NodeContext,
+        choices: &mut BlockChoices,
+    ) -> Result<Node, ParseError> {
+        let closing = if context == NodeContext::TraitShorthand {
+            Kind::RightParen
+        } else {
+            Kind::RightBrace
+        };
         let start = self.current.span.start;
         let mut end = start;
         let mut entries = Vec::new();
-        let mut keys = HashSet::new();
+        let mut keys = HashMap::new();
         while self.current.kind != closing {
-            let key = self.parse_key()?;
-            if !keys.insert(key.value.clone()) {
-                return Err(ParseError {
-                    span: key.span,
-                    message: "duplicate object key",
-                });
-            }
-            self.skip_whitespace(|_| {});
+            let key = self.parse_unique_key(
+                |key| {
+                    let origin = choices.alternative.filter(|&offset| offset >= start);
+                    if let Some(first) = keys.insert(key, origin) {
+                        choices.preferred = first;
+                        return false;
+                    }
+                    true
+                },
+                "duplicate object key",
+            )?;
+            self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
-            self.skip_whitespace(|_| {});
-            let value = self.parse_node(depth)?;
+            self.skip_whitespace();
+            let value = self.parse_value(depth, context, choices)?;
             end = value.span.end;
             entries.push((key, value));
-            self.skip_whitespace(|_| {});
+            self.skip_whitespace();
             // TraitStructure permits adjacent pairs; NodeObject requires WS.
             if closing == Kind::RightBrace
                 && self.current.span.start == end
@@ -127,21 +349,118 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_node_identifier(&mut self) -> Result<NodeKind, ParseError> {
-        let first = self.advance();
-        let span = self.parse_shape_id(first, IdContext::RootOrMember)?;
-        Ok(match &self.source[span] {
-            "true" => NodeKind::Boolean(true),
-            "false" => NodeKind::Boolean(false),
-            "null" => NodeKind::Null,
-            id => NodeKind::ShapeId(id.to_owned()),
+    fn is_followed_by_colon(&self, end: usize) -> bool {
+        after_trivia(&self.source[end..]).starts_with(':')
+    }
+
+    fn split_shorthand_token(&mut self, choices: &mut BlockChoices) {
+        if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
+            self.split_shorthand_exponent();
+        } else if matches!(
+            self.current.kind,
+            Kind::TextBlock | Kind::UnterminatedTextBlock
+        ) {
+            let _ = self.split_empty_string(NodeContext::TraitShorthand, choices);
+        }
+    }
+
+    // Called at an ambiguous run of at least three opening quotes.
+    pub(super) fn split_empty_string(
+        &mut self,
+        context: NodeContext,
+        choices: &mut BlockChoices,
+    ) -> bool {
+        if !matches!(
+            context,
+            NodeContext::TraitShorthand | NodeContext::ArrayElement
+        ) {
+            return false;
+        }
+        let end = self.current.span.start + 2;
+        let next = next_token(self.source, end, self.supports_2_1_syntax());
+        if context == NodeContext::ArrayElement {
+            // A colon cannot follow an array element.
+            if !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
+                || self.is_followed_by_colon(next.span.end)
+            {
+                return false;
+            }
+        } else if next.kind != Kind::Quoted || !self.is_followed_by_colon(next.span.end) {
+            return false;
+        }
+        if self.current.kind == Kind::TextBlock && !choices.should_split(self.current.span.start) {
+            return false;
+        }
+        self.current.span.end = end;
+        self.current.kind = Kind::Quoted;
+        true
+    }
+
+    fn split_shorthand_exponent(&mut self) {
+        let Some((mantissa, exponent)) = self.text().split_once(['e', 'E']) else {
+            return;
+        };
+        // Only a following colon makes the suffix the next key.
+        if exponent.bytes().all(|byte| byte.is_ascii_digit())
+            && crate::is_valid_number(mantissa)
+            && self.is_followed_by_colon(self.current.span.end)
+        {
+            self.current.span.end = self.current.span.start + mantissa.len();
+            self.current.kind = Kind::Number;
+        }
+    }
+}
+
+fn shorthand_id_boundary(id: &str) -> Option<usize> {
+    let component = id.rsplit(['#', '$']).next()?;
+    if component.len() == id.len()
+        && let Some(keyword) = ["true", "false", "null"].into_iter().find(|keyword| {
+            id.strip_prefix(keyword)
+                .is_some_and(crate::is_valid_identifier)
         })
+    {
+        return Some(keyword.len());
+    }
+
+    // The final component is a validated ASCII identifier. Each side needs
+    // a non-underscore character, and the key cannot start with a digit.
+    let first = component.len() - component.trim_start_matches('_').len() + 1;
+    let end = component.trim_end_matches('_').len();
+    let mut boundaries =
+        (first..end).filter(|&offset| !component.as_bytes()[offset].is_ascii_digit());
+    let boundary = boundaries.next()?;
+    // A separator is required when more than one split is possible.
+    boundaries
+        .next()
+        .is_none()
+        .then_some(id.len() - component.len() + boundary)
+}
+
+fn identifier_kind(text: &str) -> NodeKind {
+    match text {
+        "true" => NodeKind::Boolean(true),
+        "false" => NodeKind::Boolean(false),
+        "null" => NodeKind::Null,
+        id => NodeKind::ShapeId(id.to_owned()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::parse_document;
+    use test_case::test_case;
+
+    #[test_case("b.T", "", ""; "dotted relative name at EOF")]
+    #[test_case("b.T", "\n", ""; "dotted relative name at newline")]
+    #[test_case("b#T$", "", ""; "missing member name at EOF")]
+    #[test_case("b#T$", "\n", ""; "missing member name at newline")]
+    #[test_case("T$x", "$", "y"; "second dollar")]
+    #[test_case("b#T$x", ".", "y"; "dotted member")]
+    fn rejects_malformed_metadata_shape_id(before: &str, token: &str, after: &str) {
+        let prefix = format!("$version: \"2.0\"\n// café\nmetadata ref = {before}");
+        let error = parse_document(&format!("{prefix}{token}{after}")).unwrap_err();
+        assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+    }
 
     #[test]
     fn rejects_malformed_metadata_at_the_first_bad_token() {
@@ -159,8 +478,6 @@ mod tests {
             ("metadata x=", r#""\q""#, ""),
             ("metadata x=\"\"", "\"hello\"", ""),
             ("metadata x=", "#", "hex \"01\""),
-            ("metadata x=foo.bar", "", ""),
-            ("metadata x=a#B$", "", ""),
             ("metadata x=[1", "", ""),
             ("metadata x={a:", "}", ""),
             ("metadata x={a:1 ", r#""\u0061""#, ":2}"),

@@ -89,6 +89,7 @@ fn inherited_member_has_its_own_selector_result() {
         matches!(&error.kind, DiagnosticKind::InvalidTraitTarget {target, ..} if target == "example#Derived$value")
     );
     assert_eq!(error.primary.source, "derived");
+    assert_eq!(error.related.as_ref().unwrap().source, "base");
     assert_eq!(&text[error.primary.span.clone()], "Derived");
 }
 
@@ -277,6 +278,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("service:test(-[operation]-> resource)", "@mark service S with [Missing] {}", true; "failed service mixin cannot supply an incompatible operation")]
 #[test_case("service:test(-[operation]-> operation)[trait|sensitive]", "@mark service S with [Missing] {}", true; "failed service mixin cannot supply a known owner attribute")]
 #[test_case("operation:test(-[error]-> structure)", "@mark operation S with [Missing] {}", false; "failed operation mixin can supply an error")]
+#[test_case("operation:test(-[error]-> [id|name=Missing][trait|error])", "@mixin operation Base { errors: [Missing] }\n@mixin operation Mid with [Base] {}\n@mark operation S with [Mid] {}", false; "transitive operation mixin retains missing error")]
+#[test_case("operation:not(-[error]->)", "@mixin operation Base { errors: [Missing] }\n@mark operation S with [Base] {}", true; "inherited missing error defeats negation")]
 #[test_case("operation:test(-[error]-> operation)", "@mark operation S with [Missing] {}", true; "failed operation mixin cannot supply an incompatible error")]
 #[test_case("operation:test(-[input,output]->)", "@mark operation S with [Missing] {}", true; "failed operation mixin cannot supply io")]
 #[test_case("structure:test(> member >)", "@mark structure S with [Missing] {}", false; "failed aggregate mixin can supply a member target")]
