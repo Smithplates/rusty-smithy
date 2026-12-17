@@ -198,10 +198,35 @@ impl Parser<'_> {
             Kind::LeftBracket => {
                 let _ = self.advance();
                 let mut values = Vec::new();
+                let mut opener = None;
                 self.skip_whitespace();
                 while self.current.kind != Kind::RightBracket {
-                    values.push(self.parse_value(depth + 1, NodeContext::ArrayElement, choices)?);
+                    let token = self.current.kind;
+                    let value = self.parse_value(depth + 1, NodeContext::ArrayElement, choices)?;
+                    let end = value.span.end;
+                    // A malformed tagged block can expose valid nodes between
+                    // its embedded quotes. Check the closing run on this array's
+                    // parsed values, not by scanning through nested containers.
+                    if token == Kind::Hash {
+                        opener = self.source[value.span.clone()]
+                            .split_once('"')
+                            .filter(|(_, body)| {
+                                *body == "\"" && self.source[end..].starts_with('"')
+                            })
+                            .map(|_| end - 2);
+                    } else if token == Kind::Quoted
+                        && let Some(start) = opener
+                        && self.source[end..]
+                            .strip_prefix("\"\"")
+                            .is_some_and(|rest| !rest.starts_with('"'))
+                    {
+                        return Err(super::tagged::invalid_block_opening(start));
+                    }
+                    values.push(value);
                     self.skip_whitespace();
+                    if self.current.span.start != end {
+                        opener = None;
+                    }
                 }
                 NodeKind::Array(values)
             }
@@ -349,10 +374,8 @@ impl Parser<'_> {
         let end = self.current.span.start + 2;
         let next = next_token(self.source, end, self.supports_2_1_syntax());
         if context == NodeContext::ArrayElement {
-            // Preserve complete blocks and the error for paired malformed
-            // triple delimiters. A colon cannot follow an array element.
+            // A colon cannot follow an array element.
             if !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
-                || self.paired_array_delimiter(next.span.end)
                 || self.is_followed_by_colon(next.span.end)
             {
                 return false;
@@ -366,26 +389,6 @@ impl Parser<'_> {
         self.current.span.end = end;
         self.current.kind = Kind::Quoted;
         true
-    }
-
-    // Embedded quotes can expose a number or identifier in an otherwise
-    // uninterrupted malformed block, e.g. `#re"""status="200" done"""`.
-    fn paired_array_delimiter(&self, mut end: usize) -> bool {
-        let token = |offset| next_token(self.source, offset, self.supports_2_1_syntax());
-        loop {
-            if let Some(tail) = self.source[end..].strip_prefix("\"\"") {
-                return !tail.starts_with('"');
-            }
-            let value = token(end);
-            if !matches!(value.kind, Kind::Number | Kind::Identifier) {
-                return false;
-            }
-            let continuation = token(value.span.end);
-            if continuation.kind != Kind::Quoted {
-                return false;
-            }
-            end = continuation.span.end;
-        }
     }
 
     fn split_shorthand_exponent(&mut self) {
