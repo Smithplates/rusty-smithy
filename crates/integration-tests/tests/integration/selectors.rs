@@ -922,6 +922,26 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("enum:test(-[mixin]-> -[member]-> [id|namespace=example][id|name=Missing] <-[member]- [id=example#Missing])", "@mark enum S with [Missing] { Y }", false; "missing enum member retains its owner in both directions")]
 #[test_case("enum:test(-[mixin]-> -[member]-> [id|member=Y])", "@mark enum S with [Missing] { Y }", true; "missing enum member has no invented name")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [id|member=X])", "@mark enum S with [Missing] { Y }", true; "unknown enum member name defeats negation")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "folded Kelvin sign can name a missing enum member")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}'])", "@mark enum S with [Missing] { Y }", false; "sensitive Kelvin sign cannot name an enum member")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member^='\u{212A}'])", "@mark enum S with [Missing] { Y }", false; "sensitive Kelvin prefix cannot match an enum member name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member$='\u{212A}'])", "@mark enum S with [Missing] { Y }", false; "sensitive Kelvin suffix cannot match an enum member name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member*='\u{212A}'])", "@mark enum S with [Missing] { Y }", false; "sensitive Kelvin substring cannot match an enum member name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member^='\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "folded Kelvin prefix can match an enum member name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member$='\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "folded Kelvin suffix can match an enum member name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member*='\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "folded Kelvin substring can match an enum member name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member^='1'])", "@mark enum S with [Missing] { Y }", false; "enum member name cannot start with a digit")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member$='1'])", "@mark enum S with [Missing] { Y }", true; "enum member name can end with a digit")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member^='_'])", "@mark enum S with [Missing] { Y }", true; "underscore prefix can be extended to an enum member name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member*='İ' i])", "@mark enum S with [Missing] { Y }", false; "substring that folds outside ASCII cannot match an enum member name")]
+#[test_case("enum:test(-[mixin]-> -[member]-> [id|member^=''])", "@mark enum S with [Missing] { Y }", false; "empty prefix matches every enum member name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member^='\u{212A}', K])", "@mark enum S with [Missing] { Y }", true; "a viable ASCII prefix remains possible beside a Unicode alternative")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='İ' i])", "@mark enum S with [Missing] { Y }", false; "folding to non ASCII still cannot name an enum member")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}' i][id|member=K i])", "@mark enum S with [Missing] { Y }", true; "Kelvin equality can anchor correlated member filters")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member=K i][id|member='\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "reversed Kelvin equality can match the same member")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$\u{212A}' i][id|member^=K])", "@mark enum S with [Missing] { Y }", true; "folded Kelvin full ID can match a sensitive member prefix")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member^=K][id='example#Missing$\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "reversed Kelvin full ID can match a sensitive member prefix")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$\u{212A}' i][id|member^=Y])", "@mark enum S with [Missing] { Y }", false; "folded Kelvin full ID rules out a conflicting member prefix")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [id|member=X][trait|enumValue])", "@mark enum S with [Missing] { Y }", true; "required trait does not change unknown member identity")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$X'])", "@mark enum S with [Missing] { Y }", true; "unknown full enum member ID defeats negation")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Other$X'])", "@mark enum S with [Missing] { Y }", false; "unknown member cannot have a different owner")]
@@ -1052,6 +1072,18 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:not(-[mixin]-> -[member]->)", "@mark structure S with [Missing] {}", false; "missing structure mixin may be empty")]
 #[test_case("list:not([trait|example#custom])", "@trait(selector: \"list:not(-[member]->)\") structure custom {}\n@mark list S with [Missing] {}", false; "empty list selector cannot supply a possible trait")]
 #[test_case("map:not([trait|example#custom])", "@trait(selector: \"map:not(-[member]->)\") structure custom {}\n@mark map S with [Missing] {}", false; "empty map selector cannot supply a possible trait")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> > string < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", false; "map returns to itself through its key for named trait eligibility")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(-[member]-> > string <)\") structure custom {}\n@mark map S with [Missing] {}", false; "map key witnesses the selector for named trait eligibility")]
+#[test_case("map:not(-[mixin]-> -[trait]-> [id=example#custom])", "@trait(selector: \"map:not(-[member]-> > string <)\") structure custom {}\n@mark map S with [Missing] {}", false; "map key witness makes the forward trait edge ineligible")]
+#[test_case("map:not(:root([id=example#custom]) <-[trait]- [id=example#Missing])", "@trait(selector: \"map:not(-[member]-> > string <)\") structure custom {}\n@mark map S with [Missing] {}", false; "map key witness makes the reverse trait edge ineligible")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(-[member]-> > enum <)\") structure custom {}\n@mark map S with [Missing] {}", true; "map key need not witness a path through an enum")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> > string <))\") structure custom {}\n@mark map S with [Missing] {}", true; "a key witness does not imply membership of the map")]
+#[test_case("string:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"string:not(< member <-[member]- map -[member]-> > string <)\") structure custom {}\n@mark string S with [Missing]", true; "a string mixin is not necessarily used by a map key")]
+#[test_case("map:not(-[mixin]-> -[trait]-> [id=example#custom])", "@trait(selector: \"map:not(:in(-[member]-> > string < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", false; "map origin round trip makes the forward trait edge ineligible")]
+#[test_case("map:not(:root([id=example#custom]) <-[trait]- [id=example#Missing])", "@trait(selector: \"map:not(:in(-[member]-> > string < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", false; "map origin round trip makes the reverse trait edge ineligible")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> :is(> string <, blob) <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", false; "map key round trip composes inside a selector alternative")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> > enum < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", true; "map does not necessarily return through an enum")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> [id|member=value] > string < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", true; "map value does not guarantee the map origin round trip")]
 #[test_case("union:not([trait|example#custom])", "@trait(selector: \"union:not(-[member]->)\") structure custom {}\n@mark union S with [Missing] {}", false; "empty union selector cannot supply a possible trait")]
 #[test_case("structure:not([trait|example#custom])", "@trait(selector: \"structure:not(-[member]->)\") structure custom {}\n@mark structure S with [Missing] {}", true; "empty structure selector can supply a possible trait")]
 #[test_case(ENUM_A, LATE_ENUM, false; "later inferred enum value wins")]
@@ -1430,6 +1462,23 @@ fn missing_map_key_probe(filter: &str, rejected: bool) {
         "@mark map S { key: Missing, value: String }",
         None,
         rejected,
+    );
+}
+
+#[test]
+fn folded_kelvin_sign_can_match_the_missing_owner() {
+    let text = marked_selector_source(
+        "enum:not(-[mixin]-> -[member]-> [id='example#\u{212A}nown$K' i])",
+        "@mark enum S with [Known] { Y }",
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    assert!(
+        matches!(&report.diagnostics[..], [missing, target]
+            if matches!(&missing.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Known")
+                && matches!(&target.kind, DiagnosticKind::InvalidTraitTarget { target, .. }
+                    if target == "example#S")),
+        "{report:?}"
     );
 }
 
@@ -3317,6 +3366,9 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[trait|enum]", "@mark intEnum E { X = 1\n}", Some("example#E"); "integer enum has no synthetic trait")]
 #[test_case("enum:not([trait|enum|(length)>1])[trait|smithy.api#enum|(length)=1]", "@mark enum E { Y }", None; "complete enum has exact array length")]
 #[test_case("enum:test(-[mixin]-> [trait|enum][trait|mixin][trait|(length)=2])", "@mixin enum Base { X }\n@mark enum E with [Base] { Y }", None; "complete enum mixin exposes both keys")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}' i])", "@mixin enum Missing { K }\n@mark enum S with [Missing] { Y }", Some("example#S"); "folded Kelvin name matches a resolved K")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$\u{212A}' i])", "@mixin enum Missing { K }\n@mark enum S with [Missing] { Y }", Some("example#S"); "folded Kelvin ID matches a resolved K")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}'])", "@mixin enum Missing { K }\n@mark enum S with [Missing] { Y }", None; "sensitive Kelvin name does not match a resolved K")]
 #[test_case("enum:test([trait|enum|(values)|documentation=old])", "@mixin enum First { @documentation(\"old\") Y }\n@mixin enum Later { @documentation(\"new\") Y }\n@mark enum E with [First, Later] {}", Some("example#E"); "resolved later parent replaces synthetic documentation")]
 #[test_case("[trait|enum|(values)|value=legacy][trait|smithy.api#enum|(values)|value=legacy]:not([trait|(keys)=smithy.synthetic#enum])", "@enum([{value: \"legacy\"}]) @mark string E", None; "ordinary enum alias falls back to legacy trait")]
 #[test_case("[id|name|(length)|(length)=1]", "@mark string S", None; "repeated name length")]
