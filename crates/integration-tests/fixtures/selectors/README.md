@@ -96,7 +96,10 @@ enums. Error targets require `@error`, but the relationship does not specify
 `client` or `server`. Both values have length six, including through
 `trait|(values)`. Java `4a9450b` confirms this for resolved errors; Rust
 also uses that length for declared unresolved errors. Their trait count is
-at least one, with no known upper bound. Rust rejects `-[error]-> :not([trait|error])` and
+at least one, with no known upper bound. The count is still a scalar:
+`[trait|(length)|missing ?= false]` matches an unresolved error in Rust
+and both resolved values in Java `4a9450b`.
+Rust rejects `-[error]-> :not([trait|error])` and
 `-[error]-> :not([trait|(length) >= 1])` even
 when the sole error is unresolved. Java `4a9450b` reports only the unresolved
 reference until the target is defined.
