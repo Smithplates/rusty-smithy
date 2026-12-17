@@ -186,29 +186,78 @@ fn repeated_map_keys(reverse: bool, count: usize) {
     );
 }
 
-#[test_case(false; "string key declaration first")]
-#[test_case(true; "integer key declaration first")]
-fn checks_map_key_kind_in_compatible_files(reverse: bool) {
+#[test_case(false, 1; "string key declaration first")]
+#[test_case(true, 1; "integer key declaration first")]
+#[test_case(false, 8; "integer key beyond witness budget")]
+#[test_case(true, 8; "string keys beyond witness budget")]
+fn checks_map_key_kind_in_compatible_files(reverse: bool, valid_count: usize) {
     let map = "map M {key:Key,value:String}";
     let valid = parse_document(&format!("{HEADER}string Key\n{map}")).unwrap();
     let source = format!("{HEADER}integer Key\n{map}");
     let invalid = parse_document(&source).unwrap();
-    let mut files = [("valid", &valid), ("invalid", &invalid)];
-    assert!(assemble(&files[..1]).is_ok());
-    let invalid_alone = assemble(&files[1..]).unwrap_err();
+    let names: Vec<_> = (0..valid_count).map(|i| format!("valid-{i}")).collect();
+    let mut files: Vec<_> = names.iter().map(|name| (name.as_str(), &valid)).collect();
+    assert!(assemble(&files).is_ok());
+    let invalid_alone = assemble(&[("invalid", &invalid)]).unwrap_err();
+    files.push(("invalid", &invalid));
     if reverse {
         files.reverse();
     }
     let report = assemble_with_diagnostics(&files);
-    let [key, conflict] = report.diagnostics.as_slice() else {
-        panic!("{report:?}");
-    };
+    let (key, conflicts) = report.diagnostics.split_first().unwrap();
     assert_eq!(key.kind, Kind::InvalidMapKey("example#Key".into()));
     assert_eq!(key.primary.source, "invalid");
     assert_eq!(&source[key.primary.span.clone()], "Key");
     assert_eq!(assemble(&files).unwrap_err(), invalid_alone);
-    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#Key".into()));
-    assert_eq!(conflict.primary.source, files[1].0);
+    assert_eq!(conflicts.len(), if reverse { valid_count } else { 1 });
+    let first_conflict = if reverse { 1 } else { valid_count };
+    for (conflict, &(source, _)) in conflicts.iter().zip(&files[first_conflict..]) {
+        assert_eq!(conflict.kind, Kind::IncompatibleShape("example#Key".into()));
+        assert_eq!(conflict.primary.source, source);
+    }
+}
+
+#[test_case(false; "unambiguous resource first")]
+#[test_case(true; "ambiguous resource first")]
+fn repeated_structures_elide_against_their_local_resource(reverse: bool) {
+    let valid = parse_document(&format!(
+        "{HEADER}structure S for R {{$id}}\nresource R {{ identifiers: {{id: String}} }}"
+    ))
+    .unwrap();
+    let source = format!(
+        "{HEADER}structure S for R {{$id}}\n\
+         resource R {{ identifiers: {{id: String}} properties: {{id: Integer}} }}"
+    );
+    let invalid = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("invalid", &invalid)];
+    assert!(assemble(&files[..1]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [elision, structure, resource, fields @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        elision.kind,
+        Kind::ConflictingElision {
+            member: "id".into(),
+            first: "smithy.api#String".into(),
+            second: "smithy.api#Integer".into(),
+        }
+    );
+    assert_eq!(elision.primary.source, "invalid");
+    assert_eq!(&source[elision.primary.span.clone()], "$id");
+    let related = elision.related.as_ref().unwrap();
+    assert_eq!(related.source, "invalid");
+    assert_eq!(&source[related.span.clone()], "R");
+    assert_eq!(structure.kind, Kind::IncompatibleShape("example#S".into()));
+    assert_eq!(resource.kind, Kind::IncompatibleShape("example#R".into()));
+    assert!(
+        fields
+            .iter()
+            .all(|d| d.kind == Kind::InvalidResourceField("id".into()))
+    );
 }
 
 #[test_case(false, false; "identifier first")]
@@ -2268,6 +2317,36 @@ fn rejects_elision_without_the_repeats_own_parent() {
     assert_eq!(error.message, Kind::MissingElision("x".into()).to_string());
     assert_eq!(error.source, "repeat");
     assert_eq!(&source[error.span], "$x");
+}
+
+#[test_case(false; "elision in repeated declaration")]
+#[test_case(true; "elision in first declaration")]
+fn unresolved_private_mixin_cannot_supply_repeated_elision(reverse: bool) {
+    let shared = parse_document(
+        "namespace shared\n@private @mixin(localTraits: [Missing]) structure Hidden { id: String }",
+    )
+    .unwrap();
+    let plain = parse_document(&format!("{HEADER}structure S with [shared#Hidden] {{}}")).unwrap();
+    let source = format!("{HEADER}structure S with [shared#Hidden] {{$id}}");
+    let elided = parse_document(&source).unwrap();
+    let mut files = [("shared", &shared), ("plain", &plain), ("elided", &elided)];
+    if reverse {
+        files.swap(1, 2);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [marker, missing, private, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        marker.kind,
+        Kind::UnknownTraitValueTarget("shared#Missing".into())
+    );
+    assert_eq!(missing.kind, Kind::MissingElision("id".into()));
+    assert_eq!(missing.primary.source, "elided");
+    assert_eq!(&source[missing.primary.span.clone()], "$id");
+    assert_eq!(private.kind, Kind::PrivateMixin("shared#Hidden".into()));
+    assert_eq!(private.primary.source, files[1].0);
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
 }
 
 #[test_case(1; "single consumer")]

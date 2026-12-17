@@ -31,6 +31,7 @@ pub(super) struct Resolver<'a: 'p, 'd, 'p> {
     pub(super) missing_members: BTreeMap<String, String>,
     pub(super) rejected_overrides: HashSet<String>,
     entities: crate::entity::Locations,
+    resource_repeats: HashMap<&'d str, HashMap<usize, ResolvedShape>>,
     exclusions: &'d mixins::Exclusions,
     cyclic_parents: HashSet<&'p str>,
     repeats: Vec<Candidate<'a>>,
@@ -45,11 +46,13 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         declarations: &'d Declarations<'a>,
         folded_ids: HashMap<String, String>,
         states: &[crate::FileState<'_>],
+        files: &[(&str, &rusty_smithy_ast::Document)],
         parents: &'d mixins::Parents<'p>,
         exclusions: &'d mixins::Exclusions,
     ) -> Self {
         let mut entities = crate::entity::Locations::default();
         let mut shapes = BTreeMap::new();
+        let mut resource_repeats = HashMap::<_, HashMap<_, _>>::new();
         for (id, declaration) in declarations {
             if let ShapeKind::Resource(properties) = &declaration.shape.kind {
                 let resource = entities.resolve(
@@ -61,6 +64,24 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     false,
                 );
                 drop(shapes.insert(id.clone(), resource));
+            }
+            for (&file, shape) in &declaration.repeats {
+                if let ShapeKind::Resource(properties) = &shape.kind {
+                    let resource = crate::entity::Locations::default().resolve(
+                        id,
+                        files[file].0,
+                        states[file].scope(),
+                        declarations,
+                        properties,
+                        false,
+                    );
+                    drop(
+                        resource_repeats
+                            .entry(id.as_str())
+                            .or_default()
+                            .insert(file, resource),
+                    );
+                }
             }
         }
         Self {
@@ -75,6 +96,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             missing_members: BTreeMap::new(),
             rejected_overrides: HashSet::new(),
             entities,
+            resource_repeats,
             exclusions,
             cyclic_parents: mixins::cyclic_parent_ids(parents),
             repeats: Vec::new(),
@@ -267,7 +289,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 |(_, unknown)| *unknown,
             );
         let mut local_names = HashMap::new();
-        let binding = file.binding(shape, &self.model, diagnostics);
+        let binding = file.binding(shape, diagnostics);
         for (index, member) in members.iter().enumerate() {
             let name = member.name.value.as_str();
             let start = diagnostics.len();
@@ -280,7 +302,12 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
                 let result = file.elide(
                     &binding,
-                    &self.model,
+                    |id| {
+                        self.resource_repeats
+                            .get(id)
+                            .and_then(|repeats| repeats.get(&file.file_index))
+                            .or_else(|| self.model.shapes.get(id))
+                    },
                     (name, span),
                     inherited || unknown,
                     |target| {
@@ -431,6 +458,17 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let id = synthetic_id(file.state.namespace, &shape);
         if complete {
             if self.origins.contains_key(&id) {
+                if second.is_some() {
+                    aggregate.definition = Some((
+                        id.clone(),
+                        Origin::Inline {
+                            target,
+                            span,
+                            rejected: None,
+                            reused: true,
+                        },
+                    ));
+                }
                 return (id, false, aggregate);
             }
             if let Some(diagnostic) = self.reserve(&id, file, span) {
@@ -456,6 +494,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 target,
                 span,
                 rejected,
+                reused: false,
             },
         ));
         (resolved, !complete, aggregate)
