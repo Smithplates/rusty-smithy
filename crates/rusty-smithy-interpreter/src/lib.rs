@@ -269,7 +269,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 ///
 /// Findings follow declaration indexing, then each file's imports and
 /// source-ordered syntax diagnostics, then enum values, aggregate constraints,
-/// defaults and metadata. Default checks skip rejected member targets.
+/// defaults and metadata. Default checks skip rejected member targets and
+/// suppress missing defaults when an explicit default failed to resolve.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -464,11 +465,11 @@ fn assemble_model<'d, E>(
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
     applications.resolve_enums(files, emit)?;
-    let mut defaults = BTreeMap::new();
+    let (traits, defaults) = applications.into_traits();
     let mut model = Model {
         shapes: resolved,
         metadata: BTreeMap::new(),
-        traits: applications.into_traits(&mut defaults),
+        traits,
     };
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &defaults, emit)?;
