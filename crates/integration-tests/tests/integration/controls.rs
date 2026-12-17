@@ -172,8 +172,13 @@ const DUPLICATE_OBJECT_KEY: &str = "$x:{a:#re\"ok\" a:1}\n";
 const DUPLICATE_EMPTY_ARRAY: &str = "$x:#re\"ok\"\n$x:[\"\"\"\"] !\n";
 const MALFORMED_DUPLICATE_OBJECT: &str = "$x:{a:#re\"ok\" a:[\"\"\"\" !]}\n";
 const MALFORMED_DUPLICATE_CONTROL: &str = "$x:#re\"ok\"\n$x:[\"\"\"\" !]\n";
+const MALFORMED_ADJACENT_STRINGS: &str = "$x:#re\"ok\"\n$x:[\"\"\"abc\" !]\n";
 const HIDDEN_VERSION_AFTER_EMPTY_STRINGS: &str =
     "$x:#re\"ok\"\n$x:[\"\"\"\" ! \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]\n";
+const HIDDEN_VERSION_AFTER_ADJACENT_STRINGS: &str =
+    "$x:#re\"ok\"\n$x:[\"\"\"abc\" ! \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]\n";
+const HIDDEN_VERSION_IN_AMBIGUOUS_BLOCK: &str =
+    "$x:#re\"ok\"\n$x:[! \"\"\"\nabc\"]\n$version:\"2.1\"\n\"\"\"]\n";
 
 #[test_case(DUPLICATE_OBJECT_KEY, "2.1", 14..15, "duplicate object key"; "object key with explicit minor")]
 #[test_case(DUPLICATE_OBJECT_KEY, "2", 14..15, "duplicate object key"; "object key with bare major")]
@@ -185,7 +190,11 @@ const HIDDEN_VERSION_AFTER_EMPTY_STRINGS: &str =
 #[test_case(MALFORMED_DUPLICATE_OBJECT, "2", 14..15, "duplicate object key"; "malformed object child with bare major")]
 #[test_case(MALFORMED_DUPLICATE_CONTROL, "2.1", 12..13, "duplicate control key"; "malformed array with explicit minor")]
 #[test_case(MALFORMED_DUPLICATE_CONTROL, "2", 12..13, "duplicate control key"; "malformed array with bare major")]
+#[test_case(MALFORMED_ADJACENT_STRINGS, "2.1", 12..13, "duplicate control key"; "empty and nonempty adjacent strings with explicit minor")]
+#[test_case(MALFORMED_ADJACENT_STRINGS, "2", 12..13, "duplicate control key"; "empty and nonempty adjacent strings with bare major")]
+#[test_case("$x:#re\"ok\"\n$x:[\"\" \"abc\" !]\n", "2.1", 12..13, "duplicate control key"; "separated strings in malformed array")]
 #[test_case(HIDDEN_VERSION_AFTER_EMPTY_STRINGS, "2", 12..13, "duplicate control key"; "only real declaration after malformed array")]
+#[test_case(HIDDEN_VERSION_AFTER_ADJACENT_STRINGS, "2.1", 12..13, "duplicate control key"; "real declaration after block following adjacent strings")]
 fn duplicate_diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
@@ -210,6 +219,9 @@ fn duplicate_diagnostic_survives_control_value_recovery(
 #[test_case("$x:#re\"ok\"\n$x:[\"\"\"\n$version:\"2.1\"\n\"\"\"] !\n", ""; "duplicate control with hidden latest version")]
 #[test_case("$x:{a:#re\"ok\" a:\"\"\"\n$version:\"2.1\"\n\"\"\"}\n", ""; "duplicate object key with hidden latest version")]
 #[test_case(HIDDEN_VERSION_AFTER_EMPTY_STRINGS, ""; "hidden latest version after adjacent empty strings")]
+#[test_case(HIDDEN_VERSION_AFTER_ADJACENT_STRINGS, ""; "hidden latest version after adjacent nonempty string")]
+#[test_case(HIDDEN_VERSION_AFTER_ADJACENT_STRINGS, "$version:\"2.0\"\n"; "legacy declaration after block following adjacent strings")]
+#[test_case(HIDDEN_VERSION_IN_AMBIGUOUS_BLOCK, "$version:\"2.0\"\n"; "valid block precedes adjacent string interpretation")]
 #[test_case("$x:#re\"ok\"\n$x:[! \"\"\"\"\"\n]\n$version:\"2.1\"\n\"\"\"]\n", ""; "hidden latest version in block adjacent to empty string")]
 #[test_case(MALFORMED_DUPLICATE_CONTROL, "$version:\"2.0\"\n"; "malformed array with legacy version")]
 fn duplicate_recovery_cannot_enable_latest_syntax(controls: &str, declaration: &str) {

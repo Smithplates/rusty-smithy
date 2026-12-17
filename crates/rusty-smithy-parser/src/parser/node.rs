@@ -406,7 +406,7 @@ impl Parser<'_> {
         })
     }
 
-    fn can_split_array_string(&self, end: usize) -> bool {
+    pub(super) fn can_split_array_string(&self, end: usize) -> bool {
         let next = next_token(self.source, end, self.supports_2_1_syntax());
         matches!(next.kind, Kind::Quoted | Kind::TextBlock)
             && !self.is_followed_by_colon(next.span.end)

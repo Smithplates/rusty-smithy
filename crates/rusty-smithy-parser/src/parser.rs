@@ -886,10 +886,10 @@ impl<'a> Parser<'a> {
                     offset = member.span.end;
                 }
                 Kind::Quoted if self.source[token.span.start..].starts_with("\"\"\"") => {
-                    // In an array the lexer's empty string can be followed by
-                    // another empty string or by a real text block.
+                    // Real blocks are already opaque to the lexer. Keep
+                    // separate strings when the array grammar allows them.
                     if delimiters.last() != Some(&Kind::RightBracket)
-                        || !self.source[offset..].starts_with("\"\"")
+                        || !self.can_split_array_string(offset)
                     {
                         // Keep an apparent malformed block opaque otherwise.
                         let (_, len) =
