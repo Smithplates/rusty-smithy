@@ -7,7 +7,7 @@ use rusty_smithy_parser::is_valid_number;
 use crate::{
     CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
     MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
-    aggregate::{Aggregate, MapKeys, Origin, is_invalid_structure_default_kind},
+    aggregate::{Aggregate, Origin, TargetKinds, is_invalid_structure_default_kind},
     metadata, mixins, prelude, traits,
 };
 
@@ -68,6 +68,10 @@ impl Sources {
                 .then(|| local.invalid.get())
                 .flatten()
         })
+    }
+
+    fn checked_default(&self, id: &str, origins: Option<&traits::Origins>) -> Option<bool> {
+        self.checked_at(id, origins?.get(id)?.get(ID)?)
     }
 
     pub(super) fn has_unproven_relationships(
@@ -211,6 +215,7 @@ impl Model {
         if !self.forbids_aggregate_default(shape, namespace, None)
             && let Some(value) = self.default_value(root)
             && sources.is_default_known(root, root)
+            && sources.checked_default(root, origins).is_none()
             && let Some(kind) = self.default_finding(root, root, Some(value), enum_values)
         {
             report(None, root, kind)?;
@@ -231,9 +236,7 @@ impl Model {
                 continue;
             }
             let value = self.default_value(&id);
-            let local = origins
-                .and_then(|origins| origins.get(&id)?.get(ID))
-                .and_then(|origin| sources.checked_at(&id, origin));
+            let local = sources.checked_default(&id, origins);
             if local == Some(true) {
                 continue;
             }
@@ -315,61 +318,98 @@ pub(super) fn check_local_values<E>(
     root: &str,
     definition: &ResolvedShape,
     origin: &Origin<'_>,
-    scope: MapKeys<'_, '_>,
+    scope: TargetKinds<'_, '_>,
     defaults: &Sources,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     if defaults.local.is_none() {
         return Ok(());
     }
+    // Let the merged pass check wire membership when it has the enum.
+    if let Some(keyword) = scope.contested_kind(root)
+        && (!matches!(keyword, "enum" | "intEnum") || !scope.has_canonical_kind(root, keyword))
+    {
+        for local in scope.local_defaults(defaults, root) {
+            local.check(
+                root,
+                root,
+                keyword,
+                matches!(keyword, "structure" | "union"),
+                emit,
+            )?;
+        }
+    }
     let ResolvedShape::Structure(members) = definition else {
         return Ok(());
     };
     let mut names = HashSet::new();
     for (index, member) in members.iter().enumerate() {
+        let id = format!("{root}${}", member.name);
         let Some(keyword) =
-            scope.local_kind(&member.target, origin.member_target(definition, index))
+            scope.member_default_kind(&id, &member.target, origin.member_target(definition, index))
         else {
             continue;
         };
         if !names.insert(member.name.to_ascii_lowercase()) {
             continue;
         }
-        let id = format!("{root}${}", member.name);
         for local in scope.local_defaults(defaults, &id) {
-            if is_invalid_structure_default_kind(keyword) {
-                local.invalid.set(Some(true));
-                continue;
-            }
-            let finding =
-                check_default_value(&id, &member.target, keyword, &local.value, |value| {
-                    // Alternate enum membership is unsettled; its wire type is known.
-                    crate::enums::wire_key(
-                        if keyword == "enum" {
-                            rusty_smithy_ast::EnumKind::String
-                        } else {
-                            rusty_smithy_ast::EnumKind::Integer
-                        },
-                        &id,
-                        Some(value),
-                    )
-                    .is_ok()
-                });
-            local.invalid.set(Some(
-                finding
-                    .as_ref()
-                    .is_some_and(|kind| !matches!(kind, Kind::InvalidBlobEncoding(_))),
-            ));
-            if let Some(kind) = finding {
-                emit(Diagnostic {
-                    kind,
-                    primary: local.location.clone(),
-                    related: None,
-                })?;
-            }
+            local.check(
+                &id,
+                &member.target,
+                keyword,
+                is_invalid_structure_default_kind(keyword),
+                emit,
+            )?;
         }
     }
     Ok(())
+}
+
+impl LocalDefault {
+    fn check<E>(
+        &self,
+        id: &str,
+        target: &str,
+        keyword: &str,
+        aggregate_reports_target: bool,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        if aggregate_reports_target {
+            self.invalid.set(Some(true));
+            return Ok(());
+        }
+        let finding = if matches!(keyword, "operation" | "service" | "resource") {
+            Some(Kind::InvalidDefaultTarget(id.to_owned()))
+        } else {
+            check_default_value(id, target, keyword, &self.value, |value| {
+                // Alternate enum membership is unsettled; its wire type is known.
+                crate::enums::wire_key(
+                    if keyword == "enum" {
+                        rusty_smithy_ast::EnumKind::String
+                    } else {
+                        rusty_smithy_ast::EnumKind::Integer
+                    },
+                    id,
+                    Some(value),
+                )
+                .is_ok()
+            })
+        };
+        self.invalid.set(Some(
+            finding
+                .as_ref()
+                .is_some_and(|kind| !matches!(kind, Kind::InvalidBlobEncoding(_))),
+        ));
+        if let Some(kind) = finding {
+            emit(Diagnostic {
+                kind,
+                primary: self.location.clone(),
+                related: None,
+            })?;
+        }
+        Ok(())
+    }
 }
 
 fn check_default_value(
