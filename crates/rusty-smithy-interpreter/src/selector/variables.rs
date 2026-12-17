@@ -1088,7 +1088,7 @@ impl<'a> Context<'a> {
         for value in ["client", "server"] {
             let mut probe = self.probe(before, Some(value));
             probe.probe = Some(self.graph.negated_evidence(Evidence::POSSIBLE));
-            if probe.run(i, steps, &mut |_, _| true) {
+            if probe.run(i, steps, Goal::Exists, &mut |_, _| true) {
                 return true;
             }
             if probe
@@ -1286,7 +1286,7 @@ impl<'a> Context<'a> {
     }
 
     fn collect_candidates(&mut self, i: usize, steps: &'a [Step<'a>], output: &mut Candidates) {
-        let _ = self.run(i, steps, &mut |j, ctx| {
+        let _ = self.run(i, steps, Goal::Set, &mut |j, ctx| {
             let _ = record_candidate(output, j, &Conditions::retained(&ctx.bindings.choices));
             false
         });
@@ -1490,7 +1490,7 @@ impl<'a> Context<'a> {
     }
 
     fn collect(&mut self, i: usize, steps: &'a [Step<'a>], output: &mut Matches) {
-        let _ = self.run(i, steps, &mut |j, _| {
+        let _ = self.run(i, steps, Goal::Set, &mut |j, _| {
             let _ = output.insert(j);
             false
         });
@@ -1575,7 +1575,7 @@ impl<'a> Context<'a> {
                     ctx.negation_depth += 1;
                     ctx.probe = Some(arg.negated_mode(graph, evidence.negate_errors()));
                 }
-                let matched = ctx.run(i, &selector.steps, &mut |j, _| goal.accepts_index(j));
+                let matched = ctx.run(i, &selector.steps, goal, &mut |j, _| goal.accepts_index(j));
                 ctx.probe = Some(evidence);
                 if negated {
                     ctx.leave_negation();
@@ -1593,7 +1593,7 @@ impl<'a> Context<'a> {
             }
             let (stream, tail) = selector.steps.split_at(end);
             let mut possible = false;
-            let matched = ctx.run(i, stream, &mut |j, _| {
+            let matched = ctx.run(i, stream, goal, &mut |j, _| {
                 if tail.is_empty() {
                     return goal.accepts_index(j);
                 }
@@ -1743,6 +1743,7 @@ impl<'a> Context<'a> {
             let complete = self.stream(
                 i,
                 &arg.selector.steps,
+                goal,
                 &mut result,
                 &mut |j, ctx, result| {
                     if goal.accepts_index(j) {
@@ -2028,11 +2029,13 @@ impl<'a> Context<'a> {
         &mut self,
         start: usize,
         steps: &'a [Step<'a>],
+        goal: Goal,
         should_stop: &mut dyn FnMut(usize, &Self) -> bool,
     ) -> bool {
         self.stream(
             start,
             steps,
+            goal,
             &mut Conditions(Vec::new()),
             &mut |j, ctx, _| should_stop(j, ctx),
         )
@@ -2042,6 +2045,7 @@ impl<'a> Context<'a> {
         &mut self,
         start: usize,
         steps: &'a [Step<'a>],
+        goal: Goal,
         covered: &mut Conditions,
         should_stop: &mut dyn FnMut(usize, &Self, &mut Conditions) -> bool,
     ) -> bool {
@@ -2074,7 +2078,11 @@ impl<'a> Context<'a> {
                             continue;
                         }
                     } else {
-                        last_output = event;
+                        // Set collectors already retain identical terminal emissions.
+                        // Predicate and intermediate receivers still observe order.
+                        if !matches!(goal, Goal::Set) {
+                            last_output = event;
+                        }
                         if should_stop(i, self, covered) {
                             while self.unions.len() > union_depth {
                                 self.close_union_scope();

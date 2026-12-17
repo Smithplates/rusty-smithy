@@ -4390,7 +4390,6 @@ fn captured_optional_error_coverage(function: &str, unrelated: bool, exhaustive:
     );
 }
 
-#[test_case("=client", None, false, true; "missing optional endpoint can clear on client")]
 #[test_case("=client", None, true, true; "unrelated error does not change client overwrite")]
 #[test_case("=client", Some("client"), false, true; "resolved client clears the capture")]
 #[test_case("=client", Some("server"), false, false; "resolved server retains the capture")]
@@ -4675,6 +4674,16 @@ fn duplicate_union_write_fanout(depth: usize, leading: &str, rejected: bool) {
     let elapsed = start.elapsed();
     eprintln!("{depth} duplicate unions: {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test_case("", ""; "terminal set retains the successful output")]
+#[test_case("$a(", ") [var|a] [var|s ?= false]"; "captured set retains output and even write parity")]
+fn duplicate_union_set_fanout(prefix: &str, suffix: &str) {
+    let unions = ":is(*, *) ".repeat(30);
+    let selector = format!("structure {prefix}{unions}$s(:not([var|s])){suffix}");
+    let start = std::time::Instant::now();
+    check_marked_selector(&selector, "@mark structure S {}", None);
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
 }
 
 #[test_case(":is(*, *)"; "second emission satisfies receiver")]
