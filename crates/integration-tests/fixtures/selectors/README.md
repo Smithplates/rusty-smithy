@@ -334,6 +334,16 @@ and case folding. Unknown counts still render decimal text, so `^= ''`,
 `$= ''`, and `*= ''` match when the count exists. Java `4a9450b` confirms
 these comparisons on resolved inherited members and errors.
 
+An inherited member ID also has the owner and `$` as a guaranteed prefix.
+Its length is at least the owner's length plus two. A trait key name
+cannot contain a dot or start with a digit; namespaces allow dots between
+valid identifiers. Rust applies these bounds to unresolved selectors.
+
+Identical scoped paths refer to the same value. A required count equals
+itself even when unknown, and a present projection of trait IDs equals
+itself as a set. This does not make projections containing null reflexive.
+Java `4a9450b` confirms these cases in resolved models.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.

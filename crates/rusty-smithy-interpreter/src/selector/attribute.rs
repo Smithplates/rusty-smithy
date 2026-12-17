@@ -1,13 +1,16 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier, lexical::is_valid_number};
+use rusty_smithy_ast::{
+    is_valid_absolute_root_id, is_valid_identifier,
+    lexical::{identifier_prefix, is_valid_number},
+};
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
 use Segment::Key;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Segment<'a> {
     Key(&'a str),
     First,
@@ -21,6 +24,7 @@ pub(super) enum Attribute<'a> {
     Scoped(Vec<Segment<'a>>, Vec<(Operand<'a>, Comparison<'a>)>),
 }
 
+#[derive(PartialEq)]
 pub(super) enum Operand<'a> {
     Literal(&'a str),
     Path(Vec<Segment<'a>>),
@@ -49,8 +53,7 @@ enum Part<'a> {
     UnknownText,
     UnknownIdentifier,
     UnknownNamespace,
-    UnknownLength,
-    PositiveLength,
+    UnknownLength(usize),
     Traits(&'a Traits),
     RequiredTrait(&'a str, &'a str),
     UnknownTraits,
@@ -73,6 +76,10 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl<'a> Part<'a> {
+    fn is_nullable(&self) -> bool {
+        matches!(self, Self::Node(Value::Null) | Self::UnknownNode)
+    }
+
     fn projection(self, segment: Segment<'_>) -> Projection {
         match (self, segment) {
             (
@@ -128,17 +135,19 @@ impl<'a> Part<'a> {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
+            (Self::PartialId(Some(owner)), Segment::Length) => {
+                out.push(Self::UnknownLength(owner.encode_utf16().count() + 2));
+            }
             (
                 Self::RequiredTrait(..)
-                | Self::PartialId(_)
+                | Self::PartialId(None)
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
-                | Self::UnknownLength
-                | Self::PositiveLength,
+                | Self::UnknownLength(_),
                 Segment::Length,
-            ) => out.push(Self::PositiveLength),
+            ) => out.push(Self::UnknownLength(1)),
             (Self::UnknownText | Self::UnknownTraits, Segment::Length) => {
-                out.push(Self::UnknownLength);
+                out.push(Self::UnknownLength(0));
             }
             (Self::RequiredTrait(id, _), Segment::Keys) => {
                 out.push(Self::Id(id));
@@ -167,7 +176,7 @@ impl<'a> Part<'a> {
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::UnknownTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
             (Self::UnknownNode, Segment::Keys) => *optional = Some(Self::UnknownText),
-            (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength),
+            (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength(0)),
             (Self::RequiredTrait(..), Key(_))
             | (Self::UnknownTraits | Self::UnknownNode, Segment::Values | Key(_)) => {
                 *optional = Some(Self::UnknownNode);
@@ -205,8 +214,7 @@ impl<'a> Part<'a> {
 
     fn minimum_length(self) -> Option<usize> {
         match self {
-            Self::UnknownLength => Some(0),
-            Self::PositiveLength => Some(1),
+            Self::UnknownLength(bound) => Some(bound),
             _ => None,
         }
     }
@@ -220,8 +228,7 @@ impl<'a> Part<'a> {
             | Self::UnknownText
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
-            | Self::UnknownLength
-            | Self::PositiveLength
+            | Self::UnknownLength(_)
             | Self::UnknownNode => true,
             _ => false,
         }
@@ -247,7 +254,7 @@ impl<'a> Part<'a> {
     fn may_have_unknown_number(&self) -> bool {
         matches!(
             self,
-            Self::UnknownText | Self::UnknownNode | Self::UnknownLength | Self::PositiveLength
+            Self::UnknownText | Self::UnknownNode | Self::UnknownLength(_)
         )
     }
 
@@ -281,9 +288,8 @@ impl<'a> Part<'a> {
             | Self::UnknownText
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
-            | Self::UnknownLength
-            | Self::UnknownNode
-            | Self::PositiveLength => return None,
+            | Self::UnknownLength(_)
+            | Self::UnknownNode => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             Self::Traits(_)
             | Self::RequiredTrait(..)
@@ -506,7 +512,7 @@ impl Attribute<'_> {
                 let lhs = Resolved::resolve(root, path)?;
                 comparison
                     .as_ref()
-                    .map_or_else(|| lhs.has_parts(), |test| test.result(&lhs, root))
+                    .map_or_else(|| lhs.has_parts(), |test| test.result(&lhs, root, None))
             }
             // Bind once per element, not once per assertion.
             Self::Scoped(path, assertions) => {
@@ -515,7 +521,7 @@ impl Attribute<'_> {
                     super::local_result(
                         assertions
                             .iter()
-                            .map(|(lhs, test)| test.result(&lhs.resolve(scope)?, scope)),
+                            .map(|(lhs, test)| test.result(&lhs.resolve(scope)?, scope, Some(lhs))),
                         false,
                     )
                 };
@@ -535,7 +541,12 @@ impl Operand<'_> {
 }
 
 impl Comparison<'_> {
-    fn compare_sets(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> Option<bool> {
+    fn compare_sets(
+        &self,
+        lhs: &Resolved<'_>,
+        scope: Part<'_>,
+        source: Option<&Operand<'_>>,
+    ) -> Option<bool> {
         let unequal = self.operator == "{!=}";
         if lhs.projection == Projection::Absent {
             return Some(unequal);
@@ -543,6 +554,16 @@ impl Comparison<'_> {
         let a = lhs.index(self.insensitive);
         super::local_result(
             self.values.iter().map(|value| {
+                if source == Some(value)
+                    && lhs.projection == Projection::Present
+                    && lhs
+                        .parts
+                        .iter()
+                        .chain(&lhs.optional)
+                        .all(|part| !part.is_nullable())
+                {
+                    return Some(matches!(self.operator, "{=}" | "{<}"));
+                }
                 let rhs = value.resolve(scope)?;
                 if rhs.projection == Projection::Absent {
                     return Some(unequal);
@@ -566,7 +587,12 @@ impl Comparison<'_> {
         )
     }
 
-    fn result(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> Option<bool> {
+    fn result(
+        &self,
+        lhs: &Resolved<'_>,
+        scope: Part<'_>,
+        source: Option<&Operand<'_>>,
+    ) -> Option<bool> {
         if self.operator == "?=" {
             let presence = |expected: &str| {
                 super::local_result(
@@ -588,16 +614,25 @@ impl Comparison<'_> {
             };
         }
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
-            return self.compare_sets(lhs, scope);
+            return self.compare_sets(lhs, scope, source);
         }
         if lhs.has_parts() == Some(false) {
             return Some(false);
+        }
+        if self.operator == "="
+            && source.is_some_and(|source| self.values.contains(source))
+            && lhs.parts.iter().any(|part| !part.is_nullable())
+        {
+            return Some(true);
         }
         if self.matches(lhs, scope) {
             return Some(true);
         }
         let lhs_uncertain = lhs.is_uncertain();
-        if matches!(self.operator, "=" | "<" | "<=" | ">" | ">=") {
+        if matches!(
+            self.operator,
+            "=" | "<" | "<=" | ">" | ">=" | "^=" | "$=" | "*="
+        ) {
             let possible = self.values.iter().any(|value| {
                 let Some(rhs) = value.resolve(scope) else {
                     return true;
@@ -608,6 +643,12 @@ impl Comparison<'_> {
             return (!possible).then_some(false);
         }
         let uncertain = self.values.iter().any(|value| {
+            if self.operator == "!="
+                && lhs.projection == Projection::Absent
+                && source == Some(value)
+            {
+                return false;
+            }
             value.resolve(scope).is_none_or(|rhs| {
                 rhs.has_parts() != Some(false) && (lhs_uncertain || rhs.is_uncertain())
             })
@@ -680,11 +721,52 @@ impl Comparison<'_> {
 fn is_possible_length(text: &str, minimum: usize) -> bool {
     (minimum == 0 && text == "0")
         || matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+            && text
+                .parse::<usize>()
+                .map_or(true, |length| length >= minimum)
+}
+
+fn is_possible_id_fragment(text: &str, operator: &str, namespace: bool) -> bool {
+    let identifier_start = |text: &str| {
+        !text.starts_with(|ch: char| ch.is_ascii_digit()) && identifier_prefix(text) == text
+    };
+    if !namespace || !text.contains('.') {
+        return if operator == "^=" {
+            identifier_start(text)
+        } else {
+            identifier_prefix(text) == text
+        };
+    }
+    let mut components = text.split('.');
+    let first = components.next().unwrap_or_default();
+    let last = components.next_back().unwrap_or_default();
+    let first_possible = if operator == "^=" {
+        is_valid_identifier(first)
+    } else {
+        identifier_prefix(first) == first
+    };
+    let last_possible = if operator == "$=" {
+        is_valid_identifier(last)
+    } else {
+        identifier_start(last)
+    };
+    first_possible && last_possible && components.all(is_valid_identifier)
 }
 
 fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     if operator == "=" {
         return a.text_equality(*b, insensitive) != Some(false);
+    }
+    if matches!(operator, "^=" | "$=" | "*=") {
+        let Some(expected) = b.text(insensitive) else {
+            return b.has_unknown_text() && (a.has_unknown_text() || a.text(insensitive).is_some());
+        };
+        return match a {
+            Part::UnknownIdentifier | Part::UnknownNamespace => {
+                is_possible_id_fragment(&expected, operator, matches!(a, Part::UnknownNamespace))
+            }
+            _ => a.has_unknown_text() || compare(a, b, operator, insensitive),
+        };
     }
 
     // When a lower bound is the most favorable possible value, test that bound.
@@ -726,9 +808,22 @@ fn compare_numbers(left: &str, right: &str, operator: &str) -> bool {
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     if matches!(operator, "^=" | "$=" | "*=")
         && a.has_nonempty_unknown_text()
-        && b.text(insensitive).as_deref() == Some("")
+        && let Some(expected) = b.text(insensitive)
     {
-        return true;
+        if expected.is_empty() {
+            return true;
+        }
+        if let Part::PartialId(Some(owner)) = a
+            && operator == "^="
+        {
+            let mut prefix = if insensitive {
+                owner.to_ascii_lowercase()
+            } else {
+                (*owner).to_owned()
+            };
+            prefix.push('$');
+            return prefix.starts_with(expected.as_ref());
+        }
     }
     // Only the lower bound is known. Never substitute it for an exact count.
     if let Some(minimum) = a.minimum_length()
