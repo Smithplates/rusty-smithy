@@ -193,6 +193,55 @@ fn explicit_protocol_indexes(source: &str) -> String {
         .replace("5. ", "@smithy.protocols#idx(5) ")
 }
 
+#[test_case("resources: [A]", r#", "resources": [{"target": "example#A"}]"#, &[DiagnosticKind::ResourceCycle("example#A".into()), DiagnosticKind::MultipleBindings("example#A".into()), DiagnosticKind::MissingIndex("example#Request$x".into())]; "cycle precedes missing index")]
+#[test_case("", "", &[DiagnosticKind::MissingIndex("example#Request$x".into())]; "acyclic closure still requires index")]
+fn checks_containment_before_index_continuity(
+    back_edge: &str,
+    json_back_edge: &str,
+    expected: &[DiagnosticKind],
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
+         @indexed service Api {{ resources: [A] }}\n\
+         resource A {{ resources: [B] }}\n\
+         resource B {{ operations: [Read]\n{back_edge} }}\n\
+         operation Read {{ input: Request }}\n\
+         structure Request {{ x: String }}\n\
+         structure Unrelated {{ @idx(2) y: String }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.message, expected[0].to_string());
+
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let (unrelated, closure) = report.diagnostics.split_last().unwrap();
+    assert_eq!(
+        unrelated.kind,
+        DiagnosticKind::IndexGap("example#Unrelated$y".into(), 1, 1)
+    );
+    assert_eq!(&source[unrelated.primary.span.clone()], "@idx(2)");
+    assert!(closure.iter().map(|d| &d.kind).eq(expected), "{closure:?}");
+    assert_eq!(first.span, closure[0].primary.span);
+
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "smithy.protocols#indexed":{{"type":"structure","traits":{{"smithy.api#trait":{{}}}}}},
+            "example#Api":{{"type":"service","resources":[{{"target":"example#A"}}],"traits":{{"smithy.protocols#indexed":{{}}}}}},
+            "example#A":{{"type":"resource","resources":[{{"target":"example#B"}}]}},
+            "example#B":{{"type":"resource","operations":[{{"target":"example#Read"}}]{json_back_edge}}},
+            "example#Read":{{"type":"operation","input":{{"target":"example#Request"}}}},
+            "example#Request":{{"type":"structure","members":{{"x":{{"target":"smithy.api#String"}}}}}}
+        }}}}"#
+    );
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&json).unwrap_err(),
+        first.message
+    );
+}
+
 #[test_case("eventHeader", "Update$key"; "numeric event header")]
 #[test_case("eventPayload", "Update$body"; "numeric event payload")]
 #[test_case("streaming", "SubscribeInput$data"; "numeric streaming blob")]
