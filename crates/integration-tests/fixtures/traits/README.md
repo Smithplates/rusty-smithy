@@ -319,6 +319,15 @@ With an incompatible `@mixin structure Bad {}` in the parent list, Java
 (`4a9450b5`) reports only `Model`. Rust reports `MixinKind` and retains
 the conflict for a local `A` or one supplied by a valid sibling mixin.
 An unresolved assignment or possible inherited override blocks inference.
+Java reports model errors for either ordering of a missing mixin and a valid
+enum mixin. Rust retains the inferred conflict for `[Missing, Base]`, where
+`Base` settles the value, and suppresses it for `[Base, Missing]`. Both let
+a later mixin's inferred value override an earlier explicit value.
+
+With `@custom @values(["valid"]) string S` and `apply S @values([Missing])`,
+Java reports the unresolved reference and a `TraitConflict` at `S`. Rust
+reports the conflict at `@values(["valid"])`, linked to `@custom`, and checks
+the combined list evidence once.
 
 Both retain known conflicts when a syntactic ID in `conflicts` is missing
 and report the missing reference. Rust omits pairs involving an application
