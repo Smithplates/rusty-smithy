@@ -18,7 +18,7 @@ pub(super) type Resolution<'a> = (
     crate::entity::Locations,
 );
 
-pub(super) struct Resolver<'a, 'd> {
+pub(super) struct Resolver<'a: 'p, 'd, 'p> {
     declarations: &'d Declarations<'a>,
     folded_ids: HashMap<String, String>,
     origins: BTreeMap<String, ShapeOrigin<'a>>,
@@ -26,16 +26,16 @@ pub(super) struct Resolver<'a, 'd> {
     ordered: Vec<(&'a str, Aggregate<'a>)>,
     pub(super) rejected_overrides: HashSet<String>,
     entities: crate::entity::Locations,
-    unknown_ancestors: HashSet<String>,
+    parents: &'d crate::mixins::Parents<'p>,
+    pub(super) candidates: crate::binding::Candidates<'p>,
 }
 
-impl<'a, 'd> Resolver<'a, 'd> {
+impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
     pub(super) fn new(
         declarations: &'d Declarations<'a>,
         folded_ids: HashMap<String, String>,
         states: &[crate::FileState<'_>],
-        order: &[&str],
-        parents: &crate::mixins::Parents<'_>,
+        parents: &'d crate::mixins::Parents<'p>,
     ) -> Self {
         let mut entities = crate::entity::Locations::default();
         let mut shapes = BTreeMap::new();
@@ -52,15 +52,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 drop(shapes.insert(id.clone(), resource));
             }
         }
-        let mut unknown_ancestors = HashSet::new();
-        for &id in order {
-            if parents[id]
-                .iter()
-                .any(|p| !declarations.contains_key(p.id) || unknown_ancestors.contains(p.id))
-            {
-                let _ = unknown_ancestors.insert(id.to_owned());
-            }
-        }
         Self {
             declarations,
             folded_ids,
@@ -73,7 +64,8 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ordered: Vec::new(),
             rejected_overrides: HashSet::new(),
             entities,
-            unknown_ancestors,
+            parents,
+            candidates: HashSet::new(),
         }
     }
 
@@ -183,9 +175,19 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 let result = file.elide(
                     &binding,
                     &self.model,
-                    &member.name.value,
-                    span,
-                    inherited || self.unknown_ancestors.contains(id),
+                    (&member.name.value, span),
+                    inherited || (is_mixed && self.declarations[id].has_unknown_ancestor),
+                    |target| {
+                        if inherited
+                            && !local_names.contains(member.name.value.as_str())
+                            && let Some((&target, _)) = self.parents.get_key_value(target)
+                            && let Some((&owner, _)) = self.parents.get_key_value(id)
+                        {
+                            let _ =
+                                self.candidates
+                                    .insert((owner, member.name.value.as_str(), target));
+                        }
+                    },
                     diagnostics,
                 );
                 let (target, rejected) = match result {

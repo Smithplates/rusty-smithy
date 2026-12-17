@@ -138,7 +138,7 @@ pub(super) fn index<'a, E>(
     })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
-    let _ = index_members(&ordered, parents, declarations, false, |_, _| true);
+    let _ = index_members(&ordered, parents, declarations, false, |_, _, _| true);
     Ok(ordered)
 }
 
@@ -147,18 +147,25 @@ fn index_members(
     parents: &Parents<'_>,
     declarations: &mut Declarations<'_>,
     only_remove: bool,
-    accepted: impl Fn(&str, &str) -> bool,
+    accepted: impl Fn(&str, &str, &Declarations<'_>) -> bool,
 ) -> bool {
     let mut changed = false;
     for &id in ordered {
         let mut names = HashSet::new();
+        let mut has_unknown_ancestor = false;
         for parent in &parents[id] {
-            if !parent.cyclic
-                && accepted(id, parent.id)
-                && let Some(base) = declarations.get(parent.id)
-            {
+            if parent.cyclic {
+                continue;
+            }
+            if let Some(base) = declarations.get(parent.id) {
+                if !accepted(id, parent.id, declarations) {
+                    continue;
+                }
+                has_unknown_ancestor |= base.has_unknown_ancestor;
                 names.extend(base.inherited.iter().copied());
                 names.extend(base.members.keys().copied());
+            } else {
+                has_unknown_ancestor = true;
             }
         }
         if let Some(declaration) = declarations.get_mut(id) {
@@ -167,6 +174,7 @@ fn index_members(
             }
             changed |= declaration.inherited != names;
             declaration.inherited = names;
+            declaration.has_unknown_ancestor = has_unknown_ancestor;
         }
     }
     changed
@@ -229,34 +237,25 @@ pub(super) fn reconcile_members(
     exclusions: &Exclusions,
     state: &Reconciliation<'_, '_>,
 ) -> bool {
-    let mut rejected = HashSet::new();
-    for &id in ordered {
-        for parent in &parents[id] {
-            if let Some(base) = declarations.get(parent.id)
-                && (!matches!(exclusions.get(parent.id), Some(MixinMarker::Valid(_)))
-                    || check_parent(
-                        id,
-                        declarations[id].shape.kind.keyword(),
-                        parent.id,
-                        base.shape.kind.keyword(),
-                        traits.get(parent.id),
-                    )
-                    .is_err())
-            {
-                let _ = rejected.insert((id, parent.id));
-            }
-        }
-    }
-    // Losing inherited privacy can restore an edge. For circular marker
-    // dependencies eventually allow removals only, bounding recovery by slots.
-    (state.rounds != 0 || !rejected.is_empty())
-        && index_members(
-            ordered,
-            parents,
-            declarations,
-            state.only_remove,
-            |id, parent| !rejected.contains(&(id, parent)),
-        )
+    // Losing inherited privacy can restore the last rejected edge on a retry.
+    // Refresh both names and unknown ancestry even when all parents qualify.
+    index_members(
+        ordered,
+        parents,
+        declarations,
+        state.only_remove,
+        |id, parent, declarations| {
+            matches!(exclusions.get(parent), Some(MixinMarker::Valid(_)))
+                && check_parent(
+                    id,
+                    declarations[id].shape.kind.keyword(),
+                    parent,
+                    declarations[parent].shape.kind.keyword(),
+                    traits.get(parent),
+                )
+                .is_ok()
+        },
+    )
 }
 
 #[derive(Default)]
