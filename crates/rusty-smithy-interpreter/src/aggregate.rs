@@ -135,6 +135,21 @@ impl Origin<'_> {
     }
 }
 
+impl ResolvedShape {
+    const fn collection_member_names(&self) -> &'static [&'static str] {
+        match self {
+            Self::List(_) => &["member"],
+            Self::Map(_) => &["key", "value"],
+            _ => &[],
+        }
+    }
+
+    pub(super) fn is_unexpected_collection_member(&self, name: &str) -> bool {
+        let required = self.collection_member_names();
+        !required.is_empty() && !required.contains(&name)
+    }
+}
+
 impl Model {
     /// Check aggregate constraints after checking unique names and resolving targets.
     ///
@@ -219,21 +234,17 @@ impl Model {
                 DiagnosticKind::InvalidDefaultTarget(id.to_owned()),
             ));
         }
-        let required: &[&str] = match shape {
-            ResolvedShape::List(_) => &["member"],
-            ResolvedShape::Map(_) => &["key", "value"],
-            ResolvedShape::Union(members) if members.is_empty() => {
-                errors.push((Position::Start, DiagnosticKind::EmptyUnion(id.to_owned())));
-                return errors;
-            }
-            _ => &[],
-        };
+        if matches!(shape, ResolvedShape::Union(members) if members.is_empty()) {
+            errors.push((Position::Start, DiagnosticKind::EmptyUnion(id.to_owned())));
+            return errors;
+        }
+        let required = shape.collection_member_names();
         let mut names = HashMap::new();
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
             let earlier = *names.entry(name.to_ascii_lowercase()).or_insert(name);
-            let kind = if !required.is_empty() && !required.contains(&name) {
+            let kind = if shape.is_unexpected_collection_member(name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if earlier != name {
                 DiagnosticKind::MemberCaseConflict(
