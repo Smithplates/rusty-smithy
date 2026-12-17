@@ -284,6 +284,7 @@ impl Graph<'_> {
     ) -> Output {
         let mut fixed = Fixed::new();
         let mut visited = Matches::new();
+        let starts = Rc::clone(&current);
         while !current.is_empty() {
             let output = self.evaluate(arg, current, goal);
             if goal.satisfied(&output) {
@@ -314,7 +315,9 @@ impl Graph<'_> {
             }
             Rc::make_mut(&mut current).retain(|&i| {
                 (cache.is_none() || !fixed.values().any(|set| set.contains(&i)))
+                    // A cycle can emit a start, but its edges were already expanded.
                     && visited.insert(i)
+                    && !starts.contains(&i)
             });
         }
         Output {

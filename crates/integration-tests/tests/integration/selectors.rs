@@ -149,6 +149,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:test(-[put]->)", "@noReplace @mark resource S { put: Missing }", false; "custom and prelude share a missing put")]
 #[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
 #[test_case("operation:test(-[error]-> [trait|error])", "@mark operation S { errors: [Missing] }", false; "missing error guarantees trait presence")]
+#[test_case("operation:test(-[error]-> [trait|(length) >= 1])", "@mark operation S { errors: [Missing] }", false; "missing error guarantees one or more traits")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) >= 1]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot negate trait minimum")]
+#[test_case("operation:test(-[error]-> [trait|(length) > 0])", "@mark operation S { errors: [Missing] }", false; "missing error has positive trait count")]
+#[test_case("operation:test(-[error]-> [trait|(length) != 0])", "@mark operation S { errors: [Missing] }", false; "missing error has nonzero trait count")]
+#[test_case("operation:test(-[error]-> [trait|(length) = 1])", "@mark operation S { errors: [Missing] }", true; "missing error has no exact trait count")]
+#[test_case("operation:test(-[error]-> [trait|(length) != 2])", "@mark operation S { errors: [Missing] }", true; "missing error may have two traits")]
+#[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [Missing] }", true; "missing error has no known server value")]
+#[test_case("operation:test(-[error]-> [trait|(length) <= 1])", "@mark operation S { errors: [Missing] }", true; "missing error has no trait upper bound")]
+#[test_case("operation:test(-[error]-> [trait|(length) > 1])", "@mark operation S { errors: [Missing] }", true; "missing error need not have extra traits")]
 #[test_case("operation:test(-[error]-> :not([trait|error]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot lack error trait")]
 #[test_case("operation:test(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", true; "missing error has no known client value")]
 #[test_case("service:test(-[error]-> [trait|smithy.api#error ?= true])", "@mark service S { errors: [Missing] }", false; "missing service error requires qualified trait")]
@@ -609,6 +618,8 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("integer:in(:recursive(:is(:root(number), :root(string)) string))", "@mark integer N", Some("example#N"); "recursive union still filters by membership")]
 #[test_case("integer:not(:recursive(:is(blob :root(number), :root(number) blob)))", "@mark integer N", None; "empty inputs cannot restart nested roots")]
 #[test_case("[id=example#T] :recursive(:is(>)) string", MARKED_STRING, None; "input dependent recursion still takes multiple steps")]
+#[test_case("[id=example#S] :recursive(:recursive(>))", "@mark structure S { next: S }", None; "nested cycle emits its start")]
+#[test_case("[id=example#S] :recursive(:recursive(>))", "@mark structure S { next: String }", Some("example#S"); "nested closure excludes unreached start")]
 #[test_case("string:in(:is(:root(blob), string))", MARKED_STRING, None; "mixed union still evaluates input dependent arm")]
 #[test_case("[id=example#A] ~> [id=example#A]", SELF_CYCLE, Some("example#A"); "closure excludes its own start on a cycle")]
 #[test_case("structure ~> [id=example#A]", SELF_CYCLE, None; "closure includes a start reached from another start")]
@@ -666,6 +677,19 @@ fn cached_root_membership_across_many_applications(selector: &str) {
         writeln!(body, "@mark string S{index}").unwrap();
     }
     check_marked_selector(selector, &body, None);
+}
+
+#[test_case(16, ""; "depth sixteen")]
+#[test_case(18, ""; "depth eighteen")]
+#[test_case(20, ""; "depth twenty")]
+#[test_case(30, "string "; "filtered closures do not reexpand starts")]
+fn nested_recursive_filter(depth: usize, prefix: &str) {
+    let selector = format!(
+        "[id=example#S] {}string{}",
+        format!(":recursive({prefix}").repeat(depth),
+        ")".repeat(depth)
+    );
+    check_marked_selector(&selector, "@mark string S", None);
 }
 
 #[test]
