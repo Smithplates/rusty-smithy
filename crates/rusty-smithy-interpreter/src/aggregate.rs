@@ -11,29 +11,16 @@ const DEFAULT: &str = "smithy.api#default";
 const REQUIRED: &str = "smithy.api#required";
 
 impl Model {
-    /// Check aggregate constraints after checking unique names and resolving targets.
-    ///
-    /// # Errors
-    /// Returns the first case-only ID collision, invalid member set, target type,
-    /// default target or recursive definition.
-    pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
-        self.validate_aggregate_constraints(true)
-    }
-
-    /// Check aggregate constraints after the caller has rejected reserved prelude
-    /// declarations with [`prelude::is_reserved_declaration`].
+    /// Check aggregate constraints after checking exact name uniqueness, resolving
+    /// targets and rejecting reserved declarations with [`prelude::is_reserved_declaration`].
     ///
     /// # Errors
     /// Returns the first case-only user ID collision, invalid member set, target
     /// type, default target or recursive definition.
-    pub fn validate_aggregates_after_prelude_check(&self) -> Result<(), DiagnosticKind> {
-        self.validate_aggregate_constraints(false)
-    }
-
-    fn validate_aggregate_constraints(&self, check_prelude: bool) -> Result<(), DiagnosticKind> {
+    pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
         let mut folded_ids = HashMap::new();
         for id in self.shapes.keys() {
-            if let Some(previous) = root_case_collision(id, &mut folded_ids, check_prelude) {
+            if let Some(previous) = root_case_collision(id, &mut folded_ids) {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
             if let Some((_, kind)) = self.aggregate_errors(id).into_iter().next() {
@@ -169,12 +156,12 @@ impl Model {
                 ResolvedShape::Map(_) => "value",
                 _ => continue,
             };
-            if let Some(field) = shape
-                .members()
-                .iter()
-                .find(|m| m.name == name)
-                .filter(|m| self.user_data_target(&m.target).is_some())
-            {
+            if let Some(field) = shape.members().iter().find(|m| m.name == name).filter(|m| {
+                matches!(
+                    self.user_data_target(&m.target),
+                    Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
+                )
+            }) {
                 let _ = collections.insert(id.as_str(), field.target.as_str());
             }
         }
