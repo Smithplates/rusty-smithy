@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -15,7 +16,7 @@ use crate::{
     Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedMember,
     ShapeId, Traits, defaults,
     enums::EnumMembership,
-    metadata::{self, NumberParts},
+    metadata::{self, NodeStep, NumberParts},
     prelude,
     traits::Origins,
 };
@@ -500,28 +501,13 @@ impl<'model, E> Visitor<'model, '_, E> {
     }
 
     fn visit_open_node(&mut self, value: &Value, path: &str, depth: usize) -> Result<(), E> {
-        use std::fmt::Write as _;
-
         value.visit_node_issues(depth, &mut Vec::new(), &mut |steps, issue| {
             if depth == 0
-                && let Some(metadata::NodeStep::Index(index)) = steps.first()
+                && let Some(NodeStep::Index(index)) = steps.first()
             {
                 self.index = Some(*index);
             }
-            let mut path = path.to_owned();
-            for step in steps {
-                match step {
-                    metadata::NodeStep::Field(name)
-                        if rusty_smithy_ast::is_valid_identifier(name) =>
-                    {
-                        write!(path, ".{name}")
-                    }
-                    metadata::NodeStep::Field(name) => write!(path, "[{name:?}]"),
-                    metadata::NodeStep::Index(index) => write!(path, "[{index}]"),
-                }
-                .expect("writing to String cannot fail");
-            }
-            self.invalid(node_issue_reason(&path, issue))
+            self.invalid(node_issue_reason(&node_path(path, steps), issue))
         })
     }
 
@@ -572,7 +558,7 @@ impl<'model, E> Visitor<'model, '_, E> {
             else {
                 return self.invalid(format!("{path}: union requires exactly one member"));
             };
-            let path = format!("{path}.{name}");
+            let path = node_path(path, &[NodeStep::Field(name)]);
             let Some(member) = self.cache.member(shape, name) else {
                 return self.invalid(format!("{path}: unknown union member"));
             };
@@ -590,12 +576,13 @@ impl<'model, E> Visitor<'model, '_, E> {
                     self.invalid(format!("{path}: missing required member {name}"))?;
                 }
                 Some(Value::Null) if required => {
-                    self.invalid(format!("{path}.{name}: unexpected null"))?;
+                    let field = node_path(path, &[NodeStep::Field(name)]);
+                    self.invalid(format!("{field}: unexpected null"))?;
                 }
                 Some(value) => self.visit(
                     &member.target,
                     value,
-                    &format!("{path}.{name}"),
+                    &node_path(path, &[NodeStep::Field(name)]),
                     depth + 1,
                     Some(traits),
                 )?,
@@ -607,7 +594,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         }
         for (name, value) in entries {
             if self.cache.member(shape, name).is_none() {
-                let path = format!("{path}.{name}");
+                let path = node_path(path, &[NodeStep::Field(name)]);
                 self.visit_open_node(value, &path, depth + 1)?;
                 (self.report)(
                     self.index,
@@ -617,6 +604,21 @@ impl<'model, E> Visitor<'model, '_, E> {
         }
         Ok(())
     }
+}
+
+fn node_path(path: &str, steps: &[NodeStep<'_>]) -> String {
+    let mut path = path.to_owned();
+    for step in steps {
+        match step {
+            NodeStep::Field(name) if rusty_smithy_ast::is_valid_identifier(name) => {
+                write!(path, ".{name}")
+            }
+            NodeStep::Field(name) => write!(path, "[{name:?}]"),
+            NodeStep::Index(index) => write!(path, "[{index}]"),
+        }
+        .expect("writing to String cannot fail");
+    }
+    path
 }
 
 fn node_issue_reason(path: &str, issue: metadata::NodeIssue<'_>) -> String {

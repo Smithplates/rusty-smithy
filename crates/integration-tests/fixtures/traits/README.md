@@ -136,9 +136,13 @@ treats it as `Z` for equality. Java rejects it. Trait timestamps still reject
 numeric UTC offsets.
 
 Constructed numeric trait nodes must follow the [IDL number grammar](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-Number).
+Rust reports a conflict if an invalid spelling would otherwise coalesce with
+a valid application. Java rejects textual `1e` before merging.
 Java accepts `@t(01)` for an integer trait; Rust rejects the leading zero.
 Both accept `-0`, padded exponents such as `-1.25E+0002`, and `"NaN"` as a
 double trait value. A floating-point special value is a string node.
+Rust renders literal diagnostic keys with bracket quoting: `$.a.b` descends
+through two fields; `$["a.b"]` names one field.
 
 With the same probe header, `@mixin structure Fields { @required label: String }`,
 `@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`

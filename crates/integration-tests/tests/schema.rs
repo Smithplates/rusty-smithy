@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt::Write};
 
-use rusty_smithy_ast::{MAX_NODE_DEPTH, NodeKind, StatementKind};
+use rusty_smithy_ast::{MAX_NODE_DEPTH, Node, NodeKind, StatementKind};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Severity, assemble, assemble_with_diagnostics,
 };
@@ -764,6 +764,149 @@ fn locates_constructed_open_node_in_merged_application(schema: &str, path: &str)
         }
     );
     assert!(report.model.is_none());
+}
+
+#[test_case("document t", "nested", false; "later malformed Document value")]
+#[test_case("document t", "nested", true; "earlier malformed Document value")]
+#[test_case("structure t { doc: Document }", "doc", false; "later malformed Document member")]
+#[test_case("structure t { doc: Document }", "doc", true; "earlier malformed Document member")]
+#[test_case("structure t {}", "unknown", false; "later malformed unknown field")]
+#[test_case("structure t {}", "unknown", true; "earlier malformed unknown field")]
+fn rejects_malformed_numbers_during_trait_coalescing(
+    schema: &str,
+    key: &str,
+    malformed_first: bool,
+) {
+    let annotation = format!("@t({key}: [1])");
+    let definition = format!("{HEADER}@trait {schema}\n{annotation} string S");
+    let application = format!("{HEADER}apply S {annotation}");
+    let doc = parse_document(&definition).unwrap();
+    let mut applied = parse_document(&application).unwrap();
+    assert!(
+        assemble_with_diagnostics(&[("definition", &doc), ("apply", &applied)])
+            .model
+            .is_some()
+    );
+
+    let StatementKind::Apply { traits, .. } = &mut applied.statements.last_mut().unwrap().kind
+    else {
+        panic!("expected apply statement");
+    };
+    let NodeKind::Object(fields) = &mut traits[0].value.as_mut().unwrap().kind else {
+        panic!("expected trait object");
+    };
+    malform_first_array_number(&mut fields[0].1);
+
+    let mut files = [("definition", &doc), ("apply", &applied)];
+    if malformed_first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let conflict = &report.diagnostics[0];
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: "example.schema#S".into(),
+            trait_id: "example.schema#t".into(),
+        }
+    );
+    let related = conflict.related.as_ref().unwrap();
+    assert_eq!(related.source, files[0].0);
+    assert_eq!(conflict.primary.source, files[1].0);
+    let spans = if malformed_first {
+        [(&application, related), (&definition, &conflict.primary)]
+    } else {
+        [(&definition, related), (&application, &conflict.primary)]
+    };
+    for (source, location) in spans {
+        assert_eq!(&source[location.span.clone()], annotation);
+    }
+    if malformed_first {
+        let invalid = &report.diagnostics[1];
+        assert_eq!(&invalid.primary, related);
+        assert_eq!(
+            invalid.kind,
+            DiagnosticKind::InvalidTraitValue {
+                target: "example.schema#S".into(),
+                trait_id: "example.schema#t".into(),
+                reason: format!("$.{key}[0]: invalid number \"1e\""),
+            }
+        );
+    }
+}
+
+#[test_case("1", "1e", false; "incomplete exponent cannot coalesce")]
+#[test_case("1", "01", false; "leading zero cannot coalesce")]
+#[test_case("1e0", "1e+", false; "missing exponent digits cannot coalesce")]
+#[test_case("1", "1.0", false; "integer and decimal categories stay distinct")]
+#[test_case("0", "-0", true; "equal integers coalesce")]
+#[test_case("1.0", "1e0", true; "equal decimals coalesce")]
+fn merges_numeric_metadata_lexemes(left: &str, right: &str, merged: bool) {
+    let mut retained = MetadataValue::Number(left.into());
+    assert_eq!(retained.merge(MetadataValue::Number(right.into())), merged);
+    assert_eq!(retained, MetadataValue::Number(left.into()));
+}
+
+#[test]
+fn distinguishes_literal_unknown_fields_from_nested_paths() {
+    let annotation = r#"@t("a.b": [1], a: {b: [1]})"#;
+    let source = format!("{HEADER}@trait structure t {{}}\n{annotation} string S");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected annotated shape");
+    };
+    let NodeKind::Object(fields) = &mut shape.annotations.traits[0].value.as_mut().unwrap().kind
+    else {
+        panic!("expected trait object");
+    };
+    malform_first_array_number(&mut fields[0].1);
+    let NodeKind::Object(nested) = &mut fields[1].1.kind else {
+        panic!("expected nested object");
+    };
+    malform_first_array_number(&mut nested[0].1);
+
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let paths: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(&source[finding.primary.span.clone()], annotation);
+            match &finding.kind {
+                DiagnosticKind::InvalidTraitValue { reason, .. } => reason.as_str(),
+                DiagnosticKind::UnknownTraitField(_, _, path) => path.as_str(),
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            r#"$.a.b[0]: invalid number "1e""#,
+            "$.a",
+            r#"$["a.b"][0]: invalid number "1e""#,
+            r#"$["a.b"]"#,
+        ]
+    );
+}
+
+#[test_case("\"\"", r#"$[""]: unknown union member"#; "empty union key")]
+#[test_case(r#""a\"b\\c""#, r#"$["a\"b\\c"]: unknown union member"#; "escaped union key")]
+#[test_case("other", "$.other: unknown union member"; "union identifier key")]
+fn locates_unknown_union_keys(key: &str, reason: &str) {
+    rejects_invalid_values(
+        &format!("@trait union t {{ v: String }}\n@t({key}: \"x\")"),
+        reason,
+    );
+}
+
+fn malform_first_array_number(node: &mut Node) {
+    let NodeKind::Array(items) = &mut node.kind else {
+        panic!("expected array");
+    };
+    assert!(matches!(items[0].kind, NodeKind::Number(_)));
+    items[0].kind = NodeKind::Number("1e".into());
 }
 
 #[test]

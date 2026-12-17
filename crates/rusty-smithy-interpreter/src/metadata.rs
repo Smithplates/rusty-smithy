@@ -304,6 +304,13 @@ fn compare_number_nodes(left: &str, right: &str) -> Ordering {
     if left == right {
         return Ordering::Equal;
     }
+    // Only valid lexemes can coalesce by numeric value.
+    match (is_valid_number(left), is_valid_number(right)) {
+        (false, false) => return left.cmp(right),
+        (false, true) => return Ordering::Less,
+        (true, false) => return Ordering::Greater,
+        (true, true) => {}
+    }
     let left = NumberParts::split(left);
     let right = NumberParts::split(right);
     left.is_decimal
