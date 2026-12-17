@@ -341,6 +341,26 @@ a missing field is not. Scalars never satisfy set equality, so `a {!=} a`
 matches in both implementations. Rust preserves this when the scalar text
 or the other operand's projected values are unknown.
 
+Java `4a9450b` finds `trait|example#extra|(keys)|member` equal to
+`trait|(keys)|member` on a resolved error only when the empty structure
+trait `example#extra` is applied. Both projections are then empty. Rust
+keeps the first projection optional during recovery even though it can
+never contain a member. The required `smithy.api#error` key also guarantees
+that `trait|(keys)` differs from the empty `trait|(keys)|member` projection,
+as on resolved errors in Java.
+
+The required key also differs from every decimal text in
+`trait|(values)|(length)`. Java `4a9450b` confirms `{!=}` and negated `{<}`
+on resolved errors with or without extra traits. Rust preserves this when
+the extra lengths are unknown; an optional length can still match a
+compatible decimal text.
+
+The reverse subset also fails: the required error value's length, `6`,
+cannot match an absolute trait ID. Rust checks the ID grammar against
+the comparison text after any case folding. Java `4a9450b` rejects the
+reverse subset with and without `i`, and matches `example.weather#K`
+against the key `example.weather#K` only with `i`.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
@@ -350,6 +370,8 @@ the presence of `a`, following the [projection comparison rules](https://smithy.
 Pinned Java compares the whole right operand's string representation
 and ignores `i` for `?=`. Rust treats `?=` as a string comparator, so
 `@{a} ?= TRUE i` matches a present field but `@{a} ?= TRUE` does not.
+`@{id} ?= @{trait|(length)}` fails even when the count is unknown: its text
+cannot be `true` or `false`. Java confirms the miss on resolved errors.
 
 Rust consumes the projection even for `[]|(values)|(first)`, so the
 absent result cannot equal an empty set under `{=}`. Pinned Java stops
@@ -454,6 +476,37 @@ If `:recursive` reaches S through either client error, a read of S can
 still find A server and B client. Java rejects the negated read only for
 that resolution, in either arm order. Rust propagates new conditions to
 descendants while ordinary traversal emits each vertex once.
+
+Java `4a9450b` accepts both resolutions of `Missing` for these cases
+after `operation $a(-[error]->)`:
+
+- `:test(:is([var|a|trait|error=client], $x(*)), string) :not([var|x] [var|a|trait|error=client])`.
+  Only server reaches the store, also when the union qualifies `:topdown`.
+- `$x(*) :not([var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=client])`.
+  The failed predicate clears `x` only for client.
+- `$c(:recursive(:is(operation [var|a|trait|error=client], operation)) $x(:not([var|x]))) [var|x]`.
+  The second discovery adds only server. Each resolution toggles `x` once.
+
+With the same prefix, Java `4a9450b` rejects
+`$x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) [var|x]`
+only for client. The nested predicate clears `x` before failing.
+`:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
+server. A different output vertex cannot stop the membership check.
+
+For `errors: [A, B, C]`, Java accepts
+`operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]`
+in all eight resolutions. Every possible client ID is in the known set.
+The proper subset comparison fails when all three errors are clients.
+
+With `a` bound to the sole error, Java `4a9450b` accepts
+`:test(${a} [trait|error=client], ${a} [trait|error=server])` for both
+values. In `:test([var|a|trait|error=client], $x(*)) [var|x]`, only a
+server reaches the store. Likewise, clearing `x` on a client path leaves
+the previous value readable on a server path, in either union order.
+
+For a service and its operation sharing one error, Java accepts
+`service $e(:topdown(:test(service -[error]-> [trait|error=client])) operation) :not(${e} -[error]-> [trait|error=server])`
+for both values. The operation inherits the service's client condition.
 
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:

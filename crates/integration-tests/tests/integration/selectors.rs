@@ -13,6 +13,8 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const MISSING_ERROR_WITH_EXTRA: &str =
+    "@trait structure extra {}\n@mark operation S { errors: [Missing] }";
 const MISSING_INPUT: &str = "@mark operation S { input: Missing }";
 const MID: &str = "@mixin structure Mid with [Missing] {}\n@mark structure S with [Mid] {}";
 const NO_PARENT_DOC: &str = "structure:not(-[mixin]-> [trait|documentation])";
@@ -373,6 +375,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)])", "@mark operation S { errors: [Missing] }", false; "error guarantees a first trait key")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name|missing ?= false])", MISSING_ERROR, false; "first trait key name has no fields")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|namespace|(first)|(values) ?= false])", MISSING_ERROR, false; "first projected namespace has no values")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|namespace|(first)|(length) >= 1])", MISSING_ERROR, false; "first projected namespace retains positive length")]
 #[test_case("operation:not(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", true; "cannot negate both legal error values")]
 #[test_case("operation:test(-[error]-> [trait|error=CLIENT, SERVER i])", "@mark operation S { errors: [Missing] }", false; "fold both error alternatives")]
 #[test_case("operation:test(-[error]-> [trait|(values)^=cl, se])", "@mark operation S { errors: [Missing] }", false; "projected error prefixes cover both values")]
@@ -563,6 +566,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation :not(:root(operation -[error]-> [trait|error=client]) $x(*) [trait|error=client])", MISSING_ERROR, true; "compatible root emission reaches filter")]
 #[test_case("operation :not(:root(operation $e(-[error]->) ${e} [trait|error=client]) $x(*))", MISSING_ERROR, true; "isolated root can read a possible seed")]
 #[test_case("operation :not(:root(operation -[error]-> [trait|error=other]) $x(*))", MISSING_ERROR, false; "impossible root seed cannot reach store")]
+#[test_case("operation:not(-[error]-> [@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}])", MISSING_ERROR_WITH_EXTRA, false; "optional trait projection does not guarantee empty set equality")]
 fn incomplete_relationship_preserves_independent_errors(
     selector: &str,
     body: &str,
@@ -615,8 +619,57 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $e(-[error]-> [trait|error=client] < operation) :not(${e} -[error]-> [trait|error=client])", true; "operation can revisit originating client")]
 #[test_case("operation $e(-[error]-> [trait|error=client] < operation) $f(${e}) :not([var|f] -[error]-> [trait|error=server])", false; "copied operation projection retains client")]
 #[test_case("operation :not($e(-[error]-> [trait|error=client] < operation) $f(${e}) ${f} -[error]-> [trait|error=server])", false; "replayed nested capture retains client")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*)) [var|x]", true; "client skips fallback store")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*)) [var|x ?= false]", true; "server executes fallback store")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*)) :not([var|x] [var|a|trait|error=client])", false; "fallback store belongs only to server")]
+#[test_case("operation $a(-[error]->) :test(${a} [trait|error=client], ${a} [trait|error=server])", false; "complementary read arms cover both values")]
+#[test_case("operation $a(-[error]->) :test(${a} [trait|error=client], ${a} [trait|error=client])", true; "duplicate read arms miss server")]
+#[test_case("operation $a(-[error]->) :test(${a} [trait|error=server], ${a} [trait|error=client], $x(*)) [var|x ?= false]", false; "complementary reads stop before write")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client] $x(*), $x(*)) [var|x]", false; "both arms store the operation")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*) integer, [var|x]) :not([var|x] [var|a|trait|error=client])", false; "failed fallback writes only for remaining server")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*) integer, [var|x]) [var|x]", true; "failed fallback cannot write for client")]
+#[test_case("operation $x(*) $e(:is(-[error]-> [trait|error=client] $x(integer) integer, -[error]-> [trait|error=server] [var|x]) < operation) :not(${e})", true; "client clear preserves server witness")]
+#[test_case("operation $x(*) $e(:is(-[error]-> [trait|error=server] [var|x], -[error]-> [trait|error=client] $x(integer) integer) < operation) :not(${e})", true; "server witness precedes client clear")]
+#[test_case("operation $x(*) $e(:is(-[error]-> [trait|error=client] $x(integer) integer, -[error]-> [trait|error=client] [var|x]) < operation) :not(${e})", false; "client clear suppresses client witness")]
+#[test_case("operation $x(*) $e(-[error]-> [trait|error=client] $x(integer)) [var|x]", true; "conditional overwrite leaves no definite outer binding")]
+#[test_case("operation $a(-[error]->) :test(:is([var|a|trait|error=client], $x(*)), string) :not([var|x] [var|a|trait|error=client])", false; "inner union skips store for client")]
+#[test_case("operation $a(-[error]->) :test(:is([var|a|trait|error=client], $x(*)), string) :not([var|x] [var|a|trait|error=server])", true; "inner union still stores for server")]
+#[test_case("operation $a(-[error]->) :test(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=client])", false; "single test arm stops on client")]
+#[test_case("operation $a(-[error]->) :topdown(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=client])", false; "topdown qualifier skips store for client")]
+#[test_case("operation $a(-[error]->) :topdown(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=server])", true; "topdown qualifier stores for server")]
+#[test_case("operation $a(-[error]->) $c(:topdown(:is([var|a|trait|error=client], $x(*)))) :not([var|x] [var|a|trait|error=client])", false; "captured topdown qualifier stops on client")]
+#[test_case("operation $a(-[error]->) $x(*) :not([var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=client])", false; "failed negated predicate clears client")]
+#[test_case("operation $a(-[error]->) $x(*) :not([var|a|trait|error=client] $x(integer) integer) :not([var|x] [var|a|trait|error=server])", true; "failed negated predicate preserves server")]
+#[test_case("operation $a(-[error]->) $x(*) :not([var|a|trait|error=client] $x(integer) integer) [var|x]", true; "failed negated overwrite loses definite membership")]
+#[test_case("operation $a(-[error]->) $x(integer) :not([var|a|trait|error=client] $x(*) integer) :not([var|x] [var|a|trait|error=client])", true; "failed negated predicate overwrites empty binding for client")]
+#[test_case("operation $a(-[error]->) $c(:recursive(:is(operation [var|a|trait|error=client], operation)) $x(:not([var|x]))) [var|x]", false; "recursive overlap toggles once per resolution")]
+#[test_case("operation $a(-[error]->) $c(:recursive(:is(operation, operation [var|a|trait|error=client])) $x(:not([var|x]))) [var|x]", false; "recursive unconditional discovery subsumes client")]
+#[test_case("operation $a(-[error]->) $c(:recursive(:is(operation [var|a|trait|error=client], operation [var|a|trait|error=client])) $x(:not([var|x]))) [var|x]", true; "recursive repeated client misses server")]
+#[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) [var|x]", true; "nested negation clears client binding")]
+#[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) :not([var|x] [var|a|trait|error=client])", false; "nested clear cannot leave a client witness")]
+#[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) :not([var|x] [var|a|trait|error=server])", true; "nested clear keeps server witness")]
+#[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)))", true; "nested negation excludes successful client")]
+#[test_case("operation $a(-[error]->) :in(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=client])", false; "membership stops before client store")]
+#[test_case("operation $a(-[error]->) :in(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=server])", true; "membership reaches server store")]
+#[test_case("operation $a(-[error]->) :in(:is(${a} [trait|error=client], $x(*))) [var|x]", false; "other vertex cannot stop membership")]
+#[test_case("operation $a(-[error]->) :test(:in(:is([var|a|trait|error=client], $x(*)))) :not([var|x] [var|a|trait|error=client])", false; "nested membership stops before client store")]
+#[test_case("operation $a(-[error]->) :in(:is([var|a|trait|error=client], ${a}))", true; "server needs a witness at the original vertex")]
 fn conditional_endpoint(selector: &str, rejected: bool) {
     check_incomplete_relationship(selector, MISSING_ERROR, None, rejected);
+}
+
+#[test_case("service $e(:topdown(:test(service -[error]-> [trait|error=client])) operation) :not(${e} -[error]-> [trait|error=server])", false; "child inherits client qualifier")]
+#[test_case("service $e(:topdown(:test(service -[error]-> [trait|error=client])) operation) :not(${e} -[error]-> [trait|error=client])", true; "child can use inherited client")]
+#[test_case("service $e(:topdown(:test(-[error]-> [trait|error=client], operation)) operation) :not(${e} -[error]-> [trait|error=server])", true; "child can qualify independently for server")]
+#[test_case("service $e(:topdown(service, :test(operation -[error]-> [trait|error=server])) operation) :not(${e} -[error]-> [trait|error=server])", false; "child exclusion removes server from inherited qualification")]
+fn conditional_topdown(selector: &str, rejected: bool) {
+    check_missing_references(
+        selector,
+        "@mark service S { operations: [Run], errors: [Missing] }\noperation Run { errors: [Missing] }",
+        2,
+        None,
+        rejected,
+    );
 }
 
 #[test_case(":not(${e})", true; "possible member defeats negation")]
@@ -655,6 +708,24 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("input", MISSING_INPUT, ":not([@: @{trait|(keys)|(first)|namespace|(length)} = 0])", false; "optional input trait namespace cannot be empty")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} {!=} x]", false; "unknown first trait key cannot equal a set")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|(first)} {=} x])", false; "unknown first trait key is not a projection")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, "[@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}]", true; "optional trait projection does not guarantee presence")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, ":not([@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}])", true; "optional empty projection can equal a guaranteed empty projection")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, "[@: @{trait|example#extra|(keys)|member} ?= false]", false; "optional empty projection never has an element")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)} {!=} @{trait|(keys)|member}]", false; "required error key witnesses set inequality")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<} @{trait|(keys)|member}])", false; "required error key cannot be in the empty set")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|member} {<<} @{trait|(keys)}]", false; "empty set is a proper subset of required error keys")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)} {!=} @{trait|(values)|(length)}]", false; "required error key differs from every length")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<} @{trait|(values)|(length)}])", false; "required error key cannot be a length")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)|(length)} {<} @{trait|(keys)}])", false; "required error value length cannot be a trait key")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)|(length)} {<} @{trait|(keys)} i])", false; "folded required length cannot be a trait key")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(values)|(length)} {!=} @{trait|(keys)}]", false; "reversed sets differ for unknown error traits")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<} @{trait|(values)|(length)} i])", false; "folded required trait key cannot be a length")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(values)|(length)|(length)} {<} @{trait|(values)|(length)}])", true; "optional one character value could supply the required length")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|namespace} {<} @{trait|(values)}])", true; "optional arbitrary text could supply the required namespace")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{id} ?= @{trait|(length)}])", false; "unknown positive count cannot render a boolean")]
+#[test_case("input", MISSING_INPUT, ":not([@: @{id} ?= @{trait|(length)}])", false; "unknown nonnegative count cannot render a boolean")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{id} ?= @{trait|documentation}])", true; "optional text could render a boolean")]
+#[test_case("error", MISSING_ERROR, "[@: @{id} ?= @{trait|(length)}, TRUE i]", false; "known boolean alternative still matches")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|extra} != @{id|member}]", true; "absent member cannot witness inequality")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|extra} != @{id|member}])", false; "absent member makes inequality a definite miss")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{id|member} != @{trait|extra}])", false; "absent left member also makes inequality a definite miss")]
@@ -711,7 +782,8 @@ fn resolved_conditional_capture(selector: &str, client: Option<&str>, server: Op
 #[test_case("[var|t|trait|sensitive]", false; "known trait survives unavailable traits")]
 #[test_case("[@var|t|trait: @{sensitive} ?= true]", false; "known trait scope survives unavailable traits")]
 #[test_case("[var|t|trait|documentation ?= false]", true; "unavailable traits cannot establish absence")]
-#[test_case("[@: @{var|t|trait|(keys)} {!=} @{var|unset}]", true; "partial keys cannot establish set inequality")]
+#[test_case("[@: @{var|t|trait|(keys)} {!=} @{var|unset}]", false; "known sensitive key disproves equality with empty projection")]
+#[test_case("[@: @{var|t|trait|(keys)} {=} @{var|unset}]", true; "optional keys cannot hide known sensitive key")]
 fn mixed_target_projection(assertion: &str, rejected: bool) {
     check_incomplete_relationship(
         &format!("structure $t(> member >) [var|t|id|name=Missing] {assertion}"),
@@ -761,14 +833,29 @@ fn streaming_error_choices(second: &str, rejected: bool) {
 #[test_case("operation:test(:test(-[error]-> [id|name=A][trait|error=client]), :test(-[error]-> [id|name=B][trait|error=server]))", true; "nested tests need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :root(operation -[error]-> [id|name=B][trait|error=client]), [trait|error=server]))", true; "client pin cannot discharge different root endpoint")]
 fn conditional_error_pair(selector: &str, rejected: bool) {
-    let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
+    check_error_choices(selector, &["A", "B"], rejected);
+}
+
+#[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]", false; "optional client IDs are covered by all IDs")]
+#[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id|name} {<} @{var|all|id|name} i]", false; "folded names cover optional clients")]
+#[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<<} @{var|all|id}]", true; "all clients prevent proper subset")]
+#[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|all|id} {<} @{var|c|id}]", true; "optional right IDs cannot prove coverage")]
+#[test_case("operation $all(-[error]-> [id|name=A,B]) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]", true; "optional C can fall outside known IDs")]
+fn conditional_subset(selector: &str, rejected: bool) {
+    check_error_choices(selector, &["A", "B", "C"], rejected);
+}
+
+fn check_error_choices(selector: &str, names: &[&str], rejected: bool) {
+    let body = format!("@mark operation S {{ errors: [{}] }}", names.join(", "));
+    let text = marked_selector_source(selector, &body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
-    let [a, b, rest @ ..] = report.diagnostics.as_slice() else {
-        panic!("{report:?}")
-    };
-    assert!(matches!(&a.kind, DiagnosticKind::UnknownTarget(id) if id == "example#A"));
-    assert!(matches!(&b.kind, DiagnosticKind::UnknownTarget(id) if id == "example#B"));
+    let (targets, rest) = report.diagnostics.split_at(names.len());
+    for (target, name) in targets.iter().zip(names) {
+        assert!(
+            matches!(&target.kind, DiagnosticKind::UnknownTarget(id) if id.strip_prefix("example#") == Some(*name))
+        );
+    }
     assert_eq!(rest.len(), usize::from(rejected), "{report:?}");
     if let Some(error) = rest.first() {
         assert!(matches!(
@@ -929,6 +1016,12 @@ fn resolved_error_trait_key_sets(extra: &str, rejected: Option<&str>) {
 }
 
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
+#[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
+#[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
+#[test_case("operation:test(:test(-[error]-> [id|name=A][trait|error=client]), :test(-[error]-> [id|name=B][trait|error=server]))"; "nested tests need same error")]
+#[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :root(operation -[error]-> [id|name=B][trait|error=client]), [trait|error=server]))"; "client pin cannot discharge different root endpoint")]
+#[test_case("operation:in(:is(:recursive(-[error]-> [id|name=A][trait|error=client]) < operation, -[error]-> [id|name=B][trait|error=server] < operation))"; "recursive membership needs same error")]
+#[test_case("operation:test(:is(:root(operation -[error]-> [id|name=A][trait|error=client]), :root(operation -[error]-> [id|name=B][trait|error=server])))"; "root alternatives need same error")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client] < operation, [id|name=B][trait|error=server] < operation))"; "distinct prefixes reach same operation")]
 #[test_case("operation:in(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server] < operation) :is(< operation, operation))"; "membership suffix cannot combine independent errors")]
 #[test_case(RETURNED_OPERATION; "either error can lead back to operation")]
@@ -1026,21 +1119,33 @@ fn check_incomplete_relationship(
     property: Option<&str>,
     rejected: bool,
 ) {
+    check_missing_references(selector, body, 1, property, rejected);
+}
+
+fn check_missing_references(
+    selector: &str,
+    body: &str,
+    count: usize,
+    property: Option<&str>,
+    rejected: bool,
+) {
     let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
-    let (target, rest) = report.diagnostics.split_first().unwrap();
-    assert!(
-        matches!(&target.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"),
-        "{report:?}"
-    );
-    assert_eq!(&text[target.primary.span.clone()], "Missing");
+    let (targets, rest) = report.diagnostics.split_at(count);
+    for target in targets {
+        assert!(
+            matches!(&target.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"),
+            "{report:?}"
+        );
+        assert_eq!(&text[target.primary.span.clone()], "Missing");
+    }
     let rest = if let Some(property) = property {
         let (field, rest) = rest.split_first().unwrap();
         assert!(
             matches!(&field.kind, DiagnosticKind::InvalidResourceField(name) if name == property)
         );
-        assert_eq!(field.primary, target.primary);
+        assert_eq!(field.primary, targets[0].primary);
         rest
     } else {
         rest
