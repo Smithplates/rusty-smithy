@@ -8,7 +8,7 @@ use crate::{
     Scope, ShapeId, SourceRange,
     aggregate::Origin,
     is_prelude_id,
-    mixins::{self, Failures, MemberOrigins, Parents, inherited_members},
+    mixins::{self, Expansion, MemberOrigins, Parents, inherited_members},
     namespace, prelude, shapes,
 };
 
@@ -271,7 +271,10 @@ pub(super) fn check_definitions<E>(
     model: &Model,
     mixins: &Parents,
     declarations: &Declarations<'_>,
-    failures: &Failures<'_>,
+    Expansion {
+        unavailable,
+        mut failures,
+    }: Expansion<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for Candidate {
@@ -298,22 +301,19 @@ pub(super) fn check_definitions<E>(
             ))?;
             false
         } else {
-            match model.compose(
-                &mut definition,
-                &parents,
-                |first, second| mixins::member_conflict(&id, shape, first, second),
-                |_, _, _| {},
-            ) {
+            match model.compose(&mut definition, &parents, Some(shape), |_, _, _| {}) {
                 Ok(()) => {
                     let inherited = inherited_members(&parents, declarations);
                     check_inherited_cases(&id, source, shape, &definition, &inherited, emit)?;
                     true
                 }
-                Err((position, kind)) => {
-                    let parent = parents[position].as_str();
-                    if !failures
-                        .get(id.as_str())
-                        .is_some_and(|(first, cause)| *first == parent && *cause == kind)
+                Err((position, cause)) => {
+                    let parent = &parents[position];
+                    let kind = cause.diagnostic_kind(&id, parent);
+                    if failures
+                        .entry(id.clone())
+                        .or_default()
+                        .insert((parent.clone(), cause))
                     {
                         emit(mixins::failure_diagnostic(
                             source,
@@ -328,7 +328,11 @@ pub(super) fn check_definitions<E>(
                 }
             }
         };
-        if composed && same_parents && model.shapes[&id].is_equivalent(&definition) {
+        // A failed canonical expansion leaves only the local definition in the model.
+        if composed
+            && same_parents
+            && (unavailable.contains(id.as_str()) || model.shapes[&id].is_equivalent(&definition))
+        {
             continue;
         }
         let original = &declarations[&id];

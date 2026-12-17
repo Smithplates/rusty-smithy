@@ -534,6 +534,83 @@ fn locates_mixin_conflicts_in_repeated_definitions(
     assert_eq!(first.message, error.kind.to_string());
 }
 
+#[test_case("with [M] {x: Integer}", "with [N M] {}"; "local conflict before inherited conflict")]
+#[test_case("with [N M] {}", "with [M] {x: Integer}"; "inherited conflict before local conflict")]
+#[test_case("with [M] {x: Integer}", "with [M] {x: Boolean}"; "same participants with different targets")]
+#[test_case("with [N M] {}", "with [P M] {}"; "different mixins with the same targets")]
+fn preserves_distinct_repeated_mixin_conflicts(first: &str, second: &str) {
+    let base = parse_document(&format!(
+        "{HEADER}@mixin structure M {{x: String}}\n@mixin structure N {{x: Boolean}}\n@mixin structure P {{x: Boolean}}"
+    ))
+    .unwrap();
+    let first = format!("{HEADER}structure S {first}");
+    let second = format!("{HEADER}structure S {second}");
+    let a = parse_document(&first).unwrap();
+    let b = parse_document(&second).unwrap();
+    let files = [("a", &a), ("b", &b), ("base", &base)];
+    let report = assemble_with_diagnostics(&files);
+    let [first_error, second_error, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    for (index, (error, source)) in [(first_error, first), (second_error, second)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(error.kind, Kind::MixinConflict("example#S$x".into()));
+        assert_eq!(error.primary.source, files[index].0);
+        assert_eq!(&source[error.primary.span.clone()], "M");
+        assert_eq!(error.related.as_ref().unwrap().source, "base");
+    }
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+}
+
+#[test]
+fn reports_identical_conflicts_once_when_only_repeats_fail() {
+    let base = parse_document(&format!(
+        "{HEADER}@mixin structure M {{x: String}}\n@mixin structure N {{x: Boolean}}\nstructure S {{}}"
+    ))
+    .unwrap();
+    let repeat = parse_document(&format!("{HEADER}structure S with [N M] {{}}")).unwrap();
+    let report =
+        assemble_with_diagnostics(&[("base", &base), ("first", &repeat), ("second", &repeat)]);
+    let [conflict, first, second] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::MixinConflict("example#S$x".into()));
+    assert_eq!(conflict.primary.source, "first");
+    for error in [first, second] {
+        assert_eq!(error.kind, Kind::IncompatibleShape("example#S".into()));
+    }
+}
+
+#[test_case(false; "forward file order")]
+#[test_case(true; "reversed file order")]
+fn does_not_compare_unexpanded_definitions_after_unrelated_cycle(reverse: bool) {
+    let a = parse_document(&format!(
+        "{HEADER}@mixin structure M {{x: String}}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let b = parse_document(&format!("{HEADER}structure S with [M] {{}}")).unwrap();
+    let cycle = parse_document(&format!(
+        "{HEADER}@mixin structure Loop with [Bridge] {{}}\n@mixin structure Bridge with [Loop] {{}}"
+    ))
+    .unwrap();
+    let mut files = [("a", &a), ("b", &b), ("cycle", &cycle)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    assert!(assemble(&files[..2]).is_ok());
+    let report = assemble_with_diagnostics(&files);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(error.kind, Kind::MixinCycle("example#Bridge".into()));
+    assert_eq!(error.primary.source, "cycle");
+}
+
 #[test_case("M", "", false; "self cycle on repeat")]
 #[test_case("M", "", true; "self cycle first")]
 #[test_case("Bridge", "@mixin structure Bridge with [M] {}", false; "indirect cycle on repeat")]
