@@ -6,8 +6,8 @@ use std::fs;
 
 use rusty_smithy_ast::{ShapeKind, SimpleType, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, Model, ModelVisitor, ResolvedMember, Traits, assemble,
-    assemble_with_diagnostics,
+    DiagnosticKind, MetadataValue, Model, ModelVisitor, ResolvedMember, ResolvedShape, Traits,
+    assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -319,10 +319,6 @@ fn rejects_invalid_json(fields: &str, reason: &str) {
     "case-insensitive shape ID collision: a#rows and a#Rows"; "case only root collision"
 )]
 #[test_case(
-    r#""Smithy.Api#string":{"type":"string"}"#,
-    "invalid user shape ID: Smithy.Api#string"; "prelude root alias"
-)]
-#[test_case(
     r#""a#A":{"type":"structure","members":{"item":{"target":"a#Empty","traits":{"smithy.api#required":{}}}}},
        "a#Empty":{"type":"union","members":{}}"#,
     "union a#Empty requires at least one member"; "empty union is not recursive"
@@ -545,9 +541,24 @@ fn checks_metadata_member_existence(member: &str) {
 
 #[test]
 fn writers_reject_invalid_programmatic_map_key() {
-    let mut model = from_json_ast(EXPECTED).unwrap();
-    *model.shapes.get_mut("keys#Label").unwrap() =
-        rusty_smithy_interpreter::ResolvedShape::Simple(SimpleType::Integer);
-    assert!(to_idl(&model).unwrap_err().contains("map key"));
-    assert!(to_json_ast(&model).unwrap_err().contains("map key"));
+    let model = Model {
+        shapes: BTreeMap::from([(
+            "a#M".into(),
+            ResolvedShape::Map(vec![
+                ResolvedMember {
+                    name: "key".into(),
+                    target: "smithy.api#Integer".into(),
+                },
+                ResolvedMember {
+                    name: "value".into(),
+                    target: "smithy.api#String".into(),
+                },
+            ]),
+        )]),
+        metadata: BTreeMap::new(),
+        traits: BTreeMap::new(),
+    };
+    let expected = "map key must target a string, found smithy.api#Integer";
+    assert_eq!(to_idl(&model).unwrap_err(), expected);
+    assert_eq!(to_json_ast(&model).unwrap_err(), expected);
 }

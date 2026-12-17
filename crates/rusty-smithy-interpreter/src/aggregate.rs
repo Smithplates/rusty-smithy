@@ -85,11 +85,12 @@ impl Origin<'_> {
 }
 
 impl Model {
-    /// Check aggregate constraints after checking unique names and resolving targets.
+    /// Check aggregate constraints after checking exact name uniqueness, resolving
+    /// targets and rejecting reserved declarations with [`prelude::is_reserved_declaration`].
     ///
     /// # Errors
-    /// Returns the first case-only ID collision, invalid member set, target type,
-    /// default target or recursive definition.
+    /// Returns the first case-only user ID collision, invalid member set, target
+    /// type, default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
         let mut folded_ids = HashMap::new();
         for id in self.shapes.keys() {
@@ -201,10 +202,17 @@ impl Model {
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
-            let kind = if is_enum && target != UNIT {
-                DiagnosticKind::InvalidEnumTarget(format!("{id}${name}"))
-            } else if !names.insert(name.to_ascii_lowercase()) {
+            let invalid_enum_target = is_enum && target != UNIT;
+            if invalid_enum_target {
+                errors.push((
+                    Position::Member(i),
+                    DiagnosticKind::InvalidEnumTarget(format!("{id}${name}")),
+                ));
+            }
+            let kind = if !names.insert(name.to_ascii_lowercase()) {
                 DiagnosticKind::MemberCaseCollision(format!("{id}${name}"))
+            } else if invalid_enum_target {
+                continue;
             } else if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if target == UNIT && !is_enum && !matches!(shape, ResolvedShape::Union(_)) {
@@ -248,7 +256,6 @@ impl Model {
     // Leave unresolved and forbidden targets to the resolution diagnostic.
     fn member_target_kind(&self, namespace: &str, target: &str) -> Option<&'static str> {
         self.user_data_target(target)
-            .filter(|_| !self.is_operation_or_io(target))
             .map(ResolvedShape::keyword)
             .or_else(|| prelude::member_target_from(target, namespace).map(|shape| shape.kind))
     }

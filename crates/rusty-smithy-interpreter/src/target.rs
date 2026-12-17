@@ -143,14 +143,15 @@ impl<'a, 'd> Resolver<'a, 'd> {
         if self.origins.contains_key(id) {
             return None;
         }
-        let previous = if self.declarations.contains_key(id) || crate::is_prelude_id(id) {
-            id.to_owned()
-        } else if let Some(previous) = root_case_collision(id, &mut self.folded_ids) {
-            previous
-        } else {
-            let _ = self.origins.insert(id.to_owned(), (file.source, span));
-            return None;
-        };
+        let previous =
+            if self.declarations.contains_key(id) || crate::prelude::is_reserved_declaration(id) {
+                id.to_owned()
+            } else if let Some(previous) = root_case_collision(id, &mut self.folded_ids) {
+                previous
+            } else {
+                let _ = self.origins.insert(id.to_owned(), (file.source, span));
+                return None;
+            };
         let related = self
             .declarations
             .get(&previous)
