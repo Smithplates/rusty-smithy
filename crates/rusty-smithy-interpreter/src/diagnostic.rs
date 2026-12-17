@@ -157,6 +157,8 @@ pub enum DiagnosticKind {
     UnknownTraitValueTarget(String),
     /// Repeated literal key in a trait object.
     DuplicateTraitObjectKey(String),
+    /// A constructed node exceeds the container nesting limit.
+    NodeDepthExceeded,
     /// Unknown trait ID.
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
@@ -309,6 +311,11 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::DuplicateTraitObjectKey(key) => write!(f, "duplicate trait object key {key:?}"),
+            Self::NodeDepthExceeded => write!(
+                f,
+                "node nesting exceeds {} containers",
+                rusty_smithy_ast::MAX_NODE_DEPTH
+            ),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
             Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),

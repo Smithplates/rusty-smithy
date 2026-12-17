@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{Document, Node, NodeKind, SpannedText, StatementKind};
+use rusty_smithy_ast::{Document, MAX_NODE_DEPTH, Node, NodeKind, SpannedText, StatementKind};
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
@@ -80,12 +80,7 @@ impl MetadataValue {
     pub fn validate_node(&self) -> Result<(), String> {
         self.visit_node_issues(0, &mut Vec::new(), &mut |_, issue| {
             Err(match issue {
-                NodeIssue::Depth => {
-                    format!(
-                        "node nesting exceeds {} containers",
-                        rusty_smithy_ast::MAX_NODE_DEPTH
-                    )
-                }
+                NodeIssue::Depth => DiagnosticKind::NodeDepthExceeded.to_string(),
                 NodeIssue::Number(text) => format!("invalid node number: {text}"),
             })
         })
@@ -93,9 +88,7 @@ impl MetadataValue {
 
     pub(super) fn node_issue(&self, depth: usize) -> Option<NodeIssue<'_>> {
         match self {
-            Self::Array(_) | Self::Object(_) if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
-                Some(NodeIssue::Depth)
-            }
+            Self::Array(_) | Self::Object(_) if depth >= MAX_NODE_DEPTH => Some(NodeIssue::Depth),
             Self::Number(text) if !is_valid_number(text) => Some(NodeIssue::Number(text)),
             _ => None,
         }
@@ -159,7 +152,7 @@ pub(super) fn resolve_node<E>(
         emit,
         valid: true,
     };
-    let value = resolver.lower_node(node)?;
+    let value = resolver.lower_node(node, 0)?;
     Ok(resolver.valid.then_some(value))
 }
 
@@ -172,8 +165,12 @@ struct NodeResolver<'a, 'e, E> {
 }
 
 impl<E> NodeResolver<'_, '_, E> {
-    fn lower_node(&mut self, node: &Node) -> Result<MetadataValue, E> {
+    fn lower_node(&mut self, node: &Node, depth: usize) -> Result<MetadataValue, E> {
         Ok(match &node.kind {
+            NodeKind::Array(_) | NodeKind::Object(_) if depth >= MAX_NODE_DEPTH => {
+                self.reject(DiagnosticKind::NodeDepthExceeded, &node.span, None)?;
+                MetadataValue::Null
+            }
             NodeKind::String(value) => MetadataValue::String(value.clone()),
             NodeKind::Number(value) => MetadataValue::Number(value.clone()),
             NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
@@ -182,10 +179,10 @@ impl<E> NodeResolver<'_, '_, E> {
             NodeKind::Array(values) => MetadataValue::Array(
                 values
                     .iter()
-                    .map(|value| self.lower_node(value))
+                    .map(|value| self.lower_node(value, depth + 1))
                     .collect::<Result<_, _>>()?,
             ),
-            NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries)?),
+            NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries, depth)?),
         })
     }
 
@@ -204,6 +201,7 @@ impl<E> NodeResolver<'_, '_, E> {
     fn lower_object(
         &mut self,
         entries: &[(SpannedText, Node)],
+        depth: usize,
     ) -> Result<BTreeMap<String, MetadataValue>, E> {
         let mut first_keys = BTreeMap::new();
         let mut fields = BTreeMap::new();
@@ -223,7 +221,7 @@ impl<E> NodeResolver<'_, '_, E> {
                     }
                 }
             }
-            drop(fields.insert(key.value.clone(), self.lower_node(value)?));
+            drop(fields.insert(key.value.clone(), self.lower_node(value, depth + 1)?));
         }
         Ok(fields)
     }

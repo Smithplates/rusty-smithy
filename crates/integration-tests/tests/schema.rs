@@ -1388,6 +1388,87 @@ fn traverses_recursive_schema_to_node_depth_limit() {
     ));
 }
 
+#[test_case(false, false; "duplicate at the limit")]
+#[test_case(true, false; "over-limit duplicates")]
+#[test_case(true, true; "over-limit arrays do not lower descendants")]
+fn assembles_constructed_unique_items_at_depth_boundary(over_limit: bool, array_leaf: bool) {
+    let nest = |mut leaf: Node| {
+        if array_leaf {
+            leaf.kind = NodeKind::Array(vec![Node {
+                span: leaf.span.clone(),
+                kind: NodeKind::ShapeId("Missing".into()),
+            }]);
+        }
+        (2..MAX_NODE_DEPTH + usize::from(over_limit)).fold(leaf, |child, _| Node {
+            span: child.span.clone(),
+            kind: NodeKind::Object(vec![(
+                rusty_smithy_ast::SpannedText {
+                    value: "child".into(),
+                    span: child.span.clone(),
+                },
+                child,
+            )]),
+        })
+    };
+    let source = format!(
+        "{HEADER}structure Row {{ child: Row, note: String }}\n\
+         @trait @uniqueItems list t {{ member: Row }}\n@t([{{note: \"seed\"}}]) string S"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected shape");
+    };
+    let NodeKind::Array(items) = &mut shape.annotations.traits[0].value.as_mut().unwrap().kind
+    else {
+        panic!("expected trait array");
+    };
+    let leaf = items.pop().unwrap();
+    let span = leaf.span.clone();
+    items.push(nest(leaf));
+    let annotation = "@t([{note: \"seed\"}])";
+    let application = format!("{HEADER}apply S {annotation}");
+    let mut apply = parse_document(&application).unwrap();
+    let StatementKind::Apply { traits, .. } = &mut apply.statements.last_mut().unwrap().kind else {
+        panic!("expected apply statement");
+    };
+    let NodeKind::Array(items) = &mut traits[0].value.as_mut().unwrap().kind else {
+        panic!("expected trait array");
+    };
+    let leaf = items.pop().unwrap();
+    let applied_span = leaf.span.clone();
+    items.push(nest(leaf));
+
+    let report = assemble_with_diagnostics(&[("constructed", &doc), ("apply", &apply)]);
+    assert!(report.model.is_none());
+    if over_limit {
+        assert_eq!(report.diagnostics.len(), 2, "{:?}", report.diagnostics);
+        for (finding, (source, span)) in report
+            .diagnostics
+            .iter()
+            .zip([("constructed", span), ("apply", applied_span)])
+        {
+            assert_eq!(finding.severity(), Severity::Error);
+            assert_eq!(finding.primary.source, source);
+            assert_eq!(finding.primary.span, span);
+            assert_eq!(finding.kind, DiagnosticKind::NodeDepthExceeded);
+        }
+    } else {
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{:?}", report.diagnostics);
+        };
+        assert_eq!(finding.primary.source, "apply");
+        assert_eq!(&application[finding.primary.span.clone()], annotation);
+        assert_eq!(
+            finding.kind,
+            DiagnosticKind::InvalidTraitValue {
+                target: "example.schema#S".into(),
+                trait_id: "example.schema#t".into(),
+                reason: "$[1]: duplicate item".into(),
+            }
+        );
+    }
+}
+
 #[test_case("count: 2", Severity::Error, "$[1].count"; "invalid member after merge")]
 #[test_case("extra: 2", Severity::Warning, "$[1].extra"; "unknown field after merge")]
 fn locates_merged_elements(field: &str, severity: Severity, path: &str) {

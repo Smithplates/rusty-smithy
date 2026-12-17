@@ -399,6 +399,7 @@ impl Model {
             target,
             id,
             index: None,
+            depth_issues: 0,
             report: &mut report,
             cache,
         };
@@ -447,6 +448,7 @@ struct Visitor<'model, 'a, E> {
     target: &'a str,
     id: &'a str,
     index: Option<usize>,
+    depth_issues: usize,
     report: &'a mut dyn FnMut(Option<usize>, Kind) -> Result<(), E>,
     cache: &'a mut ValidationCache<'model>,
 }
@@ -461,6 +463,11 @@ impl<'model, E> Visitor<'model, '_, E> {
                 reason,
             },
         )
+    }
+
+    fn report_node_issue(&mut self, path: &str, issue: metadata::NodeIssue<'_>) -> Result<(), E> {
+        self.depth_issues += usize::from(matches!(issue, metadata::NodeIssue::Depth));
+        self.invalid(node_issue_reason(path, issue))
     }
 
     fn visit(
@@ -478,7 +485,7 @@ impl<'model, E> Visitor<'model, '_, E> {
             return self.visit_open_node(value, path, depth);
         }
         if let Some(issue) = value.node_issue(depth) {
-            return self.invalid(node_issue_reason(path, issue));
+            return self.report_node_issue(path, issue);
         }
         let valid = match (shape.kind, value) {
             ("list", _) => matches!(value, Value::Array(_)),
@@ -519,13 +526,15 @@ impl<'model, E> Visitor<'model, '_, E> {
         }
         match value {
             Value::Array(items) => {
+                let depth_issues = self.depth_issues;
                 for (i, item) in items.iter().enumerate() {
                     if depth == 0 {
                         self.index = Some(i);
                     }
                     self.collection(&shape, "member", item, &format!("{path}[{i}]"), depth)?;
                 }
-                if effective(UNIQUE_ITEMS).is_some()
+                if self.depth_issues == depth_issues
+                    && effective(UNIQUE_ITEMS).is_some()
                     && let Some(index) = self.model.duplicate_item(self.cache, &shape, items)
                 {
                     if depth == 0 {
@@ -560,7 +569,7 @@ impl<'model, E> Visitor<'model, '_, E> {
             {
                 self.index = Some(*index);
             }
-            self.invalid(node_issue_reason(&node_path(path, steps), issue))
+            self.report_node_issue(&node_path(path, steps), issue)
         })
     }
 
@@ -885,5 +894,76 @@ impl<'a> Bounds<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Kind, ValidationCache, Value};
+    use crate::assemble;
+    use rusty_smithy_ast::MAX_NODE_DEPTH;
+    use rusty_smithy_parser::parse_document;
+
+    #[test]
+    fn depth_findings_skip_only_containing_list_uniqueness() {
+        let doc = parse_document(
+            "$version: \"2.0\"\nnamespace example\n\
+             structure Row { child: Row }\n\
+             @uniqueItems list Rows { member: Row }\n\
+             @trait structure t { deep: Rows, later: Rows }\n@t string S",
+        )
+        .unwrap();
+        let model = assemble(&[("depth", &doc)]).unwrap();
+        let leaf = Value::Object(
+            [
+                ("child".into(), Value::Object(BTreeMap::new())),
+                ("extra".into(), Value::Array(vec![])),
+            ]
+            .into(),
+        );
+        let item = (3..MAX_NODE_DEPTH).fold(leaf, |child, _| {
+            Value::Object([("child".into(), child)].into())
+        });
+        let empty = Value::Object(BTreeMap::new());
+        let value = Value::Object(
+            [
+                ("deep".into(), Value::Array(vec![item.clone(), item])),
+                ("later".into(), Value::Array(vec![empty.clone(), empty])),
+            ]
+            .into(),
+        );
+        let mut findings = Vec::new();
+        model
+            .visit_trait_value(
+                "example#S",
+                "example#t",
+                &value,
+                &mut ValidationCache::default(),
+                |_, kind| {
+                    findings.push(match kind {
+                        Kind::InvalidTraitValue { reason, .. } => reason,
+                        Kind::UnknownTraitField(_, _, path) => format!("warning: {path}"),
+                        other => panic!("{other:?}"),
+                    });
+                    Ok::<_, std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+        let first = format!("$.deep[0]{}", ".child".repeat(MAX_NODE_DEPTH - 3));
+        let second = format!("$.deep[1]{}", ".child".repeat(MAX_NODE_DEPTH - 3));
+        assert_eq!(
+            findings,
+            [
+                format!("{first}.child: excessive node nesting"),
+                format!("{first}.extra: excessive node nesting"),
+                format!("warning: {first}.extra"),
+                format!("{second}.child: excessive node nesting"),
+                format!("{second}.extra: excessive node nesting"),
+                format!("warning: {second}.extra"),
+                "$.later[1]: duplicate item".into(),
+            ]
+        );
     }
 }
