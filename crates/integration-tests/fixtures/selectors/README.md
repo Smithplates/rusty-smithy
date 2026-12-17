@@ -134,6 +134,13 @@ both resolved error values and rejects the negation with both arms wrapped.
 It also accepts `operation:test(-[error]-> :is([trait|error=client]
 :root(operation -[error]-> [trait|error=client]), [trait|error=server]))`.
 Rust reuses the assumption when the root reaches the same unresolved error.
+For both resolved values Java `4a9450b` accepts a client arm that negates
+a server test after returning via `:root(operation -[error]-> ...)` or
+`< operation -[error]-> ...`. It also accepts the client traversal wrapped
+in `:not(:not(...))` or `:topdown(...)` alongside a server traversal, and
+both alternatives wrapped in `:test(:root(...))`. Rust preserves the
+endpoint condition through these predicates and shares root existence
+results across inputs.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
