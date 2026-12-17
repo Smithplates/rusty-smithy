@@ -144,6 +144,7 @@ fn rejects_entity_syntax(body: &str, token: &str) {
 #[test_case("service S {operations: [String]}", "String"; "invalid operation")]
 #[test_case("service S {resources: [S]}", "S"; "invalid child")]
 #[test_case("service S {errors: [E]}\nstructure E {}", "E"; "unmarked error")]
+#[test_case("service S {errors: [E]}\n@error(\"unknown\") structure E {}", "E"; "invalid error class")]
 #[test_case("resource R {read: String}", "String"; "lifecycle kind")]
 #[test_case("resource R {collectionOperations: [R]}", "R"; "collection kind")]
 #[test_case("resource R {identifiers: {k: Integer}}", "Integer"; "non string identifier")]

@@ -4,7 +4,7 @@ use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, SourceRange, UNIT,
-    mixins::is_private_from, operation, prelude, shape_id,
+    operation, prelude, shape_id,
 };
 
 mod closure;
@@ -260,7 +260,7 @@ impl Model {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
         }
         let namespace = crate::mixins::namespace(owner);
-        if is_private_from(self.traits.get(target), target, namespace) {
+        if self.is_target_private_from(target, namespace) {
             return Err(DiagnosticKind::PrivateTarget(target.into()));
         }
         let valid = match property {
@@ -269,8 +269,14 @@ impl Model {
                 property,
                 target,
                 namespace,
+                false,
                 shape.map(|s| matches!(s, ResolvedShape::Structure(_))),
-                self.traits.get(target),
+                |id| {
+                    self.traits
+                        .get(target)
+                        .and_then(|traits| traits.get(id))
+                        .map(operation::TraitValue::of_value)
+                },
             )
             .is_ok(),
             "identifiers" => !self.is_non_string_target(owner, target),

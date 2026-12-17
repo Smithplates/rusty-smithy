@@ -76,14 +76,7 @@ fn load_idl(files: &Files, origin: Origin) -> Model {
                         .iter()
                         .filter_map(|statement| match &statement.kind {
                             StatementKind::Shape(shape) => {
-                                let definition = shape.annotations.traits.iter().any(|t| {
-                                    matches!(t.id.value.as_str(), "trait" | "smithy.api#trait")
-                                });
-                                Some((
-                                    origin == Origin::Java && !definition,
-                                    shape.name.value.to_ascii_lowercase(),
-                                    &shape.name.value,
-                                ))
+                                Some((shape.name.value.to_ascii_lowercase(), &shape.name.value))
                             }
                             _ => None,
                         });
