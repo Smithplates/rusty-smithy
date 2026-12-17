@@ -105,7 +105,7 @@ enum Part<'a> {
     UnknownText(Option<usize>),
     NonemptyText,
     AtLeast(usize),
-    Traits(&'a Traits, bool),
+    Traits(&'a Vertex<'a>, &'a Traits),
     RequiredTrait(&'a str, &'a Vertex<'a>, Scope<'a>),
     PartialObject,
     UnknownTraits,
@@ -114,16 +114,14 @@ enum Part<'a> {
     Length(usize),
 }
 
-fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
-    if matches!(name, "enum" | "smithy.api#enum")
-        && let Some(value) = map.get(SYNTHETIC_ENUM)
-    {
-        return Some(value);
+fn trait_id<'a>(map: &Traits, name: &'a str) -> Cow<'a, str> {
+    if matches!(name, "enum" | "smithy.api#enum") && map.contains_key(SYNTHETIC_ENUM) {
+        return Cow::Borrowed(SYNTHETIC_ENUM);
     }
     if name.contains('#') {
-        map.get(name)
+        Cow::Borrowed(name)
     } else {
-        map.get(&format!("smithy.api#{name}"))
+        Cow::Owned(format!("smithy.api#{name}"))
     }
 }
 
@@ -196,32 +194,44 @@ impl<'a> Part<'a> {
         out: &mut Vec<Self>,
         optional: &mut Option<Self>,
     ) {
-        let is_traits = matches!(self, Self::Traits(..));
-        let is_open = matches!(self, Self::Traits(_, true));
+        let vertex = match self {
+            Self::Traits(vertex, _) => Some(vertex),
+            _ => None,
+        };
+        let is_open = vertex.is_some_and(Vertex::has_open_traits);
         match segment {
-            Segment::Keys if is_traits => {
+            Segment::Keys if vertex.is_some() => {
                 out.extend(map.keys().map(|id| Self::Id(id)));
-                *optional = is_open.then_some(Self::PartialId(None));
             }
             Segment::Keys => out.extend(map.keys().map(|key| Self::Text(key))),
             Segment::Values => {
-                out.extend(map.values().map(Self::Node));
+                out.extend(map.iter().map(|(id, value)| {
+                    if vertex.is_some_and(|vertex| vertex.may_inherit(id)) {
+                        Self::UnknownNode
+                    } else {
+                        Self::Node(value)
+                    }
+                }));
                 *optional = is_open.then_some(Self::UnknownNode);
             }
             Segment::Length if is_open => out.push(Self::AtLeast(map.len())),
             Segment::Length => out.push(Self::Length(map.len())),
             Key(name) => {
-                let value = if is_traits {
-                    trait_value(map, name)
-                } else {
-                    map.get(name)
-                };
-                match value {
-                    Some(Value::Null) => {}
-                    Some(value) => out.push(Self::Node(value)),
-                    None if is_open => *optional = Some(Self::UnknownNode),
-                    None => {}
+                let id = vertex.map_or(Cow::Borrowed(name), |_| trait_id(map, name));
+                let value = map.get(id.as_ref());
+                if let Some(vertex) = vertex.filter(|vertex| vertex.may_inherit(&id)) {
+                    if value.is_none() || vertex.may_inherit_null(&id) {
+                        *optional = Some(Self::UnknownNode);
+                    } else {
+                        out.push(Self::UnknownNode);
+                    }
+                    return;
                 }
+                out.extend(
+                    value
+                        .filter(|value| !matches!(value, Value::Null))
+                        .map(Self::Node),
+                );
             }
             Segment::First => {}
         }
@@ -238,9 +248,7 @@ impl<'a> Part<'a> {
             }
             (Self::Shape(vertex, scope), Key("trait")) => {
                 out.push(match (vertex.traits.as_deref(), vertex.required_trait) {
-                    (Some(map), _) => {
-                        Self::Traits(map, vertex.requires_trait(crate::mixins::MIXIN))
-                    }
+                    (Some(map), _) => Self::Traits(vertex, map),
                     (None, Some(id)) => Self::RequiredTrait(id, vertex, scope),
                     (None, None) => Self::UnknownTraits,
                 });
@@ -301,7 +309,7 @@ impl<'a> Part<'a> {
             ) => {
                 *optional = Some(Self::UnknownNode);
             }
-            (Self::Traits(map, _) | Self::Node(Value::Object(map)), _) => {
+            (Self::Traits(_, map) | Self::Node(Value::Object(map)), _) => {
                 self.descend_map(map, segment, out, optional);
             }
             (Self::Node(Value::Array(items)), Segment::Values) => {
@@ -427,6 +435,23 @@ impl<'a> Resolved<'a> {
                             (Part::Shape(node, scope), required && present)
                         }));
                     }
+                    (Part::Traits(vertex, map), Segment::Keys) if vertex.has_open_traits() => {
+                        let mut keys: Vec<_> = map
+                            .keys()
+                            .map(|id| (id.as_str(), required))
+                            .chain(
+                                vertex
+                                    .possible_trait_ids()
+                                    .filter(|id| !map.contains_key(*id))
+                                    .map(|id| (id, false)),
+                            )
+                            .collect();
+                        keys.sort_unstable_by_key(|&(id, _)| id);
+                        next.extend(
+                            keys.into_iter()
+                                .map(|(id, required)| (Part::Id(id), required)),
+                        );
+                    }
                     _ => {
                         let mut optional = None;
                         part.descend(segment, &mut values, &mut optional);
@@ -478,15 +503,23 @@ impl<'a> Resolved<'a> {
     }
 
     // A projected length can have any value from the weakest bound upward.
-    fn may_match_unknown(&self, other: &Self, operator: &str, reversed: bool) -> bool {
+    fn may_match_unknown(&self, other: &Self, comparison: &Comparison<'_>, reversed: bool) -> bool {
+        let operator = comparison.operator;
         let mut minimum = None;
         let required = self.parts.iter().map(|part| (part, false));
         let optional = self.optional.iter().map(|part| (part, true));
         for (part, optional) in required.chain(optional) {
             if let Some(bound) = part.minimum_length() {
                 minimum = Some(minimum.map_or(bound, |n: usize| n.min(bound)));
-            } else if optional || part.has_unknown_text() {
+            } else if part.has_unknown_text() {
                 return other.has_parts() != Some(false);
+            } else if optional
+                && other.parts.iter().chain(&other.optional).any(|rhs| {
+                    let (a, b) = if reversed { (rhs, part) } else { (part, rhs) };
+                    compare(a, b, operator, comparison.insensitive)
+                })
+            {
+                return true;
             }
         }
         minimum.is_some_and(|bound| {
@@ -571,10 +604,11 @@ impl Attribute<'_> {
                     && let Some(map) = vertex.traits.as_deref()
                     && comparison.is_none()
                 {
-                    return if trait_value(map, id).is_some() {
+                    let id = trait_id(map, id);
+                    return if map.contains_key(id.as_ref()) {
                         Some(true)
                     } else {
-                        (!vertex.requires_trait(crate::mixins::MIXIN)).then_some(false)
+                        (!vertex.may_inherit(&id)).then_some(false)
                     };
                 }
                 let lhs = Resolved::resolve(root, path);
@@ -657,8 +691,8 @@ impl Comparison<'_> {
         let lhs_uncertain = lhs.is_uncertain();
         if matches!(self.operator, "=" | "<" | "<=" | ">" | ">=") {
             let possible = values().any(|rhs| {
-                lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false)
-                    || rhs.may_match_unknown(lhs, self.operator, true)
+                lhs_uncertain && lhs.may_match_unknown(&rhs, self, false)
+                    || rhs.may_match_unknown(lhs, self, true)
             });
             return (!possible).then_some(false);
         }

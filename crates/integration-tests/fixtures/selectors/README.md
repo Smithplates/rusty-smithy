@@ -49,6 +49,25 @@ edge. With the grandparent missing, Java reports model errors. Rust also
 rejects the negation: the reached supplier may inherit documentation.
 Local trait values and the supplier's own `@mixin` configuration remain known.
 
+An ordinary input can inherit documentation but never the `@mixin` marker.
+Java `4a9450b` accepts the negated documentation attribute and edge on an
+input with a plain parent and rejects both with a documented parent.
+For `Mid with [Earlier, Later]`, where documentation is `old` then `new`,
+Java rejects `operation:not(-[input]-> -[mixin]-> [trait|documentation=new])`.
+Reversing the parents or adding `@documentation("local")` to `Mid` passes.
+With `Later` unresolved, Java reports model errors. Rust retains the known
+key and edge, but treats its value as uncertain until a later known export
+or a local application settles it.
+
+Java `4a9450b` retains a document trait's key when a later parent sets
+its value to `null`, but `[trait|example#data ?= true]` then fails. Reversing
+the parents restores the non-null value. An ordinary input never projects
+the `mixin` key, and `localTraits` removes the excluded documentation key.
+On matching member slots, the later parent's documentation wins unless
+the consumer supplies its own. Rust uses the same order during recovery,
+including for existing members. Java reports a model error for a prelude
+`String` parent; Rust reports `UnknownTarget` and treats it as ineligible.
+
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes synthetic traits but retains

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::rc::Rc;
 
 use crate::{
     ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits, prelude,
@@ -102,6 +103,8 @@ pub(super) struct Vertex<'a> {
     pub id: VertexId,
     pub kind: &'static str,
     pub traits: Option<Cow<'a, Traits>>,
+    settled_traits: Option<&'a HashSet<String>>,
+    inheritable_traits: Rc<BTreeMap<String, bool>>,
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
@@ -112,6 +115,26 @@ pub(super) struct Vertex<'a> {
 impl Vertex<'_> {
     pub(super) fn requires_error(&self) -> bool {
         self.requires_trait(crate::operation::ERROR)
+    }
+
+    pub(super) fn has_open_traits(&self) -> bool {
+        self.settled_traits.is_some() || self.requires_trait(crate::mixins::MIXIN)
+    }
+
+    pub(super) fn may_inherit(&self, id: &str) -> bool {
+        self.settled_traits
+            .is_some_and(|settled| !settled.contains(id))
+    }
+
+    pub(super) fn possible_trait_ids(&self) -> impl Iterator<Item = &str> {
+        self.inheritable_traits
+            .keys()
+            .filter(|id| self.may_inherit(id))
+            .map(String::as_str)
+    }
+
+    pub(super) fn may_inherit_null(&self, id: &str) -> bool {
+        self.inheritable_traits.get(id) == Some(&true)
     }
 
     pub(super) fn requires_trait(&self, id: &str) -> bool {
@@ -233,17 +256,7 @@ impl<'a> Graph<'a> {
             }
         }
         if let Some(recovery) = recovery {
-            for id in recovery.unavailable_mixins {
-                if let Some(&i) = graph.ids.get(*id)
-                    && model.schema_traits(id).contains_key(crate::mixins::MIXIN)
-                {
-                    // The local marker and its edge already exist. Inheritance
-                    // can add traits without replacing local applications.
-                    graph.nodes[i].required_trait = Some(crate::mixins::MIXIN);
-                    graph.has_incomplete_mixins = true;
-                    graph.has_required_traits = true;
-                }
-            }
+            graph.open_traits(recovery);
             for (owner, errors) in recovery.missing_errors {
                 if let Some(&source) = graph.ids.get(owner) {
                     for target in errors {
@@ -268,6 +281,29 @@ impl<'a> Graph<'a> {
             }
         }
         graph
+    }
+
+    fn open_traits(&mut self, recovery: &'a super::Recovery<'_>) {
+        if recovery.settled_traits.is_empty() {
+            return;
+        }
+        let definitions = Rc::new(
+            self.trait_definitions()
+                .iter()
+                .filter_map(|&i| match &self.nodes[i].id {
+                    VertexId::Known(id) => Some((id.clone(), self.nodes[i].kind == "document")),
+                    _ => None,
+                })
+                .collect(),
+        );
+        for (id, settled) in recovery.settled_traits {
+            if let Some(&i) = self.ids.get(id) {
+                self.nodes[i].settled_traits = Some(settled);
+                self.nodes[i].inheritable_traits = Rc::clone(&definitions);
+                self.has_incomplete_mixins = true;
+                self.has_required_traits = true;
+            }
+        }
     }
 
     pub(super) fn evidence_graphs(&self, model: &Model) -> Option<[Self; 2]> {
@@ -364,12 +400,16 @@ impl<'a> Graph<'a> {
         let additional_traits = (!reverse
             && labels.contains(&"trait")
             && evidence.allows_inherited_traits()
-            && node.requires_trait(crate::mixins::MIXIN))
+            && node.has_open_traits())
         .then(|| self.trait_definitions())
         .into_iter()
         .flatten()
         .copied()
-        .filter(|&next| !node.forward.contains(&("trait", next)));
+        .filter(|&next| {
+            !node.forward.contains(&("trait", next))
+                && (node.traits.is_none()
+                    || matches!(&self.nodes[next].id, VertexId::Known(id) if node.may_inherit(id)))
+        });
         node.edges(reverse)
             .iter()
             .filter(move |&&(label, next)| {
@@ -427,6 +467,8 @@ impl<'a> Graph<'a> {
             id,
             kind,
             traits: traits.map(Cow::Borrowed),
+            settled_traits: None,
+            inheritable_traits: Rc::default(),
             required_trait: None,
             version: None,
             unresolved_member: false,

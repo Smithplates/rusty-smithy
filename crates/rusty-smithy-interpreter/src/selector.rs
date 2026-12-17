@@ -1,7 +1,7 @@
 //! Trait targets are the *outputs* of selectors over the complete model.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, btree_map::Entry};
 use std::rc::Rc;
 
 use crate::aggregate::STRING_TARGET_KINDS;
@@ -1871,7 +1871,7 @@ impl Graph<'_> {
         }
         match step {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
-            Step::Attribute(_) if self.nodes[i].requires_trait(MIXIN) => self
+            Step::Attribute(_) if self.nodes[i].has_open_traits() => self
                 .error_filter((i, None), step, evidence)
                 .unwrap_or(evidence.allows_inherited_traits()),
             Step::Attribute(attr) => attr.matches(&self.nodes[i], None),
@@ -2183,6 +2183,7 @@ fn constraint(traits: &Traits) -> Option<&str> {
 
 pub(super) struct Recovery<'a> {
     pub service: Option<&'a str>,
+    pub settled_traits: &'a HashMap<String, HashSet<String>>,
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
     pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
     pub missing_members: &'a BTreeMap<String, String>,
@@ -2231,6 +2232,7 @@ impl Model {
     ) -> Result<(), E> {
         let recovery = Recovery {
             service,
+            settled_traits: &sources.settled_traits,
             missing_errors: &sources.io_uses.missing_errors,
             missing_members: &sources.missing_members,
             unavailable_mixins: &sources
