@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
-use rusty_smithy_ast::{
-    Document, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Trait,
-};
+use rusty_smithy_ast::{Document, Node, NodeKind, Shape, SpannedText, StatementKind, Trait};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, MetadataValue as Value, Scope, SourceRange,
@@ -101,19 +99,25 @@ impl Applications {
         }
     }
 
-    pub(super) fn into_traits(self) -> BTreeMap<String, Traits> {
-        self.values
+    pub(super) fn into_traits(self) -> (BTreeMap<String, Traits>, BTreeMap<String, SourceRange>) {
+        let mut defaults = BTreeMap::new();
+        let traits = self
+            .values
             .into_iter()
             .map(|(target, values)| {
-                (
-                    target,
-                    values
-                        .into_iter()
-                        .map(|(id, (value, _))| (id, value))
-                        .collect(),
-                )
+                let traits = values
+                    .into_iter()
+                    .map(|(id, (value, location))| {
+                        if id == crate::aggregate::DEFAULT {
+                            drop(defaults.insert(target.clone(), location));
+                        }
+                        (id, value)
+                    })
+                    .collect();
+                (target, traits)
             })
-            .collect()
+            .collect();
+        (traits, defaults)
     }
 }
 
@@ -160,11 +164,7 @@ impl File<'_> {
                         related: related.or_else(|| Some(declaration.name_range())),
                     });
                 }
-                let kind = match &declaration.shape.kind {
-                    ShapeKind::Structure { .. } => "structure",
-                    ShapeKind::Simple(kind) => kind.keyword(),
-                };
-                (kind, is_trait)
+                (declaration.shape.kind.keyword(), is_trait)
             } else if let Some(shape) =
                 prelude::lookup(&id).filter(|shape| exists && shape.is_trait)
             {
@@ -292,18 +292,16 @@ pub(super) fn collect(
                     &mut applications,
                     diagnostics,
                 );
-                if let ShapeKind::Structure { members, .. } = &shape.kind {
-                    for member in members {
-                        if member.annotations.first_span().is_some() || member.index.is_some() {
-                            file.attach(
-                                &format!("{id}${}", member.name.value),
-                                member.annotations.documentation.as_ref(),
-                                &member.annotations.traits,
-                                member.index.as_ref(),
-                                &mut applications,
-                                diagnostics,
-                            );
-                        }
+                for member in shape.kind.members() {
+                    if member.annotations.first_span().is_some() || member.index.is_some() {
+                        file.attach(
+                            &format!("{id}${}", member.name.value),
+                            member.annotations.documentation.as_ref(),
+                            &member.annotations.traits,
+                            member.index.as_ref(),
+                            &mut applications,
+                            diagnostics,
+                        );
                     }
                 }
             }

@@ -9,12 +9,13 @@ use rusty_smithy_ast::{
     Document, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
 };
 
+mod aggregate;
 mod diagnostic;
 mod metadata;
 pub mod prelude;
 mod shape_id;
 mod traits;
-use shape_id::{Scope, is_member_id, resolve_relative_root};
+use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -57,9 +58,54 @@ pub trait ModelVisitor<'model> {
     /// Returns the visitor's error when it cannot process the structure.
     fn visit_structure(
         &mut self,
+        _id: &'model str,
+        _members: &'model [ResolvedMember],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Visit an aggregate with its members and their effective traits in declaration order.
+    /// By default, forwards structures to [`Self::visit_structure`] and skips other kinds.
+    ///
+    /// # Errors
+    /// Returns the visitor's error when it cannot process the aggregate.
+    fn visit_aggregate(
+        &mut self,
         id: &'model str,
-        members: &'model [ResolvedMember],
-    ) -> Result<(), Self::Error>;
+        keyword: &'static str,
+        members: MemberIter<'model>,
+    ) -> Result<(), Self::Error> {
+        if keyword == "structure" {
+            self.visit_structure(id, members.members.as_slice())?;
+        }
+        Ok(())
+    }
+}
+
+/// Borrowed members paired with their effective applications, without cloning trait values.
+#[derive(Clone, Debug)]
+pub struct MemberIter<'model> {
+    id: &'model str,
+    members: std::slice::Iter<'model, ResolvedMember>,
+    traits: &'model BTreeMap<String, Traits>,
+}
+
+impl<'model> Iterator for MemberIter<'model> {
+    type Item = (&'model ResolvedMember, Option<&'model Traits>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let member = self.members.next()?;
+        let traits = member_traits(self.traits, self.id, &member.name);
+        Some((member, traits))
+    }
+}
+
+fn member_traits<'model>(
+    traits: &'model BTreeMap<String, Traits>,
+    id: &str,
+    name: &str,
+) -> Option<&'model Traits> {
+    traits.get(&format!("{id}${name}"))
 }
 
 impl Model {
@@ -78,10 +124,7 @@ impl Model {
         if !has_trait_definition(&self.traits, id) {
             return None;
         }
-        self.shapes.get(id).map(|shape| match shape {
-            ResolvedShape::Simple(kind) => kind.keyword(),
-            ResolvedShape::Structure(_) => "structure",
-        })
+        self.shapes.get(id).map(ResolvedShape::keyword)
     }
 
     /// Visit metadata by key, then user shapes by absolute ID.
@@ -96,12 +139,29 @@ impl Model {
             visitor.visit_metadata(key, value)?;
         }
         for (id, shape) in &self.shapes {
-            match shape {
-                ResolvedShape::Simple(kind) => visitor.visit_simple(id, *kind)?,
-                ResolvedShape::Structure(members) => visitor.visit_structure(id, members)?,
+            if let ResolvedShape::Simple(kind) = shape {
+                visitor.visit_simple(id, *kind)?;
+            } else {
+                visitor.visit_aggregate(
+                    id,
+                    shape.keyword(),
+                    self.members_with_traits(id, shape),
+                )?;
             }
         }
         Ok(())
+    }
+
+    fn members_with_traits<'model>(
+        &'model self,
+        id: &'model str,
+        shape: &'model ResolvedShape,
+    ) -> MemberIter<'model> {
+        MemberIter {
+            id,
+            members: shape.members().iter(),
+            traits: &self.traits,
+        }
     }
 }
 
@@ -112,12 +172,44 @@ pub enum ResolvedShape {
     Simple(SimpleType),
     /// A structure with members in declaration order.
     Structure(Vec<ResolvedMember>),
+    /// An ordered collection with a `member` field.
+    List(Vec<ResolvedMember>),
+    /// A dictionary with `key` and `value` in declaration order.
+    Map(Vec<ResolvedMember>),
+    /// Named alternatives in declaration order.
+    Union(Vec<ResolvedMember>),
 }
 
-/// A structure member and its absolute target.
+impl ResolvedShape {
+    /// Smithy type name for IDL and JSON AST.
+    #[must_use]
+    pub const fn keyword(&self) -> &'static str {
+        match self {
+            Self::Simple(kind) => kind.keyword(),
+            Self::Structure(_) => "structure",
+            Self::List(_) => "list",
+            Self::Map(_) => "map",
+            Self::Union(_) => "union",
+        }
+    }
+
+    /// Members in declaration order, empty for simple shapes.
+    #[must_use]
+    pub fn members(&self) -> &[ResolvedMember] {
+        match self {
+            Self::Simple(_) => &[],
+            Self::Structure(fields)
+            | Self::List(fields)
+            | Self::Map(fields)
+            | Self::Union(fields) => fields,
+        }
+    }
+}
+
+/// An aggregate member and its absolute target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedMember {
-    /// Name local to the structure.
+    /// Name local to the aggregate.
     pub name: String,
     /// Absolute shape ID.
     pub target: String,
@@ -165,7 +257,7 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
 /// Findings follow declaration indexing, then each file's imports and
-/// source-ordered syntax diagnostics, then metadata.
+/// source-ordered syntax diagnostics, then aggregate constraints and metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -220,33 +312,55 @@ fn index_declarations<'a, E>(
     files: &[(&'a str, &'a Document)],
     emit: &mut Emit<'_, E>,
 ) -> Result<Declarations<'a>, E> {
-    let mut declarations = BTreeMap::new();
+    let mut declarations = Declarations::new();
+    let mut folded_ids = HashMap::new();
     for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
-            let (id, related) = match declarations.entry(id) {
-                Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
-                    let members = match &shape.kind {
-                        ShapeKind::Simple(_) => HashMap::new(),
-                        ShapeKind::Structure { members, .. } => members
+            let (kind, related) = match declarations.entry(id) {
+                Entry::Vacant(entry) => {
+                    if let Some(builtin) = prelude::reserved_declaration(entry.key()) {
+                        let id = entry.into_key();
+                        let canonical = format!("smithy.api#{}", builtin.name);
+                        let kind = if id == canonical {
+                            DiagnosticKind::DuplicateShape(id)
+                        } else {
+                            DiagnosticKind::ShapeCaseCollision(id, canonical)
+                        };
+                        (kind, None)
+                    } else {
+                        let members = shape
+                            .kind
+                            .members()
                             .iter()
                             .map(|member| (member.name.value.as_str(), &member.name.span))
-                            .collect(),
-                    };
-                    let _ = entry.insert(Declaration {
-                        file_index,
-                        source,
-                        shape,
-                        members,
-                    });
-                    continue;
+                            .collect();
+                        let entry = entry.insert_entry(Declaration {
+                            file_index,
+                            source,
+                            shape,
+                            members,
+                        });
+                        let Some(previous) = root_case_collision(entry.key(), &mut folded_ids)
+                        else {
+                            continue;
+                        };
+                        let id = entry.key().clone();
+                        let related = declarations[&previous].name_range();
+                        (
+                            DiagnosticKind::ShapeCaseCollision(id, previous),
+                            Some(related),
+                        )
+                    }
                 }
-                Entry::Occupied(entry) => (entry.key().clone(), Some(entry.get().name_range())),
-                Entry::Vacant(entry) => (entry.into_key(), None),
+                Entry::Occupied(entry) => (
+                    DiagnosticKind::DuplicateShape(entry.key().clone()),
+                    Some(entry.get().name_range()),
+                ),
             };
             emit(Diagnostic {
-                kind: DiagnosticKind::DuplicateShape(id),
+                kind,
                 primary: SourceRange::new(source, &shape.name.span),
                 related,
             })?;
@@ -280,6 +394,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     }
     let mut effective = traits::Applications::default();
     let mut resolved = BTreeMap::new();
+    let mut aggregates = Vec::new();
     for (file_index, (&(source, document), (imports, diagnostics))) in
         files.iter().zip(file_state).enumerate()
     {
@@ -301,12 +416,12 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         );
         effective.merge(applications, &mut syntax);
         resolve_shapes(
-            source,
-            document,
+            (source, document),
             &imports,
             &declarations,
             &trait_definitions,
             &mut resolved,
+            &mut aggregates,
             &mut syntax,
         );
         syntax.extend(
@@ -324,12 +439,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             emit(diagnostic)?;
         }
     }
-    let metadata = metadata::assemble_metadata(files, &declarations, emit)?;
-    Ok(Model {
+    let (traits, defaults) = effective.into_traits();
+    let mut model = Model {
         shapes: resolved,
-        metadata,
-        traits: effective.into_traits(),
-    })
+        metadata: BTreeMap::new(),
+        traits,
+    };
+    model.check_aggregates(&aggregates, &defaults, emit)?;
+    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
+    Ok(model)
 }
 
 const TRAIT_ID: &str = "smithy.api#trait";
@@ -340,13 +458,13 @@ fn has_trait_definition(traits: &BTreeMap<String, Traits>, id: &str) -> bool {
         .is_some_and(|values| values.contains_key(TRAIT_ID))
 }
 
-fn resolve_shapes(
-    source: &str,
-    document: &Document,
+fn resolve_shapes<'a>(
+    (source, document): (&'a str, &'a Document),
     imports: &BTreeMap<&str, ImportBinding<'_>>,
-    declarations: &Declarations<'_>,
+    declarations: &'a Declarations<'_>,
     trait_definitions: &HashSet<String>,
     resolved: &mut BTreeMap<String, ResolvedShape>,
+    aggregates: &mut Vec<(&'a str, &'a str, &'a Shape)>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let namespace = namespace(document);
@@ -359,54 +477,56 @@ fn resolve_shapes(
                 related: Some(SourceRange::new(source, &import.target.span)),
             });
         }
-        let shape = match &shape.kind {
-            ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
-            ShapeKind::Structure { members, .. } => {
-                let mut fields = Vec::with_capacity(members.len());
-                for member in members {
-                    let (text, target, root, import) = match &member.target {
-                        Target::Absolute(text) => (
-                            text,
-                            text.value.clone(),
-                            lookup_root(&text.value, namespace, declarations),
-                            None,
-                        ),
-                        Target::Relative(text) => {
-                            let (id, root, import) = resolve_relative_root(
-                                &text.value,
-                                namespace,
-                                imports,
-                                declarations,
-                            );
-                            (text, id, root, import)
-                        }
-                    };
-                    let root = root.filter(|_| !is_member_id(&target));
-                    let diagnostic = match root {
-                        Some(RootKind::Trait) => Some(DiagnosticKind::TraitTarget(target.clone())),
-                        Some(RootKind::Data) if trait_definitions.contains(&target) => {
-                            Some(DiagnosticKind::TraitTarget(target.clone()))
-                        }
-                        Some(RootKind::Data) => None,
-                        None => Some(DiagnosticKind::UnknownTarget(target.clone())),
-                    };
-                    if let Some(kind) = diagnostic {
-                        diagnostics.push(Diagnostic {
-                            kind,
-                            primary: SourceRange::new(source, &text.span),
-                            related: import.map(|target| SourceRange::new(source, &target.span)),
-                        });
-                    }
-                    fields.push(ResolvedMember {
-                        name: member.name.value.clone(),
-                        target,
-                    });
+        let members = shape.kind.members();
+        let mut fields = Vec::with_capacity(members.len());
+        for member in members {
+            let (text, target, root, import) = match &member.target {
+                Target::Absolute(text) => (
+                    text,
+                    text.value.clone(),
+                    lookup_root(&text.value, namespace, declarations),
+                    None,
+                ),
+                Target::Relative(text) => {
+                    let (id, root, import) =
+                        resolve_relative_root(&text.value, namespace, imports, declarations);
+                    (text, id, root, import)
                 }
-                ResolvedShape::Structure(fields)
+            };
+            let diagnostic = match root.filter(|_| !is_member_id(&target)) {
+                Some(RootKind::Trait) => Some(DiagnosticKind::TraitTarget(target.clone())),
+                Some(RootKind::Data) if trait_definitions.contains(&target) => {
+                    Some(DiagnosticKind::TraitTarget(target.clone()))
+                }
+                Some(RootKind::Data) => None,
+                None => Some(DiagnosticKind::UnknownTarget(target.clone())),
+            };
+            if let Some(kind) = diagnostic {
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, &text.span),
+                    related: import.map(|target| SourceRange::new(source, &target.span)),
+                });
             }
+            fields.push(ResolvedMember {
+                name: member.name.value.clone(),
+                target,
+            });
+        }
+        let Some((declared_id, _)) = declarations.get_key_value(&id) else {
+            continue;
         };
-        if !prelude::is_reserved_declaration(&id) {
-            let _ = resolved.entry(id).or_insert(shape);
+        if let Entry::Vacant(entry) = resolved.entry(id) {
+            if !matches!(shape.kind, ShapeKind::Simple(_)) {
+                aggregates.push((declared_id.as_str(), source, shape));
+            }
+            let _ = entry.insert(match &shape.kind {
+                ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
+                ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
+                ShapeKind::List { .. } => ResolvedShape::List(fields),
+                ShapeKind::Map { .. } => ResolvedShape::Map(fields),
+                ShapeKind::Union { .. } => ResolvedShape::Union(fields),
+            });
         }
     }
 }

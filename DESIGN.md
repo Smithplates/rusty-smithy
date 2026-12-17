@@ -14,7 +14,7 @@ The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
 2. `rusty-smithy-ast` owns the unresolved syntax shared by parser and interpreter.
    Keep statements, members and object entries in source order. Preserve
    duplicate declarations for assembly. Like Java's [member parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L746-L820),
-   reject repeated member names within a structure during parsing.
+   reject repeated member names within an aggregate during parsing.
    Pair each document with its source identity. Store half-open
    byte ranges and derive display positions on demand. Preserve bare references
    separately from quoted strings. No formatting tree or semantic lookup tables.
@@ -22,14 +22,14 @@ The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
    resolving references. Imports belong to a file. Absolute IDs bypass lookup;
    relative roots select import, same namespace, then prelude. Check existence
    after selection, without falling back from a missing import. Keep the
-   resolved model separate. Member suffixes are deferred.
+   resolved model separate. Check metadata member suffixes on all aggregates.
 
 Both parser and interpreter depend on the AST. `integration-tests` exercises
 the pipeline through public APIs.
 
 `rusty-smithy-serialization` transforms an assembled model into Smithy JSON
-AST or IDL with `Model::visit`. The visitor dispatches metadata and both
-shape kinds without cloning the model. Each writer owns its output, not the
+AST or IDL with `Model::visit`. The visitor dispatches metadata, simple shapes
+and ordered aggregates without cloning the model. Each writer owns its output, not the
 ordering policy for traversal. JSON uses case-sensitive absolute IDs. For
 IDL, match Java's `ALPHA_NUMERIC` order within each namespace: compare
 ASCII names ignoring case, then break ties by spelling. Both writers order
@@ -50,7 +50,8 @@ definitions and general model validation are deferred.
 Both entry points run the same passes. `assemble` stops at the first
 finding, including warnings, and preserves `AssemblyError` formatting.
 `assemble_with_diagnostics` reports declaration findings globally, then each
-file's imports followed by its syntax findings in source order, then metadata.
+file's imports followed by its syntax findings in source order, then aggregate
+constraints in declaration order and finally metadata.
 First declarations and imports remain bound on collisions. Invalid metadata values do not
 participate in merges. Related ranges identify the original binding or value.
 

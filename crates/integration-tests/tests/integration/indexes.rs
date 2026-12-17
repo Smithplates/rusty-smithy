@@ -33,8 +33,12 @@ fn indexed(source: &str, digits: &str) -> Document {
     let StatementKind::Shape(shape) = &mut document.statements.last_mut().unwrap().kind else {
         panic!("expected shape")
     };
-    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
-        panic!("expected structure")
+    let (ShapeKind::Structure { members, .. }
+    | ShapeKind::List { members, .. }
+    | ShapeKind::Map { members, .. }
+    | ShapeKind::Union { members, .. }) = &mut shape.kind
+    else {
+        panic!("expected aggregate")
     };
     members[0].index = Some(SpannedText {
         value: digits.into(),
@@ -99,25 +103,44 @@ fn invalid_index_is_located_before_protocol_validation(digits: &str) {
     assert_eq!(&source[error.primary.span.clone()], digits);
 }
 
-#[test_case("@missing", "missing", &DiagnosticKind::UnknownTrait("example#missing".into()); "unknown trait")]
-#[test_case(
-    "@documentation(\"first\") @documentation(\"second\")",
-    "@documentation(\"second\")",
-    &DiagnosticKind::TraitConflict {
-        target: "example#Record$name".into(),
-        trait_id: "smithy.api#documentation".into(),
-    };
-    "deferred trait conflict"
-)]
-fn reports_trait_error_before_index_overflow_and_unknown_target(
+#[test_case("structure Record", "name: Missing"; "structure")]
+#[test_case("list L", "member: Missing"; "list")]
+#[test_case("map M", "key: Missing value: String"; "map")]
+#[test_case("union U", "name: Missing"; "union")]
+fn reports_unknown_trait_before_index_overflow(shape: &str, members: &str) {
+    assert_trait_error_before_index_overflow_and_unknown_target(
+        shape,
+        members,
+        "@missing",
+        "missing",
+        &DiagnosticKind::UnknownTrait("example#missing".into()),
+    );
+}
+
+#[test]
+fn reports_trait_conflict_before_index_overflow() {
+    assert_trait_error_before_index_overflow_and_unknown_target(
+        "structure Record",
+        "name: Missing",
+        "@documentation(\"first\") @documentation(\"second\")",
+        "@documentation(\"second\")",
+        &DiagnosticKind::TraitConflict {
+            target: "example#Record$name".into(),
+            trait_id: "smithy.api#documentation".into(),
+        },
+    );
+}
+
+fn assert_trait_error_before_index_overflow_and_unknown_target(
+    shape: &str,
+    members: &str,
     annotations: &str,
     trait_error_span: &str,
     trait_error: &DiagnosticKind,
 ) {
     let digits = "2147483648";
-    let source = SHORT.replace(
-        "@required\n    1. name: String",
-        &format!("{annotations} {digits}. name: Missing"),
+    let source = format!(
+        "$version: \"2.1\"\nnamespace example\n{shape} {{ {annotations} {digits}. {members} }}"
     );
     let doc = indexed(&source, digits);
     let files = [("doc", &doc)];

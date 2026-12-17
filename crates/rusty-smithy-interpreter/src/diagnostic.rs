@@ -70,6 +70,8 @@ pub enum DiagnosticKind {
     DanglingDocumentation,
     /// Repeated absolute declaration or collision with a built-in shape.
     DuplicateShape(String),
+    /// Two absolute root IDs differing only in ASCII case.
+    ShapeCaseCollision(String, String),
     /// Later import and earlier import with the same local name.
     ConflictingImports(String, String),
     /// Declaration and import with the same local name.
@@ -82,6 +84,22 @@ pub enum DiagnosticKind {
     UnknownTarget(String),
     /// Member targeting a trait definition rather than a data shape.
     TraitTarget(String),
+    /// A list or map lacks a required member.
+    MissingMember(String),
+    /// A list or map declares an unsupported member.
+    UnexpectedMember(String),
+    /// A union has no alternatives.
+    EmptyUnion(String),
+    /// A member ID differs from another only in ASCII case.
+    MemberCaseCollision(String),
+    /// The default trait cannot apply to this shape or member.
+    InvalidDefaultTarget(String),
+    /// Map key targeting a non-string shape.
+    InvalidMapKey(String),
+    /// Non-union member targeting the prelude unit type.
+    UnitTarget(String),
+    /// Collection cycle or structure or union with no finite value.
+    InvalidRecursion(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
@@ -127,6 +145,9 @@ impl fmt::Display for DiagnosticKind {
         match self {
             Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
             Self::DuplicateShape(id) => write!(f, "duplicate shape ID {id}"),
+            Self::ShapeCaseCollision(id, previous) => {
+                write!(f, "case-insensitive shape ID collision: {id} and {previous}")
+            }
             Self::ConflictingImports(id, previous) => {
                 write!(f, "import {id} conflicts with earlier import {previous}")
             }
@@ -137,6 +158,16 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
             Self::TraitTarget(id) => write!(f, "trait definition {id} cannot be a member target"),
+            Self::MissingMember(id) => write!(f, "missing member {id}"),
+            Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),
+            Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
+            Self::MemberCaseCollision(id) => write!(f, "case-insensitive member ID collision: {id}"),
+            Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
+            Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
+            Self::UnitTarget(id) => {
+                write!(f, "only union members can target smithy.api#Unit: {id}")
+            }
+            Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),

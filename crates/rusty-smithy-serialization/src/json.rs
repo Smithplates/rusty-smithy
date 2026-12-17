@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn omits_empty_trait_sets_but_preserves_empty_trait_values() {
-        let json = r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"structure","members":{"a":{"target":"ns#S","traits":{}},"b":{"target":"ns#S","traits":{"smithy.api#required":{}}}},"traits":{}}}}"#;
+        let json = r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"structure","members":{"a":{"target":"ns#S","traits":{}},"b":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}},"traits":{}}}}"#;
         let model = from_json_ast(json).unwrap();
         assert_eq!(model.traits.len(), 1);
         assert_eq!(
@@ -203,8 +203,8 @@ mod tests {
                 "unknown field \"members\"",
             ),
             (
-                r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"list"}}}"#,
-                "unsupported shape type \"list\"",
+                r#"{"smithy":"2.0","shapes":{"ns#S":{"type":"set"}}}"#,
+                "unsupported shape type \"set\"",
             ),
             (r#"{"smithy":"2.0","metadata":null}"#, "a JSON object"),
             (

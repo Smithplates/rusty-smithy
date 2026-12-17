@@ -1,6 +1,6 @@
 //! Resolve a parsed spelling before checking eligibility in its use site.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use rusty_smithy_ast::SpannedText;
 
@@ -8,6 +8,17 @@ use crate::{Declarations, ImportBinding, RootKind, SourceRange, prelude};
 
 pub(super) fn is_member_id(id: &str) -> bool {
     id.contains('$')
+}
+
+// Keep this index separate from exact resolution. Callers check exact duplicates.
+pub(super) fn root_case_collision(id: &str, ids: &mut HashMap<String, String>) -> Option<String> {
+    match ids.entry(id.to_ascii_lowercase()) {
+        Entry::Occupied(entry) => Some(entry.get().clone()),
+        Entry::Vacant(entry) => {
+            let _ = entry.insert(id.to_owned());
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

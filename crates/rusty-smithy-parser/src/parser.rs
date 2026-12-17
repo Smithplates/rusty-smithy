@@ -37,7 +37,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional controls and namespace
-/// statements, metadata, imports, scalar shapes, and structures with explicit targets.
+/// statements, metadata, imports, scalar shapes, and named aggregates with explicit targets.
 /// Imports, annotations, apply statements and member targets remain unresolved.
 ///
 /// # Errors
@@ -315,7 +315,7 @@ impl<'a> Parser<'a> {
             "metadata" => return Err(self.error("expected metadata before namespace")),
             "use" if has_namespace => return Err(self.error("expected use before shapes")),
             "use" => return Err(self.error("expected namespace before use")),
-            "structure" => None,
+            "structure" | "list" | "map" | "union" => None,
             keyword => Some(
                 SimpleType::from_keyword(keyword)
                     .ok_or_else(|| self.error("expected supported shape type"))?,
@@ -334,7 +334,7 @@ impl<'a> Parser<'a> {
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), name_span.end)
         } else {
-            self.parse_structure(choices)?
+            self.parse_aggregate(&self.source[keyword], choices)?
         };
         Ok(Statement {
             span: start..end,
@@ -346,13 +346,14 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_structure(
+    fn parse_aggregate(
         &mut self,
+        keyword: &str,
         choices: &mut BlockChoices,
     ) -> Result<(ShapeKind, usize), ParseError> {
         let documentation_start = self.documentation.len();
         self.skip_whitespace();
-        let _ = self.expect(Kind::LeftBrace, "expected opening brace for structure")?;
+        let _ = self.expect(Kind::LeftBrace, "expected opening brace for aggregate")?;
         let mut members = Vec::new();
         let mut member_names = HashSet::new();
         loop {
@@ -372,15 +373,28 @@ impl<'a> Parser<'a> {
             members.push(self.parse_member(name, annotations, index)?);
         }
         let end = self
-            .expect(Kind::RightBrace, "expected closing brace for structure")?
+            .expect(Kind::RightBrace, "expected closing brace for aggregate")?
             .end;
-        Ok((
-            ShapeKind::Structure {
+        let documentation = self.documentation.split_off(documentation_start);
+        let kind = match keyword {
+            "list" => ShapeKind::List {
                 members,
-                documentation: self.documentation.split_off(documentation_start),
+                documentation,
             },
-            end,
-        ))
+            "map" => ShapeKind::Map {
+                members,
+                documentation,
+            },
+            "union" => ShapeKind::Union {
+                members,
+                documentation,
+            },
+            _ => ShapeKind::Structure {
+                members,
+                documentation,
+            },
+        };
+        Ok((kind, end))
     }
 
     fn parse_member_index(&mut self) -> Result<Option<SpannedText>, ParseError> {
@@ -523,7 +537,7 @@ mod tests {
     fn preserves_member_index(digits: &str, gap: &str) {
         let input = format!("{{ @required {digits}.{gap}name: String }}");
         let (ShapeKind::Structure { members, .. }, _) = preview(&input)
-            .with_block_choices(Parser::parse_structure)
+            .with_block_choices(|parser, choices| parser.parse_aggregate("structure", choices))
             .unwrap()
         else {
             panic!("expected structure");
@@ -547,7 +561,7 @@ mod tests {
     fn rejects_invalid_member_index(prefix: &str, token: &str) {
         let input = format!("{{ {prefix}name: String }}");
         let error = preview(&input)
-            .with_block_choices(Parser::parse_structure)
+            .with_block_choices(|parser, choices| parser.parse_aggregate("structure", choices))
             .unwrap_err();
         assert_eq!(&input[error.span], token);
     }
@@ -631,7 +645,7 @@ mod tests {
     #[test_case("namespace a\nuse b#C$member", "$"; "member import")]
     #[test_case("namespace a\nuse b #C", " "; "space before import separator")]
     #[test_case("namespace a\nuse b#", ""; "missing imported shape name")]
-    #[test_case("namespace a\nlist S", "list"; "list declaration")]
+    #[test_case("namespace a\nlist S", ""; "missing list body")]
     fn reports_first_unexpected_token(input: &str, token: &str) {
         let source = format!("// café\n{input}");
         let error = parse_document(&source).unwrap_err();

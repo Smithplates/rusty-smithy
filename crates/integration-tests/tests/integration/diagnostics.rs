@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::fs;
 
-use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind, Target};
+use rusty_smithy_ast::{NodeKind, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, SourceRange, assemble, assemble_with_diagnostics,
 };
@@ -72,10 +72,8 @@ fn matches_java_severity_and_location(case: &str, usable: bool) {
                         let StatementKind::Shape(shape) = &statement.kind else {
                             return None;
                         };
-                        match &shape.kind {
-                            ShapeKind::Structure { members, .. } => Some(members.as_slice()),
-                            ShapeKind::Simple(_) => None,
-                        }
+                        let members = shape.kind.members();
+                        (!members.is_empty()).then_some(members)
                     })
                     .unwrap();
                 let [member] = members else {

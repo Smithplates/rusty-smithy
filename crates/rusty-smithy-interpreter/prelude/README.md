@@ -67,6 +67,6 @@ For `metadata ref = Missing`, both report `DANGER`: Rust emits
 `assemble_with_diagnostics`. Pinned Java emits `SyntacticShapeIdTarget` and
 marks the result broken, but `getResult()` still contains a partial model.
 
-Rust preserves primitive IDs and `Unit` as before. Java additionally checks
-matching defaults on primitive targets and restricts `Unit` targets by
-container kind. Those validators are deferred.
+Rust preserves primitive IDs. Checking matching defaults on primitive
+targets is deferred. Only union members may target `smithy.api#Unit`
+among supported aggregates.

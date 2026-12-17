@@ -57,12 +57,7 @@ pub fn lookup(id: &str) -> Option<&'static Shape> {
 /// including for private prelude shapes.
 #[must_use]
 pub fn is_reserved_declaration(id: &str) -> bool {
-    id.split_once('#').is_some_and(|(namespace, name)| {
-        namespace.eq_ignore_ascii_case("smithy.api")
-            && SHAPES
-                .iter()
-                .any(|shape| shape.name.eq_ignore_ascii_case(name))
-    })
+    reserved_declaration(id).is_some()
 }
 
 pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
@@ -72,11 +67,22 @@ pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
     SHAPES.get(index)
 }
 
+pub(super) fn reserved_declaration(id: &str) -> Option<&'static Shape> {
+    let (namespace, name) = id.split_once('#')?;
+    if !namespace.eq_ignore_ascii_case("smithy.api") {
+        return None;
+    }
+    SHAPES
+        .iter()
+        .find(|shape| shape.name.eq_ignore_ascii_case(name))
+}
+
 /// Whether a prelude root can be used as a data target from the given namespace.
 #[must_use]
 pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
-    matches!(
-        lookup(id).and_then(|shape| shape.root_kind_from(namespace)),
-        Some(RootKind::Data)
-    )
+    member_target_from(id, namespace).is_some()
+}
+
+pub(super) fn member_target_from(id: &str, namespace: &str) -> Option<&'static Shape> {
+    lookup(id).filter(|shape| matches!(shape.root_kind_from(namespace), Some(RootKind::Data)))
 }

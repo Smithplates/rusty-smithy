@@ -2,7 +2,8 @@
 
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
 in early development. `rusty_smithy_parser::parse_document` parses controls,
-`metadata`, `namespace`, `use`, all 13 simple shape types and structures with explicit
+`metadata`, `namespace`, `use`, all 13 simple shape types, structures, lists,
+maps and unions with explicit
 member targets into an owned, unresolved AST. See the [design](DESIGN.md),
 [2.1 delivery plan](PLAN.md)
 and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
@@ -17,8 +18,8 @@ The parser retains shape and member annotations, leading documentation and
 single or block `apply` statements. Assembly merges them into `Model::traits`,
 keyed by absolute shape or member ID, then by trait ID. Unattached
 documentation groups produce warnings.
-Inline operations, mixins, defaults and member-qualified
-structure targets are unsupported. Statements, imports and structure
+Inline operations and collections, mixins, default assignment syntax and
+member-qualified aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
 statements; the final line break is optional.
@@ -71,6 +72,13 @@ reference user-defined shapes and members. Trait definitions cannot be
 member targets.
 The model contains user declarations with absolute member targets. Errors
 identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
+
+Lists require `member`; maps require `key` targeting a string or visible
+catalog string enum, and `value`. Shape and member IDs cannot differ only
+in case. Unions require at least one alternative and may target
+`smithy.api#Unit`. Collection recursion must pass through a
+structure or union. A union needs a terminating alternative; a structure needs
+all of its required targets to terminate. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
 
 ### Collect diagnostics
 

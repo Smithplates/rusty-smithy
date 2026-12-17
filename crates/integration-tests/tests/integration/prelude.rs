@@ -41,9 +41,12 @@ fn rejects_metadata_reference(reference: &str) {
     assert!(error.message.starts_with("unknown metadata target "));
 }
 
-#[test_case("http"; "exact ID")]
-#[test_case("Http"; "case variant")]
-fn rejected_prelude_declaration_cannot_supply_metadata_members(name: &str) {
+#[test_case("http", &DiagnosticKind::DuplicateShape("smithy.api#http".into()); "exact ID")]
+#[test_case("Http", &DiagnosticKind::ShapeCaseCollision("smithy.api#Http".into(), "smithy.api#http".into()); "case variant")]
+fn rejected_prelude_declaration_cannot_supply_metadata_members(
+    name: &str,
+    declaration_error: &DiagnosticKind,
+) {
     let source = format!(
         "$version: \"2.0\"\nmetadata ref = [http$uri, {name}$fake]\n\
          namespace smithy.api\nstructure {name} {{ fake: String }}"
@@ -54,10 +57,7 @@ fn rejected_prelude_declaration_cannot_supply_metadata_members(name: &str) {
     let [duplicate, unknown] = report.diagnostics.as_slice() else {
         panic!("expected two diagnostics, got {:?}", report.diagnostics);
     };
-    assert_eq!(
-        duplicate.kind,
-        DiagnosticKind::DuplicateShape(format!("smithy.api#{name}"))
-    );
+    assert_eq!(&duplicate.kind, declaration_error);
     assert_eq!(
         unknown.kind,
         DiagnosticKind::UnknownMetadataTarget(format!("smithy.api#{name}$fake"))
@@ -68,18 +68,20 @@ fn rejected_prelude_declaration_cannot_supply_metadata_members(name: &str) {
     );
 }
 
-#[test_case("smithy.api", "Required"; "shape name case")]
-#[test_case("Smithy.API", "required"; "namespace case")]
-#[test_case("Smithy.API", "Required"; "namespace and shape name case")]
-#[test_case("smithy.api", "traitdiffrule"; "private shape name case")]
-fn rejects_case_insensitive_prelude_declaration(namespace: &str, name: &str) {
+#[test_case("smithy.api", "Required", "required"; "shape name case")]
+#[test_case("Smithy.API", "required", "required"; "namespace case")]
+#[test_case("Smithy.API", "Required", "required"; "namespace and shape name case")]
+#[test_case("smithy.api", "traitdiffrule", "TraitDiffRule"; "private shape name case")]
+fn rejects_case_insensitive_prelude_declaration(namespace: &str, name: &str, canonical: &str) {
     let source = format!("$version: \"2.0\"\nnamespace {namespace}\nstring {name}");
     let document = parse_document(&source).unwrap();
     let error = assemble(&[("collision.smithy", &document)]).unwrap_err();
     assert_eq!(&source[error.span], name);
     assert_eq!(
         error.message,
-        format!("duplicate shape ID {namespace}#{name}")
+        format!(
+            "case-insensitive shape ID collision: {namespace}#{name} and smithy.api#{canonical}"
+        )
     );
 }
 
@@ -87,7 +89,8 @@ fn rejects_case_insensitive_prelude_declaration(namespace: &str, name: &str) {
 #[test_case("Smithy.API#required"; "namespace case")]
 #[test_case("Smithy.API#Required"; "namespace and shape name case")]
 #[test_case("smithy.api#traitdiffrule"; "private shape name case")]
-fn rejects_case_insensitive_prelude_declaration_in_serialization(id: &str) {
+#[test_case("smithy.api#TraitDiffRule"; "exact private ID")]
+fn rejects_reserved_prelude_declaration_in_serialization(id: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{"{id}":{{"type":"string"}}}}}}"#);
     let expected = format!("invalid user shape ID: {id}");
     assert_eq!(from_json_ast(&json).unwrap_err(), expected);

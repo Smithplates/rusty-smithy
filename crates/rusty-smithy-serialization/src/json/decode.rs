@@ -31,7 +31,7 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
                 applications.push((id.clone(), shape.read_nodes("traits")?));
                 Ok(None)
             } else {
-                read_shape(&shape, &kind, &id, &mut model.traits).map(Some)
+                read_shape(shape, &kind, &id, &mut model.traits).map(Some)
             }
         })();
         if let Some(shape) = result.map_err(|error: String| format!("shape {id:?}: {error}"))? {
@@ -68,31 +68,49 @@ fn apply_traits(model: &mut Model, target: String, traits: Traits) -> Result<(),
 }
 
 fn read_shape(
-    shape: &InputObject<'_>,
+    shape: InputObject<'_>,
     kind: &str,
     id: &str,
     traits: &mut BTreeMap<String, Traits>,
 ) -> Result<ResolvedShape, String> {
     shape.read_traits(id, traits)?;
-    if kind == "structure" {
-        shape.check_fields(&["type", "members", "traits"])?;
-        let members = shape
-            .object_or_empty("members")?
-            .0
-            .into_iter()
-            .map(|(name, raw)| {
-                let target = read_target(raw.get(), &format!("{id}${name}"), traits)
-                    .map_err(|error| format!("member {name:?}: {error}"))?;
-                Ok(ResolvedMember { name, target })
-            })
-            .collect::<Result<_, String>>()?;
-        return Ok(ResolvedShape::Structure(members));
-    }
-
-    let kind =
-        SimpleType::from_keyword(kind).ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
-    shape.check_fields(&["type", "traits"])?;
-    Ok(ResolvedShape::Simple(kind))
+    let fields = match kind {
+        "structure" | "union" => {
+            shape.check_fields(&["type", "members", "traits"])?;
+            shape.object_or_empty("members")?.0
+        }
+        "list" | "map" => {
+            let allowed: &[&str] = if kind == "list" {
+                &["type", "traits", "member"]
+            } else {
+                &["type", "traits", "key", "value"]
+            };
+            shape.check_fields(allowed)?;
+            let mut fields = shape.0;
+            fields.retain(|(name, _)| !matches!(name.as_str(), "type" | "traits"));
+            fields
+        }
+        _ => {
+            let kind = SimpleType::from_keyword(kind)
+                .ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
+            shape.check_fields(&["type", "traits"])?;
+            return Ok(ResolvedShape::Simple(kind));
+        }
+    };
+    let members = fields
+        .into_iter()
+        .map(|(name, raw)| {
+            let target = read_target(raw.get(), &format!("{id}${name}"), traits)
+                .map_err(|error| format!("member {name:?}: {error}"))?;
+            Ok(ResolvedMember { name, target })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(match kind {
+        "list" => ResolvedShape::List(members),
+        "map" => ResolvedShape::Map(members),
+        "union" => ResolvedShape::Union(members),
+        _ => ResolvedShape::Structure(members),
+    })
 }
 
 fn read_target(
