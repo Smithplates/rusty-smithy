@@ -101,10 +101,12 @@ fn dependency_order<'a, E>(
     Ok(ordered)
 }
 
+pub(super) type Cycles = BTreeMap<String, BTreeSet<usize>>;
+
 pub(super) fn repeated_cycles(
     replacements: &BTreeMap<&str, &[String]>,
     parents: &Parents,
-) -> BTreeMap<String, BTreeSet<usize>> {
+) -> Cycles {
     let mut cycles = BTreeMap::<_, BTreeSet<_>>::new();
     let Ok(_) = dependency_order(
         replacements.keys().copied(),
@@ -127,6 +129,71 @@ pub(super) fn repeated_cycles(
             Ok::<_, std::convert::Infallible>(())
         },
     );
+    cycles
+}
+
+// Search the combined graph once. A back edge is evidence only if every
+// replacement document supplying an edge can coexist with the whole path.
+pub(super) fn cross_file_cycles(
+    files: &[Vec<crate::reconcile::Candidate<'_>>],
+    parents: &Parents,
+) -> Vec<Cycles> {
+    let mut cycles = vec![Cycles::new(); files.len()];
+    if files.len() < 2 {
+        return cycles;
+    }
+    let mut edges = Parents::new();
+    let mut sources = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for (file, candidates) in files.iter().enumerate() {
+        for c in candidates {
+            for (position, target) in distinct_parents(&c.parents) {
+                if parents.get(&c.id).is_some_and(|p| p.contains(target)) {
+                    continue;
+                }
+                let owners = sources.entry((c.id.as_str(), target.as_str())).or_default();
+                if owners.is_empty() {
+                    edges
+                        .entry(c.id.clone())
+                        .or_insert_with(|| parents.get(&c.id).cloned().unwrap_or_default())
+                        .push(target.clone());
+                }
+                let _ = owners.insert(file, position);
+            }
+        }
+    }
+    let outgoing = |id: &str| edges.get(id).or_else(|| parents.get(id)).map(Vec::as_slice);
+    let Ok(_) = dependency_order(edges.keys().map(String::as_str), outgoing, |cycle| {
+        let ids = cycle.path.iter().map(|&(id, _)| id);
+        let path: BTreeMap<_, _> = ids.clone().zip(ids.cycle().skip(1)).collect();
+        let supports_path = |file: usize| {
+            files[file].iter().all(|c| {
+                path.get(c.id.as_str())
+                    .is_none_or(|&target| c.parents.iter().any(|p| p == target))
+            })
+        };
+        let mut common = None::<BTreeSet<usize>>;
+        let mut closing = None;
+        for &(id, _) in cycle.path {
+            let Some(owners) = sources.get(&(id, path[id])) else {
+                continue;
+            };
+            let Some((&file, &position)) = owners.iter().find(|&(&file, _)| supports_path(file))
+            else {
+                return Ok::<_, std::convert::Infallible>(());
+            };
+            closing = Some((file, id, position));
+            common
+                .get_or_insert_with(|| owners.keys().copied().collect())
+                .retain(|owner| owners.contains_key(owner));
+        }
+        // A single document supplying every changed edge was already checked.
+        if let Some((file, id, position)) = closing
+            && !common.into_iter().flatten().any(supports_path)
+        {
+            let _ = cycles[file].entry(id.into()).or_default().insert(position);
+        }
+        Ok(())
+    });
     cycles
 }
 
