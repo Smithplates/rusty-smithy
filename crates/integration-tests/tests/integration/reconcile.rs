@@ -36,6 +36,50 @@ fn isolates_selector_recovery(primary: &str, alternative: &str, unknown: &str, r
     assert_eq!(errors.next(), None, "{report:?}");
 }
 
+#[test_case(false; "A before B")]
+#[test_case(true; "B before A")]
+fn preserves_first_operation_error_order(reverse: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let errors = doc("@error(\"client\") structure A {}\n@error(\"server\") structure B {}");
+    let a = doc("operation O { errors: [A B] }");
+    let b = doc("operation O { errors: [B A] }");
+    let mut files = [("errors", &errors), ("a", &a), ("b", &b)];
+    if reverse {
+        files.swap(1, 2);
+    }
+    let model = assemble(&files).unwrap();
+    let ResolvedShape::Operation(op) = &model.shapes["example#O"] else {
+        panic!("expected operation O");
+    };
+    let mut expected = ["example#A", "example#B"];
+    if reverse {
+        expected.reverse();
+    }
+    assert_eq!(op.errors, expected);
+}
+
+#[test_case(false; "service before alternative P")]
+#[test_case(true; "service after alternative P")]
+fn preserves_independent_service_rename(reverse: bool) {
+    let a = parse_document(&format!(
+        "{HEADER}service S {{ operations: [O] rename: {{\"example#Item\": \"Alias\"}} }}
+        operation O {{ input: Item }}
+        structure Item {{}}
+        operation P {{}}"
+    ))
+    .unwrap();
+    let b = parse_document(&format!("{HEADER}operation P {{ output: Item }}")).unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(error.kind, Kind::IncompatibleShape("example#P".into()));
+}
+
 #[test]
 fn checks_every_local_edge_past_the_graph_budget() {
     let docs: Vec<_> = (0..16)
