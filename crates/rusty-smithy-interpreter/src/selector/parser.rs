@@ -52,6 +52,8 @@ impl<'a> Parser<'a> {
                 self.function(depth + 1)?
             } else if self.take("[") {
                 Step::Attribute(self.attribute()?)
+            } else if self.take("$") {
+                self.variable(depth + 1)?
             } else if self.take("~>") {
                 Step::Closure
             } else if self.take("<-[") {
@@ -92,6 +94,21 @@ impl<'a> Parser<'a> {
             self.skip_space();
         }
         (!steps.is_empty()).then_some(steps)
+    }
+
+    fn variable(&mut self, depth: usize) -> Option<Step<'a>> {
+        self.skip_space();
+        if self.take("{") {
+            self.skip_space();
+            let name = self.identifier()?;
+            self.skip_space();
+            return self.take("}").then_some(Step::Get(name));
+        }
+        let name = self.identifier()?;
+        self.skip_space();
+        self.take("(").then_some(())?;
+        let selector = self.sequence(depth)?;
+        self.take(")").then_some(Step::Store(name, selector))
     }
 
     fn function(&mut self, depth: usize) -> Option<Step<'a>> {
@@ -284,7 +301,7 @@ fn validate_root(path: &[&str]) -> Option<()> {
         ["service"]
         | ["service", "version"]
         | ["service", "version", "(length)"]
-        | ["trait", ..] => Some(()),
+        | ["trait" | "var", ..] => Some(()),
         ["id", tail @ ..] | ["service", "id", tail @ ..] => matches!(
             tail,
             [] | ["(length)" | "name" | "member" | "namespace"]

@@ -28,7 +28,7 @@ The [selector subset](https://smithy.io/2.0/spec/selectors.html) covers the
 generated prelude constraints, shape categories, all selector functions,
 forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
 paths including `(keys)`, `(values)`, `(first)` and `(length)`. Unknown functions
-yield no shapes as specified. Variables, other attribute
+yield no shapes as specified. Other attribute
 functions and unsupported relationship labels are errors. Java accepts
 unknown labels with a warning. The resolved model expands mixins without
 retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
@@ -79,3 +79,25 @@ whole projections: `{<}` subset, `{<<}` proper subset, `{=}` equality,
 `["x","y"]` and equal to `["X"]` with `i`. An empty projection is a subset;
 a missing field is not. Scalars never satisfy set equality, so `a {!=} a`
 matches in both implementations.
+
+## Variables
+
+`$s(*)` captures the current shape without replacing it. `${s}` emits the
+captured set. `[var|s|id|name=A]` tests the captured shapes' names. An
+unset variable yields an empty projection. Bindings reset for each starting
+shape. Nested predicates share writes, but `:root` evaluates in isolation.
+
+The [named probes](../../tests/integration/selectors.rs) use this body
+under `$version: "2.0"` and `namespace example`:
+
+```smithy
+@trait(selector: "structure $s(*) > member ${s}") structure mark {}
+@mark structure A { a: String }
+structure B { b: String }
+```
+
+Pinned Java and Rust accept the selector above. Filtering the member with
+`[id|member=b]` rejects `@mark` (Java `TraitTarget` at 4:1). Both members
+target `String`; a predicate there must still see the correct starting
+shape. `structure :test(:is($s(*), $s(integer))) [var|s]` succeeds because
+the first emission ends the test before the second branch can clear `s`.

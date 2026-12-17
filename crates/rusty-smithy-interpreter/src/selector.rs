@@ -13,6 +13,7 @@ use graph::Graph;
 mod attribute;
 mod graph;
 mod parser;
+mod variables;
 
 const TRAIT: &str = "smithy.api#trait";
 type Matches = BTreeSet<usize>;
@@ -27,6 +28,8 @@ struct Group<'a> {
 enum Step<'a> {
     Type(&'a str),
     Attribute(attribute::Attribute<'a>),
+    Store(&'a str, Selector<'a>),
+    Get(&'a str),
     Neighbor(bool, Vec<&'a str>),
     Closure,
     Union(Vec<Selector<'a>>),
@@ -103,7 +106,12 @@ impl Graph<'_> {
         if steps.iter().all(|step| {
             matches!(
                 step,
-                Step::Type(_) | Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_)
+                Step::Type(_)
+                    | Step::Attribute(_)
+                    | Step::Store(..)
+                    | Step::Test(_)
+                    | Step::Not(_)
+                    | Step::In(_)
             )
         }) {
             let candidates = applications
@@ -121,6 +129,9 @@ impl Graph<'_> {
         selector: &'s [Step<'_>],
         mut current: Cow<'s, Matches>,
     ) -> Cow<'s, Matches> {
+        if selector.iter().any(Step::uses_variables) {
+            return Cow::Owned(variables::evaluate(self, selector, &current));
+        }
         for step in selector {
             if current.is_empty() {
                 break;
@@ -129,7 +140,10 @@ impl Graph<'_> {
                 Step::Type(name) => current
                     .to_mut()
                     .retain(|&i| is_kind(self.nodes[i].kind, name)),
-                Step::Attribute(attr) => current.to_mut().retain(|&i| attr.matches(&self.nodes[i])),
+                Step::Attribute(attr) => current
+                    .to_mut()
+                    .retain(|&i| attr.matches(&self.nodes[i], None)),
+                Step::Store(..) | Step::Get(_) => unreachable!("evaluated per path"),
                 Step::Neighbor(reverse, labels) => {
                     current = Cow::Owned(
                         current
@@ -167,7 +181,11 @@ impl Graph<'_> {
                     }
                     current = Cow::Owned(visited);
                 }
-                Step::TopDown(args) => current = Cow::Owned(self.top_down(args, &current)),
+                Step::TopDown(args) => {
+                    current = Cow::Owned(
+                        self.top_down(args, &current, |arg, i| arg.test(self, i, false)),
+                    );
+                }
             }
         }
         current
@@ -191,7 +209,12 @@ impl Graph<'_> {
         visited
     }
 
-    fn top_down(&self, args: &[Predicate<'_>], current: &Matches) -> Matches {
+    fn top_down<'a>(
+        &self,
+        args: &'a [Predicate<'a>],
+        current: &Matches,
+        mut test: impl FnMut(&'a Predicate<'a>, usize) -> bool,
+    ) -> Matches {
         let mut pending: Vec<_> = current.iter().map(|&i| (i, false)).collect();
         let mut visited = BTreeSet::new();
         let mut result = Matches::new();
@@ -200,8 +223,8 @@ impl Graph<'_> {
             if !is_kind(node.kind, "serviceType") || !visited.insert((i, inherited)) {
                 continue;
             }
-            let matched = (inherited || args[0].test(self, i, false))
-                && !args.get(1).is_some_and(|arg| arg.test(self, i, false));
+            let matched =
+                (inherited || test(&args[0], i)) && !args.get(1).is_some_and(|arg| test(arg, i));
             if matched {
                 let _ = result.insert(i);
             }

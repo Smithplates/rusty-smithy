@@ -209,11 +209,13 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[id|name = _]"; "underscore only identifier")]
 #[test_case("[id = example#1]"; "qualified id starts with digit")]
 #[test_case("[trait|range|min > 01]"; "leading zero in number")]
-#[test_case("$x(*)"; "unsupported variable")]
+#[test_case("$x()"; "empty capture")]
+#[test_case("$x(*) ${x"; "unterminated variable reference")]
+#[test_case("${}"; "missing variable name")]
+#[test_case("$x(*, string)"; "capture with multiple arguments")]
 #[test_case("[@id @{name} = S]"; "missing scope colon")]
 #[test_case("[@:]"; "empty assertion")]
 #[test_case("[@: @{} = x]"; "empty relative path")]
-#[test_case("[@: @{var|x} = x]"; "unsupported variable scope")]
 #[test_case("[@id: @{bogus} ?= false]"; "unknown relative id property")]
 #[test_case("[@: @{id = x]"; "unclosed relative path")]
 #[test_case("[@: @{id|} = x]"; "trailing relative separator")]
@@ -337,6 +339,34 @@ fn selector_review_boundaries(selector: &str, body: &str, accepted: bool) {
     check_marked_selector(selector, body, accepted);
 }
 
+#[test_case("structure $s(*) > member ${s}", true; "return to starting shape")]
+#[test_case("structure $s(*) > member[id|member=b] ${s}", false; "no cross shape leakage")]
+#[test_case("structure $s(*) > member > string:test(${s} [id|name=A]) ${s}", true; "nested predicate reads capture")]
+#[test_case("structure $s(*) > member > string:test(${s} [id|name=B]) ${s}", false; "shared vertex has distinct capture contexts")]
+#[test_case("structure $s(*) :root(${s})", false; "root does not import captures")]
+#[test_case("structure :test($s(*)) ${s}", true; "capture from predicate")]
+#[test_case("structure $fields(> member) [var|fields|id|member=a]", true; "variable projection")]
+#[test_case("structure $s(*) [@: @{var|s|id} = @{id}]", true; "scoped variable projection")]
+#[test_case("structure :is($s(*) > member, ${s})", true; "shared union context")]
+#[test_case("structure ${unknown}", false; "undefined capture yields no shapes")]
+#[test_case("structure $s(*) $s(> member) ${s}", false; "overwrite capture")]
+#[test_case("structure $s(> integer) [var|s ?= false]", true; "empty projection is absent")]
+#[test_case("structure > member $owner(< structure) > string ${owner}", true; "capture after traversal")]
+#[test_case("structure :test($s(*) integer, ${s}) [var|s]", true; "failed alternative keeps its write")]
+#[test_case("structure :test(:is($s(*), $s(integer))) [var|s]", true; "stop on first predicate emission")]
+#[test_case("structure $s(*) :test(:root(string $s(*))) :in(${s})", true; "root cannot overwrite outer capture")]
+#[test_case("structure $s(*) [@var|s: @{id|name}=A && @{var|s|id|name}=A]", true; "captured shapes retain variables")]
+#[test_case("structure [@: @{var|missing} {=} @{var|unset}]", true; "unset variables are empty projections")]
+#[test_case("structure $ s ( * ) $ { s }", true; "variable whitespace")]
+#[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", false; "root output cannot reuse predicate result across bindings")]
+fn variable_selectors(selector: &str, accepted: bool) {
+    check_marked_selector(
+        selector,
+        "@mark structure A { a: String }\nstructure B { b: String }",
+        accepted,
+    );
+}
+
 fn check_marked_selector(selector: &str, body: &str, accepted: bool) {
     let text = format!(
         "$version: \"2.0\"\nnamespace example\n@trait(selector: \"{selector}\") structure mark {{}}\n{body}"
@@ -416,9 +446,12 @@ fn check_document_selector(value: &str, selector: &str, accepted: bool) {
     );
 }
 
-#[test]
-fn cached_root_membership_across_many_applications() {
-    let mut text = "$version: \"2.0\"\nnamespace example\n@trait(selector: \"string:in(:root(string))\") structure mark {}\n".to_owned();
+#[test_case("string:in(:root(string))"; "direct root membership")]
+#[test_case("string $x(:root(string)) :in(${x})"; "captured root membership")]
+fn cached_root_membership_across_many_applications(selector: &str) {
+    let mut text = format!(
+        "$version: \"2.0\"\nnamespace example\n@trait(selector: \"{selector}\") structure mark {{}}\n"
+    );
     for index in 0..2048 {
         writeln!(text, "@mark string S{index}").unwrap();
     }

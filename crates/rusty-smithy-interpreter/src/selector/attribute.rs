@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use rusty_smithy_ast::lexical::is_valid_number;
 
 use super::graph::Vertex;
+use super::variables::Context;
 use crate::{MetadataValue as Value, Traits};
 
 pub(super) enum Attribute<'a> {
@@ -23,7 +24,8 @@ pub(super) struct Comparison<'a> {
 
 #[derive(Clone, Copy)]
 enum Part<'a> {
-    Shape(&'a Vertex<'a>),
+    Shape(&'a Vertex<'a>, Option<&'a Context<'a>>),
+    Variables(Option<&'a Context<'a>>),
     Service(&'a Vertex<'a>),
     Id(&'a str),
     Text(&'a str),
@@ -35,9 +37,23 @@ enum Part<'a> {
 impl Part<'_> {
     fn descend(self, key: &str, out: &mut Vec<Self>) {
         match (self, key) {
-            (Self::Shape(vertex) | Self::Service(vertex), "id") => out.push(Self::Id(&vertex.id)),
-            (Self::Shape(vertex), "trait") => out.push(Self::Traits(vertex.traits)),
-            (Self::Shape(vertex), "service") if vertex.kind == "service" => {
+            (Self::Shape(vertex, _) | Self::Service(vertex), "id") => {
+                out.push(Self::Id(&vertex.id));
+            }
+            (Self::Shape(vertex, _), "trait") => out.push(Self::Traits(vertex.traits)),
+            // All captured shapes share the same bindings. Repeated var
+            // lookups need only one map, not a product of identical sets.
+            (Self::Shape(_, bindings), "var") if out.is_empty() => {
+                out.push(Self::Variables(bindings));
+            }
+            (Self::Variables(Some(context)), name) => {
+                out.extend(
+                    context
+                        .shapes(name)
+                        .map(|node| Self::Shape(node, Some(context))),
+                );
+            }
+            (Self::Shape(vertex, _), "service") if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
             (Self::Service(vertex), "version") => out.extend(vertex.version.map(Self::Text)),
@@ -90,7 +106,7 @@ impl Part<'_> {
 
     fn text(&self) -> Option<Cow<'_, str>> {
         Some(Cow::Borrowed(match self {
-            Self::Shape(vertex) | Self::Service(vertex) => &vertex.id,
+            Self::Shape(vertex, _) | Self::Service(vertex) => &vertex.id,
             Self::Id(s) | Self::Text(s) => s,
             Self::Node(Value::String(s) | Value::Number(s)) => s,
             Self::Node(Value::Boolean(b)) => {
@@ -134,6 +150,7 @@ impl<'a> Resolved<'a> {
                     Some(Part::Traits(_) | Part::Node(Value::Object(_))),
                     "(keys)" | "(values)"
                 ) | (Some(Part::Node(Value::Array(_))), "(values)")
+                    | (Some(Part::Variables(_)), _)
             );
             let mut next = Vec::new();
             for value in parts {
@@ -155,8 +172,8 @@ impl<'a> Resolved<'a> {
 }
 
 impl Attribute<'_> {
-    pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
-        let root = Part::Shape(vertex);
+    pub(super) fn matches(&self, vertex: &Vertex<'_>, context: Option<&Context<'_>>) -> bool {
+        let root = Part::Shape(vertex, context);
         match self {
             Self::Plain(path, comparison) => {
                 let lhs = Resolved::resolve(root, path);
