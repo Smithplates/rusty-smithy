@@ -216,9 +216,14 @@ fn relationship_conflict_preserves_file_and_syntax_diagnostic_order() {
     let later = parse_document(&later_source).unwrap();
     let files = [("api", &api), ("later", &later)];
     let report = assemble_with_diagnostics(&files);
-    let [target, import, annotation, conflict] = report.diagnostics.as_slice() else {
+    let [target, import, annotation, conflict, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
     };
+    assert_eq!(invalid.primary, conflict.primary);
+    assert!(matches!(
+        invalid.kind,
+        DiagnosticKind::InvalidTraitValue { .. }
+    ));
     assert_eq!(
         target.kind,
         DiagnosticKind::UnknownTarget("ns#Missing".into())
@@ -754,9 +759,14 @@ fn explicit_inline_marker_conflict_follows_unknown_trait() {
     let first = assemble(&files).unwrap_err();
     assert_eq!(&source[first.span], "Missing");
     let report = assemble_with_diagnostics(&files);
-    let [unknown, conflict] = report.diagnostics.as_slice() else {
+    let [unknown, conflict, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
+    assert_eq!(invalid.primary, conflict.primary);
+    assert!(matches!(
+        invalid.kind,
+        DiagnosticKind::InvalidTraitValue { .. }
+    ));
     assert_eq!(
         unknown.kind,
         DiagnosticKind::UnknownTrait("ns#Missing".into())
@@ -795,9 +805,13 @@ fn cross_file_inline_marker_conflict_points_to_apply(
     }
 
     let report = assemble_with_diagnostics(&files);
-    let [conflict] = report.diagnostics.as_slice() else {
+    let [conflict, invalid] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
+    assert_eq!(invalid.primary, conflict.primary);
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { reason, .. } if reason.contains("expected structure"))
+    );
     assert_eq!(
         conflict.kind,
         DiagnosticKind::TraitConflict {
