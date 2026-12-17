@@ -151,6 +151,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[input]-> string)", "@mark operation S { input: Missing }", true; "required input kind cannot match")]
 #[test_case("structure:test(> member)", "@mark structure S with [Missing] {}", false; "failed mixin can supply a member")]
 #[test_case("structure:test(> member[id|member=''])", "@mark structure S with [Missing] {}", true; "failed mixin cannot supply an empty member name")]
+#[test_case("structure:test(> member:not([id|namespace]))", "@mark structure S with [Missing] {}", true; "inherited member always has a namespace")]
+#[test_case("structure:test(> member:not(:is([id|name=S], [id|member])))", "@mark structure S with [Missing] {}", true; "inherited member has the consumer name and a member name")]
+#[test_case("structure:test(> member:not([id|namespace=other]))", "@mark structure S with [Missing] {}", false; "inherited member keeps the consumer namespace")]
+#[test_case("structure:test(> member[@id: @{name} = S && @{member|(length)} ?= true])", "@mark structure S with [Missing] {}", false; "partial scoped id retains owner and member length existence")]
+#[test_case("structure:test(> member[@id: @{member} != x])", "@mark structure S with [Missing] {}", true; "unknown member cannot prove inequality")]
+#[test_case("structure:test(> member > [@: @{id|name} ?= true && @{id|namespace} ?= true])", "@mark structure S with [Missing] {}", false; "anonymous target has name and namespace")]
+#[test_case("structure:test(> member > [@id: @{name} {!=} x])", "@mark structure S with [Missing] {}", true; "unknown name cannot prove set inequality")]
+#[test_case("structure:test(> member[trait|sensitive ?= false])", "@mark structure S with [Missing] {}", true; "inherited traits are not known absent")]
+#[test_case("operation:test(-[input]-> [@: @{trait|sensitive} ?= false])", "@mark operation S { input: Missing }", true; "known missing id does not establish trait absence")]
+#[test_case("operation:test(-[input]-> [@: x {!=} @{trait|(keys)}])", "@mark operation S { input: Missing }", true; "unavailable right projection cannot prove set inequality")]
 #[test_case("structure:test(> member) [id|name=Other]", "@mark structure S with [Missing] {}", true; "failed mixin cannot change consumer id")]
 #[test_case("resource:test(-[put]->) [trait|sensitive]", "@mark resource S { put: Missing }", true; "missing put cannot supply an owner trait")]
 #[test_case("resource:test(-[put]->)", "resource Other { put: Missing }\n@mark resource S {}", true; "missing put belongs to another resource")]
@@ -158,6 +168,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member >)", "@mark structure S { x: Missing }", false; "missing member target still has an edge")]
 #[test_case("structure:test(> member > dataType)", "@mark structure S { x: Missing }", false; "missing member target is data")]
 #[test_case("structure:test(> member > simpleType)", "@mark structure S { x: Missing }", true; "missing member target has no known concrete category")]
+#[test_case("structure:test(> member > :not(:is(simpleType, aggregateType)))", "@mark structure S { x: Missing }", true; "all legal member targets belong to a data category")]
+#[test_case("structure:test(> member > :not(simpleType) :not(aggregateType))", "@mark structure S with [Missing] {}", true; "inherited data target cannot miss both categories")]
+#[test_case("structure:test(> member > :not(simpleType))", "@mark structure S { x: Missing }", false; "missing target could be aggregate data")]
 #[test_case("service:test(-[operation]-> operation)", "@mark service S with [Missing] {}", false; "failed service mixin can supply an operation")]
 #[test_case("service:test(-[resource]-> resource)", "@mark service S with [Missing] {}", false; "failed service mixin can supply a resource")]
 #[test_case("service:test(-[error]-> structure)", "@mark service S with [Missing] {}", false; "failed service mixin can supply an error")]
@@ -175,6 +188,35 @@ fn incomplete_relationship_preserves_independent_errors(
     rejected: bool,
 ) {
     check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
+#[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
+#[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]
+#[test_case("service -[operation]-> operation < member", "service Api { operations: [Missing] }", true; "incompatible roles cannot share a missing vertex")]
+fn shared_missing_target(selector: &str, relationship: &str, rejected: bool) {
+    let text = marked_selector_source(
+        selector,
+        &format!("{relationship}\nstructure Holder {{ @mark x: Missing }}"),
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let (missing, selectors) = report.diagnostics.split_at(2);
+    assert!(
+        missing.iter().all(|error| matches!(
+            &error.kind, DiagnosticKind::UnknownTarget(id)
+                if id == "example#Missing" || id == "example#Other"
+        )),
+        "{report:?}"
+    );
+    assert_eq!(selectors.len(), usize::from(rejected), "{report:?}");
+    if let [error] = selectors {
+        assert!(
+            matches!(&error.kind, DiagnosticKind::InvalidTraitTarget {target, ..} if target == "example#Holder$x"),
+            "{report:?}"
+        );
+        assert_eq!(&text[error.primary.span.clone()], "@mark");
+    }
 }
 
 #[test_case("dataType", false; "missing property target is data")]
@@ -492,6 +534,11 @@ const RECURSIVE_MIXED_UNION: &str =
 #[test_case(&format!("string:in(blob {MIXED_UNION} string)"), "@mark string S", Some("example#S"); "empty prefix gates the cached arm with a suffix")]
 #[test_case("structure:in(> :is(:root([id|name=S]), member) *)", "@mark structure S { x: String }", None; "membership still tests the input before traversal")]
 #[test_case("structure:in(> :is(:root([id|name=S]), member) *)", "@mark structure T { x: String }\nstructure S {}", Some("example#T"); "membership can miss after the prefix changes shapes")]
+#[test_case("structure:in(> :is(:root(string), member) member :root([id|name=S]))", "@mark structure S { x: String }", None; "varying prefix gates a fixed suffix for the original input")]
+#[test_case("structure:in(> :is(:root(string), member) member :root([id|name=S]))", "@mark structure S {}", Some("example#S"); "empty prefix cannot reach a fixed suffix")]
+#[test_case("structure:in(> :is(:root(string), member) member :root([id|name=T]))", "@mark structure S { x: String }\nstructure T {}", Some("example#S"); "a nonempty fixed suffix can miss the original input")]
+#[test_case("string:in(:recursive(:each(:root(blob[id|name=Missing]), :is(blob, string[trait|sensitive]) string :root([id|name=S]))))", "@sensitive @mark string S", None; "recursion reaches the gated suffix through the varying arm")]
+#[test_case("string:in(:recursive(:each(:root(blob[id|name=Missing]), :is(blob, string[trait|sensitive]) string :root([id|name=S]))))", "@mark string S", Some("example#S"); "recursion cannot treat a gated suffix as an unconditional result")]
 fn mixed_union_predicate(selector: &str, body: &str, rejected: Option<&str>) {
     check_marked_selector(selector, body, rejected);
 }
@@ -765,6 +812,7 @@ fn check_document_selector(value: &str, selector: &str, accepted: bool) {
 #[test_case("string:in(:recursive(:each(:recursive(:is(:root(string[id|name^=S]), string[trait|sensitive])) string)))"; "nested recursive mixed union")]
 #[test_case("string:in(string :is(:root(string), string[trait|sensitive]) string)"; "mixed union after a prefix with a suffix")]
 #[test_case("string:in(string :recursive(:each(:root(string), string[trait|sensitive])) string)"; "mixed recursion after a prefix with a suffix")]
+#[test_case("string:in(:is(:root(string), string[trait|sensitive]) string :root(string))"; "mixed prefix gates a fixed suffix")]
 fn cached_root_membership_across_many_applications(selector: &str) {
     let mut body = String::new();
     for index in 0..2048 {

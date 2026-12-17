@@ -45,14 +45,15 @@ impl<'a> Selector<'a> {
             .iter()
             .position(|step| step.output_dependence() == OutputDependence::Fixed)
             .map(|start| (start, OnceCell::new()));
-        let mixed_step = if cached_suffix.is_none() {
-            steps
-                .iter()
-                .position(|step| step.output_dependence() == OutputDependence::Mixed)
-                .map(|start| (start, OnceCell::new()))
-        } else {
-            None
-        };
+        let mixed_step = steps
+            .iter()
+            .take(
+                cached_suffix
+                    .as_ref()
+                    .map_or(steps.len(), |(start, _)| *start),
+            )
+            .position(|step| step.output_dependence() == OutputDependence::Mixed)
+            .map(|start| (start, OnceCell::new()));
         Self {
             steps,
             cached_suffix,
@@ -64,10 +65,17 @@ impl<'a> Selector<'a> {
         matches!(self.cached_suffix, Some((0, _)))
     }
 
+    fn leading_mixed_output(&self) -> Option<&OnceCell<Rc<Matches>>> {
+        match (&self.cached_suffix, &self.mixed_step) {
+            (None, Some((0, cache))) => Some(cache),
+            _ => None,
+        }
+    }
+
     fn output_dependence(&self) -> OutputDependence {
         if self.is_input_independent() {
             OutputDependence::Fixed
-        } else if matches!(self.mixed_step, Some((0, _))) {
+        } else if self.leading_mixed_output().is_some() {
             OutputDependence::Mixed
         } else {
             OutputDependence::Varying
@@ -172,24 +180,47 @@ impl Graph<'_> {
         &self,
         selector: &Selector<'_>,
         current: Rc<Matches>,
-        accepts: &impl Fn(&Matches) -> bool,
+        accepts: &dyn Fn(&Matches) -> bool,
+    ) -> bool {
+        if let Some((start, cache)) = &selector.cached_suffix {
+            let (prefix, suffix) = selector.steps.split_at(*start);
+            // A fixed suffix needs only a nonempty prefix. Membership still
+            // refers to the original predicate input, captured by `accepts`.
+            return self.test_steps(
+                prefix,
+                selector.mixed_step.as_ref(),
+                Rc::clone(&current),
+                &|set| !set.is_empty(),
+            ) && accepts(cache.get_or_init(|| self.apply_steps(suffix, current)));
+        }
+        self.test_steps(
+            &selector.steps,
+            selector.mixed_step.as_ref(),
+            current,
+            accepts,
+        )
+    }
+
+    fn test_steps(
+        &self,
+        steps: &[Step<'_>],
+        mixed: Option<&(usize, OnceCell<Rc<Matches>>)>,
+        current: Rc<Matches>,
+        accepts: &dyn Fn(&Matches) -> bool,
     ) -> bool {
         if current.is_empty() {
             return false;
         }
-        if selector.cached_suffix.is_some() {
-            return accepts(&self.select(selector, current));
-        }
-        if let Some((index, cache)) = &selector.mixed_step
-            && *index + 1 < selector.steps.len()
+        if let Some((index, cache)) = mixed
+            && *index + 1 < steps.len()
         {
-            let (prefix, tail) = selector.steps.split_at(*index);
+            let (prefix, tail) = steps.split_at(*index);
             let current = self.apply_steps(prefix, current);
             return !current.is_empty()
                 && (accepts(&self.fixed_tail(tail, cache, &current))
                     || accepts(&self.varying_tail(tail, current)));
         }
-        match selector.steps.split_last() {
+        match steps.split_last() {
             Some((Step::Union(args), prefix)) => {
                 let current = self.apply_steps(prefix, current);
                 args.iter()
@@ -204,7 +235,7 @@ impl Graph<'_> {
                 accepts(&baseline)
                     || accepts(&self.recursive_frontier(arg, current, &baseline, accepts))
             }
-            _ => accepts(&self.select(selector, current)),
+            _ => accepts(&self.apply_steps(steps, current)),
         }
     }
 
@@ -227,13 +258,29 @@ impl Graph<'_> {
         }
     }
 
-    fn recover_member_targets(&self, selector: &str, applications: &[(&str, &str)]) -> Matches {
+    fn recover_targets(
+        &self,
+        selector: &str,
+        applications: &[(&str, &str)],
+        matched: &Matches,
+    ) -> Matches {
+        let Ok(steps) = parser::parse(selector) else {
+            return Matches::new();
+        };
+        let partial = self.targets(&steps, applications);
+        let targets: Vec<_> = (self.root_count..self.nodes.len())
+            .filter(|&i| self.nodes[i].kind == "dataType")
+            .collect();
+        if targets.is_empty() {
+            return partial.as_ref().clone();
+        }
         let mut pending: Matches = applications
             .iter()
             .filter_map(|&(target, _)| self.ids.get(target).copied())
-            .filter(|&i| self.nodes[i].unresolved_member)
+            .filter(|&i| {
+                !matched.contains(&i) && (partial.contains(&i) || self.nodes[i].unresolved_member)
+            })
             .collect();
-        let targets: Vec<_> = self.missing_member_targets().collect();
         let kinds: BTreeSet<_> = crate::prelude::SHAPES
             .iter()
             .map(|shape| shape.kind)
@@ -242,8 +289,11 @@ impl Graph<'_> {
             .collect();
         let mut graph = self.clone();
         let mut rescued = Matches::new();
-        // Probe concrete data kinds for applications on the unresolved
-        // members themselves. Keep IDs and all existing graph facts intact.
+        // A partial match must also survive with a concrete data kind.
+        // Otherwise negation could succeed only on the dataType placeholder.
+        // As before, an unresolved member application can match directly
+        // through its possible target kind. Probe one kind at a time, not
+        // every combination across missing vertices.
         for kind in kinds {
             if pending.is_empty() {
                 break;
@@ -256,7 +306,7 @@ impl Graph<'_> {
             };
             let selected = graph.targets(&steps, applications);
             rescued.extend(pending.intersection(&selected).copied());
-            pending.retain(|i| !rescued.contains(i));
+            pending.retain(|i| !selected.contains(i));
         }
         rescued
     }
@@ -278,10 +328,11 @@ impl Graph<'_> {
         if selector.is_input_independent() {
             return self.select(selector, Rc::clone(current));
         }
-        match &selector.mixed_step {
-            Some((0, cache)) => self.fixed_tail(&selector.steps, cache, current),
-            _ => Rc::default(),
-        }
+        selector
+            .leading_mixed_output()
+            .map_or_else(Rc::default, |cache| {
+                self.fixed_tail(&selector.steps, cache, current)
+            })
     }
 
     // Once reached, a mixed step yields a fixed part and a varying part.
@@ -306,7 +357,7 @@ impl Graph<'_> {
         if selector.is_input_independent() {
             return Rc::default();
         }
-        if matches!(selector.mixed_step, Some((0, _))) {
+        if selector.leading_mixed_output().is_some() {
             return self.varying_tail(&selector.steps, current);
         }
         self.select(selector, current)
@@ -484,6 +535,11 @@ fn constraint(traits: &Traits) -> Option<&str> {
     }
 }
 
+pub(super) struct Recovery<'a> {
+    pub unavailable_mixins: &'a BTreeSet<&'a str>,
+    pub missing_members: &'a BTreeMap<String, String>,
+}
+
 /// Keep selector checks from repeating a more specific application error.
 #[derive(Default)]
 pub(super) struct Rejected(BTreeMap<String, BTreeSet<String>>);
@@ -518,10 +574,10 @@ impl Model {
         declarations: &Declarations<'_>,
         invalid_io: &BTreeSet<String>,
         rejected: &Rejected,
-        unavailable: &BTreeSet<&str>,
+        recovery: &Recovery<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_selectors(Some(unavailable), |target, id, kind| {
+        self.visit_selectors(Some(recovery), |target, id, kind| {
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(
@@ -546,7 +602,7 @@ impl Model {
 
     fn visit_selectors<E>(
         &self,
-        unavailable: Option<&BTreeSet<&str>>,
+        recovery: Option<&Recovery<'_>>,
         mut report: impl FnMut(&str, &str, DiagnosticKind) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.traits.is_empty() {
@@ -596,11 +652,16 @@ impl Model {
             let matches = graph.targets(&steps, &applications);
             let incomplete = || {
                 incomplete
-                    .get_or_init(|| graph.with_missing_edges(unavailable?))
+                    .get_or_init(|| {
+                        let recovery = recovery?;
+                        graph.with_missing_edges(
+                            recovery.unavailable_mixins,
+                            recovery.missing_members,
+                        )
+                    })
                     .as_ref()
             };
             let recovered = OnceCell::new();
-            let recovered_members = OnceCell::new();
             for &(target, id) in &applications {
                 let Some(&index) = graph.ids.get(target) else {
                     continue;
@@ -609,22 +670,10 @@ impl Model {
                     // Only defer a failure if it matches when the missing
                     // relationships are present. Each graph needs its own caches.
                     let rescued = recovered.get_or_init(|| {
-                        let graph = incomplete()?;
-                        let steps = parser::parse(selector).ok()?;
-                        Some(graph.targets(&steps, &applications))
+                        incomplete()
+                            .map(|graph| graph.recover_targets(selector, &applications, &matches))
                     });
                     if rescued.as_ref().is_some_and(|set| set.contains(&index)) {
-                        continue;
-                    }
-                    if graph.nodes[index].unresolved_member
-                        && recovered_members
-                            .get_or_init(|| {
-                                incomplete()
-                                    .map(|g| g.recover_member_targets(selector, &applications))
-                            })
-                            .as_ref()
-                            .is_some_and(|set| set.contains(&index))
-                    {
                         continue;
                     }
                     report(
@@ -657,9 +706,9 @@ mod tests {
         };
         let graph = Graph::new(&model);
         for node in &graph.nodes {
-            if let Some(selector) = constraint(node.traits) {
+            if let Some(selector) = node.traits.and_then(constraint) {
                 let steps = parser::parse(selector)
-                    .unwrap_or_else(|at| panic!("{}: {selector} at {at}", node.id));
+                    .unwrap_or_else(|at| panic!("{:?}: {selector} at {at}", node.id));
                 drop(graph.all(&steps));
             }
         }
