@@ -11,7 +11,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
     enums,
-    indexes::{IDX, INDEXED, classify_application},
+    indexes::{IDX, INDEXED, TRACKED, classify_application},
     metadata::{self, IdContext},
     mixins::{MIXIN, Parents},
     operation, prelude, shape_id,
@@ -308,8 +308,9 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
     })
 }
 
-fn should_track_failure(id: &str, kind: &str, node: Option<&Node>) -> bool {
-    matches!(id, defaults::ID | ENUM_VALUE | IDX | MIXIN)
+fn should_keep_failure(id: &str, kind: &str, node: Option<&Node>) -> bool {
+    matches!(id, defaults::ID | ENUM_VALUE | MIXIN)
+        || TRACKED.contains(&id)
         || (matches!(kind, "list" | "set")
             && node.is_some_and(|node| matches!(node.kind, NodeKind::Array(_))))
 }
@@ -519,14 +520,14 @@ impl Applications {
                             primary: location.clone(),
                             related: Some(entry.get().1.first.clone()),
                         });
+                        sources.dispute_index_trait(entry.key(), target.clone());
                         let conflicts = match entry.key().as_str() {
                             IDX => &mut sources.conflicting_indexes,
                             INDEXED => &mut sources.conflicting_policies,
                             _ => continue,
                         };
-                        let ranges = conflicts.entry(target).or_default();
                         if constructible {
-                            ranges.push(location.clone());
+                            conflicts.entry(target).or_default().push(location.clone());
                         }
                         if let Some(kind) = error {
                             diagnostics.push(Diagnostic {
@@ -759,7 +760,7 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), &id, kind, diagnostics);
-            if value.is_none() && !should_track_failure(&id, kind, annotation.value.as_ref()) {
+            if value.is_none() && !should_keep_failure(&id, kind, annotation.value.as_ref()) {
                 continue;
             }
             applications.push(Application {
