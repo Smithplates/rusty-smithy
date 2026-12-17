@@ -122,7 +122,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_trait_value(&mut self) -> Result<Node, ParseError> {
         if matches!(self.current.kind, Kind::Identifier | Kind::Quoted)
-            && self.is_followed_by_colon()
+            && self.is_followed_by_colon(self.current.span.end)
         {
             self.parse_object(1, Kind::RightParen)
         } else {
@@ -162,8 +162,8 @@ impl Parser<'_> {
         })
     }
 
-    fn is_followed_by_colon(&self) -> bool {
-        let mut next = self.token_at(self.current.span.end);
+    fn is_followed_by_colon(&self, end: usize) -> bool {
+        let mut next = self.token_at(end);
         while next.kind.is_whitespace() {
             next = self.token_at(next.span.end);
         }
@@ -177,6 +177,15 @@ impl Parser<'_> {
         if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
             self.split_shorthand_exponent();
         }
+        if self.current.kind == Kind::UnterminatedTextBlock {
+            // An empty string may touch a quoted key whose first line is blank.
+            let end = self.current.span.start + 2;
+            let key = self.token_at(end);
+            if key.kind == Kind::Quoted && self.is_followed_by_colon(key.span.end) {
+                self.current.span.end = end;
+                self.current.kind = Kind::Quoted;
+            }
+        }
         self.parse_node(depth, false)
     }
 
@@ -187,7 +196,7 @@ impl Parser<'_> {
         // Only a following colon makes the suffix the next key.
         if exponent.bytes().all(|byte| byte.is_ascii_digit())
             && crate::is_valid_number(mantissa)
-            && self.is_followed_by_colon()
+            && self.is_followed_by_colon(self.current.span.end)
         {
             self.current.span.end = self.current.span.start + mantissa.len();
             self.current.kind = Kind::Number;
@@ -199,7 +208,8 @@ impl Parser<'_> {
         let mut span = self.parse_shape_id(first, IdContext::RootOrMember)?;
         if shorthand
             && (self.current.kind == Kind::Colon
-                || (self.current.kind.is_whitespace() && self.is_followed_by_colon()))
+                || (self.current.kind.is_whitespace()
+                    && self.is_followed_by_colon(self.current.span.end)))
             && let Some(boundary) = shorthand_id_boundary(&self.source[span.clone()])
         {
             span.end = span.start + boundary;

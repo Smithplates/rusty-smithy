@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::SimpleType;
 use rusty_smithy_interpreter::{MetadataValue, Model, ResolvedMember, ResolvedShape, Traits};
@@ -16,32 +16,63 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
     }
 
     let metadata = root.read_nodes("metadata")?;
-    let mut traits = BTreeMap::new();
-    let shapes = root
-        .object_or_empty("shapes")?
-        .0
-        .into_iter()
-        .map(|(id, raw)| {
-            let shape = read_shape(raw.get(), &id, &mut traits)
-                .map_err(|error| format!("shape {id:?}: {error}"))?;
-            Ok((id, shape))
-        })
-        .collect::<Result<_, String>>()?;
-
-    Ok(Model {
-        shapes,
+    let mut model = Model {
+        shapes: BTreeMap::new(),
         metadata,
-        traits,
-    })
+        traits: BTreeMap::new(),
+    };
+    let mut applications = Vec::new();
+    for (id, raw) in root.object_or_empty("shapes")?.0 {
+        let result = (|| {
+            let shape: InputObject<'_> = parse(raw.get())?;
+            let kind: String = shape.require("type")?;
+            if kind == "apply" {
+                shape.check_fields(&["type", "traits"])?;
+                applications.push((id.clone(), shape.read_nodes("traits")?));
+                Ok(None)
+            } else {
+                read_shape(&shape, &kind, &id, &mut model.traits).map(Some)
+            }
+        })();
+        if let Some(shape) = result.map_err(|error: String| format!("shape {id:?}: {error}"))? {
+            drop(model.shapes.insert(id, shape));
+        }
+    }
+    for (target, traits) in applications {
+        apply_traits(&mut model, target, traits)?;
+    }
+    crate::validate_model(&model, true)?;
+    model.traits.retain(|_, values| !values.is_empty());
+    Ok(model)
+}
+
+fn apply_traits(model: &mut Model, target: String, traits: Traits) -> Result<(), String> {
+    for (id, value) in traits {
+        let kind = model
+            .trait_kind(&id)
+            .ok_or_else(|| format!("invalid trait ID {id} on {target}"))?;
+        match model.traits.entry(target.clone()).or_default().entry(id) {
+            Entry::Vacant(entry) => {
+                let _ = entry.insert(value);
+            }
+            Entry::Occupied(mut entry) => {
+                if !entry.get_mut().merge_trait(value, kind) {
+                    return Err(format!("conflicting trait {} on {target}", entry.key()));
+                }
+            }
+        }
+    }
+    // Even an empty apply must identify an existing target.
+    let _ = model.traits.entry(target).or_default();
+    Ok(())
 }
 
 fn read_shape(
-    json: &str,
+    shape: &InputObject<'_>,
+    kind: &str,
     id: &str,
     traits: &mut BTreeMap<String, Traits>,
 ) -> Result<ResolvedShape, String> {
-    let shape: InputObject<'_> = parse(json)?;
-    let kind: String = shape.require("type")?;
     shape.read_traits(id, traits)?;
     if kind == "structure" {
         shape.check_fields(&["type", "members", "traits"])?;
@@ -58,8 +89,8 @@ fn read_shape(
         return Ok(ResolvedShape::Structure(members));
     }
 
-    let kind = SimpleType::from_keyword(&kind)
-        .ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
+    let kind =
+        SimpleType::from_keyword(kind).ok_or_else(|| format!("unsupported shape type {kind:?}"))?;
     shape.check_fields(&["type", "traits"])?;
     Ok(ResolvedShape::Simple(kind))
 }

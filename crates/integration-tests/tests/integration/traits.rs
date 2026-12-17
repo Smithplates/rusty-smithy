@@ -5,6 +5,7 @@ use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue as Value, Severity, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
 
 const SOURCE: &str = include_str!("../../fixtures/traits/annotations.smithy");
@@ -253,6 +254,51 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
     assert_eq!(flag.kind, NodeKind::Boolean(false));
 }
 
+#[test_case("\n", ""; "LF")]
+#[test_case("\r\n", " \t"; "CRLF with opening whitespace")]
+fn parses_adjacent_empty_string_and_multiline_key(line_break: &str, space: &str) {
+    let key = format!("{space}{line_break}y");
+    let quoted_key = format!("\"{key}\"");
+    let source = format!("{HEADER}@t(x:\"\"{quoted_key}:false) string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S");
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand");
+    };
+    let [(first, value), (second, flag)] = entries.as_slice() else {
+        panic!("expected two pairs");
+    };
+    assert_eq!(first.value, "x");
+    assert_eq!(value.kind, NodeKind::String(String::new()));
+    assert_eq!(&source[value.span.clone()], "\"\"");
+    assert_eq!(second.value, key.replace("\r\n", "\n"));
+    assert_eq!(&source[second.span.clone()], quoted_key);
+    assert_eq!(flag.kind, NodeKind::Boolean(false));
+}
+
+#[test]
+fn prefers_complete_shorthand_text_block() {
+    let block = "\"\"\"\ny\":false\n\"\"\"";
+    let source = format!("{HEADER}@t(x:{block}) string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S");
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand");
+    };
+    let [(key, value)] = entries.as_slice() else {
+        panic!("expected one pair");
+    };
+    assert_eq!(key.value, "x");
+    assert_eq!(value.kind, NodeKind::String("y\":false\n".into()));
+    assert_eq!(&source[value.span.clone()], block);
+}
+
 #[test_case("@t(x:", "1e", ")"; "incomplete shorthand exponent")]
 #[test_case("@t(x:", "1e+", ":true)"; "incomplete signed exponent")]
 #[test_case("@t(x:", "01E2", ":true)"; "leading zero")]
@@ -265,9 +311,12 @@ fn parses_shorthand_key_boundaries(pair: &str, kind: &NodeKind, text: &str, key:
 #[test_case("@t(x:A__1", ":", "false)"; "ambiguous underscore key splits")]
 #[test_case("@t(x:p#A$trueb", ":", "false)"; "member name has no keyword precedence")]
 #[test_case("@t(x:A1", ":", "false)"; "ID has no valid key split")]
+#[test_case("@t(x:", "\"\"\"\ny\" false)", ""; "multiline key requires colon")]
+#[test_case("@t({x:", "\"\"\"\ny\":false})", ""; "explicit object does not split quotes")]
+#[test_case("@t(x:", "\"\"\"\ny\":false\u{0}\"\"\"", ")"; "closed invalid text block does not split")]
 fn rejects_invalid_value_boundaries(before: &str, bad: &str, after: &str) {
     let prefix = format!("{HEADER}{before}");
-    let error = parse_document(&format!("{prefix}{bad}{after} string S")).unwrap_err();
+    let error = parse_document(&format!("{prefix}{bad}{after}")).unwrap_err();
     assert_eq!(error.span, prefix.len()..prefix.len() + bad.len());
 }
 
@@ -503,6 +552,209 @@ fn unequal_document_arrays_conflict_across_files() {
     let original = conflict.related.as_ref().unwrap();
     assert_eq!(original.source, "first");
     assert_eq!(&first[original.span.clone()], "@marker([1])");
+}
+
+#[test_case("smithy.api#tags", r#"["inline"]"#, r#"["external"]"#, r#"["inline","external"]"#; "list concatenates")]
+#[test_case("example.traits#note", "[1.0]", "[1e0]", "[1.0]"; "equal document arrays coalesce")]
+#[test_case("smithy.api#documentation", r#""text""#, r#""text""#, r#""text""#; "equal scalar values coalesce")]
+fn merges_external_json_member_traits(id: &str, inline: &str, external: &str, effective: &str) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "example.traits#S$m":{{"type":"apply","traits":{{"{id}":{external}}}}},
+            "example.traits#S":{{"type":"structure","members":{{
+                "m":{{"target":"smithy.api#String","traits":{{"{id}":{inline}}}}}
+            }}}},
+            "example.traits#note":{{"type":"document","traits":{{"smithy.api#trait":{{}}}}}}
+        }}}}"#
+    );
+    let model = from_json_ast(&json).unwrap();
+    let source = format!(
+        "{HEADER}@trait document note\nstructure S {{ @{id}({inline}) m: String }}\napply S$m @{id}({external})"
+    );
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(assemble(&[("input", &doc)]).unwrap(), model);
+    let output = to_json_ast(&model).unwrap();
+    assert!(output.contains(&format!(r#""{id}":{effective}"#)));
+    assert!(!output.contains("example.traits#S$m"));
+    assert_eq!(from_json_ast(&output).unwrap(), model);
+    let files = to_idl(&model).unwrap();
+    let doc = parse_document(&files["example.traits.smithy"]).unwrap();
+    assert_eq!(assemble(&[("output", &doc)]).unwrap(), model);
+}
+
+#[test_case("ns#S$m", r#""traits":{"ns#note":[2]}"#, "conflicting trait ns#note"; "unequal document arrays conflict")]
+#[test_case("ns#S$m", r#""traits":{"smithy.api#required":{},"smithy.api#\u0072equired":{}}"#, "duplicate key"; "duplicate external trait")]
+#[test_case("ns#S$m", r#""members":{}"#, "unknown field \"members\""; "apply only accepts traits")]
+#[test_case("ns#S$missing", r#""traits":{}"#, "unknown trait target ns#S$missing"; "empty apply to missing member")]
+#[test_case("S$m", r#""traits":{"smithy.api#required":{}}"#, "unknown trait target S$m"; "relative target")]
+#[test_case("ns#S$m", r#""traits":{"ns#S":{}}"#, "invalid trait ID ns#S"; "non trait application")]
+fn rejects_invalid_external_json_traits(target: &str, field: &str, expected: &str) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "ns#S":{{"type":"structure","members":{{
+                "m":{{"target":"smithy.api#String","traits":{{"ns#note":[1]}}}}
+            }}}},
+            "ns#note":{{"type":"document","traits":{{"smithy.api#trait":{{}}}}}},
+            "{target}":{{"type":"apply",{field}}}
+        }}}}"#
+    );
+    let error = from_json_ast(&json).unwrap_err();
+    assert!(error.contains(expected), "{error}");
+}
+
+#[test]
+fn ignores_empty_external_json_trait_set_for_existing_member() {
+    let json = r#"{"smithy":"2.0","shapes":{
+        "ns#S":{"type":"structure","members":{"m":{"target":"smithy.api#String"}}},
+        "ns#S$m":{"type":"apply","traits":{}}
+    }}"#;
+    let model = from_json_ast(json).unwrap();
+    assert!(model.traits.is_empty());
+    assert!(!to_json_ast(&model).unwrap().contains("ns#S$m"));
+}
+
+#[test_case("example.traits", "Data", "string Data", "example.traits#Data"; "duplicate well formed data")]
+#[test_case("smithy.api", "String", "", "smithy.api#String"; "reserved prelude data")]
+fn ignores_trait_marker_on_rejected_declarations(
+    namespace: &str,
+    name: &str,
+    declaration: &str,
+    id: &str,
+) {
+    let valid =
+        parse_document(&format!("{HEADER}{declaration}\nstructure S {{ m: {id} }}")).unwrap();
+    let duplicate = format!("$version: \"2.0\"\nnamespace {namespace}\n@trait string {name}");
+    let rejected = parse_document(&duplicate).unwrap();
+    let files = [("valid", &valid), ("rejected", &rejected)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|d| &d.kind)
+            .collect::<Vec<_>>(),
+        [&DiagnosticKind::DuplicateShape(id.into())]
+    );
+    let diagnostic = &report.diagnostics[0];
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, diagnostic.primary.source);
+    assert_eq!(&duplicate[error.span], name);
+    assert_eq!(
+        diagnostic
+            .related
+            .as_ref()
+            .map(|range| range.source.as_str()),
+        (!declaration.is_empty()).then_some("valid")
+    );
+}
+
+#[test]
+fn rejected_members_do_not_contribute_traits_but_explicit_apply_does() {
+    let valid = parse_document(&format!(
+        "{HEADER}structure S {{ @documentation(\"accepted\") m: String }}"
+    ))
+    .unwrap();
+    let source = format!(
+        "{HEADER}apply S$m @documentation(\"external\")\n\
+         structure S {{ @documentation(\"rejected\") m: String }}"
+    );
+    let rejected = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("valid", &valid), ("rejected", &rejected)]);
+    let [duplicate, conflict] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected a duplicate and explicit conflict: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateShape("example.traits#S".into())
+    );
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: "example.traits#S$m".into(),
+            trait_id: "smithy.api#documentation".into(),
+        }
+    );
+    assert_eq!(conflict.primary.source, "rejected");
+    assert_eq!(
+        &source[conflict.primary.span.clone()],
+        "@documentation(\"external\")"
+    );
+    assert_eq!(conflict.related.as_ref().unwrap().source, "valid");
+}
+
+#[test_case("string Data", "example.traits#Data", None; "local non trait")]
+#[test_case("use defs#Data", "defs#Data", Some("defs#Data"); "imported non trait")]
+fn incompatible_non_traits_report_each_use_without_conflicts(
+    declaration: &str,
+    id: &str,
+    binding: Option<&str>,
+) {
+    let source = format!("{HEADER}{declaration}\n@Data(1) @Data(2) string S");
+    let caller = parse_document(&source).unwrap();
+    let defs = parse_document("$version: \"2.0\"\nnamespace defs\nstring Data").unwrap();
+    let files = [("caller", &caller), ("defs", &defs)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let actual: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|d| {
+            assert_eq!(d.kind, DiagnosticKind::NotATrait(id.into()));
+            assert_eq!(d.primary.source, "caller");
+            assert_eq!(
+                d.related.as_ref().map(|range| {
+                    assert_eq!(range.source, "caller");
+                    &source[range.span.clone()]
+                }),
+                binding
+            );
+            d.primary.span.clone()
+        })
+        .collect();
+    let expected: Vec<_> = source
+        .match_indices("@Data")
+        .map(|(start, text)| start + 1..start + text.len())
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(assemble(&files).unwrap_err().span, expected[0]);
+}
+
+#[test_case("1.0", false; "later marker enables equal applications")]
+#[test_case("2", true; "later marker enables real conflicts")]
+fn later_external_trait_marker_enables_merge(value: &str, conflicts: bool) {
+    let first = format!("{HEADER}apply S @Data(1e0)\nstring S\ninteger Data");
+    let last = format!("{HEADER}apply S @Data({value})\napply Data @trait");
+    let caller = parse_document(&first).unwrap();
+    let marker = parse_document(&last).unwrap();
+    let report = assemble_with_diagnostics(&[("caller", &caller), ("marker", &marker)]);
+    if conflicts {
+        assert!(report.model.is_none());
+        let [d] = report.diagnostics.as_slice() else {
+            panic!("expected one conflict: {:?}", report.diagnostics)
+        };
+        assert_eq!(
+            d.kind,
+            DiagnosticKind::TraitConflict {
+                target: "example.traits#S".into(),
+                trait_id: "example.traits#Data".into(),
+            }
+        );
+        assert_eq!(d.primary.source, "marker");
+        assert_eq!(&last[d.primary.span.clone()], format!("@Data({value})"));
+        let original = d.related.as_ref().unwrap();
+        assert_eq!(original.source, "caller");
+        assert_eq!(&first[original.span.clone()], "@Data(1e0)");
+    } else {
+        assert_eq!(report.diagnostics, []);
+        assert_eq!(
+            report.model.unwrap().traits["example.traits#S"]["example.traits#Data"],
+            Value::Number("1e0".into())
+        );
+    }
 }
 
 #[test_case("", "TraitDiffRule", "smithy.api#TraitDiffRule"; "relative")]
