@@ -475,7 +475,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut entities = entity::Locations::default();
     let mut ordered = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
     let mut model = resolver.model;
-    mixins::expand(
+    let incomplete_mixins = mixins::expand(
         &mut model,
         &order,
         &mixins,
@@ -490,7 +490,13 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let case_conflicts = model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &locations.defaults, emit)?;
     entities.check(&model, &declarations, emit)?;
-    model.check_indexes(&declarations, &locations, &case_conflicts, emit)?;
+    model.check_indexes(
+        &declarations,
+        &locations,
+        &case_conflicts,
+        &incomplete_mixins,
+        emit,
+    )?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }

@@ -96,14 +96,16 @@ pub(super) fn index<'a, E>(
     Ok(ordered)
 }
 
-pub(super) fn expand<E>(
+pub(super) fn expand<'a, E>(
     model: &mut Model,
     ordered: &[&str],
-    parents: &Parents,
+    parents: &'a Parents,
     declarations: &Declarations<'_>,
     index_locations: &mut IndexLocations,
     emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
+) -> Result<BTreeSet<&'a str>, E> {
+    // Cycle-blocked shapes are absent from the expansion order.
+    let mut incomplete: BTreeSet<_> = parents.keys().map(String::as_str).collect();
     for &id in ordered {
         if let Err((position, kind)) = model.inherit(id, &parents[id], index_locations) {
             let declaration = &declarations[id];
@@ -118,10 +120,15 @@ pub(super) fn expand<E>(
                     .get(parent)
                     .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
             })?;
+        } else if parents[id]
+            .iter()
+            .all(|parent| !incomplete.contains(parent.as_str()))
+        {
+            let _ = incomplete.remove(id);
         }
     }
     model.infer_enum_values();
-    Ok(())
+    Ok(incomplete)
 }
 
 #[derive(Default)]
