@@ -318,7 +318,7 @@ struct Declaration<'a> {
     shape: &'a Shape,
     inherited: BTreeMap<&'a str, (&'a str, &'a rusty_smithy_ast::Member)>,
     // Elisions skipped in favor of inheritance, with any already-diagnosed private target.
-    failed_elisions: HashMap<&'a str, Option<String>>,
+    failed_member_targets: HashMap<&'a str, Option<String>>,
 }
 
 fn index_declarations<'a, E>(
@@ -336,7 +336,7 @@ fn index_declarations<'a, E>(
                         source,
                         shape,
                         inherited: BTreeMap::new(),
-                        failed_elisions: HashMap::new(),
+                        failed_member_targets: HashMap::new(),
                     });
                     continue;
                 }
@@ -439,9 +439,9 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
     let mut model = resolver.model;
     let ordered = resolver.ordered;
-    for (id, failed) in resolver.failed_elisions {
+    for (id, failed) in resolver.failed_member_targets {
         if let Some(declaration) = declarations.get_mut(&id) {
-            declaration.failed_elisions = failed;
+            declaration.failed_member_targets = failed;
         }
     }
     selection.apply(&mut model, &mut declarations, &mut effective_origins, emit)?;

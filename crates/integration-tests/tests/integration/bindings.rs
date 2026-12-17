@@ -451,6 +451,12 @@ fn checks_elided_target_visibility(namespace: &str, body: &str, role: &str, defi
 
 #[test_case("structure S with [data#Fields] {$id}", "api", "$id"; "local elision from resource mixin")]
 #[test_case("structure S with [data#Explicit] {$id}", "api", "$id"; "local elision from explicit parent target")]
+#[test_case("structure S for data#R {id: data#Key}", "api", "data#Key"; "absolute resource bound explicit leaf")]
+#[test_case("use data#Key\nstructure S for data#R {id: Key}", "api", "Key"; "imported resource bound explicit leaf")]
+#[test_case("operation O {output := for data#R {id: data#Key} }", "api", "data#Key"; "resource bound explicit inline output")]
+#[test_case("structure S {id: data#Key}", "api", "data#Key"; "unbound explicit leaf")]
+#[test_case("structure S for data#R with [data#Fields] {id: data#Key}", "api", "data#Key"; "same private explicit and mixin target")]
+#[test_case("structure S for data#R {id: data#Derived}", "api", "data#Derived"; "explicit leaf with inherited private trait")]
 #[test_case("structure S with [data#Explicit] {id: data#Key}", "api", "data#Key"; "explicit override of private target")]
 #[test_case("use data#Key\noperation O {input := with [data#Nested] {id: Key}}", "api", "Key"; "imported explicit override in inline input")]
 #[test_case("structure S with [data#Fields] {}", "data", "$id"; "inherited only from resource mixin")]
@@ -463,30 +469,54 @@ fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str)
     let api = format!("namespace api\n{body}");
     let data = "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
                 @mixin structure Fields for R {$id}\n@mixin structure Explicit {id: Key}\n\
-                @mixin structure Nested with [Fields] {}";
+                @mixin structure Nested with [Fields] {}\n\
+                @mixin @private string Base\nstring Derived with [Base]";
     let api_doc = parse_document(&api).unwrap();
     let data_doc = parse_document(data).unwrap();
     let files = [("api", &api_doc), ("data", &data_doc)];
     let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none(), "{report:?}");
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{report:?}");
     };
-    assert_eq!(finding.kind, Kind::PrivateTarget("data#Key".into()));
+    let private = if token == "data#Derived" {
+        "Derived"
+    } else {
+        "Key"
+    };
+    assert_eq!(finding.kind, Kind::PrivateTarget(format!("data#{private}")));
     assert_eq!(finding.primary.source, file);
     let source = if file == "api" { &api } else { data };
     assert_eq!(&source[finding.primary.span.clone()], token);
+    if file == "api" {
+        assert_eq!(finding.primary.span.start, api.rfind(token).unwrap());
+    }
     let related = finding.related.as_ref().unwrap();
-    if body.contains("for data#R") {
+    if token == "$id" && body.contains("for data#R") {
         assert_eq!(related.source, "api");
         assert_eq!(&api[related.span.clone()], "data#R");
     } else {
         assert_eq!(related.source, "data");
-        assert_eq!(related.span.start, data.find("Key").unwrap());
-        assert_eq!(&data[related.span.clone()], "Key");
+        assert_eq!(related.span.start, data.find(private).unwrap());
+        assert_eq!(&data[related.span.clone()], private);
     }
     let error = assemble(&files).unwrap_err();
     assert_eq!(error.source, file);
     assert_eq!(error.span, finding.primary.span);
+}
+
+#[test_case("structure S for R {id: Key}"; "relative leaf")]
+#[test_case("structure S for R {id: data#Key}"; "absolute leaf")]
+#[test_case("structure S for R with [Fields] {id: Key}"; "agreeing mixin leaf")]
+fn allows_explicit_private_targets_in_same_namespace(body: &str) {
+    let api = parse_document(&format!("namespace data\n{body}")).unwrap();
+    let data = parse_document(
+        "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
+         @mixin structure Fields for R {$id}",
+    )
+    .unwrap();
+    let model = assemble(&[("api", &api), ("data", &data)]).unwrap();
+    assert_eq!(model.shapes["data#S"].members()[0].target, "data#Key");
 }
 
 #[test_case("identifiers: {id: Unknown}", &Kind::UnknownTarget("ns#Unknown".into()), "Unknown"; "unknown resource field")]

@@ -8,8 +8,10 @@ use rusty_smithy_ast::{Document, Shape, SpannedText, Target};
 use super::{ParentError, Parents, SelectedParents, TraitOrigins, select_shape};
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedMember, ResolvedShape,
-    Scope, ShapeId, SourceRange, Traits, aggregate::dependency_components, namespace, shapes,
-    target::Resolver,
+    Scope, ShapeId, SourceRange, Traits,
+    aggregate::dependency_components,
+    namespace, shapes,
+    target::{Resolver, private_target_diagnostic},
 };
 
 type Imports<'a> = BTreeMap<&'a str, &'a SpannedText>;
@@ -155,7 +157,7 @@ fn check_effective_target_visibility<E>(
         let local = declaration.shape.kind.members();
         for field in model.shapes[id].members() {
             if declaration
-                .failed_elisions
+                .failed_member_targets
                 .get(field.name.as_str())
                 .and_then(Option::as_ref)
                 == Some(&field.target)
@@ -179,14 +181,12 @@ fn check_effective_target_visibility<E>(
                 };
                 (source, span)
             };
-            let related = declarations
-                .get(&field.target)
-                .map(|target| SourceRange::new(target.source, &target.shape.name.span));
-            emit(Diagnostic {
-                kind: Kind::PrivateTarget(field.target.clone()),
-                primary: SourceRange::new(source, span),
-                related,
-            })?;
+            emit(private_target_diagnostic(
+                declarations,
+                &field.target,
+                source,
+                span,
+            ))?;
         }
     }
     Ok(())

@@ -649,6 +649,33 @@ fn direct_override_index_diagnostic_location(
     assert_eq!(index.primary.span, start..start + token.len());
 }
 
+#[test_case("Key"; "agreeing private fallback")]
+#[test_case("String"; "different public fallback")]
+fn private_explicit_override_preserves_index_origin(inherited_target: &str) {
+    let target = "data#Key";
+    let source = format!(
+        "namespace api\nstructure S for data#R with [data#Fields] {{\
+         id: {target} @smithy.protocols#idx(1) other: String }}"
+    );
+    let data = format!(
+        "namespace data\n@private string Key\nresource R {{identifiers: {{id: {inherited_target}}}}}\n\
+         @mixin structure Fields for R {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let fields = parse_document(&data).unwrap();
+    let idx = parse_document(IDX).unwrap();
+    let report = assemble_with_diagnostics(&[("idx", &idx), ("api", &doc), ("data", &fields)]);
+    let [privacy, index] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(privacy.kind, DiagnosticKind::PrivateTarget(target.into()));
+    assert_eq!(privacy.primary.source, "api");
+    assert_eq!(&source[privacy.primary.span.clone()], target);
+    assert_eq!(index.kind, DiagnosticKind::MissingIndex("api#S$id".into()));
+    assert_eq!(index.primary.source, "data");
+    assert_eq!(&data[index.primary.span.clone()], "$id");
+}
+
 #[test_case(false, "@idx(1)", None; "consumer apply completes inherited service closure")]
 #[test_case(false, "@idx(2)", Some(("@idx(2)", DiagnosticKind::IndexGap("example#Request$name".into(), 1, 1))); "consumer apply locates inherited member gap")]
 #[test_case(false, "", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "indexed service checks inherited operation")]
