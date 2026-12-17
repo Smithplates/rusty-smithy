@@ -638,7 +638,7 @@ impl Applications {
                             primary: location.clone(),
                             related: Some(entry.get().1.first.clone()),
                         });
-                        sources.dispute_index_trait(entry.key(), target.clone());
+                        sources.dispute_trait(entry.key(), target.clone());
                         let conflicts = match entry.key().as_str() {
                             IDX => &mut sources.conflicting_indexes,
                             INDEXED => &mut sources.conflicting_policies,
