@@ -78,7 +78,11 @@ impl Model {
     }
 
     // Follow effective shapes, not mixin declarations or implicit operation Unit.
-    pub(crate) fn service_closure<'a>(&'a self, mut pending: Vec<&'a str>) -> BTreeSet<&'a str> {
+    pub(crate) fn service_closure<'a>(
+        &'a self,
+        mut pending: Vec<&'a str>,
+        check_entity_relationships: bool,
+    ) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if id.is_empty() || !seen.insert(id) {
@@ -88,7 +92,16 @@ impl Model {
                 continue;
             };
             if let Some(entity) = shape.entity() {
-                pending.extend(entity.relationships().into_iter().map(|(_, target)| target));
+                pending.extend(
+                    entity
+                        .relationships()
+                        .into_iter()
+                        .filter_map(|(role, target)| {
+                            (!check_entity_relationships
+                                || self.check_relationship(id, role, target).is_ok())
+                            .then_some(target)
+                        }),
+                );
             } else if let ResolvedShape::Operation(op) = shape {
                 pending.extend(op.errors.iter().map(String::as_str));
                 pending.extend(
@@ -109,7 +122,8 @@ impl Model {
         service: &ResolvedService,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        let seen = self.service_closure(vec![root]);
+        // Keep rejected edges when collecting the remaining entity diagnostics.
+        let seen = self.service_closure(vec![root], false);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
         for &id in &seen {
