@@ -613,9 +613,13 @@ impl Inheritance<'_> {
         &mut self,
         members: &[ResolvedMember],
         slots: &HashMap<&str, (usize, usize)>,
+        is_elided: impl Fn(&str) -> bool,
     ) {
-        // An elision supplied solely by a mixin has no independent target.
-        let local = members.iter().filter(|field| !field.target.is_empty());
+        // An inherited elision is an override even if a resource also supplies its target.
+        let local = members.iter().filter(|field| {
+            !(field.target.is_empty()
+                || slots.contains_key(field.name.as_str()) && is_elided(&field.name))
+        });
         if local
             .clone()
             .any(|field| slots.contains_key(field.name.as_str()))
@@ -1246,7 +1250,7 @@ impl Model {
                 }
             }
         }
-        inheritance.record_declarations(local.members(), &slots);
+        inheritance.record_declarations(local.members(), &slots, &is_elided);
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
                 if !inheritance.ambiguous.contains(&field.name)
