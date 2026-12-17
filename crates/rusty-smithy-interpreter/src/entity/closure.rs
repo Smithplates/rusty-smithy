@@ -4,7 +4,8 @@ use rusty_smithy_ast::SimpleType;
 
 use super::{Report, ResolvedService};
 use crate::{
-    DiagnosticKind, Model, ResolvedMember, ResolvedShape, UNIT, metadata, prelude, schema,
+    DiagnosticKind, Model, ResolvedMember, ResolvedShape, UNIT, aggregate::MemberCaseConflicts,
+    metadata, prelude, schema,
 };
 
 impl Model {
@@ -80,11 +81,13 @@ impl Model {
     }
 
     // Follow effective shapes, not mixin declarations or implicit operation Unit.
+    // Supplying aggregate conflicts enables checked edges for index validation.
     pub(crate) fn service_closure<'a>(
         &'a self,
         mut pending: Vec<&'a str>,
-        check_targets: bool,
+        case_conflicts: Option<&MemberCaseConflicts<'_>>,
     ) -> BTreeSet<&'a str> {
+        let check_targets = case_conflicts.is_some();
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if id.is_empty() || !seen.insert(id) {
@@ -110,14 +113,18 @@ impl Model {
                     .then_some(target)
                 }));
             } else if !matches!(shape, ResolvedShape::Enum(..)) {
+                let rejected = case_conflicts.and_then(|conflicts| conflicts.get(id));
                 pending.extend(
                     shape
                         .members()
                         .iter()
-                        .filter(|member| {
-                            !check_targets || self.is_closure_member(id, shape, member)
+                        .enumerate()
+                        .filter(|(index, member)| {
+                            !check_targets
+                                || (rejected.is_none_or(|positions| !positions.contains(index))
+                                    && self.is_closure_member(id, shape, member))
                         })
-                        .map(|member| member.target.as_str()),
+                        .map(|(_, member)| member.target.as_str()),
                 );
             }
         }
@@ -155,7 +162,7 @@ impl Model {
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         // Keep rejected edges when collecting the remaining entity diagnostics.
-        let seen = self.service_closure(vec![root], false);
+        let seen = self.service_closure(vec![root], None);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
         for &id in &seen {

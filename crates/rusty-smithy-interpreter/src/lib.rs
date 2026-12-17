@@ -493,11 +493,11 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         aggregate.align_inline(&model.shapes);
     }
     model.check_enums(&ordered, &origins, emit)?;
-    model.check_indexes(&declarations, &index_locations, emit)?;
-    model.check_aggregates(&ordered, emit)?;
+    let case_conflicts = model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &origins, emit)?;
-    model.check_trait_values(&origins, &invalid_mixins, emit)?;
     entities.check(&model, &declarations, emit)?;
+    model.check_indexes(&declarations, &index_locations, &case_conflicts, emit)?;
+    model.check_trait_values(&origins, &invalid_mixins, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }

@@ -193,6 +193,55 @@ fn explicit_protocol_indexes(source: &str) -> String {
         .replace("5. ", "@smithy.protocols#idx(5) ")
 }
 
+#[test_case("resources: [A]", r#", "resources": [{"target": "example#A"}]"#, &[DiagnosticKind::ResourceCycle("example#A".into()), DiagnosticKind::MultipleBindings("example#A".into()), DiagnosticKind::MissingIndex("example#Request$x".into())]; "cycle precedes missing index")]
+#[test_case("", "", &[DiagnosticKind::MissingIndex("example#Request$x".into())]; "acyclic closure still requires index")]
+fn checks_containment_before_index_continuity(
+    back_edge: &str,
+    json_back_edge: &str,
+    expected: &[DiagnosticKind],
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
+         @indexed service Api {{ resources: [A] }}\n\
+         resource A {{ resources: [B] }}\n\
+         resource B {{ operations: [Read]\n{back_edge} }}\n\
+         operation Read {{ input: Request }}\n\
+         structure Request {{ x: String }}\n\
+         structure Unrelated {{ @idx(2) y: String }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.message, expected[0].to_string());
+
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let (unrelated, closure) = report.diagnostics.split_last().unwrap();
+    assert_eq!(
+        unrelated.kind,
+        DiagnosticKind::IndexGap("example#Unrelated$y".into(), 1, 1)
+    );
+    assert_eq!(&source[unrelated.primary.span.clone()], "@idx(2)");
+    assert!(closure.iter().map(|d| &d.kind).eq(expected), "{closure:?}");
+    assert_eq!(first.span, closure[0].primary.span);
+
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "smithy.protocols#indexed":{{"type":"structure","traits":{{"smithy.api#trait":{{}}}}}},
+            "example#Api":{{"type":"service","resources":[{{"target":"example#A"}}],"traits":{{"smithy.protocols#indexed":{{}}}}}},
+            "example#A":{{"type":"resource","resources":[{{"target":"example#B"}}]}},
+            "example#B":{{"type":"resource","operations":[{{"target":"example#Read"}}]{json_back_edge}}},
+            "example#Read":{{"type":"operation","input":{{"target":"example#Request"}}}},
+            "example#Request":{{"type":"structure","members":{{"x":{{"target":"smithy.api#String"}}}}}}
+        }}}}"#
+    );
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&json).unwrap_err(),
+        first.message
+    );
+}
+
 #[test_case("eventHeader", "Update$key", "Update$key"; "numeric event header")]
 #[test_case("eventPayload", "Update$body", "Update$body"; "numeric event payload")]
 #[test_case("streaming", "SubscribeInput$data", "Data"; "numeric streaming blob")]
@@ -623,6 +672,67 @@ fn rejected_member_edges_do_not_require_indexes(definition: &str, expected: &Dia
     let first = assemble(&files).unwrap_err();
     assert_eq!(first.message, expected.to_string());
     assert_eq!(first.span, error.primary.span);
+}
+
+#[test_case(
+    "structure Request { @idx(1) x: String, @idx(1) X: Extra }",
+    "",
+    &[DiagnosticKind::MemberCaseConflict("example#Request$X".into(), "example#Request$x".into())],
+    "X"; "collision suppresses duplicate index and rejected edge"
+)]
+#[test_case(
+    "@mixin structure Fields { x: String }\n\
+     structure Request with [Fields] { @idx(1) X: Extra }\napply Request$x @idx(1)",
+    "",
+    &[DiagnosticKind::MemberCaseConflict("example#Request$X".into(), "example#Request$x".into())],
+    "X"; "effective collision with inherited member"
+)]
+#[test_case(
+    "structure Request { @idx(1) x: String, @idx(2) distinct: Extra }",
+    "",
+    &[DiagnosticKind::MissingIndex("example#Extra$y".into())],
+    "y"; "distinct indexed member requires target indexes"
+)]
+#[test_case(
+    "structure Request { @idx(1) x: Extra, @idx(1) X: Rejected }",
+    "structure Rejected { y: String }\nstructure Standalone { @idx(2) x: String }",
+    &[
+        DiagnosticKind::MemberCaseConflict("example#Request$X".into(), "example#Request$x".into()),
+        DiagnosticKind::MissingIndex("example#Extra$y".into()),
+        DiagnosticKind::IndexGap("example#Standalone$x".into(), 1, 1),
+    ],
+    "X"; "accepted edge and standalone index still checked"
+)]
+fn member_case_collisions_precede_index_validation(
+    request: &str,
+    extra: &str,
+    expected: &[DiagnosticKind],
+    first_span: &str,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#indexed\n\
+         use smithy.protocols#idx\n\
+         @indexed service Api {{ operations: [Read] }}\n\
+         operation Read {{ input: Request }}\n\
+         structure Extra {{ y: String }}\n{request}\n{extra}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|d| &d.kind)
+            .collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.message, expected[0].to_string());
+    assert_eq!(first.span, report.diagnostics[0].primary.span);
+    assert_eq!(&source[first.span], first_span);
 }
 
 #[test_case("", None; "reachable enum needs no indexes")]

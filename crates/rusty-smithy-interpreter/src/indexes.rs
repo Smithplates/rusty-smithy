@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model,
-    ResolvedShape, SimpleType, SourceRange, Traits, metadata::parse_exact_decimal_i32, prelude,
+    ResolvedShape, SimpleType, SourceRange, Traits, aggregate::MemberCaseConflicts,
+    metadata::parse_exact_decimal_i32, prelude,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -64,20 +65,22 @@ fn check_index<E>(
 
 impl Model {
     /// Check effective protocol indexes in a constructed or deserialized model.
+    /// Call after [`Self::validate_aggregates`].
     ///
     /// # Errors
     /// Returns the first invalid application or non-contiguous member set.
     pub fn validate_indexes(&self) -> Result<(), Kind> {
-        self.visit_index_errors(&mut |_, kind| Err(kind))
+        self.visit_index_errors(&MemberCaseConflicts::new(), &mut |_, kind| Err(kind))
     }
 
     pub(super) fn check_indexes<E>(
         &self,
         declarations: &Declarations<'_>,
         index_locations: &IndexLocations,
+        case_conflicts: &MemberCaseConflicts<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_index_errors(&mut |id, kind| {
+        self.visit_index_errors(case_conflicts, &mut |id, kind| {
             let locations = match kind {
                 Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => {
                     index_locations.get(INDEXED)
@@ -108,6 +111,7 @@ impl Model {
 
     fn visit_index_errors<E>(
         &self,
+        case_conflicts: &MemberCaseConflicts<'_>,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
@@ -130,7 +134,7 @@ impl Model {
                 }
             }
         }
-        for id in self.service_closure(indexed_services, true) {
+        for id in self.service_closure(indexed_services, Some(case_conflicts)) {
             let _ = candidates.entry(id).or_default();
         }
         for (id, mut applications) in candidates {
@@ -138,7 +142,9 @@ impl Model {
             let is_structure = matches!(shape, Some(ResolvedShape::Structure(_)));
             let eligible = (is_structure || matches!(shape, Some(ResolvedShape::Union(_))))
                 && !self.is_mixin(id);
-            if !eligible && applications.is_empty() {
+            // An ambiguous member set cannot establish continuity.
+            let check_continuity = eligible && !case_conflicts.contains_key(id);
+            if !check_continuity && applications.is_empty() {
                 continue;
             }
             let mut indexes = Vec::new();
@@ -149,7 +155,8 @@ impl Model {
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
-                    if eligible && !self.index_exempt(is_structure, traits, &member.target) {
+                    if check_continuity && !self.index_exempt(is_structure, traits, &member.target)
+                    {
                         missing.push(key);
                     }
                     continue;
@@ -166,7 +173,7 @@ impl Model {
             for key in applications {
                 emit(key, Kind::IndexTarget(key.into()))?;
             }
-            if invalid {
+            if invalid || !check_continuity {
                 continue;
             }
             missing.sort_unstable();
