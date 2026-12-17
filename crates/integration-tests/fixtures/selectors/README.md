@@ -126,6 +126,10 @@ Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
 
+Rust consumes the projection even for `[]|(values)|(first)`, so the
+absent result cannot equal an empty set under `{=}`. Pinned Java stops
+at the empty projection and still compares it as a set.
+
 ### Numeric spelling
 
 For `x: {a:[1e0],b:[1.0]}`, Rust and pinned Java render both nodes as

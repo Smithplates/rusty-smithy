@@ -676,6 +676,8 @@ fn scoped_conjunction(value: &str, accepted: bool) {
 #[test_case("@{a|(values)} {<<} @{b|(values)}", true; "proper subset")]
 #[test_case("@{a|(values)} {<<} @{c|(values)} i", false; "equal sets not proper subset")]
 #[test_case("@{a|(values)|(first)} {=} @{a|(values)}", false; "first consumes projection")]
+#[test_case("@{empty|(values)|(first)} {=} @{empty|(values)}", false; "first consumes empty projection")]
+#[test_case("@{empty|(values)|name|(first)} {=} @{empty|(values)}", false; "first after empty projected lookup")]
 #[test_case("@{a|(values)} = @{b|(values)}", true; "scalar comparison crosses projections")]
 #[test_case("@{b|(values)} != @{b|(values)}", true; "existential inequality")]
 #[test_case("@{a|(length)} = 1, @{b|(length)}", true; "computed rhs alternative")]
@@ -688,29 +690,32 @@ fn scoped_operands(assertion: &str, accepted: bool) {
 }
 
 #[test_case("@{b|(values)} {=} @{b|(values)} i", false; "null never equals null")]
+#[test_case("@{b|(values)} = @{onlyNull|(values)}", false; "scalar equality skips projected nulls")]
 #[test_case("@{b|(values)} {<} @{a|(values)} i", false; "null prevents subset")]
 #[test_case("@{a|(values)} {<<} @{b|(values)} i", true; "extra null prevents reverse subset")]
 #[test_case("@{b|(values)} {!=} @{b|(values)}", true; "null prevents case sensitive equality")]
 fn scoped_null_membership(assertion: &str, accepted: bool) {
     check_document_selector(
-        r#"{a:["x"],b:[null,"X"]}"#,
+        r#"{a:["x"],b:[null,"X"],onlyNull:[null]}"#,
         &format!("[@trait|example#info|x: {assertion}]"),
         accepted,
     );
 }
 
-#[test]
-fn large_case_insensitive_projection_equality() {
+#[test_case("{=}", "item", true; "set equality")]
+#[test_case("=", "other", false; "disjoint scalar equality")]
+#[test_case("=", "item", true; "overlapping scalar equality")]
+fn large_case_insensitive_projection_equality(operator: &str, prefix: &str, accepted: bool) {
     let mut left = String::new();
     let mut right = String::new();
     for index in 0..8000 {
         write!(left, "\"Item{index}\",").unwrap();
-        write!(right, "\"item{}\",", 7999 - index).unwrap();
+        write!(right, "\"{prefix}{}\",", 7999 - index).unwrap();
     }
     check_document_selector(
         &format!("{{a:[{left}],b:[{right}]}}"),
-        "[@trait|example#info|x: @{a|(values)} {=} @{b|(values)} i]",
-        true,
+        &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
+        accepted,
     );
 }
 
