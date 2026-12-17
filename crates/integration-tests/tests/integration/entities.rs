@@ -904,8 +904,8 @@ structure Item {{{members}}}"
 #[test_case("collectionOperations: [O]", "Data", "Envelope", "@nestedProperties", r#"@property(name:"ghost") bad: String title: String"#, &["ghost"]; "input envelope and explicit output element")]
 #[test_case("collectionOperations: [O]", "Envelope", "Data", "@nestedProperties", r#"@required @resourceIdentifier("ghost") bad: String title: String"#, &["ghost"]; "output envelope and explicit input element")]
 #[test_case("create: O collectionOperations: [O]", "Envelope", "Data", "@nestedProperties", "title: Integer", &["title"]; "create output and explicit input element")]
-#[test_case("list: O", "Data", "Envelope", "", r#"@resourceIdentifier("id") bad: String @property(name:"ghost") label: String title: Integer"#, &["id","ghost"]; "input envelope and inferred output element")]
-#[test_case("list: O", "Explicit", "Envelope", "", r#"@resourceIdentifier("id") bad: String title: Integer"#, &["id","title"]; "explicit and inferred elements")]
+#[test_case("list: O", "Data", "Envelope", "", r#"@resourceIdentifier("id") bad: String @property(name:"ghost") label: String title: Integer"#, &["id","ghost","selector smithy.api#resourceIdentifier on ns#Data$bad"]; "input envelope and inferred output element")]
+#[test_case("list: O", "Explicit", "Envelope", "", r#"@resourceIdentifier("id") bad: String title: Integer"#, &["id","title","selector smithy.api#resourceIdentifier on ns#Data$bad"]; "explicit and inferred elements")]
 #[test_case("create: O collectionOperations: [O]", "Nested", "Envelope", "@nestedProperties", "@required id: String title: Integer", &["id","title"]; "nested structure and explicit element")]
 #[test_case("collectionOperations: [O]", "Data", "Envelope", "@nestedProperties", r#"@property(name:"ghost") a: String @property(name:"ghost") b: String title: String"#, &["ghost","ghost","ghost"]; "two invalid aliases and one conflict")]
 #[test_case("collectionOperations: [O]", "Data", "Envelope", "@nestedProperties", r#"@notProperty @property(name:"title") label: String"#, &[]; "element alias still supplies property")]
@@ -920,13 +920,17 @@ fn overlapping_carriers(
     errors: &[&str],
 ) {
     let traits = if roles == "list: O" { "@readonly" } else { "" };
+    let extra = match input {
+        "Explicit" => "structure Explicit {@nestedProperties items: Items}",
+        "Nested" => "structure Nested {@nestedProperties data: Data}",
+        _ => "",
+    };
     let source = format!(
         "{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} {roles}}}
 {traits} operation O {{input: {input} output: {output}}}
 structure Data {{{members}}}
 structure Envelope {{{marker} items: Items}}
-structure Explicit {{@nestedProperties items: Items}}
-structure Nested {{@nestedProperties data: Data}}
+{extra}
 list Items {{member: Data}}"
     );
     assert_resource_fields(&source, errors);
@@ -1024,6 +1028,11 @@ fn assert_resource_fields(source: &str, errors: &[&str]) {
         .iter()
         .map(|d| match &d.kind {
             DiagnosticKind::InvalidResourceField(name) => name.clone(),
+            DiagnosticKind::InvalidTraitTarget {
+                target, trait_id, ..
+            } => {
+                format!("selector {trait_id} on {target}")
+            }
             DiagnosticKind::InvalidTraitValue {
                 target, trait_id, ..
             } => {

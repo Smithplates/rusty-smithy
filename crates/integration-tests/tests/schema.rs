@@ -14,15 +14,15 @@ use test_case::test_case;
 const HEADER: &str = "$version: \"2.0\"\nnamespace example.schema\n";
 const SCHEMA: &str = include_str!("../fixtures/traits/schema.smithy");
 
-#[test_case(r#"@mixin structure M { @enum([{value:"x"}]) v: String }
-apply M$v @enum([{value:"y",documentation:Missing}])
-@trait structure t with [M] {}
-@t(v:"y") string S"#; "inherited partial enum")]
-#[test_case(r#"@mixin structure M { @enum([{value:"x"}]) v: String }
-apply M$v @enum([{value:"y",documentation:Missing}])
-@mixin structure Middle with [M] {}
-@trait structure t with [Middle] {}
-@t(v:"y") string S"#; "transitive partial enum")]
+#[test_case(r#"@mixin @enum([{value:"x"}]) string M
+apply M @enum([{value:"y",documentation:Missing}])
+@trait string t with [M]
+@t("y") string S"#; "inherited partial enum")]
+#[test_case(r#"@mixin @enum([{value:"x"}]) string M
+apply M @enum([{value:"y",documentation:Missing}])
+@mixin string Middle with [M]
+@trait string t with [Middle]
+@t("y") string S"#; "transitive partial enum")]
 #[test_case(r#"@trait @enum([{value:"x"}]) string t
 apply t @enum([{value:"y",documentation:Missing}])
 @t("y") string S"#; "enum missing last")]
@@ -51,15 +51,15 @@ fn incomplete_array_reports_only_resolution(body: &str) {
     drop(assemble(&[("schema", &fixed)]).unwrap());
 }
 
-#[test_case("with [M] { @enum([{value:\"x\"}]) v: String }"; "local override")]
-#[test_case("with [M, Other] {}"; "later parent override")]
+#[test_case("@enum([{value:\"x\"}]) string t with [M]"; "local override")]
+#[test_case("string t with [M, Other]"; "later parent override")]
 fn complete_enum_overrides_partial_parent(consumer: &str) {
     let doc = parse_document(&format!(
-        r#"{HEADER}@mixin structure M {{ @enum([{{value:"x"}}]) v: String }}
-apply M$v @enum([{{value:"y",documentation:Missing}}])
-@mixin structure Other {{ @enum([{{value:"x"}}]) v: String }}
-@trait structure t {consumer}
-@t(v:"y") string S"#
+        r#"{HEADER}@mixin @enum([{{value:"x"}}]) string M
+apply M @enum([{{value:"y",documentation:Missing}}])
+@mixin @enum([{{value:"x"}}]) string Other
+@trait {consumer}
+@t("y") string S"#
     ))
     .unwrap();
     let report = assemble_with_diagnostics(&[("schema", &doc)]);
