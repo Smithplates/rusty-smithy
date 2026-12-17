@@ -615,6 +615,100 @@ map Table {{ @mark key: {key}, value: String }}
     check_errors(&source, &errors);
 }
 
+#[test_case(
+    "structure Request { @mark value: Unit }", "> member:test(> [id=smithy.api#Unit])",
+    "Request$value", Some((Kind::UnitTarget("example#Request$value".into()), "Unit")), true;
+    "structure unit is ineligible"
+)]
+#[test_case(
+    "structure Request { @mark value: Unit }",
+    "> member:is(:test(> [id=smithy.api#Unit]), :not(> [id=smithy.api#Unit]))",
+    "Request$value", Some((Kind::UnitTarget("example#Request$value".into()), "Unit")), true;
+    "excluded member edge still defeats negation"
+)]
+#[test_case(
+    "structure Request { items: Items }\nlist Items { @mark member: Unit }",
+    "> member > list > member:test(> [id=smithy.api#Unit])",
+    "Items$member", Some((Kind::UnitTarget("example#Items$member".into()), "Unit")), true;
+    "list unit is ineligible"
+)]
+#[test_case(
+    "structure Request { table: Table }\nmap Table { key: String, @mark value: Unit }",
+    "> member > map > member:test(> [id=smithy.api#Unit])",
+    "Table$value", Some((Kind::UnitTarget("example#Table$value".into()), "Unit")), true;
+    "map value unit is ineligible"
+)]
+#[test_case(
+    "structure Request { @mark value: String }", "> member:test(> string)",
+    "Request$value", None, false; "valid structure member"
+)]
+#[test_case(
+    "structure Request { @mark value: Absent }", "> member:test(> [id=example#Absent] dataType)",
+    "Request$value", Some((Kind::UnknownTarget("example#Absent".into()), "Absent")), false;
+    "declared member placeholder is preserved"
+)]
+#[test_case(
+    "structure Request { choice: Choice }\nunion Choice { @mark empty: Unit }",
+    "> member > union > member:test(> [id=smithy.api#Unit])",
+    "Choice$empty", None, false; "union unit remains eligible"
+)]
+#[test_case(
+    "structure Request { choice: Choice }\nenum Choice { @mark A }",
+    "> member > enum > member:not(>)", "Choice$A", None, false; "enum member has no target edge"
+)]
+#[test_case(
+    "structure Request { choice: Choice }\nintEnum Choice {\n    @mark A = 1\n}",
+    "> member > intEnum > member:not(>)", "Choice$A", None, false;
+    "intEnum member has no target edge"
+)]
+fn declared_operation_evidence_checks_aggregate_members(
+    shapes: &str,
+    suffix: &str,
+    target: &str,
+    finding: Option<(Kind, &str)>,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure {suffix}"
+    );
+    let extra = if rejected {
+        ""
+    } else {
+        "service Other { resources: [Text] }\nstring Text"
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Request }}
+{shapes}
+{extra}
+"#
+    );
+    let mut errors: Vec<_> = finding.into_iter().collect();
+    errors.push(missing_operation());
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: format!("example#{target}"),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    } else {
+        errors.push((
+            Kind::InvalidRelationship {
+                property: "resources",
+                target: "example#Text".into(),
+            },
+            "Text",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("@mixin ", "operations: [Read]", "-[operation]-> operation", true; "mixin operation")]
 #[test_case("@mixin ", "collectionOperations: [Read]", "-[collectionOperation]-> operation", true; "mixin collection operation")]
 #[test_case("@mixin ", "read: Read", "-[read]-> operation", true; "mixin lifecycle operation")]
