@@ -247,6 +247,15 @@ scope also fails, even if the assertion tests absence with `?= false`.
 Java rejected `@{}` and a dangling `&&` while creating the trait. Rust
 reports `InvalidTraitSelector` once per malformed definition.
 
+Java `4a9450b` accepts `[trait]` and `[@trait: x = x]` on inputs with or
+without traits. Rust also keeps the trait map present during recovery,
+with optional entries. For errors, Java accepts the negations of scoped
+`1 > @{trait|(length)}` and `0 = @{trait|(length)}`, and accepts
+`@{trait|(keys)|name} != @{trait|(length)}`, with one or two traits.
+Rust establishes the same results when the error is unresolved, even when
+the impossible count equality has an absent operand as another alternative.
+Java reports only unresolved references when the targets are missing.
+
 Scalar comparisons test any pair of projected values. Set operators compare
 whole projections: `{<}` subset, `{<<}` proper subset, `{=}` equality,
 `{!=}` negated equality. Java accepted `["x","x"]` as a proper subset of

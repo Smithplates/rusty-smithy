@@ -402,6 +402,17 @@ fn incomplete_relationship_preserves_independent_errors(
     check_incomplete_relationship(selector, body, None, rejected);
 }
 
+#[test_case("error", MISSING_ERROR, ":not([@: 1 > @{trait|(length)}])", false; "count on the right cannot fall below one")]
+#[test_case("error", MISSING_ERROR, ":not([@: 0 = @{trait|(length)}])", false; "count on the right cannot equal zero")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(length)} = @{id|member}, 0])", false; "absent alternative does not hide impossible count equality")]
+#[test_case("error", MISSING_ERROR, ":not([@: 1 >= @{trait|(length)}])", true; "count on the right may equal one")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|name} != @{trait|(length)}]", false; "projected error trait name differs from the count")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(values)} != @{trait|(length)}]", false; "projected error trait value differs from the count")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(values)|(length)} != @{trait|(length)}]", true; "projected error trait length might equal the count")]
+#[test_case("input", MISSING_INPUT, "[trait]", false; "unresolved input has a trait map")]
+#[test_case("input", MISSING_INPUT, "[@trait: x = x]", false; "unresolved input has a trait map scope")]
+#[test_case("input", MISSING_INPUT, "[@trait: @{(length)} >= 0]", false; "unresolved input has a nonnegative trait count")]
+#[test_case("input", MISSING_INPUT, "[@trait: @{(length)} > 0]", true; "unresolved input trait map can be empty")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} ?= true]", false; "first projected length is guaranteed")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} = 6]", true; "first projected length can belong to another trait")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)} ?= false]", true; "a leading null is possible but not guaranteed")]

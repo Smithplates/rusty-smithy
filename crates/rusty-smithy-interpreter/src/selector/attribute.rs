@@ -44,7 +44,7 @@ enum Part<'a> {
     PositiveLength,
     Traits(&'a Traits),
     RequiredTrait(&'a str, &'a str),
-    OptionalTraits,
+    UnknownTraits,
     UnknownNode,
     Node(&'a Value),
     Length(usize),
@@ -70,7 +70,7 @@ impl Part<'_> {
             (
                 Self::Traits(_)
                     | Self::RequiredTrait(..)
-                    | Self::OptionalTraits
+                    | Self::UnknownTraits
                     | Self::UnknownNode
                     | Self::Node(Value::Object(_)),
                 Segment::Keys | Segment::Values
@@ -96,7 +96,7 @@ impl Part<'_> {
                 Some(id) => out.push(Self::RequiredTrait(id, value?)),
                 None => match vertex.traits.as_deref() {
                     Some(map) => out.push(Self::Traits(map)),
-                    None => *optional = Some(Self::OptionalTraits),
+                    None => out.push(Self::UnknownTraits),
                 },
             },
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
@@ -111,7 +111,7 @@ impl Part<'_> {
                 Self::RequiredTrait(..) | Self::UnknownLength | Self::PositiveLength,
                 Segment::Length,
             ) => out.push(Self::PositiveLength),
-            (Self::PartialId(_) | Self::UnknownText | Self::OptionalTraits, Segment::Length) => {
+            (Self::PartialId(_) | Self::UnknownText | Self::UnknownTraits, Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::RequiredTrait(id, _), Segment::Keys) => {
@@ -149,11 +149,11 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::OptionalTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
+            (Self::UnknownTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
             (Self::UnknownNode, Segment::Keys) => *optional = Some(Self::UnknownText),
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength),
             (Self::RequiredTrait(..), Key(_))
-            | (Self::OptionalTraits | Self::UnknownNode, Segment::Values | Key(_)) => {
+            | (Self::UnknownTraits | Self::UnknownNode, Segment::Values | Key(_)) => {
                 *optional = Some(Self::UnknownNode);
             }
             (Self::Node(Value::Object(map)), Segment::Keys) => {
@@ -205,7 +205,7 @@ impl Part<'_> {
             | Self::UnknownLength
             | Self::PositiveLength
             | Self::UnknownNode
-            | Self::OptionalTraits
+            | Self::UnknownTraits
             | Self::RequiredTrait(..) => true,
             _ => false,
         }
@@ -251,7 +251,7 @@ impl Part<'_> {
             | Self::UnknownText
             | Self::UnknownLength
             | Self::UnknownNode
-            | Self::OptionalTraits
+            | Self::UnknownTraits
             | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             _ => "",
@@ -323,6 +323,33 @@ impl<'a> Resolved<'a> {
 
     fn has_parts(&self) -> Option<bool> {
         (!self.parts.is_empty() || self.optional.is_none()).then_some(!self.parts.is_empty())
+    }
+
+    // A projected length can have any value from the weakest bound upward.
+    fn may_match_unknown(&self, other: &Self, operator: &str, reversed: bool) -> bool {
+        let mut minimum = None;
+        let required = self.parts.iter().map(|part| (part, false));
+        let optional = self.optional.iter().map(|part| (part, true));
+        for (part, optional) in required.chain(optional) {
+            if let Some(bound) = part.minimum_length() {
+                minimum = Some(minimum.map_or(bound, |n: usize| n.min(bound)));
+            } else if optional || part.is_unknown() {
+                return other.has_parts() != Some(false);
+            }
+        }
+        minimum.is_some_and(|bound| {
+            other.parts.iter().chain(&other.optional).any(|part| {
+                part.is_unknown()
+                    || match (operator, reversed) {
+                        ("=", _) => part
+                            .text(false)
+                            .is_some_and(|text| is_possible_length(&text, bound)),
+                        ("<" | "<=", false) => compare(&Part::Length(bound), part, operator, false),
+                        (">" | ">=", true) => compare(part, &Part::Length(bound), operator, false),
+                        _ => part.number().is_some(),
+                    }
+            })
+        })
     }
 
     fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
@@ -431,28 +458,16 @@ impl Comparison<'_> {
         if self.matches(lhs, scope) {
             return Some(true);
         }
-        if lhs.optional.is_some() {
-            return None;
-        }
-        if let [part] = lhs.parts.as_slice()
-            && let Some(minimum) = part.minimum_length()
-        {
-            let impossible = self.values.iter().all(|value| {
-                let Operand::Literal(text) = value else {
-                    return false;
+        if matches!(self.operator, "=" | "<" | "<=" | ">" | ">=") {
+            let lhs_uncertain = lhs.is_uncertain();
+            let possible = self.values.iter().any(|value| {
+                let Some(rhs) = value.resolve(scope) else {
+                    return lhs.has_parts() != Some(false);
                 };
-                match self.operator {
-                    "=" => !is_possible_length(text, minimum),
-                    "<" | "<=" => !compare(
-                        &Part::Length(minimum),
-                        &Part::Text(text),
-                        self.operator,
-                        self.insensitive,
-                    ),
-                    _ => false,
-                }
+                lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false)
+                    || rhs.may_match_unknown(lhs, self.operator, true)
             });
-            return impossible.then_some(false);
+            return (!possible).then_some(false);
         }
         let rhs_matters = !lhs.parts.is_empty() || self.operator.starts_with('{');
         let uncertain = lhs.is_uncertain()
@@ -497,18 +512,23 @@ impl Comparison<'_> {
             if count == 0 {
                 return false;
             }
+            let only_text = (self.operator == "!=" && count == 1)
+                .then(|| left.0.iter().flatten().next())
+                .flatten();
             return values.any(|value| {
-                value
-                    .parts
-                    .iter()
-                    .filter_map(|part| part.text(self.insensitive))
-                    .any(|text| {
+                value.parts.iter().any(|part| {
+                    if let Some(text) = part.text(self.insensitive) {
                         if self.operator == "=" {
-                            left.0.contains(&Some(text))
-                        } else {
-                            count > 1 || !left.0.contains(&Some(text))
+                            return left.0.contains(&Some(text));
                         }
-                    })
+                        return count > 1 || !left.0.contains(&Some(text));
+                    }
+                    self.operator == "!="
+                        && part.minimum_length().is_some_and(|minimum| {
+                            count > 1
+                                || only_text.is_some_and(|text| !is_possible_length(text, minimum))
+                        })
+                })
             });
         }
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
