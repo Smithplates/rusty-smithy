@@ -964,12 +964,30 @@ impl Graph<'_> {
         target: usize,
     ) -> bool {
         // Stop estimating as soon as probing from the target is cheaper.
-        let mut budget = self.nodes[target].edges(!reverse).len();
+        let node = &self.nodes[target];
+        let incoming = node.edges(!reverse);
+        // `bound` always walks from resource to owner. Probe the owner's
+        // outgoing resource edges even for a forward selector.
+        let children = if labels.contains(&"bound") {
+            node.edges(false)
+        } else {
+            &[]
+        };
+        let mut budget = incoming.len() + children.len();
         for &i in starts {
-            let Some(left) = budget.checked_sub(self.nodes[i].edges(reverse).len() + 1) else {
-                return self.nodes[target]
-                    .neighbors(!reverse, labels)
-                    .any(|i| starts.contains(&i));
+            let source = &self.nodes[i];
+            let extra = if !reverse && labels.contains(&"bound") {
+                source.edges(true).len()
+            } else {
+                0
+            };
+            let Some(left) = budget.checked_sub(source.edges(reverse).len() + extra + 1) else {
+                return incoming.iter().any(|&(label, j)| {
+                    starts.contains(&j)
+                        && graph::is_selected_label(self.nodes[j].kind, label, labels)
+                }) || children.iter().any(|&(label, j)| {
+                    label == "resource" && self.nodes[j].kind == "resource" && starts.contains(&j)
+                });
             };
             budget = left;
         }
@@ -1423,6 +1441,8 @@ mod tests {
     #[test]
     fn generated_prelude_selectors_parse_and_evaluate() {
         let model = Model {
+            mixins: BTreeMap::new(),
+            inherited: BTreeMap::new(),
             shapes: BTreeMap::new(),
             traits: BTreeMap::new(),
             metadata: BTreeMap::new(),

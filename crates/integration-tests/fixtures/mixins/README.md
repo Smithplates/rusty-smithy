@@ -7,8 +7,10 @@ documentation and applies `required` to the inherited `left` member.
 [Pinned Java](https://github.com/smithy-lang/smithy/tree/4a9450b5a32d46e16cec876c0c1c0ec0948d593a)
 produces identical `expected/` files in either input order. It emits both
 member changes as `apply` entries. For these 2.0 inputs, change only the
-generated IDL version header from 2.1 to 2.0 before parsing. Compare effective
-models: Rust retains mixin declarations but writes flattened consumers.
+generated IDL version header from 2.1 to 2.0 before parsing. Both writers
+preserve direct mixins and emit overrides as member `apply` entries.
+`../assembly/check.sh` checks the ordered JSON and effective models through
+four alternating Rust/Java hops for each format.
 
 Both implementations accept JSON list and map consumers with inherited members
 only and reject inherited operation errors that are private to another namespace.

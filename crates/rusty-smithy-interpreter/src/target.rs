@@ -72,8 +72,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             origins: BTreeMap::new(),
             model: Model {
                 shapes,
-                metadata: BTreeMap::new(),
-                traits: BTreeMap::new(),
+                ..Model::default()
             },
             ordered: Vec::new(),
             missing_members: BTreeMap::new(),

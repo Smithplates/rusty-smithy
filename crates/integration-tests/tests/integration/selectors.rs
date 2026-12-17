@@ -157,6 +157,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 
 #[test_case("resource:test(-[put]->)", "@noReplace @mark resource S { put: Missing }", false; "custom and prelude share a missing put")]
 #[test_case("resource:not(-[put]->)", "@mark resource S { put: Missing }", true; "declared missing put defeats negation")]
+#[test_case("resource:not(-[instanceOperation]->)", "@mark resource S { put: Missing }", true; "missing put guarantees instance binding")]
+#[test_case("resource:not(-[instanceOperation]->)", "@mark resource S { list: Missing }", false; "missing list does not guarantee instance binding")]
 #[test_case("resource:not(-[put]-> operation)", "@mark resource S { put: Missing }", true; "declared put requires an operation")]
 #[test_case("resource:not(:root(resource -[put]->))", "@mark resource S { put: Missing }", true; "root traversal sees declared put")]
 #[test_case("resource:not(-[put]-> resource)", "@mark resource S { put: Missing }", false; "declared put cannot supply a resource")]
@@ -295,6 +297,10 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("service:test(-[error]-> [trait|smithy.api#error ?= true])", "@mark service S { errors: [Missing] }", false; "missing service error requires qualified trait")]
 #[test_case("operation:test(-[error]-> -[trait]-> [id=smithy.api#error])", "@mark operation S { errors: [Missing] }", false; "missing error exposes required trait edge")]
 #[test_case("operation:test(-[input]-> string)", "@mark operation S { input: Missing }", true; "required input kind cannot match")]
+#[test_case("structure:test(-[mixin]-> structure)", "@mark structure S with [Missing] {}", false; "missing direct mixin has the consumer kind")]
+#[test_case("structure:test(-[mixin]-> union)", "@mark structure S with [Missing] {}", true; "missing direct mixin cannot change kind")]
+#[test_case("structure:test(-[mixin]-> [id|name=Other])", "@mark structure S with [Missing] {}", true; "missing direct mixin retains its name")]
+#[test_case("structure:test(-[mixin]-> structure)[id|name=Other]", "@mark structure S with [Missing] {}", true; "missing direct mixin cannot repair a wrong suffix")]
 #[test_case("structure:test(> member)", "@mark structure S with [Missing] {}", false; "failed mixin can supply a member")]
 #[test_case("structure:test(> member[id|member=''])", "@mark structure S with [Missing] {}", true; "failed mixin cannot supply an empty member name")]
 #[test_case("structure $fields(> member) [var|fields|id='']", "@mark structure S with [Missing] {}", true; "captured placeholder has no empty ID")]
@@ -533,6 +539,8 @@ fn separate_errors_cannot_complete_each_others_union(selector: &str) {
     assert_eq!(&text[error.primary.span.clone()], "@mark");
 }
 
+#[test_case("structure -[mixin]-> structure < member", "structure S with [example#Missing] {}", false; "missing direct mixin shares a compatible member target")]
+#[test_case("service -[mixin]-> service < member", "service S with [Missing] {}", true; "missing direct mixin cannot share an incompatible member target")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
 #[test_case("operation -[error]-> [trait|error] < member", "operation Go { errors: [Missing] }", false; "compatible member shares the required error vertex")]
 #[test_case(":root(member > :is([trait|error=client], [trait|error=server] < member)) :is(< member, member)", "operation Go { errors: [Missing] }", false; "shared member root converges")]
@@ -785,10 +793,18 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[@: a = a & b = b]"; "single ampersand")]
 #[test_case("[@: a = a &&]"; "dangling conjunction")]
 #[test_case("[@: a {>} b]"; "invalid set operator")]
-#[test_case("operation -[bogus]->"; "unknown relationship")]
-#[test_case(&format!("{}*{}", ":not(".repeat(200), ")".repeat(200)); "depth limit")]
+#[test_case("operation -[]->"; "empty relationship")]
+#[test_case("operation -[error,]->"; "missing relationship after comma")]
+#[test_case("operation <-[not-valid]-"; "malformed relationship identifier")]
+#[test_case(&format!("{}*{}", ":test(".repeat(100), ")".repeat(100)); "depth limit")]
 fn malformed_definition_is_reported_once(selector: &str) {
     let _ = check_malformed_selector(selector, "@mark string A\n@mark string B");
+}
+
+#[test]
+fn selector_at_nesting_limit() {
+    let selector = format!("{}*{}", ":test(".repeat(99), ")".repeat(99));
+    check_marked_selector(&selector, MARKED_STRING, None);
 }
 
 #[test]
@@ -943,6 +959,21 @@ fn service_graph_selects_operation(selector: &str) {
 #[test_case("service :topdown(*) operation", "Query", false; "collection operation excluded from topdown")]
 #[test_case("resource -[collectionOperation]-> operation", "Query", true; "direct collection operation edge")]
 #[test_case("resource -[operation]-> operation", "Query", false; "collection edge is not ordinary operation edge")]
+#[test_case("resource -[future]->", "Get", false; "unknown relationship emits nothing")]
+#[test_case("resource -[future,read]->", "Read", true; "unknown label does not suppress known label")]
+#[test_case("operation <-[future,read]-", "R", true; "reverse unknown and known labels")]
+#[test_case("resource -[bound]->", "Api", true; "deprecated resource owner")]
+#[test_case("service:in(-[resource]-> -[bound]->)", "Api", true; "membership follows resource back to owner")]
+#[test_case("operation:in(<-[operation]- -[instanceOperation]->)", "Get", true; "membership follows synthesized instance binding")]
+#[test_case("resource:in(-[operation]-> <-[instanceOperation]-)", "R", false; "membership cannot synthesize reverse instance bindings")]
+#[test_case("resource <-[bound]-", "Api", true; "deprecated bound ignores direction")]
+#[test_case("operation -[bound]->", "R", false; "operations do not emit bound")]
+#[test_case("resource -[instanceOperation]->", "Read", true; "instance lifecycle binding")]
+#[test_case("resource -[instanceOperation]->", "Get", true; "ordinary instance binding")]
+#[test_case("resource -[instanceOperation]->", "Query", false; "collection is not an instance binding")]
+#[test_case("operation <-[instanceOperation]-", "R", false; "instance binding starts at resource only")]
+#[test_case("resource -[bound,instanceOperation,collectionOperation]->", "Query", true; "synthetic and regular labels coexist")]
+#[test_case("resource >", "Api", false; "unlabeled edge excludes synthetic bound")]
 fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
     let body = format!(
         "service Api {{ resources: [R] }}\nresource R {{ identifiers: {{ id: String }} operations: [Get] read: Read collectionOperations: [Query] }}\n\

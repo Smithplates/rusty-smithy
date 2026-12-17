@@ -53,7 +53,7 @@ fn invalid_data(message: String) -> io::Error {
 /// Accepts versions `"2"` and `"2.0"` and preserves member order, array
 /// order and node number spellings. Empty trait sets are omitted.
 /// Expands ordered mixins and member `apply` entries into effective shapes
-/// and traits. Writers retain mixin declarations and emit flattened shapes.
+/// and traits. Writers retain direct mixins and member overrides.
 ///
 /// # Errors
 ///
@@ -180,10 +180,9 @@ mod tests {
             model.traits["ns#Child$x"]["smithy.api#documentation"],
             MetadataValue::String("override".into())
         );
-        let flattened = to_json_ast(&model).unwrap();
-        assert!(!flattened.contains(r#""mixins""#));
-        assert!(!flattened.contains(r#""apply""#));
-        assert_eq!(from_json_ast(&flattened).unwrap(), model);
+        let encoded = to_json_ast(&model).unwrap();
+        assert!(encoded.contains(r#""mixins":[{"target":"ns#Base"}]"#));
+        assert_eq!(from_json_ast(&encoded).unwrap(), model);
     }
 
     #[test_case("null", "sequence"; "null mixins")]

@@ -14,6 +14,76 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("structure:test(-[mixin]-> [id|name=Left])"; "direct parent")]
+#[test_case("structure:test(> [id|name=Right])"; "unlabeled traversal")]
+#[test_case("[id|name=Right] <-[mixin]-"; "reverse traversal")]
+#[test_case("structure:test(~> [id|name=Base])"; "transitive parent")]
+#[test_case("structure:not(-[mixin]-> [id|name=Base])"; "no transitive shortcut")]
+#[test_case("structure:test(> member:not(-[mixin]->))"; "effective member has no mixin edge")]
+fn retains_mixin_edges_across_interchange(selector: &str) {
+    let source = format!(
+        "{HEADER}@trait(selector: \"{selector}\") structure mark {{}}\n\
+         @mixin structure Base {{ x: String }}\n\
+         @mixin structure Left with [Base] {{}}\n\
+         @mixin structure Right with [Base] {{}}\n\
+         @mark structure S with [Right Left Right] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let original = assemble(&[("source", &doc)]).unwrap();
+    let mut model = original.clone();
+    for _ in 0..2 {
+        let json = to_json_ast(&model).unwrap();
+        assert!(
+            json.contains(r#""mixins":[{"target":"example#Right"},{"target":"example#Left"}]"#)
+        );
+        model = from_json_ast(&json).unwrap();
+        assert_eq!(model, original);
+        let files = to_idl(&model).unwrap();
+        let text = files.values().next().unwrap();
+        assert!(text.contains("structure S with [example#Right, example#Left]"));
+        let doc = parse_document(text).unwrap();
+        model = assemble(&[("roundtrip", &doc)]).unwrap();
+        assert_eq!(model, original);
+    }
+}
+
+#[test]
+fn preserves_explicit_override_equal_to_inherited_value() {
+    let source = format!(
+        "{HEADER}@mixin structure Base {{ @required x: String }}\n\
+         structure Child with [Base] {{}}\napply Child$x @required"
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("test", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert!(
+        json.contains(r#""example#Child$x":{"type":"apply","traits":{"smithy.api#required":{}}}"#)
+    );
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+}
+
+#[test_case("trait"; "changed inherited value")]
+#[test_case("edge"; "removed mixin relationship")]
+#[test_case("parent"; "unknown mixin")]
+fn rejects_inconsistent_mixin_transform(change: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin @documentation(\"base\") string Base\nstring Child with [Base]"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("test", &doc)]).unwrap();
+    match change {
+        "trait" => {
+            let traits = model.traits.get_mut("example#Child").unwrap();
+            *traits.get_mut("smithy.api#documentation").unwrap() = Value::String("edited".into());
+        }
+        "edge" => model.mixins.clear(),
+        "parent" => model.mixins.get_mut("example#Child").unwrap()[0] = "example#Absent".into(),
+        _ => unreachable!(),
+    }
+    assert!(to_json_ast(&model).is_err());
+    assert!(to_idl(&model).is_err());
+}
+
 #[test_case("structure T with [Empty] {}", &Kind::NotATrait("example#T".into()); "mixed non trait")]
 #[test_case("@trait @mixin structure T {}", &Kind::MixinTrait("example#T".into()); "trait mixin")]
 #[test_case("@trait @mixin structure T with [Empty] {}", &Kind::MixinTrait("example#T".into()); "mixed trait mixin")]

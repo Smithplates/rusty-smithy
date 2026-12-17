@@ -46,3 +46,4 @@ diff -ru rejected "$work/rejected"
 export SMITHY_ROUNDTRIP_DIR="$work"
 cargo test --locked -p integration-tests --test integration versions:: -- --ignored --test-threads=2
 cargo test --locked -p integration-tests --test integration assembly::live_interchange -- --ignored --exact
+cargo test --locked -p integration-tests --test integration assembly::live_mixin_exchange -- --ignored

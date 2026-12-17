@@ -1,5 +1,5 @@
+use rusty_smithy_ast::SimpleType;
 use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, number_prefix};
-use rusty_smithy_ast::{Lifecycle, SimpleType};
 
 use super::{
     Predicate, RecursiveCache, Selector, Step,
@@ -45,7 +45,7 @@ impl<'a> Parser<'a> {
     }
 
     fn sequence(&mut self, depth: usize) -> Option<Selector<'a>> {
-        if depth >= 64 {
+        if depth >= 100 {
             return None;
         }
         let mut steps = Vec::new();
@@ -184,24 +184,8 @@ impl<'a> Parser<'a> {
         let mut labels = Vec::new();
         loop {
             self.skip_space();
-            let label = self.identifier()?;
-            if !matches!(
-                label,
-                "member"
-                    | "trait"
-                    | "input"
-                    | "output"
-                    | "error"
-                    | "resource"
-                    | "operation"
-                    | "identifier"
-                    | "property"
-                    | "collectionOperation"
-            ) && Lifecycle::from_keyword(label).is_none()
-            {
-                return None;
-            }
-            labels.push(label);
+            // Unknown identifiers match no edges, not all edges.
+            labels.push(self.identifier()?);
             self.skip_space();
             if !self.take(",") {
                 break;

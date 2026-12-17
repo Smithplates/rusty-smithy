@@ -28,12 +28,13 @@ The [selector subset](https://smithy.io/2.0/spec/selectors.html) covers the
 generated prelude constraints, shape categories, all selector functions,
 forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
 paths including `(keys)`, `(values)`, `(first)` and `(length)`. Unknown functions
-yield no shapes as specified. Other attribute
-functions and unsupported relationship labels are errors. Java accepts
-unknown labels with a warning. The resolved model expands mixins without
-retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
-Nesting is capped at 64 levels including
-the outer expression (Java: 100). Traversal uses visited sets, not recursion
+yield no shapes as specified. Unsupported attribute functions are errors.
+Unknown relationship identifiers match no edges;
+Java also logs a warning. Each consumer retains a direct `mixin` edge to
+each declared parent. `>` selects direct parents, `<` selects direct
+consumers, and `~>` reaches ancestors transitively.
+Nesting is capped at 100 levels including the outer expression, matching
+Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes synthetic traits but retains
 documentation. Pinned Java and Rust both match `[trait|documentation]`
 on `smithy.api#required` and `smithy.api#http$method`.
@@ -47,6 +48,13 @@ on ID components and service versions. The selector specification says
 “characters” without specifying a unit. Like Java `4a9450b`, Rust counts
 UTF-16 code units for selector strings. Five `😀` characters match
 `[trait|documentation|(length)|(length)=2]` because `10` has two digits.
+
+Pinned Java's deprecated `bound` label selects a resource's containing
+service or resource in either direction. `instanceOperation` starts only
+at resources and includes ordinary operations, put, read, update and delete.
+For `resource R { read: Get }`, `resource -[instanceOperation]->` selects
+`Get`, but `operation <-[instanceOperation]-` does not select `R`.
+Neither synthetic label adds edges to unlabeled traversal.
 
 String comparators render numeric nodes from their exact value. Rust
 normalizes signed zero and redundant decimal zeros, and uses scientific
