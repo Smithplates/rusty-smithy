@@ -13,6 +13,33 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("structure B with [A] {}", "B$x", "", false; "invalid marker removes member")]
+#[test_case("@mixin structure Mid with [A] {}\nstructure B with [Mid] {}", "B$x", "", false; "invalid transitive parent")]
+#[test_case("structure B with [A] {}\n@mixin string Base", "B$x", "with [Base]", false; "early root reference")]
+#[test_case("structure B with [A, Good] {}", "B$x", "", true; "valid sibling supplies member")]
+#[test_case("structure B with [A] {}", "\"example#B$x\"", "", true; "quoted id is ordinary text")]
+fn default_requires_effective_member(body: &str, value: &str, marker: &str, known: bool) {
+    let source = format!(
+        "{HEADER}@mixin(localTraits: \"bad\") structure A {{ x: String }}\n\
+         @mixin structure Good {{ x: String }}\n{body}\n\
+         @default({value}) string N {marker}\nstructure S {{ y: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [invalid, other] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert!(matches!(invalid.kind, Kind::InvalidMixinTrait { .. }));
+    assert_eq!(
+        other.kind,
+        if known {
+            Kind::DefaultMismatch("example#S$y".into())
+        } else {
+            Kind::UnknownTraitValueTarget("example#B$x".into())
+        }
+    );
+}
+
 #[test_case("structure S with [M] { @required next: T }", &[]; "local edge")]
 #[test_case("@mixin structure N { next: T }\nstructure S with [M, N] { @required next: T }", &[]; "ambiguous parents with local edge")]
 #[test_case("@mixin structure N { @required next: T }\nstructure S with [N, M] {}", &[]; "ambiguous parents without local edge")]
@@ -99,6 +126,26 @@ fn resolved_marker_still_supplies_members(annotation: &str, apply: &str) {
         Kind::UnknownTraitValueTarget("example#Missing".into())
     );
     assert_eq!(cycle.kind, Kind::InvalidRecursion("example#S".into()));
+}
+
+#[test_case("structure C with [base#Good, rejected#Bad] {}"; "rejected later parent")]
+#[test_case("@mixin structure Mid with [base#Good, rejected#Bad] {}\nstructure C with [Mid] {}"; "rejected transitive parent")]
+fn not_a_trait_points_to_accepted_mixin_member(body: &str) {
+    let consumer =
+        parse_document(&format!("{HEADER}@C$field structure Referent {{}}\n{body}")).unwrap();
+    let good_source = "namespace base\n@mixin structure Good { field: String }";
+    let good = parse_document(good_source).unwrap();
+    let bad = parse_document("namespace rejected\nstructure Bad { field: String }").unwrap();
+    let report =
+        assemble_with_diagnostics(&[("consumer", &consumer), ("good", &good), ("bad", &bad)]);
+    let [not_trait, not_mixin] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(not_trait.kind, Kind::NotATrait("example#C$field".into()));
+    let related = not_trait.related.as_ref().unwrap();
+    assert_eq!(related.source, "good");
+    assert_eq!(&good_source[related.span.clone()], "field");
+    assert_eq!(not_mixin.kind, Kind::NotAMixin("rejected#Bad".into()));
 }
 
 #[test_case("string N with [A, B]", false; "failed later parent")]
