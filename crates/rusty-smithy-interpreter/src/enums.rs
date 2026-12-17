@@ -1,14 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
-use rusty_smithy_ast::{EnumKind, Shape, ShapeKind, Target};
+use rusty_smithy_ast::EnumKind;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
     ValidationSources,
-    aggregate::{Aggregate, Origin},
-    metadata,
+    aggregate::{Aggregate, NamedOrigin, Origin},
+    metadata, traits,
 };
 
 /// Absolute trait ID used by both enum kinds.
@@ -19,74 +19,68 @@ pub const UNIT: &str = "smithy.api#Unit";
 #[derive(Default)]
 pub(super) struct LocalWires {
     // An application with no co-located declaration can supplement any occurrence.
-    applications: HashMap<Option<usize>, HashMap<String, Option<MetadataValue>>>,
+    applications: HashMap<Option<usize>, Wires>,
+    pub(super) checked: HashMap<String, HashMap<usize, EnumValues<usize>>>,
+    findings: HashSet<(DiagnosticKind, SourceRange, Option<SourceRange>)>,
+}
+
+pub(super) type Wires = HashMap<String, Wire>;
+
+pub(super) enum Wire {
+    Known(MetadataValue, traits::Origin),
+    Unavailable,
 }
 
 impl LocalWires {
-    pub(super) fn record(&mut self, file: Option<usize>, id: &str, value: Option<&MetadataValue>) {
+    pub(super) fn emit_finding<E>(
+        &mut self,
+        diagnostic: Diagnostic,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        if self.findings.insert((
+            diagnostic.kind.clone(),
+            diagnostic.primary.clone(),
+            diagnostic.related.clone(),
+        )) {
+            emit(diagnostic)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn record(
+        &mut self,
+        file: Option<usize>,
+        id: &str,
+        value: Option<&MetadataValue>,
+        origin: traits::Origin,
+    ) {
         let _ = self
             .applications
             .entry(file)
             .or_default()
             .entry(id.to_owned())
             .and_modify(|previous| {
-                if !previous
-                    .as_ref()
-                    .zip(value)
-                    .is_some_and(|(a, b)| metadata::are_equal(a, b))
-                {
-                    *previous = None;
+                if !matches!((&*previous, value), (Wire::Known(a, _), Some(b)) if metadata::are_equal(a, b)) {
+                    *previous = Wire::Unavailable;
                 }
             })
-            .or_insert_with(|| value.cloned());
+            .or_insert_with(|| value.cloned().map_or(Wire::Unavailable, |value| Wire::Known(value, origin)));
     }
 
-    pub(super) fn check_occurrence(
-        &self,
-        root: &str,
-        file: usize,
-        shape: &Shape,
-    ) -> Option<EnumValues<()>> {
-        let ShapeKind::Enum { kind, members, .. } = &shape.kind else {
-            return None;
-        };
-        let mut values = EnumValues::new(*kind);
-        // Declared wires are independent of competing declarations. A mixin
-        // may contribute additional wires, so do not reject missing membership
-        // when the local declarations alone cannot settle it.
-        values.incomplete = !shape.mixins.is_empty();
-        let mut names = HashSet::new();
-        for member in members {
-            if !names.insert(&member.name.value) {
-                continue;
+    pub(super) fn application(&self, file: usize, id: &str) -> Option<&Wire> {
+        let local = self
+            .applications
+            .get(&Some(file))
+            .and_then(|wires| wires.get(id));
+        let shared = self.applications.get(&None).and_then(|wires| wires.get(id));
+        match (local, shared) {
+            (Some(Wire::Known(a, _)), Some(Wire::Known(b, _))) if metadata::are_equal(a, b) => {
+                local
             }
-            if !matches!(member.target, Target::EnumValue(_)) {
-                values.incomplete = true;
-                continue;
-            }
-            let id = format!("{root}${}", member.name.value);
-            let local = self
-                .applications
-                .get(&Some(file))
-                .and_then(|wires| wires.get(&id));
-            let shared = self
-                .applications
-                .get(&None)
-                .and_then(|wires| wires.get(&id));
-            let inferred;
-            let value = match (local, shared) {
-                (Some(Some(a)), Some(Some(b))) if metadata::are_equal(a, b) => Some(a),
-                (Some(_), Some(_)) => None,
-                (Some(value), None) | (None, Some(value)) => value.as_ref(),
-                (None, None) => {
-                    inferred = (*kind == EnumKind::String)
-                        .then(|| MetadataValue::String(member.name.value.clone()));
-                    inferred.as_ref()
-                }
-            };
-            drop(values.check(&id, value, ()));
+            (Some(_), Some(_)) => Some(&Wire::Unavailable),
+            (Some(wire), None) | (None, Some(wire)) => Some(wire),
+            (None, None) => None,
         }
-        Some(values)
     }
 }
 
@@ -127,55 +121,85 @@ impl Model {
         sources: &ValidationSources,
         emit: &mut Emit<'_, E>,
     ) -> Result<BTreeMap<&'a str, EnumValues<usize>>, E> {
-        let locations = &sources.enum_values;
         let mut checked = BTreeMap::new();
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
-            let resolved = &self.shapes[root];
-            let ResolvedShape::Enum(kind, members) = resolved else {
+            if !matches!(self.shapes[root], ResolvedShape::Enum(..)) {
                 continue;
-            };
-            let is_complete = !sources.defaults.incomplete_mixins.contains(root);
-            let locate = |index: usize| {
-                let id = format!("{root}${}", members[index].name);
-                locations.get(&id).cloned().unwrap_or_else(|| {
-                    SourceRange::new(source, origin.member_name_span(resolved, Some(index)))
-                })
-            };
-            let mut values = EnumValues::new(*kind);
-            values.incomplete = !is_complete;
-            let mut names = HashSet::new();
-            for (i, member) in members.iter().enumerate() {
-                if !names.insert(&member.name) {
-                    continue;
-                }
-                let id = format!("{root}${}", member.name);
-                // Keep wire-value checks conservative even when trait presence is settled.
-                if member.target != UNIT
-                    || sources.constraint_status(&id).is_unavailable(ENUM_VALUE)
-                    || (!is_complete && !locations.contains_key(&id))
-                {
-                    values.incomplete = true;
-                    continue;
-                }
-                let value = self
-                    .traits
-                    .get(&id)
-                    .and_then(|traits| traits.get(ENUM_VALUE));
-                if let Err((kind, related)) = values.check(&id, value, i) {
-                    let related = related.copied().map(locate);
-                    emit(Diagnostic {
-                        kind,
-                        primary: locate(i),
-                        related,
-                    })?;
-                }
             }
+            let is_complete = !sources.defaults.incomplete_mixins.contains(root);
+            let values = self.check_enum(
+                root,
+                (source, origin),
+                sources,
+                is_complete,
+                &mut |diagnostic| {
+                    if sources.defaults.enum_wires.findings.contains(&(
+                        diagnostic.kind.clone(),
+                        diagnostic.primary.clone(),
+                        diagnostic.related.clone(),
+                    )) {
+                        Ok(())
+                    } else {
+                        emit(diagnostic)
+                    }
+                },
+            )?;
             drop(checked.insert(root.as_str(), values));
         }
         Ok(checked)
+    }
+
+    pub(super) fn check_enum<E>(
+        &self,
+        root: &str,
+        (source, origin): (&str, &NamedOrigin<'_>),
+        sources: &ValidationSources,
+        is_complete: bool,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<EnumValues<usize>, E> {
+        let resolved = &self.shapes[root];
+        let ResolvedShape::Enum(kind, members) = resolved else {
+            unreachable!("enum validation requires an enum");
+        };
+        let locations = &sources.enum_values;
+        let locate = |index: usize| {
+            let id = format!("{root}${}", members[index].name);
+            locations.get(&id).cloned().unwrap_or_else(|| {
+                SourceRange::new(source, origin.member_name_span(resolved, Some(index)))
+            })
+        };
+        let mut values = EnumValues::new(*kind);
+        values.incomplete = !is_complete;
+        let mut names = HashSet::new();
+        for (i, member) in members.iter().enumerate() {
+            if !names.insert(&member.name) {
+                continue;
+            }
+            let id = format!("{root}${}", member.name);
+            // Keep wire-value checks conservative even when trait presence is settled.
+            if member.target != UNIT
+                || sources.constraint_status(&id).is_unavailable(ENUM_VALUE)
+                || (!is_complete && !locations.contains_key(&id))
+            {
+                values.incomplete = true;
+                continue;
+            }
+            let value = self
+                .traits
+                .get(&id)
+                .and_then(|traits| traits.get(ENUM_VALUE));
+            if let Err((kind, related)) = values.check(&id, value, i) {
+                emit(Diagnostic {
+                    kind,
+                    primary: locate(i),
+                    related: related.copied().map(locate),
+                })?;
+            }
+        }
+        Ok(values)
     }
 }
 

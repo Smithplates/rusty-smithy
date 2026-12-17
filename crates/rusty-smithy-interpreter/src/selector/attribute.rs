@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use rusty_smithy_ast::{
@@ -376,6 +377,17 @@ impl<'a> Part<'a> {
         is_valid_number(&text).then_some(text)
     }
 
+    fn number_or_bound(&self, use_bound: bool) -> Option<Cow<'_, str>> {
+        self.number().or_else(|| {
+            if use_bound {
+                self.minimum_length()
+                    .map(|minimum| Cow::Owned(minimum.to_string()))
+            } else {
+                None
+            }
+        })
+    }
+
     fn may_have_unknown_number(&self) -> bool {
         matches!(
             self,
@@ -472,6 +484,20 @@ impl<'a> Part<'a> {
             (a, b) => a.has_unknown_text() && b.has_unknown_text(),
         };
         (!compatible).then_some(false)
+    }
+
+    fn guarantees_fragment(self, expected: &str, operator: &str, insensitive: bool) -> bool {
+        if expected.is_empty() {
+            return self.has_nonempty_unknown_text();
+        }
+        match (self, operator) {
+            (Self::PartialId(_), "*=") if expected == "#" => true,
+            (Self::PartialId(Some(owner)), "^=" | "*=") => {
+                let prefix = inherited_id_prefix(owner, insensitive);
+                matches_fragment(&prefix, expected, operator)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -877,6 +903,12 @@ impl Comparison<'_> {
         lhs: &Resolved<'_>,
         mut values: impl Iterator<Item = Resolved<'a>>,
     ) -> bool {
+        if matches!(self.operator, "<" | "<=" | ">" | ">=") {
+            return self.matches_numeric_order(lhs, values);
+        }
+        if matches!(self.operator, "^=" | "$=" | "*=") {
+            return self.matches_fragments(lhs, values);
+        }
         if self.operator == "!=" {
             let has_required_value = lhs.parts.iter().any(|part| {
                 matches!(part, Part::UnknownText(_)) || part.has_nonempty_unknown_text()
@@ -949,6 +981,149 @@ impl Comparison<'_> {
             })
         })
     }
+
+    fn matches_numeric_order<'a>(
+        &self,
+        lhs: &Resolved<'_>,
+        mut values: impl Iterator<Item = Resolved<'a>>,
+    ) -> bool {
+        let ascending = matches!(self.operator, "<" | "<=");
+        let numbers = lhs
+            .parts
+            .iter()
+            .filter_map(|part| part.number_or_bound(!ascending))
+            .collect::<Vec<_>>();
+        // A lower bound witnesses a match only on the greater side.
+        let Some(left) = numbers
+            .iter()
+            .map(|number| metadata::NumberParts::split(number))
+            .max_by(|a, b| {
+                let order = a.compare(b);
+                if ascending { order.reverse() } else { order }
+            })
+        else {
+            return false;
+        };
+        values.any(|rhs| {
+            rhs.parts
+                .iter()
+                .filter_map(|part| part.number_or_bound(ascending))
+                .any(|right| {
+                    matches_order(
+                        left.compare(&metadata::NumberParts::split(&right)),
+                        self.operator,
+                    )
+                })
+        })
+    }
+
+    fn matches_fragments<'a>(
+        &self,
+        lhs: &Resolved<'_>,
+        mut values: impl Iterator<Item = Resolved<'a>>,
+    ) -> bool {
+        if let [part] = lhs.parts.as_slice() {
+            let text = part.text(self.insensitive);
+            return values.any(|rhs| {
+                rhs.parts
+                    .iter()
+                    .filter_map(|part| part.text(self.insensitive))
+                    .any(|expected| {
+                        text.as_deref().map_or_else(
+                            || part.guarantees_fragment(&expected, self.operator, self.insensitive),
+                            |text| matches_fragment(text, &expected, self.operator),
+                        )
+                    })
+            });
+        }
+
+        let mut left = Vec::new();
+        let mut unknown = Vec::new();
+        for part in &lhs.parts {
+            if let Some(text) = part.text(self.insensitive) {
+                left.push(text);
+            } else if part.has_unknown_text() {
+                unknown.push(part);
+            }
+        }
+        match self.operator {
+            "^=" => left.sort_unstable(),
+            "$=" => left.sort_unstable_by(|a, b| reverse_text_order(a, b)),
+            _ => {}
+        }
+        values.any(|rhs| {
+            let right = rhs
+                .parts
+                .iter()
+                .filter_map(|part| part.text(self.insensitive))
+                .collect::<Vec<_>>();
+            if unknown.iter().any(|part| {
+                right
+                    .iter()
+                    .any(|text| part.guarantees_fragment(text, self.operator, self.insensitive))
+            }) {
+                return true;
+            }
+            if left.is_empty() {
+                return false;
+            }
+            match self.operator {
+                "^=" => right.iter().any(|text| {
+                    left.get(left.partition_point(|candidate| candidate < text))
+                        .is_some_and(|candidate| candidate.starts_with(text.as_ref()))
+                }),
+                "$=" => {
+                    right.iter().any(|text| {
+                        left.get(left.partition_point(|candidate| {
+                            reverse_text_order(candidate, text).is_lt()
+                        }))
+                        .is_some_and(|candidate| candidate.ends_with(text.as_ref()))
+                    })
+                }
+                _ => contains_any(&left, right),
+            }
+        })
+    }
+}
+
+fn reverse_text_order(left: &str, right: &str) -> Ordering {
+    left.bytes().rev().cmp(right.bytes().rev())
+}
+
+fn contains_any(left: &[Cow<'_, str>], mut right: Vec<Cow<'_, str>>) -> bool {
+    right.sort_unstable();
+    // A shorter needle already covers every extension of that needle.
+    let mut needles = Vec::new();
+    for needle in right.iter().map(Cow::as_ref) {
+        if needles
+            .last()
+            .is_none_or(|prefix| !needle.starts_with(*prefix))
+        {
+            needles.push(needle);
+        }
+    }
+    match needles.as_slice() {
+        [] => false,
+        [needle] => left.iter().any(|text| text.contains(*needle)),
+        _ => {
+            let minimum = needles.iter().map(|needle| needle.len()).min().unwrap_or(0);
+            left.iter().any(|text| {
+                let Some(last_start) = text.len().checked_sub(minimum) else {
+                    return false;
+                };
+                text.char_indices()
+                    .take_while(|(start, _)| *start <= last_start)
+                    .any(|(start, _)| {
+                        // Among prefix-free needles, only the greatest one
+                        // no larger than this suffix can be its prefix.
+                        let suffix = &text[start..];
+                        needles[..needles.partition_point(|needle| *needle <= suffix)]
+                            .last()
+                            .is_some_and(|needle| suffix.starts_with(*needle))
+                    })
+            })
+        }
+    }
 }
 
 fn is_possible_length(text: &str, minimum: usize) -> bool {
@@ -1016,6 +1191,34 @@ fn inherited_id_prefix(owner: &str, insensitive: bool) -> String {
     }
     prefix.push('$');
     prefix
+}
+
+fn is_possible_member_id_fragment(
+    expected: &str,
+    operator: &str,
+    owner: &str,
+    insensitive: bool,
+) -> bool {
+    let prefix = inherited_id_prefix(owner, insensitive);
+    if operator == "^=" {
+        return prefix.starts_with(expected)
+            || expected
+                .strip_prefix(&prefix)
+                .is_some_and(|name| is_possible_id_fragment(name, "^=", false));
+    }
+    if operator == "*=" && prefix.contains(expected) {
+        return true;
+    }
+    if let Some((before, name)) = expected.split_once('$') {
+        let owner = &prefix[..prefix.len() - 1];
+        return owner.ends_with(before)
+            && if operator == "$=" {
+                is_valid_identifier(name)
+            } else {
+                is_possible_id_fragment(name, "^=", false)
+            };
+    }
+    is_possible_id_fragment(expected, operator, false)
 }
 
 // Inspect maximal runs, anchored to an edge for prefix and suffix comparisons.
@@ -1169,36 +1372,21 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
                 is_possible_id_fragment(&expected, operator, matches!(a, Part::UnknownNamespace))
             }
             Part::PartialId(None) => is_possible_root_id_fragment(&expected, operator),
-            Part::PartialId(Some(owner)) if operator == "^=" => {
-                let prefix = inherited_id_prefix(owner, insensitive);
-                prefix.starts_with(expected.as_ref())
-                    || expected
-                        .strip_prefix(&prefix)
-                        .is_some_and(|member| is_possible_id_fragment(member, operator, false))
+            Part::PartialId(Some(owner)) => {
+                is_possible_member_id_fragment(&expected, operator, owner, insensitive)
             }
             _ => a.has_unknown_text() || compare(a, b, operator, insensitive),
         };
     }
 
     // When a lower bound is the most favorable possible value, test that bound.
-    let a_number = a.number().or_else(|| {
-        if matches!(operator, "<" | "<=") {
-            a.minimum_length()
-                .map(|bound| Cow::Owned(bound.to_string()))
-        } else {
-            None
-        }
-    });
-    let b_number = b.number().or_else(|| {
-        if matches!(operator, ">" | ">=") {
-            b.minimum_length()
-                .map(|bound| Cow::Owned(bound.to_string()))
-        } else {
-            None
-        }
-    });
+    let ascending = matches!(operator, "<" | "<=");
+    let a_number = a.number_or_bound(ascending);
+    let b_number = b.number_or_bound(!ascending);
     match (a_number, b_number) {
-        (Some(left), Some(right)) => compare_numbers(&left, &right, operator),
+        (Some(left), Some(right)) => {
+            matches_order(metadata::compare_numbers(&left, &right), operator)
+        }
         (left, right) => {
             (left.is_some() || a.may_have_unknown_number())
                 && (right.is_some() || b.may_have_unknown_number())
@@ -1206,8 +1394,7 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
     }
 }
 
-fn compare_numbers(left: &str, right: &str, operator: &str) -> bool {
-    let order = metadata::compare_numbers(left, right);
+fn matches_order(order: Ordering, operator: &str) -> bool {
     match operator {
         "<" => order.is_lt(),
         "<=" => order.is_le(),
@@ -1217,45 +1404,18 @@ fn compare_numbers(left: &str, right: &str, operator: &str) -> bool {
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
-    if matches!(operator, "^=" | "$=" | "*=")
-        && a.has_nonempty_unknown_text()
-        && let Some(expected) = b.text(insensitive)
-    {
-        if expected.is_empty() {
-            return true;
-        }
-        if let Part::PartialId(Some(owner)) = a
-            && operator == "^="
-        {
-            return inherited_id_prefix(owner, insensitive).starts_with(expected.as_ref());
-        }
-    }
-    // Only the lower bound is known. Never substitute it for an exact count.
-    if let Some(minimum) = a.minimum_length()
-        && matches!(operator, ">" | ">=")
-    {
-        return compare(&Part::Length(minimum), b, operator, insensitive);
-    }
-    if let Some(minimum) = b.minimum_length()
-        && matches!(operator, "<" | "<=")
-    {
-        return compare(a, &Part::Length(minimum), operator, insensitive);
-    }
     if matches!(operator, "=" | "!=") {
         return !matches!(a, Part::Node(Value::Null))
             && !matches!(b, Part::Node(Value::Null))
             && a.text_equality(*b, insensitive) == Some(operator == "=");
     }
-    if matches!(operator, "<" | "<=" | ">" | ">=") {
-        let (Some(left), Some(right)) = (a.number(), b.number()) else {
-            return false;
-        };
-        return compare_numbers(&left, &right, operator);
-    }
     let (Some(text), Some(expected)) = (a.text(insensitive), b.text(insensitive)) else {
         return false;
     };
-    let (left, right) = (text.as_ref(), expected.as_ref());
+    matches_fragment(&text, &expected, operator)
+}
+
+fn matches_fragment(left: &str, right: &str, operator: &str) -> bool {
     match operator {
         "^=" => left.starts_with(right),
         "$=" => left.ends_with(right),
@@ -1267,6 +1427,36 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
 #[cfg(test)]
 mod tests {
     use super::{Part, Resolved, Segment, may_compare};
+
+    #[test]
+    fn inherited_member_suffix_requires_an_identifier_after_the_separator() {
+        assert!(!may_compare(
+            &Part::PartialId(Some("example#S")),
+            &Part::Text("$"),
+            "$=",
+            false,
+        ));
+    }
+
+    #[test]
+    fn inherited_member_substring_cannot_add_a_shape_separator() {
+        assert!(!may_compare(
+            &Part::PartialId(Some("example#S")),
+            &Part::Text("##"),
+            "*=",
+            false,
+        ));
+    }
+
+    #[test]
+    fn inherited_member_substring_can_cross_the_folded_separator() {
+        assert!(may_compare(
+            &Part::PartialId(Some("example#S")),
+            &Part::Text("#s$_"),
+            "*=",
+            true,
+        ));
+    }
 
     #[test]
     fn long_root_id_fragment_cannot_contain_a_second_shape_separator() {
