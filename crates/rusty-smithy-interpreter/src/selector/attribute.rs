@@ -145,12 +145,16 @@ fn inherited_member_name<'a>(owner: &str, id: &'a str) -> Option<&'a str> {
     (root == owner && is_valid_identifier(member)).then_some(member)
 }
 
+fn can_match_identifier_fragment(value: &str, at_start: bool) -> bool {
+    identifier_prefix(value) == value
+        && (!at_start || !value.starts_with(|ch: char| ch.is_ascii_digit()))
+}
+
 fn can_match_member_fragment(prefix: &str, expected: &str, operator: &str) -> bool {
-    let can_start_name = |value: &str| {
-        !value.starts_with(|ch: char| ch.is_ascii_digit()) && identifier_prefix(value) == value
-    };
     if operator == "^=" {
-        return expected.strip_prefix(prefix).is_some_and(can_start_name);
+        return expected
+            .strip_prefix(prefix)
+            .is_some_and(|name| can_match_identifier_fragment(name, true));
     }
     if let Some((root, name)) = expected.split_once('$') {
         return prefix
@@ -159,10 +163,10 @@ fn can_match_member_fragment(prefix: &str, expected: &str, operator: &str) -> bo
             && if operator == "$=" {
                 is_valid_identifier(name)
             } else {
-                can_start_name(name)
+                can_match_identifier_fragment(name, true)
             };
     }
-    identifier_prefix(expected) == expected
+    can_match_identifier_fragment(expected, false)
 }
 
 // Bound the number of correlated placements, independently of name length.
@@ -858,8 +862,7 @@ impl Attribute<'_> {
                 Part::UnknownText(minimum) => {
                     self.unknown_scalar_match(|text| text.encode_utf16().count() >= *minimum)
                 }
-                Part::UnknownMemberName => self
-                    .unknown_scalar_match(|text| is_valid_identifier(&self.comparison_text(text))),
+                Part::UnknownMemberName => self.member_name_match(),
                 Part::PartialId(Some(owner)) => self.inherited_id_match(owner),
                 Part::UnknownInteger => self.unknown_scalar_match(|text| {
                     text.parse::<i32>()
@@ -885,6 +888,19 @@ impl Attribute<'_> {
             "^=" | "$=" | "*=" => self.compare("").then_some(true),
             _ => None,
         }
+    }
+
+    fn member_name_match(&self) -> Option<bool> {
+        if matches!(self.operator, "^=" | "$=" | "*=") {
+            if self.compare("") {
+                return Some(true);
+            }
+            let possible = self.values.iter().any(|text| {
+                can_match_identifier_fragment(&self.comparison_text(text), self.operator == "^=")
+            });
+            return (!possible).then_some(false);
+        }
+        self.unknown_scalar_match(|text| is_valid_identifier(&self.comparison_text(text)))
     }
 
     fn inherited_id_match(&self, owner: &str) -> Option<bool> {

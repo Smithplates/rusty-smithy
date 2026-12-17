@@ -199,6 +199,8 @@ For example, excluding both `X` and `x` rules out the folded name `X`.
 Rust lowercases insensitive operands before validating possible IDs,
 so `K` can match an ASCII `K` in either a member name or a full ID,
 just as it does on a resolved member in Java.
+The same rule applies to prefixes, suffixes, and substrings. A sensitive
+`K` fragment cannot occur in an ASCII member name.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
 Rust retains the named `member` slot on missing list mixins and `key`
@@ -218,6 +220,8 @@ traits whose selector negates the round trip. Preceding the target trip
 with `<-[member]- -[member]->` still includes that same key.
 Starting on the map, `-[member]-> > string < <-[member]-` likewise
 returns to that map through its key.
+Without the final owner edge, `-[member]-> > string <` still guarantees
+an output: the key. It does not guarantee membership of the map itself.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`

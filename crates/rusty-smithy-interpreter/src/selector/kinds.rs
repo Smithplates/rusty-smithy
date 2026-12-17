@@ -164,7 +164,10 @@ impl Row {
         } else {
             FAMILY[i] | *PRELUDE
         };
-        if self.guaranteed & known != 0 || (!membership && self.one_of != 0) {
+        // Any linked output witnesses existence when the input owns the map
+        // or is its key. An arbitrary string need not be used by any map.
+        let linked_witness = self.map_links != 0 && map_role(i) & (MAP_OWNER | MAP_KEY) != 0;
+        if self.guaranteed & known != 0 || (!membership && (self.one_of != 0 || linked_witness)) {
             Some(true)
         } else {
             (!self.same && (membership || self.other == 0)).then_some(false)
