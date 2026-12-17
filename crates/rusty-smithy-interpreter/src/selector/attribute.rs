@@ -23,8 +23,7 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText,
-    UnknownLength,
-    PositiveLength,
+    UnknownLength(usize),
     Traits(&'a Traits),
     PartialTraits(Option<(&'a str, &'a str)>),
     Node(&'a Value),
@@ -53,11 +52,14 @@ impl Part<'_> {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Length) => out.push(Self::Length(n.to_string().len())),
-            (Self::PartialTraits(Some(_)) | Self::UnknownLength | Self::PositiveLength, Length) => {
-                out.push(Self::PositiveLength);
+            (Self::UnknownLength(minimum), Length) => {
+                out.push(Self::UnknownLength(minimum.to_string().len()));
             }
-            (Self::PartialTraits(None) | Self::PartialId(_) | Self::UnknownText, Length) => {
-                out.push(Self::UnknownLength);
+            (Self::PartialTraits(required), Length) => {
+                out.push(Self::UnknownLength(usize::from(required.is_some())));
+            }
+            (Self::PartialId(_) | Self::UnknownText, Length) => {
+                out.push(Self::UnknownLength(0));
             }
             (Self::PartialId(Some(_)), Name("member"))
             | (Self::PartialId(None), Name("namespace" | "name")) => {
@@ -118,12 +120,18 @@ impl Part<'_> {
 }
 
 impl Attribute<'_> {
-    fn positive_length_match(&self) -> Option<bool> {
-        let possible = |value: &&str| matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit));
-        // One is the minimum, not an estimate of the actual count.
+    fn length_bound_match(&self, minimum: usize) -> Option<bool> {
+        let possible = |value: &&str| {
+            (minimum == 0 && *value == "0")
+                || matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+                    && value
+                        .parse::<usize>()
+                        .map_or(true, |length| length >= minimum)
+        };
+        // The lower bound can prove an inequality, not an exact count.
         match self.operator {
-            ">" | ">=" => self.compare("1").then_some(true),
-            "<" | "<=" => (!self.compare("1")).then_some(false),
+            ">" | ">=" => self.compare(&minimum.to_string()).then_some(true),
+            "<" | "<=" => (!self.compare(&minimum.to_string())).then_some(false),
             "=" => (!self.values.iter().any(possible)).then_some(false),
             "!=" => self
                 .values
@@ -217,8 +225,8 @@ impl Attribute<'_> {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
-        if let [Part::PositiveLength] = parts.as_slice() {
-            return self.positive_length_match();
+        if let [Part::UnknownLength(minimum)] = parts.as_slice() {
+            return self.length_bound_match(*minimum);
         }
         let matched = match self.operator {
             "" => !parts.is_empty(),
@@ -236,7 +244,7 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) => false,
-                Part::PartialId(_) | Part::UnknownText | Part::UnknownLength => {
+                Part::PartialId(_) | Part::UnknownText => {
                     self.operator == "!="
                         && self.values.first().is_some_and(|first| self.compare(first))
                 }
