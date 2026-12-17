@@ -26,6 +26,8 @@ Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-s
   through the end of the literal.
 - Java removes a backslash followed by LF in `#b` and strips bare CR in `#re`.
   Rust rejects both: `RawQuotedChar` excludes escaped newlines and `NL` requires LF.
+- Java rejects `#re """ \r\nfoo"""` with `Text block must start with a new line`.
+  Rust accepts it because `RawTextBlock` allows optional `SP` before `NL`.
 - Java accepts `2024-01-01T24:00:00Z` and `1970-06-30T23:59:60Z`.
   Rust requires hours 00–23 and checks UTC leap seconds against the pinned
   IERS Bulletin C 72 table, per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).
