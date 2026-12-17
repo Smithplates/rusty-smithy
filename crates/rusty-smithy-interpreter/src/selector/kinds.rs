@@ -118,7 +118,9 @@ struct Row {
     one_of: u64,
     // Kinds of the originating key's own target, rather than any string.
     key_targets: u64,
-    // A reverse path includes the key if it starts on that key's target.
+    // The originating key's owner is present in the outputs.
+    key_owner: u64,
+    // This path includes the key if it starts on that key's target or owner.
     returns_to_key: bool,
 }
 
@@ -152,6 +154,7 @@ impl Row {
         self.guaranteed |= other.guaranteed;
         self.require_one_of(other.one_of);
         self.key_targets |= other.key_targets;
+        self.key_owner |= other.key_owner;
         self.returns_to_key |= other.returns_to_key;
     }
 
@@ -221,6 +224,7 @@ impl Row {
     fn carry_key_identity(&mut self, prefix: Self, start: usize, next: &[Self]) {
         if prefix.keeps_input {
             self.key_targets |= next[start].key_targets;
+            self.key_owner |= next[start].key_owner;
             self.returns_to_key |= next[start].returns_to_key;
         }
         if prefix.returns_to_key {
@@ -229,22 +233,27 @@ impl Row {
                 .zip(next)
                 .any(|(kind, row)| kind.is_map_key && row.keeps_input);
         }
-        if prefix.key_targets == 0 {
-            return;
-        }
-        let mut choices = next
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| prefix.key_targets & (1 << i) != 0)
-            .map(|(_, row)| row);
-        if choices.clone().all(|row| row.keeps_input) {
-            self.key_targets |= prefix.key_targets;
-        }
-        if choices.all(|row| row.returns_to_key) {
-            // Each possible target leads back to this same key.
-            self.same = true;
-            self.keeps_input = true;
-            self.guaranteed |= 1 << start;
+        for (kinds, retained) in [
+            (prefix.key_targets, &mut self.key_targets),
+            (prefix.key_owner, &mut self.key_owner),
+        ] {
+            if kinds == 0 {
+                continue;
+            }
+            let mut choices = next
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| kinds & (1 << i) != 0)
+                .map(|(_, row)| row);
+            if choices.clone().all(|row| row.keeps_input) {
+                *retained |= kinds;
+            }
+            if choices.all(|row| row.returns_to_key) {
+                // The owner or every possible target leads back to this key.
+                self.same = true;
+                self.keeps_input = true;
+                self.guaranteed |= 1 << start;
+            }
         }
     }
 }
@@ -384,6 +393,13 @@ fn neighbors(reverse: bool, labels: &[&str]) -> Vec<Row> {
             rows[from].other |= 1 << to;
             if label == "member" {
                 rows[from].guaranteed |= 1 << to;
+                if KINDS[target].is_map_key {
+                    if reverse {
+                        rows[from].key_owner |= 1 << to;
+                    } else {
+                        rows[from].returns_to_key = true;
+                    }
+                }
             }
             if label.is_empty() && KINDS[source].is_map_key {
                 if reverse {
