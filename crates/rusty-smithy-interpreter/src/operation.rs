@@ -150,7 +150,7 @@ pub(super) fn resolve<E>(
                 kind,
                 primary: location(),
                 related: import
-                    .map(|binding| SourceRange::new(source, &binding.span))
+                    .map(|binding| SourceRange::new(source, &binding.target.span))
                     .or_else(|| {
                         definition.map(|(file, shape)| SourceRange::new(file, &shape.name.span))
                     }),

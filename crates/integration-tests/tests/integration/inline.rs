@@ -261,6 +261,101 @@ fn unresolved_map_leaves_keep_independent_locations() {
     assert_eq!(&input[value.primary.span.clone()], "Absent");
 }
 
+#[test_case("{Integer: Missing}", "Integer"; "invalid key with unresolved value")]
+#[test_case("{[String]: Missing}", "[String]"; "collection key with unresolved value")]
+fn unresolved_value_keeps_map_key_validation(text: &str, key: &str) {
+    let input = KEY.replace("{Integer: String}", text);
+    let doc = fixture(&input, &[text]);
+    let report = assemble_with_diagnostics(&[("keys", &doc)]);
+    assert!(report.model.is_none());
+    let [unresolved, invalid] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected resolution and map key errors: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        unresolved.kind,
+        DiagnosticKind::UnknownTarget("example.data#Missing".into())
+    );
+    assert!(matches!(invalid.kind, DiagnosticKind::InvalidMapKey(_)));
+    assert_eq!(&input[unresolved.primary.span.clone()], "Missing");
+    assert_eq!(&input[invalid.primary.span.clone()], key);
+}
+
+#[test_case("map M { key: Integer, value: [Unit] }", "Integer", false; "named map key before nested value")]
+#[test_case("structure S { field: {Integer: [Unit]} }", "Integer", false; "inline map key before nested value")]
+#[test_case("map M { key: Integer, value: [Unit] }", "Integer", true; "member order with equal spans")]
+#[test_case("map M { key: [Unit], value: String }", "[Unit]", false; "owning member before its children")]
+fn aggregate_findings_follow_member_order(body: &str, key: &str, same_span: bool) {
+    let input = format!("// café\nnamespace example\n{body}");
+    let mut doc = fixture(
+        &input,
+        &[if body.starts_with("map") {
+            "[Unit]"
+        } else {
+            "{Integer: [Unit]}"
+        }],
+    );
+    if same_span {
+        let StatementKind::Shape(shape) = &mut doc.statements[1].kind else {
+            panic!("expected a shape");
+        };
+        let ShapeKind::Map { members, .. } = &mut shape.kind else {
+            panic!("expected a map");
+        };
+        let span = members[0].target.span().unwrap().clone();
+        let Target::List { member, .. } = &mut members[1].target else {
+            panic!("expected an inline list");
+        };
+        let Target::Relative(unit) = member.as_mut() else {
+            panic!("expected a relative target");
+        };
+        unit.span = span;
+    }
+    let files = [("input", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [first, second] = report.diagnostics.as_slice() else {
+        panic!("expected two aggregate errors: {:?}", report.diagnostics);
+    };
+    assert!(matches!(first.kind, DiagnosticKind::InvalidMapKey(_)));
+    assert!(matches!(second.kind, DiagnosticKind::UnitTarget(_)));
+    assert_eq!(&input[first.primary.span.clone()], key);
+    assert_eq!(
+        &input[second.primary.span.clone()],
+        if same_span { key } else { "Unit" }
+    );
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.message, first.kind.to_string());
+    assert_eq!(strict.span, first.primary.span);
+}
+
+#[test]
+fn duplicate_shape_keeps_inline_diagnostics_in_declaration_order() {
+    let input =
+        "namespace example\nmap M { key: Integer, value: String }\nstructure M { field: [Unit] }";
+    let doc = fixture(input, &["[Unit]"]);
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let [duplicate, key, unit] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected duplicate and aggregate errors: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateShape("example#M".into())
+    );
+    assert_eq!(
+        key.kind,
+        DiagnosticKind::InvalidMapKey("smithy.api#Integer".into())
+    );
+    assert!(matches!(unit.kind, DiagnosticKind::UnitTarget(_)));
+    assert_eq!(&input[unit.primary.span.clone()], "Unit");
+}
+
 #[test_case(KEY, "{Integer: String}", "Integer", &DiagnosticKind::InvalidMapKey("smithy.api#Integer".into()); "java map key")]
 #[test_case(DEPTH, "[{String: [[String]]}]", "[String]", &DiagnosticKind::InlineDepthExceeded; "depth four AST")]
 fn invalid_fixture(input: &str, text: &str, marked: &str, expected: &DiagnosticKind) {

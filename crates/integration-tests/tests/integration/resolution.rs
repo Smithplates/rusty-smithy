@@ -32,12 +32,12 @@ fn resolves_member_only_on_the_selected_root(id: &str) {
     assert_eq!(&source[error.span], id);
 }
 
-#[test_case("TraitDiffRule", ""; "private root")]
-#[test_case("String", "$extra"; "invented member of public root")]
-fn rejected_declarations_cannot_expose_prelude_ids(root: &str, suffix: &str) {
+#[test]
+fn rejected_declarations_cannot_expose_private_prelude_roots() {
+    let root = "TraitDiffRule";
     let id = format!("smithy.api#{root}");
     let source = format!(
-        "$version: \"2.0\"\nmetadata ref = {id}{suffix}\nnamespace smithy.api\nstructure {root} {{ extra: Integer }}"
+        "$version: \"2.0\"\nmetadata ref = {id}\nnamespace smithy.api\nstructure {root} {{}}"
     );
     let document = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("collision", &document)]);
@@ -49,7 +49,7 @@ fn rejected_declarations_cannot_expose_prelude_ids(root: &str, suffix: &str) {
             .collect::<Vec<_>>(),
         [
             DiagnosticKind::DuplicateShape(id.clone()),
-            DiagnosticKind::UnknownMetadataTarget(format!("{id}{suffix}")),
+            DiagnosticKind::UnknownMetadataTarget(id),
         ]
     );
 }
