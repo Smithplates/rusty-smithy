@@ -353,24 +353,24 @@ fn index_declarations<'a, E>(
                 let id = format!("{namespace}#{}", shape.name.value);
                 let (kind, related, rejected) = match declarations.entry(id) {
                     Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                        let collision = root_case_collision(entry.key(), &mut folded_ids)
-                            .map(|previous| (entry.key().clone(), previous));
-                        let reserved = collision
-                            .as_ref()
-                            .is_some_and(|(_, previous)| is_prelude_id(previous));
-                        if !reserved {
+                        let Some(previous) = root_case_collision(entry.key(), &mut folded_ids)
+                        else {
                             let _ = entry.insert((file_index, shape));
-                        }
-                        let Some((id, previous)) = collision else {
                             continue;
                         };
+                        let id = entry.into_key();
                         let related = declarations.get(&previous).map(|&(first, original)| {
                             SourceRange::new(files[first].0, &original.name.span)
                         });
+                        // Only a user collision has an earlier declaration; prelude aliases stay unbound.
+                        let rejected = related.is_none();
+                        if !rejected {
+                            let _ = declarations.insert(id.clone(), (file_index, shape));
+                        }
                         (
                             DiagnosticKind::ShapeCaseCollision(id, previous),
                             related,
-                            reserved,
+                            rejected,
                         )
                     }
                     Entry::Occupied(entry) => {
@@ -452,7 +452,12 @@ fn collect_file_state<'d>(
             state.diagnostics.retain(|diagnostic| {
                 !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if trait_definitions.contains(id))
             });
-            effective.merge(applications, &trait_definitions, &mut state.diagnostics);
+            effective.merge(
+                applications,
+                &trait_definitions,
+                declarations,
+                &mut state.diagnostics,
+            );
             state
         })
         .collect()

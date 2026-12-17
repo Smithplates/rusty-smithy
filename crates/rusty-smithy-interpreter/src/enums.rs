@@ -9,6 +9,23 @@ pub const ENUM_VALUE: &str = "smithy.api#enumValue";
 /// Implicit target of enum members.
 pub const UNIT: &str = "smithy.api#Unit";
 
+pub(super) fn integer_value(
+    id: &str,
+    value: Option<&MetadataValue>,
+) -> Result<i32, DiagnosticKind> {
+    let invalid = || DiagnosticKind::InvalidEnumValue(id.into(), "signed 32-bit integer");
+    let Some(MetadataValue::Number(text)) = value else {
+        return Err(invalid());
+    };
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    match digits.as_bytes() {
+        [b'0'] => {}
+        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => {}
+        _ => return Err(invalid()),
+    }
+    text.parse().map_err(|_| invalid())
+}
+
 /// Checks effective values within one enum, retaining the first occurrence.
 #[derive(Debug)]
 pub struct EnumValues<T> {
@@ -46,24 +63,9 @@ impl<T> EnumValues<T> {
                     None,
                 ));
             }
-            (EnumKind::Integer, value) => {
-                let invalid = || {
-                    (
-                        DiagnosticKind::InvalidEnumValue(id.into(), "signed 32-bit integer"),
-                        None,
-                    )
-                };
-                let Some(MetadataValue::Number(text)) = value else {
-                    return Err(invalid());
-                };
-                let digits = text.strip_prefix('-').unwrap_or(text);
-                match digits.as_bytes() {
-                    [b'0'] => {}
-                    [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => {}
-                    _ => return Err(invalid()),
-                }
-                text.parse::<i32>().map_err(|_| invalid())?.to_string()
-            }
+            (EnumKind::Integer, value) => integer_value(id, value)
+                .map_err(|kind| (kind, None))?
+                .to_string(),
         };
         match self.seen.entry(key) {
             Entry::Vacant(entry) => {

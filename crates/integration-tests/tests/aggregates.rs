@@ -302,28 +302,45 @@ fn rejects_invalid_json_shape_sets(shapes: &str, reason: &str) {
 
 #[test]
 fn rejects_case_only_roots_across_files() {
-    let upper = parse_document("namespace Example\nlist Rows { member: String }").unwrap();
-    let lower_source = "namespace example\nunion Rows { alt: String }";
+    let upper_source = "namespace Example\nlist Rows { member: String }";
+    let upper = parse_document(upper_source).unwrap();
+    let lower_source =
+        "namespace example\nunion Rows { alt: String }\nlist UsesRows { member: Rows }";
     let lower = parse_document(lower_source).unwrap();
     let report = assemble_with_diagnostics(&[("upper", &upper), ("lower", &lower)]);
     let [diagnostic] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics)
     };
+    assert_eq!(
+        diagnostic.kind,
+        DiagnosticKind::ShapeCaseCollision("example#Rows".into(), "Example#Rows".into())
+    );
     assert_eq!(diagnostic.primary.source, "lower");
     assert_eq!(&lower_source[diagnostic.primary.span.clone()], "Rows");
-    assert_eq!(diagnostic.related.as_ref().unwrap().source, "upper");
+    let original = diagnostic.related.as_ref().unwrap();
+    assert_eq!(original.source, "upper");
+    assert_eq!(&upper_source[original.span.clone()], "Rows");
     assert!(report.model.is_none());
 }
 
 #[test]
 fn rejects_case_only_prelude_root_in_idl() {
-    let doc = parse_document("namespace Smithy.Api\nstring string").unwrap();
-    let error = assemble(&[("alias", &doc)]).unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("Smithy.Api#string and smithy.api#String")
+    let source = "namespace Smithy.Api\nstring string\nlist Text { member: string }";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("alias", &doc)]);
+    let [collision, unknown] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(
+        collision.kind,
+        DiagnosticKind::ShapeCaseCollision("Smithy.Api#string".into(), "smithy.api#String".into())
     );
+    assert!(collision.related.is_none());
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTarget("Smithy.Api#string".into())
+    );
+    assert!(report.model.is_none());
 }
 
 #[test]
