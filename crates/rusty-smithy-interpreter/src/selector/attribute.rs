@@ -211,7 +211,6 @@ impl Attribute<'_> {
 
     fn length_bound_match(&self, minimum: usize) -> Option<bool> {
         match self.operator {
-            ">" | ">=" if !self.values.iter().any(|value| is_valid_number(value)) => Some(false),
             ">" | ">=" => self.compare(&minimum.to_string()).then_some(true),
             "<" | "<=" => (!self.compare(&minimum.to_string())).then_some(false),
             // Any nonzero prefix can be extended past the bound.
@@ -254,6 +253,11 @@ impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
         use Segment::Name;
 
+        if matches!(self.operator, "<" | "<=" | ">" | ">=")
+            && !self.values.iter().any(|value| is_valid_number(value))
+        {
+            return Some(false);
+        }
         let id = match &vertex.id {
             VertexId::Known(id) => Part::Id(id),
             VertexId::InheritedMember(owner) => Part::PartialId(Some(owner)),
