@@ -75,6 +75,12 @@ and [integer bounds](https://smithy.io/2.0/spec/simple-types.html#long), plus
 and [value equality](https://smithy.io/2.0/spec/constraint-traits.html#value-equality).
 Blob defaults retain Java-compatible warning behavior.
 
+Both accept `@t(v:null)` for `@trait union t { v: Document }` and reject it
+when `v` targets `String`. [Document](https://smithy.io/2.0/spec/simple-types.html#document)
+includes null. Rust requires exactly one union alternative; Java also accepts
+an empty object. Both reject null for a required structure member targeting
+`Document`.
+
 Both accept `@discriminated union U { a: V }` with `structure V {}` and
 resolve the omitted discriminator to `__type`; Java emits an unstable-trait
 warning. Both reject `@range(max:1)` on a float trait applied with `"Infinity"`
@@ -106,7 +112,9 @@ one model error on the definition. Rust reports the invalid `$.min` at the
 constraint annotation and skips the dependent comparison.
 
 Both enforce legacy [`@enum`](https://smithy.io/2.0/spec/constraint-traits.html#enum-trait)
-membership by wire value and enforce range on `intEnum` trait nodes. For
+membership by wire value. Rust uses the effective member definition in the
+schema pass; Java rejects a member annotation with `TraitTarget` and checks
+the target's wire values. Both enforce range on `intEnum` trait nodes. For
 `@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
 Rust accepts the member value `1` when declared by the enum; Java rejects it.
 

@@ -1,7 +1,7 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::Datelike as _;
@@ -28,6 +28,56 @@ type Patterns<'a> = HashMap<&'a str, Result<regress::Regex, regress::Error>>;
 struct ValidationCache<'a> {
     patterns: Patterns<'a>,
     enums: EnumMembership<'a>,
+    // Effective trait nodes are immutable during a pass.
+    legacy_enum_values: HashMap<*const Value, HashSet<&'a str>>,
+    member_names: HashMap<&'a str, HashSet<&'a str>>,
+}
+
+impl<'a> ValidationCache<'a> {
+    fn enum_wire_values(&mut self, definition: &'a Value) -> Option<&HashSet<&'a str>> {
+        let Value::Array(items) = definition else {
+            return None;
+        };
+        Some(
+            self.legacy_enum_values
+                .entry(std::ptr::from_ref(definition))
+                .or_insert_with(|| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let Value::Object(fields) = item else {
+                                return None;
+                            };
+                            let Value::String(value) = fields.get("value")? else {
+                                return None;
+                            };
+                            Some(value.as_str())
+                        })
+                        .collect()
+                }),
+        )
+    }
+
+    fn id_ref_error(
+        &mut self,
+        model: &'a Model,
+        text: &str,
+        config: &BTreeMap<String, Value>,
+    ) -> Option<String> {
+        let id = ShapeId::split(text);
+        if !id.is_absolute() {
+            return Some(format!("expected absolute shape ID, found {text:?}"));
+        }
+        if config.get("failWhenMissing") == Some(&Value::Boolean(true))
+            && !id.exists_in_model(model, &mut self.member_names)
+        {
+            return Some(match config.get("errorMessage") {
+                Some(Value::String(message)) => message.clone(),
+                _ => format!("shape ID {text:?} does not exist"),
+            });
+        }
+        None
+    }
 }
 
 struct Catalog {
@@ -298,13 +348,8 @@ impl<'model, E> Visitor<'model, '_, E> {
                 .and_then(|traits| traits.get(id))
                 .or_else(|| shape.traits.get(id))
         };
-        if let Some(reason) = constraint_error(
-            self.model,
-            &mut self.cache.patterns,
-            shape.kind,
-            value,
-            effective,
-        ) {
+        if let Some(reason) = constraint_error(self.model, self.cache, shape.kind, value, effective)
+        {
             self.invalid(format!("{path}: {reason}"))?;
         }
         match value {
@@ -387,7 +432,7 @@ impl<'model, E> Visitor<'model, '_, E> {
                 None if required => {
                     self.invalid(format!("{path}: missing required member {name}"))?;
                 }
-                Some(Value::Null) if required || union => {
+                Some(Value::Null) if required && !union => {
                     self.invalid(format!("{path}.{name}: unexpected null"))?;
                 }
                 Some(value) => self.visit(
@@ -432,8 +477,8 @@ fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> 
 }
 
 fn constraint_error<'a>(
-    model: &Model,
-    patterns: &mut Patterns<'a>,
+    model: &'a Model,
+    cache: &mut ValidationCache<'a>,
     kind: &str,
     value: &Value,
     effective: impl Fn(&'static str) -> Option<&'a Value>,
@@ -445,20 +490,19 @@ fn constraint_error<'a>(
         },
         ("string" | "enum", Value::String(text)) => {
             if let Some(Value::Object(config)) = effective(ID_REF)
-                && let Some(reason) = id_ref_error(model, text, config)
+                && let Some(reason) = cache.id_ref_error(model, text, config)
             {
                 return Some(reason);
             }
             if kind == "string"
-                && let Some(Value::Array(variants)) = effective(ENUM)
-                && !variants.iter().any(|variant| {
-                    matches!(variant, Value::Object(fields) if fields.get("value") == Some(value))
-                })
+                && let Some(definition) = effective(ENUM)
+                && let Some(values) = cache.enum_wire_values(definition)
+                && !values.contains(text.as_str())
             {
                 return Some(format!("{text:?} is not a member of {ENUM}"));
             }
             if let Some(Value::String(pattern)) = effective(PATTERN)
-                && let Ok(regex) = compile_pattern(patterns, pattern)
+                && let Ok(regex) = compile_pattern(&mut cache.patterns, pattern)
                 && regex
                     .find_from_ucs2(&text.encode_utf16().collect::<Vec<_>>(), 0)
                     .next()
@@ -500,20 +544,6 @@ fn compile_pattern<'cache, 'a>(
     patterns
         .entry(pattern)
         .or_insert_with(|| regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), ""))
-}
-
-fn id_ref_error(model: &Model, text: &str, config: &BTreeMap<String, Value>) -> Option<String> {
-    let id = ShapeId::split(text);
-    if !id.is_absolute() {
-        return Some(format!("expected absolute shape ID, found {text:?}"));
-    }
-    if config.get("failWhenMissing") == Some(&Value::Boolean(true)) && !id.exists_in_model(model) {
-        return Some(match config.get("errorMessage") {
-            Some(Value::String(message)) => message.clone(),
-            _ => format!("shape ID {text:?} does not exist"),
-        });
-    }
-    None
 }
 
 fn node_text(value: &Value) -> Option<&str> {

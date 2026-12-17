@@ -193,10 +193,10 @@ fn explicit_protocol_indexes(source: &str) -> String {
         .replace("5. ", "@smithy.protocols#idx(5) ")
 }
 
-#[test_case("eventHeader", "Update$key"; "numeric event header")]
-#[test_case("eventPayload", "Update$body"; "numeric event payload")]
-#[test_case("streaming", "SubscribeInput$data"; "numeric streaming blob")]
-fn numeric_annotations_do_not_exempt_indexes(trait_name: &str, member: &str) {
+#[test_case("eventHeader", "Update$key", "Update$key"; "numeric event header")]
+#[test_case("eventPayload", "Update$body", "Update$body"; "numeric event payload")]
+#[test_case("streaming", "SubscribeInput$data", "Data"; "numeric streaming blob")]
+fn numeric_annotations_do_not_exempt_indexes(trait_name: &str, member: &str, trait_target: &str) {
     let source =
         explicit_protocol_indexes(include_str!("../../fixtures/protocol-index/events.smithy"));
     let protocol = parse_document(PROTOCOL).unwrap();
@@ -209,10 +209,22 @@ fn numeric_annotations_do_not_exempt_indexes(trait_name: &str, member: &str) {
     assert_eq!(error.message, expected.to_string());
     assert_eq!(&invalid[error.span], member.split_once('$').unwrap().1);
     let report = assemble_with_diagnostics(&files);
-    let [diagnostic] = report.diagnostics.as_slice() else {
+    let [missing, malformed] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
-    assert_eq!(diagnostic.kind, expected);
+    assert_eq!(missing.kind, expected);
+    assert_eq!(
+        malformed.kind,
+        DiagnosticKind::InvalidTraitValue {
+            target: format!("example#{trait_target}"),
+            trait_id: format!("smithy.api#{trait_name}"),
+            reason: format!("$: expected structure value for smithy.api#{trait_name}"),
+        }
+    );
+    assert_eq!(
+        &invalid[malformed.primary.span.clone()],
+        format!("{annotation}(42)")
+    );
 
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("protocol", &protocol), ("events", &doc)]).unwrap();

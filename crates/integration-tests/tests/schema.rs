@@ -406,6 +406,10 @@ fn validates_bound_definition(
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-12-31T23:59:60Z\"", MetadataValue::String("2020-12-31T23:59:60Z".into()), "expected timestamp"; "leap second on unrecorded UTC date")]
 #[test_case("@mixin enum Base { INFERRED\n INHERITED = \"wire\"\n}\nenum E with [Base] { APPLIED }\napply E$APPLIED @enumValue(\"explicit\")\n@trait list t { member: E }", r#"["INFERRED","wire","explicit","wire"]"#, r#"["INFERRED","wire","explicit","INHERITED"]"#, MetadataValue::Array(["INFERRED","wire","explicit","INHERITED"].map(|s| MetadataValue::String(s.into())).into()), "$[3]: expected enum value"; "indexed effective string enum values")]
 #[test_case("intEnum E { ZERO = -0\n HI = 2147483647\n LO = -2147483648\n}\n@trait list t { member: E }", "[0,2147483647,-2147483648,0]", "[0,2147483647,-2147483648,0.0]", MetadataValue::Array(["0","2147483647","-2147483648","0.0"].map(|s| MetadataValue::Number(s.into())).into()), "$[3]: expected intEnum value"; "indexed intEnum values preserve integer node kind")]
+#[test_case("@trait union t { v: String }", r#"{"v":"ok"}"#, r#"{"v":null}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Null)])), "$.v: expected string"; "union string rejects null")]
+#[test_case("@trait structure t { @required v: Document }", r#"{"v":true}"#, r#"{"v":null}"#, MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Null)])), "$.v: unexpected null"; "required structure document rejects null")]
+#[test_case("@enum([{value:\"root\"}]) string Text\n@trait structure t { a: Text\n @enum([{value:\"member\"}]) b: Text\n c: Text }", r#"{"a":"root","b":"member","c":"root"}"#, r#"{"a":"root","b":"root","c":"root"}"#, MetadataValue::Object(BTreeMap::from([("a".into(), MetadataValue::String("root".into())), ("b".into(), MetadataValue::String("root".into())), ("c".into(), MetadataValue::String("root".into()))])), "$.b: \"root\" is not a member"; "legacy enum indexes effective member definitions separately")]
+#[test_case("@mixin structure Base { last: String }\nstructure Root with [Base] {}\nstructure Other { Last: String }\n@trait list t { @idRef(failWhenMissing:true,errorMessage:\"missing member\") member: String }", r#"["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$last"]"#, r#"["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$Last"]"#, MetadataValue::Array(["example.schema#Root$last","example.schema#Other$Last","example.schema#Root$Last"].map(|s| MetadataValue::String(s.into())).into()), "$[2]: missing member"; "idRef member index is root local and case sensitive")]
 fn rejects_invalid_values_across_interchange(
     schema: &str,
     valid: &str,
@@ -429,6 +433,23 @@ fn rejects_invalid_values_across_interchange(
     drop(traits.insert("example.schema#t".into(), invalid_node));
     assert!(to_json_ast(&model).unwrap_err().contains(reason));
     assert!(to_idl(&model).unwrap_err().contains(reason));
+}
+
+#[test]
+fn round_trips_null_document_union_payload() {
+    let source =
+        format!("{HEADER}document Payload\n@trait union t {{ v: Payload }}\n@t(v:null) string S");
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("input", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["example.schema#S"]["example.schema#t"],
+        MetadataValue::Object(BTreeMap::from([("v".into(), MetadataValue::Null)]))
+    );
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let doc = parse_document(&idl["example.schema.smithy"]).unwrap();
+    assert_eq!(assemble(&[("round-trip", &doc)]).unwrap(), model);
 }
 
 #[test_case("Relative", "expected absolute shape ID"; "missing namespace separator")]
@@ -603,16 +624,24 @@ fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: 
     assert!(error.contains(reason), "{error}");
 }
 
-#[test]
-fn checks_repeated_last_wire_value_of_wide_enum() {
-    let mut source = format!("{HEADER}enum E {{\n");
+#[test_case("enum E {\n", "v", "", "}\n", "v1023"; "native enum wire value")]
+#[test_case("@enum([\n", "{value:\"v", "\"},", "]) string E\n", "v1023"; "legacy enum wire value")]
+#[test_case("@idRef(failWhenMissing:true) string E\nstructure Wide {\n", "v", ": String", "}\n", "example.schema#Wide$v1023"; "idRef member name")]
+fn checks_repeated_values_against_wide_definitions(
+    opening: &str,
+    member_prefix: &str,
+    member_suffix: &str,
+    closing: &str,
+    wire: &str,
+) {
+    let mut source = format!("{HEADER}{opening}");
     for i in 0..1024 {
-        writeln!(source, "v{i}").unwrap();
+        writeln!(source, "{member_prefix}{i}{member_suffix}").unwrap();
     }
-    let values = vec![r#""v1023""#; 1024].join(",");
+    let values = vec![format!("{wire:?}"); 1024].join(",");
     write!(
         source,
-        "}}\n@trait list t {{ member: E }}\n@t([{values}]) string S"
+        "{closing}@trait list t {{ member: E }}\n@t([{values}]) string S"
     )
     .unwrap();
     let doc = parse_document(&source).unwrap();

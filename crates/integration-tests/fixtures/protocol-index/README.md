@@ -30,3 +30,8 @@ refresh it.
   still has an index.
 - `service.smithy` reaches an unindexed union through a list. Java calls
   it "Structure" in the diagnostic and ignores `Unreachable`.
+- Java rejects numeric `eventHeader`, `eventPayload`, and `streaming`
+  annotations during loading. Rust reports the missing index and, in
+  diagnostic collection, the malformed annotation.
+- Both reject invalid service and resource edges without requiring indexes
+  on the rejected targets.
