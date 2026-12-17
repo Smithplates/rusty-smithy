@@ -11,6 +11,7 @@ java ../assembly/Interchange.java "$work/expected" data.smithy
 diff -ru expected "$work/expected"
 java ../assembly/Diagnostics.java invalid.smithy | diff -u invalid.txt -
 java ../assembly/Diagnostics.java blob.smithy | diff -u blob.txt -
+java ../assembly/Diagnostics.java decimal-scale.smithy # ERROR DefaultTrait 8:5
 cargo test --locked -p integration-tests --test defaults
 ```
 
@@ -45,6 +46,11 @@ Differences observed with `$version: "2.0"`:
 - Java reads `01` as `1` in integer and `intEnum` defaults. Rust rejects
   leading zeroes per the IDL number grammar, including numbers supplied
   directly through the public AST in applications that would merge with `1`.
+- Rust matches inherited numeric defaults by exact value, so the root
+  `1.0000000000000000001` and member `1.00000000000000000010` in
+  `decimal-scale.smithy` are equal. The pinned Java validator compares decimal
+  scale as well and reports `DefaultTrait` for the source and Rust's IDL and
+  JSON output. Use the same numeric spelling at both sites for Java interchange.
 
 Both report one target error for `field: Op = null` when `Op` is an
 operation, and for `field: Count = false` when `Count` defines a trait.

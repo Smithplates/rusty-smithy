@@ -14,6 +14,7 @@ use test_case::test_case;
 const DATA: &str = include_str!("../fixtures/defaults/data.smithy");
 const JSON: &str = include_str!("../fixtures/defaults/expected/model.json");
 const JAVA_IDL: &str = include_str!("../fixtures/defaults/expected/idl/example.smithy");
+const DECIMAL_SCALE: &str = include_str!("../fixtures/defaults/decimal-scale.smithy");
 
 #[test_case("header", true; "catalog wire value")]
 #[test_case("HEADER", false; "catalog member name")]
@@ -174,6 +175,47 @@ fn matches_java(source: &str) {
     assert_eq!(
         model(&to_idl(&assembled).unwrap()["example.smithy"]),
         assembled
+    );
+}
+
+#[test]
+fn round_trips_equal_big_decimal_defaults_with_different_scales() {
+    let assembled = model(DECIMAL_SCALE);
+    let root = &assembled.traits["example#Amount"]["smithy.api#default"];
+    let member = &assembled.traits["example#Payment$amount"]["smithy.api#default"];
+    assert_eq!(*root, MetadataValue::Number("1.0000000000000000001".into()));
+    assert_eq!(
+        *member,
+        MetadataValue::Number("1.00000000000000000010".into())
+    );
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+    assert_eq!(
+        model(&to_idl(&assembled).unwrap()["example.smithy"]),
+        assembled
+    );
+}
+
+#[test]
+fn rejects_big_decimal_default_that_differs_beyond_float_precision() {
+    let different = "1.00000000000000000011";
+    let source = DECIMAL_SCALE.replace("1.00000000000000000010", different);
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("decimal-scale.smithy", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(report.model.is_none());
+    assert_eq!(
+        error.kind,
+        Kind::DefaultMismatch("example#Payment$amount".into())
+    );
+    assert_eq!(&source[error.primary.span.clone()], different);
+    assert_eq!(
+        &source[error.related.as_ref().unwrap().span.clone()],
+        "@default(1.0000000000000000001)"
     );
 }
 
