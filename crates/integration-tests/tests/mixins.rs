@@ -13,6 +13,139 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("M", "", "", &[]; "transitive unresolved default")]
+#[test_case("Wrong, M", "", "", &["Wrong"]; "later unresolved default wins")]
+#[test_case("M, Bare", "", "", &["Bare"]; "absent default preserves unresolved candidate")]
+#[test_case("M, Wrong", "", "", &["Wrong", "Mid", "S"]; "later resolved default wins")]
+#[test_case("M", "apply Mid$v @default(\"wrong\")\n", "", &["Mid", "S"]; "resolved apply overrides unresolved parent")]
+#[test_case("M", "", "v: N = \"wrong\"\n", &["S"]; "resolved local assignment overrides unresolved parent")]
+#[test_case("Wrong", "apply Mid$v @default(Missing)\n", "", &["Wrong"]; "unresolved apply overrides resolved parent")]
+fn inherited_defaults_follow_member_precedence(
+    parents: &str,
+    apply: &str,
+    local: &str,
+    mismatches: &[&str],
+) {
+    let failed = if parents.contains('M') {
+        "@mixin structure M { v: N = Missing\n}\n"
+    } else {
+        ""
+    };
+    let wrong = if parents.contains("Wrong") {
+        "@mixin structure Wrong { v: N = \"wrong\"\n}\n"
+    } else {
+        ""
+    };
+    let bare = if parents.contains("Bare") {
+        "@mixin structure Bare { v: N }\n"
+    } else {
+        ""
+    };
+    let source = format!(
+        "{HEADER}@default(\"example#Missing\") string N\n\
+         {failed}{wrong}{bare}\
+         @mixin structure Mid with [{parents}] {{}}\n{apply}structure S with [Mid] {{ {local} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let (unknown, defaults) = report.diagnostics.split_first().unwrap();
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(&source[unknown.primary.span.clone()], "Missing");
+    assert_eq!(
+        defaults.iter().map(|d| d.kind.clone()).collect::<Vec<_>>(),
+        mismatches
+            .iter()
+            .map(|id| Kind::DefaultMismatch(format!("example#{id}$v")))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test_case("Good, Bad", "", ""; "rejected later parent")]
+#[test_case("Bad, Good", "", ""; "rejected first parent")]
+#[test_case("Good, Mid", "", ""; "transitively rejected parent")]
+#[test_case("Bad, Good", "@required", ""; "valid parent still makes edge required")]
+#[test_case("Good, Bad", "", "apply S$next @required"; "local apply still makes edge required")]
+fn rejected_parent_member_traits_do_not_leak(parents: &str, required: &str, apply: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure Good {{ {required} next: S }}\n\
+         @mixin structure Bad {{ @required next: Missing }}\n\
+         @mixin structure Mid with [Bad] {{}}\nstructure S with [{parents}] {{}}\n{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let (unknown, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(unknown.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[unknown.primary.span.clone()], "Missing");
+    if required.is_empty() && apply.is_empty() {
+        assert!(rest.is_empty(), "{rest:?}");
+    } else {
+        assert_eq!(rest.len(), 1, "{rest:?}");
+        assert_eq!(rest[0].kind, Kind::InvalidRecursion("example#S".into()));
+    }
+}
+
+#[test]
+fn rejected_parent_member_keeps_its_slot_without_its_default() {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n\
+         @mixin structure Bad {{ first: Missing = \"wrong\"\n }}\n\
+         @mixin structure Good {{ second: N, first: N }}\n\
+         structure S with [Bad, Good] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [
+            Kind::UnknownTarget("example#Missing".into()),
+            Kind::DefaultMismatch("example#Good$second".into()),
+            Kind::DefaultMismatch("example#Good$first".into()),
+            Kind::DefaultMismatch("example#S$first".into()),
+            Kind::DefaultMismatch("example#S$second".into()),
+        ]
+    );
+}
+
+#[test_case(false; "effective model")]
+#[test_case(true; "conflicting member")]
+fn json_owned_expansion_keeps_public_results(conflict: bool) {
+    let json = r#"{"smithy":"2.0","metadata":{"owner":"example"},"shapes":{
+        "example#Unrelated":{"type":"string","traits":{"smithy.api#documentation":"kept"}},
+        "example#M":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}}},
+        "example#S":{"type":"structure","mixins":[{"target":"example#M"}],$MEMBERS}
+    }}"#;
+    let members = if conflict {
+        r#""members":{"x":{"target":"smithy.api#Integer"}}"#
+    } else {
+        r#""members":{}"#
+    };
+    let result = from_json_ast(&json.replace("$MEMBERS", members));
+    if conflict {
+        assert_eq!(
+            result.unwrap_err(),
+            Kind::MixinConflict("example#S$x".into()).to_string()
+        );
+    } else {
+        let doc = parse_document(
+            "metadata owner = \"example\"\nnamespace example\n\
+             @documentation(\"kept\") string Unrelated\n\
+             @mixin structure M { @required x: String }\nstructure S with [M] {}",
+        )
+        .unwrap();
+        assert_eq!(result.unwrap(), assemble(&[("model", &doc)]).unwrap());
+    }
+}
+
 #[test_case("", "Bad", "x: Integer = \"wrong\"\n", "", "\"wrong\""; "known local target after rejected parent")]
 #[test_case("@mixin structure Good { x: Integer }\n", "Bad, Good", "", "\napply S$x @default(\"wrong\")", "@default(\"wrong\")"; "known later parent target after rejected parent")]
 fn rejected_mixin_target_keeps_known_member_type(

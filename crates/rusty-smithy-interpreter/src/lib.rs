@@ -545,6 +545,9 @@ fn assemble_model<'d, E>(
     let mut mixin_locations = BTreeMap::new();
     let (mut traits, mut defaults) = effective.finish(&mut enum_values, &mut mixin_locations);
     defaults
+        .unresolved
+        .retain(|id| !defaults.locations.contains_key(id));
+    defaults
         .failed_enum_values
         .retain(|id| !enum_values.contains_key(id));
     let Ok(exclusions) = mixins::mixin_exclusions(&traits, |id, kind| {
@@ -601,7 +604,7 @@ fn assemble_model<'d, E>(
         &parents,
         &exclusions,
         &declarations,
-        &mut defaults.failed_enum_values,
+        &mut defaults,
         emit,
     )?;
     for (_, aggregate) in &mut ordered {

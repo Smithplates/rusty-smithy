@@ -6,12 +6,13 @@ use rusty_smithy_ast::{EnumKind, is_valid_absolute_root_id};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Model, ResolvedMember, ResolvedShape, SourceRange, Traits, prelude,
+    Model, ResolvedMember, ResolvedShape, SourceRange, Traits, defaults, prelude,
 };
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
-type InheritedTraits<'a> = BTreeMap<&'a str, &'a Value>;
+// A failed application participates in precedence without supplying a value.
+type InheritedTraits<'a> = BTreeMap<&'a str, Option<&'a Value>>;
 
 pub(super) struct Parent<'a> {
     pub(super) id: &'a str,
@@ -122,14 +123,14 @@ pub(super) fn expand<E>(
     parents: &Parents<'_>,
     exclusions: &HashMap<String, HashSet<String>>,
     declarations: &Declarations<'_>,
-    failed_enum_values: &mut HashSet<String>,
+    defaults: &mut defaults::Sources,
     emit: &mut Emit<'_, E>,
 ) -> Result<HashSet<String>, E> {
     // Cycles are absent from `ordered`; failed parents also leave consumers incomplete.
     let mut incomplete: HashSet<_> = parents.keys().copied().collect();
     for &id in ordered {
         let edges = &parents[id];
-        match model.inherit(id, edges, exclusions, failed_enum_values) {
+        match model.inherit(id, edges, exclusions, defaults) {
             Ok(true) if edges.iter().all(|parent| !incomplete.contains(parent.id)) => {
                 let _ = incomplete.remove(id);
             }
@@ -264,7 +265,7 @@ pub(super) fn inherit_shape_traits(
                     values
                         .iter()
                         .filter(|(trait_id, _)| *trait_id != MIXIN && !local.contains(*trait_id))
-                        .map(|(trait_id, value)| (trait_id.as_str(), value)),
+                        .map(|(trait_id, value)| (trait_id.as_str(), Some(value))),
                 );
             }
         }
@@ -279,7 +280,7 @@ fn clone_missing_traits(inherited: InheritedTraits<'_>, local: Option<&Traits>) 
     inherited
         .into_iter()
         .filter(|(id, _)| !local.is_some_and(|local| local.contains_key(*id)))
-        .map(|(id, value)| (id.to_owned(), value.clone()))
+        .filter_map(|(id, value)| Some((id.to_owned(), value?.clone())))
         .collect()
 }
 
@@ -299,30 +300,51 @@ impl Model {
     /// Returns the first cycle, invalid trait, missing definition, incompatible
     /// mixin, member conflict or inaccessible mixin, member target or operation error.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
+        if parents.is_empty() {
+            return self.expand_mixins_in_place(parents);
+        }
+        let mut staged = Self {
+            shapes: self.shapes.clone(),
+            traits: self.traits.clone(),
+            metadata: BTreeMap::new(),
+        };
+        staged.expand_mixins_in_place(parents)?;
+        self.shapes = staged.shapes;
+        self.traits = staged.traits;
+        Ok(())
+    }
+
+    /// Expand the ordered mixin relationships, consuming this model.
+    ///
+    /// # Errors
+    /// Returns the first expansion error, as in [`Self::expand_mixins`].
+    pub fn into_expanded_mixins(
+        mut self,
+        parents: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, Kind> {
+        self.expand_mixins_in_place(parents)?;
+        Ok(self)
+    }
+
+    fn expand_mixins_in_place(
+        &mut self,
+        parents: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), Kind> {
         let parents = unique_parents(parents);
         let ordered = order(&parents, |_, parent| {
             Err(Kind::MixinCycle(parent.id.into()))
         })?;
         let exclusions = mixin_exclusions(&self.traits, |_, kind| Err(kind))?;
-        let mut failed_enum_values = HashSet::new();
-        if !parents.is_empty() {
-            let mut staged = Self {
-                shapes: self.shapes.clone(),
-                traits: self.traits.clone(),
-                metadata: BTreeMap::new(),
-            };
-            inherit_shape_traits(&mut staged.traits, &ordered, &parents, &exclusions, |id| {
-                staged.shapes.get(id).map(ResolvedShape::keyword)
-            });
-            for id in ordered {
-                let _ = staged
-                    .inherit(id, &parents[id], &exclusions, &mut failed_enum_values)
-                    .map_err(|(_, kind)| kind)?;
-            }
-            self.shapes = staged.shapes;
-            self.traits = staged.traits;
+        let mut defaults = defaults::Sources::default();
+        inherit_shape_traits(&mut self.traits, &ordered, &parents, &exclusions, |id| {
+            self.shapes.get(id).map(ResolvedShape::keyword)
+        });
+        for id in ordered {
+            let _ = self
+                .inherit(id, &parents[id], &exclusions, &mut defaults)
+                .map_err(|(_, kind)| kind)?;
         }
-        self.infer_enum_values(&failed_enum_values, &HashSet::new());
+        self.infer_enum_values(&defaults.failed_enum_values, &HashSet::new());
         Ok(())
     }
 
@@ -395,7 +417,7 @@ impl Model {
         id: &str,
         parents: &[Parent<'_>],
         exclusions: &HashMap<String, HashSet<String>>,
-        failed_enum_values: &mut HashSet<String>,
+        defaults: &mut defaults::Sources,
     ) -> Result<bool, (usize, Kind)> {
         let local = self
             .shapes
@@ -405,7 +427,6 @@ impl Model {
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = Vec::new();
         let mut seen_errors = HashSet::new();
-        let mut inherited_failed_values = HashSet::new();
         let mut slots = HashMap::<&str, (usize, usize)>::new();
         let mut complete = true;
         for (position, &Parent { id: parent, .. }) in parents.iter().enumerate() {
@@ -440,16 +461,19 @@ impl Model {
                     let _ = slots.insert(&field.name, (fields.len(), position));
                     fields.push(field.clone());
                 }
-                let parent_member = format!("{parent}${}", field.name);
-                let values = self.traits.get(&parent_member);
-                if values.is_some() || matches!(base, ResolvedShape::Enum(..)) {
+                // An empty target reserves the slot but supplies no traits.
+                if !field.target.is_empty() {
+                    let parent_member = format!("{parent}${}", field.name);
                     merge_member_traits(
-                        format!("{id}${}", field.name),
+                        id,
+                        &field.name,
                         base,
-                        values,
-                        failed_enum_values.contains(&parent_member),
+                        self.traits.get(&parent_member),
+                        (
+                            defaults.unresolved.contains(&parent_member),
+                            defaults.failed_enum_values.contains(&parent_member),
+                        ),
                         &mut member_traits,
-                        &mut inherited_failed_values,
                     );
                 }
             }
@@ -476,16 +500,11 @@ impl Model {
         {
             *members = fields;
         }
-        // A successfully resolved local value takes precedence over a failed parent.
-        failed_enum_values.extend(
-            inherited_failed_values
-                .into_iter()
-                .filter(|target| !crate::has_trait(&self.traits, target, ENUM_VALUE)),
-        );
         let member_traits: Vec<_> = member_traits
             .into_iter()
             .map(|(target, inherited)| {
-                let traits = clone_missing_traits(inherited, self.traits.get(&target));
+                let traits =
+                    resolve_member_traits(&target, inherited, self.traits.get(&target), defaults);
                 (target, traits)
             })
             .collect();
@@ -496,35 +515,62 @@ impl Model {
     }
 }
 
-fn merge_member_traits<'a>(
-    target: String,
-    base: &ResolvedShape,
-    values: Option<&'a Traits>,
-    failed: bool,
-    inherited: &mut BTreeMap<String, InheritedTraits<'a>>,
-    inherited_failed_values: &mut HashSet<String>,
-) {
-    if let ResolvedShape::Enum(kind, _) = base {
-        let has_explicit = values.is_some_and(|traits| traits.contains_key(ENUM_VALUE));
-        // Later failed or implicit values supersede an earlier explicit value.
-        if (failed || (*kind == EnumKind::String && !has_explicit))
-            && let Some(previous) = inherited.get_mut(&target)
+fn resolve_member_traits(
+    target: &str,
+    mut inherited: InheritedTraits<'_>,
+    local: Option<&Traits>,
+    defaults: &mut defaults::Sources,
+) -> Traits {
+    for (id, failed) in [
+        (defaults::ID, &mut defaults.unresolved),
+        (ENUM_VALUE, &mut defaults.failed_enum_values),
+    ] {
+        if failed.contains(target) {
+            // A failed local application still overrides a parent.
+            let _ = inherited.remove(id);
+        } else if inherited.get(id).is_some_and(Option::is_none)
+            && !local.is_some_and(|traits| traits.contains_key(id))
         {
-            let _ = previous.remove(ENUM_VALUE);
-        }
-        if failed {
-            let _ = inherited_failed_values.insert(target.clone());
-        } else if has_explicit || *kind == EnumKind::String {
-            let _ = inherited_failed_values.remove(&target);
+            let _ = failed.insert(target.to_owned());
         }
     }
-    if let Some(values) = values.filter(|values| values.len() > 1 || !values.contains_key(MIXIN)) {
-        inherited.entry(target).or_default().extend(
+    clone_missing_traits(inherited, local)
+}
+
+fn merge_member_traits<'a>(
+    shape: &str,
+    member: &str,
+    base: &ResolvedShape,
+    values: Option<&'a Traits>,
+    (failed_default, failed_enum): (bool, bool),
+    inherited: &mut BTreeMap<String, InheritedTraits<'a>>,
+) {
+    let values = values.filter(|values| values.len() > 1 || !values.contains_key(MIXIN));
+    let is_implicit = matches!(base, ResolvedShape::Enum(EnumKind::String, _))
+        && !values.is_some_and(|traits| traits.contains_key(ENUM_VALUE));
+    if values.is_none() && !failed_default && !failed_enum {
+        if is_implicit && let Some(previous) = inherited.get_mut(&format!("{shape}${member}")) {
+            let _ = previous.remove(ENUM_VALUE);
+        }
+        return;
+    }
+    let candidates = inherited.entry(format!("{shape}${member}")).or_default();
+    if is_implicit {
+        let _ = candidates.remove(ENUM_VALUE);
+    }
+    if let Some(values) = values {
+        candidates.extend(
             values
                 .iter()
-                .filter(|(id, _)| *id != MIXIN && !(failed && *id == ENUM_VALUE))
-                .map(|(id, value)| (id.as_str(), value)),
+                .filter(|(id, _)| *id != MIXIN)
+                .map(|(id, value)| (id.as_str(), Some(value))),
         );
+    }
+    if failed_default {
+        let _ = candidates.insert(defaults::ID, None);
+    }
+    if failed_enum {
+        let _ = candidates.insert(ENUM_VALUE, None);
     }
 }
 

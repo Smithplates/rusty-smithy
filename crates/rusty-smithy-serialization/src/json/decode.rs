@@ -38,7 +38,9 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
         .map_err(|error| format!("shape {id:?}: {error}"))?;
     }
     merge_applications(&mut model, applications)?;
-    model.expand_mixins(&parents).map_err(|e| e.to_string())?;
+    let model = model
+        .into_expanded_mixins(&parents)
+        .map_err(|e| e.to_string())?;
     crate::validate_model(&model, &empty_applies)?;
     Ok(model)
 }
