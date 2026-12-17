@@ -133,6 +133,9 @@ fn index_members(
     changed
 }
 
+// Circular marker dependencies may restore slots or traits until this round.
+pub(super) const REMOVALS_ONLY: usize = 64;
+
 pub(super) fn reconcile_members(
     ordered: &[&str],
     parents: &Parents<'_>,
@@ -162,9 +165,13 @@ pub(super) fn reconcile_members(
     // Losing inherited privacy can restore an edge. For circular marker
     // dependencies eventually allow removals only, bounding recovery by slots.
     (round != 0 || !rejected.is_empty())
-        && index_members(ordered, parents, declarations, round >= 64, |id, parent| {
-            !rejected.contains(&(id, parent))
-        })
+        && index_members(
+            ordered,
+            parents,
+            declarations,
+            round >= REMOVALS_ONLY,
+            |id, parent| !rejected.contains(&(id, parent)),
+        )
 }
 
 #[derive(Default)]
