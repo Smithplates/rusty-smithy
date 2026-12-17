@@ -1554,6 +1554,46 @@ service Anchor {{ operations: [Missing] }}
     check_errors(&source, &errors);
 }
 
+#[test_case("", ""; "operation selector leaves disconnected resource forks alone")]
+#[test_case(", resources: [R000]", ""; "operation selector leaves connected resource forks alone")]
+#[test_case(", resources: [R000]", " :root(resource[id|name=R000]) -[resource]-> resource[id|name=R001] :root(service[id|name=S])"; "a connected selector can demand its resource scope")]
+fn declared_operation_evidence_with_rejoining_resource_forks(binding: &str, path: &str) {
+    use std::fmt::Write as _;
+
+    let mut source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service:test(-[operation]-> operation){path}") structure mark {{}}
+@mark service S {{ operations: [Missing]{binding} }}
+"#
+    );
+    let size = 48;
+    for i in 0..size {
+        writeln!(
+            source,
+            "resource R{i:03} {{ resources: [R{:03}, R{:03}] }}",
+            i + 1,
+            i + 2,
+        )
+        .unwrap();
+    }
+    writeln!(
+        source,
+        "resource R{size:03} {{}}\nresource R{:03} {{}}",
+        size + 1
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("service.smithy", &doc)]);
+    assert_eq!(report.diagnostics.len(), size);
+    assert_eq!(report.diagnostics[0].kind, missing_operation().0);
+    assert!(
+        report.diagnostics[1..]
+            .iter()
+            .all(|d| matches!(&d.kind, Kind::MultipleBindings(_)))
+    );
+}
+
 #[test_case("Parent", "-[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Child]", true; "resource fork cannot supply its duplicate child")]
 #[test_case("Top", "-[resource]-> resource[id|name=Parent] -[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Child]", true; "linear resource prefix keeps its fork exclusions")]
 #[test_case("Other", "-[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Child]", false; "another resource root keeps its shared child")]

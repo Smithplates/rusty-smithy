@@ -217,6 +217,11 @@ can still reach a shared child. A reverse walk can replace a provisional
 resource scope at each ancestor. The next forward edge pins that scope, and
 a service's scope survives detours until another service is reached.
 
+Resource forks build their rejected bindings on first forward use or when a
+checked reverse path needs them. An operation-only selector leaves unrelated
+forks unbuilt, including forks attached to that service. Reverse-only roots
+still check the earlier hops against their own exclusions.
+
 Possible reverse traversal records exclusions without enforcing them. If
 nested negation switches back to checked traversal, the destination must
 validate the prefix as well as the new hops. An unrelated fork or service
