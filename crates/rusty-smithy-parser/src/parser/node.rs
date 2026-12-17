@@ -255,17 +255,16 @@ impl Parser<'_> {
         let closer = block.span.end - 3;
         let mut offset = self.current.span.end;
         let mut nested = 0_usize;
-        let mut after_colon = false;
         while offset < closer {
             offset = self.source.len() - after_trivia(&self.source[offset..]).len();
             if offset > closer {
-                // A comment after a colon precedes a value, not a new key.
-                if context == NodeContext::TraitShorthand && nested == 0 && !after_colon {
-                    return !self.shorthand_boundary(offset);
-                }
+                // Trivia can occur on either side of a colon or between
+                // elements. Preserve any viable continuation of this container.
                 return !matches!(
                     token(offset).kind,
-                    Kind::RightBracket
+                    Kind::Colon
+                        | Kind::RightParen
+                        | Kind::RightBracket
                         | Kind::RightBrace
                         | Kind::LeftBracket
                         | Kind::LeftBrace
@@ -280,7 +279,6 @@ impl Parser<'_> {
                 break;
             }
             let next = token(offset);
-            after_colon = next.kind == Kind::Colon;
             match next.kind {
                 Kind::LeftBracket | Kind::LeftBrace => nested += 1,
                 Kind::RightBracket | Kind::RightBrace => nested = nested.saturating_sub(1),
