@@ -442,6 +442,38 @@ fn invalid_inherited_inline_marker_keeps_synthetic_origin(
     );
 }
 
+#[test]
+fn inherited_synthetic_inline_marker_keeps_local_synthetic_origin() {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [input]) structure custom {{}}\n\
+         operation Base {{ input := @mixin {{}} }}\n\
+         operation Op {{ input := @output @custom with [BaseInput] {{}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [base, child, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    for (finding, shape) in [(base, "BaseInput"), (child, "OpInput")] {
+        assert_eq!(
+            finding.kind,
+            DiagnosticKind::InvalidOperationTarget {
+                property: "input",
+                target: format!("example.traits#{shape}"),
+            }
+        );
+    }
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#OpInput".into(),
+            pairs: vec![("example.traits#custom".into(), "smithy.api#input".into())],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@custom");
+    assert_eq!(conflict.related.as_ref().unwrap().span, child.primary.span);
+}
+
 #[test_case("union", "other: String", false; "rejected inherited member")]
 #[test_case("structure", "", true; "resolved inherited member")]
 #[test_case("union", "x: String", true; "local member despite rejected edge")]
