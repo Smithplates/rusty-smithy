@@ -121,6 +121,47 @@ fn rejects_forbidden_inline_leaf(name: &str) {
     assert_eq!(&input[report.diagnostics[0].primary.span.clone()], name);
 }
 
+#[test_case("input", "output"; "input first")]
+#[test_case("output", "input"; "output first")]
+fn operation_inline_recovery_keeps_property_order(first: &str, second: &str) {
+    let first_target = "{Integer: Call}";
+    let second_target = "{Boolean: Missing}";
+    let input = format!(
+        "namespace example\nuse api#Call\noperation Read {{\n\
+         {first} := {{\n// café\nfield: {first_target} = \"bad default\"\n}}\n\
+         {second} := {{ field: {second_target} }}\n}}"
+    );
+    let operation = parse_document("namespace api\noperation Call {}").unwrap();
+    let doc = fixture(&input, &[first_target, second_target]);
+    let report = assemble_with_diagnostics(&[("io", &doc), ("api", &operation)]);
+    let [forbidden, unresolved, first_key, second_key] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        forbidden.kind,
+        DiagnosticKind::InvalidMemberTarget("api#Call".into())
+    );
+    let import = forbidden.related.as_ref().unwrap();
+    assert_eq!(import.source, "io");
+    assert_eq!(&input[import.span.clone()], "api#Call");
+    assert_eq!(
+        unresolved.kind,
+        DiagnosticKind::UnknownTarget("example#Missing".into())
+    );
+    assert_eq!(
+        first_key.kind,
+        DiagnosticKind::InvalidMapKey("smithy.api#Integer".into())
+    );
+    assert_eq!(
+        second_key.kind,
+        DiagnosticKind::InvalidMapKey("smithy.api#Boolean".into())
+    );
+    assert_eq!(&input[forbidden.primary.span.clone()], "Call");
+    assert_eq!(&input[unresolved.primary.span.clone()], "Missing");
+    assert_eq!(&input[first_key.primary.span.clone()], "Integer");
+    assert_eq!(&input[second_key.primary.span.clone()], "Boolean");
+}
+
 #[test_case("[]", "[\"x\"]"; "nonempty list")]
 #[test_case("{}", "{a: []}"; "nonempty map")]
 fn rejects_invalid_collection_default(empty: &str, invalid: &str) {

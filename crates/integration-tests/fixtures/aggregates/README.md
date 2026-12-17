@@ -23,7 +23,11 @@ Compare error severity, category, line and count. Java points to the shape
 keyword for `Target`, `Union` and `ShapeRecursion`, and to the member name
 for `UnitType`. Rust marks the offending target or the shape name.
 
-The same Java pin rejects required structure/union cycles, case-only union
-member collisions and forbidden `@default` targets. Rust reports each
-nonterminating structure and union; Java reports the union in a mixed cycle.
-Rust marks the later case collision; Java reports both member IDs.
+The same Java pin rejects required structure/union cycles, case-only root and
+member collisions and forbidden `@default` targets. It accepts `Severity`
+as a map key and structure member default target within `smithy.api`. It
+reports only `Union` when an acyclic structure requires an empty union.
+Rust reports each structure and union in a nonterminating cycle; Java reports
+the union in a mixed cycle. Both omit acyclic wrappers from recursion findings.
+Java reports unknown list and map fields as warnings; Rust rejects them.
+Rust marks the later case collision; Java reports both IDs.

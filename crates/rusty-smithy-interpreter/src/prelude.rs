@@ -49,8 +49,18 @@ pub(super) fn by_name(name: &str) -> Option<&'static Shape> {
     SHAPES.get(index)
 }
 
+pub(super) fn by_name_ignoring_case(name: &str) -> Option<&'static Shape> {
+    SHAPES
+        .iter()
+        .find(|shape| shape.name.eq_ignore_ascii_case(name))
+}
+
 /// Whether a prelude root can be used as a data target from the given namespace.
 #[must_use]
 pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
-    lookup(id).is_some_and(|shape| shape.is_visible_from(namespace) && !shape.is_trait)
+    member_target_from(id, namespace).is_some()
+}
+
+pub(super) fn member_target_from(id: &str, namespace: &str) -> Option<&'static Shape> {
+    lookup(id).filter(|shape| shape.is_visible_from(namespace) && !shape.is_trait)
 }
