@@ -227,9 +227,36 @@ fn reports_duplicate_at_the_contributing_apply() {
     assert!(finding.kind.to_string().contains("$[2]: duplicate item"));
 }
 
-#[test]
-fn reports_invalid_pattern_without_an_application() {
-    let doc = parse_document(&format!("{HEADER}@pattern(\"[\") string Text")).unwrap();
+#[test_case(r#"^a\"b$"#, "a\"b"; "escaped quote")]
+#[test_case(r#"^a\\"b$"#, "a\\\"b"; "literal backslash then quote")]
+#[test_case(r#"^a\\\"b$"#, "a\\\"b"; "literal backslash then escaped quote")]
+#[test_case(r#"^\".\"$"#, "\"🌷\""; "unicode mode between escaped quotes")]
+fn pattern_quotes_preserve_spelling(pattern: &str, value: &str) {
+    let input = format!("{HEADER}@trait @pattern({pattern:?}) string t\n@t({value:?}) string S");
+    let doc = parse_document(&input).unwrap();
+    let model = assemble(&[("input", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["example.schema#t"]["smithy.api#pattern"],
+        MetadataValue::String(pattern.into())
+    );
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let reloaded = parse_document(&idl["example.schema.smithy"]).unwrap();
+    assert_eq!(assemble(&[("idl", &reloaded)]).unwrap(), model);
+    let bad = parse_document(&input.replace(&format!("@t({value:?})"), "@t(\"wrong\")")).unwrap();
+    assert!(
+        assemble(&[("bad", &bad)])
+            .unwrap_err()
+            .to_string()
+            .contains("does not match pattern")
+    );
+}
+
+#[test_case("["; "unclosed class")]
+#[test_case(r#"\"\q"#; "unrelated invalid escape after quote")]
+#[test_case(r#"\"\"#; "trailing backslash after quote")]
+fn reports_invalid_pattern_without_an_application(pattern: &str) {
+    let doc = parse_document(&format!("{HEADER}@pattern({pattern:?}) string Text")).unwrap();
     let error = assemble(&[("input", &doc)]).unwrap_err();
     assert!(error.to_string().contains("invalid pattern"));
 }

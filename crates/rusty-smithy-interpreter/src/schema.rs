@@ -408,7 +408,26 @@ pub(super) fn constraint_error(
 }
 
 fn compile_pattern(pattern: &str) -> Result<regress::Regex, regress::Error> {
-    regress::Regex::with_flags(pattern, "u")
+    // Smithy preserves \" in a raw regex. Unicode mode needs a literal
+    // quote instead, but paired backslashes must still match a backslash.
+    if !pattern.contains("\\\"") {
+        return regress::Regex::with_flags(pattern, "u");
+    }
+    let mut normalized = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(escaped) = chars.next()
+        {
+            if escaped != '"' {
+                normalized.push(ch);
+            }
+            normalized.push(escaped);
+        } else {
+            normalized.push(ch);
+        }
+    }
+    regress::Regex::with_flags(&normalized, "u")
 }
 
 fn node_text(value: &Value) -> Option<&str> {

@@ -80,6 +80,13 @@ or `"NaN"`, a pattern mismatch, and repeated identical `@uniqueItems` or `@auth`
 entries. Java applies both member and target patterns; Rust uses the member
 pattern when supplied. Rust evaluates ECMAScript patterns in Unicode mode.
 
+The [pinned tagged-literal fixture](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/test/resources/software/amazon/smithy/model/loader/valid/2.1/tagged-literals.smithy)
+uses `@pattern(#re "a\"b")`. Java accepts it with a `PatternTrait` warning.
+Both models store the backslash and quote. Rust treats the escaped quote as
+a literal quote only during matching, without a portability warning.
+The [schema tests](../../tests/schema.rs) use the equivalent 2.0 quoted
+pattern to exercise validation and interchange separately from tag decoding.
+
 With the same probe header, `@mixin structure Fields { @required label: String }`,
 `@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`
 produce a missing `label` error. Moving `@trait` to `Fields` gives the same
