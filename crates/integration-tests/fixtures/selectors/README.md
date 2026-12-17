@@ -533,6 +533,15 @@ instead of negating it leaves both `x` and `y` empty. Java `4a9450b`
 rejects `[var|y]` for both client and server. Replacing the final
 `[var|x]` with `operation` populates `y` but still leaves `x` empty.
 
+Java `4a9450b` rejects the same body as a direct union or inside `:test`
+for both resolutions. With only the client clear, `[var|x]` emits the
+operation for server. A client arm emitting `${a}` can still converge
+with that operation through `:is(< operation, operation)`.
+
+Java rejects `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) [trait|error=client])`
+only for client. The root keeps `e` private, but the emitted error retains
+its client condition even after traversing back through the operation.
+
 `:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
 server. A different output vertex cannot stop the membership check.
 
