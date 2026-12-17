@@ -404,7 +404,7 @@ impl<'a> Parser<'a> {
                 } else {
                     NodeContext::Ordinary
                 };
-                let value = self.parse_node(0, context)?;
+                let value = self.parse_node(context)?;
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;
