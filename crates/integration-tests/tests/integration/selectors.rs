@@ -22,6 +22,11 @@ const INDEPENDENT_GATE: &str = "operation:not(:not(-[error]-> [id|name=A][trait|
 const TOPDOWN_EXCLUSION: &str =
     "operation:topdown(:not(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])";
 const SPLIT_TOPDOWN: &str = "operation:topdown(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_TEST: &str = "operation:test(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_IN: &str = "operation:in(:is([id|name=A] -[error]-> [trait|error=client] <-[error]- [id|name=A], [id|name=B] -[error]-> [trait|error=server] <-[error]- [id|name=B]))";
+const SPLIT_ROOT: &str = " :root([id|name=Z])";
+const SHARED_ERROR: &str =
+    "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z";
 const INHERITED_EXCLUSION: &str = "service:test(:topdown(:test(-[error]-> [trait|error=client]), operation :root(service -[error]-> [trait|error=client])) operation, -[error]-> [trait|error=server])";
 const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
@@ -636,6 +641,16 @@ fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
     check_guarded_selection(&format!("{SPLIT_TOPDOWN}{suffix}"), body, 2, rejected);
 }
 
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
+#[test_case(&format!("{SPLIT_IN}{SPLIT_ROOT}"), SHARED_ERROR, None; "membership guards converge at a shared root")]
+#[test_case(&format!(":is({SPLIT_TEST}, blob){SPLIT_ROOT}"), SHARED_ERROR, None; "union arm retains test guards through its suffix")]
+#[test_case(&format!("string:not(:root({SPLIT_TEST}{SPLIT_ROOT}))"), SHARED_ERROR, Some("example#Z"); "negation sees the guaranteed shared root")]
+#[test_case(SPLIT_TEST, "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "test guards do not qualify distinct outputs")]
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent test guards can both miss the shared root")]
+fn split_predicate_outputs(selector: &str, body: &str, rejected: Option<&str>) {
+    check_guarded_selection(selector, body, 2, rejected);
+}
+
 #[test_case(6, None; "matching pairs cover all three error choices")]
 #[test_case(5, Some("example#S"); "omitting BC servers leaves a gap")]
 fn mixed_error_coverage(arms: usize, rejected: Option<&str>) {
@@ -657,6 +672,53 @@ fn mixed_error_coverage(arms: usize, rejected: Option<&str>) {
         "@mark operation S { errors: [A, B, C] }",
         3,
         rejected,
+    );
+}
+
+#[test_case(true, None; "narrower copies do not exhaust the mixed budget")]
+#[test_case(false, Some("example#S"); "narrower copies cannot fill the absent pair")]
+fn subsumed_error_guards(include_last_pair: bool, rejected: Option<&str>) {
+    let test = |name, value| format!(":test(-[error]-> [id|name={name}][trait|error={value}])");
+    let pairs = [("D", "E"), ("D", "F"), ("E", "F")];
+    let mut arms: Vec<_> = pairs
+        .into_iter()
+        .flat_map(|(first, second)| {
+            ["client", "server"]
+                .map(|value| format!("{} {}", test(first, value), test(second, value)))
+        })
+        .collect();
+    arms.extend(
+        (0..3)
+            .map(|i| format!("{} {}", test("A", "client"), arms[i]))
+            .collect::<Vec<_>>(),
+    );
+    if !include_last_pair {
+        drop(arms.remove(5));
+    }
+    check_guarded_selection(
+        &format!("operation:is({})", arms.join(", ")),
+        "@mark operation S { errors: [A, D, E, F] }",
+        4,
+        rejected,
+    );
+}
+
+#[test_case(1024; "1024 distinct guarded operations")]
+#[test_case(4096; "4096 distinct guarded operations")]
+fn distinct_mixed_topdown_outputs(count: usize) {
+    let mut body = String::from("@mark ");
+    for index in 0..count {
+        writeln!(
+            body,
+            "operation S{index} {{ errors: [A{index}, B{index}] }}"
+        )
+        .unwrap();
+    }
+    check_guarded_selection(
+        "operation:topdown(:not(-[error]-> [trait|error=client]))",
+        &body,
+        2 * count,
+        Some("example#S0"),
     );
 }
 

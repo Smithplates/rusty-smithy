@@ -184,11 +184,16 @@ can select different operations and still reach the same shape through
 `:root`. Java `4a9450b` selects the shared root for either error value.
 Rust preserves this result when the error is missing. Without the shared
 suffix, neither individual operation is selected for both values.
+The same shared suffix works with `:test` and `:in`. A `:not` around the
+converged traversal fails because the root is reached for either value.
 
 For three errors, at least two must share the same value. The six
 pair-and-value arms match all eight resolved assignments in Java `4a9450b`
 and cover the missing errors in Rust. Dropping the arm for the second and
 third errors both being servers leaves one assignment uncovered.
+Adding narrower copies of those arms with a fourth error guard does not
+change the match. Rust removes subsumed conjunctions before applying the
+mixed-alternative limit.
 Wrapping the client exclusion in `:test` or `:in`, even nested across an
 `:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
 An alternative `operation` arm admits client; `service` does not. Traversing
