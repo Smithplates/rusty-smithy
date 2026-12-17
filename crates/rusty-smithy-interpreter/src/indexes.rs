@@ -33,6 +33,10 @@ fn parse_idx(value: &MetadataValue) -> Option<(i32, bool)> {
     let index = if is_decimal {
         parse_exact_decimal_i32(number)?
     } else {
+        let digits = number.strip_prefix('-').unwrap_or(number);
+        if !matches!(digits.as_bytes(), [b'0'] | [b'1'..=b'9', ..]) {
+            return None;
+        }
         number.parse().ok()?
     };
     Some((index, is_decimal))

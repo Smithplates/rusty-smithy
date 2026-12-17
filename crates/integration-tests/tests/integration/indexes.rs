@@ -682,7 +682,32 @@ fn constructed_model_rejects_orphaned_indexes(target: &str, index: &str) {
     );
 }
 
+#[test_case("+1"; "leading plus")]
+#[test_case("01"; "leading zero")]
+fn constructed_model_rejects_invalid_index_spelling(index: &str) {
+    let doc = parse_document("namespace example\nstructure Record { x: String }").unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let mut model = assemble(&[("protocol", &protocol), ("doc", &doc)]).unwrap();
+    let target = "example#Record$x";
+    let previous = model.traits.entry(target.into()).or_default().insert(
+        "smithy.protocols#idx".into(),
+        MetadataValue::Number(index.into()),
+    );
+    assert!(previous.is_none());
+
+    assert!(
+        to_json_ast(&model)
+            .unwrap_err()
+            .contains("invalid node number")
+    );
+    assert_eq!(
+        model.validate_indexes(),
+        Err(DiagnosticKind::IndexRange(target.into()))
+    );
+}
+
 #[test_case("@idx(65536) string Value", "example#Value", "@idx(65536)"; "root above maximum")]
+#[test_case("@idx(-0) string Value", "example#Value", "@idx(-0)"; "root negative zero")]
 #[test_case("list Values { @idx(0) member: String }", "example#Values$member", "@idx(0)"; "list member below minimum")]
 #[test_case("@mixin structure Fields { @idx(0) x: String }\nstructure Record with [Fields] {}", "example#Fields$x", "@idx(0)"; "mixin member remains on declaration")]
 fn ineligible_index_reports_selector_and_range(body: &str, id: &str, application: &str) {
