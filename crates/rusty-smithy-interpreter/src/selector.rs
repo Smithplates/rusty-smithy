@@ -261,8 +261,8 @@ impl Step<'_> {
     }
 }
 
-// Root starts on resolved vertices. A nested union only needs its enclosing
-// suffix if a traversal can bring an unresolved error to that union.
+// A nested union or recursion needs its enclosing suffix when a traversal
+// can bring an unresolved error to it.
 #[derive(Default)]
 struct ErrorFlow {
     reaches_error: bool,
@@ -276,7 +276,11 @@ impl Selector<'_> {
             match step {
                 // A shared target can also be reached through a member or
                 // property, or backwards from the required trait.
-                Step::Neighbor(..) | Step::Closure | Step::Recursive(..) | Step::TopDown(_) => {
+                Step::Recursive(..) => {
+                    flow.branches = flow.reaches_error;
+                    flow.reaches_error = true;
+                }
+                Step::Neighbor(..) | Step::Closure | Step::TopDown(_) => {
                     flow.reaches_error = true;
                 }
                 Step::Root(_, arg, _) => flow = arg.error_flow(),
@@ -512,7 +516,9 @@ impl Graph<'_> {
             if current.is_empty() {
                 break;
             }
-            if self.has_missing_errors && matches!(step, Step::Union(_) | Step::Root(..)) {
+            if self.has_missing_errors
+                && matches!(step, Step::Union(_) | Step::Root(..) | Step::Recursive(..))
+            {
                 let recover =
                     |starts: &Matches| self.error_suffix(starts, &steps[index..], goal, selector);
                 if step.needs_error_layers() {
@@ -526,7 +532,7 @@ impl Graph<'_> {
                     .filter(|&&i| self.nodes[i].required_trait.is_some())
                     .copied()
                     .collect();
-                if matches!(step, Step::Union(_)) && !errors.is_empty() {
+                if !matches!(step, Step::Root(..)) && !errors.is_empty() {
                     for i in &errors {
                         let _ = Rc::make_mut(&mut current).remove(i);
                     }
@@ -810,22 +816,17 @@ impl Graph<'_> {
                 layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal));
                 continue;
             }
-            if let Step::Root(root, arg, cache) = step {
+            if let Step::Root(root, arg, _) = step {
                 let root = Seed::Root(*root);
                 let inputs = std::mem::take(states);
                 if fixed.contains_key(&root) {
                     layers.push(Layer::Root(root, inputs, States::new()));
-                } else if evidence == Evidence::Possible
-                    || arg.error_flow().branches
-                    || matches!(goal, Goal::Exists)
-                {
+                } else {
+                    // Ordinary root seeds can negate an uncertain match.
+                    // Share the entire continuation under this evidence instead.
                     states.extend((0..self.root_count).map(|i| (i, None)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
                     layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal));
-                } else {
-                    let seeds = cache.get_or_init(|| self.all(arg));
-                    states.extend(seeds.iter().map(|&i| (i, None)));
-                    layers.push(Layer::Root(root, inputs, states.clone()));
                 }
                 continue;
             }
