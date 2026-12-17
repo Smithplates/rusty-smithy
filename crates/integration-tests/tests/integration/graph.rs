@@ -1,0 +1,104 @@
+//! Service reachability, recursive data and effective trait validation.
+
+use rusty_smithy_interpreter::{
+    DiagnosticKind as Kind, Severity, assemble, assemble_with_diagnostics,
+};
+use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use test_case::test_case;
+
+const SERVICE: &str = include_str!("../../fixtures/graph/service.smithy");
+const JAVA: &str = include_str!("../../fixtures/graph/model.json");
+const LABEL: &str = "example.graph#Branch$label";
+const RANK: &str = "example.graph#rank";
+
+#[test]
+fn recursive_service_matches_java_and_round_trips() {
+    let doc = parse_document(SERVICE).unwrap();
+    let model = assemble(&[("service.smithy", &doc)]).unwrap();
+    let reloaded = from_json_ast(JAVA).unwrap();
+    assert_eq!(reloaded, model);
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let files = to_idl(&reloaded).unwrap();
+    let rebuilt = parse_document(&files["example.graph.smithy"]).unwrap();
+    assert_eq!(assemble(&[("rebuilt", &rebuilt)]).unwrap(), model);
+}
+
+fn check_errors(source: &str, expected: &[(Kind, &str)]) {
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("service.smithy", &doc)]);
+    assert!(report.model.is_none(), "{report:?}");
+    let errors: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| {
+            assert_eq!(error.severity(), Severity::Error);
+            assert_eq!(error.primary.source, "service.smithy");
+            (error.kind, &source[error.primary.span])
+        })
+        .collect();
+    assert_eq!(errors, expected);
+}
+
+fn rejected_rank() -> (Kind, &'static str) {
+    (
+        Kind::InvalidTraitTarget {
+            target: LABEL.into(),
+            trait_id: RANK.into(),
+            selector: "service ~> structure > member:test(> string)".into(),
+        },
+        "@rank(5)",
+    )
+}
+
+#[test_case("label: String", "label: Integer", rejected_rank(); "wrong member type")]
+#[test_case("root: Node", "root: String", rejected_rank(); "detached data")]
+#[test_case("[Read]", "[]", rejected_rank(); "unbound operation")]
+#[test_case("> string)", "> string", (Kind::InvalidTraitSelector {
+    trait_id: RANK.into(), offset: 43,
+}, r#"@trait(selector: "service ~> structure > member:test(> string")"#); "malformed selector")]
+#[test_case("@rank(5)", "@rank(6)", (Kind::InvalidTraitValue {
+    target: LABEL.into(), trait_id: RANK.into(), reason: "$: smithy.api#range max 5, found 6".into(),
+}, "@rank(6)"); "rank above maximum")]
+#[test_case("label: String", "@recommended label: String", (Kind::ConflictingTraits {
+    target: LABEL.into(), pairs: vec![("smithy.api#recommended".into(), "smithy.api#required".into())],
+}, "@recommended"); "incompatible member traits")]
+#[test_case("next: Node", "@required next: Node", (Kind::InvalidRecursion("example.graph#Node".into()), "Node"); "required self cycle")]
+#[test_case("[Read]", "[Read, Missing]", (Kind::UnknownTarget("example.graph#Missing".into()), "Missing"); "missing sibling operation")]
+#[test_case("[Read]", "[Read, Node]", (Kind::InvalidRelationship {
+    property: "operations", target: "example.graph#Node".into(),
+}, "Node"); "structure as operation")]
+fn reports_one_error(before: &str, after: &str, expected: (Kind, &str)) {
+    check_errors(&SERVICE.replace(before, after), &[expected]);
+}
+
+#[test]
+fn required_mutual_cycle_reports_only_participants() {
+    check_errors(
+        &SERVICE.replace("parent: Node", "@required parent: Node"),
+        &[
+            (Kind::InvalidRecursion("example.graph#Node".into()), "Node"),
+            (
+                Kind::InvalidRecursion("example.graph#Branch".into()),
+                "Branch",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn broken_sibling_preserves_independent_selector_error() {
+    let source = SERVICE
+        .replace("[Read]", "[Read, Missing]")
+        .replace("label: String", "label: Integer");
+    check_errors(
+        &source,
+        &[
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            rejected_rank(),
+        ],
+    );
+}
