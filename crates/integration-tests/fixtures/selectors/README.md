@@ -190,6 +190,9 @@ Rust likewise checks consecutive ID filters against one candidate name
 when an equality supplies it. An unnamed member's ID includes its known
 owner, `$`, and a nonempty name. Rust uses that prefix and UTF-16 length
 bound during recovery.
+A case-insensitive equality can leave the member's spelling uncertain
+without changing its length. Sensitive fragments can still rule out
+incompatible letters or an incorrect spelling of the known owner.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
 Rust retains the named `member` slot on missing list mixins and `key`
@@ -200,6 +203,9 @@ traits; selectors requiring an empty structure still can.
 Java rejects `member:test(> integer)` as a trait selector on a string map
 key and accepts it on an integer map value. Rust preserves the distinction
 when probing optional trait attributes and edges on missing map slots.
+Java also rejects `member:not(> string)` on both string and enum map keys.
+Rust treats a missing map key's target as necessarily string-family
+while leaving its concrete subtype open.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
