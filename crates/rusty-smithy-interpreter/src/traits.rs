@@ -8,8 +8,9 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, MetadataValue as Value, Scope,
-    SourceRange, TRAIT_ID, Traits, defaults, enums, metadata, mixins::MIXIN, operation, prelude,
-    shape_id,
+    SourceRange, TRAIT_ID, Traits, defaults, enums, metadata,
+    mixins::{MIXIN, mixin_configuration},
+    operation, prelude, shape_id,
 };
 
 pub(super) type MixinLocations = BTreeMap<String, (usize, SourceRange)>;
@@ -187,7 +188,47 @@ impl Applications {
         applications
     }
 
-    pub(super) fn has_mixin_markers(&self) -> bool {
+    pub(super) fn check_unmixed_markers(
+        &mut self,
+        declarations: &Declarations<'_>,
+        defaults: &defaults::Sources,
+        defer_missing: bool,
+        mut report: impl FnMut(usize, Diagnostic),
+    ) -> bool {
+        self.mixin_locations.retain(|target, (file, primary)| {
+            let Some(traits) = self.values.get(target) else {
+                return false;
+            };
+            let Some((config, _)) = traits.get(MIXIN) else {
+                return false;
+            };
+            let mut missing_trait = false;
+            let result = mixin_configuration(
+                target,
+                config,
+                || operation::is_operation(target, declarations),
+                |key| {
+                    let applied = traits.contains_key(key)
+                        || (key == defaults::ID && defaults.unresolved.contains(target));
+                    missing_trait |= !applied;
+                    applied
+                },
+            );
+            if defer_missing && missing_trait {
+                return true;
+            }
+            if let Err(kind) = result {
+                report(
+                    *file,
+                    Diagnostic {
+                        kind,
+                        primary: primary.clone(),
+                        related: None,
+                    },
+                );
+            }
+            false
+        });
         !self.mixin_locations.is_empty()
     }
 
@@ -215,10 +256,16 @@ impl Applications {
             }
             let Some(value) = value else {
                 if id == MIXIN {
-                    let _ = self
-                        .mixin_locations
-                        .entry(target)
-                        .or_insert((file_index, location));
+                    if !self
+                        .values
+                        .get(&target)
+                        .is_some_and(|traits| traits.contains_key(MIXIN))
+                    {
+                        let _ = self
+                            .mixin_locations
+                            .entry(target)
+                            .or_insert((file_index, location));
+                    }
                 } else {
                     defaults.record_failure(&id, target);
                 }

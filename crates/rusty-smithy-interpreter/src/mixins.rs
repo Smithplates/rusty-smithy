@@ -182,7 +182,7 @@ pub(super) fn expand<'a>(
 
 fn local_traits(
     config: &Value,
-    is_applied: impl Fn(&str) -> bool,
+    mut is_applied: impl FnMut(&str) -> bool,
 ) -> Result<HashSet<String>, String> {
     let Value::Object(config) = config else {
         return Err("expected an object".into());
@@ -245,23 +245,37 @@ fn mixin_configurations<'a>(
 ) -> impl Iterator<Item = (&'a str, Result<HashSet<String>, Kind>)> {
     traits.iter().filter_map(move |(id, applied)| {
         let config = applied.get(MIXIN)?;
-        let local = if id.contains('$') {
-            Err("@mixin can only be applied to root shapes".into())
-        } else {
-            local_traits(config, |key| {
-                applied.contains_key(key) || (key == defaults::ID && unresolved.contains(id))
-            })
-        };
-        let result = local.map_err(|reason| {
-            if is_operation(id) && !matches!(config, Value::Object(_)) {
-                return Kind::InvalidOperationMixin(id.clone());
-            }
-            Kind::InvalidMixinTrait {
-                target: id.clone(),
-                reason,
-            }
-        });
-        Some((id.as_str(), result))
+        Some((
+            id.as_str(),
+            mixin_configuration(
+                id,
+                config,
+                || is_operation(id),
+                |key| applied.contains_key(key) || (key == defaults::ID && unresolved.contains(id)),
+            ),
+        ))
+    })
+}
+
+pub(super) fn mixin_configuration(
+    id: &str,
+    config: &Value,
+    is_operation: impl FnOnce() -> bool,
+    is_applied: impl FnMut(&str) -> bool,
+) -> Result<HashSet<String>, Kind> {
+    let local = if id.contains('$') {
+        Err("@mixin can only be applied to root shapes".into())
+    } else {
+        local_traits(config, is_applied)
+    };
+    local.map_err(|reason| {
+        if !matches!(config, Value::Object(_)) && is_operation() {
+            return Kind::InvalidOperationMixin(id.into());
+        }
+        Kind::InvalidMixinTrait {
+            target: id.into(),
+            reason,
+        }
     })
 }
 
@@ -445,22 +459,24 @@ impl Model {
         )
     }
 
-    fn inherit_operation_errors<'a>(
+    fn inherit_operation_errors<'a, E>(
         &self,
         operation: &str,
         parent_errors: &'a [String],
         seen: &mut HashSet<&'a str>,
         errors: &mut Vec<String>,
-    ) -> Result<(), Kind> {
+        mut report: impl FnMut(Kind) -> Result<(), E>,
+    ) -> Result<(), E> {
         for target in parent_errors {
             if !seen.insert(target.as_str()) {
                 continue;
             }
             if self.is_target_private_from(target, namespace(operation)) {
-                return Err(Kind::PrivateInheritedOperationError {
+                report(Kind::PrivateInheritedOperationError {
                     operation: operation.into(),
                     target: target.clone(),
-                });
+                })?;
+                continue;
             }
             errors.push(target.clone());
         }
@@ -503,15 +519,14 @@ impl Model {
                 continue;
             }
             inheritance.parents.push(parent);
-            if let ResolvedShape::Operation(operation) = base
-                && let Err(kind) = self.inherit_operation_errors(
+            if let ResolvedShape::Operation(operation) = base {
+                self.inherit_operation_errors(
                     id,
                     &operation.errors,
                     &mut seen_errors,
                     &mut errors,
-                )
-            {
-                report(position, kind)?;
+                    |kind| report(position, kind),
+                )?;
             }
             for field in base.members() {
                 if inheritance.ambiguous.contains(&field.name) {

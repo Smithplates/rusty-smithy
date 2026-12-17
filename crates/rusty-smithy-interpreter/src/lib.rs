@@ -636,22 +636,22 @@ fn resolve_unmixed<'d, E>(
         );
         file.resolve_shapes(document, resolver, &mut io_uses, &mut syntax);
         file.check_trait_definitions(&mut syntax);
-        // localTraits can name an application in a later file.
-        if effective.has_mixin_markers() {
+        // Only a missing localTraits application can be supplied by a later file.
+        if !deferred.is_empty()
+            || effective.check_unmixed_markers(declarations, defaults, true, |_, diagnostic| {
+                syntax.push(diagnostic);
+            })
+        {
             deferred.push(syntax);
         } else {
             emit_file_diagnostics(source, document, syntax, emit)?;
         }
     }
-    let (traits, locations) = effective.finish(defaults, enum_values);
     if !deferred.is_empty() {
-        drop(check_mixin_markers(
-            declarations,
-            &traits,
-            defaults,
-            locations,
-            states,
-        ));
+        let _ =
+            effective.check_unmixed_markers(declarations, defaults, false, |index, diagnostic| {
+                states[index].diagnostics.push(diagnostic);
+            });
         let first = files.len() - deferred.len();
         for (index, mut syntax) in (first..).zip(deferred) {
             let state = &mut states[index];
@@ -665,6 +665,7 @@ fn resolve_unmixed<'d, E>(
             emit_file_diagnostics(source, document, syntax, emit)?;
         }
     }
+    let (traits, _) = effective.finish(defaults, enum_values);
     Ok(traits)
 }
 
