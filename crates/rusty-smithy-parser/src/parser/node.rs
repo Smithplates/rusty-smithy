@@ -333,9 +333,7 @@ impl Parser<'_> {
             // Preserve complete blocks and the error for paired malformed
             // triple delimiters. A colon cannot follow an array element.
             if !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
-                || self.source[next.span.end..]
-                    .strip_prefix("\"\"")
-                    .is_some_and(|tail| !tail.starts_with('"'))
+                || self.paired_array_delimiter(next.span.end)
                 || self.is_followed_by_colon(next.span.end)
             {
                 return false;
@@ -349,6 +347,26 @@ impl Parser<'_> {
         self.current.span.end = end;
         self.current.kind = Kind::Quoted;
         true
+    }
+
+    // Embedded quotes can expose a number or identifier in an otherwise
+    // uninterrupted malformed block, e.g. `#re"""status="200" done"""`.
+    fn paired_array_delimiter(&self, mut end: usize) -> bool {
+        let token = |offset| next_token(self.source, offset, self.supports_2_1_syntax());
+        loop {
+            if let Some(tail) = self.source[end..].strip_prefix("\"\"") {
+                return !tail.starts_with('"');
+            }
+            let value = token(end);
+            if !matches!(value.kind, Kind::Number | Kind::Identifier) {
+                return false;
+            }
+            let continuation = token(value.span.end);
+            if continuation.kind != Kind::Quoted {
+                return false;
+            }
+            end = continuation.span.end;
+        }
     }
 
     fn split_shorthand_exponent(&mut self) {
