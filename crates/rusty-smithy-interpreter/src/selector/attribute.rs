@@ -176,7 +176,6 @@ impl Attribute<'_> {
                 .first()
                 .and_then(|first| (!possible(first) || self.compare(first)).then_some(true)),
             "" => Some(true),
-            "?=" => Some(self.values.contains(&"true")),
             _ => None,
         }
     }
@@ -300,17 +299,18 @@ impl Attribute<'_> {
         let parts = first.map_or_else(Vec::new, |value| value.project(path));
         let incomplete = self.has_unknown_parts(graph, index, path);
         // Incomplete trait maps cannot establish absence of an optional trait.
-        if incomplete && self.operator == "?=" {
+        if self.operator == "?=" {
+            let present = self.values.contains(&"true");
             // A document application keeps its key even if a later parent
             // supplies null, which removes the named value from the path.
             let nullable = matches!((path, parts.as_slice()),
                 ([Name(_)], [Part::Provisional(id)])
                 if graph.ids.get(*id).is_some_and(|&i| graph.nodes[i].kind == "document"));
             if !parts.is_empty() && !nullable {
-                return Some(self.values.contains(&"true"));
+                return Some(present);
             }
-            return (self.values.contains(&"true") && self.values.contains(&"false"))
-                .then_some(true);
+            let absent = self.values.contains(&"false");
+            return (!incomplete || present == absent).then_some(absent);
         }
         if let [Part::UnknownLength(minimum)] = parts.as_slice() {
             return self.length_bound_match(*minimum);
@@ -332,9 +332,6 @@ impl Attribute<'_> {
     fn matches_parts(&self, parts: &[Part<'_>]) -> bool {
         match self.operator {
             "" => !parts.is_empty(),
-            "?=" => self
-                .values
-                .contains(&if parts.is_empty() { "false" } else { "true" }),
             _ => parts.iter().any(|part| match part {
                 Part::Node(Value::Number(s))
                     if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")

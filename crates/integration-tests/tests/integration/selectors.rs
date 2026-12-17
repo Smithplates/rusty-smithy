@@ -373,6 +373,18 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|error|foo ?= false])", "@mark operation S { errors: [Missing] }", false; "error scalar lacks fields")]
 #[test_case("operation:not(-[error]-> [trait|smithy.api#error|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "cannot negate absent qualified error field")]
 #[test_case("operation:test(-[error]-> [trait|(values)|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "other projected traits may have fields")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) ?= bogus, other]))", MISSING_ERROR, false; "optional presence rejects nonboolean alternatives")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(keys) ?= true, false])", MISSING_ERROR, false; "optional presence accepts both boolean alternatives")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(keys) ?= true, other])", MISSING_ERROR, true; "optional presence cannot prove a key exists")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(keys) ?= bogus, false])", MISSING_ERROR, true; "optional presence cannot prove a key is absent")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) ?= true]))", MISSING_ERROR, true; "optional presence cannot rule out a key")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) ?= false]))", MISSING_ERROR, true; "optional presence cannot rule out an absent key")]
+#[test_case("operation:test(-[error]-> :not([trait|(values) ?= false]))", MISSING_ERROR, false; "optional presence preserves a required value")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys) ?= false]))", MISSING_ERROR, false; "optional presence preserves a required key")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|name ?= bogus, false]))", MISSING_ERROR, false; "required projected key name cannot be absent")]
+#[test_case("operation:test(-[error]-> :not([trait|error|foo ?= true, other]))", MISSING_ERROR, false; "known absent field cannot be present")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|member ?= bogus, false])", MISSING_ERROR, false; "known absent trait key member accepts false")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) ?= false]))", MISSING_ERROR, false; "bounded count is always present")]
 #[test_case("operation:test(-[error]-> [trait|documentation|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "unknown trait field is not known absent")]
 #[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", false; "both legal error values match")]
 #[test_case("operation:not(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", true; "cannot negate both legal error values")]
@@ -382,6 +394,25 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:not(-[error]-> [trait|error!=other])", "@mark operation S { errors: [Missing] }", true; "both legal values differ from other")]
 #[test_case("operation:not(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", false; "client is not guaranteed under negation")]
 #[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "sequential negations cannot exclude both values")]
+#[test_case("operation:test(:not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "test wrapper keeps client exclusion")]
+#[test_case("operation:in(:not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "membership wrapper keeps client exclusion")]
+#[test_case("operation:not(-[error]-> [trait|error=server]) [id|name=S] :in(operation :test(:not(-[error]-> [trait|error=client]) [id|name=S]))", MISSING_ERROR, true; "nested wrappers keep exclusions across filters")]
+#[test_case("operation:test(:in(:not(-[error]-> [trait|error=client]))) :is(operation, service) :in(:test(:not(-[error]-> [trait|error=server])))", MISSING_ERROR, true; "local union between wrapped exclusions")]
+#[test_case("operation:in(:each(operation, service) :not(-[error]-> [trait|error=client])) :test(-[error]-> structure) :test(:not(-[error]-> [trait|error=server]))", MISSING_ERROR, true; "wrapped union and intervening traversal predicate keep input")]
+#[test_case("operation:test(:not(-[error]-> [trait|error=client])) :in(:not(-[error]-> [trait|error=client]))", MISSING_ERROR, false; "repeated wrapped exclusion permits server")]
+#[test_case("operation:not(:test(:not(-[error]-> [trait|error=client])) :in(:not(-[error]-> [trait|error=server])))", MISSING_ERROR, false; "outer negation reverses wrapped exclusions")]
+#[test_case("operation:test(service :not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=client])", MISSING_ERROR, true; "wrapped exclusion retains failing gate")]
+#[test_case("operation:test(-[error]-> :not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=server])", MISSING_ERROR, false; "traversing test evaluates exclusion on the error")]
+#[test_case("operation:in(-[error]-> :not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "membership still needs the original operation")]
+#[test_case("operation:test(:root(string) :not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=server])", MISSING_ERROR, false; "root changes exclusion input")]
+#[test_case("operation:test(:not(-[error]-> [trait|error=client]), operation) :not(-[error]-> [trait|error=server])", MISSING_ERROR, false; "independent passing arm bypasses wrapped exclusion")]
+#[test_case("operation:test(:not(-[error]-> [trait|error=client]), service) :not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "failing alternative cannot bypass wrapped exclusion")]
+#[test_case("operation:each(:not(-[error]-> [trait|error=client]), service) :not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "local alternatives retain exclusion evidence")]
+#[test_case("operation:is(:not(-[error]-> [trait|error=client]), operation) :not(-[error]-> [trait|error=server])", MISSING_ERROR, false; "local alternatives can bypass an exclusion")]
+#[test_case("operation:in(:is(:not(-[error]-> [trait|error=client]))) :not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "singleton union exposes wrapped exclusion")]
+#[test_case("operation:recursive(operation :not(-[error]-> [trait|error=client])) :in(:not(-[error]-> [trait|error=server]))", MISSING_ERROR, true; "filter closure retains wrapped exclusion")]
+#[test_case("operation:test(:is(service, -[error]->) :not(-[error]-> [trait|error=client])) :not(-[error]-> [trait|error=server])", MISSING_ERROR, false; "moving union changes exclusion input")]
+#[test_case(&format!("operation{}:not(-[error]-> [trait|error=client]){} :not(-[error]-> [trait|error=server])", ":test(:in(".repeat(28), "))".repeat(28)), MISSING_ERROR, true; "deep alternating wrappers retain evidence")]
 #[test_case("operation:not(-[error]-> [trait|error=server]) [id|name=S] :not(-[error]-> [trait|error=client])", MISSING_ERROR, true; "local filter retains reverse order exclusions")]
 #[test_case("operation:not(-[error]-> [trait|error=client]):test(operation):not(:test(-[error]-> [trait|error=server]))", MISSING_ERROR, true; "nested test retains opposite exclusion")]
 #[test_case("operation:not(-[error]-> [trait|error=client]):not(:root(operation -[error]-> [trait|error=server]))", MISSING_ERROR, true; "root and direct negations share endpoint")]
@@ -782,6 +813,8 @@ fn recursive_error_suffix(body: &str, value: &str, rejected: bool) {
 }
 
 #[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [id|name=B][trait|error=server])"; "one overlapping endpoint defeats exclusions")]
+#[test_case("operation:in(:not(-[error]-> [trait|error=client])) :test(:not(-[error]-> [id|name=B][trait|error=server]))"; "wrapped exclusions overlap on one endpoint")]
+#[test_case("operation:test(:not(-[error]-> [trait|error=client]), service) :not(-[error]-> [id|name=B][trait|error=server])"; "local alternative preserves each excluded endpoint")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
@@ -1626,18 +1659,21 @@ fn shared_projected_witnesses(count: usize, gate: &str) {
     );
 }
 
-#[test_case(2; "independent endpoints admit opposite exclusions")]
-#[test_case(128; "many independent exclusions avoid assignment enumeration")]
-fn independent_error_exclusions(count: usize) {
+#[test_case(2, false; "independent endpoints admit opposite exclusions")]
+#[test_case(128, false; "many independent exclusions avoid assignment enumeration")]
+#[test_case(2, true; "independent wrapped endpoints admit opposite exclusions")]
+#[test_case(128, true; "many wrapped exclusions avoid assignment enumeration")]
+fn independent_error_exclusions(count: usize, wrapped: bool) {
     let mut selector = String::from("operation");
     let mut body = String::from("@mark operation S { errors: [");
     for i in 0..count {
         let value = if i % 2 == 0 { "client" } else { "server" };
-        write!(
-            selector,
-            ":not(-[error]-> [id|name=E{i}][trait|error={value}])"
-        )
-        .unwrap();
+        let exclusion = format!(":not(-[error]-> [id|name=E{i}][trait|error={value}])");
+        if wrapped {
+            write!(selector, ":test(operation :in({exclusion})) [id|name=S]").unwrap();
+        } else {
+            selector.push_str(&exclusion);
+        }
         write!(body, " E{i}").unwrap();
     }
     body.push_str("] }");

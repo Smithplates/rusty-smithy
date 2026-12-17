@@ -925,7 +925,7 @@ fn provisional_enum_value_has_no_secondary_diagnostic(body: &str, kind: &Kind) {
 )]
 #[test_case(
     "@mixin enum Bad { X = Missing\n}\n@mixin enum Good { X = \"same\"\n}\nenum C with [Bad, Good] { Y = \"same\"\n}",
-    &Kind::UnknownTraitValueTarget("example#Missing".into()), "\"same\"", "C"; "later parent supplies a known value"
+    &Kind::UnknownTraitValueTarget("example#Missing".into()), "\"same\"", "\"same\""; "later parent supplies a known value"
 )]
 #[test_case(
     "@mixin enum Bad { X = Missing\n}\nenum C with [Bad] { X = \"same\"\nY = \"same\"\n}",
