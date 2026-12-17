@@ -7,6 +7,59 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+const BOUND: &str = "operation O {input: I }\nstructure I for R {$id}";
+const RESOURCE: &str = "resource R {identifiers: {id: Item}}";
+const MIXED: &str =
+    "operation O {input: I }\n@mixin structure M for R {$id}\nstructure I with [M] {}";
+const PROPERTY: &str = "resource R {properties: {id: Item} operations: [O]}";
+const MEMBER: &str = "operation O {input: I }\nstructure I {field: Child}";
+const ERROR: &str = "@error(\"client\") structure E {id: Item}";
+
+#[test_case(false, BOUND, RESOURCE, "resource"; "resource last")]
+#[test_case(true, BOUND, RESOURCE, "resource"; "resource first")]
+#[test_case(false, MIXED, PROPERTY, "resource"; "mixin resource last")]
+#[test_case(true, MIXED, PROPERTY, "resource"; "mixin resource first")]
+#[test_case(false, MEMBER, "structure Child {id: Item}", "structure"; "member last")]
+#[test_case(true, MEMBER, "structure Child {id: Item}", "structure"; "member first")]
+#[test_case(false, "operation O {errors: [E]}", ERROR, "structure"; "operation error last")]
+#[test_case(true, "operation O {errors: [E]}", ERROR, "structure"; "operation error first")]
+#[test_case(false, BOUND, RESOURCE, "string"; "identifier target last")]
+#[test_case(true, BOUND, RESOURCE, "string"; "identifier target first")]
+fn partial_witness_member(reverse: bool, operation: &str, dependency: &str, layer: &str) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let (first, second, stable, omitted) = match layer {
+        "resource" => (
+            "resource P {identifiers: {x: String}}",
+            "resource P {}",
+            "string Item",
+            dependency,
+        ),
+        "structure" => (
+            "structure P {x: String}",
+            "structure P {}",
+            "string Item",
+            dependency,
+        ),
+        _ => ("integer P", "string P", dependency, "string Item"),
+    };
+    let service = doc(&format!(
+        "service S {{operations: [O] rename: {{\"example#Item\": \"Alias\"}}}}\n\
+         {operation}\n{stable}"
+    ));
+    let a = doc(first);
+    let b = doc(&format!("{omitted}\n{second}"));
+    let mut files = [("service", &service), ("b", &b), ("a", &a)];
+    drop(assemble(&files[..2]).unwrap());
+    if !reverse {
+        files.swap(1, 2);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#P".into()));
+}
+
 #[test_case(false; "mixin last")]
 #[test_case(true; "mixin first")]
 fn partial_witness_rename(reverse: bool) {

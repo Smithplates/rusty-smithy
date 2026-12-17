@@ -135,7 +135,7 @@ pub(super) fn definitions(shape: &Shape) -> impl Iterator<Item = (&Shape, Option
     std::iter::once((shape, None)).chain(inline)
 }
 
-fn references(property: &OperationProperty) -> (&[SpannedText], Option<&Shape>) {
+pub(super) fn references(property: &OperationProperty) -> (&[SpannedText], Option<&Shape>) {
     match &property.kind {
         Property::Input(OperationIo::Named(text)) | Property::Output(OperationIo::Named(text)) => {
             (std::slice::from_ref(text), None)
