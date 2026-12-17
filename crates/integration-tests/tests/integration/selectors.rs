@@ -541,6 +541,22 @@ fn incomplete_relationship_preserves_independent_errors(
 }
 
 #[test_case(":is(operation, string)", false; "union excludes structure")]
+#[test_case("string", false; "string excludes structure")]
+#[test_case("string :is(*)", false; "identity union preserves string prefix")]
+#[test_case("string :is(:is(*, structure), :test(*))", false; "nested filters preserve string prefix")]
+#[test_case("string :is(*) :is(*, [trait|documentation])", false; "chained unions preserve string prefix")]
+#[test_case("structure :is(:is(string, *))", true; "nested identity keeps compatible prefix")]
+#[test_case("operation :is(*, -[input]-> structure)", true; "mixed union traversal can reach structure")]
+#[test_case("operation :is(:is(*, -[input]->), string)", true; "nested traversal can leave original kind")]
+#[test_case("operation :is(*, -[input]-> string)", false; "incompatible traversal does not rescue identity arm")]
+#[test_case("operation :is(*, :test(-[input]-> structure))", false; "predicate traversal retains operation input")]
+#[test_case("structure -[member]->", false; "member edge cannot output structure")]
+#[test_case("structure -[member, member]->", false; "repeated member label still requires member")]
+#[test_case("operation :is(*, -[member]->)", false; "member edge does not rescue incompatible union prefix")]
+#[test_case("operation -[member, input]->", true; "mixed labels can output structure")]
+#[test_case("member <-[member]-", true; "reverse member traversal can reach a container")]
+#[test_case("string :is(:root(structure), *)", true; "root arm can reset incompatible prefix")]
+#[test_case("operation :is(-[input]->, *) string", false; "suffix still filters mixed union outputs")]
 #[test_case(":not(aggregateType)", false; "negated category excludes structure")]
 #[test_case(":test(string, member > string)", false; "predicate excludes incompatible starts")]
 #[test_case("operation -[input]-> structure", true; "traversal constrains output not starting kind")]
@@ -551,6 +567,22 @@ fn optional_trait_target_kinds(rule: &str, rejected: bool) {
     let body = format!("@trait(selector: \"{rule}\") structure custom {{}}\n{OPEN_INPUT}");
     check_incomplete_relationship(
         "operation:not(-[input]-> [trait|example#custom])",
+        &body,
+        None,
+        rejected,
+    );
+}
+
+#[test_case("structure -[member]->", true; "member label reaches structure member")]
+#[test_case("structure :is(:is(-[member]->), string)", true; "nested member arm keeps compatible owner")]
+#[test_case("union :is(:is(-[member]->), string)", false; "nested member arm checks preceding owner")]
+#[test_case("union :is(*, structure) -[member]->", false; "identity cannot change member owner")]
+fn optional_trait_member_kinds(rule: &str, rejected: bool) {
+    let body = format!(
+        "@trait(selector: \"{rule}\") structure custom {{}}\n@mark structure S with [Missing] {{ x: String }}"
+    );
+    check_incomplete_relationship(
+        "structure:not(> [id='example#S$x'] [trait|example#custom])",
         &body,
         None,
         rejected,

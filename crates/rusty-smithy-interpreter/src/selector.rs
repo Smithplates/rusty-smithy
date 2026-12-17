@@ -371,6 +371,21 @@ enum Step<'a> {
 }
 
 impl Step<'_> {
+    fn permits_kind(&self, kind: &str, input: bool, owner: bool) -> bool {
+        match self {
+            Self::Neighbor(false, labels) if kind == "member" => {
+                owner && (labels.is_empty() || labels.contains(&"member"))
+            }
+            Self::Neighbor(false, labels) => {
+                labels.is_empty() || labels.iter().any(|&label| label != "member")
+            }
+            Self::TopDown(_) => is_kind(kind, "serviceType"),
+            step if step.is_filter() => input && step.kind_filter(kind) != Some(false),
+            // Other traversals can reach the kind from a different input.
+            _ => true,
+        }
+    }
+
     fn kind_filter(&self, kind: &str) -> Option<bool> {
         match self {
             Self::Type(name) => Some(is_kind(kind, name)),
@@ -431,32 +446,48 @@ impl ErrorFlow {
     }
 }
 
+// Only a forward member edge needs the kind of the previous vertex.
+#[derive(Clone, Copy, Default)]
+struct KindMatches {
+    target: bool,
+    owner: bool,
+}
+
+impl KindMatches {
+    const ALL: Self = Self {
+        target: true,
+        owner: true,
+    };
+}
+
 impl Selector<'_> {
     // Inspect only syntax, never applications: a selector can read its own
     // trait. Filters constrain the same vertex, traversal changes it.
     fn permits_output(&self, kind: &str, owner: Option<&str>) -> bool {
-        let mut kind = kind;
-        for step in self.steps.iter().rev() {
-            match step {
-                Step::Union(arms) => return arms.iter().any(|arm| arm.permits_output(kind, owner)),
-                Step::Root(_, arg, _) => return arg.permits_output(kind, owner),
-                Step::Neighbor(false, labels) if kind == "member" => {
-                    let Some(parent) = owner else { return true };
-                    if !labels.is_empty() && !labels.contains(&"member") {
-                        return false;
+        self.output_kinds(kind, owner, KindMatches::ALL).target
+    }
+
+    fn output_kinds(&self, kind: &str, owner: Option<&str>, mut input: KindMatches) -> KindMatches {
+        for step in &self.steps {
+            input = match step {
+                Step::Union(arms) => {
+                    // Every arm inherits the same prefix, including nested unions.
+                    let mut union = KindMatches::default();
+                    for arm in arms {
+                        let output = arm.output_kinds(kind, owner, input);
+                        union.target |= output.target;
+                        union.owner |= output.owner;
                     }
-                    kind = parent;
+                    union
                 }
-                Step::TopDown(_) => return is_kind(kind, "serviceType"),
-                step if step.is_filter() => {
-                    if step.kind_filter(kind) == Some(false) {
-                        return false;
-                    }
-                }
-                _ => break,
-            }
+                Step::Root(_, arg, _) => arg.output_kinds(kind, owner, KindMatches::ALL),
+                _ => KindMatches {
+                    target: step.permits_kind(kind, input.target, input.owner),
+                    owner: owner.is_none_or(|parent| step.permits_kind(parent, input.owner, true)),
+                },
+            };
         }
-        true
+        input
     }
 
     // A predicate tests its input, not the kind reached after a traversal.

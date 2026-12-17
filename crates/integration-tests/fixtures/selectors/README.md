@@ -51,6 +51,11 @@ Negating it on the member gives `TraitTarget`. Missing parents give Java
 model errors. Rust checks optional applications against selector kinds
 and member containers, leaving attribute-dependent matches open.
 
+Java `4a9450b` rejects a trait on an input structure for `string`, `string
+:is(*)`, and `structure -[member]->`. Nested identity arms keep the same
+restriction. `operation :is(*, -[input]-> structure)` and `operation
+-[member, input]->` both accept the input through the `input` edge.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`
