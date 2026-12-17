@@ -118,7 +118,8 @@ pub(super) fn expand<E>(
                 Kind::MixinConflict(format!("{id}${name}"))
             }
         };
-        if let Err((position, kind)) = model.inherit(id, &parents[id], conflict) {
+        // Failed IDL resolution keeps an empty target to preserve member positions.
+        if let Err((position, kind)) = model.inherit(id, &parents[id], str::is_empty, conflict) {
             let parent = &parents[id][position];
             emit(Diagnostic {
                 kind,
@@ -190,9 +191,12 @@ impl Model {
             order(parents).map_err(|(id, pos)| Kind::MixinCycle(parents[id][pos].clone()))?;
         self.inherit_shape_traits(&ordered, parents);
         for id in ordered {
-            self.inherit(id, &parents[id], |field, _| {
-                Kind::MixinConflict(format!("{id}${}", field.name))
-            })
+            self.inherit(
+                id,
+                &parents[id],
+                |_| false,
+                |field, _| Kind::MixinConflict(format!("{id}${}", field.name)),
+            )
             .map_err(|(_, kind)| kind)?;
         }
         self.infer_enum_values();
@@ -203,8 +207,12 @@ impl Model {
         &mut self,
         id: &str,
         parents: &[String],
+        is_unresolved: impl Fn(&str) -> bool,
         mut conflict: impl FnMut(&ResolvedMember, &ResolvedMember) -> Kind,
     ) -> Result<(), (usize, Kind)> {
+        let has_target_conflict = |first: &str, second: &str| {
+            first != second && !is_unresolved(first) && !is_unresolved(second)
+        };
         let local = self
             .shapes
             .get(id)
@@ -234,8 +242,12 @@ impl Model {
                 service.overlay(base);
             }
             for field in base.members() {
-                if let Some(&(slot, _)) = slots.get(field.name.as_str()) {
-                    if fields[slot].target != field.target {
+                if let Some((slot, first_parent)) = slots.get_mut(field.name.as_str()) {
+                    let slot = *slot;
+                    if is_unresolved(&fields[slot].target) && !is_unresolved(&field.target) {
+                        fields[slot].target.clone_from(&field.target);
+                        *first_parent = position;
+                    } else if has_target_conflict(&fields[slot].target, &field.target) {
                         return Err((position, conflict(&fields[slot], field)));
                     }
                 } else {
@@ -262,8 +274,11 @@ impl Model {
         }
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
-                if fields[slot].target != field.target {
+                if has_target_conflict(&fields[slot].target, &field.target) {
                     return Err((position, conflict(&fields[slot], field)));
+                }
+                if is_unresolved(&fields[slot].target) {
+                    fields[slot].target.clone_from(&field.target);
                 }
             } else {
                 fields.push(field.clone());
