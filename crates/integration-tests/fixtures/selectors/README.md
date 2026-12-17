@@ -523,6 +523,10 @@ Relative trait keys and their `smithy.api#` spellings refer to the same
 path, even if the trait is optional. Object field names stay literal.
 Java `4a9450b` confirms these cases in resolved models.
 
+The `(first)` element of a guaranteed nonempty, nonnullable projection
+matches that projection with `=` in either direction. This also applies
+to unresolved error trait keys and to aliased paths.
+
 An identical required numeric scalar matches `<=` and `>=` but cannot
 match `<` or `>`. An identical projection also matches `<=` and `>=`
 when it has a required numeric element. A required text element witnesses

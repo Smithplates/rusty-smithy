@@ -887,6 +887,14 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} ?= true]", false; "first projected length is guaranteed")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(length)|(first)} = 6]", true; "first projected length can belong to another trait")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)} ?= false]", true; "a leading null is possible but not guaranteed")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} = @{(keys)}]", false; "first required error key belongs to its projection")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} = @{(keys)|(first)}]", false; "required error keys contain their first key on the right")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)} = @{(keys)} i]", false; "folding preserves first error key membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)} = @{(keys)|(first)} i]", false; "folding preserves first error key membership on the right")]
+#[test_case("input", MISSING_INPUT, "[@trait: @{(keys)|(first)} = @{(keys)}]", true; "optional input keys cannot prove first membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(values)} = @{(values)|(first)}]", true; "possibly null first trait value cannot prove membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|member|(first)} = @{(keys)|member}]", true; "empty projection cannot prove first membership")]
+#[test_case("error", MISSING_ERROR, "[@trait: @{(keys)|(first)|name} = @{(keys)}]", true; "property after first is not the selected key")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)|(first)} ?= false]", false; "first consumes the projection")]
 #[test_case("error", MISSING_ERROR, "[@trait: @{(values)|(first)|(values)|(first)} ?= false]", true; "another projection can follow first")]
 #[test_case("input", MISSING_INPUT, "[@: @{trait|(keys)|(first)|name|missing} ?= false]", false; "optional key name cannot have fields")]
@@ -1051,6 +1059,7 @@ fn scoped_incomplete_traits(edge: &str, body: &str, filter: &str, rejected: bool
 #[test_case("enum :not([@trait: @{enum|(values)|(length)} {<} @{enum|(values)|(length)|(length)}])", false; "entry lengths cannot be a subset of their digit counts")]
 #[test_case("enum :not([@trait: @{enum|(values)|(length)|(length)} {<} @{enum|(values)|(length)}])", false; "digit counts cannot be a subset of entry lengths")]
 #[test_case("enum [@trait: @{enum|(values)|(length)|(length)} {=} @{enum|(values)|(keys)|(length)|(length)|(length)}]", false; "entry length digits and repeated key lengths are the same set")]
+#[test_case("enum [@: @{trait|enum|(values)|(keys)|(first)} = @{trait|smithy.synthetic#enum|(values)|(keys)}]", false; "first enum key belongs to its aliased projection")]
 #[test_case("enum [@trait: @{enum|(values)|(length)} >= @{enum|(values)|(length)}]", false; "projected entry length is greater than or equal to itself")]
 #[test_case("enum [@trait: @{enum|(values)|(length)} <= @{smithy.synthetic#enum|(values)|(length)}]", false; "aliased projected entry length is less than or equal to itself")]
 #[test_case("enum [@trait: @{enum|(values)|value} ^= @{enum|(values)|value}]", false; "projected enum wire is its own prefix")]
@@ -2381,6 +2390,18 @@ fn comparable_projection_reflexivity(operator: &str, values: &str, accepted: boo
     check_document_selector(
         &format!("{{a:{values}}}"),
         &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{a|(values)}}]"),
+        accepted,
+    );
+}
+
+#[test_case(r#"{"a":[{"first":"value"}]}"#, "@{a|(values)|first} = @{a|(values)}", false; "object field first is not the projection function")]
+#[test_case(r#"{"a":[null,"value"]}"#, "@{a|(values)|(first)} = @{a|(values)}", false; "null first element is not a text member")]
+#[test_case(r#"{"a":["value",null]}"#, "@{a|(values)|(first)} = @{a|(values)}", true; "known first text matches despite a later null")]
+#[test_case(r#"{"a":[]}"#, "@{a|(values)} = @{a|(values)|(first)}", false; "empty array has no first member")]
+fn first_projection_comparison(value: &str, assertion: &str, accepted: bool) {
+    check_document_selector(
+        value,
+        &format!("[@trait|example#info|x: {assertion}]"),
         accepted,
     );
 }
