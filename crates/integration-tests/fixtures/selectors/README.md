@@ -85,7 +85,10 @@ endpoints by shape ID, and adds anonymous edges after failed mixin expansion.
 Inherited members retain the consumer's namespace and shape name and the
 supplier's unresolved target ID. For both `$x` and `apply S$x`, Java
 `4a9450b` reports the unresolved target on both the mixin and consumer.
-Rust reports it once at the original reference. A recovery
+Rust reports it once at the original reference. For an unresolved `put`,
+the operation may have zero traits. Its count still satisfies `>= 0` and
+`!= -1`. Java `4a9450b` accepts both checks on an `@idempotent` operation
+and reports an unresolved reference when `Put` is missing. A recovery
 match must survive a concrete data kind where the graph has unknown data
 targets. Applications on unresolved members can also match through these
 concrete kinds directly. Recovery tries one kind at a time across generic
@@ -134,6 +137,12 @@ Java `4a9450b` accepts `operation:test(:is(-[error]-> [trait|error=client],
 -[error]-> [trait|error=server]))` and rejects its `:not` counterpart
 for both resolved values. Rust also combines these traversals when they
 reach the same unresolved error.
+Java `4a9450b` rejects consecutive `:not` filters excluding client and
+server on both resolved values, just like one exclusion of `client, server`.
+Repeating the client exclusion accepts server. Negating the two opposite
+exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
+missing error; Rust also rejects exclusions that leave no legal value on
+the same endpoint.
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the
 negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->
@@ -296,6 +305,13 @@ on an error with `@k`. Trait keys are absolute root IDs, names are identifiers,
 and namespace components are identifiers. Rust checks these rules after case
 folding: like Java, `[trait|(keys)|name = 'K' i]` can match `k`.
 
+Java `4a9450b` accepts the negations of `name ^= '1'` and `name *= '.'`
+on the first trait key of an `@input` structure. Digits can end a name;
+dots can separate namespace components. Every absolute key contains `#`,
+but an input need not have a key. Java also matches `^= 'EXAMPLE#s$' i`
+and `*= '#S$'` on `example#S$x` inherited from a mixin. Rust retains the
+owner prefix when the member name is unknown.
+
 Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
 On an unresolved error, neither the required key nor any additional key
 can have length two. Java also counts an inherited `x` on `example#S` as
@@ -430,12 +446,14 @@ Java `4a9450b` confirms the fragment comparisons on resolved errors
 and inherited members.
 
 Concrete projected comparisons fold each value once. Prefix and suffix
-comparisons use ordered lookups; substring comparisons search suffixes
-against sorted needles with redundant extensions removed. Numeric
-ordering compares one left extreme against right values using exact
-number ordering.
+comparisons use ordered lookups. Substring comparisons build one
+Aho-Corasick automaton for the right alternatives and search each
+left value separately, including when the left side is a singleton.
+Numeric ordering compares one left extreme against right values
+using exact number ordering.
 
-Single-test timings, including assembly, from an unoptimized local build:
+Initial projection indexing timings, including assembly, from an
+unoptimized local build:
 
 | Disjoint operands per side | Comparison | Before | After |
 | --- | --- | ---: | ---: |
@@ -445,6 +463,20 @@ Single-test timings, including assembly, from an unoptimized local build:
 | 2,000 | Suffix | 0.63 s | 0.03 s |
 | 2,000 | Substring | 0.73 s | 0.02 s |
 | 2,000 | Numeric ordering | 12.68 s | 0.03 s |
+
+Substring scaling, including assembly, from the same unoptimized test
+profile. Repeated-prefix cases compare two `a…` needles ending in
+different letters against a haystack twice their shared prefix length.
+Singleton cases grow both the haystack and the number of disjoint needles.
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| 32 KiB shared prefix | 0.15 s | 0.23 s |
+| 64 KiB shared prefix | 0.39 s | 0.33 s |
+| 128 KiB shared prefix | 2.41 s | 0.77 s |
+| Singleton, 4,096 needles | 0.68 s | 0.08 s |
+| Singleton, 8,192 needles | 4.43 s | 0.09 s |
+| Singleton, 16,384 needles | 11.30 s | 0.18 s |
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}

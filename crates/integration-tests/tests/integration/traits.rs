@@ -1669,7 +1669,7 @@ fn retries_second_duplicate_when_first_block_cannot_split() {
         shape.annotations.documentation.as_ref().unwrap().value,
         "attached"
     );
-    assert_eq!(doc.dangling_documentation, []);
+    assert_eq!(doc.dangling_documentation, Vec::<Range<usize>>::new());
     let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
     else {
         panic!("expected shorthand")
@@ -1720,7 +1720,7 @@ fn retries_block_after_provisional_statement(content: &str) {
         entries[1].1.string_value(),
         Some(format!(")\n{content}\n").as_str())
     );
-    assert_eq!(doc.dangling_documentation, []);
+    assert_eq!(doc.dangling_documentation, Vec::<Range<usize>>::new());
 }
 
 #[test]
@@ -1728,7 +1728,7 @@ fn shorthand_retry_discards_provisional_documentation() {
     let source =
         format!("{HEADER}@t(x:\"\"\"\ny\":\"\"\"\nfoo:\n/// literal\n[// text\"\"\")\nstring S");
     let doc = parse_document(&source).unwrap();
-    assert_eq!(doc.dangling_documentation, []);
+    assert_eq!(doc.dangling_documentation, Vec::<Range<usize>>::new());
     let StatementKind::Shape(shape) = &doc.statements[2].kind else {
         panic!("expected S");
     };

@@ -16,6 +16,7 @@ const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
 const MISSING_ERROR_WITH_EXTRA: &str =
     "@trait structure extra {}\n@mark operation S { errors: [Missing] }";
 const MISSING_INPUT: &str = "@mark operation S { input: Missing }";
+const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
@@ -172,6 +173,17 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
 #[test_case("resource:not(-[put]-> [trait|(length)=0])", "@mark resource S { put: Missing }", false; "missing put need not have zero traits")]
+#[test_case("resource:test(-[put]-> [trait|(length) >= 0])", MISSING_PUT, false; "missing put trait count is nonnegative")]
+#[test_case("resource:test(-[put]-> [trait|(length) != -1])", MISSING_PUT, false; "missing put trait count excludes negative text")]
+#[test_case("resource:test(-[put]-> [trait|(length) > -0.1])", MISSING_PUT, false; "trait count exceeds negative fraction")]
+#[test_case("resource:not(-[put]-> [trait|(length) >= 0])", MISSING_PUT, true; "cannot negate nonnegative trait count")]
+#[test_case("resource:not(-[put]-> [trait|(length) != -1])", MISSING_PUT, true; "cannot negate impossible trait count inequality")]
+#[test_case("resource:test(-[put]-> [trait|(length) > 0])", MISSING_PUT, true; "missing put need not have traits")]
+#[test_case("resource:test(-[put]-> [trait|(length) != 0])", MISSING_PUT, true; "zero remains a possible count")]
+#[test_case("resource:test(-[put]-> [trait|(length) != 0, 1])", MISSING_PUT, false; "distinct inequalities include zero")]
+#[test_case("resource:test(-[put]-> [trait|(length) = 0])", MISSING_PUT, true; "zero is not an exact count")]
+#[test_case("resource:test(-[put]-> [trait|(length)|(length) >= 1])", MISSING_PUT, false; "zero count still has a digit")]
+#[test_case("resource:test(-[put]-> [trait|documentation|(length) >= 0])", MISSING_PUT, true; "optional trait has no guaranteed length")]
 #[test_case("resource:not(-[put]-> [trait|documentation ?= false])", "@mark resource S { put: Missing }", false; "missing put need not lack documentation")]
 #[test_case("resource:test(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", true; "missing put cannot supply a destination trait")]
 #[test_case("resource:is(:not(-[put]->), :test(-[read]->))", "@mark resource S { put: Missing, read: Get }\n@readonly operation Get {}", false; "resolved read provides a positive alternative to negated put")]
@@ -405,6 +417,21 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|name = '\u{212a}' i]))", MISSING_ERROR, true; "typed equality validates the folded identifier")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) = 'a#\u{212a}' i]))", MISSING_ERROR, true; "typed equality validates the folded absolute ID")]
 #[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) = 'a.b']))", MISSING_ERROR, true; "typed equality object keys remain arbitrary text")]
+#[test_case("operation:test(-[input]-> :not([trait|(keys)|(first)|name ^= '1']))", MISSING_INPUT, false; "ID fragment optional name cannot start with digit")]
+#[test_case("operation:test(-[input]-> :not([trait|(keys)|(first)|name *= '.']))", MISSING_INPUT, false; "ID fragment optional name excludes dots")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name ^= '1']))", MISSING_ERROR, false; "ID fragment required name cannot start with digit")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|name *= '.']))", MISSING_ERROR, false; "ID fragment additional names exclude dots")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|name ^= '1', '_']))", MISSING_ERROR, true; "ID fragment underscore prefix can extend to valid name")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name $= '1']))", MISSING_ERROR, true; "ID fragment name can end in digit")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|namespace *= '.1', '..']))", MISSING_ERROR, false; "ID fragment additional namespace must have valid components")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|namespace *= '.']))", MISSING_ERROR, true; "ID fragment namespace can contain dots")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) ^= 'a.#']))", MISSING_ERROR, false; "ID fragment root prefix requires complete namespace before hash")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys) $= '#1', 'a.b']))", MISSING_ERROR, false; "ID fragment root suffix must end in name")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) *= 'a##b', '$']))", MISSING_ERROR, false; "ID fragment root cannot include two hashes or a dollar")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) *= '1.#', '1#_']))", MISSING_ERROR, true; "ID fragment root substring can cross hash")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first) *= 'a', '#'])", MISSING_ERROR, false; "ID fragment required key always contains hash")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first) *= '#'])", MISSING_INPUT, true; "ID fragment hash does not guarantee optional key presence")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) ^= '1.']))", MISSING_ERROR, true; "ID fragment rules do not restrict arbitrary object keys")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name > 0]))", MISSING_ERROR, false; "numeric ordering excludes first trait name")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|name >= 0]))", MISSING_ERROR, false; "numeric ordering excludes additional trait names")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) < 1]))", MISSING_ERROR, false; "numeric ordering excludes first absolute trait ID")]
@@ -450,6 +477,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(values)=client])", "@mark operation S { errors: [Missing] }", true; "projected error value remains uncertain")]
 #[test_case("operation:not(-[error]-> [trait|error!=other])", "@mark operation S { errors: [Missing] }", true; "both legal values differ from other")]
 #[test_case("operation:not(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", false; "client is not guaranteed under negation")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "sequential negations cannot exclude both values")]
+#[test_case("operation:not(-[error]-> [trait|error=server]) [id|name=S] :not(-[error]-> [trait|error=client])", MISSING_ERROR, true; "local filter retains reverse order exclusions")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):test(operation):not(:test(-[error]-> [trait|error=server]))", MISSING_ERROR, true; "nested test retains opposite exclusion")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(:root(operation -[error]-> [trait|error=server]))", MISSING_ERROR, true; "root and direct negations share endpoint")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client])", MISSING_ERROR, false; "repeated exclusion still allows server")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|documentation][trait|error=server])", MISSING_ERROR, false; "optional guard need not exclude server")]
+#[test_case("operation:not(:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]))", MISSING_ERROR, false; "outer negation reverses exhaustive exclusions")]
+#[test_case("operation:not(:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client]))", MISSING_ERROR, true; "outer negation cannot guarantee client")]
+#[test_case("operation:not(-[error]-> [trait|error=client]) :test(-[error]-> [trait|error=client])", MISSING_ERROR, true; "positive predicate cannot contradict exclusion")]
+#[test_case("operation:is(operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]), service)", MISSING_ERROR, true; "layered arm preserves exclusions")]
 #[test_case(":root(:is(operation:not(-[error]-> [trait|error=client]), blob > :is(blob, integer)))", MISSING_ERROR, false; "layered sibling preserves ordinary negation")]
 #[test_case(":is(blob > :is(blob, integer), operation:not(-[error]-> [trait|error=client, server]))", MISSING_ERROR, true; "layered sibling cannot negate guaranteed error")]
 #[test_case(":root(:is(operation:test(-[error]-> :not([trait|error=client])), blob > :is(blob, integer)))", MISSING_ERROR, true; "layered sibling keeps endpoint choice pinned")]
@@ -505,6 +542,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member[id|member != '1x'])", "@mark structure S with [Missing] {}", false; "typed equality inherited member must be an identifier")]
 #[test_case("structure:test(> member[id != 'example#Other$x'])", "@mark structure S with [Missing] {}", false; "typed equality inherited member requires consumer ID")]
 #[test_case("structure:test(> member[id != 'EXAMPLE#s$x' i])", "@mark structure S with [Missing] {}", true; "typed equality inherited owner can match after folding")]
+#[test_case("structure:test(> member[id ^= 'EXAMPLE#s$' i])", "@mark structure S with [Missing] {}", false; "ID fragment inherited prefix follows folded owner")]
+#[test_case("structure:test(> member[id *= '#S$'])", "@mark structure S with [Missing] {}", false; "ID fragment inherited owner guarantees separator substring")]
 #[test_case("structure:test(> member[id|member|(length) >= 1])", "@mark structure S with [Missing] {}", false; "inherited member name has positive length")]
 #[test_case("structure:test(> member[id|(length) >= 11])", "@mark structure S with [Missing] {}", false; "projection bound includes owner dollar and member name")]
 #[test_case("structure:test(> member[id|(length) != 13])", "@mark structure Long with [Missing] {}", false; "projection bound follows longer owner")]
@@ -1190,6 +1229,7 @@ fn recursive_error_suffix(body: &str, value: &str, rejected: bool) {
     check_incomplete_relationship(&selector, MISSING_ERROR, None, rejected);
 }
 
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [id|name=B][trait|error=server])"; "one overlapping endpoint defeats exclusions")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
@@ -2185,6 +2225,7 @@ fn projected_existence_operands(assertion: &str, accepted: bool) {
 #[test_case("@{a|(values)} = @{b|(values)}", true; "scalar comparison crosses projections")]
 #[test_case("@{b|(values)} != @{b|(values)}", true; "existential inequality")]
 #[test_case("@{a|(length)} = 1, @{b|(length)}", true; "computed rhs alternative")]
+#[test_case("@{a|(values)|(first)} *= 'other', @{b|(values)}, 'X' i", true; "substring combines literal and projected alternatives")]
 fn scoped_operands(assertion: &str, accepted: bool) {
     check_document_selector(
         r#"{a:["x","x"],b:["y","x"],c:["X"],d:["x","y"],empty:[]}"#,
@@ -2273,6 +2314,8 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
 #[test_case("*=", r#"["zABZ","zzz"]"#, r#"["abq","abc"]"#, false; "substring search does not match a lexicographic predecessor")]
 #[test_case("*=", r#"[null,""]"#, r#"["unmatched",""]"#, true; "empty needle can match empty text")]
 #[test_case("*=", "[null]", r#"["unmatched",""]"#, false; "empty needle cannot match null")]
+#[test_case("*=", r#"["ab","cd"]"#, r#"["bc","other"]"#, false; "substring cannot cross projected values")]
+#[test_case("*=", r#"["A\u212aÄ"]"#, r#"["other","kä"]"#, true; "singleton substring keeps unicode folding")]
 #[test_case(">=", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", true; "ordering uses an exact extreme")]
 #[test_case(">", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", false; "strict ordering rejects equal extrema")]
 fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accepted: bool) {
@@ -2280,6 +2323,34 @@ fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accept
         &format!("{{a:{left},b:{right}}}"),
         &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
         accepted,
+    );
+}
+
+#[test_case(32_768; "repeated prefix 32 kib")]
+#[test_case(65_536; "repeated prefix 64 kib")]
+#[test_case(131_072; "repeated prefix 128 kib")]
+fn disjoint_substrings_with_repeated_prefixes(size: usize) {
+    let prefix = "a".repeat(size);
+    check_document_selector(
+        &format!(r#"{{a:["{prefix}{prefix}","z"],b:["{prefix}b","{prefix}c"]}}"#),
+        "[@trait|example#info|x: @{a|(values)} *= @{b|(values)} i]",
+        false,
+    );
+}
+
+#[test_case(4_096; "singleton 4k patterns")]
+#[test_case(8_192; "singleton 8k patterns")]
+#[test_case(16_384; "singleton 16k patterns")]
+fn disjoint_substrings_with_singleton_source(size: usize) {
+    let left = "a".repeat(size * 32);
+    let mut right = String::new();
+    for index in 0..size {
+        write!(right, "\"a{index:06}a\",").unwrap();
+    }
+    check_document_selector(
+        &format!(r#"{{a:"{left}",b:[{right}]}}"#),
+        "[@trait|example#info|x: @{a} *= @{b|(values)} i]",
+        false,
     );
 }
 
@@ -2395,6 +2466,24 @@ fn shared_projected_witnesses(count: usize, gate: &str) {
             "operation:test({gate}:test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))"
         ),
     );
+}
+
+#[test_case(2; "independent endpoints admit opposite exclusions")]
+#[test_case(128; "many independent exclusions avoid assignment enumeration")]
+fn independent_error_exclusions(count: usize) {
+    let mut selector = String::from("operation");
+    let mut body = String::from("@mark operation S { errors: [");
+    for i in 0..count {
+        let value = if i % 2 == 0 { "client" } else { "server" };
+        write!(
+            selector,
+            ":not(-[error]-> [id|name=E{i}][trait|error={value}])"
+        )
+        .unwrap();
+        write!(body, " E{i}").unwrap();
+    }
+    body.push_str("] }");
+    check_unknown_targets(&selector, &body, count);
 }
 
 fn check_distinct_errors(count: usize, selector: &str) {
