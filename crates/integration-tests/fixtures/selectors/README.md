@@ -146,6 +146,11 @@ projected root. For `:not(< operation :recursive(:test(-[error]->
 Java rejects a documented client but accepts an undocumented client and
 both servers. Replacing `:test` with `:topdown` gives the same results.
 Rust retains the documented-client possibility through recursion.
+Moving the server test after `:recursive(-[error]-> structure)` still
+accepts both values in Java `4a9450b`, as do an unfiltered edge and the
+filters `[trait|error]`, `:test(structure)` and `:is(structure, blob)`.
+Testing for client instead rejects the client. Both values also pass with
+`:is(operation, service)` before the first projected root.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
@@ -268,6 +273,12 @@ for unresolved errors because `@error` guarantees a key. A length of two is
 impossible, but `2` can start a longer length. An unresolved input may have no keys:
 absence matches neither `= ''` nor `!= ''`.
 
+Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
+On an unresolved error, neither the required key nor any additional key
+can have length two. Java also counts an inherited `x` on `example#S` as
+`example#S$x` (11 characters). With an unresolved mixin, Rust uses the
+consumer ID plus `$` and one character as the minimum member ID length.
+
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
 is text, not a projection. Both implementations match `[id|name|(first) ?= false]`
@@ -364,7 +375,8 @@ valid identifiers. Rust applies these bounds to unresolved selectors.
 
 Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals
-itself as a set. This does not make projections containing null reflexive.
+itself as a set. Nulls can prevent equality, but a projection can never
+be a proper subset of itself.
 Java `4a9450b` confirms these cases in resolved models.
 
 An identical required numeric scalar matches `<=` and `>=` but cannot

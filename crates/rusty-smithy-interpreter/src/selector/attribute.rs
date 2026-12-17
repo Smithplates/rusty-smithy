@@ -255,12 +255,14 @@ impl<'a> Part<'a> {
                 out.push(Self::UnknownLength(owner.encode_utf16().count() + 2));
             }
             (Self::PartialId(None), Segment::Length) => out.push(Self::UnknownLength(3)),
+            (Self::UnknownLength(minimum), Segment::Length) => {
+                out.push(Self::UnknownLength(minimum.to_string().len()));
+            }
             (
                 Self::RequiredTrait(..)
                 | Self::NonemptyText
                 | Self::UnknownIdentifier
-                | Self::UnknownNamespace
-                | Self::UnknownLength(_),
+                | Self::UnknownNamespace,
                 Segment::Length,
             ) => out.push(Self::UnknownLength(1)),
             (Self::UnknownText(None) | Self::UnknownTraits, Segment::Length) => {
@@ -752,6 +754,10 @@ impl Comparison<'_> {
         let a = lhs.index(self.insensitive);
         super::local_result(
             self.values.iter().map(|value| {
+                // Nulls can break subset matching, but both directions still agree.
+                if self.operator == "{<<}" && source == Some(value) {
+                    return Some(false);
+                }
                 if source == Some(value)
                     && lhs.projection == Projection::Present
                     && lhs
