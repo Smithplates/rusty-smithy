@@ -28,7 +28,7 @@ The [selector subset](https://smithy.io/2.0/spec/selectors.html) covers the
 generated prelude constraints, shape categories, all selector functions,
 forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
 paths including `(keys)`, `(values)`, `(first)` and `(length)`. Unknown functions
-yield no shapes as specified. Variables, other attribute
+yield no shapes as specified. Other attribute
 functions and unsupported relationship labels are errors. Java accepts
 unknown labels with a warning. The resolved model expands mixins without
 retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
@@ -87,6 +87,12 @@ for every count, while `!= 1, 1` can fail for an error with only `@error`.
 Java `4a9450b` agrees for resolved errors with one and two traits.
 `[trait|error != client, server]` likewise holds for any required error
 value. Rust checks the entire comparison against both legal values.
+An attribute can read the same unresolved error through multiple captures.
+Those aliases share a value. Rust checks the first such endpoint as both
+`client` and `server`, retaining only the guaranteed length for other
+unresolved errors in the same attribute. This bounds evaluation to two
+passes. The required trait guarantees a first key, but other traits can
+sort before it and prevent a complete set comparison.
 Java accepts `= client, server`, `= CLIENT, SERVER i` and projected
 `[trait|(values)^=cl, se]` for both resolved errors. It rejects the
 negation of `!= other` for both. With `i`, `client` and `CLIENT` count
@@ -228,3 +234,64 @@ For `x: {a:[1e0],b:[1.0]}`, Rust and pinned Java render both nodes as
 `1.0`. Both accept `[@trait|example.weather#info|x: @{a|(values)} {=} @{b|(values)}]`
 and reject `@{a|(values)} = 1e0` because the literal operand keeps its
 spelling. Rust preserves the original number lexemes during interchange.
+
+## Variables
+
+`$s(*)` captures the current shape without replacing it. `${s}` emits the
+captured set. `[var|s|id|name=A]` tests the captured shapes' names. An
+unset variable yields an empty projection. Bindings reset for each starting
+shape. Nested predicates share writes, but `:root` evaluates in isolation.
+
+For a missing error, Rust follows nested union arms through their shared
+suffix to the next binding access. A capture there sees only common
+outputs. Pinned Java `4a9450b` accepts the `streamed_error_effects` cases
+for nested convergence, wildcard continuation and root/traversal agreement
+with either a resolved client or server error.
+
+The [named probes](../../tests/integration/selectors.rs) use this body
+under `$version: "2.0"` and `namespace example`:
+
+```smithy
+@trait(selector: "structure $s(*) > member ${s}") structure mark {}
+@mark structure A { a: String }
+structure B { b: String }
+```
+
+Pinned Java and Rust accept the selector above. Filtering the member with
+`[id|member=b]` rejects `@mark` (Java `TraitTarget` at 4:1). Both members
+target `String`; a predicate there must still see the correct starting
+shape. `structure :test(:is($s(*), $s(integer))) [var|s]` succeeds because
+the first emission ends the test before the second branch can clear `s`.
+
+Pinned Java also accepts `structure :test(:recursive(:is($s(*), $s(integer)))) [var|s]`.
+Reversing the alternatives produces `TraitTarget` at 4:1. Each discovery
+reaches the predicate immediately; recursive expansion follows FIFO order.
+With `@mark service Api { operations: [Get] }` and `operation Get {}`,
+`service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]` succeeds.
+Adding `operation` inside the test after `:topdown` makes it fail: the
+child overwrites `s` only if the parent did not end the test.
+
+For `service :topdown(resource) operation`, binding `Get` directly to
+`Api` and through resource `R` leaves `Get` unqualified on its first visit.
+Java reports `TraitTarget` and `SingleOperationBinding` on `@mark operation Get {}`.
+
+With `@mark structure A { a: String, b: String }`, pinned Java accepts
+`structure :test(~> :is([id|member=b], string) $s(*)) [var|s|id|member=b]`.
+The [walker](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/neighbor/Walker.java#L158-L195)
+visits both members before `String`. `:topdown` instead visits descendants
+before siblings.
+
+`structure $s(*) [var|s|id|(first)|name=A]` selects `A`. Replacing
+`name=A` with `bogus ?= false` throws `SelectorException` in Java, as
+does `[@var|s: @{id|bogus} ?= false]`. Rust reports `InvalidTraitSelector`
+at definition time, even for an unset variable. Each scoped operand starts
+on one element, so `[@var|s|id: @{(first)|name}=A]` is invalid too.
+
+Rust rejects `[@: @{var|missing|(first)} {=} @{var|unset}]`: `(first)`
+consumes even an empty projection, so the left operand is absent. Pinned
+Java accepts it. Its [path lookup](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/selector/AttributeValue.java#L62-L75)
+stops at the empty projection before applying `(first)`.
+
+Adding `service Other { resources: [R] }` to the shared `Get` example
+above removes `TraitTarget` in both implementations. The second service
+reaches `Get` through `R` first. The duplicate binding error remains.

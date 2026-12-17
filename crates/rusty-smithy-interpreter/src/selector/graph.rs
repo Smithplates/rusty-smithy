@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
@@ -130,6 +131,7 @@ impl Vertex<'_> {
 pub(super) struct Graph<'a> {
     pub nodes: Vec<Vertex<'a>>,
     pub ids: BTreeMap<String, usize>,
+    independent: OnceCell<Vec<bool>>,
     pub root_count: usize,
     pub has_missing_errors: bool,
     pub string_targets: Vec<usize>,
@@ -138,6 +140,34 @@ pub(super) struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
+    // A subtree can be skipped on a later walk only if none of its
+    // descendants can also be visited through another branch. Peel leaves
+    // upwards, stopping at shared children and leaving cycles unmarked.
+    pub(super) fn independent_subtrees(&self) -> &[bool] {
+        self.independent.get_or_init(|| {
+            const EDGES: &[&str] = &["resource", "operation"];
+            let mut leaves = Vec::new();
+            let mut remaining = Vec::with_capacity(self.nodes.len());
+            for (i, node) in self.nodes.iter().enumerate() {
+                let count = node.neighbors(false, EDGES).count();
+                remaining.push(count);
+                if count == 0 {
+                    leaves.push(i);
+                }
+            }
+            while let Some(child) = leaves.pop() {
+                let mut parents = self.nodes[child].neighbors(true, EDGES);
+                if let (Some(parent), None) = (parents.next(), parents.next()) {
+                    remaining[parent] -= 1;
+                    if remaining[parent] == 0 {
+                        leaves.push(parent);
+                    }
+                }
+            }
+            remaining.into_iter().map(|count| count == 0).collect()
+        })
+    }
+
     pub(super) fn new(model: &'a Model, recovery: Option<&'a super::Recovery<'_>>) -> Self {
         let mut graph = Self::default();
         for shape in prelude::SHAPES {
@@ -338,6 +368,7 @@ impl<'a> Graph<'a> {
             return None;
         }
         let mut graph = self.clone();
+        graph.independent = OnceCell::new();
         for id in unavailable {
             let Some(&owner) = self.ids.get(*id) else {
                 continue;

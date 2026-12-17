@@ -1,9 +1,11 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use rusty_smithy_ast::lexical::is_valid_number;
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
+use super::variables::Context;
 use crate::{MetadataValue as Value, Traits, metadata};
 use Segment::Key;
 
@@ -33,17 +35,112 @@ pub(super) struct Comparison<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct Scope<'a> {
+    context: Option<&'a Context<'a>>,
+    endpoint: &'a OnceCell<*const ()>,
+    error: &'static str,
+}
+
+#[derive(Default)]
+pub(super) struct Coverage {
+    endpoint: OnceCell<*const ()>,
+    client: bool,
+    server: bool,
+}
+
+#[derive(PartialEq)]
+pub(super) enum Arm {
+    Miss,
+    Individual,
+    Combined,
+}
+
+impl Coverage {
+    // Stream arms in order. Emit once when complementary local arms cover
+    // the endpoint; individually guaranteed arms still emit independently.
+    pub(super) fn include(
+        &mut self,
+        context: &Context<'_>,
+        node: &Vertex<'_>,
+        arm: &super::Selector<'_>,
+    ) -> Arm {
+        let [client, server] = choices(Some(context), &self.endpoint, |scope| {
+            arm.local_match(node, scope)
+        })
+        .map(|result| result == Some(true));
+        if client && server {
+            self.client = true;
+            self.server = true;
+            return Arm::Individual;
+        }
+        let complete = self.client && self.server;
+        self.client |= client;
+        self.server |= server;
+        if !complete && self.client && self.server {
+            Arm::Combined
+        } else {
+            Arm::Miss
+        }
+    }
+}
+
+pub(super) fn alternatives(
+    context: Option<&Context<'_>>,
+    check: impl Fn(Scope<'_>) -> Option<bool>,
+) -> Option<bool> {
+    let [client, server] = choices(context, &OnceCell::new(), check);
+    client.filter(|result| Some(*result) == server)
+}
+
+fn choices(
+    context: Option<&Context<'_>>,
+    endpoint: &OnceCell<*const ()>,
+    check: impl Fn(Scope<'_>) -> Option<bool>,
+) -> [Option<bool>; 2] {
+    let scope = Scope {
+        context,
+        endpoint,
+        error: "client",
+    };
+    let client = check(scope);
+    let server = if endpoint.get().is_some() {
+        check(Scope {
+            error: "server",
+            ..scope
+        })
+    } else {
+        client
+    };
+    [client, server]
+}
+
+impl<'a> Scope<'a> {
+    fn error_value(self, vertex: &'a Vertex<'a>) -> Part<'a> {
+        // Only aliases of the same endpoint share a choice. Retain
+        // guaranteed lengths for other errors without branching again.
+        let identity = std::ptr::from_ref(vertex).cast();
+        if *self.endpoint.get_or_init(|| identity) == identity {
+            Part::Text(self.error)
+        } else {
+            Part::UnknownText(Some(self.error.len()))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Part<'a> {
-    Shape(&'a Vertex<'a>, Option<&'a str>),
+    Shape(&'a Vertex<'a>, Scope<'a>),
+    Variables(Scope<'a>),
     Service(&'a Vertex<'a>),
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText,
+    UnknownText(Option<usize>),
     UnknownLength,
+    Unavailable,
     PositiveLength,
     Traits(&'a Traits),
-    RequiredTrait(&'a str, &'a str),
+    RequiredTrait(&'a str, &'a Vertex<'a>, Scope<'a>),
     Node(&'a Value),
     Length(usize),
 }
@@ -62,8 +159,28 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
-    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) -> Option<()> {
+    fn id_property<'a>(id: &'a str, property: &str) -> Option<&'a str> {
+        let (namespace, name) = id.split_once('#')?;
+        let member = name.split_once('$');
+        match property {
+            "namespace" => Some(namespace),
+            "name" => Some(member.map_or(name, |(root, _)| root)),
+            "member" => member.map(|(_, field)| field),
+            _ => None,
+        }
+    }
+
+    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
         match (self, segment) {
+            // Bindings belong to the traversal, even on an anonymous recovery vertex.
+            (Self::Shape(_, bindings), Key("var")) if out.is_empty() => {
+                out.push(Self::Variables(bindings));
+            }
+            (Self::Variables(scope), Key(name)) => {
+                if let Some(context) = scope.context {
+                    out.extend(context.shapes(name).map(|node| Self::Shape(node, scope)));
+                }
+            }
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(match &vertex.id {
                     VertexId::Known(id) => Self::Id(id),
@@ -71,10 +188,14 @@ impl Part<'_> {
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex, value), Key("trait")) => out.push(match vertex.required_trait {
-                Some(id) => Self::RequiredTrait(id, value?),
-                None => Self::Traits(vertex.traits.as_deref()?),
+            (Self::Shape(vertex, scope), Key("trait")) => out.push(match vertex.required_trait {
+                Some(id) => Self::RequiredTrait(id, vertex, scope),
+                None => vertex
+                    .traits
+                    .as_deref()
+                    .map_or(Self::Unavailable, Self::Traits),
             }),
+            (Self::Unavailable, _) => out.push(Self::Unavailable),
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
@@ -82,44 +203,43 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
+            (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
             (
                 Self::RequiredTrait(..) | Self::UnknownLength | Self::PositiveLength,
                 Segment::Length,
             ) => out.push(Self::PositiveLength),
-            (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
+            (Self::PartialId(_) | Self::UnknownText(None), Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
-            (Self::RequiredTrait(id, _), Segment::Keys) => out.push(Self::Id(id)),
-            (Self::RequiredTrait(id, value), Key(_) | Segment::Values) => {
-                if let Key(name) = segment
+            (Self::RequiredTrait(id, ..), Segment::Keys) => {
+                // A first key exists, but additional keys can sort before this ID.
+                out.extend([Self::PartialId(None), Self::Unavailable, Self::Id(id)]);
+            }
+            (Self::RequiredTrait(id, vertex, scope), Key(_) | Segment::Values) => {
+                if matches!(segment, Segment::Values) {
+                    out.push(Self::Unavailable);
+                } else if let Key(name) = segment
                     && id != name
                     && id.strip_prefix("smithy.api#") != Some(name)
                 {
-                    return None;
+                    out.push(Self::Unavailable);
+                    return;
                 }
-                out.push(Self::Text(value));
+                out.push(scope.error_value(vertex));
             }
             (Self::PartialId(Some(_)), Key("member"))
             | (Self::PartialId(None), Key("namespace" | "name")) => {
-                out.push(Self::UnknownText);
+                out.push(Self::UnknownText(None));
             }
             (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
-                Self::Id(owner).descend(segment, out)?;
+                Self::Id(owner).descend(segment, out);
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
             }
             (Self::Id(id), Key(property)) => {
-                if let Some((namespace, name)) = id.split_once('#') {
-                    let member = name.split_once('$');
-                    match property {
-                        "namespace" => out.push(Self::Text(namespace)),
-                        "name" => out.push(Self::Text(member.map_or(name, |(root, _)| root))),
-                        "member" => out.extend(member.map(|(_, field)| Self::Text(field))),
-                        _ => {}
-                    }
-                }
+                out.extend(Self::id_property(id, property).map(Self::Text));
             }
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::Node(Value::Object(map)), Segment::Keys) => {
@@ -150,7 +270,6 @@ impl Part<'_> {
             }
             _ => {}
         }
-        Some(())
     }
 
     fn is_unknown(&self) -> bool {
@@ -159,7 +278,7 @@ impl Part<'_> {
                 !matches!(vertex.id, VertexId::Known(_))
             }
             Self::PartialId(_)
-            | Self::UnknownText
+            | Self::UnknownText(_)
             | Self::UnknownLength
             | Self::PositiveLength
             | Self::RequiredTrait(..) => true,
@@ -203,8 +322,9 @@ impl Part<'_> {
                 }
             }
             Self::Node(Value::Null)
+            | Self::Unavailable
             | Self::PartialId(_)
-            | Self::UnknownText
+            | Self::UnknownText(_)
             | Self::UnknownLength
             | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
@@ -231,7 +351,6 @@ impl<'a> Resolved<'a> {
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
-        let mut incomplete = false;
         for &segment in path {
             if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
@@ -248,25 +367,19 @@ impl<'a> Resolved<'a> {
                     Some(Part::Traits(_) | Part::RequiredTrait(..) | Part::Node(Value::Object(_))),
                     Segment::Keys | Segment::Values
                 ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
+                    | (Some(Part::Variables(_)), Key(_))
             );
-            incomplete |= projected && matches!(parts.as_slice(), [Part::RequiredTrait(..)]);
-            if incomplete
-                && matches!(parts.as_slice(), [Part::RequiredTrait(..)])
-                && path.iter().any(|s| matches!(s, Segment::First))
-            {
-                if matches!(segment, Segment::Values) {
-                    return None;
-                }
-                parts[0] = Part::PartialId(None);
-                continue;
-            }
             let mut next = Vec::new();
             for value in parts {
-                value.descend(segment, &mut next)?;
+                value.descend(segment, &mut next);
             }
             parts = next;
         }
-        // Other projected traits can still supply a field missing on @error.
+        // Keep gaps in order until after (first). Known siblings can witness
+        // a match, but gaps cannot establish absence or a complete set.
+        let count = parts.len();
+        parts.retain(|part| !matches!(part, Part::Unavailable));
+        let incomplete = parts.len() != count;
         if incomplete && parts.is_empty() {
             return None;
         }
@@ -303,8 +416,41 @@ impl ProjectionIndex<'_> {
 }
 
 impl Attribute<'_> {
-    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
-        let root = Part::Shape(vertex, error);
+    pub(super) fn uses_variables(&self) -> bool {
+        let reads = |operand: &Operand<'_>| matches!(operand, Operand::Path(path) if matches!(path.first(), Some(Key("var"))));
+        match self {
+            Self::Plain(path, _) => matches!(path.first(), Some(Key("var"))),
+            Self::Scoped(path, assertions) => {
+                matches!(path.first(), Some(Key("var")))
+                    || (path.is_empty()
+                        && assertions.iter().any(|(lhs, comparison)| {
+                            reads(lhs) || comparison.values.iter().any(reads)
+                        }))
+            }
+        }
+    }
+
+    pub(super) fn matches(&self, vertex: &Vertex<'_>, context: Option<&Context<'_>>) -> bool {
+        alternatives(context, |scope| self.matches_shape(vertex, scope)) == Some(true)
+    }
+
+    pub(super) fn matches_error(&self, vertex: &Vertex<'_>, error: &'static str) -> Option<bool> {
+        self.matches_shape(
+            vertex,
+            Scope {
+                context: None,
+                endpoint: &OnceCell::new(),
+                error,
+            },
+        )
+    }
+
+    pub(super) fn matches_shape<'a>(
+        &'a self,
+        vertex: &'a Vertex<'a>,
+        scope: Scope<'a>,
+    ) -> Option<bool> {
+        let root = Part::Shape(vertex, scope);
         match self {
             Self::Plain(path, comparison) => {
                 if let [Key("trait"), Key(id)] = path.as_slice()
@@ -367,7 +513,7 @@ impl Comparison<'_> {
                     return false;
                 };
                 match self.operator {
-                    "=" => !is_positive_length(text),
+                    "=" => !is_positive_length_text(text),
                     "<" | "<=" => !compare(
                         &Part::Length(1),
                         &Part::Text(text),
@@ -385,49 +531,28 @@ impl Comparison<'_> {
 
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
-        if self.operator == "!="
-            && let [
-                unknown @ (Part::PartialId(_)
-                | Part::UnknownText
-                | Part::UnknownLength
-                | Part::PositiveLength),
-            ] = lhs.parts.as_slice()
-        {
-            // A required value cannot equal two distinct alternatives.
-            let mut first = None;
-            return values.any(|rhs| {
-                rhs.parts.iter().any(|part| {
-                    let Some(text) = part.text(self.insensitive) else {
-                        return false;
-                    };
-                    if let Some(previous) = &first {
-                        return previous != &text;
-                    }
-                    first = Some(text.into_owned());
-                    compare(unknown, part, "!=", self.insensitive)
-                })
+        if self.operator == "!=" {
+            let has_required_value = lhs.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    Part::PartialId(_)
+                        | Part::UnknownText(_)
+                        | Part::UnknownLength
+                        | Part::PositiveLength
+                )
             });
+            if lhs.projected || has_required_value {
+                return self.matches_inequality(lhs, values, has_required_value);
+            }
         }
-        if matches!(self.operator, "=" | "!=")
+        if self.operator == "="
             && let Some(left) = lhs.index(self.insensitive)
         {
-            // With two distinct texts, at least one differs from any right text.
-            let count = left.distinct_text_count();
-            if count == 0 {
-                return false;
-            }
-            return values.any(|value| {
-                value
-                    .parts
+            return values.any(|rhs| {
+                rhs.parts
                     .iter()
                     .filter_map(|part| part.text(self.insensitive))
-                    .any(|text| {
-                        if self.operator == "=" {
-                            left.0.contains(&Some(text))
-                        } else {
-                            count > 1 || !left.0.contains(&Some(text))
-                        }
-                    })
+                    .any(|text| left.0.contains(&Some(text)))
             });
         }
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
@@ -467,9 +592,59 @@ impl Comparison<'_> {
             }),
         })
     }
+
+    fn matches_inequality<'a>(
+        &self,
+        lhs: &Resolved<'_>,
+        mut values: impl Iterator<Item = Resolved<'a>>,
+        has_required_value: bool,
+    ) -> bool {
+        let left = lhs.index(self.insensitive);
+        let count = left
+            .as_ref()
+            .map_or(0, ProjectionIndex::distinct_text_count);
+        if count == 0 && !has_required_value {
+            return false;
+        }
+        let has_positive_length = has_required_value
+            && lhs
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::PositiveLength));
+        let mut first = None;
+        let mut differs_from_positive_length = None;
+        values.any(|rhs| {
+            rhs.parts.iter().any(|part| {
+                if matches!(part, Part::PositiveLength) {
+                    return *differs_from_positive_length.get_or_insert_with(|| {
+                        count > 1
+                            || left.as_ref().is_some_and(|index| {
+                                index
+                                    .0
+                                    .iter()
+                                    .flatten()
+                                    .any(|text| !is_positive_length_text(text))
+                            })
+                    });
+                }
+                let Some(text) = part.text(self.insensitive) else {
+                    return false;
+                };
+                // Even an unknown required value cannot equal two distinct texts.
+                count > 1
+                    || (has_positive_length && !is_positive_length_text(&text))
+                    || (has_required_value
+                        && first.get_or_insert_with(|| text.to_string()) != text.as_ref())
+                    || (count == 1
+                        && left
+                            .as_ref()
+                            .is_some_and(|index| !index.0.contains(&Some(text))))
+            })
+        })
+    }
 }
 
-fn is_positive_length(text: &str) -> bool {
+fn is_positive_length_text(text: &str) -> bool {
     matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
 }
 
@@ -486,7 +661,7 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
     {
         return other
             .text(insensitive)
-            .is_some_and(|text| !is_positive_length(&text));
+            .is_some_and(|text| !is_positive_length_text(&text));
     }
     if matches!(operator, "<" | "<=" | ">" | ">=") {
         let (Some(left), Some(right)) = (a.number(), b.number()) else {

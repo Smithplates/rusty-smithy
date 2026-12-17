@@ -1,7 +1,7 @@
 //! Trait targets are the *outputs* of selectors over the complete model.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::rc::Rc;
 
 use crate::aggregate::STRING_TARGET_KINDS;
@@ -9,11 +9,12 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
     ValidationSources, defaults, indexes,
 };
-use graph::Graph;
+use graph::{Graph, Vertex};
 
 mod attribute;
 mod graph;
 mod parser;
+mod variables;
 
 const TRAIT: &str = "smithy.api#trait";
 type Matches = BTreeSet<usize>;
@@ -34,6 +35,9 @@ type Cache = RefCell<Fixed>;
 
 struct Selector<'a> {
     steps: Vec<Step<'a>>,
+    // Stream through the last binding access. Only the remaining steps
+    // distribute over sets and can share rooted continuations.
+    stream_len: usize,
     continuations: Cache,
     error_continuations: Cache,
 }
@@ -88,7 +92,8 @@ impl Output {
 
 #[derive(Default)]
 struct RecursiveCache {
-    fixed: Cache,
+    closures: Cache,
+    filtered: Cache,
     local: RefCell<Frontiers>,
 }
 
@@ -126,6 +131,14 @@ enum Goal {
 }
 
 impl Goal {
+    fn predicate(i: usize, membership: bool) -> Self {
+        if membership {
+            Self::Contains(i)
+        } else {
+            Self::Exists
+        }
+    }
+
     fn accepts(self, set: &Matches) -> bool {
         match self {
             Self::Set => false,
@@ -145,16 +158,24 @@ struct Group<'a> {
     applications: Vec<(&'a str, &'a str)>,
 }
 
+#[derive(Default)]
+struct RootCache {
+    seeds: OnceCell<Rc<Matches>>,
+    filtered: OnceCell<Rc<Matches>>,
+}
+
 enum Step<'a> {
     Type(&'a str),
     Attribute(attribute::Attribute<'a>),
+    Store(&'a str, Selector<'a>),
+    Get(&'a str),
     Neighbor(bool, Vec<&'a str>),
     Closure,
     Union(Vec<Selector<'a>>),
     Test(Vec<Predicate<'a>>),
     Not(Predicate<'a>),
     In(Predicate<'a>),
-    Root(usize, Selector<'a>, OnceCell<Rc<Matches>>),
+    Root(usize, Selector<'a>, RootCache),
     Recursive(Selector<'a>, RecursiveCache),
     TopDown(Vec<Predicate<'a>>),
 }
@@ -174,19 +195,83 @@ fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> 
 }
 
 impl Step<'_> {
-    fn is_filter(&self) -> bool {
-        matches!(
-            self,
-            Self::Type(_) | Self::Attribute(_) | Self::Test(_) | Self::Not(_) | Self::In(_)
-        )
-    }
-
     fn needs_error_layers(&self) -> bool {
         match self {
             Self::Union(args) => args.iter().any(|arg| arg.error_flow().branches),
             Self::Root(_, arg, _) => arg.error_flow().branches,
             _ => false,
         }
+    }
+
+    fn is_simple_filter(&self) -> bool {
+        matches!(self, Self::Type(_) | Self::Attribute(_))
+    }
+
+    // Unlike a union of filters, these emit the input at most once.
+    fn is_single_filter(&self) -> bool {
+        (self.is_simple_filter() || matches!(self, Self::Test(_) | Self::Not(_) | Self::In(_)))
+            && !self.uses_variables()
+    }
+
+    // Local arms either retain their input or emit nothing. Keep one error
+    // value through the entire expression, never across a traversal.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Type(_) | Self::Attribute(_) => true,
+            Self::Union(args) => args.iter().all(Selector::is_local),
+            Self::Test(args) => args.iter().all(|arg| arg.selector.is_local()),
+            Self::Not(arg) | Self::In(arg) => arg.selector.is_local(),
+            _ => false,
+        }
+    }
+
+    fn local_match(&self, node: &Vertex<'_>, error: attribute::Scope<'_>) -> Option<bool> {
+        match self {
+            Self::Type(name) => Some(is_kind(node.kind, name)),
+            Self::Attribute(attr) => attr.matches_shape(node, error),
+            Self::Union(args) => {
+                local_result(args.iter().map(|arg| arg.local_match(node, error)), true)
+            }
+            Self::Test(args) => local_result(
+                args.iter().map(|arg| arg.selector.local_match(node, error)),
+                true,
+            ),
+            // No local output does not rule out a traversal match.
+            Self::Not(arg) if arg.selector.is_local() => {
+                arg.selector.local_match(node, error).map(|value| !value)
+            }
+            Self::Not(_) => None,
+            Self::In(arg) => arg.selector.local_match(node, error),
+            // Traversals contribute only to graph evaluation.
+            _ => Some(false),
+        }
+    }
+
+    fn is_filter(&self) -> bool {
+        match self {
+            Self::Union(args) => args.iter().all(|arg| arg.steps.iter().all(Self::is_filter)),
+            Self::Recursive(arg, _) => arg.steps.iter().all(Self::is_filter),
+            Self::Type(_)
+            | Self::Attribute(_)
+            | Self::Store(..)
+            | Self::Test(_)
+            | Self::Not(_)
+            | Self::In(_) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Selector<'_> {
+    fn is_local(&self) -> bool {
+        self.steps.iter().all(Step::is_local)
+    }
+
+    fn local_match(&self, node: &Vertex<'_>, error: attribute::Scope<'_>) -> Option<bool> {
+        local_result(
+            self.steps.iter().map(|step| step.local_match(node, error)),
+            false,
+        )
     }
 }
 
@@ -315,26 +400,25 @@ impl Layer {
 // Nested predicates can revisit the same vertex along many paths. Cache
 // only the answer per assumption; root continuations are shared by all.
 struct Predicate<'a> {
-    steps: Selector<'a>,
+    selector: Selector<'a>,
     results: RefCell<BTreeMap<ErrorState, Option<bool>>>,
+    // Keep only the latest binding generation for each input.
+    binding_results: RefCell<BTreeMap<usize, (usize, bool)>>,
     possible_continuations: Cache,
 }
 
 impl<'a> Predicate<'a> {
-    fn new(steps: Selector<'a>) -> Self {
+    fn new(selector: Selector<'a>) -> Self {
         Self {
-            steps,
+            selector,
             results: RefCell::default(),
+            binding_results: RefCell::default(),
             possible_continuations: Cache::default(),
         }
     }
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
-        let goal = if membership {
-            Goal::Contains(i)
-        } else {
-            Goal::Exists
-        };
+        let goal = Goal::predicate(i, membership);
         self.check(graph, (i, None), goal) == Some(true)
     }
 
@@ -342,26 +426,26 @@ impl<'a> Predicate<'a> {
         *self.results.borrow_mut().entry(state).or_insert_with(|| {
             if state.1.is_none() {
                 return Some(goal.satisfied(&graph.evaluate(
-                    &self.steps,
+                    &self.selector,
                     Rc::new(Matches::from([state.0])),
                     goal,
                 )));
             }
-            if let [step] = self.steps.steps.as_slice()
-                && step.is_filter()
+            if let [step] = self.selector.steps.as_slice()
+                && step.is_single_filter()
             {
                 return graph.error_filter(state, step);
             }
             let matches = |evidence, cache: &Cache| {
                 goal.satisfied(&graph.resolve_errors(
                     States::from([state]),
-                    &self.steps.steps,
+                    &self.selector.steps,
                     goal,
                     evidence,
-                    &mut cache.borrow_mut(),
+                    Some(cache),
                 ))
             };
-            if matches(Evidence::Definite, &self.steps.error_continuations) {
+            if matches(Evidence::Definite, &self.selector.error_continuations) {
                 Some(true)
             } else if matches(Evidence::Possible, &self.possible_continuations) {
                 None
@@ -369,6 +453,27 @@ impl<'a> Predicate<'a> {
                 Some(false)
             }
         })
+    }
+
+    fn cached_binding(
+        &self,
+        i: usize,
+        generation: usize,
+        evaluate: impl FnOnce() -> (bool, bool),
+    ) -> bool {
+        if let Some(&(previous, result)) = self.binding_results.borrow().get(&i)
+            && previous == generation
+        {
+            return result;
+        }
+        let (result, reusable) = evaluate();
+        if reusable {
+            let _ = self
+                .binding_results
+                .borrow_mut()
+                .insert(i, (generation, result));
+        }
+        result
     }
 }
 
@@ -401,10 +506,23 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 }
 
 impl Graph<'_> {
+    fn select(&self, selector: &Selector<'_>, mut current: Rc<Matches>) -> Rc<Matches> {
+        let (stream, tail) = selector.steps.split_at(selector.stream_len);
+        if !stream.is_empty() {
+            current = Rc::new(variables::evaluate(self, stream, &current));
+        }
+        self.apply_steps(tail, current)
+    }
+
     // Steps distribute over unions. Run the local part through every stage,
     // and finish each reached root's continuation once, even across arms.
     fn evaluate(&self, selector: &Selector<'_>, current: Rc<Matches>, goal: Goal) -> Output {
-        self.evaluate_steps(&selector.steps, current, goal, Some(selector))
+        self.evaluate_steps(
+            &selector.steps[selector.stream_len..],
+            current,
+            goal,
+            Some(selector),
+        )
     }
 
     fn evaluate_steps(
@@ -500,7 +618,7 @@ impl Graph<'_> {
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
                 .collect();
-            self.apply_steps(&selector.steps, Rc::new(candidates))
+            self.select(selector, Rc::new(candidates))
         } else {
             self.all(selector)
         }
@@ -670,22 +788,45 @@ impl Graph<'_> {
         goal: Goal,
         selector: Option<&Selector<'_>>,
     ) -> Output {
-        let mut cache = selector.map(|s| s.error_continuations.borrow_mut());
-        let mut temporary = Fixed::new();
-        let cache = cache.as_deref_mut().unwrap_or(&mut temporary);
         let states = starts.iter().map(|&i| (i, None)).collect();
-        self.resolve_errors(states, steps, goal, Evidence::Definite, cache)
+        self.resolve_errors(
+            states,
+            steps,
+            goal,
+            Evidence::Definite,
+            selector.map(|s| &s.error_continuations),
+        )
     }
 
     fn resolve_errors(
         &self,
-        mut states: States,
+        states: States,
         steps: &[Step<'_>],
         goal: Goal,
         evidence: Evidence,
-        cache: &mut Fixed,
+        cache: Option<&Cache>,
     ) -> Output {
-        let layers = self.error_layers(&mut states, steps, evidence, cache);
+        let mut cache = cache.map(RefCell::borrow_mut);
+        let mut temporary = Fixed::new();
+        let cache = cache.as_deref_mut().unwrap_or(&mut temporary);
+        Output::union(
+            self.error_results(states, [steps], goal, evidence, cache)
+                .into_values(),
+        )
+    }
+
+    fn error_results<'a>(
+        &self,
+        mut states: States,
+        sections: impl IntoIterator<Item = &'a [Step<'a>]>,
+        goal: Goal,
+        evidence: Evidence,
+        cache: &mut Fixed,
+    ) -> Results {
+        let mut layers = Vec::new();
+        for steps in sections {
+            layers.extend(self.error_layers(&mut states, steps, evidence, cache));
+        }
         let outputs = states
             .into_iter()
             .map(|state| {
@@ -698,7 +839,7 @@ impl Graph<'_> {
                 )
             })
             .collect();
-        Output::union(Layer::resolve(&layers, &outputs, goal, cache).into_values())
+        Layer::resolve(&layers, &outputs, goal, cache)
     }
 
     fn error_layers(
@@ -717,12 +858,14 @@ impl Graph<'_> {
                 let inputs = std::mem::take(states);
                 if fixed.contains_key(root) {
                     layers.push(Layer::Root(*root, inputs, States::new()));
-                } else if evidence == Evidence::Possible || arg.error_flow().branches {
+                } else if arg.stream_len == 0
+                    && (evidence == Evidence::Possible || arg.error_flow().branches)
+                {
                     states.extend((0..self.root_count).map(|i| (i, None)));
                     layers.push(Layer::Root(*root, inputs, states.clone()));
                     layers.extend(self.error_layers(states, &arg.steps, evidence, fixed));
                 } else {
-                    let seeds = cache.get_or_init(|| self.all(arg));
+                    let seeds = cache.seeds.get_or_init(|| self.all(arg));
                     states.extend(seeds.iter().map(|&i| (i, None)));
                     layers.push(Layer::Root(*root, inputs, states.clone()));
                 }
@@ -772,7 +915,7 @@ impl Graph<'_> {
         step: &Step<'_>,
         evidence: Evidence,
     ) -> Vec<ErrorState> {
-        if state.1.is_some() && step.is_filter() {
+        if state.1.is_some() && step.is_single_filter() {
             let matched = self
                 .error_filter(state, step)
                 .unwrap_or(evidence == Evidence::Possible);
@@ -787,18 +930,11 @@ impl Graph<'_> {
         let node = &self.nodes[state.0];
         match step {
             Step::Type(name) => Some(is_kind(node.kind, name)),
-            Step::Attribute(attr) => attr.matches(node, state.1),
-            Step::Test(args) => {
-                let mut result = Some(false);
-                for arg in args {
-                    match arg.check(self, state, Goal::Exists) {
-                        Some(true) => return Some(true),
-                        None => result = None,
-                        Some(false) => {}
-                    }
-                }
-                result
-            }
+            Step::Attribute(attr) => attr.matches_error(node, state.1?),
+            Step::Test(args) => local_result(
+                args.iter().map(|arg| arg.check(self, state, Goal::Exists)),
+                true,
+            ),
             Step::Not(arg) => arg.check(self, state, Goal::Exists).map(|value| !value),
             Step::In(arg) => arg.check(self, state, Goal::Contains(state.0)),
             _ => None,
@@ -812,7 +948,7 @@ impl Graph<'_> {
                 .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
         }
         match step {
-            Step::Attribute(attr) => attr.matches(&self.nodes[i], None) == Some(true),
+            Step::Attribute(attr) => attr.matches(&self.nodes[i], None),
             Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false)),
             Step::Not(arg) => !arg.test(self, i, false),
             Step::In(arg) => arg.test(self, i, true),
@@ -853,6 +989,7 @@ impl Graph<'_> {
             Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
                 Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i));
             }
+            Step::Store(..) | Step::Get(_) => unreachable!("evaluated per path"),
             Step::Neighbor(reverse, labels) => {
                 let neighbors = current
                     .iter()
@@ -883,7 +1020,7 @@ impl Graph<'_> {
                 current = union_outputs(local.into_iter());
             }
             Step::Root(root, arg, cache) => {
-                let seed = cache.get_or_init(|| self.all(arg));
+                let seed = cache.seeds.get_or_init(|| self.all(arg));
                 if !seed.is_empty() {
                     drop(fixed.insert(*root, Rc::clone(seed)));
                 }
@@ -893,7 +1030,7 @@ impl Graph<'_> {
                 if let Some(output) = cache.local.borrow().completed.get(&current) {
                     return output.clone();
                 }
-                let output = self.frontier(arg, Rc::clone(&current), Some(&cache.fixed), goal);
+                let output = self.frontier(arg, Rc::clone(&current), Some(&cache.closures), goal);
                 // Successful predicate searches can stop before the full closure.
                 if !goal.satisfied(&output) {
                     cache
@@ -903,7 +1040,27 @@ impl Graph<'_> {
                 }
                 return output;
             }
-            Step::TopDown(args) => current = Rc::new(self.top_down(args, &current)),
+            Step::TopDown(args) => {
+                let mut output = Matches::new();
+                let mut expanded = BTreeSet::new();
+                let share = current.len() > 1;
+                for &start in current.iter() {
+                    let mut walk = Walk::new(start);
+                    while let Some(i) = walk.top_down(
+                        self,
+                        args,
+                        |arg, i| arg.test(self, i, false),
+                        |i, matched| {
+                            !share
+                                || !self.independent_subtrees()[i]
+                                || expanded.insert((i, matched))
+                        },
+                    ) {
+                        let _ = output.insert(i);
+                    }
+                }
+                current = Rc::new(output);
+            }
         }
         Output {
             local: current,
@@ -912,7 +1069,7 @@ impl Graph<'_> {
     }
 
     fn all(&self, selector: &Selector<'_>) -> Rc<Matches> {
-        self.apply_steps(&selector.steps, Rc::new((0..self.root_count).collect()))
+        self.select(selector, Rc::new((0..self.root_count).collect()))
     }
 
     fn closure(&self, starts: &Matches) -> Matches {
@@ -943,26 +1100,79 @@ impl Graph<'_> {
         result
     }
 
-    fn top_down(&self, args: &[Predicate<'_>], current: &Matches) -> Matches {
-        let mut pending: Vec<_> = current.iter().map(|&i| (i, false)).collect();
-        let mut visited = BTreeSet::new();
-        let mut result = Matches::new();
-        while let Some((i, inherited)) = pending.pop() {
-            let node = &self.nodes[i];
-            if !is_kind(node.kind, "serviceType") || !visited.insert((i, inherited)) {
+    fn walk_closure(&self, start: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut walk = Walk::new(start);
+        std::iter::from_fn(move || {
+            let (i, _) = walk.next()?;
+            // Walker visits siblings before their descendants.
+            walk.pending
+                .push_back((Box::new(self.nodes[i].neighbors(false, &[])), false));
+            Some(i)
+        })
+        .skip(1)
+    }
+}
+
+type Shapes<'a> = Box<dyn Iterator<Item = usize> + 'a>;
+
+// Keep one cursor per open neighbor list, not one entry per edge.
+struct Walk<'a> {
+    pending: VecDeque<(Shapes<'a>, bool)>,
+    visited: Matches,
+}
+
+impl<'g> Walk<'g> {
+    fn new(start: usize) -> Self {
+        let first: Shapes<'g> = Box::new(std::iter::once(start));
+        Self {
+            pending: VecDeque::from([(first, false)]),
+            visited: Matches::new(),
+        }
+    }
+
+    fn descend(&mut self, children: impl Iterator<Item = usize> + 'g, matched: bool) {
+        self.pending.push_front((Box::new(children), matched));
+    }
+
+    fn next(&mut self) -> Option<(usize, bool)> {
+        while let Some((children, matched)) = self.pending.front_mut() {
+            if let Some(i) = children.find(|&i| self.visited.insert(i)) {
+                return Some((i, *matched));
+            }
+            drop(self.pending.pop_front());
+        }
+        None
+    }
+
+    fn top_down<'a>(
+        &mut self,
+        graph: &'g Graph<'_>,
+        args: &'a [Predicate<'a>],
+        mut test: impl FnMut(&'a Predicate<'a>, usize) -> bool,
+        mut should_expand: impl FnMut(usize, bool) -> bool,
+    ) -> Option<usize> {
+        while let Some((i, inherited)) = self.next() {
+            let node = &graph.nodes[i];
+            if !is_kind(node.kind, "serviceType") {
                 continue;
             }
-            let matched = (inherited || args[0].test(self, i, false))
-                && !args.get(1).is_some_and(|arg| arg.test(self, i, false));
-            if matched {
-                let _ = result.insert(i);
+            let matched =
+                (inherited || test(&args[0], i)) && !args.get(1).is_some_and(|arg| test(arg, i));
+            if !should_expand(i, matched) {
+                continue;
             }
-            pending.extend(
-                node.neighbors(false, &["resource", "operation"])
-                    .map(|next| (next, matched)),
-            );
+            let resources = node.neighbors(false, &["resource"]);
+            let operations = node.neighbors(false, &["operation"]);
+            if node.kind == "resource" {
+                self.descend(resources.chain(operations), matched);
+            } else {
+                self.descend(operations.chain(resources), matched);
+            }
+            if matched {
+                return Some(i);
+            }
         }
-        result
+        None
     }
 }
 
