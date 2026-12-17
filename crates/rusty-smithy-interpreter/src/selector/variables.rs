@@ -14,6 +14,15 @@ use super::{
 };
 
 impl Step<'_> {
+    // Unlike a filter or store, a producer can emit different vertices
+    // under different bindings and resume after downstream writes.
+    pub(super) fn is_conditional_producer(&self) -> bool {
+        matches!(
+            self,
+            Self::Get(_) | Self::Union(_) | Self::Recursive(..) | Self::Root(..) | Self::TopDown(_)
+        ) && (self.uses_variables() || self.reads_error_value())
+    }
+
     pub(super) fn uses_variables(&self) -> bool {
         match self {
             Self::Store(..) | Self::Get(_) => true,
@@ -245,9 +254,40 @@ impl Coverage {
 struct Capture {
     definite: Rc<Matches>,
     possible: Option<Rc<Candidates>>,
+    // Paths reaching a store on each input, including empty assignments.
+    // Distinct inputs cannot establish a common write. None means definite.
+    introduced_under: Option<Rc<Candidates>>,
 }
 
 impl Capture {
+    fn introduction(
+        i: usize,
+        previous: Option<&Self>,
+        choices: &Choices,
+    ) -> Option<Rc<Candidates>> {
+        if choices.unconditional() {
+            return None;
+        }
+        let mut coverage = match previous {
+            Some(capture) => Rc::clone(capture.introduced_under.as_ref()?),
+            None => Rc::default(),
+        };
+        let _ = record_candidate(
+            Rc::make_mut(&mut coverage),
+            i,
+            &Conditions::retained(choices),
+        );
+        (!coverage[&i].unconditional()).then_some(coverage)
+    }
+
+    fn is_established(&self, choices: &Conditions) -> bool {
+        self.introduced_under.as_ref().is_none_or(|inputs| {
+            inputs
+                .values()
+                .any(|guard| choices.without(guard).0.is_empty())
+        })
+    }
+
     fn from_candidates(values: Candidates) -> Self {
         let definite: Matches = values
             .iter()
@@ -256,6 +296,7 @@ impl Capture {
         Self {
             possible: (values.len() != definite.len()).then(|| Rc::new(values)),
             definite: Rc::new(definite),
+            introduced_under: None,
         }
     }
 
@@ -303,6 +344,11 @@ impl Hash for Snapshot<'_> {
             let values = &capture.definite;
             (name, values.len(), values.first(), values.last()).hash(state);
             capture.possible.as_ref().map(|set| set.len()).hash(state);
+            capture
+                .introduced_under
+                .as_ref()
+                .map(|set| set.len())
+                .hash(state);
         }
     }
 }
@@ -343,10 +389,10 @@ impl<'a> Effects<'a> {
                 if self.sets.insert(Rc::as_ptr(set).cast()) {
                     self.size += set.len();
                 }
-                if let Some(extra) = &capture.possible
-                    && self.sets.insert(Rc::as_ptr(extra).cast())
-                {
-                    self.size += extra.len();
+                for extra in capture.possible.iter().chain(&capture.introduced_under) {
+                    if self.sets.insert(Rc::as_ptr(extra).cast()) {
+                        self.size += extra.len();
+                    }
                 }
             }
         }
@@ -893,8 +939,10 @@ impl<'a> Context<'a> {
         }))
     }
 
-    fn store(&mut self, name: &'a str, values: Capture) {
-        if self.bindings.captures.get(name) != Some(&values) {
+    fn store(&mut self, i: usize, name: &'a str, mut values: Capture) {
+        let previous = self.bindings.captures.get(name);
+        values.introduced_under = Capture::introduction(i, previous, &self.bindings.choices);
+        if previous != Some(&values) {
             drop(
                 Rc::make_mut(&mut self.bindings)
                     .captures
@@ -939,7 +987,11 @@ impl<'a> Context<'a> {
             let always = Choices::default();
             Rc::make_mut(values).extend(definite.iter().map(|&j| (j, Rc::clone(&always))));
         }
-        Capture { definite, possible }
+        Capture {
+            definite,
+            possible,
+            introduced_under: None,
+        }
     }
 
     fn apply_effects(&mut self, probe: Self) {
@@ -1089,22 +1141,19 @@ impl<'a> Context<'a> {
             if !negated {
                 return matched;
             }
-            // Ordinary paths establish visible names, but can read a stale
-            // capture when complementary guards both overwrite it.
+            // Ordinary paths can read a stale capture or miss a name
+            // established by complementary writes.
             if ctx.possible(i, &selector.steps, before)
                 || (!graph.has_missing_errors && (matched || possible))
             {
                 return true;
             }
-            if !ctx.bindings.captures.is_empty() {
-                // Ordinary evaluation may create a name before a conditional
-                // overwrite. Only names exclusive to the probe stay private.
-                let mut probe = ctx.probe(before, None);
-                drop(probe.witnesses(i, std::slice::from_ref(arg), check));
-                for (&name, value) in &probe.bindings.captures {
-                    if ctx.bindings.captures.contains_key(name) {
-                        ctx.store(name, value.clone());
-                    }
+            let mut probe = ctx.probe(before, None);
+            drop(probe.witnesses(i, std::slice::from_ref(arg), check));
+            for (&name, value) in &probe.bindings.captures {
+                if ctx.bindings.captures.contains_key(name) || value.is_established(&before.choices)
+                {
+                    ctx.store(i, name, value.clone());
                 }
             }
             false
@@ -1182,6 +1231,21 @@ impl<'a> Context<'a> {
         }
         self.set_choices(Rc::new(remaining));
         true
+    }
+
+    // Existing names can be overwritten conditionally. A new name must
+    // have been established on every path that survives the negation.
+    fn discard_speculative_names(&mut self, before: &Bindings<'a>) {
+        let count = self.bindings.captures.len();
+        if count > before.captures.len() {
+            let bindings = Rc::make_mut(&mut self.bindings);
+            bindings.captures.retain(|name, capture| {
+                before.captures.contains_key(name) || capture.is_established(&bindings.choices)
+            });
+            if bindings.captures.len() != count {
+                self.writes += 1;
+            }
+        }
     }
 
     fn qualify(
@@ -1264,13 +1328,15 @@ impl<'a> Context<'a> {
                     _ => unreachable!("local probes handled above"),
                 };
                 // The first arm identifies the entire ordered predicate.
-                self.cached_predicate(i, &args[0], |ctx, _| {
+                self.cached_predicate(i, &args[0], |ctx, before| {
                     if ctx.probe.is_none() {
                         return ctx.guaranteed_witness(i, args, check);
                     }
                     let conditions = ctx.witnesses(i, args, check);
                     if matches!(check, Check::Negated) {
-                        ctx.exclude(&conditions)
+                        let accepted = ctx.exclude(&conditions);
+                        ctx.discard_speculative_names(before);
+                        accepted
                     } else {
                         ctx.accepts(&conditions)
                     }
@@ -1367,7 +1433,7 @@ impl<'a> Context<'a> {
                     Step::Store(name, arg) => {
                         let values = self.binding(i, name, arg);
                         // Nested captures may have changed the binding during evaluation.
-                        self.store(name, values);
+                        self.store(i, name, values);
                         true
                     }
                     Step::Type(_)

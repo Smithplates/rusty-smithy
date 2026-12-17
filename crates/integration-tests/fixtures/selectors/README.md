@@ -363,6 +363,11 @@ and the corresponding namespace and full ID checks. Rust rules out empty
 additional trait keys even when the required key misses. Object keys can
 be empty: both implementations allow `''` in `trait|(values)|(keys)`.
 
+Java `4a9450b` accepts `:not([trait|(keys) = 'ab'])` with or without `(first)`
+on an error with `@k`. Trait keys are absolute root IDs, names are identifiers,
+and namespace components are identifiers. Rust checks these rules after case
+folding: like Java, `[trait|(keys)|name = 'K' i]` can match `k`.
+
 Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
 On an unresolved error, neither the required key nor any additional key
 can have length two. Java also counts an inherited `x` on `example#S` as
@@ -484,6 +489,12 @@ rendered count; a digit run can match if it contains a decimal at or
 above the lower bound. Trait IDs still require a namespace and name,
 checked after case folding. Java `4a9450b` confirms these comparisons
 on resolved errors.
+
+A fragment of an unknown root ID must fit the namespace, `#`, and name
+grammar. For example, `example.` can start a key and `6#item` can end it,
+but `6` cannot start it, `#` cannot end it, and `$` and `##` cannot occur.
+Java `4a9450b` confirms the rejected fragments and accepts folded
+prefixes of resolved keys.
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
@@ -634,6 +645,29 @@ Java `4a9450b` rejects the same body as a direct union or inside `:test`
 for both resolutions. With only the client clear, `[var|x]` emits the
 operation for server. A client arm emitting `${a}` can still converge
 with that operation through `:is(< operation, operation)`.
+
+Java `4a9450b` also rejects both resolutions when `:recursive` wraps
+the union that clears `x`. A `:root` emitting the error for client and
+the operation for server matches both after `:is(< operation, operation)`.
+The root's captures stay private.
+
+For `operation $e(-[error]-> [trait|error=client]) :not(${e} $x(*) integer) [var|x ?= false]`,
+Java rejects a resolved client and accepts a resolved server. Rust accepts
+the missing error: only a speculative read of `e` could introduce `x`.
+Appending `:is(*, [var|unset])` or putting the negation inside that union
+preserves this recovery rule. Conditional writes to existing names remain visible.
+
+Java `4a9450b` accepts both resolutions when a variable-free `:root` emits
+the client error or the server operation and `:is(< operation, operation)`
+converges before `$x(*) [var|x]`. Replaying `${x}` gives the same result.
+
+Complementary writes on the same input establish `x` even if both arms
+fail after writing. Java rejects `[var|x ?= false]` for both resolutions
+when each arm stores `*`. The same coverage can come from separate
+recursive discoveries. An empty assignment counts as a write, not a member.
+Repeating a client-only write or reaching it only on a client recursion
+still leaves the name private for a missing error; Java rejects the
+absence check on a resolved client and accepts it on a resolved server.
 
 Java rejects `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) [trait|error=client])`
 only for client. The root keeps `e` private, but the emitted error retains
