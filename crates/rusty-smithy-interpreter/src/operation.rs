@@ -348,6 +348,7 @@ pub(super) fn resolve<'d>(
     properties: &'d [OperationProperty],
     file: &FileResolver<'_, '_>,
     (first_owner, used): (bool, &mut IoUses),
+    rejected_errors: &mut BTreeSet<String>,
     inline_shape: &mut impl FnMut(String, &'d Shape, &mut Vec<Diagnostic>),
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedOperation {
@@ -368,8 +369,8 @@ pub(super) fn resolve<'d>(
                 text,
                 inline,
                 file.file_index,
-                file.namespace,
-                file.imports,
+                file.state.namespace,
+                &file.state.imports,
                 file.declarations,
             )?;
             let definition = file.declarations.get(&id);
@@ -377,9 +378,14 @@ pub(super) fn resolve<'d>(
                 .map(|declaration| matches!(declaration.shape.kind, ShapeKind::Structure { .. }));
             let trait_value = |trait_id: &str| file.relationship_trait(&id, trait_id);
             let location = || SourceRange::new(file.source, &text.span);
-            if let Err(kind) =
-                validate_target(role, &id, file.namespace, is_mixin, structure, trait_value)
-            {
+            if let Err(kind) = validate_target(
+                role,
+                &id,
+                file.state.namespace,
+                is_mixin,
+                structure,
+                trait_value,
+            ) {
                 if matches!(kind, DiagnosticKind::InvalidOperationTarget { .. }) {
                     let _ = used.invalid_targets.insert(id.clone());
                 }
@@ -405,6 +411,7 @@ pub(super) fn resolve<'d>(
                         .or_else(|| definition.map(crate::Declaration::name_range)),
                 });
                 if role == "errors" {
+                    let _ = rejected_errors.insert(id);
                     return None;
                 }
             } else if first_owner && is_io(|id| trait_value(id).is_some()) {
