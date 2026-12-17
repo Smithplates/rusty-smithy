@@ -147,8 +147,9 @@ A rejected member target cannot supply a typed placeholder to a
 service-operation-dependent match, including an inaccessible private target
 reported as `UnknownTarget`. A genuinely unresolved member retains its
 possible target kinds. Resource operation bindings must satisfy their
-identifier and lifecycle trait requirements. A diagnostic shared by several
-roles excludes each invalid edge, and excluded edges remain visible under
+identifier, property, and lifecycle trait requirements. A child resource
+must retain its parent's identifiers. Binding checks identify invalid edges
+before diagnostics are grouped, and excluded edges remain visible under
 negation.
 
 With `operations: [Missing]`, `resources: [R]`, and

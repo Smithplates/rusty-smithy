@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use crate::{
-    DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits,
-    entity::ResourceBindingCheck, prelude, shape_id::ShapeId, target::MemberTargetFailure,
+    ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits,
+    entity::ResourceBindingReport, prelude, shape_id::ShapeId, target::MemberTargetFailure,
 };
 
 use super::{Evidence, is_kind};
@@ -266,19 +266,15 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let Ok(()) = model.check_resource_bindings(
+        let Ok(()) = model.check_resource_bindings::<Infallible>(
             None,
-            ResourceBindingCheck::Evidence,
-            &mut |id, edge, kind| {
-                if matches!(kind, DiagnosticKind::InvalidRelationship { .. }) {
-                    mark_uncertain(
-                        self.ids[id],
-                        relationship_label(edge.role),
-                        self.ids.get(edge.target).copied(),
-                    );
-                }
-                Ok::<_, Infallible>(())
-            },
+            ResourceBindingReport::Evidence(&mut |id, edge| {
+                mark_uncertain(
+                    self.ids[id],
+                    relationship_label(edge.role),
+                    self.ids.get(edge.target).copied(),
+                );
+            }),
         );
         if !self.rejected_member_edges.is_empty() {
             valid

@@ -883,6 +883,82 @@ structure Request {{ @required id: String }}
     check_errors(&source, &errors);
 }
 
+#[test_case("bogus", "-[read]->", true; "invalid read identifier alias")]
+#[test_case("bogus", "-[operation]->", true; "invalid alias also excludes a sibling role")]
+#[test_case("id", "-[read]->", false; "valid identifier alias")]
+fn declared_operation_evidence_checks_identifier_alias(
+    alias: &str,
+    traversal: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[resource]-> resource {traversal} operation:test(-[input]-> structure > member[trait|resourceIdentifier={alias}])"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+resource R {{ identifiers: {{ id: String }}, read: Read, operations: [Read] }}
+@mark @readonly operation Read {{ input: Request }}
+structure Request {{ @required @resourceIdentifier("{alias}") alias: String }}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if rejected {
+        errors.extend([
+            (Kind::InvalidResourceField("bogus".into()), "Read"),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Read".into(),
+                    trait_id: "example#mark".into(),
+                    selector,
+                },
+                "@mark",
+            ),
+        ]);
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("", "-[resource]-> resource:not(-[identifier]-> *)", true; "child omits parent identifier")]
+#[test_case(
+    "", ":is(-[resource]-> resource, :not(-[resource]-> resource) :root(resource[id|name=Child]))",
+    true; "invalid child edge still defeats negation"
+)]
+#[test_case("identifiers: { id: String }", "-[resource]-> resource:test(-[identifier]-> string)", false; "child retains parent identifier")]
+fn declared_operation_evidence_checks_child_identifiers(
+    identifiers: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector = format!("service{MISSING_OPERATION_TEST} -[resource]-> resource {suffix}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+resource R {{ identifiers: {{ id: String }}, resources: [Child] }}
+@mark resource Child {{ {identifiers} }}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if rejected {
+        errors.extend([
+            (Kind::InvalidResourceField("id".into()), "Child"),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Child".into(),
+                    trait_id: "example#mark".into(),
+                    selector,
+                },
+                "@mark",
+            ),
+        ]);
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("read", "", MISSING_OPERATION_TEST, "-[read]-> operation:not([trait|readonly])", true, true; "read requires readonly")]
 #[test_case("read", "@readonly ", MISSING_OPERATION_TEST, "-[read]-> operation[trait|readonly]", false, false; "valid read")]
 #[test_case("list", "", MISSING_OPERATION_TEST, "-[list]-> operation:not([trait|readonly])", true, true; "list requires readonly")]

@@ -1271,8 +1271,7 @@ fn validate_relationships<'a, E>(
         |report| {
             model.check_resource_bindings(
                 incomplete.as_deref(),
-                entity::ResourceBindingCheck::Diagnostics,
-                report,
+                entity::ResourceBindingReport::Diagnostics(report),
             )
         },
         &mut |d| collect(d, emit),
