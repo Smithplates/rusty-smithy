@@ -51,6 +51,133 @@ const INDIRECT_ERROR: &str = "@mixin operation A { errors:[Missing] }\n@mixin op
 const EXPLICIT_MEMBER: &str = "structure S with [M] {x:example#Missing}";
 const EXPLICIT_ERROR: &str = "operation S with [M] { errors:[example#Missing] }";
 
+#[test_case(false, false; "elided string first")]
+#[test_case(true, false; "explicit integer first")]
+#[test_case(false, true; "alternate parent of first consumer")]
+#[test_case(true, true; "local parent of first consumer")]
+fn composes_repeated_shapes_with_local_mixins(reverse: bool, unique_consumer: bool) {
+    let string_source =
+        format!("{HEADER}@mixin structure M {{x: String}}\nstructure A with [M] {{$x}}");
+    let integer_consumer = if unique_consumer {
+        "structure B with [M] {x: Integer}"
+    } else {
+        "structure A with [M] {x: Integer}"
+    };
+    let integer_source = format!("{HEADER}@mixin structure M {{x: Integer}}\n{integer_consumer}");
+    let string = parse_document(&string_source).unwrap();
+    let integer = parse_document(&integer_source).unwrap();
+    let mut files = [("string", &string), ("integer", &integer)];
+    assert!(assemble(&files[..1]).is_ok());
+    assert!(assemble(&files[1..]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let expected = if unique_consumer {
+        vec!["example#M"]
+    } else {
+        vec!["example#M", "example#A"]
+    };
+    assert_eq!(report.diagnostics.len(), expected.len(), "{report:?}");
+    for (finding, id) in report.diagnostics.iter().zip(expected) {
+        assert_eq!(
+            finding.kind,
+            Kind::IncompatibleShape(id.into()),
+            "{report:?}"
+        );
+        assert_eq!(finding.primary.source, files[1].0);
+    }
+}
+
+#[test_case(false; "local inherited name from alternate base last")]
+#[test_case(true; "local inherited name from alternate base first")]
+fn composes_names_through_local_mixin_ancestors(reverse: bool) {
+    let a = parse_document(&format!(
+        "{HEADER}@mixin structure Base {{x: String}}\n\
+         @mixin structure M with [Base] {{}}\nstructure A with [M] {{$x}}"
+    ))
+    .unwrap();
+    let b = parse_document(&format!(
+        "{HEADER}@mixin structure Base {{y: Integer}}\n\
+         @mixin structure M with [Base] {{}}\nstructure B with [M] {{$y}}"
+    ))
+    .unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    assert!(assemble(&files[..1]).is_ok());
+    assert!(assemble(&files[1..]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [base, mixin] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(base.kind, Kind::IncompatibleShape("example#Base".into()));
+    assert_eq!(mixin.kind, Kind::IncompatibleShape("example#M".into()));
+}
+
+#[test_case(false; "private provider first")]
+#[test_case(true; "private provider last")]
+fn recursion_cannot_cross_a_target_with_unproven_visibility(reverse: bool) {
+    let consumer = parse_document("namespace a\nstructure O {@required t: b#T}").unwrap();
+    let target = parse_document("namespace b\nstructure T with [Hide] {@required o: a#O}").unwrap();
+    let private =
+        parse_document("namespace b\n@private @mixin structure Hide {}\nstructure P {}").unwrap();
+    let alternate = parse_document("namespace b\nstructure P {x: String}").unwrap();
+    let mut files = [
+        ("consumer", &consumer),
+        ("target", &target),
+        ("private", &private),
+        ("alternate", &alternate),
+    ];
+    let control = assemble_with_diagnostics(&files[..3]);
+    assert_eq!(
+        control.diagnostics[0].kind,
+        Kind::UnknownTarget("b#T".into())
+    );
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [privacy, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(privacy.kind, Kind::UnknownTarget("b#T".into()));
+    assert_eq!(privacy.primary.source, "consumer");
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("b#P".into()));
+}
+
+#[test_case(false; "string default target first")]
+#[test_case(true; "structure default target first")]
+fn repeated_defaults_use_the_local_target_kind(reverse: bool) {
+    let owner = "structure S {\n    k: Key = \"x\"\n}";
+    let valid = parse_document(&format!("{HEADER}string Key\n{owner}")).unwrap();
+    let source = format!("{HEADER}structure Key {{}}\n{owner}");
+    let invalid = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("invalid", &invalid)];
+    assert!(assemble(&files[..1]).is_ok());
+    let expected = Kind::InvalidDefaultTarget("example#S$k".into());
+    assert_eq!(
+        assemble_with_diagnostics(&files[1..]).diagnostics[0].kind,
+        expected
+    );
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+    let finding = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == expected)
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(finding.primary.source, "invalid");
+    assert_eq!(&source[finding.primary.span.clone()], "k");
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(related.source, "invalid");
+    assert_eq!(&source[related.span.clone()], "\"x\"");
+}
+
 #[test_case(false, false; "split cycle forward")]
 #[test_case(true, false; "split cycle reverse")]
 #[test_case(false, true; "cycle in alternate file last")]

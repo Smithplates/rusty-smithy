@@ -261,10 +261,7 @@ impl Model {
             }
         }
         // An omitted mixin can hide privacy and other relationship markers.
-        let is_unproven = |id: &str| {
-            incomplete.is_some_and(|ids| ids.contains(id))
-                && sources.defaults.incomplete_mixins.contains(id)
-        };
+        let is_unproven = |id: &str| sources.defaults.has_unproven_relationships(id, incomplete);
         for id in self.service_closure(indexed_services, Some(case_conflicts), is_unproven) {
             let _ = candidates.entry(id).or_default();
         }

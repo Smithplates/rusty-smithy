@@ -46,6 +46,15 @@ impl Sources {
         // The retained local application can prove a root error even after a conflict.
         self.locations.contains_key(id) || self.is_default_known(id, cache)
     }
+
+    pub(super) fn has_unproven_relationships(
+        &self,
+        id: &str,
+        omitted_dependencies: Option<&std::collections::BTreeSet<String>>,
+    ) -> bool {
+        omitted_dependencies.is_some_and(|ids| ids.contains(id))
+            && self.incomplete_mixins.contains(id)
+    }
 }
 
 pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
