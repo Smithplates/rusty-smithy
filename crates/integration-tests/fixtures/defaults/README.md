@@ -85,6 +85,11 @@ rejects other range violations. Rust keeps the warning-only model in
 `assemble_with_diagnostics` and permits interchange. Null overrides skip
 value constraints.
 
+For `@range(min: 2) @default(2) bigDecimal N`, Java reports both a range
+violation and an inheritance mismatch for member defaults `1` and `-0.00`.
+Rust reports only the range error for `1`. For `-0.00`, the inheritance
+error takes precedence over the range warning.
+
 Rust uses the [trait value rules](../traits/README.md) for defaults too:
 member constraints replace the same trait on the target. Java checks both.
 Rust measures decoded blob bytes and Unicode scalar values; Java measures
