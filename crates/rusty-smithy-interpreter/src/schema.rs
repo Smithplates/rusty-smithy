@@ -30,7 +30,8 @@ const REQUIRED: &str = "smithy.api#required";
 const SPARSE: &str = "smithy.api#sparse";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
-pub(super) const CONSTRAINTS: [&str; 6] = [ENUM, ID_REF, LENGTH, PATTERN, RANGE, UNIQUE_ITEMS];
+pub(super) const CONSTRAINTS: [&str; 7] =
+    [ENUM, ID_REF, LENGTH, PATTERN, RANGE, SPARSE, UNIQUE_ITEMS];
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ConstraintStatus<'a> {
@@ -540,8 +541,8 @@ impl Model {
             let kind = (constraint == RANGE)
                 .then(|| self.constraint_target_kind(target, visitor.cache))
                 .flatten();
-            if gaps.is_empty()
-                && let Some(bounds) = visitor.cache.bounds(constraint, kind, value)
+            // Unresolved bounds lower to null. Bounds still checks the usable peer.
+            if let Some(bounds) = visitor.cache.bounds(constraint, kind, value)
                 && let Some(reason) = &bounds.error
             {
                 let reason = format!("$: {reason}");
@@ -772,10 +773,14 @@ impl<'model, E> Visitor<'model, '_, E> {
             return Ok(());
         }
         if matches!(value, Value::Null) {
-            return if shape
-                .traits
-                .get(SPARSE)
-                .is_some_and(|node| self.cache.is_valid_prelude_trait(SPARSE, node))
+            return if self
+                .cache
+                .constraint_status(shape.id)
+                .is_unavailable(SPARSE)
+                || shape
+                    .traits
+                    .get(SPARSE)
+                    .is_some_and(|node| self.cache.is_valid_prelude_trait(SPARSE, node))
             {
                 Ok(())
             } else {

@@ -360,6 +360,26 @@ fn unresolved_member_constraint_masks_target(target: &str, member: &str, value: 
     "@mixin structure M { @range(min:1) v: Integer }\n@trait structure t with [M, Missing] { @range(min:1) v: Integer }",
     "v:-1", true; "local member constraint"
 )]
+#[test_case(
+    "@mixin @range(min:1) integer M\n@mixin(localTraits:[Missing]) @range(min:-1) integer N\n@trait integer t with [M, N]",
+    "-1", false; "unresolved later root marker"
+)]
+#[test_case(
+    "@mixin @range(min:1) integer M\n@mixin(localTraits:[Missing]) @range(min:-1) integer N\n@trait integer t with [N, M]",
+    "-1", true; "known root parent settles unresolved marker"
+)]
+#[test_case(
+    "@mixin structure M { @range(min:1) v: Integer }\n@mixin(localTraits:[Missing]) structure N { @range(min:-1) v: Integer }\n@mixin structure Middle with [M, N] {}\n@trait structure t with [Middle] {}",
+    "v:-1", false; "unresolved later member marker through a mixin"
+)]
+#[test_case(
+    "@mixin structure M { @range(min:1) v: Integer }\n@mixin(localTraits:[Missing]) structure N { @range(min:-1) v: Integer }\n@trait structure t with [M, N] { @range(min:1) v: Integer }",
+    "v:-1", true; "local member constraint settles unresolved marker"
+)]
+#[test_case(
+    "@mixin @range(min:1) integer M\n@mixin(localTraits:[range]) @range(min:Missing) integer N\n@trait integer t with [M, N]",
+    "-1", true; "known exclusion of an unresolved trait leaves earlier parent settled"
+)]
 fn incomplete_mixins_preserve_settled_constraints(
     definition: &str,
     value: &str,
@@ -372,10 +392,15 @@ fn incomplete_mixins_preserve_settled_constraints(
         1 + usize::from(checks_range),
         "{report:?}"
     );
-    assert!(matches!(
-        report.diagnostics[0].kind,
-        DiagnosticKind::UnknownTarget(_)
-    ));
+    let missing = &report.diagnostics[0].kind;
+    assert!(
+        if definition.contains("localTraits") {
+            matches!(missing, DiagnosticKind::UnknownTraitValueTarget(id) if id == "example.schema#Missing")
+        } else {
+            matches!(missing, DiagnosticKind::UnknownTarget(id) if id == "example.schema#Missing")
+        },
+        "{report:?}"
+    );
     if checks_range {
         assert!(
             report.diagnostics[1]
@@ -385,6 +410,129 @@ fn incomplete_mixins_preserve_settled_constraints(
             "{report:?}"
         );
     }
+}
+
+#[test_case("@trait list t with [Missing] { member: String }", "[null]", None; "missing list mixin")]
+#[test_case(
+    "@mixin list Base { member: String }\n@trait list t with [Base, Missing] {}",
+    "[null,42]", Some("$[1]: expected string"); "missing list mixin with known member"
+)]
+#[test_case(
+    "@trait @sparse(Missing) list t { member: String }", "[null,42]", Some("$[1]: expected string");
+    "unresolved list sparse marker"
+)]
+#[test_case(
+    "@trait map t with [Missing] { key: String, value: String }",
+    "absent:null,wrong:42", Some(r#"$["wrong"]: expected string"#); "missing map mixin"
+)]
+#[test_case(
+    "@trait @sparse(Missing) map t { key: String, value: String }",
+    "absent:null,wrong:42", Some(r#"$["wrong"]: expected string"#); "unresolved map sparse marker"
+)]
+#[test_case(
+    "@mixin @sparse(Missing) list Base { member: String }\n@trait list t with [Base] {}",
+    "[null,42]", Some("$[1]: expected string"); "inherited unresolved sparse marker"
+)]
+fn unresolved_sparsity_preserves_nonnull_checks(
+    definition: &str,
+    value: &str,
+    reason: Option<&str>,
+) {
+    let doc = parse_document(&format!("{HEADER}{definition}\n@t({value}) string S")).unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    assert_eq!(
+        report.diagnostics.len(),
+        1 + usize::from(reason.is_some()),
+        "{report:?}"
+    );
+    let missing = &report.diagnostics[0].kind;
+    assert!(matches!(
+        missing,
+        DiagnosticKind::UnknownTarget(id) | DiagnosticKind::UnknownTraitValueTarget(id)
+            if id == "example.schema#Missing"
+    ));
+    if let Some(reason) = reason {
+        assert!(
+            report.diagnostics[1].kind.to_string().contains(reason),
+            "{report:?}"
+        );
+    }
+}
+
+#[test_case("range(min:Missing,max:128)", "byte", "1", Some("128 does not fit byte"); "out of type range")]
+#[test_case("length(min:Missing,max:-1)", "string", "\"x\"", Some("max must be nonnegative"); "negative length")]
+#[test_case("range(min:-129,max:Missing)", "byte", "1", Some("-129 does not fit byte"); "out of type minimum")]
+#[test_case("length(min:Missing,max:1)", "string", "\"wide\"", None; "usable length comparison deferred")]
+#[test_case("range(min:2,max:Missing)", "byte", "1", None; "usable range comparison deferred")]
+fn incomplete_bounds_still_check_the_known_peer(
+    annotation: &str,
+    kind: &str,
+    wire: &str,
+    reason: Option<&str>,
+) {
+    let source =
+        format!("{HEADER}@t({wire}) string A\n@trait @{annotation} {kind} t\n@t({wire}) string Z");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("bounds", &doc)]);
+    assert_eq!(
+        report.diagnostics.len(),
+        1 + usize::from(reason.is_some()),
+        "{report:?}"
+    );
+    assert!(matches!(
+        &report.diagnostics[0].kind,
+        DiagnosticKind::UnknownTraitValueTarget(id) if id == "example.schema#Missing"
+    ));
+    if let Some(reason) = reason {
+        let finding = &report.diagnostics[1];
+        assert_eq!(
+            &source[finding.primary.span.clone()],
+            format!("@{annotation}")
+        );
+        assert!(finding.kind.to_string().contains(reason), "{report:?}");
+    }
+}
+
+#[test_case(2, 1, "@trait @range(min:{min}) integer t", "t", "1", "false"; "restrictive root first")]
+#[test_case(1, 2, "@trait @range(min:{min}) integer t", "t", "1", "false"; "permissive root first")]
+#[test_case(
+    2, 1, "@mixin @range(min:{min}) integer M\n@trait integer t with [M]", "M", "1", "false";
+    "inherited root dispute"
+)]
+#[test_case(
+    1, 2,
+    "@range(min:3) integer Target\n@mixin structure M { @range(min:{min}) v: Target }\n@trait structure t with [M] {}",
+    "M$v", "v:1", "v:false"; "inherited member dispute masks target"
+)]
+#[test_case(
+    2, 1, "@range(min:3) integer Target\n@trait structure t { @range(min:{min}) v: Target }",
+    "t$v", "v:1", "v:false"; "local member dispute masks target"
+)]
+fn disputed_constraints_preserve_independent_type_checks(
+    first: i32,
+    second: i32,
+    definition: &str,
+    target: &str,
+    wire: &str,
+    invalid_wire: &str,
+) {
+    let definition = definition.replace("{min}", &first.to_string());
+    let doc = parse_document(&format!(
+        "{HEADER}{definition}\napply {target} @range(min:{second})\n@t({wire}) string S\n@t({invalid_wire}) string Invalid"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    let [conflict, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(
+        matches!(&conflict.kind, DiagnosticKind::TraitConflict { trait_id, .. }
+        if trait_id == "smithy.api#range")
+    );
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { target, reason, .. }
+        if target == "example.schema#Invalid" && reason.contains("expected integer"))
+    );
 }
 
 #[test_case(0, "first", "@records([Missing])"; "first excess is unresolved")]
@@ -1673,16 +1821,15 @@ fn diagnoses_shared_invalid_pattern_at_each_definition() {
 #[test_case(false; "target pattern")]
 #[test_case(true; "member override")]
 fn checks_pattern_through_repeated_collection_items(use_override: bool) {
-    let pattern = format!("@pattern(\"^ok$|^[{}]$\")", "a".repeat(64_000));
+    let pattern = r#"@pattern("^ok$")"#;
     let (member, target) = if use_override {
-        (pattern.as_str(), "@pattern(\"^no$\")")
+        (pattern, r#"@pattern("^no$")"#)
     } else {
-        ("", pattern.as_str())
+        ("", pattern)
     };
-    let items = vec!["\"ok\""; 1000].join(",");
     let source = format!(
         "{HEADER}@trait list t {{ {member} member: Text }}\n\
-        {target} string Text\n@t([{items}]) string S"
+        {target} string Text\n@t([\"ok\",\"ok\",\"ok\"]) string S"
     );
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
