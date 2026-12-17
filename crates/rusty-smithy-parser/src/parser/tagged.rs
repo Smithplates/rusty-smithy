@@ -272,6 +272,8 @@ mod tests {
     #[test_case("", "\n", "foo: bar\n"; "key-like block after empty string")]
     #[test_case("#re", "\n", ")\n"; "closing parenthesis inside block")]
     #[test_case("", "\n", "foo: // text"; "comment text before closing quotes")]
+    #[test_case("#re", "\n", "foo: [// text"; "unmatched bracket and comment in block")]
+    #[test_case("#re", "\n", "foo: \"text"; "unmatched quote in block")]
     fn adjacent_multiline_key_with_block_value(tag: &str, newline: &str, body: &str) {
         let empty = format!("{tag}\"\"");
         let block = format!("\"\"\"{newline}{body}\"\"\"");

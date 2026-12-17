@@ -10,7 +10,7 @@ use crate::literal::decode_string;
 pub(super) enum NodeContext {
     ArrayElement,
     Ordinary,
-    TraitShorthand,
+    TraitShorthand { split_blocks: bool },
     OperationSuffix,
 }
 
@@ -75,8 +75,8 @@ impl Parser<'_> {
         context: NodeContext,
     ) -> Result<Node, ParseError> {
         const EXPECTED_SUFFIX: &str = "expected string for operation suffix";
-        if context == NodeContext::TraitShorthand {
-            self.split_shorthand_token();
+        if matches!(context, NodeContext::TraitShorthand { .. }) {
+            self.split_shorthand_token(context);
         }
         let start = self.current.span.start;
         let kind = match self.current.kind {
@@ -96,7 +96,7 @@ impl Parser<'_> {
             Kind::LeftBrace => {
                 let _ = self.advance();
                 self.skip_whitespace();
-                self.parse_object(depth + 1, Kind::RightBrace)?.kind
+                self.parse_object(depth + 1, NodeContext::Ordinary)?.kind
             }
             Kind::Quoted | Kind::TextBlock => {
                 NodeKind::String(self.decode_current_string("invalid string literal")?)
@@ -114,7 +114,7 @@ impl Parser<'_> {
             }
             Kind::Identifier => {
                 let mut id = self.parse_root_or_member_id("expected node value")?;
-                if context == NodeContext::TraitShorthand
+                if matches!(context, NodeContext::TraitShorthand { .. })
                     && self.is_followed_by_colon(id.end)
                     && let Some(boundary) = shorthand_id_boundary(&self.source[id.clone()])
                 {
@@ -147,17 +147,42 @@ impl Parser<'_> {
         if matches!(self.current.kind, Kind::Identifier | Kind::Quoted)
             && self.is_followed_by_colon(self.current.span.end)
         {
-            self.parse_object(1, Kind::RightParen)
+            self.parse_shorthand()
         } else {
             self.parse_node(0, NodeContext::Ordinary)
         }
     }
 
-    fn parse_object(&mut self, depth: usize, closing: Kind) -> Result<Node, ParseError> {
-        let context = if closing == Kind::RightParen {
-            NodeContext::TraitShorthand
+    // Only a trait's outer argument can use shorthand. Prefer complete
+    // blocks, then retry once if the apparent closing quotes instead open
+    // the next key's block. Nested node objects never start another retry.
+    fn parse_shorthand(&mut self) -> Result<Node, ParseError> {
+        let start = self.current.span.start;
+        let docs = self.documentation.len();
+        let dangling = self.dangling_documentation.len();
+        let adjacent = self.adjacent_documentation;
+        let first = self.parse_object(
+            1,
+            NodeContext::TraitShorthand {
+                split_blocks: false,
+            },
+        );
+        if first.is_ok() || !self.source[start..self.current.span.end].contains("\"\"\"") {
+            return first;
+        }
+        self.documentation.truncate(docs);
+        self.dangling_documentation.truncate(dangling);
+        self.adjacent_documentation = adjacent;
+        self.current = next_token(self.source, start, self.supports_2_1_syntax());
+        self.parse_object(1, NodeContext::TraitShorthand { split_blocks: true })
+            .or(first)
+    }
+
+    fn parse_object(&mut self, depth: usize, context: NodeContext) -> Result<Node, ParseError> {
+        let closing = if matches!(context, NodeContext::TraitShorthand { .. }) {
+            Kind::RightParen
         } else {
-            NodeContext::Ordinary
+            Kind::RightBrace
         };
         let start = self.current.span.start;
         let mut end = start;
@@ -190,14 +215,14 @@ impl Parser<'_> {
         after_trivia(&self.source[end..]).starts_with(':')
     }
 
-    fn split_shorthand_token(&mut self) {
+    fn split_shorthand_token(&mut self, context: NodeContext) {
         if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
             self.split_shorthand_exponent();
         } else if matches!(
             self.current.kind,
             Kind::TextBlock | Kind::UnterminatedTextBlock
         ) {
-            let _ = self.split_empty_string(NodeContext::TraitShorthand);
+            let _ = self.split_empty_string(context);
         }
     }
 
@@ -205,7 +230,7 @@ impl Parser<'_> {
     pub(super) fn split_empty_string(&mut self, context: NodeContext) -> bool {
         if !matches!(
             context,
-            NodeContext::TraitShorthand | NodeContext::ArrayElement
+            NodeContext::TraitShorthand { .. } | NodeContext::ArrayElement
         ) {
             return false;
         }
@@ -219,11 +244,13 @@ impl Parser<'_> {
                     .strip_prefix("\"\"")
                     .is_some_and(|tail| !tail.starts_with('"'))
                 || self.is_followed_by_colon(next.span.end)
-                || (self.current.kind == Kind::TextBlock && !self.starts_later_block(context))
+                || (self.current.kind == Kind::TextBlock && !self.starts_later_array_block())
             {
                 return false;
             }
-        } else if next.kind != Kind::Quoted || !self.adjacent_key(next.span.end) {
+        } else if let NodeContext::TraitShorthand { split_blocks } = context
+            && (next.kind != Kind::Quoted || !self.adjacent_key(next.span.end, split_blocks))
+        {
             return false;
         }
         self.current.span.end = end;
@@ -231,23 +258,22 @@ impl Parser<'_> {
         true
     }
 
-    fn adjacent_key(&self, end: usize) -> bool {
-        if !self.is_followed_by_colon(end) {
+    fn adjacent_key(&self, end: usize, split_blocks: bool) -> bool {
+        let Some(value) = after_trivia(&self.source[end..]).strip_prefix(':') else {
             return false;
+        };
+        if self.current.kind != Kind::TextBlock || !self.shorthand_boundary(self.current.span.end) {
+            return true;
         }
-        self.current.kind != Kind::TextBlock
-            || !self.shorthand_boundary(self.current.span.end)
-            || self.starts_later_block(NodeContext::TraitShorthand)
+        split_blocks && self.source.len() - after_trivia(value).len() == self.current.span.end - 3
     }
 
     // Look ahead one block from the ambiguous delimiter, not one value
     // from the empty string: intervening array elements are permitted.
-    fn starts_later_block(&self, context: NodeContext) -> bool {
+    fn starts_later_array_block(&self) -> bool {
         let token = |start| next_token(self.source, start, self.supports_2_1_syntax());
         let block = token(self.current.span.end - 3);
-        if block.kind != Kind::TextBlock
-            || (context == NodeContext::TraitShorthand && !self.shorthand_boundary(block.span.end))
-        {
+        if block.kind != Kind::TextBlock {
             return false;
         }
         // Prefer the complete block when its continuation can consume
@@ -258,21 +284,7 @@ impl Parser<'_> {
         while offset < closer {
             offset = self.source.len() - after_trivia(&self.source[offset..]).len();
             if offset > closer {
-                let next = token(offset);
-                if context == NodeContext::TraitShorthand
-                    && nested == 0
-                    && matches!(next.kind, Kind::Identifier | Kind::Quoted)
-                {
-                    // The next statement's shape keyword is neither a
-                    // key nor a value followed by another pair or `)`.
-                    return !self.is_followed_by_colon(next.span.end)
-                        && !self.shorthand_boundary(next.span.end)
-                        && !matches!(
-                            token(next.span.end).kind,
-                            Kind::Hash | Kind::Dot | Kind::Dollar
-                        );
-                }
-                return matches!(next.kind, Kind::Eof | Kind::At | Kind::Invalid);
+                return matches!(token(offset).kind, Kind::Eof | Kind::At | Kind::Invalid);
             }
             if offset >= closer {
                 break;
@@ -291,10 +303,7 @@ impl Parser<'_> {
         let key = token(closer + 2);
         // Inside a later array the apparent delimiter may be an empty
         // string touching a second string, without a shorthand colon.
-        key.kind != Kind::Quoted
-            || (nested == 0
-                && (context != NodeContext::TraitShorthand
-                    || !self.is_followed_by_colon(key.span.end)))
+        key.kind != Kind::Quoted || nested == 0
     }
 
     fn shorthand_boundary(&self, end: usize) -> bool {
@@ -304,7 +313,8 @@ impl Parser<'_> {
             self.source.len() - rest.len(),
             self.supports_2_1_syntax(),
         );
-        next.kind == Kind::RightParen
+        (next.kind == Kind::RightParen
+            && !after_trivia(&self.source[next.span.end..]).starts_with("\"\"\""))
             || (matches!(next.kind, Kind::Identifier | Kind::Quoted)
                 && self.is_followed_by_colon(next.span.end))
     }
