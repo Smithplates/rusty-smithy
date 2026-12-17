@@ -79,7 +79,7 @@ impl ErrorCache {
 
 struct Selector<'a> {
     steps: Vec<Step<'a>>,
-    continuations: [Cache; 3],
+    continuations: [Cache; Evidence::COUNT],
     error_continuations: RefCell<ErrorCache>,
 }
 
@@ -146,8 +146,10 @@ impl Output {
 
 #[derive(Default)]
 struct RecursiveCache {
-    ordinary: [FrontierCache; 3],
+    ordinary: [FrontierCache; Evidence::COUNT],
     layered: FrontierCache,
+    layered_possible: FrontierCache,
+    layered_possible_steps: RefCell<ErrorCache>,
     definite: FrontierCache,
     definite_steps: RefCell<ErrorCache>,
     possible: FrontierCache,
@@ -242,7 +244,11 @@ enum Step<'a> {
     Test(Vec<Predicate<'a>>),
     Not(Predicate<'a>),
     In(Predicate<'a>),
-    Root(usize, Selector<'a>, [OnceCell<Rc<Matches>>; 3]),
+    Root(
+        usize,
+        Selector<'a>,
+        [OnceCell<Rc<Matches>>; Evidence::COUNT],
+    ),
     Recursive(Selector<'a>, Box<RecursiveCache>),
     TopDown(Vec<Predicate<'a>>),
 }
@@ -327,21 +333,29 @@ impl Selector<'_> {
     }
 }
 
-// Negation needs a definite miss. If no guaranteed witness exists,
-// try the same paths allowing unknown filters and either fresh value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Evidence {
-    // Layering an ordinary selector changes how choices converge, not how
-    // predicates on resolved shapes interpret a missing witness.
+    // Ordinary filters retain their meaning even when negation probes
+    // excluded edges or layering introduces choices for missing errors.
     Ordinary,
+    OrdinaryPossible,
+    // Predicates on missing errors also probe unknown attributes.
     Definite,
     Possible,
 }
 
 impl Evidence {
+    const COUNT: usize = Self::Possible as usize + 1;
+
+    fn is_possible(self) -> bool {
+        matches!(self, Self::OrdinaryPossible | Self::Possible)
+    }
+
     fn opposite(self) -> Self {
         match self {
-            Self::Ordinary | Self::Definite => Self::Possible,
+            Self::Ordinary => Self::OrdinaryPossible,
+            Self::OrdinaryPossible => Self::Ordinary,
+            Self::Definite => Self::Possible,
             Self::Possible => Self::Definite,
         }
     }
@@ -609,7 +623,7 @@ impl Layer {
                             // Discharge only the assumption introduced here.
                             // A fresh traversal can return to the same vertex.
                             let assumed = frontier_index(*vertices, choice);
-                            if *evidence != Evidence::Possible && output.local.contains(&assumed) {
+                            if !evidence.is_possible() && output.local.contains(&assumed) {
                                 let local = Rc::make_mut(&mut output.local);
                                 let _ = local.remove(&assumed);
                                 let _ = local.insert(state.0);
@@ -618,11 +632,10 @@ impl Layer {
                         };
                         let client = branch("client");
                         let server = branch("server");
-                        let output = match evidence {
-                            Evidence::Ordinary | Evidence::Definite => {
-                                client.common(server, goal, cache)
-                            }
-                            Evidence::Possible => Output::union([client, server].into_iter()),
+                        let output = if evidence.is_possible() {
+                            Output::union([client, server].into_iter())
+                        } else {
+                            client.common(server, goal, cache)
                         };
                         (state, output)
                     })
@@ -1186,7 +1199,7 @@ impl Graph<'_> {
             self.split_errors(states, evidence, &mut layers);
             let inputs = std::mem::take(states);
             if let Step::Recursive(arg, _) = step
-                && evidence != Evidence::Possible
+                && !evidence.is_possible()
                 && arg.needs_recursive_choices(false)
             {
                 let plan = self.recursive_plan(inputs, arg, evidence, plans);
@@ -1221,13 +1234,14 @@ impl Graph<'_> {
     ) -> Layer {
         let mut paths = Vec::new();
         let mut roots = BTreeMap::new();
+        let ordinary = matches!(evidence, Evidence::Ordinary | Evidence::OrdinaryPossible);
         for state in inputs {
             let path: Vec<_> = if step.is_filter() {
-                let matched = if evidence == Evidence::Ordinary && state.1.is_none() {
+                let matched = if ordinary && state.1.is_none() {
                     self.matches_filter(step, state.0, evidence)
                 } else {
                     self.error_filter(state, step)
-                        .unwrap_or(evidence == Evidence::Possible)
+                        .unwrap_or(evidence.is_possible())
                 };
                 matched.then_some(state).into_iter().collect()
             } else if let Step::TopDown(args) = step {
@@ -1236,7 +1250,7 @@ impl Graph<'_> {
                     &Matches::from([state.0]),
                     evidence,
                     |arg, i, exclude| {
-                        if evidence == Evidence::Ordinary {
+                        if ordinary {
                             return arg.test(
                                 self,
                                 i,
@@ -1249,7 +1263,7 @@ impl Graph<'_> {
                             );
                         }
                         arg.check(self, (i, None), Goal::Exists)
-                            .unwrap_or((evidence == Evidence::Possible) != exclude)
+                            .unwrap_or(evidence.is_possible() != exclude)
                     },
                 )
                 .into_iter()
@@ -1308,6 +1322,7 @@ impl Graph<'_> {
     ) -> Output {
         let (frontier, steps) = match evidence {
             Evidence::Ordinary => (&cache.layered, &arg.error_continuations),
+            Evidence::OrdinaryPossible => (&cache.layered_possible, &cache.layered_possible_steps),
             Evidence::Definite => (&cache.definite, &cache.definite_steps),
             Evidence::Possible => (&cache.possible, &cache.possible_steps),
         };
@@ -1369,11 +1384,10 @@ impl Graph<'_> {
             let mut choices = ["client", "server"]
                 .into_iter()
                 .map(|value| self.error_filter((i, Some(value)), step));
-            return match evidence {
-                Evidence::Ordinary | Evidence::Definite => {
-                    choices.all(|choice| choice == Some(true))
-                }
-                Evidence::Possible => choices.any(|choice| choice != Some(false)),
+            return if evidence.is_possible() {
+                choices.any(|choice| choice != Some(false))
+            } else {
+                choices.all(|choice| choice == Some(true))
             };
         }
         match step {

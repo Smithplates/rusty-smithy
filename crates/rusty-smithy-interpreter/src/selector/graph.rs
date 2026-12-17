@@ -259,7 +259,7 @@ impl<'a> Graph<'a> {
             .iter()
             .filter(move |&&(label, next)| {
                 is_selected_label(label, labels)
-                    && (evidence == Evidence::Possible
+                    && (evidence.is_possible()
                         || self.uncertain_edges.is_empty()
                         || !self.uncertain_edges.contains(&if reverse {
                             (next, label, index)
