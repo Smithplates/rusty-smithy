@@ -16,8 +16,10 @@ const OUTPUT: &str = "smithy.api#output";
 const PRIVATE: &str = "smithy.api#private";
 const ERROR: &str = "smithy.api#error";
 
+pub(super) const ELISION_MARKERS: [&str; 4] = [INPUT, OUTPUT, PRIVATE, TRAIT_ID];
+
 pub(super) fn is_relationship_trait(id: &str) -> bool {
-    matches!(id, INPUT | OUTPUT | ERROR | PRIVATE | TRAIT_ID)
+    id == ERROR || ELISION_MARKERS.contains(&id)
 }
 
 pub(super) fn is_operation(id: &str, declarations: &Declarations<'_>) -> bool {
