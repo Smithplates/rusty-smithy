@@ -321,11 +321,18 @@ type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
 type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
 
 struct Declaration<'a> {
+    file_index: usize,
     source: &'a str,
     shape: &'a Shape,
     inherited: mixins::MemberOrigins<'a>,
     generated_by: Option<operation::InlineIo<'a>>,
     failed_member_targets: HashMap<&'a str, Option<String>>,
+}
+
+impl Declaration<'_> {
+    fn is_occurrence(&self, file_index: usize, shape: &Shape) -> bool {
+        self.file_index == file_index && std::ptr::eq(self.shape, shape)
+    }
 }
 
 #[derive(Default)]
@@ -343,7 +350,7 @@ fn index_dependencies<'a, E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<Dependencies<'a>, E> {
     let mut index = Dependencies::default();
-    for (&(source, document), shapes) in files.iter().zip(candidates) {
+    for (file_index, (&(source, document), shapes)) in files.iter().zip(candidates).enumerate() {
         let namespace = namespace(document);
         let imports = resolve_imports(source, document, declarations, emit)?;
         let scope = Scope::File {
@@ -356,7 +363,7 @@ fn index_dependencies<'a, E>(
             .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
         {
             let id = format!("{namespace}#{}", shape.name.value);
-            if !std::ptr::eq(declarations[&id].shape, shape) {
+            if !declarations[&id].is_occurrence(file_index, shape) {
                 continue;
             }
             if let ShapeKind::Resource(properties) = &shape.kind {
@@ -397,12 +404,25 @@ fn collect_traits<E>(
 }
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+    let index = reconcile::index(files, |_, _| true, emit)?;
+    if index.candidates.iter().map(Vec::len).sum::<usize>() == index.declarations.len() {
+        return assemble_pass(files, index, None, emit);
+    }
+    reconcile::validate(files, index, emit)
+}
+
+fn assemble_pass<'a, E>(
+    files: &[(&'a str, &'a Document)],
+    index: reconcile::Index<'a>,
+    graph: Option<&mut Vec<Diagnostic>>,
+    emit: &mut Emit<'_, E>,
+) -> Result<Model, E> {
     let reconcile::Index {
         mut declarations,
         candidates,
         roots,
         member_cases,
-    } = reconcile::index(files, emit)?;
+    } = index;
     let Dependencies {
         bindings,
         mixins,
@@ -463,7 +483,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         .map(String::as_str)
         .filter(|id| !expansion.available.contains(id))
         .collect();
-    let entity_graphs = reconcile::check_definitions(
+    reconcile::check_definitions(
         repeated,
         &model,
         &mixins,
@@ -478,7 +498,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         &origins,
         &declarations,
         &entities,
-        entity_graphs,
+        graph,
         emit,
     )?;
     model.check_conflicts(&effective_origins, &declarations, &io_uses, emit)?;
@@ -503,7 +523,7 @@ fn check_effective_shapes<E>(
     origins: &traits::Origins,
     declarations: &Declarations<'_>,
     entities: &BTreeMap<String, entity::Locations>,
-    entity_graphs: Vec<Vec<reconcile::Candidate<'_>>>,
+    graph: Option<&mut Vec<Diagnostic>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<selector::Rejected, E> {
     model.check_enums(ordered, origins, emit)?;
@@ -512,11 +532,10 @@ fn check_effective_shapes<E>(
         model,
         declarations,
         entity::CheckPhase::ResourceFields,
-        Vec::new(),
         emit,
     )?;
     let mut rejected = selector::Rejected::default();
-    model.check_indexes(declarations, origins, &entity_graphs, &mut rejected, emit)?;
+    model.check_indexes(declarations, origins, &mut rejected, emit)?;
     let mut record = |diagnostic: Diagnostic| {
         rejected.record(&diagnostic.kind);
         emit(diagnostic)
@@ -524,14 +543,18 @@ fn check_effective_shapes<E>(
     model.check_aggregates(ordered, &mut record)?;
     model.check_defaults(ordered, origins, &mut record)?;
     model.check_trait_values(origins, &mut record)?;
-    entity::Locations::check(
-        entities,
-        model,
-        declarations,
-        entity::CheckPhase::Remaining,
-        entity_graphs,
-        emit,
-    )?;
+    let check = |phase, report: &mut Emit<'_, E>| {
+        entity::Locations::check(entities, model, declarations, phase, report)
+    };
+    check(entity::CheckPhase::Remaining, emit)?;
+    if let Some(graph) = graph {
+        check(entity::CheckPhase::Graph, &mut |d| {
+            graph.push(d);
+            Ok(())
+        })?;
+    } else {
+        check(entity::CheckPhase::Graph, emit)?;
+    }
     Ok(rejected)
 }
 
@@ -542,12 +565,13 @@ fn resolve_shapes<'a, E>(
     resolver: &mut target::Resolver<'a, '_>,
     entities: &mut BTreeMap<String, entity::Locations>,
     emit: &mut Emit<'_, E>,
-) -> Result<(Vec<Vec<reconcile::Candidate<'a>>>, operation::IoUses), E> {
+) -> Result<(Vec<reconcile::Candidate<'a>>, operation::IoUses), E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
     let mut repeated = Vec::new();
-    for ((&(source, document), imports), shapes) in files.iter().zip(bindings).zip(candidates) {
-        let mut replacements = Vec::new();
+    for (file_index, ((&(source, document), imports), shapes)) in
+        files.iter().zip(bindings).zip(candidates).enumerate()
+    {
         let namespace = namespace(document);
         let scope = Scope::File {
             namespace,
@@ -562,8 +586,7 @@ fn resolve_shapes<'a, E>(
                     related: Some(SourceRange::new(source, &import.span)),
                 })?;
             }
-            let (owner, original) = declarations.get_key_value(&id).unwrap();
-            let is_first = std::ptr::eq(original.shape, shape);
+            let is_first = declarations[&id].is_occurrence(file_index, shape);
             let parents = (!is_first).then(|| reconcile::parents(shape, scope, declarations));
             let target::Members { fields, failed } = resolver.resolve_members(
                 source,
@@ -598,7 +621,7 @@ fn resolve_shapes<'a, E>(
                     scope,
                     declarations,
                     &resolver.model.traits,
-                    (owner, &mut io_uses),
+                    (is_first, &mut io_uses),
                     emit,
                 )?),
                 ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
@@ -626,7 +649,7 @@ fn resolve_shapes<'a, E>(
                     ));
                     let _ = entry.insert(definition);
                 }
-                Entry::Occupied(entry) => replacements.push(reconcile::Candidate {
+                Entry::Occupied(entry) => repeated.push(reconcile::Candidate {
                     id: entry.key().clone(),
                     source,
                     shape,
@@ -637,9 +660,6 @@ fn resolve_shapes<'a, E>(
                     failed,
                 }),
             }
-        }
-        if !replacements.is_empty() {
-            repeated.push(replacements);
         }
     }
     Ok((repeated, io_uses))
