@@ -766,6 +766,60 @@ fn locates_constructed_open_node_in_merged_application(schema: &str, path: &str)
     assert!(report.model.is_none());
 }
 
+#[test_case(false; "direct shorthand trait with equal values")]
+#[test_case(true; "nested apply trait with a malformed first value")]
+fn rejects_duplicate_keys_in_constructed_trait_nodes(nested: bool) {
+    let definition = parse_document(&format!("{HEADER}@trait document t\nstring S")).unwrap();
+    let source = if nested {
+        format!(r#"{HEADER}apply S @t([{{key: 1, "other": 2}}, {{key: 3}}])"#)
+    } else {
+        format!(r#"{HEADER}@t(key: 1, "other": 1) string Direct"#)
+    };
+    let mut application = parse_document(&source).unwrap();
+    assert!(assemble(&[("definition", &definition), ("application", &application)]).is_ok());
+
+    let traits = match &mut application.statements.last_mut().unwrap().kind {
+        StatementKind::Shape(shape) => &mut shape.annotations.traits,
+        StatementKind::Apply { traits, .. } => traits,
+        _ => panic!("expected a trait application"),
+    };
+    let kind = match &mut traits[0].value.as_mut().unwrap().kind {
+        NodeKind::Array(items) => &mut items[0].kind,
+        kind => kind,
+    };
+    let NodeKind::Object(fields) = kind else {
+        panic!("expected trait object");
+    };
+    let [(first_key, first_value), (second_key, _)] = fields.as_mut_slice() else {
+        panic!("expected two object fields");
+    };
+    second_key.value.clone_from(&first_key.value);
+    if nested {
+        first_value.kind = NodeKind::Number("1e".into());
+    }
+    let first_span = first_key.span.clone();
+    let second_span = second_key.span.clone();
+
+    let report =
+        assemble_with_diagnostics(&[("definition", &definition), ("application", &application)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::DuplicateTraitObjectKey("key".into())
+    );
+    assert_eq!(finding.severity(), Severity::Error);
+    let first = finding.related.as_ref().unwrap();
+    assert_eq!(first.source, "application");
+    assert_eq!(first.span, first_span);
+    assert_eq!(&source[first.span.clone()], "key");
+    assert_eq!(finding.primary.source, "application");
+    assert_eq!(finding.primary.span, second_span);
+    assert_eq!(&source[finding.primary.span.clone()], "\"other\"");
+}
+
 #[test_case("document t", "nested", false; "later malformed Document value")]
 #[test_case("document t", "nested", true; "earlier malformed Document value")]
 #[test_case("structure t { doc: Document }", "doc", false; "later malformed Document member")]

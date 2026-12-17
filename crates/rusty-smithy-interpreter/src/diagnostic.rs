@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import or metadata value when applicable.
+    /// Earlier source location when applicable.
     pub related: Option<SourceRange>,
 }
 
@@ -155,6 +155,8 @@ pub enum DiagnosticKind {
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
     UnknownTraitValueTarget(String),
+    /// Repeated literal key in a trait object.
+    DuplicateTraitObjectKey(String),
     /// Unknown trait ID.
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
@@ -306,6 +308,7 @@ impl fmt::Display for DiagnosticKind {
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
+            Self::DuplicateTraitObjectKey(key) => write!(f, "duplicate trait object key {key:?}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
             Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),

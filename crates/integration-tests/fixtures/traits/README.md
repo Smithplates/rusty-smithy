@@ -144,6 +144,12 @@ double trait value. A floating-point special value is a string node.
 Rust renders literal diagnostic keys with bracket quoting: `$.a.b` descends
 through two fields; `$["a.b"]` names one field.
 
+[IDL object keys](https://smithy.io/2.0/spec/idl.html#node-values) must be
+unique. Pinned Java rejects duplicate keys in textual shorthand and nested
+trait objects with `Model` at the second key. Rust also rejects duplicates
+when assembling a constructed syntax tree and relates the first key's span.
+Equal values in separate applications can still coalesce.
+
 With the same probe header, `@mixin structure Fields { @required label: String }`,
 `@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`
 produce a missing `label` error. Moving `@trait` to `Fields` gives the same

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
+use rusty_smithy_ast::{Document, Node, NodeKind, SpannedText, StatementKind};
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
@@ -152,49 +152,95 @@ pub(super) fn resolve_node<E>(
     shapes: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<MetadataValue>, E> {
-    let mut valid = true;
-    let value = lower_node(node, &mut |value, span| {
-        let (id, _) = ShapeId::split(value).resolve(scope, shapes);
-        if !ShapeId::split(&id).exists(shapes) {
-            valid = false;
-            let kind = match scope {
+    let mut resolver = NodeResolver {
+        source,
+        scope,
+        shapes,
+        emit,
+        valid: true,
+    };
+    let value = resolver.lower_node(node)?;
+    Ok(resolver.valid.then_some(value))
+}
+
+struct NodeResolver<'a, 'e, E> {
+    source: &'a str,
+    scope: Scope<'a>,
+    shapes: &'a Declarations<'a>,
+    emit: &'a mut Emit<'e, E>,
+    valid: bool,
+}
+
+impl<E> NodeResolver<'_, '_, E> {
+    fn lower_node(&mut self, node: &Node) -> Result<MetadataValue, E> {
+        Ok(match &node.kind {
+            NodeKind::String(value) => MetadataValue::String(value.clone()),
+            NodeKind::Number(value) => MetadataValue::Number(value.clone()),
+            NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
+            NodeKind::Null => MetadataValue::Null,
+            NodeKind::ShapeId(value) => MetadataValue::String(self.resolve_id(value, node)?),
+            NodeKind::Array(values) => MetadataValue::Array(
+                values
+                    .iter()
+                    .map(|value| self.lower_node(value))
+                    .collect::<Result<_, _>>()?,
+            ),
+            NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries)?),
+        })
+    }
+
+    fn resolve_id(&mut self, value: &str, node: &Node) -> Result<String, E> {
+        let (id, _) = ShapeId::split(value).resolve(self.scope, self.shapes);
+        if !ShapeId::split(&id).exists(self.shapes) {
+            let kind = match self.scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
                 Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
             };
-            emit(Diagnostic {
-                kind,
-                primary: SourceRange::new(source, span),
-                related: None,
-            })?;
+            self.reject(kind, &node.span, None)?;
         }
-        Ok::<_, E>(id)
-    })?;
-    Ok(valid.then_some(value))
-}
+        Ok(id)
+    }
 
-fn lower_node<E>(
-    node: &Node,
-    resolve: &mut impl FnMut(&str, &std::ops::Range<usize>) -> Result<String, E>,
-) -> Result<MetadataValue, E> {
-    Ok(match &node.kind {
-        NodeKind::String(value) => MetadataValue::String(value.clone()),
-        NodeKind::Number(value) => MetadataValue::Number(value.clone()),
-        NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
-        NodeKind::Null => MetadataValue::Null,
-        NodeKind::ShapeId(value) => MetadataValue::String(resolve(value, &node.span)?),
-        NodeKind::Array(values) => MetadataValue::Array(
-            values
-                .iter()
-                .map(|value| lower_node(value, resolve))
-                .collect::<Result<_, _>>()?,
-        ),
-        NodeKind::Object(entries) => MetadataValue::Object(
-            entries
-                .iter()
-                .map(|(key, value)| Ok((key.value.clone(), lower_node(value, resolve)?)))
-                .collect::<Result<_, E>>()?,
-        ),
-    })
+    fn lower_object(
+        &mut self,
+        entries: &[(SpannedText, Node)],
+    ) -> Result<BTreeMap<String, MetadataValue>, E> {
+        let mut first_keys = BTreeMap::new();
+        let mut fields = BTreeMap::new();
+        for (key, value) in entries {
+            if matches!(self.scope, Scope::File { .. }) {
+                match first_keys.entry(key.value.as_str()) {
+                    Entry::Vacant(first) => {
+                        let _ = first.insert(&key.span);
+                    }
+                    Entry::Occupied(first) => {
+                        self.reject(
+                            DiagnosticKind::DuplicateTraitObjectKey(key.value.clone()),
+                            &key.span,
+                            Some(*first.get()),
+                        )?;
+                        continue;
+                    }
+                }
+            }
+            drop(fields.insert(key.value.clone(), self.lower_node(value)?));
+        }
+        Ok(fields)
+    }
+
+    fn reject(
+        &mut self,
+        kind: DiagnosticKind,
+        span: &std::ops::Range<usize>,
+        first: Option<&std::ops::Range<usize>>,
+    ) -> Result<(), E> {
+        self.valid = false;
+        (self.emit)(Diagnostic {
+            kind,
+            primary: SourceRange::new(self.source, span),
+            related: first.map(|span| SourceRange::new(self.source, span)),
+        })
+    }
 }
 
 pub(super) fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {
