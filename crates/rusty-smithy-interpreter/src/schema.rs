@@ -39,6 +39,7 @@ pub(super) struct ValidationCache<'a> {
     enums: BTreeMap<&'a str, EnumValues<usize>>,
     // Effective trait nodes are immutable during a pass.
     incomplete_arrays: HashSet<*const Value>,
+    incomplete_mixins: Option<&'a HashSet<String>>,
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
@@ -226,6 +227,10 @@ impl<'a> ValidationCache<'a> {
         valid
     }
 
+    fn has_incomplete_members(&self, id: &str) -> bool {
+        self.incomplete_mixins.is_some_and(|ids| ids.contains(id))
+    }
+
     fn id_ref_error(
         &mut self,
         model: &'a Model,
@@ -238,8 +243,10 @@ impl<'a> ValidationCache<'a> {
         }
         if config.get("failWhenMissing") == Some(&Value::Boolean(true))
             && !model.schema(id.root).is_some_and(|shape| {
-                id.member
-                    .is_none_or(|name| self.member(model, &shape, name).is_some())
+                self.has_incomplete_members(shape.id)
+                    || id
+                        .member
+                        .is_none_or(|name| self.member(model, &shape, name).is_some())
             })
         {
             return Some(match config.get("errorMessage") {
@@ -391,11 +398,15 @@ impl Model {
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
         let mut cache = ValidationCache {
             enums,
+            incomplete_mixins: Some(&sources.defaults.incomplete_mixins),
             // Mark retained nodes before visiting any consumers of their constraints.
             incomplete_arrays: sources
                 .incomplete_arrays
                 .iter()
-                .filter_map(|(target, id)| self.traits.get(target)?.get(id))
+                .flat_map(|(target, ids)| {
+                    ids.iter()
+                        .filter_map(move |id| self.traits.get(target)?.get(id))
+                })
                 .map(std::ptr::from_ref)
                 .collect(),
             ..ValidationCache::default()
@@ -572,6 +583,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         }
         match value {
             Value::Array(items) => {
+                if let Some(node) = effective(LENGTH) {
+                    self.check_list_length(node, value, items.len(), path, depth)?;
+                }
                 let depth_issues = self.depth_issues;
                 for (i, item) in items.iter().enumerate() {
                     if depth == 0 {
@@ -605,6 +619,36 @@ impl<'model, E> Visitor<'model, '_, E> {
             }
             Value::Object(entries) => self.object(&shape, entries, path, depth)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_list_length(
+        &mut self,
+        node: &'model Value,
+        value: &Value,
+        length: usize,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), E> {
+        // A partial array establishes only a lower bound on the merged length.
+        let exact = !self
+            .cache
+            .incomplete_arrays
+            .contains(&std::ptr::from_ref(value));
+        if let Some(bounds) = self.cache.bounds(LENGTH, None, node)
+            && let Some(reason) = bounds.value_error(LENGTH, &length.to_string(), exact)
+        {
+            // In a merged list, the first excess item has zero-based index max.
+            if depth == 0 {
+                self.index = bounds
+                    .max
+                    .as_ref()
+                    .and_then(|limit| limit.text.parse::<i64>().ok())
+                    .and_then(|max| usize::try_from(max).ok())
+                    .filter(|&max| max < length);
+            }
+            self.invalid(format!("{path}: {reason}"))?;
         }
         Ok(())
     }
@@ -668,6 +712,7 @@ impl<'model, E> Visitor<'model, '_, E> {
         path: &str,
         depth: usize,
     ) -> Result<(), E> {
+        let incomplete = self.cache.has_incomplete_members(shape.id);
         if shape.kind == "union" {
             let Some((name, value)) = entries.first_key_value().filter(|_| entries.len() == 1)
             else {
@@ -675,6 +720,9 @@ impl<'model, E> Visitor<'model, '_, E> {
             };
             let path = node_path(path, &[NodeStep::Field(name)]);
             let Some(member) = self.cache.member(self.model, shape, name) else {
+                if incomplete {
+                    return self.visit_open_node(value, &path, depth + 1);
+                }
                 return self.invalid(format!("{path}: unknown union member"));
             };
             return self.visit_member(member, value, &path, depth);
@@ -714,6 +762,9 @@ impl<'model, E> Visitor<'model, '_, E> {
         for (name, value) in unknown {
             let path = node_path(path, &[NodeStep::Field(name)]);
             self.visit_open_node(value, &path, depth + 1)?;
+            if incomplete {
+                continue;
+            }
             (self.report)(
                 self.index,
                 Kind::UnknownTraitField(self.target.into(), self.id.into(), path),
@@ -810,17 +861,14 @@ fn constraint_error<'a>(
             }
             effective(LENGTH).map(|_| text.chars().count())
         }
-        ("list", Value::Array(items)) => Some(items.len()),
         ("map", Value::Object(entries)) => Some(entries.len()),
         _ => None,
     };
     if let Some(length) = length {
-        // A partial array establishes only a lower bound on the merged length.
-        let exact = !cache.incomplete_arrays.contains(&std::ptr::from_ref(value));
         return cache.bounds(LENGTH, None, effective(LENGTH)?)?.value_error(
             LENGTH,
             &length.to_string(),
-            exact,
+            true,
         );
     }
     let bounds = effective(RANGE)?;

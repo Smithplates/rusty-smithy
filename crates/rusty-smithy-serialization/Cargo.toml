@@ -6,11 +6,11 @@ edition.workspace = true
 [dependencies]
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
 rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
-rusty-smithy-parser = { path = "../rusty-smithy-parser" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 
 [dev-dependencies]
+rusty-smithy-parser = { path = "../rusty-smithy-parser" }
 test-case.workspace = true
 
 [lints]

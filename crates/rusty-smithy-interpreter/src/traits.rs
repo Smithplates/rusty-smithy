@@ -438,7 +438,11 @@ impl Applications {
             }
             let Some(value) = value else {
                 if matches!(kind, "list" | "set") {
-                    sources.incomplete_arrays.push((target, id));
+                    let _ = sources
+                        .incomplete_arrays
+                        .entry(target)
+                        .or_default()
+                        .insert(id);
                 } else if id == MIXIN {
                     let _ = self
                         .mixin_locations
