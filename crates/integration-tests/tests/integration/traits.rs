@@ -1320,13 +1320,22 @@ fn stops_at_first_target_before_lowering_later_tag_arrays() {
 #[test_case("private", ""; "unused private")]
 #[test_case("error", ""; "unused error")]
 fn stops_at_first_target_before_lowering_relationship_arrays(marker: &str, operation: &str) {
+    let local_traits = "\"smithy.api#documentation\",".repeat(16_384);
+    let application = format!("@{marker}(localTraits: [{local_traits}])");
+    check_unused_relationships(operation, &application);
+}
+
+#[test_case("trait"; "unused trait annotations")]
+#[test_case("input"; "unused input annotations")]
+fn stops_before_resolving_unused_annotation_blocks(marker: &str) {
+    let annotations = format!("@{marker}\n").repeat(16_384);
+    check_unused_relationships("", &format!("{{\n{annotations}}}"));
+}
+
+fn check_unused_relationships(operation: &str, annotations: &str) {
     let first = format!("{HEADER}structure S {{ m: Missing }}");
     let target = parse_document(&first).unwrap();
-    let local_traits = "\"smithy.api#documentation\",".repeat(16_384);
-    let application = parse_document(&format!(
-        "{HEADER}apply T @{marker}(localTraits: [{local_traits}])"
-    ))
-    .unwrap();
+    let application = parse_document(&format!("{HEADER}apply T {annotations}")).unwrap();
     let declaration = parse_document(&format!("{HEADER}structure T {{}}\n{operation}")).unwrap();
     // Reuse the parsed application to stress lowering independently of parsing.
     let mut files = vec![("first", &target), ("declaration", &declaration)];
