@@ -866,6 +866,92 @@ fn validates_rename_against_its_own_service_closure(reverse: bool) {
     assert!(bad[error.primary.span.clone()].contains("example#Item"));
 }
 
+#[test_case(false, true; "cyclic resources together last")]
+#[test_case(true, true; "cyclic resources together first")]
+#[test_case(false, false; "exclusive resource edges forward")]
+#[test_case(true, false; "exclusive resource edges reversed")]
+fn replaces_resource_documents_atomically(reverse: bool, cyclic: bool) {
+    let edge = "resources: [B]";
+    let (left, right) = if cyclic { ("", edge) } else { (edge, "") };
+    let a = parse_document(&format!("{HEADER}resource A {{{left}}}\nresource B {{}}")).unwrap();
+    let b = parse_document(&format!(
+        "{HEADER}resource A {{{right}}}\nresource B {{resources: [A]}}"
+    ))
+    .unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let cycles: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, Kind::ResourceCycle(_)))
+        .collect();
+    assert_eq!(cycles.len(), usize::from(cyclic), "{report:?}");
+    assert_eq!(report.diagnostics.len(), 2 + cycles.len());
+    if cyclic {
+        assert_eq!(cycles[0].primary.source, "b");
+    }
+}
+
+#[test_case(false; "resource gains service operation")]
+#[test_case(true; "resource loses service operation")]
+fn rechecks_service_bindings_after_resource_change(reverse: bool) {
+    let a = parse_document(&format!(
+        "{HEADER}service S {{operations: [O] resources: [R]}}\noperation O {{}}\nresource R {{}}"
+    ))
+    .unwrap();
+    let b = parse_document(&format!("{HEADER}resource R {{operations: [O]}}")).unwrap();
+    let mut files = [("empty", &a), ("bound", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [incompatible, multiple] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#R".into())
+    );
+    assert_eq!(multiple.kind, Kind::MultipleBindings("example#O".into()));
+}
+
+#[test_case(false, true; "independent mixin edges last")]
+#[test_case(true, true; "independent mixin edges first")]
+#[test_case(false, false; "exclusive mixin edges forward")]
+#[test_case(true, false; "exclusive mixin edges reversed")]
+fn checks_compatible_mixin_documents(reverse: bool, independent: bool) {
+    let plain = parse_document(&format!(
+        "{HEADER}@mixin structure A {{}}\n@mixin structure B {{}}"
+    ))
+    .unwrap();
+    let (a, b) = if independent {
+        ("", "")
+    } else {
+        ("@mixin structure A {}", "@mixin structure B {}")
+    };
+    let left = parse_document(&format!("{HEADER}@mixin structure A with [B] {{}}\n{b}")).unwrap();
+    let right = parse_document(&format!("{HEADER}@mixin structure B with [A] {{}}\n{a}")).unwrap();
+    let mut files = [("plain", &plain), ("left", &left), ("right", &right)];
+    if reverse {
+        if independent {
+            files.reverse();
+        } else {
+            files.swap(1, 2);
+        }
+    }
+    let report = assemble_with_diagnostics(&files);
+    let cycles = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, Kind::MixinCycle(_)))
+        .count();
+    assert_eq!(cycles, usize::from(independent), "{report:?}");
+    assert_eq!(report.diagnostics.len(), 2 + cycles);
+}
+
 #[test_case("", false; "cycle on repeat")]
 #[test_case("", true; "cycle on first")]
 #[test_case("resources: [C D]", false; "shared cycle across different edges")]
