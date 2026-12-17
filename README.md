@@ -6,7 +6,10 @@ in early development. `rusty_smithy_parser::parse_document` parses controls,
 services, resources, operations, structures, lists, maps and unions with explicit
 member targets into an owned, unresolved AST. See the [design](DESIGN.md),
 [2.1 delivery plan](PLAN.md)
-and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
+and [implementation backlog](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/1).
+
+Develop on [Forgejo](https://git.jacoby6000.com/JayKobe6k/rusty-smithy).
+GitHub mirrors Git branches and tags. Open issues and pull requests on Forgejo.
 
 Headers accept `"2"`, `"2.0"` or no directive, selecting the supported 2.0
 subset. A version text block must decode to exactly `2` or `2.0`, without
@@ -32,7 +35,7 @@ statements; the final line break is optional.
 
 The [inline collection preview](crates/integration-tests/fixtures/inline)
 exercises `[T]` and `{K: V}` through three levels behind the 2.1 gate.
-Public parsing remains gated until [#39](https://github.com/Jacoby6000/rusty-smithy/issues/39).
+Public parsing remains gated until [#6](https://git.jacoby6000.com/JayKobe6k/rusty-smithy/issues/6).
 Assembly of inline targets supplied through the public AST adds
 `smithy.api#synthetic` lists and maps to `Model::shapes`. Avoid `_Synthetic`
 names: assembly reserves generated IDs in the declaring namespace. The suffix
@@ -263,7 +266,7 @@ under `$XDG_CACHE_HOME/rusty-smithy` (default `~/.cache/rusty-smithy`).
 Ordinary workspace tests require neither uv nor model downloads.
 Run `cargo test -p xtask -- --ignored` for the real-model retrieval check.
 
-## GitHub Releases
+## Forgejo releases
 
 Update `workspace.package.version` in `Cargo.toml` and regenerate `Cargo.lock`
 in a PR. From a clean checkout of the merged `main`, use Python 3.11+ to
@@ -274,4 +277,4 @@ tag=$(python3 scripts/release-tag.py) && git tag "$tag" && git push origin "refs
 ```
 
 CI rejects tags other than `v<workspace.package.version>`. A matching tag
-publishes a GitHub Release with generated notes after all checks pass.
+publishes a Forgejo release with commit notes after all checks pass.

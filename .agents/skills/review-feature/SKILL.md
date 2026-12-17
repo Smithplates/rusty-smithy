@@ -1,10 +1,10 @@
 ---
 name: review-feature
-description: Run an independent review and fix loop for a rusty-smithy GitHub pull request before merge.
+description: Run an independent review and fix loop for a rusty-smithy Forgejo pull request before merge.
 ---
 
-1. Record the issue, worktree, base and head with
-   `gh pr view NUMBER --json baseRefOid,headRefOid,body`. Check the local SHA.
+1. Read `fj pr -H git.jacoby6000.com -R origin view NUMBER`. Record the issue,
+   worktree, base and head. Verify both SHAs with `git ls-remote origin`.
 2. Delegate a read-only review to a fresh agent. Verify the remote head before
    and after. Inspect every commit and the entire base-to-head diff. Check
    correctness, safety, spec evidence, test boundaries and CI. Run the
@@ -15,8 +15,9 @@ description: Run an independent review and fix loop for a rusty-smithy GitHub pu
    For fixes, use a separate agent to verify claims, simplify and run checks.
    Push to the existing branch, reply with evidence, and restart the full
    review with a fresh reviewer. Stop on blockers or stale reviews.
-4. Record the clean head and verify `gh pr checks NUMBER` for that revision.
-   Merge only when authorized, using `--match-head-commit` with that SHA.
+4. Verify the Forgejo Actions checks for the exact reviewed head and base.
+   Merge only when authorized, passing that SHA as `head_commit_id` to the
+   Forgejo pull request merge API.
    Confirm the merge and issue state. Remove only clean, finished worktrees.
 
 ## Duplicate search

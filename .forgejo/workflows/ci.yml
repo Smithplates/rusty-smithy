@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    if: >-
+      forgejo.event_name == 'pull_request' ||
+      (!forgejo.event.deleted && (forgejo.ref == 'refs/heads/main' || startsWith(forgejo.ref, 'refs/tags/')))
+    runs-on: docker
+    container: node:24-bookworm
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy
+          echo "$HOME/.cargo/bin" >> "$FORGEJO_PATH"
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Reject new exact structural duplicates
+        env:
+          BASE: ${{ forgejo.event.pull_request.base.sha || forgejo.event.before }}
+        run: |
+          if [[ "$FORGEJO_REF" == refs/tags/* || "$BASE" =~ ^0+$ ]]; then
+            BASE=HEAD^
+          fi
+          cargo xtask code-search duplicates --delta "$BASE..HEAD" \
+            --threshold 1 --ignore-matches ignore-matches.txt --fail-on-match
+      - name: Run Clippy
+        run: cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo +stable test --locked --workspace --all-features --all-targets
+      - name: Run doc tests
+        run: cargo +stable test --locked --workspace --all-features --doc
+      - name: Validate tag and publish Forgejo release
+        if: forgejo.event_name == 'push' && startsWith(forgejo.ref, 'refs/tags/')
+        env:
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+        run: |
+          if ! command -v python3 >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
+          tag=$(python3 scripts/release-tag.py "$FORGEJO_REF_NAME")
+          python3 scripts/forgejo-release.py "$tag"
