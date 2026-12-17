@@ -1032,7 +1032,7 @@ impl Graph<'_> {
         applications: &[(&str, &str)],
     ) -> Rc<Matches> {
         let mut matches = self.typed_targets(selector, steps, applications);
-        // Require evidence without either invalid concrete edges or declared
+        // Require evidence without either rejected edges or declared
         // service operation placeholders. Excluded edges are still possible
         // witnesses under negation, so neither graph can invent a new branch.
         if !matches.is_empty()
@@ -1735,7 +1735,7 @@ pub(super) struct Recovery<'a> {
     pub service: Option<&'a str>,
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
     pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
-    pub missing_members: &'a BTreeMap<String, String>,
+    pub member_target_failures: &'a BTreeMap<String, crate::target::MemberTargetFailure>,
 }
 
 /// Keep selector checks from repeating a more specific application error.
@@ -1782,7 +1782,7 @@ impl Model {
         let recovery = Recovery {
             service,
             missing_errors: &sources.io_uses.missing_errors,
-            missing_members: &sources.missing_members,
+            member_target_failures: &sources.member_target_failures,
             unavailable_mixins: &sources
                 .defaults
                 .incomplete_mixins

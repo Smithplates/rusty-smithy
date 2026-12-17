@@ -143,6 +143,12 @@ keeps `InvalidTraitTarget` alongside both underlying errors. Pinned Java
 reports only relationship events for those broken models and reports
 `TraitTarget` once the operation and member references are fixed.
 
+A rejected member target cannot supply a typed placeholder to a
+service-operation-dependent match. A genuinely unresolved member retains
+its possible target kinds. Lifecycle bindings must also satisfy their
+trait requirements, such as `@readonly` on `read` and `list` and
+`@idempotent` on `put`. Excluded edges remain visible under negation.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`

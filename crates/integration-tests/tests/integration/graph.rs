@@ -709,6 +709,112 @@ operation Read {{ input: Request }}
     check_errors(&source, &errors);
 }
 
+#[test_case(MISSING_OPERATION_TEST, ":test(> string)", "Read", Some(Kind::InvalidMemberTarget("example#Read".into())), true; "rejected member cannot supply a string")]
+#[test_case(MISSING_OPERATION_TEST, ":is(:test(> *), :not(> *))", "Read", Some(Kind::InvalidMemberTarget("example#Read".into())), true; "rejected member still defeats negation")]
+#[test_case("", ":test(> string)", "Read", Some(Kind::InvalidMemberTarget("example#Read".into())), false; "independent member match does not cascade")]
+#[test_case(MISSING_OPERATION_TEST, ":test(> [id=example#Absent] dataType)", "Absent", Some(Kind::UnknownTarget("example#Absent".into())), false; "unresolved member preserves its identity")]
+#[test_case(MISSING_OPERATION_TEST, ":test(> string)", "String", None, false; "resolved string member")]
+fn declared_operation_evidence_distinguishes_rejected_members(
+    operation_test: &str,
+    predicate: &str,
+    target: &str,
+    finding: Option<Kind>,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{operation_test} -[operation]-> operation -[input]-> structure > member{predicate}"
+    );
+    let extra = if matches!(target, "Absent" | "String") {
+        "service Other { resources: [Text] }\nstring Text"
+    } else {
+        ""
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Request }}
+structure Request {{ @mark value: {target} }}
+{extra}
+"#
+    );
+    let mut errors: Vec<_> = finding.into_iter().map(|kind| (kind, target)).collect();
+    errors.push(missing_operation());
+    if !extra.is_empty() {
+        errors.push((
+            Kind::InvalidRelationship {
+                property: "resources",
+                target: "example#Text".into(),
+            },
+            "Text",
+        ));
+    }
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Request$value".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("read", "", MISSING_OPERATION_TEST, "-[read]-> operation:not([trait|readonly])", true, true; "read requires readonly")]
+#[test_case("read", "@readonly ", MISSING_OPERATION_TEST, "-[read]-> operation[trait|readonly]", false, false; "valid read")]
+#[test_case("list", "", MISSING_OPERATION_TEST, "-[list]-> operation:not([trait|readonly])", true, true; "list requires readonly")]
+#[test_case("put", "", MISSING_OPERATION_TEST, "-[put]-> operation:not([trait|idempotent])", true, true; "put requires idempotent")]
+#[test_case("put", "@idempotent ", MISSING_OPERATION_TEST, "-[put]-> operation[trait|idempotent]", false, false; "valid put")]
+#[test_case("read", "", "", "-[read]-> operation:not([trait|readonly])", true, false; "independent lifecycle match does not cascade")]
+#[test_case(
+    "read", "", MISSING_OPERATION_TEST,
+    ":is(-[read]-> operation, :not(-[read]-> operation) :root(operation[id|name=Read]))",
+    true, true; "excluded lifecycle edge still defeats negation"
+)]
+fn declared_operation_evidence_checks_lifecycle_traits(
+    role: &'static str,
+    marker: &str,
+    operation_test: &str,
+    suffix: &str,
+    invalid_binding: bool,
+    rejected: bool,
+) {
+    let selector = format!("service{operation_test} -[resource]-> resource {suffix}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+resource R {{ {role}: Read }}
+@mark {marker}operation Read {{}}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if invalid_binding {
+        errors.push((
+            Kind::InvalidRelationship {
+                property: role,
+                target: "example#Read".into(),
+            },
+            "Read",
+        ));
+    }
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Read".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("@mixin ", "operations: [Read]", "-[operation]-> operation", true; "mixin operation")]
 #[test_case("@mixin ", "collectionOperations: [Read]", "-[collectionOperation]-> operation", true; "mixin collection operation")]
 #[test_case("@mixin ", "read: Read", "-[read]-> operation", true; "mixin lifecycle operation")]

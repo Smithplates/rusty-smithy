@@ -14,6 +14,12 @@ use crate::{
 };
 
 type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
+#[derive(Clone)]
+pub(super) enum MemberTargetFailure {
+    Unresolved(String),
+    Rejected,
+}
+
 pub(super) type Resolution<'a> = (
     Model,
     Vec<(&'a str, Aggregate<'a>)>,
@@ -28,7 +34,7 @@ pub(super) struct Resolver<'a: 'p, 'd, 'p> {
     origins: BTreeMap<String, ShapeOrigin<'a>>,
     model: Model,
     ordered: Vec<(&'a str, Aggregate<'a>)>,
-    pub(super) missing_members: BTreeMap<String, String>,
+    pub(super) member_target_failures: BTreeMap<String, MemberTargetFailure>,
     pub(super) rejected_overrides: HashSet<String>,
     entities: crate::entity::Locations,
     resource_repeats: HashMap<&'d str, HashMap<usize, ResolvedShape>>,
@@ -97,7 +103,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 traits: BTreeMap::new(),
             },
             ordered: Vec::new(),
-            missing_members: BTreeMap::new(),
+            member_target_failures: BTreeMap::new(),
             rejected_overrides: HashSet::new(),
             entities,
             resource_repeats,
@@ -231,24 +237,30 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         })
     }
 
-    fn record_missing_member(
+    fn record_member_target_failure(
         &mut self,
         id: &str,
         name: &str,
         target: &Target,
         diagnostic: Option<&Diagnostic>,
     ) {
-        if !matches!(target, Target::List { .. } | Target::Map { .. })
-            && let Some(Diagnostic {
-                kind: DiagnosticKind::UnknownTarget(missing),
-                ..
-            }) = diagnostic
-        {
-            let _ = self
-                .missing_members
-                .entry(format!("{id}${name}"))
-                .or_insert_with(|| missing.clone());
-        }
+        let failure = match diagnostic.map(|d| &d.kind) {
+            Some(DiagnosticKind::UnknownTarget(missing))
+                if !matches!(target, Target::List { .. } | Target::Map { .. }) =>
+            {
+                MemberTargetFailure::Unresolved(missing.clone())
+            }
+            Some(
+                DiagnosticKind::InvalidMemberTarget(_)
+                | DiagnosticKind::TraitTarget(_)
+                | DiagnosticKind::MixinTarget(_),
+            ) => MemberTargetFailure::Rejected,
+            _ => return,
+        };
+        let _ = self
+            .member_target_failures
+            .entry(format!("{id}${name}"))
+            .or_insert(failure);
     }
 
     fn resolve_members(
@@ -331,7 +343,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 self.resolve(file, &member.target, 0, diagnostics)
             };
             if parents.is_none() {
-                self.record_missing_member(id, name, &member.target, diagnostics.get(start));
+                self.record_member_target_failure(id, name, &member.target, diagnostics.get(start));
             }
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it

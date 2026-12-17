@@ -1221,12 +1221,12 @@ impl Model {
         inheritance: &Inheritance<'_>,
         sources: &mut ValidationSources,
     ) {
-        if sources.io_uses.missing_errors.is_empty() && sources.missing_members.is_empty() {
+        if sources.io_uses.missing_errors.is_empty() && sources.member_target_failures.is_empty() {
             return;
         }
         for parent in &inheritance.parents {
             let base = &self.shapes[*parent];
-            // Preserve unresolved edge identities for selectors only. Parents
+            // Preserve failed target evidence for selectors only. Parents
             // precede consumers, including across multiple levels of mixins.
             let errors = &mut sources.io_uses.missing_errors;
             if let Some(inherited) = errors.get(*parent).cloned() {
@@ -1235,15 +1235,15 @@ impl Model {
             for field in base.members() {
                 if field.target.is_empty()
                     && !inheritance.ambiguous.contains(&field.name)
-                    && let Some(target) = sources
-                        .missing_members
+                    && let Some(failure) = sources
+                        .member_target_failures
                         .get(&format!("{parent}${}", field.name))
                         .cloned()
                 {
                     let _ = sources
-                        .missing_members
+                        .member_target_failures
                         .entry(format!("{id}${}", field.name))
-                        .or_insert(target);
+                        .or_insert(failure);
                 }
             }
         }
