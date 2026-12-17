@@ -205,6 +205,17 @@ const INVALID_ARRAY_WITH_HIDDEN_VERSION: &str =
     "$x:[#re\"ok\" \"\\q\" \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]";
 const SPLIT_MULTILINE_TAG: &str = "$x:[#re\"\"\"\nabc\" !]";
 const SPLIT_TAG_AFTER_IDENTIFIER: &str = "$x:[String#re \"\"\"\nabc\" !]";
+const AMBIGUOUS_RECOVERY_TAG: &str = "#re\"\"\"\nnext\" \"\"\"\n}\n\"\"\"";
+const MALFORMED_CONTROL_BEFORE_AMBIGUOUS_TAG: &str =
+    "$x:[#re\"ok\" ! #re\"\"\"\nnext\" \"\"\"\n}\n\"\"\"]\n";
+const HIDDEN_VERSION_AFTER_RETRIED_TAG: &str =
+    "$x:[#re\"ok\" ! #re\"\"\"\nnext\" \"\"\"\n}\n$version:\"2.1\"\n\"\"\"]";
+const COMPLETE_TAG_BEFORE_MISMATCH: &str =
+    "$x:[#re\"ok\" ! #re\"\"\"\nnext\"]\n$version:\"2.1\"\n\"\"\"}";
+const OVERLAPPING_RECOVERY_BLOCKS: &str =
+    "$x:[#re\"ok\" ! #re\"\"\"\nnext\" \"\"\"\n\"\"\"\n]\n$version:\"2.1\"\n\"\"\"}";
+const OVERLAPPING_MALFORMED_BLOCK: &str =
+    "$x:[#re\"ok\" ! #re\"\"\"\nnext\" \"\"\"\n#re\"\"\"bad\":1\"\n]\n$version:\"2.1\"\n\"\"\"}";
 const HIDDEN_VERSION_IN_COMPLETE_TAG: &str =
     "$x:[#re\"ok\" ! #re\"\"\"\nabc\" !]\n$version:\"2.1\"\n\"\"\"]";
 
@@ -257,6 +268,15 @@ fn ordinary_control_syntax_error_matches_early_version(
 #[test_case("$x:[#re\"ok\" a.b.c\t#re\"\"\"\n]\n$version:\"2.1\"\n\"\"\"]", "$version:\"2.0\"\n"; "hidden declaration in block after malformed dotted namespace")]
 #[test_case(OBJECT_STRINGS_BEFORE_HIDDEN_LATEST, ""; "ordinary object block cannot supply a version")]
 #[test_case(OBJECT_STRINGS_BEFORE_HIDDEN_LATEST, "$version:\"2.0\"\n"; "ordinary object block cannot override real legacy version")]
+#[test_case(COMPLETE_TAG_BEFORE_MISMATCH, ""; "failed retry cannot expose a version inside a complete tag")]
+#[test_case(COMPLETE_TAG_BEFORE_MISMATCH, "$version:\"2.0\"\n"; "failed retry cannot override a real legacy version")]
+#[test_case(COMPLETE_TAG_BEFORE_MISMATCH, "$version:\"2.1\"\n"; "failed retry cannot cross a mismatched closer to find a real version")]
+#[test_case(HIDDEN_VERSION_AFTER_RETRIED_TAG, ""; "ordinary block after tag retry cannot supply a version")]
+#[test_case(HIDDEN_VERSION_AFTER_RETRIED_TAG, "$version:\"2.0\"\n"; "ordinary block after tag retry cannot override a real legacy version")]
+#[test_case(OVERLAPPING_RECOVERY_BLOCKS, ""; "tag retry cannot expose a version inside a previously scanned block")]
+#[test_case(OVERLAPPING_RECOVERY_BLOCKS, "$version:\"2.0\"\n"; "overlapping blocks cannot override a real legacy version")]
+#[test_case(OVERLAPPING_MALFORMED_BLOCK, ""; "tag retry cannot expose a version inside a previously scanned malformed tag")]
+#[test_case(OVERLAPPING_MALFORMED_BLOCK, "$version:\"2.0\"\n"; "overlapping malformed tag cannot override a real legacy version")]
 fn ordinary_control_recovery_requires_a_real_boundary(control: &str, tail: &str) {
     let error = parse_document(&format!("{control}\n{tail}")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
@@ -330,6 +350,10 @@ fn ordinary_control_recovery_bounds_container_depth(depth: usize, message: &str,
 #[test_case(ADJACENT_OBJECT_STRINGS, "2.1", 18..21, "expected whitespace or } after object value"; "adjacent object strings with early and late explicit minor")]
 #[test_case(OBJECT_STRINGS_BEFORE_HIDDEN_LEGACY, "2.1", 18..21, "expected whitespace or } after object value"; "adjacent object strings before ordinary block hiding legacy version")]
 #[test_case("$x:{a:#re\"ok\" b:\"\"\"c\":1 d:#re\"\"\"bad\"\n}\n$version:\"2.0\"\n\"\"\"}\n", "2.1", 18..21, "expected whitespace or } after object value"; "adjacent object strings before malformed tagged block hiding legacy version")]
+#[test_case(MALFORMED_CONTROL_BEFORE_AMBIGUOUS_TAG, "2.1", 12..13, "expected node value"; "retry complete array tag with early and late explicit minor")]
+#[test_case(MALFORMED_CONTROL_BEFORE_AMBIGUOUS_TAG, "2", 12..13, "expected node value"; "retry complete array tag with early and late bare major")]
+#[test_case("$x:[#re\"ok\" ! String#re \"\"\"\nnext\" \"\"\"\n}\n\"\"\"]\n", "2.1", 12..13, "expected node value"; "retry tag initially parsed as a qualified ID")]
+#[test_case("$x:[#re\"ok\" ! #re\"\"\"\nnext\" \"\"\"\n}\n$version:\"2.0\"\n\"\"\"]\n", "2.1", 12..13, "expected node value"; "retried array tag before a block hiding legacy version")]
 fn diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
@@ -346,6 +370,35 @@ fn diagnostic_survives_control_value_recovery(
         early.span,
         declaration.len() + span.start..declaration.len() + span.end
     );
+}
+
+#[test_case("2.1"; "explicit minor")]
+#[test_case("2"; "bare major")]
+fn complete_array_tag_can_split_without_an_earlier_syntax_error(version: &str) {
+    let source = format!("$x:[#re\"ok\" {AMBIGUOUS_RECOVERY_TAG}]\n$version:\"{version}\"\n");
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(doc.effective_version, Version::V2_1);
+    let StatementKind::Control { value, .. } = &doc.statements[0].kind else {
+        panic!("missing control");
+    };
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    assert_eq!(items.len(), 4);
+}
+
+#[test_case(64, 12..13, "expected node value"; "at the recovery retry limit")]
+#[test_case(65, 4..5, "tagged string literals require Smithy 2.1"; "above the recovery retry limit")]
+fn control_recovery_bounds_block_retries(
+    blocks: usize,
+    span: std::ops::Range<usize>,
+    message: &str,
+) {
+    let bodies = format!(" {AMBIGUOUS_RECOVERY_TAG}").repeat(blocks);
+    let source = format!("$x:[#re\"ok\" !{bodies}]\n$version:\"2.1\"\n");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(error.span, span);
 }
 
 #[test_case(DUPLICATE_OBJECT_KEY, ""; "object key with omitted version")]

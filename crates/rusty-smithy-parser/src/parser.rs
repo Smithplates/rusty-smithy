@@ -863,24 +863,59 @@ impl<'a> Parser<'a> {
 
     // Rescan the remainder of this control. Only line breaks outside strings
     // and containers can start another control.
-    fn recover_control_boundary(&mut self, mut offset: usize) -> bool {
+    fn recover_control_boundary(&mut self, start: usize) -> bool {
+        let mut scanner = Self {
+            effective_version: self.effective_version,
+            ..Self::new(self.source)
+        };
+        let mut choices = BlockChoices::default();
+        let mut complete_blocks = BTreeMap::new();
+        for attempt in 0..=node::MAX_RETRIES {
+            if scanner.scan_control_boundary(start, &mut choices, &mut complete_blocks) {
+                self.current = scanner.current;
+                return true;
+            }
+            if attempt == node::MAX_RETRIES || !choices.retry() {
+                break;
+            }
+        }
+        false
+    }
+
+    fn scan_control_boundary(
+        &mut self,
+        mut offset: usize,
+        choices: &mut BlockChoices,
+        complete_blocks: &mut BTreeMap<usize, usize>,
+    ) -> bool {
         let mut delimiters = Vec::new();
         let mut identifier_end = None;
         let mut tag_body_start = None;
         loop {
-            let token = next_token(self.source, offset, self.supports_2_1_syntax());
-            let kind = token.kind;
-            offset = token.span.end;
+            self.current = next_token(self.source, offset, self.supports_2_1_syntax());
+            let kind = self.current.kind;
+            let start = self.current.span.start;
+            offset = self.current.span.end;
+            if kind == Kind::TextBlock
+                || (kind == Kind::Invalid && self.source[start..].starts_with("\"\"\""))
+            {
+                let _ = complete_blocks.entry(start).or_insert(offset);
+            }
             match kind {
-                Kind::Newline | Kind::Comment | Kind::Documentation if delimiters.is_empty() => {
-                    self.current = token;
-                    return true;
+                Kind::Newline | Kind::Comment | Kind::Documentation | Kind::Eof
+                    if delimiters.is_empty() =>
+                {
+                    // A retry can also shift the opening of a later block.
+                    return complete_blocks
+                        .range(..start)
+                        .rev()
+                        .all(|(_, &end)| end <= start);
                 }
                 Kind::LeftBracket => delimiters.push(Kind::RightBracket),
                 Kind::LeftBrace => delimiters.push(Kind::RightBrace),
                 Kind::LeftParen => delimiters.push(Kind::RightParen),
                 Kind::RightBracket | Kind::RightBrace | Kind::RightParen => {
-                    if delimiters.pop() != Some(token.kind) {
+                    if delimiters.pop() != Some(kind) {
                         return false;
                     }
                 }
@@ -889,7 +924,7 @@ impl<'a> Parser<'a> {
                     // A same-line control is not part of this statement. A
                     // member suffix must be adjacent and cannot introduce a key.
                     let member = next_token(self.source, offset, self.supports_2_1_syntax());
-                    if identifier_end != Some(token.span.start)
+                    if identifier_end != Some(start)
                         || member.kind != Kind::Identifier
                         || self.is_followed_by_colon(member.span.end)
                     {
@@ -903,44 +938,37 @@ impl<'a> Parser<'a> {
                 {
                     // Use the array grammar to consume a qualified ID or
                     // leave its adjacent tag for the next scan step.
-                    let saved = std::mem::replace(&mut self.current, token);
-                    let id = self.parse_node_identifier(
-                        NodeContext::ArrayElement,
-                        &mut BlockChoices::default(),
-                    );
+                    let id = self.parse_node_identifier(NodeContext::ArrayElement, choices);
                     // On failure, rescan the offending token, not the ID prefix.
                     // It may be a delimiter the identifier parser left untouched.
                     offset = id.map_or(self.current.span.start, |id| id.end);
-                    self.current = saved;
                     identifier_end = None;
                     continue;
                 }
-                Kind::Hash if identifier_end != Some(token.span.start) => {
-                    tag_body_start =
-                        tagged_literal_name(&self.source[token.span.start..]).map(|name| {
-                            let body =
-                                self.source[offset + name.len()..].trim_start_matches([' ', '\t']);
-                            self.source.len() - body.len()
-                        });
+                Kind::Hash if identifier_end != Some(start) => {
+                    tag_body_start = tagged_literal_name(&self.source[start..]).map(|name| {
+                        let body =
+                            self.source[offset + name.len()..].trim_start_matches([' ', '\t']);
+                        self.source.len() - body.len()
+                    });
                 }
-                Kind::UnterminatedTextBlock
+                Kind::Quoted | Kind::TextBlock | Kind::UnterminatedTextBlock
+                    if tag_body_start == Some(start)
+                        && self.source[start..].starts_with("\"\"\"") =>
+                {
                     if delimiters.last() == Some(&Kind::RightBracket)
-                        && tag_body_start == Some(token.span.start)
-                        && self.can_split_array_string(token.span.start + 2) =>
-                {
-                    // An unterminated tagged block can be an empty tag followed
-                    // by another array value. Leave complete blocks opaque.
-                    offset = token.span.start + 2;
-                }
-                Kind::Quoted
-                    if tag_body_start == Some(token.span.start)
-                        && self.source[token.span.start..].starts_with("\"\"\"")
-                        && (delimiters.last() != Some(&Kind::RightBracket)
-                            || !self.can_split_array_string(offset)) =>
-                {
-                    // Only a tag can reinterpret a quoted token as a malformed block.
-                    let (_, len) = crate::lexer::scan_text_block(&self.source[token.span.start..]);
-                    offset = token.span.start + len;
+                        && self.split_empty_string(NodeContext::ArrayElement, choices)
+                    {
+                        offset = self.current.span.end;
+                    } else if kind == Kind::Quoted {
+                        // Only a tag can reinterpret a quoted token as a malformed block.
+                        let (block_kind, len) =
+                            crate::lexer::scan_text_block(&self.source[start..]);
+                        offset = start + len;
+                        if block_kind != Kind::UnterminatedTextBlock {
+                            let _ = complete_blocks.entry(start).or_insert(offset);
+                        }
+                    }
                 }
                 _ => {}
             }

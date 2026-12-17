@@ -35,7 +35,7 @@ impl BlockChoices {
 
     // A duplicate can disappear by hiding either occurrence. Try the block
     // that exposed the first key before enumerating unrelated later splits.
-    fn retry(&mut self) -> bool {
+    pub(super) fn retry(&mut self) -> bool {
         let next = self.alternative.take();
         let preferred = self.preferred.take();
         if let Some(&(first, later)) = self.deferred.last()
@@ -409,7 +409,7 @@ impl Parser<'_> {
         })
     }
 
-    pub(super) fn can_split_array_string(&self, end: usize) -> bool {
+    fn can_split_array_string(&self, end: usize) -> bool {
         let next = next_token(self.source, end, self.supports_2_1_syntax());
         matches!(next.kind, Kind::Quoted | Kind::TextBlock)
             && !self.is_followed_by_colon(next.span.end)
