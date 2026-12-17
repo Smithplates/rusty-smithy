@@ -326,6 +326,46 @@ fn rejected_elision_identity(reverse: bool, distinct: bool) {
     );
 }
 
+#[test_case(false, "E"; "matching private error last")]
+#[test_case(true, "E"; "matching private error first")]
+#[test_case(false, "Other"; "distinct private error last")]
+#[test_case(true, "Other"; "distinct private error first")]
+fn private_inherited_operation_error_identity(reverse: bool, target: &str) {
+    let base = parse_document(
+        "namespace b\n@private @error(\"client\") structure E {}\n\
+         @private @error(\"client\") structure Other {}\n@mixin operation M { errors: [E] }",
+    )
+    .unwrap();
+    let operation = |body: &str| {
+        parse_document(&format!("namespace a\noperation S with [b#M] {{ {body} }}")).unwrap()
+    };
+    let inherited = operation("");
+    let explicit = operation(&format!("errors: [b#{target}]"));
+    let mut files = [
+        ("inherited", &inherited),
+        ("explicit", &explicit),
+        ("b", &base),
+    ];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut expected = vec![
+        Kind::UnknownTarget(format!("b#{target}")),
+        Kind::PrivateInheritedOperationError {
+            operation: "a#S".into(),
+            target: "b#E".into(),
+        },
+    ];
+    if target != "E" {
+        expected.push(Kind::IncompatibleShape("a#S".into()));
+    }
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
 #[test_case(false, "Key"; "matching explicit target last")]
 #[test_case(true, "Key"; "matching explicit target first")]
 #[test_case(false, "Other"; "different explicit target last")]
