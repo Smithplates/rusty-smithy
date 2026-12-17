@@ -75,23 +75,14 @@ impl Applications {
                             continue;
                         }
                         if let Some(marker) = marker {
-                            let span = shape.name.span.clone();
-                            let annotation = Trait {
-                                id: SpannedText {
-                                    value: marker.into(),
-                                    span: span.clone(),
-                                },
-                                span,
-                                value: None,
-                            };
-                            file.attach(
-                                &id,
-                                None,
-                                &[annotation],
-                                None,
-                                &mut applications,
-                                diagnostics,
-                            );
+                            // All files are collected before explicit applications are merged.
+                            drop(self.values.entry(id.clone()).or_default().insert(
+                                marker.into(),
+                                (
+                                    Value::Object(BTreeMap::new()),
+                                    SourceRange::new(source, &shape.name.span),
+                                ),
+                            ));
                         }
                         file.attach(
                             &id,
