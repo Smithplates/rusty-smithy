@@ -152,6 +152,28 @@ must retain its parent's identifiers. Binding checks identify invalid edges
 before diagnostics are grouped, and excluded edges remain visible under
 negation.
 
+Duplicate or malformed explicit identifier aliases in an input or output
+carrier exclude affected operation bindings during recovery. With `Missing`
+defined, pinned Java reports `ResourceIdentifierBinding` for duplicate aliases,
+`Model` for a numeric alias, and `TraitValue` for an empty alias.
+
+For `properties: { used: T, unused: T }` with only `used` bound, the valid
+field still supports `-[property]-> string`. With `Missing` defined, pinned
+Java reports the unused field for direct and double-negated traversal, and
+reports `TraitTarget` for single negation.
+
+If both fields are unused and `T` is unresolved, the shared placeholder
+cannot support direct or double-negated traversal but still defeats single
+negation. Rust reports `InvalidTraitTarget` for all three selectors during
+recovery. Pinned Java reports unresolved references without `TraitTarget`.
+
+Resource edges rejected by containment validation, including edges that
+close a cycle, cannot support a positive match during recovery. They
+remain visible under negation. Other child edges can still supply evidence.
+For a direct selector through self-containment with `Missing` unresolved,
+pinned Java reports the cycle and unresolved operation. Rust also reports
+`InvalidTraitTarget`.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`

@@ -624,6 +624,7 @@ impl Selector<'_> {
         &self,
         graph: &Graph<'_>,
         i: usize,
+        evidence: Evidence,
         gates: &mut Vec<bool>,
         preserve_input: bool,
     ) -> bool {
@@ -631,25 +632,27 @@ impl Selector<'_> {
             match step {
                 Step::Root(..) => return !preserve_input,
                 Step::Type(_) | Step::Attribute(_) => {
-                    let Some(passed) = graph.error_filter((i, None), step, Evidence::ORDINARY)
-                    else {
+                    let Some(passed) = graph.error_filter((i, None), step, evidence) else {
                         return false;
                     };
                     gates.push(passed);
                 }
                 Step::Test(args) => {
-                    if !args
-                        .iter()
-                        .all(|arg| arg.selector.presence_gates(graph, i, gates, false))
-                    {
+                    if !args.iter().all(|arg| {
+                        arg.selector
+                            .presence_gates(graph, i, evidence, gates, false)
+                    }) {
                         return false;
                     }
                 }
                 Step::Not(arg) | Step::In(arg) => {
-                    if !arg
-                        .selector
-                        .presence_gates(graph, i, gates, matches!(step, Step::In(_)))
-                    {
+                    if !arg.selector.presence_gates(
+                        graph,
+                        i,
+                        evidence,
+                        gates,
+                        matches!(step, Step::In(_)),
+                    ) {
                         return false;
                     }
                 }
@@ -657,7 +660,7 @@ impl Selector<'_> {
                     let local = preserve_input || index + 1 < self.steps.len();
                     if !args
                         .iter()
-                        .all(|arm| arm.presence_gates(graph, i, gates, local))
+                        .all(|arm| arm.presence_gates(graph, i, evidence, gates, local))
                     {
                         return false;
                     }
@@ -1425,7 +1428,7 @@ impl<'a> Predicate<'a> {
                 || matches!(self.selector.steps.first(), Some(Step::Root(..))))
             && self
                 .selector
-                .presence_gates(graph, state.0, &mut gates, false)
+                .presence_gates(graph, state.0, evidence, &mut gates, false)
         {
             Projection::Gates(gates)
         } else {

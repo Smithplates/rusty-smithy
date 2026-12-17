@@ -921,6 +921,189 @@ structure Request {{ @required @resourceIdentifier("{alias}") alias: String }}
     check_errors(&source, &errors);
 }
 
+#[test_case(true, "\"id\"", "-[read]-> operation", true; "duplicate input alias excludes read")]
+#[test_case(true, "\"id\"", "-[operation]-> operation", true; "duplicate input alias excludes ordinary role")]
+#[test_case(false, "42", "-[read]-> operation", true; "numeric output alias excludes read")]
+#[test_case(false, "42", "-[operation]-> operation", true; "numeric output alias excludes ordinary role")]
+#[test_case(false, "\"\"", "-[read]-> operation", true; "empty output alias excludes read")]
+#[test_case(false, "\"\"", "-[operation]-> operation", true; "empty output alias excludes ordinary role")]
+#[test_case(false, "42", ":not(-[read]-> operation) :root(operation[id|name=Read])", true; "malformed output binding still defeats negation")]
+#[test_case(false, "\"\"", ":not(:not(-[operation]-> operation)) :root(operation[id|name=Read])", true; "double negation requires valid output binding")]
+#[test_case(false, "\"id\"", "-[read]-> operation", false; "valid input and output aliases")]
+fn declared_operation_evidence_checks_explicit_identifier_errors(
+    duplicate: bool,
+    output: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector = format!("service{MISSING_OPERATION_TEST} -[resource]-> resource {suffix}");
+    let second = if duplicate {
+        "@required @resourceIdentifier(\"id\") second: String"
+    } else {
+        ""
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+resource R {{ identifiers: {{ id: String }}, read: Read, operations: [Read] }}
+@mark @readonly operation Read {{ input: Request, output: Response }}
+structure Request {{ @required @resourceIdentifier("id") first: String {second} }}
+structure Response {{ @required @resourceIdentifier({output}) result: String }}
+"#
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("service.smithy", &doc)]);
+    let kinds: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| error.kind)
+        .collect();
+    assert!(kinds.contains(&missing_operation().0), "{kinds:?}");
+    assert_eq!(
+        kinds.contains(&Kind::InvalidTraitTarget {
+            target: "example#Read".into(),
+            trait_id: "example#mark".into(),
+            selector,
+        }),
+        rejected,
+        "{kinds:?}"
+    );
+    if rejected {
+        let field = if duplicate { "id" } else { "result" };
+        assert!(
+            kinds.contains(&Kind::InvalidResourceField(field.into())),
+            "{kinds:?}"
+        );
+    }
+}
+
+#[test_case("used: T, unused: T", "used: T", "-[property]-> string", false; "used sibling supports direct property edge")]
+#[test_case("used: T, unused: T", "used: T", ":not(-[property]-> string) :root(string[id|name=T])", true; "used sibling defeats negation")]
+#[test_case("used: T, unused: T", "used: T", ":not(:not(-[property]-> string)) :root(string[id|name=T])", false; "used sibling supports double negation")]
+#[test_case("unused: T, alsoUnused: T", "", "-[property]-> string", true; "all property fields rejected")]
+#[test_case("unused: T, alsoUnused: T", "", ":not(-[property]-> string) :root(string[id|name=T])", true; "excluded properties still defeat negation")]
+#[test_case("unused: T, alsoUnused: T", "", ":not(:not(-[property]-> string)) :root(string[id|name=T])", true; "double negation needs a valid property field")]
+fn declared_operation_evidence_keeps_shared_property_targets(
+    fields: &str,
+    output: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector = format!("service{MISSING_OPERATION_TEST} -[resource]-> resource {suffix}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+resource R {{ properties: {{ {fields} }}, read: Read }}
+@readonly operation Read {{ output: Response }}
+structure Response {{ {output} }}
+@mark string T
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if output.is_empty() {
+        errors.push((Kind::InvalidResourceField("alsoUnused".into()), "T"));
+    }
+    errors.push((Kind::InvalidResourceField("unused".into()), "T"));
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#T".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case(":test(-[property]-> dataType)"; "rejected placeholder cannot support a direct test")]
+#[test_case(":not(-[property]-> dataType)"; "rejected placeholder still defeats negation")]
+#[test_case(":not(:not(-[property]-> dataType))"; "double negation requires an eligible property")]
+fn declared_operation_evidence_rejects_unused_property_placeholders(predicate: &str) {
+    let selector =
+        format!("service:test(-[operation]-> operation) -[resource]-> resource{predicate}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+@mark resource R {{ properties: {{ unused: T, alsoUnused: T }} }}
+"#
+    );
+    check_errors(
+        &source,
+        &[
+            missing_operation(),
+            (Kind::UnknownTarget("example#T".into()), "T"),
+            (Kind::UnknownTarget("example#T".into()), "T"),
+            (Kind::InvalidResourceField("alsoUnused".into()), "T"),
+            (Kind::InvalidResourceField("unused".into()), "T"),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#R".into(),
+                    trait_id: "example#mark".into(),
+                    selector,
+                },
+                "@mark",
+            ),
+        ],
+    );
+}
+
+#[test_case(false, ":test(-[resource]-> resource[id|name=R])", true; "self containment cannot support a direct test")]
+#[test_case(false, ":not(-[resource]-> resource[id|name=R])", true; "self containment still defeats negation")]
+#[test_case(false, ":not(:not(-[resource]-> resource[id|name=R]))", true; "self containment cannot support double negation")]
+#[test_case(true, ":test(-[resource]-> resource[id|name=S] -[resource]-> resource[id|name=R])", true; "multi-node cycle cannot support a direct test")]
+#[test_case(true, ":not(-[resource]-> resource[id|name=S] -[resource]-> resource[id|name=R])", true; "multi-node cycle still defeats negation")]
+#[test_case(true, ":not(:not(-[resource]-> resource[id|name=S] -[resource]-> resource[id|name=R]))", true; "multi-node cycle cannot support double negation")]
+#[test_case(true, ":test(-[resource]-> resource[id|name=Sibling])", false; "unrelated sibling still supplies evidence")]
+#[test_case(true, ":test(-[resource]-> resource[id|name=S] -[resource]-> resource[id|name=Leaf])", false; "valid children on both cycle vertices still supply evidence")]
+fn declared_operation_evidence_checks_resource_cycles(
+    multi_node: bool,
+    predicate: &str,
+    rejected: bool,
+) {
+    let selector =
+        format!("service:test(-[operation]-> operation) -[resource]-> resource{predicate}");
+    let (children, other_resources) = if multi_node {
+        (
+            "S, Sibling",
+            "resource S { resources: [R, Leaf] }\nresource Leaf {}\nresource Sibling {}",
+        )
+    } else {
+        ("R", "")
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+@mark resource R {{ resources: [{children}] }}
+{other_resources}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::ResourceCycle("example#R".into()), "R"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#R".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("", "-[resource]-> resource:not(-[identifier]-> *)", true; "child omits parent identifier")]
 #[test_case(
     "", ":is(-[resource]-> resource, :not(-[resource]-> resource) :root(resource[id|name=Child]))",

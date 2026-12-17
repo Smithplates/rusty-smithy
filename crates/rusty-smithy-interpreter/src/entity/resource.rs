@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_ast::Lifecycle;
 
-use super::{Relationship, Report, ResolvedResource, ResourceBindingReport};
+use super::{Relationship, ResolvedResource, ResourceBindingReport};
 use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape, Traits, mixins::namespace};
 
-const RESOURCE_IDENTIFIER: &str = "smithy.api#resourceIdentifier";
+pub(super) const RESOURCE_IDENTIFIER: &str = "smithy.api#resourceIdentifier";
 
 #[derive(Default)]
 struct IdentifierBindings<'a> {
@@ -75,33 +75,25 @@ impl ResolvedResource {
 
 impl Model {
     // Validate explicit bindings even when no resource selects the structure.
-    pub(super) fn check_explicit_identifiers<E>(
-        &self,
-        report: &mut Report<'_, E>,
-    ) -> Result<(), E> {
+    pub(super) fn explicit_identifier_errors(&self) -> impl Iterator<Item = (&str, &str, &str)> {
         let mut seen = BTreeSet::new();
-        for (id, traits) in &self.traits {
-            if let Some(value) = traits.get(RESOURCE_IDENTIFIER)
-                && let Some((structure, member)) = id.split_once('$')
-                && matches!(
-                    self.shapes.get(structure),
-                    Some(ResolvedShape::Structure(_))
-                )
-            {
-                let invalid = match value {
-                    MetadataValue::String(name) if name.is_empty() => member.into(),
-                    MetadataValue::String(name) if seen.insert((structure, name)) => continue,
-                    MetadataValue::String(name) => name.clone(),
-                    _ => member.into(),
-                };
-                report(
-                    structure,
-                    Relationship::new(RESOURCE_IDENTIFIER, member),
-                    DiagnosticKind::InvalidResourceField(invalid),
-                )?;
+        self.traits.iter().filter_map(move |(id, traits)| {
+            let value = traits.get(RESOURCE_IDENTIFIER)?;
+            let (structure, member) = id.split_once('$')?;
+            if !matches!(
+                self.shapes.get(structure),
+                Some(ResolvedShape::Structure(_))
+            ) {
+                return None;
             }
-        }
-        Ok(())
+            let invalid = match value {
+                MetadataValue::String(name) if name.is_empty() => member,
+                MetadataValue::String(name) if seen.insert((structure, name)) => return None,
+                MetadataValue::String(name) => name,
+                _ => member,
+            };
+            Some((structure, member, invalid))
+        })
     }
 
     // A shared child must bind every parent identifier, but each operation
@@ -123,13 +115,13 @@ impl Model {
         inherited
     }
 
-    pub(super) fn check_resource<E>(
-        &self,
-        id: &str,
-        resource: &ResolvedResource,
+    pub(super) fn check_resource<'model, E>(
+        &'model self,
+        id: &'model str,
+        resource: &'model ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
         incomplete: Option<&BTreeSet<String>>,
-        report: &mut ResourceBindingReport<'_, '_, E>,
+        report: &mut ResourceBindingReport<'_, '_, 'model, E>,
     ) -> Result<(), E> {
         let identifiers: BTreeSet<_> = resource
             .identifiers
@@ -163,18 +155,18 @@ impl Model {
         self.check_operation_bindings(id, resource, inherited, incomplete, report)
     }
 
-    fn check_operation_bindings<E>(
-        &self,
-        id: &str,
-        resource: &ResolvedResource,
+    fn check_operation_bindings<'model, E>(
+        &'model self,
+        id: &'model str,
+        resource: &'model ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
         incomplete: Option<&BTreeSet<String>>,
-        report: &mut ResourceBindingReport<'_, '_, E>,
+        report: &mut ResourceBindingReport<'_, '_, 'model, E>,
     ) -> Result<(), E> {
         let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
         let is_partial = |id: &str| incomplete.is_some_and(|ids| ids.contains(id));
         let mut operations = BTreeMap::<_, Vec<_>>::new();
-        let per_role = matches!(report, ResourceBindingReport::Evidence(_));
+        let per_role = matches!(report, ResourceBindingReport::Evidence { .. });
         for edge in resource.bindings() {
             // Diagnostics can share checks and locations across roles.
             operations
@@ -225,6 +217,7 @@ impl Model {
                     &mut checks,
                 );
             }
+            report.exclude_invalid_identifiers(id, &edges, input.invalid, carriers.keys().copied());
             let mut checked_bindings = BTreeSet::new();
             for edge in edges {
                 let role = edge.role;
@@ -239,11 +232,6 @@ impl Model {
                         property: role,
                         target: target.into(),
                     })?;
-                }
-                if input.invalid
-                    && let ResourceBindingReport::Evidence(exclude) = report
-                {
-                    exclude(id, edge);
                 }
                 report.reject_fields(id, edge, &mut checks.errors)?;
             }
@@ -304,7 +292,7 @@ impl Model {
                 let name = match value {
                     MetadataValue::String(name) if !name.is_empty() => name,
                     _ => {
-                        // Already reported by check_explicit_identifiers.
+                        // Already reported by explicit_identifier_errors.
                         invalid = true;
                         continue;
                     }
