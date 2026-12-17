@@ -333,7 +333,6 @@ impl Attribute<'_> {
                 .and_then(|first| (!possible(first) || self.compare(first)).then_some(true)),
             ("^=" | "$=" | "*=", _) => self.fragment_match(part),
             ("", _) => Some(true),
-            ("?=", _) => Some(self.values.contains(&"true")),
             (
                 "<" | "<=" | ">" | ">=",
                 Part::PartialId(_) | Part::UnknownIdentifier | Part::UnknownNamespace,
@@ -455,10 +454,13 @@ impl Attribute<'_> {
     }
 
     fn matches_parts(&self, parts: &[Part<'_>], optional: Option<Part<'_>>) -> Option<bool> {
-        // Incomplete trait maps cannot establish absence of an optional trait.
-        if optional.is_some() && parts.is_empty() && self.operator == "?=" {
-            return (self.values.contains(&"true") && self.values.contains(&"false"))
-                .then_some(true);
+        if self.operator == "?=" {
+            let present = self.values.contains(&"true");
+            if !parts.is_empty() {
+                return Some(present);
+            }
+            let absent = self.values.contains(&"false");
+            return (optional.is_none() || present == absent).then_some(absent);
         }
         if let [part] = parts
             && part.has_unknown_text()
@@ -467,9 +469,6 @@ impl Attribute<'_> {
         }
         let matched = match self.operator {
             "" => !parts.is_empty(),
-            "?=" => self
-                .values
-                .contains(&if parts.is_empty() { "false" } else { "true" }),
             _ => parts.iter().any(|part| match part {
                 Part::Node(Value::Number(s))
                     if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
