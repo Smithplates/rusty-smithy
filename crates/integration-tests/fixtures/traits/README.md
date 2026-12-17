@@ -88,9 +88,11 @@ Both reject malformed absolute `idRef` values and missing shapes when
 `failWhenMissing` is true. Rust checks effective member precedence, absolute
 root and member IDs, and existence; `idRef` selector evaluation is separate.
 Both accept `2016-12-31T23:59:60Z` and the following second as distinct list
-items. Both reject a leap second outside the final UTC minute. Java accepts
-`2020-01-01T23:59:60Z`; Rust uses the tagged timestamp parser's recorded UTC
-insertion dates and preserves the leap second.
+items. Both reject a leap second outside the final UTC minute in ordinary trait
+values. Java accepts `2020-01-01T23:59:60Z` in both ordinary trait values and
+defaults. Rust checks recorded UTC insertions for ordinary traits and tagged
+literals per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).
+Timestamp defaults retain the parent parser's acceptance of that spelling.
 
 Both reject negative lengths, reversed bounds, and fractional bounds on
 integer shapes. Rust also rejects bounds outside the numeric target's range,
@@ -98,6 +100,10 @@ including resolved member targets, as required by the [range trait](https://smit
 Java accepts `@range(max:256)` on `Byte`, including a member targeting `Byte`,
 and bounds that overflow `float`, `double` or `intEnum`. Java rejects quoted
 arbitrary-precision bounds; Rust accepts them under the big-number node mapping.
+With `@range(min:false,max:1)` and `@t("NaN")` on a `double` trait, or
+`@length(min:false,max:1)` and `@t("wide")` on a `string` trait, Java reports
+one model error on the definition. Rust reports the invalid `$.min` at the
+constraint annotation and skips the dependent comparison.
 
 Both enforce legacy [`@enum`](https://smithy.io/2.0/spec/constraint-traits.html#enum-trait)
 membership by wire value and enforce range on `intEnum` trait nodes. For

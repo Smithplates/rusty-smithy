@@ -2,6 +2,7 @@ use crate::{
     Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedShape,
     SourceRange,
     aggregate::{Aggregate, Origin},
+    enums::EnumMembership,
     metadata, prelude, traits,
 };
 
@@ -13,8 +14,9 @@ impl Model {
     /// # Errors
     /// Returns the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
+        let mut enums = EnumMembership::default();
         for root in self.shapes.keys() {
-            self.visit_defaults(root, |_, _, kind| match kind {
+            self.visit_defaults(root, &mut enums, |_, _, kind| match kind {
                 Kind::InvalidBlobEncoding(_) => Ok(()),
                 _ => Err(kind),
             })?;
@@ -29,11 +31,12 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let location = |id: &str| traits::location(origins, id, ID);
+        let mut enums = EnumMembership::default();
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
-            self.visit_defaults(root, |index, id, kind| {
+            self.visit_defaults(root, &mut enums, |index, id, kind| {
                 let primary = location(id).unwrap_or_else(|| {
                     SourceRange::new(source, origin.member_name_span(&self.shapes[root], index))
                 });
@@ -52,16 +55,17 @@ impl Model {
         Ok(())
     }
 
-    fn visit_defaults<E>(
-        &self,
+    fn visit_defaults<'a, E>(
+        &'a self,
         root: &str,
+        enums: &mut EnumMembership<'a>,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value)
+            && let Some(kind) = self.default_finding(root, root, value, enums)
         {
             report(None, root, kind)?;
         }
@@ -74,7 +78,7 @@ impl Model {
             }
             let id = format!("{root}${}", member.name);
             let value = self.default_value(&id);
-            if let Some(kind) = self.member_default_error(&id, &member.target, value) {
+            if let Some(kind) = self.member_default_error(&id, &member.target, value, enums) {
                 report(Some(i), &id, kind)?;
             }
         }
@@ -85,8 +89,14 @@ impl Model {
         self.schema_traits(id).get(ID)
     }
 
-    fn member_default_error(&self, id: &str, target: &str, value: Option<&Value>) -> Option<Kind> {
-        let finding = value.and_then(|value| self.default_finding(id, target, value));
+    fn member_default_error<'a>(
+        &'a self,
+        id: &str,
+        target: &str,
+        value: Option<&Value>,
+        enums: &mut EnumMembership<'a>,
+    ) -> Option<Kind> {
+        let finding = value.and_then(|value| self.default_finding(id, target, value, enums));
         if matches!(value, Some(Value::Null))
             || matches!(
                 finding,
@@ -103,17 +113,25 @@ impl Model {
         finding
     }
 
-    fn default_finding(&self, id: &str, target: &str, value: &Value) -> Option<Kind> {
-        let shape = self.shapes.get(target);
+    fn default_finding<'a>(
+        &'a self,
+        id: &str,
+        target: &str,
+        value: &Value,
+        enums: &mut EnumMembership<'a>,
+    ) -> Option<Kind> {
+        let shape = self.shapes.get_key_value(target);
         let keyword = shape
-            .map(ResolvedShape::keyword)
+            .map(|(_, shape)| shape.keyword())
             .or_else(|| prelude::lookup(target).map(|shape| shape.kind))?;
         if matches!(keyword, "operation" | "service" | "resource") {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
         let valid = match (value, shape) {
             (Value::Null, _) => id != target,
-            (_, Some(ResolvedShape::Enum(_, members))) => self.matches_enum(target, members, value),
+            (_, Some((root, ResolvedShape::Enum(kind, members)))) => {
+                enums.contains(self, root, *kind, members, value)
+            }
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
             (Value::String(text), _) if keyword == "blob" && base64_len(text).is_none() => {
@@ -130,7 +148,12 @@ pub(super) fn is_scalar_value(keyword: &str, value: &Value) -> bool {
         Value::Boolean(_) => matches!(keyword, "boolean" | "document"),
         Value::String(text) => match keyword {
             "string" | "blob" | "document" => true,
-            "timestamp" => parse_timestamp(text).is_some(),
+            // Defaults retain the parent RFC 3339 parser policy.
+            "timestamp" => {
+                text.ends_with('Z')
+                    && matches!(text.as_bytes().get(10), Some(b'T' | b't'))
+                    && chrono::DateTime::parse_from_rfc3339(text).is_ok()
+            }
             "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
             _ => false,
         },
@@ -151,13 +174,6 @@ pub(super) fn is_integer_value(keyword: &str, text: &str) -> bool {
         "bigInteger" => !text.contains(['.', 'e', 'E']),
         _ => false,
     }
-}
-
-pub(super) fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    if !text.ends_with('Z') {
-        return None;
-    }
-    rusty_smithy_parser::parse_rfc3339_timestamp(text)
 }
 
 // The Java decoder allows omitted padding but rejects partial or extra padding.

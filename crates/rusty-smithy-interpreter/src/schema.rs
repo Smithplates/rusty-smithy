@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use chrono::Datelike as _;
+use rusty_smithy_ast::EnumKind;
 use rusty_smithy_parser::{is_valid_number, parse_rfc3339_timestamp};
 
 mod equality;
 
 use crate::{
-    Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ShapeId, Traits, defaults, metadata, prelude, traits::Origins,
+    Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedMember,
+    ShapeId, Traits, defaults, enums::EnumMembership, metadata, prelude, traits::Origins,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -22,6 +23,12 @@ const RANGE: &str = "smithy.api#range";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
 type Patterns<'a> = HashMap<&'a str, Result<regress::Regex, regress::Error>>;
+
+#[derive(Default)]
+struct ValidationCache<'a> {
+    patterns: Patterns<'a>,
+    enums: EnumMembership<'a>,
+}
 
 struct Catalog {
     members: BTreeMap<String, Vec<ResolvedMember>>,
@@ -127,24 +134,16 @@ impl Model {
         Some(self.schema(target)?.kind)
     }
 
-    pub(super) fn matches_enum(&self, id: &str, members: &[ResolvedMember], value: &Value) -> bool {
-        members.iter().any(|member| {
-            self.schema_traits(&format!("{id}${}", member.name))
-                .get(ENUM_VALUE)
-                .is_some_and(|variant| metadata::are_equal(variant, value))
-        })
-    }
-
     /// Check resolved trait applications, ignoring unknown structure field warnings.
     /// [`Self::validate_indexes`] checks protocol member index values separately.
     ///
     /// # Errors
     /// Returns the first value that violates its trait schema.
     pub fn validate_trait_values(&self) -> Result<(), Kind> {
-        let mut patterns = Patterns::new();
+        let mut cache = ValidationCache::default();
         for (target, traits) in &self.traits {
             for (id, value) in traits {
-                self.visit_trait_value(target, id, value, &mut patterns, |_, kind| match kind {
+                self.visit_trait_value(target, id, value, &mut cache, |_, kind| match kind {
                     Kind::UnknownTraitField(..) => Ok(()),
                     _ => Err(kind),
                 })?;
@@ -172,13 +171,13 @@ impl Model {
             }
         }
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
-        let mut patterns = Patterns::new();
+        let mut cache = ValidationCache::default();
         for (target, id, origin) in ordered {
             self.visit_trait_value(
                 target,
                 id,
                 &self.traits[target][id],
-                &mut patterns,
+                &mut cache,
                 |index, kind| {
                     emit(Diagnostic {
                         kind,
@@ -196,7 +195,7 @@ impl Model {
         target: &str,
         id: &str,
         value: &'a Value,
-        patterns: &mut Patterns<'a>,
+        cache: &mut ValidationCache<'a>,
         mut report: impl FnMut(Option<usize>, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         // The protocol pass checks index values and the indexed marker's node type.
@@ -211,7 +210,7 @@ impl Model {
             id,
             index: None,
             report: &mut report,
-            patterns,
+            cache,
         };
         if matches!(id, LENGTH | RANGE)
             && let Value::Object(bounds) = value
@@ -222,7 +221,7 @@ impl Model {
         }
         if id == PATTERN
             && let Value::String(pattern) = value
-            && let Err(error) = compile_pattern(visitor.patterns, pattern)
+            && let Err(error) = compile_pattern(&mut visitor.cache.patterns, pattern)
         {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
             visitor.invalid(reason)?;
@@ -237,7 +236,7 @@ struct Visitor<'model, 'a, E> {
     id: &'a str,
     index: Option<usize>,
     report: &'a mut dyn FnMut(Option<usize>, Kind) -> Result<(), E>,
-    patterns: &'a mut Patterns<'model>,
+    cache: &'a mut ValidationCache<'model>,
 }
 
 impl<'model, E> Visitor<'model, '_, E> {
@@ -269,7 +268,16 @@ impl<'model, E> Visitor<'model, '_, E> {
         let valid = match (shape.kind, value) {
             ("list", _) => matches!(value, Value::Array(_)),
             ("map" | "structure" | "union", _) => matches!(value, Value::Object(_)),
-            ("enum" | "intEnum", _) => self.model.matches_enum(id, shape.members, value),
+            ("enum" | "intEnum", _) => {
+                let kind = if shape.kind == "enum" {
+                    EnumKind::String
+                } else {
+                    EnumKind::Integer
+                };
+                self.cache
+                    .enums
+                    .contains(self.model, shape.id, kind, shape.members, value)
+            }
             ("document", _) => return Ok(()),
             ("timestamp", Value::String(text)) => parse_timestamp(text).is_some(),
             ("timestamp", Value::Number(text)) => {
@@ -292,9 +300,13 @@ impl<'model, E> Visitor<'model, '_, E> {
                 .and_then(|traits| traits.get(id))
                 .or_else(|| shape.traits.get(id))
         };
-        if let Some(reason) =
-            constraint_error(self.model, self.patterns, shape.kind, value, effective)
-        {
+        if let Some(reason) = constraint_error(
+            self.model,
+            &mut self.cache.patterns,
+            shape.kind,
+            value,
+            effective,
+        ) {
             self.invalid(format!("{path}: {reason}"))?;
         }
         match value {
@@ -580,13 +592,18 @@ fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<String>
     let Value::Object(bounds) = bounds else {
         return None;
     };
-    for (name, invalid) in [("min", Ordering::Less), ("max", Ordering::Greater)] {
-        let Some(limit) = bounds
-            .get(name)
-            .and_then(|value| numeric_bound(constraint, value))
-        else {
-            continue;
-        };
+    // A malformed bound belongs to definition validation, even with a usable peer.
+    let read_bound = |name| match bounds.get(name) {
+        Some(value) => numeric_bound(constraint, value).map(Some),
+        None => Some(None),
+    };
+    let min = read_bound("min")?;
+    let max = read_bound("max")?;
+    for (name, invalid, limit) in [
+        ("min", Ordering::Less, min),
+        ("max", Ordering::Greater, max),
+    ] {
+        let Some(limit) = limit else { continue };
         if match actual {
             "NaN" => {
                 return Some(format!(

@@ -119,6 +119,8 @@ fn reports_inherited_indexed_on_non_service_at_its_origin() {
 
 #[test_case("", "requires min or max"; "missing bounds")]
 #[test_case("(min: false)", "$.min: expected bigDecimal"; "malformed bound")]
+#[test_case("(min: false, max: 1)", "$.min: expected bigDecimal"; "malformed minimum with usable maximum")]
+#[test_case("(min: 1, max: \"NaN\")", "$.max: expected bigDecimal"; "malformed maximum with usable minimum")]
 fn reports_invalid_range_without_rejecting_nan_again(annotation: &str, expected: &str) {
     let source = format!("{HEADER}@trait @range{annotation} double t\n@t(\"NaN\") string S");
     let doc = parse_document(&source).unwrap();
@@ -126,12 +128,36 @@ fn reports_invalid_range_without_rejecting_nan_again(annotation: &str, expected:
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
+    assert_eq!(
+        &source[finding.primary.span.clone()],
+        format!("@range{annotation}")
+    );
     assert!(
         matches!(
             &finding.kind,
             DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
                 if trait_id == "smithy.api#range" && reason.contains(expected)
         ),
+        "{finding:?}"
+    );
+}
+
+#[test_case("(min: false, max: 1)", "\"wide\"", "$.min: expected long"; "malformed minimum suppresses maximum violation")]
+#[test_case("(min: 2, max: 1.5)", "\"x\"", "$.max: expected long"; "fractional maximum suppresses minimum violation")]
+fn reports_invalid_length_without_rejecting_trait_again(bounds: &str, wire: &str, expected: &str) {
+    let source = format!("{HEADER}@trait @length{bounds} string t\n@t({wire}) string S");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("length", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        &source[finding.primary.span.clone()],
+        format!("@length{bounds}")
+    );
+    assert!(
+        matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason, .. }
+            if trait_id == "smithy.api#length" && reason.starts_with(expected)),
         "{finding:?}"
     );
 }
@@ -378,6 +404,8 @@ fn validates_bound_definition(
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2016-12-31T12:34:60Z\"", MetadataValue::String("2016-12-31T12:34:60Z".into()), "expected timestamp"; "leap second outside last UTC minute")]
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-01-01T23:59:60Z\"", MetadataValue::String("2020-01-01T23:59:60Z".into()), "expected timestamp"; "leap second on wrong UTC date")]
 #[test_case("@trait timestamp t", "\"2016-12-31T23:59:60Z\"", "\"2020-12-31T23:59:60Z\"", MetadataValue::String("2020-12-31T23:59:60Z".into()), "expected timestamp"; "leap second on unrecorded UTC date")]
+#[test_case("@mixin enum Base { INFERRED\n INHERITED = \"wire\"\n}\nenum E with [Base] { APPLIED }\napply E$APPLIED @enumValue(\"explicit\")\n@trait list t { member: E }", r#"["INFERRED","wire","explicit","wire"]"#, r#"["INFERRED","wire","explicit","INHERITED"]"#, MetadataValue::Array(["INFERRED","wire","explicit","INHERITED"].map(|s| MetadataValue::String(s.into())).into()), "$[3]: expected enum value"; "indexed effective string enum values")]
+#[test_case("intEnum E { ZERO = -0\n HI = 2147483647\n LO = -2147483648\n}\n@trait list t { member: E }", "[0,2147483647,-2147483648,0]", "[0,2147483647,-2147483648,0.0]", MetadataValue::Array(["0","2147483647","-2147483648","0.0"].map(|s| MetadataValue::Number(s.into())).into()), "$[3]: expected intEnum value"; "indexed intEnum values preserve integer node kind")]
 fn rejects_invalid_values_across_interchange(
     schema: &str,
     valid: &str,
@@ -557,6 +585,7 @@ fn interchange_checks_id_refs(invalid: &str, reason: &str) {
 #[test_case("example.schema#f", "0", "\"Infinity\"", "range max"; "special float")]
 #[test_case("example.schema#p", "\"ok\"", "\"no\"", "does not match pattern"; "pattern")]
 #[test_case("smithy.api#auth", "[\"smithy.api#noAuth\"]", "[\"smithy.api#noAuth\",\"smithy.api#noAuth\"]", "duplicate item"; "prelude uniqueness")]
+#[test_case("smithy.api#trait", r#"{"breakingChanges":[{"change":"add"},{"change":"add"}]}"#, r#"{"breakingChanges":[{"change":"add"},{"change":"ADD"}]}"#, "$.breakingChanges[1].change: expected enum value"; "private prelude enum membership")]
 fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: &str) {
     let json = format!(
         r#"{{"smithy":"2.0","shapes":{{
@@ -572,6 +601,25 @@ fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: 
     assert!(to_idl(&model).is_ok());
     let error = from_json_ast(&json.replace("VALUE", invalid)).unwrap_err();
     assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn checks_repeated_last_wire_value_of_wide_enum() {
+    let mut source = format!("{HEADER}enum E {{\n");
+    for i in 0..1024 {
+        writeln!(source, "v{i}").unwrap();
+    }
+    let values = vec![r#""v1023""#; 1024].join(",");
+    write!(
+        source,
+        "}}\n@trait list t {{ member: E }}\n@t([{values}]) string S"
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("enum", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
 }
 
 #[test]

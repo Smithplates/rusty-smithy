@@ -68,6 +68,26 @@ fn matches_java(source: &str) {
     );
 }
 
+#[test_case("2020-01-01T23:59:60Z"; "unrecorded leap second")]
+#[test_case("2020-01-01t23:59:60Z"; "lowercase separator")]
+fn preserves_timestamp_default_interchange(timestamp: &str) {
+    let assembled = model(&format!(
+        "namespace example\n@default(\"{timestamp}\") timestamp S"
+    ));
+    assert_eq!(
+        assembled.traits["example#S"]["smithy.api#default"],
+        MetadataValue::String(timestamp.into())
+    );
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+    assert_eq!(
+        model(&to_idl(&assembled).unwrap()["example.smithy"]),
+        assembled
+    );
+}
+
 #[test_case(0, "missing"; "missing inherited value")]
 #[test_case(1, "4"; "disagrees with root")]
 #[test_case(2, "\"3\""; "wrong scalar")]
@@ -158,6 +178,8 @@ fn equivalent_to_annotation(target: &str, value: &str) {
 #[test_case("structure S { field: Double = \"1\"\n}"; "quoted number")]
 #[test_case("structure S { field: Timestamp = \"bad\"\n}"; "timestamp")]
 #[test_case("structure S { field: Timestamp = \"2020-01-01T00:00:00+01:00\"\n}"; "timestamp offset")]
+#[test_case("@default(\"2020-01-01T00:00:00z\") timestamp S"; "timestamp lowercase utc")]
+#[test_case("@default(\"2020-01-01 00:00:00Z\") timestamp S"; "timestamp space separator")]
 #[test_case("structure S { field: Document = [1]\n}"; "nonempty document")]
 #[test_case("@default(null) string A"; "null root")]
 #[test_case("@default([1]) list L { member: Integer }"; "nonempty list")]

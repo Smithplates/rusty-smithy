@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::EnumKind;
 
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
+    Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember, ResolvedShape,
+    SourceRange,
     aggregate::{Aggregate, Origin},
 };
 
@@ -11,6 +12,57 @@ use crate::{
 pub const ENUM_VALUE: &str = "smithy.api#enumValue";
 /// Implicit target of enum members.
 pub const UNIT: &str = "smithy.api#Unit";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum WireValue<'a> {
+    String(&'a str),
+    Integer(i32),
+}
+
+fn wire_value(kind: EnumKind, value: &MetadataValue) -> Option<WireValue<'_>> {
+    match (kind, value) {
+        (EnumKind::String, MetadataValue::String(text)) if !text.is_empty() => {
+            Some(WireValue::String(text))
+        }
+        (EnumKind::Integer, MetadataValue::Number(text)) => {
+            text.parse().ok().map(WireValue::Integer)
+        }
+        _ => None,
+    }
+}
+
+/// Index effective values lazily for one validation pass over an immutable model.
+#[derive(Default)]
+pub(super) struct EnumMembership<'a> {
+    by_shape: HashMap<&'a str, HashSet<WireValue<'a>>>,
+}
+
+impl<'a> EnumMembership<'a> {
+    pub(super) fn contains(
+        &mut self,
+        model: &'a Model,
+        id: &'a str,
+        kind: EnumKind,
+        members: &[ResolvedMember],
+        value: &MetadataValue,
+    ) -> bool {
+        let Some(key) = wire_value(kind, value) else {
+            return false;
+        };
+        self.by_shape
+            .entry(id)
+            .or_insert_with(|| {
+                members
+                    .iter()
+                    .filter_map(|member| {
+                        let traits = model.schema_traits(&format!("{id}${}", member.name));
+                        wire_value(kind, traits.get(ENUM_VALUE)?)
+                    })
+                    .collect()
+            })
+            .contains(&key)
+    }
+}
 
 impl Model {
     pub(super) fn infer_enum_values(&mut self) {
@@ -95,27 +147,15 @@ impl<T> EnumValues<T> {
         value: Option<&MetadataValue>,
         location: T,
     ) -> Result<(), (DiagnosticKind, Option<&T>)> {
-        let key = match (self.kind, value) {
-            (EnumKind::String, Some(MetadataValue::String(text))) if !text.is_empty() => {
-                text.clone()
-            }
-            (EnumKind::String, _) => {
-                return Err((
-                    DiagnosticKind::InvalidEnumValue(id.into(), "nonempty string"),
-                    None,
-                ));
-            }
-            (EnumKind::Integer, value) => {
-                let invalid = || {
-                    (
-                        DiagnosticKind::InvalidEnumValue(id.into(), "signed 32-bit integer"),
-                        None,
-                    )
+        let key = match value.and_then(|value| wire_value(self.kind, value)) {
+            Some(WireValue::String(text)) => text.to_owned(),
+            Some(WireValue::Integer(number)) => number.to_string(),
+            None => {
+                let expected = match self.kind {
+                    EnumKind::String => "nonempty string",
+                    EnumKind::Integer => "signed 32-bit integer",
                 };
-                let Some(MetadataValue::Number(text)) = value else {
-                    return Err(invalid());
-                };
-                text.parse::<i32>().map_err(|_| invalid())?.to_string()
+                return Err((DiagnosticKind::InvalidEnumValue(id.into(), expected), None));
             }
         };
         match self.seen.entry(key) {
