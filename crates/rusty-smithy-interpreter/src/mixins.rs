@@ -768,18 +768,9 @@ impl Model {
         let mut replay = Self {
             shapes: self.shapes.clone(),
             traits: self.traits.clone(),
+            introduced_bindings: self.introduced_bindings.clone(),
             ..Self::default()
         };
-        for (id, local) in &self.introduced_bindings {
-            let Some(shape) = replay.shapes.get_mut(id) else {
-                return Err(Kind::MixinConflict(id.clone()));
-            };
-            // Composition deduplicates across parents and would hide local duplicates.
-            if let ResolvedShape::Operation(operation) = local {
-                operation.validate_unique_errors(id)?;
-            }
-            shape.clone_from(local);
-        }
         for (target, names) in &self.inherited {
             if let Some(values) = replay.traits.get_mut(target) {
                 values.retain(|key, _| !names.contains(key));
@@ -819,6 +810,8 @@ impl Model {
     }
 
     /// Expand the ordered mixin relationships of a decoded JSON AST.
+    /// Reuse introduced bindings for shapes with mixins in the new graph.
+    /// Shapes whose mixins are removed keep their effective bindings.
     /// Leave the model unchanged on error.
     ///
     /// # Errors
@@ -831,6 +824,7 @@ impl Model {
         let mut staged = Self {
             shapes: self.shapes.clone(),
             traits: self.traits.clone(),
+            introduced_bindings: self.introduced_bindings.clone(),
             ..Self::default()
         };
         staged.expand_mixins_in_place(parents)?;
@@ -842,7 +836,8 @@ impl Model {
         Ok(())
     }
 
-    /// Expand the ordered mixin relationships, consuming this model.
+    /// Expand the ordered mixin relationships as in [`Self::expand_mixins`],
+    /// consuming this model.
     ///
     /// # Errors
     /// Returns the first expansion error, as in [`Self::expand_mixins`].
@@ -869,6 +864,7 @@ impl Model {
             |id| matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_))),
             |_, kind| Err(kind),
         )?;
+        self.restore_introduced_bindings(&parents)?;
         inherit_shape_traits(
             &mut self.traits,
             &ordered,
@@ -892,6 +888,28 @@ impl Model {
         self.mixins = direct_parents(&parents);
         self.inherited = sources.inherited;
         self.infer_enum_values(&sources.defaults.failed_enum_values, &HashSet::new());
+        Ok(())
+    }
+
+    fn restore_introduced_bindings(&mut self, parents: &Parents<'_>) -> Result<(), Kind> {
+        for (id, local) in std::mem::take(&mut self.introduced_bindings) {
+            if parents.get(id.as_str()).is_none_or(Vec::is_empty) {
+                continue;
+            }
+            let Some(shape) = self.shapes.get_mut(&id).filter(|shape| {
+                matches!(
+                    local,
+                    ResolvedShape::Operation(_) | ResolvedShape::Service(_)
+                ) && shape.keyword() == local.keyword()
+            }) else {
+                return Err(Kind::MixinConflict(id));
+            };
+            // Composition deduplicates across parents and would hide local duplicates.
+            if let ResolvedShape::Operation(operation) = &local {
+                operation.validate_unique_errors(&id)?;
+            }
+            *shape = local;
+        }
         Ok(())
     }
 

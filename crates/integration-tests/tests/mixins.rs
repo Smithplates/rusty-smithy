@@ -2198,3 +2198,69 @@ fn failed_public_expansion_can_be_retried() {
         );
     }
 }
+
+#[test_case(true, Some("Base"), "one"; "mutable same graph")]
+#[test_case(false, Some("Base"), "one"; "consuming same graph")]
+#[test_case(true, Some("Other"), "two"; "mutable replaced parent")]
+#[test_case(false, Some("Other"), "two"; "consuming replaced parent")]
+#[test_case(true, None, "one"; "mutable empty graph")]
+#[test_case(false, None, "one"; "consuming empty graph")]
+fn reexpands_introduced_service_bindings(mutable: bool, parent: Option<&str>, version: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin service Base {{ version: \"one\" }}\n\
+         @mixin service Other {{ version: \"two\" }}\n\
+         service Child with [Base] {{}}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    let parents = parent
+        .map(|name| ("example#Child".into(), vec![format!("example#{name}")]))
+        .into_iter()
+        .collect();
+    if mutable {
+        model.expand_mixins(&parents).unwrap();
+    } else {
+        model = model.into_expanded_mixins(&parents).unwrap();
+    }
+    let ResolvedShape::Service(child) = &model.shapes["example#Child"] else {
+        panic!("expected service");
+    };
+    assert_eq!(child.version.as_deref(), Some(version));
+    if parent.is_some() {
+        let ResolvedShape::Service(local) = &model.introduced_bindings["example#Child"] else {
+            panic!("expected introduced service bindings");
+        };
+        assert_eq!(local.version, None);
+    } else {
+        assert!(model.introduced_bindings.is_empty());
+    }
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let output = to_idl(&model).unwrap();
+    let reload = parse_document(&output["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("reload", &reload)]).unwrap(), model);
+}
+
+#[test]
+fn failed_reexpansion_preserves_introduced_service_bindings() {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin service Base {{ version: \"one\" }}\n\
+         @mixin service Other {{ version: \"two\" }}\n\
+         service Child with [Base] {{}}\nservice Last {{}}"
+    ))
+    .unwrap();
+    let original = assemble(&[("api", &doc)]).unwrap();
+    let mut model = original.clone();
+    let invalid = BTreeMap::from([
+        ("example#Child".into(), vec!["example#Other".into()]),
+        ("example#Last".into(), vec!["example#Missing".into()]),
+    ]);
+    let expected = Kind::UnknownTarget("example#Missing".into());
+    assert_eq!(model.expand_mixins(&invalid), Err(expected.clone()));
+    assert_eq!(model, original);
+    assert_eq!(
+        original.clone().into_expanded_mixins(&invalid),
+        Err(expected)
+    );
+    model.expand_mixins(&original.mixins).unwrap();
+    assert_eq!(model, original);
+}

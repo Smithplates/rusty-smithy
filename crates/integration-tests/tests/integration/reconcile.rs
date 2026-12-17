@@ -330,18 +330,26 @@ fn partial_witness_private_elision(reverse: bool) {
     assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
 }
 
-#[test_case(false, ""; "A before B")]
-#[test_case(true, ""; "B before A")]
-#[test_case(false, "with [Base]"; "mixed A before B")]
-#[test_case(true, "with [Base]"; "mixed B before A")]
-fn preserves_first_operation_error_order(reverse: bool, parents: &str) {
+#[test_case(false, "", "B A", &[]; "A before B")]
+#[test_case(true, "", "B A", &[]; "B before A")]
+#[test_case(false, "with [Base]", "B A", &["example#A", "example#B"]; "mixed A before B")]
+#[test_case(true, "with [Base]", "B A", &["example#B", "example#A"]; "mixed B before A")]
+#[test_case(false, "with [Base]", "B A C", &["example#A", "example#B", "example#C"]; "explicit inherited error at end")]
+#[test_case(false, "with [Base]", "B C A", &["example#A", "example#C", "example#B"]; "explicit inherited error in middle")]
+#[test_case(false, "with [Base]", "A C B", &["example#A", "example#C", "example#B"]; "explicit inherited error without effective reorder")]
+fn preserves_first_operation_error_order(
+    reverse: bool,
+    parents: &str,
+    repeat: &str,
+    introduced: &[&str],
+) {
     let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
     let errors = doc(
         "@error(\"client\") structure A {}\n@error(\"server\") structure B {}\n\
          @error(\"client\") structure C {}\n@mixin operation Base { errors: [C] }",
     );
     let a = doc(&format!("operation O {parents} {{ errors: [A B] }}"));
-    let b = doc(&format!("operation O {parents} {{ errors: [B A] }}"));
+    let b = doc(&format!("operation O {parents} {{ errors: [{repeat}] }}"));
     let mut files = [("errors", &errors), ("a", &a), ("b", &b)];
     if reverse {
         files.swap(1, 2);
@@ -361,7 +369,7 @@ fn preserves_first_operation_error_order(reverse: bool, parents: &str) {
         let ResolvedShape::Operation(local) = &model.introduced_bindings["example#O"] else {
             panic!("expected introduced operation bindings");
         };
-        assert_eq!(local.errors, expected);
+        assert_eq!(local.errors, introduced);
     }
     assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
     let output = to_idl(&model).unwrap();
