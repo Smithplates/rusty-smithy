@@ -26,9 +26,11 @@ impl Step<'_> {
     }
 }
 
+type Bindings<'a> = BTreeMap<&'a str, Rc<Matches>>;
+
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
-    bindings: BTreeMap<&'a str, Rc<Matches>>,
+    bindings: Rc<Bindings<'a>>,
     writes: usize,
 }
 
@@ -43,6 +45,7 @@ struct Path<'a> {
 struct Frame<'a> {
     source: Source<'a>,
     tail: Path<'a>,
+    before_read: Option<Rc<Bindings<'a>>>,
     writes: usize,
     seen: BTreeSet<(usize, usize)>,
 }
@@ -59,6 +62,7 @@ impl<'a> Frame<'a> {
         Self {
             source,
             tail,
+            before_read: None,
             writes: 0,
             seen: BTreeSet::new(),
         }
@@ -88,7 +92,21 @@ impl<'a> Frame<'a> {
     fn resume(&mut self, context: &mut Context<'a>, index: usize) -> Option<(usize, Path<'a>)> {
         let receiver = Some(index);
         match &mut self.source {
-            Source::Shapes(values) => Some((values.next()?, self.tail)),
+            Source::Shapes(values) => {
+                let i = values.next()?;
+                // A read ignores the sibling shape. Once a complete pass leaves
+                // the same bindings, replaying it cannot change the result.
+                // A suspended receiver can still observe new discoveries.
+                if self.tail.receiver.is_none()
+                    && matches!(self.tail.steps.first(), Some(Step::Get(_)))
+                {
+                    if self.before_read.as_ref() == Some(&context.bindings) {
+                        return None;
+                    }
+                    self.before_read = Some(Rc::clone(&context.bindings));
+                }
+                Some((i, self.tail))
+            }
             Source::Union(i, args) => {
                 self.seen.clear();
                 Some((
@@ -128,12 +146,12 @@ impl<'a> Frame<'a> {
 pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) -> Matches {
     let mut context = Context {
         graph,
-        bindings: BTreeMap::new(),
+        bindings: Rc::default(),
         writes: 0,
     };
     let mut result = Matches::new();
     for &start in starts {
-        context.bindings.clear();
+        Rc::make_mut(&mut context.bindings).clear();
         context.writes += 1;
         context.collect(start, steps, &mut result);
         if matches!(steps.first(), Some(Step::Root(..))) {
@@ -235,7 +253,7 @@ impl<'a> Context<'a> {
                         let values = self.capture(i, arg);
                         // Nested captures may have changed the binding during evaluation.
                         if self.bindings.get(name) != Some(&values) {
-                            drop(self.bindings.insert(name, values));
+                            drop(Rc::make_mut(&mut self.bindings).insert(name, values));
                             self.writes += 1;
                         }
                         true

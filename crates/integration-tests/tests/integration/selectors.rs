@@ -155,6 +155,11 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure $fields(> member) [var|fields='']", "@mark structure S with [Missing] {}", true; "anonymous member projection has no text")]
 #[test_case("structure $fields(> member) [var|fields|(first)='']", "@mark structure S with [Missing] {}", true; "first anonymous member has no text")]
 #[test_case("structure $fields(> member) [var|fields]", "@mark structure S with [Missing] {}", false; "anonymous member still satisfies capture presence")]
+#[test_case("structure $s(*) :test(> member [var|s])", "@mark structure S with [Missing] {}", false; "anonymous member reads outer capture")]
+#[test_case("structure $s(*) :test(> member [@var|s: @{id|name}=S])", "@mark structure S with [Missing] {}", false; "anonymous member scopes over captured owner")]
+#[test_case("structure $s(*) :test(> member [@: S = @{var|s|id|name}])", "@mark structure S with [Missing] {}", false; "anonymous member reads scoped capture operand")]
+#[test_case("structure $s(*) $fields(> member) [@var|fields: @{var|s|id|name}=S]", "@mark structure S with [Missing] {}", false; "captured anonymous member retains outer bindings")]
+#[test_case("structure $s(*) :test(> member [@: @{var|s|id|name}=S && @{id}=''])", "@mark structure S with [Missing] {}", true; "scope with capture does not invent anonymous ID")]
 #[test_case("structure:test(> member) [id|name=Other]", "@mark structure S with [Missing] {}", true; "failed mixin cannot change consumer id")]
 #[test_case("resource:test(-[put]->) [trait|sensitive]", "@mark resource S { put: Missing }", true; "missing put cannot supply an owner trait")]
 #[test_case("resource:test(-[put]->)", "resource Other { put: Missing }\n@mark resource S {}", true; "missing put belongs to another resource")]
@@ -587,6 +592,8 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("structure $x(> member) :test(${x} $s(*) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", None; "write invalidates read continuation")]
 #[test_case("structure $x(> member) :test(${x} :test($s(*)) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", None; "nested write invalidates read continuation")]
 #[test_case("structure $x(> member) :test(${x} ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", None; "failed suffix writes require replay")]
+#[test_case("structure $x(> member) :not(${x} ${x} $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "failed reads leave the last member bound")]
+#[test_case("structure $x(> member) :test(${x} ${x} $s(*) member) [var|s|id|member=a]", "@mark structure A { a: String, b: String }", None; "successful reads stop at the first write")]
 #[test_case("structure $x(> member) :test(${x} $s(*) > string :test([var|s|id|member=b]))", "@mark structure A { a: String, b: String }", None; "shared predicate input sees next binding generation")]
 #[test_case("structure $x(> member) :test(${x} > string :test(:is([var|s], $s(*) integer)))", "@mark structure A { a: String, b: String }", None; "failed predicate writes are visible on retry")]
 #[test_case("service :test(:topdown(*, $s(*) integer) operation) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", Some("example#Api"); "topdown resumes after rejected parent")]
@@ -900,6 +907,7 @@ fn topdown_shares_deep_resource_subtrees(selector: &str) {
 #[test_case(""; "read only")]
 #[test_case("$s(integer) "; "redundant empty capture")]
 #[test_case("$s(${x}) "; "redundant nonempty capture")]
+#[test_case("$s(*) "; "alternating member capture")]
 fn repeated_variable_reads_share_failed_continuations(store: &str) {
     let reads = "${x} ".repeat(40);
     check_marked_selector(

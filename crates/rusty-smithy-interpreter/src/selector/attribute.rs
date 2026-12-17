@@ -56,15 +56,15 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 impl Part<'_> {
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
         match (self, segment) {
+            // Bindings belong to the traversal, even on an anonymous recovery vertex.
+            (Self::Shape(_, bindings), Key("var")) if out.is_empty() => {
+                out.push(Self::Variables(bindings));
+            }
             (Self::Shape(vertex, _), _) if vertex.id.is_empty() => {}
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(Self::Id(&vertex.id));
             }
             (Self::Shape(vertex, _), Key("trait")) => out.push(Self::Traits(vertex.traits)),
-            // Every captured shape sees the same bindings.
-            (Self::Shape(_, bindings), Key("var")) if out.is_empty() => {
-                out.push(Self::Variables(bindings));
-            }
             (Self::Variables(Some(context)), Key(name)) => {
                 out.extend(
                     context
@@ -234,7 +234,7 @@ impl Attribute<'_> {
     }
 
     pub(super) fn matches(&self, vertex: &Vertex<'_>, context: Option<&Context<'_>>) -> bool {
-        if vertex.id.is_empty() {
+        if vertex.id.is_empty() && !self.uses_variables() {
             return false;
         }
         let root = Part::Shape(vertex, context);
