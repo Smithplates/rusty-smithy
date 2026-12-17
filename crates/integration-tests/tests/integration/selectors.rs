@@ -238,6 +238,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :test(:root(operation:not(-[error]-> [trait|error=other])) operation))", MISSING_ERROR, false; "nonterminal root can negate impossible error")]
 #[test_case("operation:test(-[error]-> :not(:recursive(:is(< operation, -[error]-> [trait|documentation])) structure))", MISSING_ERROR, true; "second recursive step retains possible documentation")]
 #[test_case("operation:test(-[error]-> :recursive(< operation -[error]-> [trait|error]) structure)", MISSING_ERROR, false; "recursive return checks both fresh values")]
+#[test_case(&format!("operation {} operation", nested_selector(24, ":is(operation, structure) ", ":is(-[error]->, [trait|error] < operation)")), MISSING_ERROR, false; "nested recursive choices share transitions and continuations")]
+#[test_case("operation:test(-[error]-> [trait|(length)|missing ?= false])", MISSING_ERROR, false; "unknown trait count has no properties")]
+#[test_case("operation:test(-[error]-> :not([trait|(length)|missing ?= true]))", MISSING_ERROR, false; "unknown trait count cannot supply a property")]
 #[test_case(&format!("operation:test(-[error]-> :not({} [trait|documentation]))", nested_selector(24, ":is(operation, structure) ", ":is(< operation, -[error]->)")), MISSING_ERROR, true; "nested recursive cycle shares possible frontiers")]
 #[test_case("operation:test(-[error]-> :not(:recursive([trait|error=client]) [trait|error=server]))", MISSING_ERROR, false; "recursive filter cannot switch error values")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client] :recursive([trait|error=client]) structure, [trait|error=server]))", MISSING_ERROR, false; "recursive filter retains client assumption")]
@@ -1009,6 +1012,7 @@ fn membership_with_missing_error(count: usize, selector: &str) {
 #[test_case(256, ":root(operation)"; "direct 256")]
 #[test_case(512, ":root(operation)"; "direct 512")]
 #[test_case(512, ":recursive(:is(-[trait]->, <-[trait]-)) < operation"; "recursive trait hub 512")]
+#[test_case(1024, ":recursive(:is([trait|error] -[trait]->, <-[trait]-)) < operation"; "filtered recursive trait hub 1024")]
 fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
     check_distinct_errors(count, &format!("operation -[error]-> {suffix}"));
 }
