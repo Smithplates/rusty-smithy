@@ -1,17 +1,17 @@
 use base64::prelude::{BASE64_STANDARD, Engine};
 use chrono::{DateTime, Datelike};
-use rusty_smithy_ast::{Node, NodeKind};
+use rusty_smithy_ast::NodeKind;
 
 use super::{Kind, ParseError, Parser};
 use crate::lexer::StringTag;
 use crate::literal::raw_content;
 
 impl Parser<'_> {
-    pub(super) fn parse_tagged_node(
+    pub(super) fn parse_tagged_literal(
         &mut self,
         is_shorthand_value: bool,
-    ) -> Result<Node, ParseError> {
-        let tag_start = self.advance().start;
+    ) -> Result<NodeKind, ParseError> {
+        let _ = self.advance();
         let name = self.expect(Kind::Identifier, "expected tag name after #")?;
         let tag = StringTag::from_name(&self.source[name.clone()]);
         self.skip_space();
@@ -51,11 +51,7 @@ impl Parser<'_> {
                 });
             }
         };
-        let _ = self.advance();
-        Ok(Node {
-            span: tag_start..self.current.span.start,
-            kind: value,
-        })
+        Ok(value)
     }
 }
 
