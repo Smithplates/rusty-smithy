@@ -273,16 +273,16 @@ impl Applications {
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
             .map(|(target, values)| {
-                if let Some((_, location)) = values.get(defaults::ID) {
-                    drop(defaults.locations.insert(target.clone(), location.clone()));
-                }
-                (
-                    target,
-                    values
-                        .into_iter()
-                        .map(|(id, (value, _))| (id, value))
-                        .collect(),
-                )
+                let traits = values
+                    .into_iter()
+                    .map(|(id, (value, location))| {
+                        if id == defaults::ID {
+                            drop(defaults.locations.insert(target.clone(), location));
+                        }
+                        (id, value)
+                    })
+                    .collect();
+                (target, traits)
             })
             .collect();
         (traits, defaults)

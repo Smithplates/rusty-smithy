@@ -591,7 +591,7 @@ fn assemble_model<'d, E>(
         metadata: BTreeMap::new(),
         traits,
     };
-    model.check_aggregates(&ordered, emit)?;
+    model.check_aggregates(&ordered, &defaults.locations, emit)?;
     model.check_defaults(&ordered, &defaults, &enum_values, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)

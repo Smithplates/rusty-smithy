@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{SimpleType, Target};
 
@@ -37,6 +37,7 @@ impl Model {
     pub(super) fn check_aggregates<E>(
         &self,
         ordered: &[IndexedShape<'_>],
+        default_locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
@@ -56,6 +57,12 @@ impl Model {
             }
             let name = &shape.name.span;
             for (index, kind) in self.aggregate_errors(id, rejected_members) {
+                let related = match &kind {
+                    DiagnosticKind::InvalidDefaultTarget(target) => {
+                        default_locations.get(target).cloned()
+                    }
+                    _ => None,
+                };
                 let span = index
                     .and_then(|i| shape.kind.members().get(i))
                     .map_or(name, |member| match (&kind, &member.target) {
@@ -71,7 +78,7 @@ impl Model {
                 emit(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, span),
-                    related: None,
+                    related,
                 })?;
             }
             if recursive.contains(id) {

@@ -139,6 +139,33 @@ fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
     assert!(error.message.contains(reason), "{error}");
 }
 
+#[test_case("U$next", "next", ""; "cross file union member")]
+#[test_case("U", "U", ""; "cross file union shape")]
+#[test_case("U$next", "next", "\napply U$next @default(\"x\")"; "first of equal applications")]
+fn relates_invalid_default_to_effective_application(target: &str, name: &str, extra: &str) {
+    let declaration = "namespace a\nunion U { next: String }";
+    let application = format!("namespace a\napply {target} @default(\"x\")");
+    let shapes = parse_document(declaration).unwrap();
+    let applied = parse_document(&application).unwrap();
+    let later = parse_document(&format!("namespace a{extra}")).unwrap();
+    let report = assemble_with_diagnostics(&[
+        ("shapes", &shapes),
+        ("applied", &applied),
+        ("later", &later),
+    ]);
+    assert_eq!(report.diagnostics.len(), 1);
+    let diagnostic = &report.diagnostics[0];
+    assert_eq!(
+        diagnostic.kind,
+        DiagnosticKind::InvalidDefaultTarget(format!("a#{target}"))
+    );
+    assert_eq!(diagnostic.primary.source, "shapes");
+    assert_eq!(&declaration[diagnostic.primary.span.clone()], name);
+    let related = diagnostic.related.as_ref().unwrap();
+    assert_eq!(related.source, "applied");
+    assert_eq!(&application[related.span.clone()], "@default(\"x\")");
+}
+
 #[test_case(
     "structure Wrapper { @required item: Loop }\nstructure Loop { @required next: Loop }",
     &["Loop"]; "acyclic required wrapper"

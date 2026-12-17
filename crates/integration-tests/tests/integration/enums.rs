@@ -425,7 +425,9 @@ fn reports_illegal_default_on_invalid_enum_member(body: &str, invalid_target: bo
     assert_eq!(default.kind, DiagnosticKind::InvalidDefaultTarget(id));
     assert_eq!(default.primary.source, "invalid");
     assert_eq!(&source[default.primary.span.clone()], name);
-    assert!(default.related.is_none());
+    let application = default.related.as_ref().unwrap();
+    assert_eq!(application.source, "invalid");
+    assert_eq!(&source[application.span.clone()], "@default(\"x\")");
     assert_eq!(assemble(&files).unwrap_err(), first.clone().into());
 }
 
