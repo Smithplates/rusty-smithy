@@ -1055,6 +1055,55 @@ service Api {{ operations: [Missing], resources: [R] }}
     );
 }
 
+#[test_case(false, ":test(-[resource]-> resource[id|name=R])", true; "self containment cannot support a direct test")]
+#[test_case(false, ":not(-[resource]-> resource[id|name=R])", true; "self containment still defeats negation")]
+#[test_case(false, ":not(:not(-[resource]-> resource[id|name=R]))", true; "self containment cannot support double negation")]
+#[test_case(true, ":test(-[resource]-> resource[id|name=S] -[resource]-> resource[id|name=R])", true; "multi-node cycle cannot support a direct test")]
+#[test_case(true, ":not(-[resource]-> resource[id|name=S] -[resource]-> resource[id|name=R])", true; "multi-node cycle still defeats negation")]
+#[test_case(true, ":not(:not(-[resource]-> resource[id|name=S] -[resource]-> resource[id|name=R]))", true; "multi-node cycle cannot support double negation")]
+#[test_case(true, ":test(-[resource]-> resource[id|name=Sibling])", false; "unrelated sibling still supplies evidence")]
+#[test_case(true, ":test(-[resource]-> resource[id|name=S] -[resource]-> resource[id|name=Leaf])", false; "valid children on both cycle vertices still supply evidence")]
+fn declared_operation_evidence_checks_resource_cycles(
+    multi_node: bool,
+    predicate: &str,
+    rejected: bool,
+) {
+    let selector =
+        format!("service:test(-[operation]-> operation) -[resource]-> resource{predicate}");
+    let (children, other_resources) = if multi_node {
+        (
+            "S, Sibling",
+            "resource S { resources: [R, Leaf] }\nresource Leaf {}\nresource Sibling {}",
+        )
+    } else {
+        ("R", "")
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+@mark resource R {{ resources: [{children}] }}
+{other_resources}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::ResourceCycle("example#R".into()), "R"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#R".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("", "-[resource]-> resource:not(-[identifier]-> *)", true; "child omits parent identifier")]
 #[test_case(
     "", ":is(-[resource]-> resource, :not(-[resource]-> resource) :root(resource[id|name=Child]))",

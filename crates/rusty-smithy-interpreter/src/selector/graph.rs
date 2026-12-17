@@ -266,6 +266,14 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+        let Ok(()) = model.check_containment(&mut |id, edge, _| {
+            mark_uncertain(
+                self.ids[id],
+                relationship_label(edge.role),
+                self.ids.get(edge.target).copied(),
+            );
+            Ok::<_, Infallible>(())
+        });
         self.mark_invalid_resource_bindings(model, mark_uncertain);
         if !self.rejected_member_edges.is_empty() {
             valid
