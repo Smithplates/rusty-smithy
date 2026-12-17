@@ -1,6 +1,8 @@
 //! Member index assembly before the public 2.1 version gate opens.
 
-use rusty_smithy_ast::{Document, ShapeKind, SpannedText, StatementKind};
+use rusty_smithy_ast::{
+    Document, OperationIo, OperationPropertyKind as Property, ShapeKind, SpannedText, StatementKind,
+};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, assemble, assemble_with_diagnostics,
 };
@@ -33,10 +35,18 @@ fn indexed(source: &str, digits: &str) -> Document {
     let StatementKind::Shape(shape) = &mut document.statements.last_mut().unwrap().kind else {
         panic!("expected shape")
     };
+    let kind = match &mut shape.kind {
+        ShapeKind::Operation { properties, .. } => match &mut properties[0].kind {
+            Property::Input(OperationIo::Inline(shape))
+            | Property::Output(OperationIo::Inline(shape)) => &mut shape.kind,
+            _ => panic!("expected inline structure"),
+        },
+        kind => kind,
+    };
     let (ShapeKind::Structure { members, .. }
     | ShapeKind::List { members, .. }
     | ShapeKind::Map { members, .. }
-    | ShapeKind::Union { members, .. }) = &mut shape.kind
+    | ShapeKind::Union { members, .. }) = kind
     else {
         panic!("expected aggregate")
     };
@@ -45,6 +55,26 @@ fn indexed(source: &str, digits: &str) -> Document {
         span: start..start + digits.len(),
     });
     document
+}
+
+#[test_case("input", "ReadInput"; "generated request")]
+#[test_case("output", "ReadOutput"; "generated response")]
+fn lowers_inline_index(role: &str, name: &str) {
+    let source = format!(
+        "$version: \"2.1\"\nnamespace example\noperation Read {{ {role} := {{ 1. code: String }} }}"
+    );
+    let doc = indexed(&source, "1");
+    let idx = parse_document(IDX).unwrap();
+    let model = assemble(&[("idx", &idx), ("api", &doc)]).unwrap();
+    assert_eq!(
+        model.traits[&format!("example#{name}$code")]["smithy.protocols#idx"],
+        MetadataValue::Number("1".into())
+    );
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&json).unwrap(),
+        model
+    );
 }
 
 #[test]
@@ -103,14 +133,16 @@ fn invalid_index_is_located_before_protocol_validation(digits: &str) {
     assert_eq!(&source[error.primary.span.clone()], digits);
 }
 
-#[test_case("structure Record", "name: Missing"; "structure")]
-#[test_case("list L", "member: Missing"; "list")]
-#[test_case("map M", "key: Missing value: String"; "map")]
-#[test_case("union U", "name: Missing"; "union")]
-fn reports_unknown_trait_before_index_overflow(shape: &str, members: &str) {
+#[test_case("structure Record", "name: Missing", ""; "structure")]
+#[test_case("list L", "member: Missing", ""; "list")]
+#[test_case("map M", "key: Missing value: String", ""; "map")]
+#[test_case("union U", "name: Missing", ""; "union")]
+#[test_case("operation O { input :=", "name: Missing", " }"; "inline input")]
+fn reports_unknown_trait_before_index_overflow(shape: &str, members: &str, suffix: &str) {
     assert_trait_error_before_index_overflow_and_unknown_target(
         shape,
         members,
+        suffix,
         "@missing",
         "missing",
         &DiagnosticKind::UnknownTrait("example#missing".into()),
@@ -122,6 +154,7 @@ fn reports_trait_conflict_before_index_overflow() {
     assert_trait_error_before_index_overflow_and_unknown_target(
         "structure Record",
         "name: Missing",
+        "",
         "@documentation(\"first\") @documentation(\"second\")",
         "@documentation(\"second\")",
         &DiagnosticKind::TraitConflict {
@@ -134,13 +167,14 @@ fn reports_trait_conflict_before_index_overflow() {
 fn assert_trait_error_before_index_overflow_and_unknown_target(
     shape: &str,
     members: &str,
+    suffix: &str,
     annotations: &str,
     trait_error_span: &str,
     trait_error: &DiagnosticKind,
 ) {
     let digits = "2147483648";
     let source = format!(
-        "$version: \"2.1\"\nnamespace example\n{shape} {{ {annotations} {digits}. {members} }}"
+        "$version: \"2.1\"\nnamespace example\n{shape} {{ {annotations} {digits}. {members} }}{suffix}"
     );
     let doc = indexed(&source, digits);
     let files = [("doc", &doc)];

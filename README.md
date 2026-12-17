@@ -2,8 +2,8 @@
 
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
 in early development. `rusty_smithy_parser::parse_document` parses controls,
-`metadata`, `namespace`, `use`, all 13 simple shape types, `enum`, `intEnum`, structures, lists,
-maps and unions with explicit
+`metadata`, `namespace`, `use`, all 13 simple shape types, `enum`, `intEnum`,
+operations, structures, lists, maps and unions with explicit
 member targets into an owned, unresolved AST. See the [design](DESIGN.md),
 [2.1 delivery plan](PLAN.md)
 and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
@@ -22,7 +22,7 @@ Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
 See the [Java comparison](crates/integration-tests/fixtures/enums).
-Inline operations and collections, mixins, default assignment syntax and
+Inline collections, mixins, resource bindings, default assignment syntax and
 member-qualified aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
@@ -83,6 +83,17 @@ in case. Unions require at least one alternative and may target
 `smithy.api#Unit`. Collection recursion must pass through a
 structure or union. A union needs a terminating alternative; a structure needs
 all of its required targets to terminate. See the [aggregate fixtures](crates/integration-tests/fixtures/aggregates).
+
+### Operations
+
+`ShapeKind::Operation` retains property order, named references and inline
+structures. `input := { ... }` and `output := { ... }` generate file-local
+names using the configured suffixes. Assembly indexes these structures with
+ordinary declarations and applies `smithy.api#input` or `smithy.api#output`.
+Named references add no traits. Omitted I/O resolves to `smithy.api#Unit`.
+`ResolvedOperation` stores absolute IDs and a set of error structures marked
+with `@error`. IDL output uses named structures and explicit I/O. See the
+[Java comparison](crates/integration-tests/fixtures/operations).
 
 ### Collect diagnostics
 

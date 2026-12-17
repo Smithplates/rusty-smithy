@@ -21,7 +21,7 @@ after the fixture headers and namespace generated `ReadRequest` and
 `ReadResponse` with overrides, `ReadInput` and `ReadOutput` without.
 Bare suffixes `String` and `Blob` generated `ReadString` and `ReadBlob`.
 Rust uses the same suffix text while retaining the shape ID nodes.
-Rust tests the suffixes directly until inline operations are supported.
+The [operation fixtures](../operations) exercise both forms through assembly.
 
 Deliberate differences:
 

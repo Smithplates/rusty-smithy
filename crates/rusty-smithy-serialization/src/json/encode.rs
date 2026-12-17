@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MemberIter, MetadataValue, Model, ModelVisitor, Traits};
+use rusty_smithy_interpreter::{
+    MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation, Traits,
+};
 use serde::{Serialize, Serializer, ser, ser::SerializeMap};
 use serde_json::value::RawValue;
 
@@ -37,6 +39,7 @@ fn is_empty<K, V>(object: &Object<K, V>) -> bool {
 struct JsonShape<'a> {
     kind: &'static str,
     members: Option<Members<'a>>,
+    operation: Option<&'a ResolvedOperation>,
     traits: Option<JsonTraits<'a>>,
 }
 
@@ -44,6 +47,21 @@ impl Serialize for JsonShape<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut shape = serializer.serialize_map(None)?;
         shape.serialize_entry("type", self.kind)?;
+        if let Some(operation) = self.operation {
+            let reference = |target| JsonMember {
+                target,
+                traits: None,
+            };
+            shape.serialize_entry("input", &reference(&operation.input))?;
+            shape.serialize_entry("output", &reference(&operation.output))?;
+            if !operation.errors.is_empty() {
+                let errors: Vec<_> = crate::sorted_errors(operation)
+                    .into_iter()
+                    .map(reference)
+                    .collect();
+                shape.serialize_entry("errors", &errors)?;
+            }
+        }
         if let Some(members) = &self.members {
             if matches!(self.kind, "list" | "map") {
                 for (name, member) in members.iter() {
@@ -120,6 +138,24 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
             JsonShape {
                 kind: kind.keyword(),
                 members: None,
+                operation: None,
+                traits: self.traits.get(id).map(JsonTraits),
+            },
+        ));
+        Ok(())
+    }
+
+    fn visit_operation(
+        &mut self,
+        id: &'a str,
+        operation: &'a ResolvedOperation,
+    ) -> Result<(), Self::Error> {
+        self.shapes.0.push((
+            id,
+            JsonShape {
+                kind: "operation",
+                members: None,
+                operation: Some(operation),
                 traits: self.traits.get(id).map(JsonTraits),
             },
         ));
@@ -137,6 +173,7 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
             JsonShape {
                 kind: keyword,
                 members: Some(Members(members)),
+                operation: None,
                 traits: self.traits.get(id).map(JsonTraits),
             },
         ));

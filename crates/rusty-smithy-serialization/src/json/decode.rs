@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, MetadataValue, Model, ResolvedMember, ResolvedShape, Traits,
+    ENUM_VALUE, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -90,6 +90,23 @@ fn read_shape(
 ) -> Result<ResolvedShape, String> {
     shape.read_traits(id, traits)?;
     let fields = match kind {
+        "operation" => {
+            shape.check_fields(&["type", "input", "output", "errors", "traits"])?;
+            let mut operation = ResolvedOperation::default();
+            if let Some(input) = shape.field::<InputObject<'_>>("input")? {
+                operation.input = input.reference()?;
+            }
+            if let Some(output) = shape.field::<InputObject<'_>>("output")? {
+                operation.output = output.reference()?;
+            }
+            if let Some(errors) = shape.field::<Vec<InputObject<'_>>>("errors")? {
+                operation.errors = errors
+                    .iter()
+                    .map(InputObject::reference)
+                    .collect::<Result<_, _>>()?;
+            }
+            return Ok(ResolvedShape::Operation(operation));
+        }
         "structure" | "union" | "enum" | "intEnum" => {
             shape.check_fields(&["type", "members", "traits"])?;
             shape.object_or_empty("members")?.0
@@ -176,6 +193,11 @@ fn parse<'a, T: Deserialize<'a>>(json: &'a str) -> Result<T, String> {
 }
 
 impl<'a> InputObject<'a> {
+    fn reference(&self) -> Result<String, String> {
+        self.check_fields(&["target"])?;
+        self.require("target")
+    }
+
     fn read_nodes(&self, field: &str) -> Result<BTreeMap<String, MetadataValue>, String> {
         self.object_or_empty(field)?
             .0

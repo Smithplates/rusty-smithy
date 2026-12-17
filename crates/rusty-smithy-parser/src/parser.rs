@@ -1,4 +1,5 @@
 mod node;
+mod operation;
 mod tagged;
 mod traits;
 
@@ -37,7 +38,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional controls and namespace
-/// statements, metadata, imports, scalar shapes, enums and named aggregates with explicit targets.
+/// statements, metadata, imports, scalar shapes, enums, named aggregates and operations.
 /// Imports, annotations, apply statements and member targets remain unresolved.
 ///
 /// # Errors
@@ -105,6 +106,13 @@ fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
             parser.finish_statement(&mut statements)?;
         }
     }
+    let mut document = Document {
+        effective_version: parser.effective_version,
+        statements,
+        dangling_documentation: Vec::new(),
+    };
+    let input_suffix = document.operation_input_suffix().to_owned();
+    let output_suffix = document.operation_output_suffix().to_owned();
     while parser.current.kind != Kind::Eof {
         let statement = if parser.text() == "apply" {
             if !has_namespace {
@@ -114,17 +122,19 @@ fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
         } else {
             parser.with_block_choices(|parser, choices| {
                 let annotations = parser.parse_annotations(choices)?;
-                parser.parse_shape(has_namespace, annotations, choices)
+                parser.parse_shape(
+                    has_namespace,
+                    annotations,
+                    (&input_suffix, &output_suffix),
+                    choices,
+                )
             })?
         };
-        statements.push(statement);
-        parser.finish_statement(&mut statements)?;
+        document.statements.push(statement);
+        parser.finish_statement(&mut document.statements)?;
     }
-    Ok(Document {
-        effective_version: parser.effective_version,
-        statements,
-        dangling_documentation: std::mem::take(&mut parser.dangling_documentation),
-    })
+    document.dangling_documentation = std::mem::take(&mut parser.dangling_documentation);
+    Ok(document)
 }
 
 fn documentation_statement(comment: SpannedText) -> Statement {
@@ -302,10 +312,27 @@ impl<'a> Parser<'a> {
         Ok(start..self.current.span.end)
     }
 
+    fn parse_root_id(
+        &mut self,
+        missing_id: &'static str,
+        missing_name: &'static str,
+    ) -> Result<Range<usize>, ParseError> {
+        let mut id = self.expect(Kind::Identifier, missing_id)?;
+        if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
+            id = self.parse_absolute_root_id(id, missing_name)?;
+            let _ = self.advance();
+        }
+        if self.current.kind == Kind::Dollar {
+            return Err(self.error("expected a root shape ID"));
+        }
+        Ok(id)
+    }
+
     fn parse_shape(
         &mut self,
         has_namespace: bool,
         annotations: Annotations,
+        operation_suffixes: (&str, &str),
         choices: &mut BlockChoices,
     ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
@@ -315,7 +342,7 @@ impl<'a> Parser<'a> {
             "metadata" => return Err(self.error("expected metadata before namespace")),
             "use" if has_namespace => return Err(self.error("expected use before shapes")),
             "use" => return Err(self.error("expected namespace before use")),
-            "structure" | "list" | "map" | "union" | "enum" | "intEnum" => None,
+            "structure" | "list" | "map" | "union" | "enum" | "intEnum" | "operation" => None,
             keyword => Some(
                 SimpleType::from_keyword(keyword)
                     .ok_or_else(|| self.error("expected supported shape type"))?,
@@ -333,8 +360,10 @@ impl<'a> Parser<'a> {
         let name_span = self.expect(Kind::Identifier, "expected shape name")?;
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), name_span.end)
+        } else if &self.source[keyword.clone()] == "operation" {
+            self.parse_operation(&self.source[name_span.clone()], operation_suffixes, choices)?
         } else {
-            self.parse_member_shape(&self.source[keyword], choices)?
+            self.parse_member_shape(&self.source[keyword], self.documentation.len(), choices)?
         };
         Ok(Statement {
             span: start..end,
@@ -349,10 +378,10 @@ impl<'a> Parser<'a> {
     fn parse_member_shape(
         &mut self,
         keyword: &str,
+        documentation_start: usize,
         choices: &mut BlockChoices,
     ) -> Result<(ShapeKind, usize), ParseError> {
         let enumeration = EnumKind::from_keyword(keyword);
-        let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace")?;
         let mut members = Vec::new();
@@ -498,19 +527,14 @@ impl<'a> Parser<'a> {
         {
             return Err(self.error("inline collections require Smithy 2.1"));
         }
-        let first = self.expect(Kind::Identifier, "expected member target")?;
-        let (target, end) = if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
-            let id = self.parse_absolute_root_id(first, "expected target shape name")?;
-            let _ = self.advance();
-            let end = id.end;
-            (Target::Absolute(self.name(id)), end)
+        let id = self.parse_root_id("expected member target", "expected target shape name")?;
+        let end = id.end;
+        let text = self.name(id);
+        let target = if text.value.contains('#') {
+            Target::Absolute(text)
         } else {
-            let end = first.end;
-            (Target::Relative(self.name(first)), end)
+            Target::Relative(text)
         };
-        if self.current.kind == Kind::Dollar {
-            return Err(self.error("expected a root shape ID"));
-        }
         Ok((target, end))
     }
 
@@ -586,7 +610,7 @@ mod tests {
 
     fn preview_members(input: &str, keyword: &str) -> Result<ShapeKind, super::ParseError> {
         preview(input)
-            .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, choices))
+            .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, 0, choices))
             .map(|(kind, _)| kind)
     }
 

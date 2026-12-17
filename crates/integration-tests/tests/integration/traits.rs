@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
@@ -783,6 +783,31 @@ fn merges_repeated_trait_values(id: &str, first: &str, second: &str, expected: &
     assert_eq!(&model.traits["example.traits#S"][id], expected);
 }
 
+#[test_case("string T", "T", None; "ordinary target")]
+#[test_case("operation Read { input := {} }", "ReadInput", Some("smithy.api#input"); "inline input")]
+fn coalesces_large_repeated_applications(declaration: &str, target: &str, marker: Option<&str>) {
+    let declaration = parse_document(&format!("{HEADER}{declaration}")).unwrap();
+    let text = "x".repeat(4 * 1024 * 1024);
+    let application = parse_document(&format!(
+        r#"{HEADER}apply {target} @documentation("{text}")"#
+    ))
+    .unwrap();
+    // Reuse one parsed document so the test stresses assembly rather than parsing.
+    let sources: Vec<_> = (0..64).map(|index| format!("apply-{index}")).collect();
+    let mut files: Vec<_> = sources
+        .iter()
+        .map(|source| (source.as_str(), &application))
+        .collect();
+    files.push(("declaration", &declaration));
+    let model = assemble(&files).unwrap();
+    let traits = &model.traits[&format!("example.traits#{target}")];
+    assert_eq!(traits["smithy.api#documentation"], Value::String(text));
+    assert_eq!(traits.len(), 1 + usize::from(marker.is_some()));
+    if let Some(marker) = marker {
+        assert_eq!(traits[marker], Value::Object(BTreeMap::new()));
+    }
+}
+
 #[test]
 fn unequal_document_arrays_conflict_across_files() {
     let first = format!("{HEADER}@trait document marker\n@marker([1]) string S");
@@ -1270,6 +1295,122 @@ fn reports_first_file_target_before_second_file_import() {
         DiagnosticKind::UnknownImport("other#Missing".into())
     );
     assert_eq!(assemble(&files).unwrap_err().span, target.primary.span);
+}
+
+#[test]
+fn stops_at_first_target_before_lowering_later_tag_arrays() {
+    let first = format!("{HEADER}structure S {{ m: Missing }}");
+    let target = parse_document(&first).unwrap();
+    let tags = "\"tag\",".repeat(16_384);
+    let application = parse_document(&format!("{HEADER}apply S @tags([{tags}])")).unwrap();
+    let names: Vec<_> = (0..64).map(|index| format!("tags-{index}")).collect();
+    let files: Vec<_> = std::iter::once(("first", &target))
+        .chain(names.iter().map(|name| (name.as_str(), &application)))
+        .collect();
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, "first");
+    assert_eq!(&first[error.span], "Missing");
+}
+
+#[test_case("mixin", ""; "unused mixin without operations")]
+#[test_case("mixin", "operation Read { input: Request }\nstructure Request {}"; "unused mixin with an operation")]
+#[test_case("input", ""; "unused input")]
+#[test_case("output", ""; "unused output")]
+#[test_case("trait", ""; "unused trait definition")]
+#[test_case("private", ""; "unused private")]
+#[test_case("error", ""; "unused error")]
+fn stops_at_first_target_before_lowering_relationship_arrays(marker: &str, operation: &str) {
+    let first = format!("{HEADER}structure S {{ m: Missing }}");
+    let target = parse_document(&first).unwrap();
+    let local_traits = "\"smithy.api#documentation\",".repeat(16_384);
+    let application = parse_document(&format!(
+        "{HEADER}apply T @{marker}(localTraits: [{local_traits}])"
+    ))
+    .unwrap();
+    let declaration = parse_document(&format!("{HEADER}structure T {{}}\n{operation}")).unwrap();
+    // Reuse the parsed application to stress lowering independently of parsing.
+    let mut files = vec![("first", &target), ("declaration", &declaration)];
+    files.extend(std::iter::repeat_n(("apply", &application), 64));
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, "first");
+    assert_eq!(&first[error.span], "Missing");
+}
+
+#[test_case("input", false; "unresolvable input is absent")]
+#[test_case("output", true; "later resolvable output is visible")]
+#[test_case("trait", true; "later resolvable trait is visible")]
+fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_later_marker: bool) {
+    let first = format!("{HEADER}structure S {{ m: T }}\nstructure T {{}}");
+    let middle = format!("{HEADER}apply T @{marker}(extra: [Missing])");
+    let last = if has_later_marker {
+        format!("{HEADER}apply T @{marker}")
+    } else {
+        HEADER.into()
+    };
+    let first = parse_document(&first).unwrap();
+    let middle = parse_document(&middle).unwrap();
+    let last = parse_document(&last).unwrap();
+    let files = [("first", &first), ("middle", &middle), ("last", &last)];
+    let report = assemble_with_diagnostics(&files);
+    let kinds: Vec<_> = report.diagnostics.iter().map(|d| d.kind.clone()).collect();
+    let unresolved = DiagnosticKind::UnknownTraitValueTarget("example.traits#Missing".into());
+    let expected = match marker {
+        "output" => vec![
+            DiagnosticKind::InvalidMemberTarget("example.traits#T".into()),
+            unresolved,
+        ],
+        "trait" => vec![
+            DiagnosticKind::TraitTarget("example.traits#T".into()),
+            unresolved,
+        ],
+        _ => vec![unresolved],
+    };
+    assert_eq!(kinds, expected);
+    assert_eq!(
+        assemble(&files).unwrap_err(),
+        report.diagnostics[0].clone().into()
+    );
+}
+
+#[test_case("@mixin(localTraits: [\"smithy.api#documentation\"])", true; "equal values coalesce")]
+#[test_case("@mixin", false; "different values retain the first location")]
+fn deferred_mixin_preserves_cross_file_application_order(annotation: &str, valid: bool) {
+    let source = format!("{HEADER}apply T @mixin(localTraits: [\"smithy.api#documentation\"])");
+    let application = parse_document(&source).unwrap();
+    let definition_source = format!("{HEADER}{annotation} structure T {{}}");
+    let definition = parse_document(&definition_source).unwrap();
+    let files = [("apply", &application), ("definition", &definition)];
+    if valid {
+        let model = assemble(&files).unwrap();
+        assert_eq!(
+            model.traits["example.traits#T"]["smithy.api#mixin"],
+            Value::Object(BTreeMap::from([(
+                "localTraits".into(),
+                Value::Array(vec![Value::String("smithy.api#documentation".into())]),
+            )]))
+        );
+    } else {
+        let report = assemble_with_diagnostics(&files);
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            finding.kind,
+            DiagnosticKind::TraitConflict {
+                target: "example.traits#T".into(),
+                trait_id: "smithy.api#mixin".into(),
+            }
+        );
+        assert_eq!(finding.primary.source, "definition");
+        assert_eq!(&definition_source[finding.primary.span.clone()], annotation);
+        let related = finding.related.as_ref().unwrap();
+        assert_eq!(related.source, "apply");
+        assert_eq!(
+            &source[related.span.clone()],
+            &source[source.find('@').unwrap()..]
+        );
+        assert_eq!(assemble(&files).unwrap_err(), finding.clone().into());
+    }
 }
 
 #[test]

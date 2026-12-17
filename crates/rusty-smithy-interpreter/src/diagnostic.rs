@@ -80,8 +80,21 @@ pub enum DiagnosticKind {
     MemberImport(String),
     /// Import naming an undefined shape.
     UnknownImport(String),
-    /// Member targeting an undefined shape.
+    /// Relationship targeting an undefined shape.
     UnknownTarget(String),
+    /// Member targeting an operation or dedicated input/output.
+    InvalidMemberTarget(String),
+    /// Repeated operation property in an IDL document.
+    DuplicateOperationProperty(&'static str),
+    /// An operation property targets an ineligible shape.
+    InvalidOperationTarget {
+        /// Property keyword.
+        property: &'static str,
+        /// Resolved target ID.
+        target: String,
+    },
+    /// Multiple operations share a dedicated input or output.
+    ReusedOperationIo(String),
     /// Member targeting a trait definition rather than a data shape.
     TraitTarget(String),
     /// A list or map lacks a required member.
@@ -118,6 +131,10 @@ pub enum DiagnosticKind {
     UnknownTrait(String),
     /// A shape used as a trait without a trait definition.
     NotATrait(String),
+    /// An operation marked as a trait definition.
+    InvalidOperationTraitDefinition(String),
+    /// An operation's effective mixin trait is not an object.
+    InvalidOperationMixin(String),
     /// Missing shape or member in an apply statement.
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
@@ -171,6 +188,19 @@ impl fmt::Display for DiagnosticKind {
             Self::MemberImport(id) => write!(f, "cannot import member {id}"),
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
+            Self::InvalidMemberTarget(id) => write!(
+                f,
+                "operation or dedicated input/output {id} cannot be a member target"
+            ),
+            Self::DuplicateOperationProperty(property) => {
+                write!(f, "duplicate operation property {property}")
+            }
+            Self::InvalidOperationTarget { property, target } => {
+                write!(f, "invalid operation {property} target {target}")
+            }
+            Self::ReusedOperationIo(id) => {
+                write!(f, "dedicated operation input/output {id} cannot be shared")
+            }
             Self::TraitTarget(id) => write!(f, "trait definition {id} cannot be a member target"),
             Self::MissingMember(id) => write!(f, "missing member {id}"),
             Self::UnexpectedMember(id) => write!(f, "unexpected member {id}"),
@@ -191,6 +221,12 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
+            Self::InvalidOperationTraitDefinition(id) => {
+                write!(f, "{} cannot apply to operation {id}", crate::TRAIT_ID)
+            }
+            Self::InvalidOperationMixin(id) => {
+                write!(f, "expected object for {} on operation {id}", crate::operation::MIXIN)
+            }
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
             Self::InvalidEnumValue(id, expected) => {

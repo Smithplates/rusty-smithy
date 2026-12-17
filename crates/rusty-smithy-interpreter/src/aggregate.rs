@@ -152,7 +152,9 @@ impl Model {
     }
 
     fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
-        self.shapes.get(target).filter(|_| !self.is_trait(target))
+        self.shapes
+            .get(target)
+            .filter(|_| !self.is_trait(target) && !self.is_operation_or_io(target))
     }
 
     // Leave unresolved and forbidden targets to the resolution diagnostic.

@@ -7,14 +7,32 @@ mod json;
 use std::collections::HashSet;
 
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedShape, prelude,
+    DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape,
+    prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
 pub use json::{from_json_ast, from_json_reader, to_json_ast, to_json_writer};
 
+// Java ShapeId.compareTo folds ASCII case, then breaks ties by spelling.
+fn compare_ids(left: &str, right: &str) -> std::cmp::Ordering {
+    left.bytes()
+        .map(|b| b.to_ascii_lowercase())
+        .cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
+        .then_with(|| left.cmp(right))
+}
+
+fn sorted_errors(operation: &ResolvedOperation) -> Vec<&str> {
+    let mut errors: Vec<_> = operation.errors.iter().map(String::as_str).collect();
+    errors.sort_unstable_by(|left, right| compare_ids(left, right));
+    errors
+}
+
 fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String> {
+    model
+        .validate_operation_targets()
+        .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
         let Some((namespace, name)) = id.split_once('#') else {
@@ -35,6 +53,12 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
             if matches!(shape, ResolvedShape::Enum(..)) {
                 // Aggregate validation requires enum members to target Unit.
                 continue;
+            }
+            if model.is_operation_or_io(&member.target) {
+                return Err(format!(
+                    "invalid member target {} for {id}${}",
+                    member.target, member.name
+                ));
             }
             if model.is_trait(&member.target) {
                 return Err(format!(

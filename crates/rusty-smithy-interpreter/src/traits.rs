@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
@@ -8,12 +9,14 @@ use rusty_smithy_ast::{
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
     MetadataValue as Value, ResolvedShape, Scope, SourceRange, TRAIT_ID, Traits, UNIT, enums,
-    metadata, namespace, prelude, shape_id,
+    metadata, operation, prelude, shape_id,
 };
+
+type LocatedTraits = BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>;
 
 #[derive(Default)]
 pub(super) struct Applications {
-    values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
+    values: LocatedTraits,
     failed_enum_values: HashSet<String>,
 }
 
@@ -30,7 +33,89 @@ struct File<'a> {
     scope: Scope<'a>,
     declarations: &'a Declarations<'a>,
     failed_enum_values: &'a mut HashSet<String>,
-    definitions: &'a HashSet<String>,
+    relationships: &'a Relationships<'a>,
+}
+
+#[derive(Default)]
+struct Candidates<'a> {
+    annotations: Vec<(Option<&'a Node>, Scope<'a>)>,
+    effective: OnceCell<Option<operation::TraitValue>>,
+}
+
+#[derive(Default)]
+pub(super) struct Relationships<'a> {
+    candidates: BTreeMap<String, BTreeMap<String, Candidates<'a>>>,
+}
+
+impl<'a> Relationships<'a> {
+    pub(super) fn index(
+        &mut self,
+        file_index: usize,
+        file: (&str, &'a Document),
+        scope: Scope<'a>,
+        declarations: &Declarations<'_>,
+    ) {
+        visit_roots(
+            file_index,
+            file,
+            scope,
+            declarations,
+            |traits| traits.iter().any(is_relationship_spelling),
+            |root| {
+                let Ok(root) = root else { return };
+                if shape_id::is_member_id(&root.id) {
+                    return;
+                }
+                for annotation in root.traits.iter().filter(|a| is_relationship_spelling(a)) {
+                    let (id, exists, _) =
+                        shape_id::resolve(&annotation.id.value, scope, declarations);
+                    if exists
+                        && operation::is_relationship_trait(&id)
+                        && !(id == TRAIT_ID && operation::is_operation(&root.id, declarations))
+                    {
+                        self.candidates
+                            .entry(root.id.clone())
+                            .or_default()
+                            .entry(id)
+                            .or_default()
+                            .annotations
+                            .push((annotation.value.as_ref(), scope));
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn value(
+        &self,
+        target: &str,
+        id: &str,
+        declarations: &Declarations<'_>,
+    ) -> Option<operation::TraitValue> {
+        if declarations.get(target).and_then(|decl| decl.io_marker) == Some(id) {
+            return Some(operation::TraitValue::Object);
+        }
+        let candidates = self.candidates.get(target)?.get(id)?;
+        // These prelude traits retain the first resolvable value. Lowering and
+        // conflict diagnostics belong to the ordinary, source-ordered pass.
+        *candidates.effective.get_or_init(|| {
+            candidates.annotations.iter().find_map(|&(node, scope)| {
+                if node.is_some_and(|node| !metadata::has_resolved_ids(node, scope, declarations)) {
+                    return None;
+                }
+                Some(operation::TraitValue::of_node(id, node))
+            })
+        })
+    }
+}
+
+fn is_relationship_spelling(annotation: &Trait) -> bool {
+    let name = annotation.id.value.as_str();
+    operation::is_relationship_trait(name)
+        || matches!(
+            name,
+            "trait" | "input" | "output" | "mixin" | "private" | "error"
+        )
 }
 
 fn index_trait(index: &SpannedText) -> Trait {
@@ -48,13 +133,25 @@ fn index_trait(index: &SpannedText) -> Trait {
 }
 
 impl Applications {
+    pub(super) fn seed_io_markers(&mut self, declarations: &Declarations<'_>) {
+        // Seed before any explicit merge so marker conflicts point to the explicit application.
+        for (id, declaration) in declarations {
+            if let Some(marker) = declaration.io_marker {
+                drop(self.values.entry(id.clone()).or_default().insert(
+                    marker.into(),
+                    (Value::Object(BTreeMap::new()), declaration.name_range()),
+                ));
+            }
+        }
+    }
+
     pub(super) fn collect(
         &mut self,
         file_index: usize,
         (source, document): (&str, &Document),
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
-        definitions: &HashSet<String>,
+        relationships: &Relationships<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
         let mut applications = Vec::new();
@@ -62,89 +159,32 @@ impl Applications {
             source,
             scope,
             declarations,
-            definitions,
+            relationships,
             failed_enum_values: &mut self.failed_enum_values,
         };
-        let namespace = namespace(document);
-        for statement in &document.statements {
-            match &statement.kind {
-                StatementKind::Shape(shape) => {
-                    let Some(id) = accepted_shape_id(file_index, namespace, shape, declarations)
-                    else {
-                        continue;
-                    };
+        visit_roots(
+            file_index,
+            (source, document),
+            scope,
+            declarations,
+            |_| true,
+            |root| match root {
+                Ok(RootApplication { id, shape, traits }) => {
                     file.attach(
                         &id,
-                        shape.annotations.documentation.as_ref(),
-                        &shape.annotations.traits,
+                        shape.and_then(|shape| shape.annotations.documentation.as_ref()),
+                        traits,
                         None,
                         &mut applications,
                         diagnostics,
                     );
-                    let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
-                    let mut enum_names = HashSet::new();
-                    for member in shape.kind.members() {
-                        let mut index = member.index.as_ref();
-                        let member_id = || format!("{id}${}", member.name.value);
-                        if is_enum {
-                            if let Some(digits) = index.take() {
-                                diagnostics.push(Diagnostic {
-                                    kind: Kind::UnexpectedEnumIndex(member_id()),
-                                    primary: SourceRange::new(source, &digits.span),
-                                    related: None,
-                                });
-                            }
-                            if !enum_names.insert(member.name.value.as_str()) {
-                                continue;
-                            }
-                        } else if let Target::EnumValue(value) = &member.target {
-                            let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
-                            diagnostics.push(Diagnostic {
-                                kind: Kind::UnexpectedEnumValue(member_id()),
-                                primary: SourceRange::new(source, span),
-                                related: None,
-                            });
-                        }
-                        if member.annotations.first_span().is_some() || index.is_some() {
-                            file.attach(
-                                &member_id(),
-                                member.annotations.documentation.as_ref(),
-                                &member.annotations.traits,
-                                index,
-                                &mut applications,
-                                diagnostics,
-                            );
-                        }
-                        if is_enum && let Target::EnumValue(Some(node)) = &member.target {
-                            file.attach_enum_value(
-                                &member_id(),
-                                node,
-                                &mut applications,
-                                diagnostics,
-                            );
-                        }
+                    if let Some(shape) = shape {
+                        file.attach_members(&id, shape, &mut applications, diagnostics);
                     }
                 }
-                StatementKind::Apply { target, traits, .. } => {
-                    let (id, exists, import) =
-                        shape_id::resolve(&target.value, scope, declarations);
-                    let kind = if !exists {
-                        Kind::UnknownApplyTarget(id)
-                    } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
-                        Kind::ImmutablePrelude(id)
-                    } else {
-                        file.attach(&id, None, traits, None, &mut applications, diagnostics);
-                        continue;
-                    };
-                    diagnostics.push(Diagnostic {
-                        kind,
-                        primary: SourceRange::new(source, &target.span),
-                        related: import.map(|target| SourceRange::new(source, &target.span)),
-                    });
-                }
-                _ => {}
-            }
-        }
+                Err(diagnostic) => diagnostics.push(diagnostic),
+            },
+        );
         applications
     }
 
@@ -193,6 +233,19 @@ impl Applications {
             }
             match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
+                    if entry.key() == operation::MIXIN
+                        && operation::is_operation(&target, declarations)
+                        && let Err(kind) = operation::is_operation_mixin(
+                            &target,
+                            Some(operation::TraitValue::of_value(&value)),
+                        )
+                    {
+                        diagnostics.push(Diagnostic {
+                            kind,
+                            primary: location.clone(),
+                            related: None,
+                        });
+                    }
                     let _ = entry.insert((value, location));
                 }
                 Entry::Occupied(mut entry) => {
@@ -280,6 +333,53 @@ impl Applications {
 }
 
 impl File<'_> {
+    fn attach_members(
+        &mut self,
+        id: &str,
+        shape: &Shape,
+        applications: &mut Vec<Application>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
+        let mut enum_names = HashSet::new();
+        for member in shape.kind.members() {
+            let mut index = member.index.as_ref();
+            let member_id = || format!("{id}${}", member.name.value);
+            if is_enum {
+                if let Some(digits) = index.take() {
+                    diagnostics.push(Diagnostic {
+                        kind: Kind::UnexpectedEnumIndex(member_id()),
+                        primary: SourceRange::new(self.source, &digits.span),
+                        related: None,
+                    });
+                }
+                if !enum_names.insert(member.name.value.as_str()) {
+                    continue;
+                }
+            } else if let Target::EnumValue(value) = &member.target {
+                let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
+                diagnostics.push(Diagnostic {
+                    kind: Kind::UnexpectedEnumValue(member_id()),
+                    primary: SourceRange::new(self.source, span),
+                    related: None,
+                });
+            }
+            if member.annotations.first_span().is_some() || index.is_some() {
+                self.attach(
+                    &member_id(),
+                    member.annotations.documentation.as_ref(),
+                    &member.annotations.traits,
+                    index,
+                    applications,
+                    diagnostics,
+                );
+            }
+            if is_enum && let Target::EnumValue(Some(node)) = &member.target {
+                self.attach_enum_value(&member_id(), node, applications, diagnostics);
+            }
+        }
+    }
+
     fn trait_value(
         &self,
         node: Option<&Node>,
@@ -314,7 +414,7 @@ impl File<'_> {
             source,
             scope,
             declarations,
-            definitions,
+            relationships,
             ..
         } = *self;
         if let Some(doc) = documentation {
@@ -336,7 +436,7 @@ impl File<'_> {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
             let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_trait) = if let Some(declaration) = declarations.get(&id) {
-                let is_trait = definitions.contains(&id);
+                let is_trait = relationships.value(&id, TRAIT_ID, declarations).is_some();
                 if !is_trait {
                     diagnostics.push(Diagnostic {
                         kind: Kind::NotATrait(id.clone()),
@@ -363,6 +463,14 @@ impl File<'_> {
                 });
                 continue;
             };
+            if id == TRAIT_ID && operation::is_operation(target, declarations) {
+                diagnostics.push(Diagnostic {
+                    kind: Kind::InvalidOperationTraitDefinition(target.into()),
+                    primary: SourceRange::new(source, &annotation.span),
+                    related: None,
+                });
+                continue;
+            }
             let Some(value) = self.trait_value(annotation.value.as_ref(), kind, diagnostics) else {
                 if id == ENUM_VALUE {
                     let _ = self.failed_enum_values.insert(target.to_owned());
@@ -412,55 +520,59 @@ impl File<'_> {
     }
 }
 
-fn accepted_shape_id(
-    file_index: usize,
-    namespace: &str,
-    shape: &Shape,
-    declarations: &Declarations<'_>,
-) -> Option<String> {
-    let id = format!("{namespace}#{}", shape.name.value);
-    let declaration = declarations.get(&id)?;
-    (declaration.file_index == file_index && std::ptr::eq(declaration.shape, shape)).then_some(id)
+struct RootApplication<'a> {
+    id: String,
+    shape: Option<&'a Shape>,
+    traits: &'a [Trait],
 }
 
-pub(super) fn discover_definitions(
+fn visit_roots<'a>(
     file_index: usize,
-    source: &str,
-    document: &Document,
+    (source, document): (&str, &'a Document),
     scope: Scope<'_>,
     declarations: &Declarations<'_>,
-    definitions: &mut HashSet<String>,
+    visits: impl Fn(&[Trait]) -> bool,
+    mut visit: impl FnMut(Result<RootApplication<'a>, Diagnostic>),
 ) {
-    let namespace = namespace(document);
-    let is_marker = |annotation: &Trait| {
-        let name = annotation.id.value.as_str();
-        if !matches!(name, "trait" | TRAIT_ID) {
-            return false;
-        }
-        let (id, exists, _) = shape_id::resolve(name, scope, declarations);
-        // An unresolved marker argument invalidates the application. Report it in file order.
-        exists
-            && id == TRAIT_ID
-            && annotation.value.as_ref().is_none_or(|node| {
-                matches!(
-                    metadata::resolve_node(source, node, scope, declarations, &mut |_| Err(())),
-                    Ok(Some(_))
-                )
-            })
-    };
+    let namespace = crate::namespace(document);
     for statement in &document.statements {
-        let target = match &statement.kind {
-            StatementKind::Shape(shape) if shape.annotations.traits.iter().any(is_marker) => {
-                accepted_shape_id(file_index, namespace, shape, declarations)
+        match &statement.kind {
+            StatementKind::Shape(shape) => {
+                for (shape, _) in operation::definitions(shape) {
+                    let traits = &shape.annotations.traits;
+                    if visits(traits) {
+                        let id = format!("{namespace}#{}", shape.name.value);
+                        if crate::is_indexed_declaration(declarations.get(&id), file_index, shape) {
+                            visit(Ok(RootApplication {
+                                id,
+                                shape: Some(shape),
+                                traits,
+                            }));
+                        }
+                    }
+                }
             }
-            StatementKind::Apply { target, traits, .. } if traits.iter().any(is_marker) => {
-                let (id, exists, _) = shape_id::resolve(&target.value, scope, declarations);
-                (exists && declarations.contains_key(&id)).then_some(id)
+            StatementKind::Apply { target, traits, .. } if visits(traits) => {
+                let (id, exists, import) = shape_id::resolve(&target.value, scope, declarations);
+                let kind = if !exists {
+                    Kind::UnknownApplyTarget(id)
+                } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
+                    Kind::ImmutablePrelude(id)
+                } else {
+                    visit(Ok(RootApplication {
+                        id,
+                        shape: None,
+                        traits,
+                    }));
+                    continue;
+                };
+                visit(Err(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, &target.span),
+                    related: import.map(|target| SourceRange::new(source, &target.span)),
+                }));
             }
-            _ => None,
-        };
-        if let Some(id) = target {
-            let _ = definitions.insert(id);
+            _ => {}
         }
     }
 }

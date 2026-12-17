@@ -1,4 +1,4 @@
-//! Parse Smithy 2.0 headers, metadata, simple shapes and named aggregates into an owned document.
+//! Parse Smithy 2.0 headers, metadata, scalars, enums, aggregates and operations.
 
 mod lexer;
 mod literal;

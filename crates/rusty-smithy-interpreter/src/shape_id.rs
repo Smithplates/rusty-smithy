@@ -83,8 +83,12 @@ pub(super) fn resolve_relative_root<'a>(
         );
     }
     let local = format!("{namespace}#{root}");
-    if declarations.contains_key(&local) {
-        return (local, Some(RootKind::Data), None);
+    if let Some(declaration) = declarations.get(&local) {
+        return (
+            local,
+            Some(RootKind::of_declaration(declaration.shape)),
+            None,
+        );
     }
     if let Some(kind) = prelude::by_name(root).and_then(|shape| shape.root_kind_from(namespace)) {
         return (format!("smithy.api#{root}"), Some(kind), None);
@@ -112,12 +116,13 @@ pub(super) fn resolve<'a>(
     }
     let (mut root, kind, import) = resolve_relative_root(id.root, namespace, imports, declarations);
     let exists = kind.is_some()
-        && (id.member.is_none()
-            || ShapeId {
+        && id.member.is_none_or(|member| {
+            ShapeId {
                 root: &root,
-                member: id.member,
+                member: Some(member),
             }
-            .exists(declarations, scope));
+            .exists(declarations, scope)
+        });
     if let Some(member) = id.member {
         root.push('$');
         root.push_str(member);

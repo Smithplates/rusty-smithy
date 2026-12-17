@@ -9,10 +9,12 @@ use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{DiagnosticKind, Model, assemble, assemble_with_diagnostics};
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use test_case::test_case;
 
 const FIXTURES: &str = "fixtures/assembly";
 const EXPECTED: &str = include_str!("../../fixtures/assembly/expected/model.json");
 const TRAITS: &str = include_str!("../../fixtures/assembly/traits/model.json");
+const OPERATIONS: &str = include_str!("../../fixtures/operations/model.json");
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
@@ -165,6 +167,23 @@ fn rejects_java_header_on_rust_output() {
     output.verify(EXPECTED);
 }
 
+#[test_case(["api.smithy", "types.smithy"]; "operations before definitions")]
+#[test_case(["types.smithy", "api.smithy"]; "definitions before operations")]
+fn operations_match_java(names: [&str; 2]) {
+    let files = names.map(|name| {
+        (
+            name.to_owned(),
+            fs::read_to_string(format!("fixtures/operations/{name}")).unwrap(),
+        )
+    });
+    Output::from_model(&load_idl(&files.into(), Origin::Input)).verify(OPERATIONS);
+}
+
+#[test]
+fn reloads_java_operations() {
+    Output::read(Path::new("fixtures/operations")).verify(OPERATIONS);
+}
+
 #[test]
 fn effective_traits_match_java() {
     let inputs = ["definitions.smithy", "applications.smithy"].map(|name| {
@@ -260,6 +279,8 @@ fn live_interchange() {
     Output::read(&work.join("traits")).verify(TRAITS);
     let annotated = Output::from_model(&from_json_ast(TRAITS).unwrap());
     Output::read(&java(&work.join("annotated"), &annotated.idl)).verify(TRAITS);
+    let operations = Output::from_model(&from_json_ast(OPERATIONS).unwrap());
+    Output::read(&java(&work.join("operations"), &operations.idl)).verify(OPERATIONS);
     let collision = colliding_namespace();
     let loaded = java(&work.join("collision"), &collision.idl);
     assert_eq!(Output::read(&loaded).json, collision.json);

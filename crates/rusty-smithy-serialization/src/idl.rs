@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, MemberIter, MetadataValue, Model, ModelVisitor, Traits,
+    ENUM_VALUE, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation, Traits,
 };
 
 use crate::validate_model;
@@ -30,13 +30,7 @@ pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
     model.visit(&mut writer)?;
     let mut files = BTreeMap::new();
     for (namespace, mut shapes) in writer.namespaces {
-        // Java ShapeId.compareTo folds ASCII case, then breaks ties by spelling.
-        shapes.sort_unstable_by(|(left, _), (right, _)| {
-            left.bytes()
-                .map(|b| b.to_ascii_lowercase())
-                .cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
-                .then_with(|| left.cmp(right))
-        });
+        shapes.sort_unstable_by(|(left, _), (right, _)| crate::compare_ids(left, right));
         let mut file = format!("{HEADER}namespace {namespace}\n");
         for (_, declaration) in shapes {
             file.push_str(&declaration);
@@ -115,6 +109,29 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
 
     fn visit_simple(&mut self, id: &'a str, kind: SimpleType) -> Result<(), Self::Error> {
         self.start_shape(id, kind.keyword())?.push('\n');
+        Ok(())
+    }
+
+    fn visit_operation(
+        &mut self,
+        id: &'a str,
+        operation: &ResolvedOperation,
+    ) -> Result<(), Self::Error> {
+        let declaration = self.start_shape(id, "operation")?;
+        writeln!(
+            declaration,
+            " {{\n    input: {}\n    output: {}",
+            operation.input, operation.output
+        )
+        .expect("writing to a String cannot fail");
+        if !operation.errors.is_empty() {
+            declaration.push_str("    errors: [\n");
+            for error in crate::sorted_errors(operation) {
+                writeln!(declaration, "        {error}").expect("writing to a String cannot fail");
+            }
+            declaration.push_str("    ]\n");
+        }
+        declaration.push_str("}\n");
         Ok(())
     }
 
