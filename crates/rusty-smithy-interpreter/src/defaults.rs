@@ -21,7 +21,6 @@ enum DefaultFinding<'a> {
 pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
-    pub(super) failed_enum_values: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
 }
 

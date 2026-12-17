@@ -125,11 +125,11 @@ impl Rejections {
     fn comparison_target<'a>(&'a self, member: &'a ResolvedMember) -> ComparisonTarget<'a> {
         let rejected = self.members.get(&member.name);
         // A single known ID can match an explicit target without restoring an edge.
-        if member.target.is_empty()
-            && let Some(ids) = rejected
+        if let Some(ids) = rejected
             && ids.len() == 1
             && let Some([id]) = ids.first().map(Vec::as_slice)
             && id.contains('#')
+            && (member.target.is_empty() || member.target == *id)
         {
             return (id, None);
         }
@@ -192,7 +192,22 @@ impl MixinRejections {
         }
     }
 
-    pub(super) fn merge(mut self, members: &[ResolvedMember], rejections: &mut Rejections) {
+    pub(super) fn merge<'a>(
+        mut self,
+        members: &[ResolvedMember],
+        rejections: &mut Rejections,
+        parents: impl Iterator<Item = &'a Rejections>,
+    ) {
+        // Errors accumulate; inherited identities only fill unresolved member slots.
+        for parent in parents {
+            rejections.errors.extend(parent.errors.iter().cloned());
+            for (name, targets) in &parent.members {
+                self.inherited
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(targets.iter().cloned());
+            }
+        }
         for field in members {
             // Recovery may clear a slot or keep the inherited target instead.
             if let Some((name, target)) = self.local.remove_entry(&field.name)
@@ -391,7 +406,7 @@ pub(super) fn compare(
     parents: &mixins::Parents<'_>,
     expansion: &mut mixins::Expansion<'_>,
     composition: &mixins::Composition<'_, '_>,
-    (rejected, rejections): (&HashSet<String>, &HashMap<String, Rejections>),
+    rejected: &HashSet<String>,
 ) -> Vec<Diagnostic> {
     let mut findings = Vec::new();
     if candidates.is_empty() {
@@ -446,7 +461,7 @@ pub(super) fn compare(
             origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
         }
         let canonical = &model.shapes[&id];
-        let rejections = rejections.get(&id).unwrap_or(&empty);
+        let rejections = composition.rejections.get(&id).unwrap_or(&empty);
         if !same_parents
             || !canonical.is_equivalent(&definition, (rejections, &candidate_rejections))
         {
