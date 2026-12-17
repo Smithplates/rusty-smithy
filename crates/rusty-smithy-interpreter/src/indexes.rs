@@ -110,6 +110,20 @@ fn check_index<E>(
     Ok(index.filter(|_| eligible))
 }
 
+fn ambiguous_names(
+    id: &str,
+    shape: Option<&ResolvedShape>,
+    conflicts: &MemberCaseConflicts<'_>,
+) -> BTreeSet<String> {
+    conflicts
+        .get(id)
+        .into_iter()
+        .flatten()
+        .filter_map(|&i| shape?.members().get(i))
+        .map(|member| member.name.to_ascii_lowercase())
+        .collect()
+}
+
 impl Model {
     /// Check effective protocol indexes in a constructed or deserialized model.
     /// Call after [`Self::validate_aggregates`].
@@ -214,13 +228,7 @@ impl Model {
             }
             let mut indexes = Vec::new();
             let mut missing = Vec::new();
-            let ambiguous: BTreeSet<_> = case_conflicts
-                .get(id)
-                .into_iter()
-                .flatten()
-                .filter_map(|&i| shape?.members().get(i))
-                .map(|member| member.name.to_ascii_lowercase())
-                .collect();
+            let ambiguous = ambiguous_names(id, shape, case_conflicts);
             let mut has_unknown_index = !ambiguous.is_empty();
             let mut members = shape.map(|shape| self.members_with_traits(id, shape));
             while let Some((key, member, traits)) =
