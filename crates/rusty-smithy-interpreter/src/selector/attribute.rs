@@ -316,7 +316,7 @@ impl<'a> Part<'a> {
                 })
             }
             Self::UnknownIdentifier => is_valid_identifier(expected),
-            Self::UnknownNamespace => expected.split('.').all(is_valid_identifier),
+            Self::UnknownNamespace => is_valid_namespace(expected),
             _ => self.minimum_length().map_or_else(
                 || self.has_unknown_text(),
                 |bound| is_possible_length(expected, bound),
@@ -746,6 +746,10 @@ fn is_possible_length(text: &str, minimum: usize) -> bool {
                 .map_or(true, |length| length >= minimum)
 }
 
+fn is_valid_namespace(text: &str) -> bool {
+    text.split('.').all(is_valid_identifier)
+}
+
 fn is_possible_id_fragment(text: &str, operator: &str, namespace: bool) -> bool {
     let identifier_start = |text: &str| {
         !text.starts_with(|ch: char| ch.is_ascii_digit()) && identifier_prefix(text) == text
@@ -782,13 +786,146 @@ fn inherited_id_prefix(owner: &str, insensitive: bool) -> String {
     prefix
 }
 
+// Inspect maximal runs, anchored to an edge for prefix and suffix comparisons.
+fn has_matching_run(
+    text: &str,
+    operator: &str,
+    separator: impl Fn(char) -> bool,
+    matches_run: impl Fn(&str) -> bool,
+) -> bool {
+    let mut runs = text.split(separator);
+    match operator {
+        "^=" => runs.next().is_some_and(matches_run),
+        "$=" => runs.next_back().is_some_and(matches_run),
+        _ => runs.any(matches_run),
+    }
+}
+
+fn has_length_fragment(text: &str, operator: &str, minimum: usize) -> bool {
+    has_matching_run(
+        text,
+        operator,
+        |ch| !ch.is_ascii_digit(),
+        |run| {
+            if operator == "^=" && run.starts_with('0') {
+                return minimum == 0;
+            }
+            let digits = run.trim_start_matches('0');
+            !run.is_empty()
+                && (is_possible_length(digits, minimum) || digits.is_empty() && minimum == 0)
+        },
+    )
+}
+
+fn has_identifier_fragment(text: &str, operator: &str) -> bool {
+    has_matching_run(
+        text,
+        operator,
+        |ch| !ch.is_ascii_alphanumeric() && ch != '_',
+        |run| {
+            let candidate = if operator == "^=" {
+                run
+            } else {
+                run.trim_start_matches(|ch: char| ch.is_ascii_digit())
+            };
+            is_valid_identifier(candidate)
+        },
+    )
+}
+
+fn has_root_id_fragment(text: &str, operator: &str) -> bool {
+    match operator {
+        "^=" => text.split_once('#').is_some_and(|(namespace, name)| {
+            is_valid_namespace(namespace) && has_identifier_fragment(name, "^=")
+        }),
+        "$=" => text.rsplit_once('#').is_some_and(|(namespace, name)| {
+            has_identifier_fragment(namespace, "$=") && is_valid_identifier(name)
+        }),
+        _ => {
+            let mut chunks = text.split('#');
+            let mut left = chunks.next().unwrap_or_default();
+            chunks.any(|right| {
+                let fits =
+                    has_identifier_fragment(left, "$=") && has_identifier_fragment(right, "^=");
+                left = right;
+                fits
+            })
+        }
+    }
+}
+
+fn has_member_id_fragment(text: &str, operator: &str, owner: &str, insensitive: bool) -> bool {
+    let prefix = inherited_id_prefix(owner, insensitive);
+    match operator {
+        "^=" => text
+            .strip_prefix(&prefix)
+            .is_some_and(|name| has_identifier_fragment(name, "^=")),
+        "$=" => text
+            .rfind(prefix.as_str())
+            .is_some_and(|start| is_valid_identifier(&text[start + prefix.len()..])),
+        _ => text
+            .match_indices(prefix.as_str())
+            .any(|(start, matched)| has_identifier_fragment(&text[start + matched.len()..], "^=")),
+    }
+}
+
+fn may_match_unknown_fragment(
+    a: &Part<'_>,
+    b: &Part<'_>,
+    operator: &str,
+    insensitive: bool,
+) -> bool {
+    if !b.has_unknown_text() {
+        return false;
+    }
+    if let Some(text) = a.text(insensitive) {
+        return match b {
+            Part::UnknownLength(minimum) => has_length_fragment(&text, operator, *minimum),
+            // A one-component namespace is also an identifier.
+            Part::UnknownIdentifier | Part::UnknownNamespace => {
+                has_identifier_fragment(&text, operator)
+            }
+            Part::PartialId(Some(owner)) => {
+                has_member_id_fragment(&text, operator, owner, insensitive)
+            }
+            Part::PartialId(None) => has_root_id_fragment(&text, operator),
+            _ => true,
+        };
+    }
+    if !a.has_unknown_text() {
+        return false;
+    }
+    match (a, b) {
+        (
+            Part::UnknownLength(_),
+            Part::UnknownIdentifier | Part::UnknownNamespace | Part::PartialId(_),
+        )
+        | (Part::UnknownIdentifier | Part::UnknownNamespace, Part::PartialId(_))
+        | (Part::PartialId(None), Part::PartialId(Some(_))) => false,
+        (
+            Part::UnknownIdentifier | Part::UnknownNamespace | Part::PartialId(_),
+            Part::UnknownLength(_),
+        ) => operator != "^=",
+        (Part::PartialId(Some(_)), Part::PartialId(None)) => operator != "$=",
+        (Part::PartialId(Some(owner)), Part::PartialId(Some(other))) => {
+            if operator == "^=" {
+                id_owners_match(owner, other, insensitive)
+            } else {
+                inherited_id_prefix(owner, insensitive)
+                    .ends_with(&inherited_id_prefix(other, insensitive))
+            }
+        }
+        _ => true,
+    }
+}
+
 fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     if operator == "=" {
         return a.text_equality(*b, insensitive) != Some(false);
     }
     if matches!(operator, "^=" | "$=" | "*=") {
         let Some(expected) = b.text(insensitive) else {
-            return b.has_unknown_text() && (a.has_unknown_text() || a.text(insensitive).is_some());
+            return may_match_unknown_fragment(a, b, operator, insensitive);
         };
         return match a {
             Part::UnknownLength(minimum) if operator == "^=" => {
@@ -897,6 +1034,27 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
 #[cfg(test)]
 mod tests {
     use super::{Part, Resolved, Segment, may_compare};
+
+    #[test]
+    fn long_text_without_digits_cannot_contain_an_unknown_length() {
+        let text = "a".repeat(32_768);
+        assert!(!may_compare(
+            &Part::Text(&text),
+            &Part::UnknownLength(1),
+            "*=",
+            false,
+        ));
+    }
+
+    #[test]
+    fn folded_text_can_contain_an_unknown_inherited_member_id() {
+        assert!(may_compare(
+            &Part::Text("[EXAMPLE#s$\u{212a}]"),
+            &Part::PartialId(Some("example#S")),
+            "*=",
+            true,
+        ));
+    }
 
     fn inherited_prefix_is_possible(prefix: &str, insensitive: bool) -> bool {
         may_compare(
