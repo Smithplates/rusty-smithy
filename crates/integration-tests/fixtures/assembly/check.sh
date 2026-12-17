@@ -21,11 +21,34 @@ java Interchange "$work/traits" traits/definitions.smithy traits/applications.sm
 java Interchange "$work/mixed" ../compatibility/{api,types}.smithy ../protocol-index/indexed.smithy
 java Interchange "$work/reverse" ../protocol-index/indexed.smithy ../compatibility/{types,api}.smithy
 diff -ru "$work/mixed" "$work/reverse"
-if java Interchange "$work/invalid" incomplete-decimal.smithy 2>"$work/decimal.log"; then
-  echo "Java accepted an incomplete decimal" >&2
-  exit 1
-fi
-grep -Fq "line 4, column 16: Invalid number '1.'" "$work/decimal.log"
+expect_lexical_error() {
+  local input=$1 message=$2
+  if java Interchange "$work/invalid" "$input" 2>"$work/lexical-error.log"; then
+    echo "Java accepted $input" >&2
+    return 1
+  fi
+  if ! grep -Fq -- "$message" "$work/lexical-error.log"; then
+    echo "Expected Java diagnostic for $input: $message" >&2
+    cat "$work/lexical-error.log" >&2
+    return 1
+  fi
+}
+expect_lexical_error incomplete-decimal.smithy "line 4, column 16: Invalid number '1.'"
+
+# Ordinary text blocks use 2.0; tagged raw blocks require 2.1. The closers end at EOF.
+printf '%s' $'$version: "2.0"\nmetadata k="""é"""' > "$work/text-block-opening.smithy"
+expect_lexical_error "$work/text-block-opening.smithy" \
+  "line 2, column 12: Error parsing text block: Text block must start with a new line | Model"
+printf '%s' $'$version: "2.0"\nmetadata k="""\r\né\r\n""' > "$work/text-block-closing.smithy"
+expect_lexical_error "$work/text-block-closing.smithy" \
+  "line 2, column 12: Error parsing text block: Syntax error at line 4, column 3: Expected: '\"', but found '[EOF]' | Model"
+printf '%s' $'$version: "2.1"\nmetadata k=#re"""é"""' > "$work/raw-text-block-opening.smithy"
+expect_lexical_error "$work/raw-text-block-opening.smithy" \
+  "java.lang.RuntimeException: Text block must start with a new line"
+printf '%s' $'$version: "2.1"\nmetadata k=#re"""\r\né\r\n""' > "$work/raw-text-block-closing.smithy"
+expect_lexical_error "$work/raw-text-block-closing.smithy" \
+  "java.lang.RuntimeException: Syntax error at line 4, column 3: Expected: '\"', but found '[EOF]'"
+
 mkdir "$work/diagnostics"
 for input in diagnostics/*.smithy; do
   java Diagnostics "$input" > "$work/${input%.smithy}.txt"
