@@ -613,6 +613,67 @@ fn rejected_member_edges_do_not_require_indexes(definition: &str, expected: &Dia
     assert_eq!(first.span, error.primary.span);
 }
 
+#[test_case(
+    "structure Request { @idx(1) x: String, @idx(1) X: Extra }",
+    "",
+    &[DiagnosticKind::MemberCaseConflict("example#Request$X".into(), "example#Request$x".into())],
+    "X"; "collision suppresses duplicate index and rejected edge"
+)]
+#[test_case(
+    "@mixin structure Fields { x: String }\n\
+     structure Request with [Fields] { @idx(1) X: Extra }\napply Request$x @idx(1)",
+    "",
+    &[DiagnosticKind::MemberCaseConflict("example#Request$X".into(), "example#Request$x".into())],
+    "X"; "effective collision with inherited member"
+)]
+#[test_case(
+    "structure Request { @idx(1) x: String, @idx(2) distinct: Extra }",
+    "",
+    &[DiagnosticKind::MissingIndex("example#Extra$y".into())],
+    "y"; "distinct indexed member requires target indexes"
+)]
+#[test_case(
+    "structure Request { @idx(1) x: Extra, @idx(1) X: Rejected }",
+    "structure Rejected { y: String }\nstructure Standalone { @idx(2) x: String }",
+    &[
+        DiagnosticKind::MemberCaseConflict("example#Request$X".into(), "example#Request$x".into()),
+        DiagnosticKind::MissingIndex("example#Extra$y".into()),
+        DiagnosticKind::IndexGap("example#Standalone$x".into(), 1, 1),
+    ],
+    "X"; "accepted edge and standalone index still checked"
+)]
+fn member_case_collisions_precede_index_validation(
+    request: &str,
+    extra: &str,
+    expected: &[DiagnosticKind],
+    first_span: &str,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#indexed\n\
+         use smithy.protocols#idx\n\
+         @indexed service Api {{ operations: [Read] }}\n\
+         operation Read {{ input: Request }}\n\
+         structure Extra {{ y: String }}\n{request}\n{extra}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|d| &d.kind)
+            .collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.message, expected[0].to_string());
+    assert_eq!(first.span, report.diagnostics[0].primary.span);
+    assert_eq!(&source[first.span], first_span);
+}
+
 #[test_case("", None; "reachable enum needs no indexes")]
 #[test_case("@idx(1)", Some(DiagnosticKind::IndexTarget("example#Option$A".into())); "reachable enum still rejects explicit index")]
 fn indexed_service_enum_members(annotation: &str, expected: Option<DiagnosticKind>) {

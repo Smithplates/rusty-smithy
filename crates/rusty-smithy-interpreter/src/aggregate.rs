@@ -97,6 +97,9 @@ enum Position {
     End,
 }
 
+// Rejected effective member positions by shape ID.
+pub(super) type MemberCaseConflicts<'a> = BTreeMap<&'a str, BTreeSet<usize>>;
+
 impl Origin<'_> {
     fn span(
         &self,
@@ -171,23 +174,25 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn check_aggregates<E>(
+    pub(super) fn check_aggregates<'a, E>(
         &self,
-        aggregates: &[(&str, Aggregate<'_>)],
+        aggregates: &'a [(&str, Aggregate<'_>)],
         emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+    ) -> Result<MemberCaseConflicts<'a>, E> {
         let recursive = self.invalid_recursions();
+        let mut case_conflicts = MemberCaseConflicts::new();
         for (source, aggregate) in aggregates {
-            self.check_aggregate(source, aggregate, &recursive, emit)?;
+            self.check_aggregate(source, aggregate, &recursive, &mut case_conflicts, emit)?;
         }
-        Ok(())
+        Ok(case_conflicts)
     }
 
-    fn check_aggregate<E>(
+    fn check_aggregate<'a, E>(
         &self,
         source: &str,
-        aggregate: &Aggregate<'_>,
+        aggregate: &'a Aggregate<'_>,
         recursive: &BTreeSet<&str>,
+        case_conflicts: &mut MemberCaseConflicts<'a>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut inline = aggregate.inline.iter().peekable();
@@ -206,7 +211,12 @@ impl Model {
                 while let Some((_, child)) =
                     inline.next_if(|(member, _)| Position::Member(*member) < position)
                 {
-                    self.check_aggregate(source, child, recursive, emit)?;
+                    self.check_aggregate(source, child, recursive, case_conflicts, emit)?;
+                }
+                if let (Position::Member(index), DiagnosticKind::MemberCaseConflict(..)) =
+                    (position, &kind)
+                {
+                    let _ = case_conflicts.entry(id).or_default().insert(index);
                 }
                 emit(Diagnostic {
                     primary: SourceRange::new(source, origin.span(shape, position, &kind)),
@@ -216,7 +226,7 @@ impl Model {
             }
         }
         for (_, child) in inline {
-            self.check_aggregate(source, child, recursive, emit)?;
+            self.check_aggregate(source, child, recursive, case_conflicts, emit)?;
         }
         Ok(())
     }
