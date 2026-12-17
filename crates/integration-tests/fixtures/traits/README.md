@@ -1,5 +1,10 @@
 # Trait syntax comparison
 
+For `@documentation("ok") string S` and `apply S @documentation(false)`,
+pinned Java reports one `Model` error in either order. Rust also reports
+the type error at `@documentation(false)`, even when the conflict prevents
+that value from entering the model.
+
 Original Smithy 2.0 examples checked against
 [Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlTraitParser.java).
 Assemble each file separately with `Model.assembler().addUnparsedModel(name,
@@ -216,6 +221,13 @@ maxima for `@range(min:Missing,max:5)` and `@range(min:Missing,max:1)`;
 Java also tries to construct a numeric minimum from a string. Both reject
 the number in `@trait(conflicts:[Missing,42])` alongside the unresolved ID.
 Rust checks settled paths without making the failed marker effective.
+
+In either order, pinned Java reports a conflict for `@trait` and
+`apply t @trait(false)` on `structure t {}`, or `@t("ok")` and
+`apply S @t(false)` for `@trait string t`. For `@trait @length(max:1)
+list t { member: String }` with `@t([Missing,42])` and `apply S @t(false)`,
+Java also reports the unresolved ID. Rust checks both conflicting values
+in all three cases, including the list maximum and the type at `$[1]`.
 
 With `@mixin @range(min:1) integer M`, `@trait integer t with [M, Missing]`,
 and `@t(-1) string S`, both report the missing mixin and skip the range
