@@ -60,36 +60,51 @@ enum TargetKind {
 }
 
 fn target_kind(label: &str) -> TargetKind {
-    label_target(label).expect("declared relationship has a target kind")
+    label_endpoints(label)
+        .expect("declared relationship has a target kind")
+        .1
 }
 
-fn label_target(label: &str) -> Option<TargetKind> {
-    Some(TargetKind::Shape(match label {
-        "input" | "output" => "structure",
-        "error" => return Some(TargetKind::Error),
-        "member" => "member",
-        "resource" => "resource",
-        "identifier" => return Some(TargetKind::StringFamily),
-        "" | "property" => "dataType",
-        "operation" | "collectionOperation" | "instanceOperation" => "operation",
-        _ if rusty_smithy_ast::Lifecycle::from_keyword(label).is_some() => "operation",
+// Reverse traversal selects the declaring shape, forward traversal its target.
+fn label_endpoints(label: &str) -> Option<(&'static [&'static str], TargetKind)> {
+    use TargetKind::{Error, Shape, StringFamily};
+    Some(match label {
+        "input" | "output" => (&["operation"], Shape("structure")),
+        "error" => (&["operation", "service"], Error),
+        "member" => (&["aggregateType", "enum", "intEnum"], Shape("member")),
+        "resource" => (&["service", "resource"], Shape("resource")),
+        "identifier" => (&["resource"], StringFamily),
+        "" => (&["member"], Shape("dataType")),
+        "property" => (&["resource"], Shape("dataType")),
+        "operation" => (&["service", "resource"], Shape("operation")),
+        "collectionOperation" | "instanceOperation" => (&["resource"], Shape("operation")),
+        _ if rusty_smithy_ast::Lifecycle::from_keyword(label).is_some() => {
+            (&["resource"], Shape("operation"))
+        }
         _ => return None,
-    }))
+    })
 }
 
-pub(super) fn permits_destination(labels: &[&str], kind: &str, input: bool, owner: bool) -> bool {
-    if kind == "member" {
+pub(super) fn permits_destination(
+    reverse: bool,
+    labels: &[&str],
+    kind: &str,
+    input: bool,
+    owner: bool,
+) -> bool {
+    if !reverse && kind == "member" {
         return owner && (labels.is_empty() || labels.contains(&"member"));
     }
     labels.is_empty()
         || labels.iter().any(|&label| match label {
-            "mixin" => input, // A mixin has the same kind as its consumer.
-            "trait" => crate::traits::can_define_trait(kind),
+            "mixin" => input && kind != "member",
+            "trait" => reverse || crate::traits::can_define_trait(kind),
             "bound" => matches!(kind, "service" | "resource"),
-            _ => match label_target(label) {
-                Some(TargetKind::Shape(target)) => is_kind(kind, target),
-                Some(TargetKind::Error) => kind == "structure",
-                Some(TargetKind::StringFamily) => is_kind(kind, "string"),
+            _ => match label_endpoints(label) {
+                Some((sources, _)) if reverse => sources.iter().any(|source| is_kind(kind, source)),
+                Some((_, TargetKind::Shape(target))) => is_kind(kind, target),
+                Some((_, TargetKind::Error)) => kind == "structure",
+                Some((_, TargetKind::StringFamily)) => is_kind(kind, "string"),
                 None => false,
             },
         })

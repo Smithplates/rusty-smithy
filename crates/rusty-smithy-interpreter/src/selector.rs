@@ -373,23 +373,27 @@ enum Step<'a> {
 impl Step<'_> {
     fn permits_kind(&self, kind: &str, input: bool, owner: bool) -> bool {
         match self {
-            Self::Neighbor(false, labels) => graph::permits_destination(labels, kind, input, owner),
+            Self::Neighbor(reverse, labels) => {
+                graph::permits_destination(*reverse, labels, kind, input, owner)
+            }
             Self::TopDown(_) => is_kind(kind, "serviceType"),
-            step if step.is_filter() => input && step.kind_filter(kind) != Some(false),
+            step if step.is_filter() => input && step.kind_filter(kind, false) != Some(false),
             // Other traversals can reach the kind from a different input.
             _ => true,
         }
     }
 
-    fn kind_filter(&self, kind: &str) -> Option<bool> {
+    fn kind_filter(&self, kind: &str, membership: bool) -> Option<bool> {
         match self {
             Self::Type(name) => Some(is_kind(kind, name)),
-            Self::Test(arg) | Self::In(arg) => arg.steps.kind_test(kind),
-            Self::Not(arg) => arg.steps.kind_test(kind).map(|matched| !matched),
+            Self::Test(arg) | Self::In(arg) => {
+                arg.steps.kind_test(kind, matches!(self, Self::In(_)))
+            }
+            Self::Not(arg) => arg.steps.kind_test(kind, false).map(|matched| !matched),
             Self::Union(arms) => {
                 let mut result = Some(false);
                 for arm in arms {
-                    match arm.kind_test(kind) {
+                    match arm.kind_test(kind, membership) {
                         Some(true) => return Some(true),
                         None => result = None,
                         Some(false) => {}
@@ -468,23 +472,30 @@ impl Selector<'_> {
     // Inspect only syntax, never applications: a selector can read its own
     // trait. Filters constrain the same vertex, traversal changes it.
     fn permits_output(&self, kind: &str, owner: Option<&str>) -> bool {
-        self.output_kinds(kind, owner, KindMatches::ALL).target
+        Self::output_kinds(&self.steps, kind, owner, KindMatches::ALL).target
     }
 
-    fn output_kinds(&self, kind: &str, owner: Option<&str>, mut input: KindMatches) -> KindMatches {
-        for step in &self.steps {
+    fn output_kinds(
+        steps: &[Step<'_>],
+        kind: &str,
+        owner: Option<&str>,
+        mut input: KindMatches,
+    ) -> KindMatches {
+        for step in steps {
             input = match step {
                 Step::Union(arms) => {
                     // Every arm inherits the same prefix, including nested unions.
                     let mut union = KindMatches::default();
                     for arm in arms {
-                        let output = arm.output_kinds(kind, owner, input);
+                        let output = Self::output_kinds(&arm.steps, kind, owner, input);
                         union.target |= output.target;
                         union.owner |= output.owner;
                     }
                     union
                 }
-                Step::Root(_, arg, _) => arg.output_kinds(kind, owner, KindMatches::ALL),
+                Step::Root(_, arg, _) => {
+                    Self::output_kinds(&arg.steps, kind, owner, KindMatches::ALL)
+                }
                 _ => KindMatches {
                     target: step.permits_kind(kind, input.target, input.owner),
                     owner: owner.is_none_or(|parent| step.permits_kind(parent, input.owner, true)),
@@ -494,17 +505,19 @@ impl Selector<'_> {
         input
     }
 
-    // A predicate tests its input, not the kind reached after a traversal.
-    fn kind_test(&self, kind: &str) -> Option<bool> {
-        if let [step] = self.steps.as_slice() {
-            return step.kind_filter(kind);
-        }
+    fn kind_test(&self, kind: &str, membership: bool) -> Option<bool> {
         let mut result = Some(true);
-        for step in &self.steps {
-            if !step.preserves_input() {
-                return None;
+        for (index, step) in self.steps.iter().enumerate() {
+            let final_union = index + 1 == self.steps.len() && matches!(step, Step::Union(_));
+            if !final_union && !step.preserves_input() {
+                // Existence can end anywhere. Membership must return to the
+                // input kind, but a compatible kind cannot prove identity.
+                return (membership
+                    && !Self::output_kinds(&self.steps[index..], kind, None, KindMatches::ALL)
+                        .target)
+                    .then_some(false);
             }
-            match step.kind_filter(kind) {
+            match step.kind_filter(kind, membership) {
                 Some(false) => return Some(false),
                 None => result = None,
                 Some(true) => {}
