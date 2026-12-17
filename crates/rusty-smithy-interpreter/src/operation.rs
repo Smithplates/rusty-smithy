@@ -13,7 +13,7 @@ use crate::{
 
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
-const PRIVATE: &str = "smithy.api#private";
+pub(super) const PRIVATE: &str = "smithy.api#private";
 pub(super) const ERROR: &str = "smithy.api#error";
 
 pub(super) const ELISION_MARKERS: [&str; 4] = [INPUT, OUTPUT, PRIVATE, TRAIT_ID];
