@@ -118,6 +118,8 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("enum E { A B = \"\\u0041\"\n}", "A", "\"\\u0041\""; "decoded and inferred")]
 #[test_case("intEnum E { A = -0\nB = 0\n}", "-0", "0"; "signed zero")]
 #[test_case("enum E { A B }\napply E$B @enumValue(\"A\")", "A", "@enumValue(\"A\")"; "applied duplicate")]
+#[test_case("@mixin enum M { A }\nenum E with [M] { B = \"A\"\n}", "E", "\"A\""; "inherited first value")]
+#[test_case("@mixin enum M { BASE }\nenum E with [M] { A B }\napply E$B @enumValue(\"A\")", "A", "@enumValue(\"A\")"; "local first value and explicit apply after inheritance")]
 fn locates_both_duplicate_values(body: &str, first: &str, second: &str) {
     let source = format!("{HEADER}{body}");
     let doc = parse_document(&source).unwrap();
