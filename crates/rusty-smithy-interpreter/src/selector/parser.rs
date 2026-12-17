@@ -38,7 +38,7 @@ impl Effect {
 
 struct InputPrefix {
     reads: usize,
-    preserves_input: bool,
+    may_keep_input: bool,
 }
 
 impl InputPrefix {
@@ -47,23 +47,23 @@ impl InputPrefix {
         for step in steps {
             let prefix = step.input_prefix();
             reads += prefix.reads;
-            if !prefix.preserves_input {
+            if !prefix.may_keep_input {
                 return Self {
                     reads,
-                    preserves_input: false,
+                    may_keep_input: false,
                 };
             }
         }
         Self {
             reads,
-            preserves_input: true,
+            may_keep_input: true,
         }
     }
 }
 
 impl Step<'_> {
     fn input_prefix(&self) -> InputPrefix {
-        let mut preserves_input = true;
+        let mut may_keep_input = true;
         let reads = match self {
             Self::Type(_) => 0,
             Self::Attribute(attr) => usize::from(attr.observes_error()),
@@ -71,24 +71,27 @@ impl Step<'_> {
             Self::Test(arg) | Self::Not(arg) | Self::In(arg) => {
                 InputPrefix::sequence(&arg.steps.steps).reads
             }
-            // A traversing arm can read the input before leaving it. The
-            // enclosing predicate keeps that choice even though the union moves.
-            Self::Union(arms) => arms
-                .iter()
-                .map(|arm| {
-                    let prefix = InputPrefix::sequence(&arm.steps);
-                    preserves_input &= prefix.preserves_input;
-                    prefix.reads
-                })
-                .sum(),
+            Self::Recursive(arg, _) => return InputPrefix::sequence(&arg.steps),
+            // Any identity arm can carry the input choice into the suffix.
+            // Traversing arms still contribute reads before their first hop.
+            Self::Union(arms) => {
+                may_keep_input = false;
+                arms.iter()
+                    .map(|arm| {
+                        let prefix = InputPrefix::sequence(&arm.steps);
+                        may_keep_input |= prefix.may_keep_input;
+                        prefix.reads
+                    })
+                    .sum()
+            }
             _ => {
-                preserves_input = false;
+                may_keep_input = false;
                 0
             }
         };
         InputPrefix {
             reads,
-            preserves_input,
+            may_keep_input,
         }
     }
 
@@ -308,10 +311,12 @@ impl<'a> Parser<'a> {
         while steps.peek().is_some() {
             let start = result.len();
             let mut reads = 0;
-            while let Some(prefix) = steps.peek().map(Step::input_prefix)
-                && prefix.preserves_input
+            // Local groups are filters: every arm must preserve its input.
+            while let Some(step) = steps
+                .peek()
+                .filter(|step| step.effect() != Effect::Traversal)
             {
-                reads += prefix.reads;
+                reads += step.input_prefix().reads;
                 result.extend(steps.next());
             }
             // Collapse only repeated reads. Nested groups reuse the outer choice.
