@@ -36,7 +36,7 @@ fn declared_operation_evidence_checks_inline_leaves(
         "service:test(-[operation]-> operation[id|name=Missing]) -[operation]-> operation -[input]-> structure > member{predicate}"
     );
     let source = format!(
-        r#"$version: "2.0"
+        r#"$version: "2.1"
 namespace example
 @trait(selector: "{selector}") structure mark {{}}
 service Api {{ operations: [Missing, Read] }}
@@ -44,7 +44,7 @@ operation Read {{ input: Input }}
 structure Input {{ @mark value: {target} }}
 "#
     );
-    let document = fixture(&source, &[target]);
+    let document = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("input", &document)]);
     assert!(report.model.is_none());
     let mut expected: Vec<_> = leaves
