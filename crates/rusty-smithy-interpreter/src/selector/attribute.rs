@@ -275,17 +275,14 @@ impl Comparison<'_> {
             let rhs = value.resolve(scope);
             match self.operator {
                 "?=" => {
-                    !rhs.projected
-                        && rhs
-                            .parts
-                            .first()
-                            .and_then(|part| part.text(false))
-                            .as_deref()
-                            == Some(if lhs.parts.is_empty() {
-                                "false"
-                            } else {
-                                "true"
-                            })
+                    let expected = if lhs.parts.is_empty() {
+                        "false"
+                    } else {
+                        "true"
+                    };
+                    rhs.parts
+                        .iter()
+                        .any(|part| part.text(self.insensitive).as_deref() == Some(expected))
                 }
                 op => lhs.parts.iter().any(|a| {
                     rhs.parts

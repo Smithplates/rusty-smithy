@@ -224,8 +224,9 @@ impl<'a> Parser<'a> {
 
     fn operand(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Operand<'a>> {
         self.skip_space();
-        let value = if self.take("@{") {
+        let value = if self.0.starts_with("@{") {
             let prefix = scope?;
+            let _ = self.take("@{");
             let first = self.segment(matches!(prefix, [Key("trait")]))?;
             let path = self.path(first, prefix.is_empty())?;
             self.take("}").then_some(())?;
