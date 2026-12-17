@@ -36,13 +36,17 @@ fn isolates_selector_recovery(primary: &str, alternative: &str, unknown: &str, r
     assert_eq!(errors.next(), None, "{report:?}");
 }
 
-#[test_case(false; "A before B")]
-#[test_case(true; "B before A")]
-fn preserves_first_operation_error_order(reverse: bool) {
+#[test_case(false, ""; "A before B")]
+#[test_case(true, ""; "B before A")]
+#[test_case(false, "with [Base]"; "mixed A before B")]
+#[test_case(true, "with [Base]"; "mixed B before A")]
+fn preserves_first_operation_error_order(reverse: bool, parents: &str) {
     let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
-    let errors = doc("@error(\"client\") structure A {}\n@error(\"server\") structure B {}");
-    let a = doc("operation O { errors: [A B] }");
-    let b = doc("operation O { errors: [B A] }");
+    let errors = doc(
+        "@error(\"client\") structure A {}\n@error(\"server\") structure B {}\n@mixin operation Base {}",
+    );
+    let a = doc(&format!("operation O {parents} {{ errors: [A B] }}"));
+    let b = doc(&format!("operation O {parents} {{ errors: [B A] }}"));
     let mut files = [("errors", &errors), ("a", &a), ("b", &b)];
     if reverse {
         files.swap(1, 2);
@@ -56,6 +60,10 @@ fn preserves_first_operation_error_order(reverse: bool) {
         expected.reverse();
     }
     assert_eq!(op.errors, expected);
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let output = to_idl(&model).unwrap();
+    let reload = parse_document(&output["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("reload", &reload)]).unwrap(), model);
 }
 
 #[test_case(false; "service before alternative P")]
