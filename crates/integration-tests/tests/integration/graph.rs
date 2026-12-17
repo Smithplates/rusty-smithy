@@ -763,6 +763,202 @@ structure Request {{ @mark value: {target} }}
     check_errors(&source, &errors);
 }
 
+#[test_case("other#Secret", "@private integer Secret", ":test(> string)", true, true; "private target cannot supply a typed placeholder")]
+#[test_case("other#Secret", "@private integer Secret", ":is(:test(> *), :not(> *))", true, true; "private target still defeats negation")]
+#[test_case("smithy.api#Identifier", "string Secret", ":test(> string)", true, true; "private prelude target cannot supply a typed placeholder")]
+#[test_case("other#Absent", "@private integer Secret", ":test(> string)", true, false; "unresolved target can supply a typed placeholder")]
+#[test_case("other#Secret", "string Secret", ":test(> string)", false, false; "public string target remains eligible")]
+fn declared_operation_evidence_respects_member_visibility(
+    target: &str,
+    foreign_shape: &str,
+    predicate: &str,
+    unknown: bool,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure > member{predicate}"
+    );
+    let extra = if rejected {
+        ""
+    } else {
+        "service Other { resources: [Text] }\nstring Text"
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Request }}
+structure Request {{ @mark value: {target} }}
+{extra}
+"#
+    );
+    let local = parse_document(&source).unwrap();
+    let foreign = parse_document(&format!(
+        "$version: \"2.0\"\nnamespace other\n{foreign_shape}"
+    ))
+    .unwrap();
+    let report =
+        assemble_with_diagnostics(&[("service.smithy", &local), ("foreign.smithy", &foreign)]);
+    let mut errors = Vec::new();
+    if unknown {
+        errors.push((Kind::UnknownTarget(target.into()), target));
+    }
+    errors.push(missing_operation());
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Request$value".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    } else {
+        errors.push((
+            Kind::InvalidRelationship {
+                property: "resources",
+                target: "example#Text".into(),
+            },
+            "Text",
+        ));
+    }
+    check_report(&source, report, &errors);
+}
+
+#[test_case("read", "read: Read", "-[read]-> operation:not(-[input]-> structure)", false, true; "read lacks an identifier binding")]
+#[test_case("operations", "operations: [Read]", "-[operation]-> operation:not(-[input]-> structure)", false, true; "ordinary instance operation lacks an identifier binding")]
+#[test_case("read", "read: Read", "-[read]-> operation:test(-[input]-> structure)", true, false; "read binds the identifier")]
+#[test_case("collectionOperations", "collectionOperations: [Read]", "-[collectionOperation]-> operation:not(-[input]-> structure)", false, false; "collection operation can omit the identifier")]
+#[test_case("collectionOperations", "collectionOperations: [Read]", "-[collectionOperation]-> operation:test(-[input]-> structure)", true, true; "collection operation cannot bind every identifier")]
+#[test_case(
+    "read", "read: Read",
+    ":is(-[read]-> operation, :not(-[read]-> operation) :root(operation[id|name=Read]))",
+    false, true; "excluded identifier binding still defeats negation"
+)]
+#[test_case(
+    "read", "read: Read, operations: [Read]",
+    "-[operation]-> operation:not(-[input]-> structure)",
+    false, true; "a deduplicated diagnostic still excludes the sibling binding"
+)]
+fn declared_operation_evidence_requires_resource_identifiers(
+    role: &'static str,
+    binding: &str,
+    suffix: &str,
+    has_input: bool,
+    rejected: bool,
+) {
+    let selector = format!("service{MISSING_OPERATION_TEST} -[resource]-> resource {suffix}");
+    let input = if has_input { "input: Request" } else { "" };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+resource R {{ identifiers: {{ id: String }}, {binding} }}
+@mark @readonly operation Read {{ {input} }}
+structure Request {{ @required id: String }}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if rejected {
+        errors.extend([
+            (
+                Kind::InvalidRelationship {
+                    property: role,
+                    target: "example#Read".into(),
+                },
+                "Read",
+            ),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Read".into(),
+                    trait_id: "example#mark".into(),
+                    selector,
+                },
+                "@mark",
+            ),
+        ]);
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("bogus", "-[read]->", true; "invalid read identifier alias")]
+#[test_case("bogus", "-[operation]->", true; "invalid alias also excludes a sibling role")]
+#[test_case("id", "-[read]->", false; "valid identifier alias")]
+fn declared_operation_evidence_checks_identifier_alias(
+    alias: &str,
+    traversal: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[resource]-> resource {traversal} operation:test(-[input]-> structure > member[trait|resourceIdentifier={alias}])"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+resource R {{ identifiers: {{ id: String }}, read: Read, operations: [Read] }}
+@mark @readonly operation Read {{ input: Request }}
+structure Request {{ @required @resourceIdentifier("{alias}") alias: String }}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if rejected {
+        errors.extend([
+            (Kind::InvalidResourceField("bogus".into()), "Read"),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Read".into(),
+                    trait_id: "example#mark".into(),
+                    selector,
+                },
+                "@mark",
+            ),
+        ]);
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("", "-[resource]-> resource:not(-[identifier]-> *)", true; "child omits parent identifier")]
+#[test_case(
+    "", ":is(-[resource]-> resource, :not(-[resource]-> resource) :root(resource[id|name=Child]))",
+    true; "invalid child edge still defeats negation"
+)]
+#[test_case("identifiers: { id: String }", "-[resource]-> resource:test(-[identifier]-> string)", false; "child retains parent identifier")]
+fn declared_operation_evidence_checks_child_identifiers(
+    identifiers: &str,
+    suffix: &str,
+    rejected: bool,
+) {
+    let selector = format!("service{MISSING_OPERATION_TEST} -[resource]-> resource {suffix}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R] }}
+resource R {{ identifiers: {{ id: String }}, resources: [Child] }}
+@mark resource Child {{ {identifiers} }}
+"#
+    );
+    let mut errors = vec![missing_operation()];
+    if rejected {
+        errors.extend([
+            (Kind::InvalidResourceField("id".into()), "Child"),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Child".into(),
+                    trait_id: "example#mark".into(),
+                    selector,
+                },
+                "@mark",
+            ),
+        ]);
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("read", "", MISSING_OPERATION_TEST, "-[read]-> operation:not([trait|readonly])", true, true; "read requires readonly")]
 #[test_case("read", "@readonly ", MISSING_OPERATION_TEST, "-[read]-> operation[trait|readonly]", false, false; "valid read")]
 #[test_case("list", "", MISSING_OPERATION_TEST, "-[list]-> operation:not([trait|readonly])", true, true; "list requires readonly")]
@@ -819,6 +1015,12 @@ resource R {{ {role}: Read }}
 #[test_case("@mixin ", "collectionOperations: [Read]", "-[collectionOperation]-> operation", true; "mixin collection operation")]
 #[test_case("@mixin ", "read: Read", "-[read]-> operation", true; "mixin lifecycle operation")]
 #[test_case("", "operations: [Read]", "-[operation]-> operation", false; "ordinary resource operation")]
+#[test_case("", "operations: [Read]", ":topdown(*) operation", false; "topdown reaches an eligible operation")]
+#[test_case(
+    "@mixin ", "operations: [Read]",
+    ":is(:topdown(*) operation, :not(:topdown(*) operation) :root(operation[id|name=Read]))",
+    true; "topdown excludes a rejected operation but sees it under negation"
+)]
 #[test_case(
     "@mixin ", "operations: [Read]",
     ":is(-[operation]-> operation, :not(-[operation]-> operation) :root(operation[id|name=Read]))",

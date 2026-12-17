@@ -1,11 +1,12 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::convert::Infallible;
 use std::rc::Rc;
 
 use crate::{
-    ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits, prelude,
-    shape_id::ShapeId, target::MemberTargetFailure,
+    ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits,
+    entity::ResourceBindingReport, prelude, shape_id::ShapeId, target::MemberTargetFailure,
 };
 
 use super::{Evidence, is_kind};
@@ -320,15 +321,15 @@ impl<'a> Graph<'a> {
             return None;
         }
         let mut valid = None;
+        let mut mark_uncertain = |source, label, dest| {
+            if let Some(dest) = dest {
+                let _ = valid
+                    .get_or_insert_with(|| self.clone())
+                    .uncertain_edges
+                    .insert((source, label, dest));
+            }
+        };
         for (id, shape) in &model.shapes {
-            let mut mark_uncertain = |source, label, dest| {
-                if let Some(dest) = dest {
-                    let _ = valid
-                        .get_or_insert_with(|| self.clone())
-                        .uncertain_edges
-                        .insert((source, label, dest));
-                }
-            };
             let namespace = crate::mixins::namespace(id);
             if let Some(entity) = shape.entity() {
                 if model.forbids_entity_relationships(id, entity) {
@@ -344,7 +345,6 @@ impl<'a> Graph<'a> {
                     if model
                         .check_relationship(id, edge.role, edge.target, None)
                         .is_err()
-                        || !model.has_lifecycle_traits(edge.role, edge.target)
                     {
                         mark_uncertain(
                             self.ids[id],
@@ -379,6 +379,16 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+        let Ok(()) = model.check_resource_bindings::<Infallible>(
+            None,
+            ResourceBindingReport::Evidence(&mut |id, edge| {
+                mark_uncertain(
+                    self.ids[id],
+                    relationship_label(edge.role),
+                    self.ids.get(edge.target).copied(),
+                );
+            }),
+        );
         if !self.rejected_member_edges.is_empty() {
             valid
                 .get_or_insert_with(|| self.clone())

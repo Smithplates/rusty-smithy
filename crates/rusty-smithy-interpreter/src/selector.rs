@@ -1391,7 +1391,6 @@ impl<'a> Predicate<'a> {
             })
             .clone()
             .under(state)
-            .under(state)
     }
 }
 
@@ -2360,24 +2359,22 @@ impl Graph<'_> {
         mode: Evidence,
         exclude: bool,
     ) -> Witness {
+        let bound = if exclude {
+            arg.negated_mode(self, mode.negate_errors())
+        } else {
+            mode
+        };
         if mode.is_ordinary() && !mode.probes_mixins() {
-            let evidence = if exclude {
-                arg.negated_mode(self, mode)
-            } else {
-                mode
-            };
-            return if arg.test(self, state.0, false, evidence) == exclude {
+            return if arg.test(self, state.0, false, bound) == exclude {
                 Witness::Fail
             } else {
                 Witness::Pass
             };
         }
         if exclude {
-            let evidence = arg.negated_mode(self, mode.negate_errors());
-            arg.witness(self, state, Goal::Exists, evidence)
-                .negate(mode)
+            arg.witness(self, state, Goal::Exists, bound).negate(mode)
         } else {
-            arg.witness(self, state, Goal::Exists, mode)
+            arg.witness(self, state, Goal::Exists, bound)
         }
     }
 

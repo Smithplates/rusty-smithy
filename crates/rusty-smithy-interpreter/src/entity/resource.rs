@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_ast::Lifecycle;
 
-use super::{Relationship, Report, ResolvedResource};
+use super::{Relationship, Report, ResolvedResource, ResourceBindingReport};
 use crate::{DiagnosticKind, MetadataValue, Model, ResolvedShape, Traits, mixins::namespace};
 
 const RESOURCE_IDENTIFIER: &str = "smithy.api#resourceIdentifier";
@@ -129,7 +129,7 @@ impl Model {
         resource: &ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
         incomplete: Option<&BTreeSet<String>>,
-        report: &mut Report<'_, E>,
+        report: &mut ResourceBindingReport<'_, '_, E>,
     ) -> Result<(), E> {
         let identifiers: BTreeSet<_> = resource
             .identifiers
@@ -138,14 +138,14 @@ impl Model {
             .collect();
         for (name, target) in &resource.properties {
             if identifiers.contains(&name.to_ascii_lowercase()) {
-                report(
+                report.reject(
                     id,
                     Relationship {
                         role: "properties",
                         key: name,
                         target,
                     },
-                    DiagnosticKind::InvalidResourceField(name.clone()),
+                    || DiagnosticKind::InvalidResourceField(name.clone()),
                 )?;
             }
         }
@@ -153,11 +153,9 @@ impl Model {
             if let Some(ResolvedShape::Resource(nested)) = self.shapes.get(child) {
                 for (name, target) in &resource.identifiers {
                     if nested.identifiers.get(name) != Some(target) {
-                        report(
-                            id,
-                            Relationship::new("resources", child),
-                            DiagnosticKind::InvalidResourceField(name.clone()),
-                        )?;
+                        report.reject(id, Relationship::new("resources", child), || {
+                            DiagnosticKind::InvalidResourceField(name.clone())
+                        })?;
                     }
                 }
             }
@@ -171,15 +169,20 @@ impl Model {
         resource: &ResolvedResource,
         inherited: Option<&BTreeSet<&str>>,
         incomplete: Option<&BTreeSet<String>>,
-        report: &mut Report<'_, E>,
+        report: &mut ResourceBindingReport<'_, '_, E>,
     ) -> Result<(), E> {
         let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
         let is_partial = |id: &str| incomplete.is_some_and(|ids| ids.contains(id));
         let mut operations = BTreeMap::<_, Vec<_>>::new();
+        let per_role = matches!(report, ResourceBindingReport::Evidence(_));
         for edge in resource.bindings() {
-            operations.entry(edge.target).or_default().push(edge);
+            // Diagnostics can share checks and locations across roles.
+            operations
+                .entry((edge.target, per_role.then_some(edge.role)))
+                .or_default()
+                .push(edge);
         }
-        for (target, edges) in operations {
+        for ((target, _), edges) in operations {
             let Some(ResolvedShape::Operation(op)) = self.shapes.get(target) else {
                 if is_partial(target) {
                     unused.clear();
@@ -232,18 +235,17 @@ impl Model {
                 if invalid_binding
                     || (!partial_operation && !self.has_lifecycle_traits(role, target))
                 {
-                    report(
-                        id,
-                        edge,
-                        DiagnosticKind::InvalidRelationship {
-                            property: role,
-                            target: target.into(),
-                        },
-                    )?;
+                    report.reject(id, edge, || DiagnosticKind::InvalidRelationship {
+                        property: role,
+                        target: target.into(),
+                    })?;
                 }
-                for name in checks.errors.drain(..) {
-                    report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
+                if input.invalid
+                    && let ResourceBindingReport::Evidence(exclude) = report
+                {
+                    exclude(id, edge);
                 }
+                report.reject_fields(id, edge, &mut checks.errors)?;
             }
             for (io, sources) in carriers {
                 let Some(&edge) = sources.values().next() else {
@@ -256,27 +258,25 @@ impl Model {
                     &sources,
                     (io == op.input).then_some(&input),
                 );
-                for name in checks.errors.drain(..) {
-                    report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
-                }
+                report.reject_fields(id, edge, &mut checks.errors)?;
             }
         }
         // Remaining bindings cannot prove a property is unused after an omission.
         for name in unused.into_iter().filter(|_| !is_partial(id)) {
-            report(
+            report.reject(
                 id,
                 Relationship {
                     role: "properties",
                     key: name,
                     target: &resource.properties[name],
                 },
-                DiagnosticKind::InvalidResourceField(name.into()),
+                || DiagnosticKind::InvalidResourceField(name.into()),
             )?;
         }
         Ok(())
     }
 
-    pub(crate) fn has_lifecycle_traits(&self, role: &str, target: &str) -> bool {
+    fn has_lifecycle_traits(&self, role: &str, target: &str) -> bool {
         let Some(role) = Lifecycle::from_keyword(role) else {
             return true;
         };

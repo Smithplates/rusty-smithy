@@ -270,6 +270,39 @@ impl Locations {
 
 type Report<'a, E> = dyn FnMut(&str, Relationship<'_>, DiagnosticKind) -> Result<(), E> + 'a;
 
+pub(super) enum ResourceBindingReport<'a, 'report, E> {
+    Diagnostics(&'a mut Report<'report, E>),
+    Evidence(&'a mut dyn FnMut(&str, Relationship<'_>)),
+}
+
+impl<E> ResourceBindingReport<'_, '_, E> {
+    fn reject(
+        &mut self,
+        owner: &str,
+        edge: Relationship<'_>,
+        diagnostic: impl FnOnce() -> DiagnosticKind,
+    ) -> Result<(), E> {
+        match self {
+            Self::Diagnostics(report) => report(owner, edge, diagnostic()),
+            Self::Evidence(exclude) => {
+                exclude(owner, edge);
+                Ok(())
+            }
+        }
+    }
+
+    fn reject_fields(
+        &mut self,
+        owner: &str,
+        edge: Relationship<'_>,
+        errors: &mut Vec<String>,
+    ) -> Result<(), E> {
+        errors.drain(..).try_for_each(|name| {
+            self.reject(owner, edge, || DiagnosticKind::InvalidResourceField(name))
+        })
+    }
+}
+
 impl Model {
     pub(super) fn forbids_entity_relationships(&self, id: &str, entity: EntityRef<'_>) -> bool {
         matches!(entity, EntityRef::Resource(_)) && self.is_mixin(id)
@@ -283,7 +316,7 @@ impl Model {
         let report: &mut Report<'_, _> = &mut |_, _, kind| Err(kind);
         self.check_entity_targets(None, report)?;
         self.check_entity_graph(None, report)?;
-        self.check_resource_bindings(None, report)
+        self.check_resource_bindings(None, ResourceBindingReport::Diagnostics(report))
     }
 
     pub(super) fn check_entity_targets<E>(
@@ -404,15 +437,23 @@ impl Model {
     pub(super) fn check_resource_bindings<E>(
         &self,
         incomplete: Option<&BTreeSet<String>>,
-        report: &mut Report<'_, E>,
+        mut report: ResourceBindingReport<'_, '_, E>,
     ) -> Result<(), E> {
-        self.check_explicit_identifiers(report)?;
+        if let ResourceBindingReport::Diagnostics(report) = &mut report {
+            self.check_explicit_identifiers(report)?;
+        }
         let inherited = self.parent_identifiers();
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Resource(resource) = shape
                 && !self.is_mixin(id)
             {
-                self.check_resource(id, resource, inherited.get(id.as_str()), incomplete, report)?;
+                self.check_resource(
+                    id,
+                    resource,
+                    inherited.get(id.as_str()),
+                    incomplete,
+                    &mut report,
+                )?;
             }
         }
         Ok(())
