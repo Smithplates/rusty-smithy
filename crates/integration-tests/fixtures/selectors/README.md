@@ -39,12 +39,15 @@ traits, so they are unavailable on prelude shapes.
 
 ## First projected value
 
-For `@info(x: ["z","a"]) @mark string S`, pinned Java accepts `@mark`
-with selector `[trait|example#info|x|(values)|(first) = z]` and reports
-`TraitTarget` at `@mark` for `= a`. Both implementations flatten nested
+[Smithy projections](https://smithy.io/2.0/spec/selectors.html#projection-attribute)
+are unordered, even when derived from arrays. Use `(first)` only when the
+projection is known to contain exactly one value.
+
+For `@info(x: ["z","a"]) @mark string S`, pinned Java and Rust accept `@mark`
+with selector `[trait|example#info|x|(values)|(first) = z]` and reject it
+for `= a` (Java: `TraitTarget`). Both implementations flatten nested
 projections before selecting. An empty projection or a leading null gives
 an absent value. Applying `(first)` directly to an array also yields absence.
 
 Object order differs: for `{z: 0, a: 1}`, Java selects `z` from `(keys)`;
-Rust selects `a` because resolved object keys are sorted. Use arrays when
-selection depends on authored order.
+Rust selects `a` because resolved object keys are sorted.
