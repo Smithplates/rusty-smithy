@@ -141,7 +141,10 @@ impl Model {
         if !has_trait_definition(&self.traits, id) {
             return None;
         }
-        self.shapes.get(id).map(ResolvedShape::keyword)
+        self.shapes
+            .get(id)
+            .filter(|shape| !matches!(shape, ResolvedShape::Operation(_)))
+            .map(ResolvedShape::keyword)
     }
 
     /// Visit metadata by key, then user shapes by absolute ID.

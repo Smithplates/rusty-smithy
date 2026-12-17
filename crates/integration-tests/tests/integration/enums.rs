@@ -101,6 +101,36 @@ fn duplicate_shape_does_not_contribute_enum_values(rejected: &str) {
     assert_eq!(&first[related.span.clone()], "E");
 }
 
+#[test_case("enum E { A B }"; "inferred value")]
+#[test_case("enum E { A = \"first\"\nB = \"second\"\n}"; "rejected assignment")]
+#[test_case("intEnum E { A = 1\n@enumValue(2) B }"; "rejected annotation")]
+fn repeated_enum_member_id_does_not_contribute_values(body: &str) {
+    let source = format!("{HEADER}{body}");
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected shape");
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum");
+    };
+    members[1].name.value = "A".into();
+
+    let files = [("edited", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::MemberCaseCollision("ns#E$A".into())
+    );
+    assert_eq!(error.primary.source, "edited");
+    assert_eq!(&source[error.primary.span.clone()], "B");
+    assert!(error.related.is_none());
+    assert_eq!(assemble(&files).unwrap_err(), error.clone().into());
+}
+
 #[test_case("enum E { A A }", "duplicate member name"; "string name")]
 #[test_case("intEnum E { A = 1\nA = 2\n}", "duplicate member name"; "integer name")]
 #[test_case("enum E {}", "expected enum member"; "empty enum")]
@@ -325,6 +355,44 @@ fn reports_invalid_enum_target_and_member_case_collision(index: usize, name: &st
     );
     assert_eq!(collision.primary.source, "edited");
     assert_eq!(&source[collision.primary.span.clone()], "a");
+}
+
+#[test_case("enum E { @default(\"x\") A }\nstructure S { value: String }", true, "A"; "invalid target")]
+#[test_case("enum E { A @default(\"x\") a }", false, "a"; "case collision")]
+fn reports_illegal_default_on_invalid_enum_member(body: &str, invalid_target: bool, name: &str) {
+    let source = format!("{HEADER}{body}");
+    let mut doc = parse_document(&source).unwrap();
+    let id = format!("ns#E${name}");
+    let (first_kind, first_token) = if invalid_target {
+        let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+            panic!("expected shape");
+        };
+        let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+            panic!("expected enum");
+        };
+        let start = source.find("String").unwrap();
+        members[0].target = Target::Relative(SpannedText {
+            value: "String".into(),
+            span: start..start + "String".len(),
+        });
+        (DiagnosticKind::InvalidEnumTarget(id.clone()), "String")
+    } else {
+        (DiagnosticKind::MemberCaseCollision(id.clone()), name)
+    };
+
+    let files = [("invalid", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [first, default] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(first.kind, first_kind);
+    assert_eq!(&source[first.primary.span.clone()], first_token);
+    assert_eq!(default.kind, DiagnosticKind::InvalidDefaultTarget(id));
+    assert_eq!(default.primary.source, "invalid");
+    assert_eq!(&source[default.primary.span.clone()], name);
+    assert!(default.related.is_none());
+    assert_eq!(assemble(&files).unwrap_err(), first.clone().into());
 }
 
 #[test_case("+1", 2; "leading plus")]

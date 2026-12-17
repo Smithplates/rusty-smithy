@@ -7,8 +7,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, IndexedShape,
-    MetadataValue as Value, Scope, SourceRange, Traits, defaults, enums, metadata, namespace,
-    prelude, shape_id,
+    MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, defaults, enums, metadata,
+    namespace, prelude, shape_id,
 };
 
 #[derive(Default)]
@@ -226,8 +226,12 @@ impl Applications {
             };
             let mut values = EnumValues::new(*kind);
             let mut has_unusable_value = false;
+            let mut names = HashSet::new();
             for member in members {
                 let name = &member.name;
+                if !names.insert(name.value.as_str()) {
+                    continue;
+                }
                 let id = format!("{root}${}", name.value);
                 let traits = self.values.entry(id.clone()).or_default();
                 let name_location = || SourceRange::new(source, &name.span);
@@ -299,6 +303,7 @@ impl File<'_> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
+        let mut enum_names = HashSet::new();
         for member in shape.kind.members() {
             let mut index = member.index.as_ref();
             let member_id = || format!("{id}${}", member.name.value);
@@ -309,6 +314,9 @@ impl File<'_> {
                         primary: SourceRange::new(self.source, &digits.span),
                         related: None,
                     });
+                }
+                if !enum_names.insert(member.name.value.as_str()) {
+                    continue;
                 }
             } else if let Target::EnumValue(value) = &member.target {
                 let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
@@ -432,6 +440,18 @@ impl File<'_> {
                 });
                 continue;
             };
+            if id == TRAIT_ID
+                && declarations
+                    .get(target)
+                    .is_some_and(|(_, shape)| matches!(shape.kind, ShapeKind::Operation { .. }))
+            {
+                diagnostics.push(Diagnostic {
+                    kind: Kind::InvalidOperationTraitDefinition(target.into()),
+                    primary: SourceRange::new(source, &annotation.span),
+                    related: None,
+                });
+                continue;
+            }
             let Some(value) =
                 self.trait_value(target, &id, annotation.value.as_ref(), kind, diagnostics)
             else {

@@ -581,6 +581,44 @@ fn checks_enum_membership_after_duplicate_wire_value() {
     );
 }
 
+#[test_case("A B = Missing\n", "\"missing\"", Kind::InvalidDefaultValue("a#RunInput$field".into()), "\"missing\""; "rejected duplicate cannot hide an invalid default")]
+#[test_case("A = Missing\nB = \"replacement\"\n", "\"replacement\"", Kind::UnknownTraitValueTarget("a#Missing".into()), "Missing"; "rejected duplicate cannot complete an enum")]
+fn inline_default_uses_only_first_enum_member(
+    members: &str,
+    default: &str,
+    expected: Kind,
+    token: &str,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nenum E {{ {members}}}\n\
+         operation Run {{ input := {{ field: E = {default}\n}} }}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected enum shape");
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum members");
+    };
+    members[1].name.value = "A".into();
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none());
+    let collision = (Kind::MemberCaseCollision("a#E$A".into()), "B");
+    let finding = (expected, token);
+    let expected = if matches!(finding.0, Kind::UnknownTraitValueTarget(_)) {
+        [finding, collision]
+    } else {
+        [collision, finding]
+    };
+    let actual: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]
 #[test_case("structure S { field: Short = -32769\n}"; "short underflow")]
 #[test_case("structure S { field: Integer = 1.0\n}"; "decimal integer")]

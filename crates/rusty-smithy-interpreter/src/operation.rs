@@ -6,7 +6,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Diagnostic, DiagnosticKind, FileResolver, MemberResolution, MetadataValue, Model,
-    ResolvedShape, RootKind, SourceRange, UNIT, is_indexed_declaration, prelude, shape_id,
+    ResolvedShape, RootKind, SourceRange, TRAIT_ID, UNIT, has_trait_definition,
+    is_indexed_declaration, prelude, shape_id,
 };
 
 const INPUT: &str = "smithy.api#input";
@@ -77,9 +78,17 @@ fn validate_target<'a>(
     trait_value: impl Fn(&str) -> Option<&'a MetadataValue>,
 ) -> Result<(), DiagnosticKind> {
     let has_trait = |id: &str| trait_value(id).is_some();
-    if has_trait("smithy.api#private")
-        && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
-    {
+    let invalid_target = || DiagnosticKind::InvalidOperationTarget {
+        property,
+        target: target.into(),
+    };
+    let is_optional_marker =
+        |value: Option<&MetadataValue>| matches!(value, None | Some(MetadataValue::Object(_)));
+    let private = trait_value("smithy.api#private");
+    if !is_optional_marker(private) {
+        return Err(invalid_target());
+    }
+    if private.is_some() && target.split_once('#').map(|(ns, _)| ns) != Some(namespace) {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     }
     let Some(is_structure) = structure.or_else(|| {
@@ -91,13 +100,16 @@ fn validate_target<'a>(
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
     let error = trait_value("smithy.api#error");
-    let is_optional_marker = |id| matches!(trait_value(id), None | Some(MetadataValue::Object(_)));
     if is_structure
-        && !has_trait("smithy.api#trait")
+        && !has_trait(TRAIT_ID)
         && !has_trait("smithy.api#mixin")
         && match property {
-            "input" => error.is_none() && !has_trait(OUTPUT) && is_optional_marker(INPUT),
-            "output" => error.is_none() && !has_trait(INPUT) && is_optional_marker(OUTPUT),
+            "input" => {
+                error.is_none() && !has_trait(OUTPUT) && is_optional_marker(trait_value(INPUT))
+            }
+            "output" => {
+                error.is_none() && !has_trait(INPUT) && is_optional_marker(trait_value(OUTPUT))
+            }
             _ => {
                 matches!(error, Some(MetadataValue::String(value)) if matches!(value.as_str(), "client" | "server"))
                     && !is_io(has_trait)
@@ -106,24 +118,24 @@ fn validate_target<'a>(
     {
         Ok(())
     } else {
-        Err(DiagnosticKind::InvalidOperationTarget {
-            property,
-            target: target.into(),
-        })
+        Err(invalid_target())
     }
 }
 
 impl Model {
-    /// Validate operation relationships in a constructed or deserialized model.
+    /// Validate operation declarations and relationships in a constructed or deserialized model.
     ///
     /// # Errors
-    /// Returns the first missing, ineligible or shared dedicated target.
+    /// Rejects operation trait definitions and missing, ineligible or shared dedicated targets.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
             let ResolvedShape::Operation(operation) = shape else {
                 continue;
             };
+            if has_trait_definition(&self.traits, id) {
+                return Err(DiagnosticKind::InvalidOperationTraitDefinition(id.clone()));
+            }
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let io = [("input", &operation.input), ("output", &operation.output)];
             for (property, target) in io
