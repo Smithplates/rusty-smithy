@@ -752,6 +752,9 @@ fn scoped_operands(assertion: &str, accepted: bool) {
 
 #[test_case("@{b|(values)} {=} @{b|(values)} i", false; "null never equals null")]
 #[test_case("@{b|(values)} = @{onlyNull|(values)}", false; "scalar equality skips projected nulls")]
+#[test_case("@{b|(values)} != @{a|(values)} i", false; "left null cannot prove inequality")]
+#[test_case("@{onlyNull|(values)} != @{a|(values)}", false; "no comparable left value")]
+#[test_case("@{a|(values)} != @{onlyNull|(values)}", false; "right null cannot prove inequality")]
 #[test_case("@{b|(values)} {<} @{a|(values)} i", false; "null prevents subset")]
 #[test_case("@{a|(values)} {<<} @{b|(values)} i", true; "extra null prevents reverse subset")]
 #[test_case("@{b|(values)} {!=} @{b|(values)}", true; "null prevents case sensitive equality")]
@@ -780,6 +783,19 @@ fn large_case_insensitive_projection_equality(operator: &str, prefix: &str, acce
     );
 }
 
+#[test_case("item", false; "equal after case folding")]
+#[test_case("other", true; "last value differs")]
+fn large_duplicate_projection_inequality(last: &str, accepted: bool) {
+    let left = "\"Item\",".repeat(8000);
+    let right = "\"item\",".repeat(7999);
+    check_document_selector(
+        &format!(r#"{{a:[{left}],b:[{right}"{last}"]}}"#),
+        "[@trait|example#info|x: @{a|(values)} != @{b|(values)} i]",
+        accepted,
+    );
+}
+
+#[test_case("@{a|(values)} != '1.0'", false; "inequality compares normalized number to string")]
 #[test_case("@{a|(values)} {=} @{b|(values)}", true; "set equality normalizes number text")]
 #[test_case("@{a|(values)} = @{b|(values)}", true; "scalar equality normalizes number text")]
 #[test_case("@{a|(values)} = 1e0", false; "literal operand keeps exponent spelling")]
