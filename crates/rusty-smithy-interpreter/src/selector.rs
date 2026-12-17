@@ -78,6 +78,7 @@ impl ErrorCache {
 }
 
 struct Selector<'a> {
+    is_local: bool,
     steps: Vec<Step<'a>>,
     // Stream through the last binding access. Only the remaining steps
     // distribute over sets and can share rooted continuations.
@@ -324,9 +325,9 @@ impl Step<'_> {
     fn is_local(&self) -> bool {
         match self {
             Self::Type(_) | Self::Attribute(_) => true,
-            Self::Union(args) => args.iter().all(Selector::is_local),
-            Self::Test(args) => args.iter().all(|arg| arg.selector.is_local()),
-            Self::Not(arg) | Self::In(arg) => arg.selector.is_local(),
+            Self::Union(args) => args.iter().all(|arg| arg.is_local),
+            Self::Test(args) => args.iter().all(|arg| arg.selector.is_local),
+            Self::Not(arg) | Self::In(arg) => arg.selector.is_local,
             _ => false,
         }
     }
@@ -343,7 +344,7 @@ impl Step<'_> {
                 true,
             ),
             // No local output does not rule out a traversal match.
-            Self::Not(arg) if arg.selector.is_local() => {
+            Self::Not(arg) if arg.selector.is_local => {
                 arg.selector.local_match(node, error).map(|value| !value)
             }
             Self::Not(_) => None,
@@ -369,10 +370,6 @@ impl Step<'_> {
 }
 
 impl Selector<'_> {
-    fn is_local(&self) -> bool {
-        self.steps.iter().all(Step::is_local)
-    }
-
     fn local_match(&self, node: &Vertex<'_>, error: attribute::Scope<'_>) -> Option<bool> {
         local_result(
             self.steps.iter().map(|step| step.local_match(node, error)),

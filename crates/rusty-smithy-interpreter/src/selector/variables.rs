@@ -332,9 +332,7 @@ impl<'a> Frame<'a> {
                 let node = &context.graph.nodes[*i];
                 let arg = loop {
                     let arg = args.next()?;
-                    if context.probe.is_some()
-                        || !context.graph.has_missing_errors
-                        || !arg.is_local()
+                    if context.probe.is_some() || !context.graph.has_missing_errors || !arg.is_local
                     {
                         break arg;
                     }
@@ -566,7 +564,7 @@ impl<'a> Context<'a> {
         }
         let possible = (self.probe.is_none()
             && self.graph.has_missing_errors
-            && (arg.stream_len != 0 || arg.steps.iter().any(Step::reads_error_value)))
+            && (arg.stream_len != 0 || arg.reads_error_value()))
         .then(|| self.candidates(std::iter::once(i), arg, &self.bindings));
         let definite = self.capture(i, arg);
         let mut possible = possible.filter(|values| values.keys().any(|j| !definite.contains(j)));
@@ -740,16 +738,14 @@ impl<'a> Context<'a> {
             Step::Test(args) => {
                 let mut coverage = Coverage::default();
                 args.iter().any(|arg| {
-                    if self.probe.is_none() && graph.has_missing_errors && arg.selector.is_local() {
+                    if self.probe.is_none() && graph.has_missing_errors && arg.selector.is_local {
                         coverage.include(self, node, &arg.selector) != Arm::Miss
                     } else {
                         self.test(i, arg, Check::Exists)
                     }
                 })
             }
-            Step::Not(arg) | Step::In(arg)
-                if graph.has_missing_errors && arg.selector.is_local() =>
-            {
+            Step::Not(arg) | Step::In(arg) if graph.has_missing_errors && arg.selector.is_local => {
                 alternatives(Some(self), |scope| step.local_match(node, scope)) == Some(true)
             }
             Step::Not(arg) => !self.test(i, arg, Check::Negated),
