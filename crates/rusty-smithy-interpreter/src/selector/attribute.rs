@@ -40,6 +40,7 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText,
+    NonemptyText,
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
@@ -121,6 +122,7 @@ impl<'a> Part<'a> {
             (
                 Self::RequiredTrait(..)
                 | Self::PartialId(_)
+                | Self::NonemptyText
                 | Self::UnknownLength
                 | Self::PositiveLength,
                 Segment::Length,
@@ -143,7 +145,7 @@ impl<'a> Part<'a> {
             }
             (Self::PartialId(Some(_)), Key("member"))
             | (Self::PartialId(None), Key("namespace" | "name")) => {
-                out.push(Self::UnknownText);
+                out.push(Self::NonemptyText);
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
@@ -197,18 +199,17 @@ impl<'a> Part<'a> {
         }
     }
 
-    fn is_unknown(&self) -> bool {
+    fn has_unknown_text(&self) -> bool {
         match self {
             Self::Shape(vertex, _) | Self::Service(vertex) => {
                 !matches!(vertex.id, VertexId::Known(_))
             }
             Self::PartialId(_)
             | Self::UnknownText
+            | Self::NonemptyText
             | Self::UnknownLength
             | Self::PositiveLength
-            | Self::UnknownNode
-            | Self::UnknownTraits
-            | Self::RequiredTrait(..) => true,
+            | Self::UnknownNode => true,
             _ => false,
         }
     }
@@ -251,12 +252,15 @@ impl<'a> Part<'a> {
             Self::Node(Value::Null)
             | Self::PartialId(_)
             | Self::UnknownText
+            | Self::NonemptyText
             | Self::UnknownLength
             | Self::UnknownNode
-            | Self::UnknownTraits
             | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
-            _ => "",
+            Self::Traits(_)
+            | Self::RequiredTrait(..)
+            | Self::UnknownTraits
+            | Self::Node(Value::Array(_) | Value::Object(_)) => "",
         };
         Some(if insensitive {
             Cow::Owned(text.to_lowercase())
@@ -320,7 +324,7 @@ impl<'a> Resolved<'a> {
     }
 
     fn is_uncertain(&self) -> bool {
-        self.optional.is_some() || self.parts.iter().any(Part::is_unknown)
+        self.optional.is_some() || self.parts.iter().any(Part::has_unknown_text)
     }
 
     fn has_parts(&self) -> Option<bool> {
@@ -335,13 +339,13 @@ impl<'a> Resolved<'a> {
         for (part, optional) in required.chain(optional) {
             if let Some(bound) = part.minimum_length() {
                 minimum = Some(minimum.map_or(bound, |n: usize| n.min(bound)));
-            } else if optional || part.is_unknown() {
+            } else if optional || part.has_unknown_text() {
                 return other.has_parts() != Some(false);
             }
         }
         minimum.is_some_and(|bound| {
             other.parts.iter().chain(&other.optional).any(|part| {
-                part.is_unknown()
+                part.has_unknown_text()
                     || match (operator, reversed) {
                         ("=", _) => part
                             .text(false)
@@ -457,27 +461,52 @@ impl Comparison<'_> {
                 }
             };
         }
+        if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
+            let unequal = self.operator == "{!=}";
+            let Some(a) = lhs.index(self.insensitive) else {
+                return Some(unequal);
+            };
+            return super::local_result(
+                self.values.iter().map(|value| {
+                    let rhs = value.resolve(scope)?;
+                    let Some(b) = rhs.index(self.insensitive) else {
+                        return Some(unequal);
+                    };
+                    if lhs.is_uncertain() || rhs.is_uncertain() {
+                        return None;
+                    }
+                    let subset = a.is_subset(&b);
+                    Some(match self.operator {
+                        "{<}" => subset,
+                        "{<<}" => subset && !b.is_subset(&a),
+                        _ => (subset && b.is_subset(&a)) != unequal,
+                    })
+                }),
+                true,
+            );
+        }
+        if lhs.has_parts() == Some(false) {
+            return Some(false);
+        }
         if self.matches(lhs, scope) {
             return Some(true);
         }
+        let lhs_uncertain = lhs.is_uncertain();
         if matches!(self.operator, "=" | "<" | "<=" | ">" | ">=") {
-            let lhs_uncertain = lhs.is_uncertain();
             let possible = self.values.iter().any(|value| {
                 let Some(rhs) = value.resolve(scope) else {
-                    return lhs.has_parts() != Some(false);
+                    return true;
                 };
                 lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false)
                     || rhs.may_match_unknown(lhs, self.operator, true)
             });
             return (!possible).then_some(false);
         }
-        let rhs_matters = !lhs.parts.is_empty() || self.operator.starts_with('{');
-        let uncertain = lhs.is_uncertain()
-            || rhs_matters
-                && self
-                    .values
-                    .iter()
-                    .any(|value| value.resolve(scope).is_none_or(|rhs| rhs.is_uncertain()));
+        let uncertain = self.values.iter().any(|value| {
+            value.resolve(scope).is_none_or(|rhs| {
+                rhs.has_parts() != Some(false) && (lhs_uncertain || rhs.is_uncertain())
+            })
+        });
         (!uncertain).then_some(false)
     }
 
@@ -487,6 +516,7 @@ impl Comparison<'_> {
             && let [
                 unknown @ (Part::PartialId(_)
                 | Part::UnknownText
+                | Part::NonemptyText
                 | Part::UnknownLength
                 | Part::PositiveLength),
             ] = lhs.parts.as_slice()
@@ -531,22 +561,6 @@ impl Comparison<'_> {
                                 || only_text.is_some_and(|text| !is_possible_length(text, minimum))
                         })
                 })
-            });
-        }
-        if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
-            let left = lhs.index(self.insensitive);
-            return values.any(|rhs| {
-                if lhs.is_uncertain() || rhs.is_uncertain() {
-                    return false;
-                }
-                let (Some(a), Some(b)) = (&left, rhs.index(self.insensitive)) else {
-                    return self.operator == "{!=}";
-                };
-                match self.operator {
-                    "{<}" => a.is_subset(&b),
-                    "{<<}" => a.is_subset(&b) && !b.is_subset(a),
-                    _ => (a.is_subset(&b) && b.is_subset(a)) == (self.operator == "{=}"),
-                }
             });
         }
         values.any(|rhs| {
