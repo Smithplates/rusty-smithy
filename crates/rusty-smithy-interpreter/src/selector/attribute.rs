@@ -3,9 +3,9 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::lexical::is_valid_number;
 
-use super::graph::Vertex;
+use super::graph::{Vertex, VertexId};
 use super::variables::Context;
-use crate::{MetadataValue as Value, Traits};
+use crate::{MetadataValue as Value, Traits, metadata};
 use Segment::Key;
 
 #[derive(Clone, Copy)]
@@ -39,7 +39,10 @@ enum Part<'a> {
     Variables(Option<&'a Context<'a>>),
     Service(&'a Vertex<'a>),
     Id(&'a str),
+    PartialId(Option<&'a str>),
     Text(&'a str),
+    UnknownText,
+    UnknownLength,
     Traits(&'a Traits),
     Node(&'a Value),
     Length(usize),
@@ -54,20 +57,12 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
-    fn is_anonymous(&self) -> bool {
-        matches!(self, Self::Shape(vertex, _) if vertex.id.is_empty())
-    }
-
-    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
+    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) -> Option<()> {
         match (self, segment) {
             // Bindings belong to the traversal, even on an anonymous recovery vertex.
             (Self::Shape(_, bindings), Key("var")) if out.is_empty() => {
                 out.push(Self::Variables(bindings));
             }
-            (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
-                out.push(Self::Id(&vertex.id));
-            }
-            (Self::Shape(vertex, _), Key("trait")) => out.push(Self::Traits(vertex.traits)),
             (Self::Variables(Some(context)), Key(name)) => {
                 out.extend(
                     context
@@ -75,12 +70,28 @@ impl Part<'_> {
                         .map(|node| Self::Shape(node, Some(context))),
                 );
             }
+            (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
+                out.push(match &vertex.id {
+                    VertexId::Known(id) => Self::Id(id),
+                    VertexId::InheritedMember(owner) => Self::PartialId(Some(owner)),
+                    VertexId::Anonymous => Self::PartialId(None),
+                });
+            }
+            (Self::Shape(vertex, _), Key("trait")) => out.push(Self::Traits(vertex.traits?)),
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
             (Self::Service(vertex), Key("version")) => out.extend(vertex.version.map(Self::Text)),
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
+            }
+            (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
+                out.push(Self::UnknownLength);
+            }
+            (Self::PartialId(Some(_)), Key("member"))
+            | (Self::PartialId(None), Key("namespace" | "name")) => out.push(Self::UnknownText),
+            (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
+                Self::Id(owner).descend(segment, out)?;
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.chars().count()));
@@ -125,13 +136,34 @@ impl Part<'_> {
             }
             _ => {}
         }
+        Some(())
+    }
+
+    fn is_unknown(&self) -> bool {
+        match self {
+            Self::Shape(vertex, _) | Self::Service(vertex) => {
+                !matches!(vertex.id, VertexId::Known(_))
+            }
+            Self::PartialId(_) | Self::UnknownText | Self::UnknownLength => true,
+            _ => false,
+        }
+    }
+
+    fn number(&self) -> Option<Cow<'_, str>> {
+        let text = match self {
+            Self::Node(Value::Number(s) | Value::String(s)) => Cow::Borrowed(s.as_str()),
+            Self::Text(s) => Cow::Borrowed(*s),
+            Self::Length(n) => return Some(Cow::Owned(n.to_string())),
+            _ => return None,
+        };
+        is_valid_number(&text).then_some(text)
     }
 
     fn text(&self, insensitive: bool) -> Option<Cow<'_, str>> {
         if let Self::Node(Value::Number(number)) = self
             && is_valid_number(number)
         {
-            let text = crate::metadata::number_text(number);
+            let text = metadata::number_text(number);
             return Some(if insensitive {
                 Cow::Owned(text.to_lowercase())
             } else {
@@ -139,8 +171,10 @@ impl Part<'_> {
             });
         }
         let text: &str = match self {
-            Self::Shape(vertex, _) if vertex.id.is_empty() => return None,
-            Self::Shape(vertex, _) | Self::Service(vertex) => &vertex.id,
+            Self::Shape(vertex, _) | Self::Service(vertex) => match &vertex.id {
+                VertexId::Known(id) => id,
+                _ => return None,
+            },
             Self::Id(s) | Self::Text(s) => s,
             Self::Node(Value::String(s) | Value::Number(s)) => s,
             Self::Node(Value::Boolean(b)) => {
@@ -150,7 +184,10 @@ impl Part<'_> {
                     "false"
                 }
             }
-            Self::Node(Value::Null) => return None,
+            Self::Node(Value::Null)
+            | Self::PartialId(_)
+            | Self::UnknownText
+            | Self::UnknownLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             _ => "",
         };
@@ -165,17 +202,15 @@ impl Part<'_> {
 struct Resolved<'a> {
     parts: Vec<Part<'a>>,
     projected: bool,
-    // Anonymous recovery vertices cannot establish that a property is absent.
-    unavailable: bool,
 }
 
 impl<'a> Resolved<'a> {
-    fn resolve(scope: Part<'a>, path: &[Segment<'_>]) -> Self {
+    // None means unavailable facts. An empty result means known absence.
+    fn resolve(scope: Part<'a>, path: &[Segment<'_>]) -> Option<Self> {
         let mut parts = vec![scope];
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
-        let mut unavailable = false;
         for &segment in path {
             if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
@@ -196,21 +231,11 @@ impl<'a> Resolved<'a> {
             );
             let mut next = Vec::new();
             for value in parts {
-                if value.is_anonymous() && !matches!(segment, Key("var")) {
-                    unavailable = true;
-                } else {
-                    value.descend(segment, &mut next);
-                }
+                value.descend(segment, &mut next)?;
             }
             parts = next;
         }
-        // A direct capture can establish presence without a comparable identity.
-        unavailable |= parts.iter().any(Part::is_anonymous);
-        Self {
-            parts,
-            projected,
-            unavailable,
-        }
+        Some(Self { parts, projected })
     }
 
     fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
@@ -250,39 +275,40 @@ impl Attribute<'_> {
     }
 
     pub(super) fn matches(&self, vertex: &Vertex<'_>, context: Option<&Context<'_>>) -> bool {
-        if vertex.id.is_empty() && !self.uses_variables() {
-            return false;
-        }
         let root = Part::Shape(vertex, context);
         match self {
             Self::Plain(path, comparison) => {
                 if let [Key("trait"), Key(id)] = path.as_slice()
                     && comparison.is_none()
                 {
-                    return trait_value(vertex.traits, id).is_some();
+                    return vertex
+                        .traits
+                        .is_some_and(|map| trait_value(map, id).is_some());
                 }
-                let lhs = Resolved::resolve(root, path);
+                let Some(lhs) = Resolved::resolve(root, path) else {
+                    return false;
+                };
                 comparison
                     .as_ref()
                     .map_or_else(|| !lhs.parts.is_empty(), |test| test.matches(&lhs, root))
             }
             // Bind once per element, not once per assertion.
             Self::Scoped(path, assertions) => {
-                Resolved::resolve(root, path)
-                    .parts
-                    .into_iter()
-                    .any(|scope| {
-                        assertions
-                            .iter()
-                            .all(|(lhs, test)| test.matches(&lhs.resolve(scope), scope))
+                Resolved::resolve(root, path).is_some_and(|resolved| {
+                    resolved.parts.into_iter().any(|scope| {
+                        assertions.iter().all(|(lhs, test)| {
+                            lhs.resolve(scope)
+                                .is_some_and(|value| test.matches(&value, scope))
+                        })
                     })
+                })
             }
         }
     }
 }
 
 impl Operand<'_> {
-    fn resolve<'a>(&'a self, scope: Part<'a>) -> Resolved<'a> {
+    fn resolve<'a>(&'a self, scope: Part<'a>) -> Option<Resolved<'a>> {
         match self {
             Self::Literal(value) => Resolved::resolve(Part::Text(value), &[]),
             Self::Path(path) => Resolved::resolve(scope, path),
@@ -292,12 +318,13 @@ impl Operand<'_> {
 
 impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
+        let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
         if self.operator == "="
             && let Some(left) = lhs.index(self.insensitive)
         {
             // Scalar equality asks for any matching pair, not set equality.
-            return self.values.iter().any(|value| {
-                value.resolve(scope).parts.iter().any(|part| {
+            return values.any(|value| {
+                value.parts.iter().any(|part| {
                     let text = part.text(self.insensitive);
                     text.is_some() && left.0.contains(&text)
                 })
@@ -305,9 +332,8 @@ impl Comparison<'_> {
         }
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
             let left = lhs.index(self.insensitive);
-            return self.values.iter().any(|value| {
-                let rhs = value.resolve(scope);
-                if lhs.unavailable || rhs.unavailable {
+            return values.any(|rhs| {
+                if lhs.parts.iter().chain(&rhs.parts).any(Part::is_unknown) {
                     return false;
                 }
                 let (Some(a), Some(b)) = (&left, rhs.index(self.insensitive)) else {
@@ -320,33 +346,39 @@ impl Comparison<'_> {
                 }
             });
         }
-        self.values.iter().any(|value| {
-            let rhs = value.resolve(scope);
-            match self.operator {
-                "?=" => {
-                    let expected = if lhs.parts.is_empty() {
-                        if lhs.unavailable {
-                            return false;
-                        }
-                        "false"
-                    } else {
-                        "true"
-                    };
-                    rhs.parts
-                        .iter()
-                        .any(|part| part.text(self.insensitive).as_deref() == Some(expected))
-                }
-                op => lhs.parts.iter().any(|a| {
-                    rhs.parts
-                        .iter()
-                        .any(|b| compare(a, b, op, self.insensitive))
-                }),
+        values.any(|rhs| match self.operator {
+            "?=" => {
+                let expected = if lhs.parts.is_empty() {
+                    "false"
+                } else {
+                    "true"
+                };
+                rhs.parts
+                    .iter()
+                    .any(|part| part.text(self.insensitive).as_deref() == Some(expected))
             }
+            op => lhs.parts.iter().any(|a| {
+                rhs.parts
+                    .iter()
+                    .any(|b| compare(a, b, op, self.insensitive))
+            }),
         })
     }
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+    if matches!(operator, "<" | "<=" | ">" | ">=") {
+        let (Some(left), Some(right)) = (a.number(), b.number()) else {
+            return false;
+        };
+        let order = metadata::compare_numbers(&left, &right);
+        return match operator {
+            "<" => order.is_lt(),
+            "<=" => order.is_le(),
+            ">" => order.is_gt(),
+            _ => order.is_ge(),
+        };
+    }
     let (Some(text), Some(expected)) = (a.text(insensitive), b.text(insensitive)) else {
         return false;
     };
@@ -357,17 +389,6 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
         "^=" => left.starts_with(right),
         "$=" => left.ends_with(right),
         "*=" => left.contains(right),
-        op => {
-            if ![left, right].into_iter().all(is_valid_number) {
-                return false;
-            }
-            let order = crate::metadata::compare_numbers(left, right);
-            match op {
-                "<" => order.is_lt(),
-                "<=" => order.is_le(),
-                ">" => order.is_gt(),
-                _ => order.is_ge(),
-            }
-        }
+        _ => false,
     }
 }

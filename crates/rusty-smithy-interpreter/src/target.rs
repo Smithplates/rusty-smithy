@@ -12,6 +12,8 @@ pub(super) struct Resolver<'a, 'd> {
     pub declarations: &'d Declarations<'a>,
     pub model: Model,
     pub ordered: Vec<(String, &'a str, Origin<'a>)>,
+    // Selector recovery needs named references even when the model slot is empty.
+    pub missing_members: BTreeMap<String, String>,
 }
 
 impl<'a> Resolver<'a, '_> {
@@ -75,13 +77,21 @@ impl<'a> Resolver<'a, '_> {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         for member in members {
+            let mut missing = None;
+            let is_direct = !matches!(member.target, Target::List { .. } | Target::Map { .. });
+            let mut emit = |diagnostic: Diagnostic| {
+                if is_direct && let DiagnosticKind::UnknownTarget(id) = &diagnostic.kind {
+                    missing = Some(id.clone());
+                }
+                emit(diagnostic)
+            };
             let target = if let Target::Elided(span) = &member.target {
                 let name = &member.name.value;
                 let inherited = inherited.contains_key(name.as_str());
                 if let Some(value) =
-                    binding.target(&self.model, name, inherited, source, span, emit)?
+                    binding.target(&self.model, name, inherited, source, span, &mut emit)?
                 {
-                    self.check_leaf(source, span, value, None, emit)?
+                    self.check_leaf(source, span, value, None, &mut emit)?
                 } else if inherited {
                     // The mixin pass supplies the effective slot, target and inherited traits.
                     continue;
@@ -89,8 +99,17 @@ impl<'a> Resolver<'a, '_> {
                     None
                 }
             } else {
-                self.resolve(source, namespace, imports, &member.target, 0, emit)?
+                self.resolve(source, namespace, imports, &member.target, 0, &mut emit)?
             };
+            if let Some(missing) = missing {
+                let owner = format!("{namespace}#{}", shape.name.value);
+                if !self.model.shapes.contains_key(&owner) {
+                    let _ = self
+                        .missing_members
+                        .entry(format!("{owner}${}", member.name.value))
+                        .or_insert(missing);
+                }
+            }
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
                 // Keep positions for later diagnostics when resolution failed.

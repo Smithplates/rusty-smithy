@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{EntityRef, Model, ResolvedShape, Traits, prelude};
 
-static NO_TRAITS: Traits = Traits::new();
+use super::is_kind;
 
 fn has_member_targets(kind: &str) -> bool {
     !matches!(kind, "enum" | "intEnum")
@@ -20,11 +20,19 @@ fn target_kind(label: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum VertexId {
+    Known(String),
+    InheritedMember(String),
+    Anonymous,
+}
+
 #[derive(Clone)]
 pub(super) struct Vertex<'a> {
-    pub id: String,
+    pub id: VertexId,
     pub kind: &'static str,
-    pub traits: &'a Traits,
+    // A missing target can have a known ID but no information about its traits.
+    pub traits: Option<&'a Traits>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
     forward: Vec<(&'static str, usize)>,
@@ -120,9 +128,10 @@ impl<'a> Graph<'a> {
             graph.connect(id, shape);
         }
         for index in 0..graph.nodes.len() {
-            let traits = graph.nodes[index].traits;
-            for id in traits.keys() {
-                let _ = graph.edge(index, "trait", id);
+            if let Some(traits) = graph.nodes[index].traits {
+                for id in traits.keys() {
+                    let _ = graph.edge(index, "trait", id);
+                }
             }
         }
         graph
@@ -130,10 +139,14 @@ impl<'a> Graph<'a> {
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
         let _ = self.ids.insert(id.to_owned(), self.nodes.len());
-        self.push(id.to_owned(), kind, model.schema_traits(id));
+        self.push(
+            VertexId::Known(id.to_owned()),
+            kind,
+            Some(model.schema_traits(id)),
+        );
     }
 
-    fn push(&mut self, id: String, kind: &'static str, traits: &'a Traits) {
+    fn push(&mut self, id: VertexId, kind: &'static str, traits: Option<&'a Traits>) {
         self.nodes.push(Vertex {
             id,
             kind,
@@ -164,7 +177,11 @@ impl<'a> Graph<'a> {
         }
     }
 
-    pub(super) fn with_missing_edges(&self, unavailable: &BTreeSet<&str>) -> Option<Self> {
+    pub(super) fn with_missing_edges(
+        &self,
+        unavailable: &BTreeSet<&str>,
+        missing_members: &BTreeMap<String, String>,
+    ) -> Option<Self> {
         if self.missing.is_empty() && unavailable.is_empty() {
             return None;
         }
@@ -172,12 +189,41 @@ impl<'a> Graph<'a> {
         graph.independent = OnceCell::new();
         // Only a traversal of an incomplete relationship can reach a placeholder.
         // Starting shapes, lookup by ID, and the resolved model stay unchanged.
+        let mut data_requirements = BTreeMap::new();
+        for &(_, label, target) in &self.missing {
+            let kind = target_kind(label);
+            if kind != "dataType" && is_kind(kind, "dataType") {
+                let requirement = data_requirements.entry(target).or_insert(Some(kind));
+                if *requirement != Some(kind) {
+                    *requirement = None;
+                }
+            }
+        }
         let mut missing_targets = BTreeMap::new();
         for &(owner, label, target) in &self.missing {
-            let kind = target_kind(label);
+            let target = if target.is_empty() {
+                let VertexId::Known(member) = &self.nodes[owner].id else {
+                    unreachable!("only resolved members have empty targets");
+                };
+                let Some(target) = missing_members.get(member) else {
+                    let _ = graph.anonymous_edge(owner, label, VertexId::Anonymous);
+                    continue;
+                };
+                target
+            } else {
+                target
+            };
+            let mut kind = target_kind(label);
+            // Share a generic data reference with a unique concrete data
+            // requirement. Conflicting roles cannot connect through it.
+            if kind == "dataType"
+                && let Some(Some(required)) = data_requirements.get(target)
+            {
+                kind = required;
+            }
             let dest = *missing_targets.entry((target, kind)).or_insert_with(|| {
                 let dest = graph.nodes.len();
-                graph.push(target.into(), kind, &NO_TRAITS);
+                graph.push(VertexId::Known(target.into()), kind, None);
                 dest
             });
             graph.link(owner, label, dest);
@@ -194,29 +240,25 @@ impl<'a> Graph<'a> {
                 _ => &[],
             };
             for &label in inherited {
-                let dest = graph.anonymous_edge(owner, label);
+                let identity = if label == "member" {
+                    VertexId::InheritedMember((*id).into())
+                } else {
+                    VertexId::Anonymous
+                };
+                let dest = graph.anonymous_edge(owner, label, identity);
                 if label == "member" && has_member_targets(kind) {
-                    let _ = graph.anonymous_edge(dest, "");
+                    let _ = graph.anonymous_edge(dest, "", VertexId::Anonymous);
                 }
             }
         }
         (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
-    fn anonymous_edge(&mut self, source: usize, label: &'static str) -> usize {
+    fn anonymous_edge(&mut self, source: usize, label: &'static str, id: VertexId) -> usize {
         let dest = self.nodes.len();
-        self.push(String::new(), target_kind(label), &NO_TRAITS);
+        self.push(id, target_kind(label), None);
         self.link(source, label, dest);
         dest
-    }
-
-    pub(super) fn missing_member_targets(&self) -> impl Iterator<Item = usize> + '_ {
-        (self.root_count..self.nodes.len()).filter(|&i| {
-            self.nodes[i]
-                .reverse
-                .iter()
-                .any(|&(label, member)| label.is_empty() && self.nodes[member].unresolved_member)
-        })
     }
 
     fn member(&mut self, root: &str, name: &str, target: Option<&'a str>) {
