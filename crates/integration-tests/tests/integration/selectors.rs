@@ -23,8 +23,14 @@ const REVERSED_GATE: &str =
 const INDEPENDENT_GATE: &str = "operation:not(:not(-[error]-> [id|name=A][trait|error=client]) :test(-[error]-> [id|name=B][trait|error=client]))";
 const TOPDOWN_EXCLUSION: &str =
     "operation:topdown(:not(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])";
+const CONTRADICTORY_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server]):not(-[error]-> [trait|error=server]))";
+const COMPLEMENTARY_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]), :test(-[error]-> [trait|error=server]):not(-[error]-> [trait|error=client]))";
+const INDEPENDENT_FILTER_ARMS: &str = "operation:is(:test(-[error]-> [id|name=A][trait|error=client]):not(-[error]-> [id|name=B][trait|error=client]), :test(-[error]-> [id|name=A][trait|error=server]))";
 const SPLIT_TOPDOWN: &str = "operation:topdown(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
 const SPLIT_TEST: &str = "operation:test(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_NOT: &str = ":not(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const ROOT_NEGATED_TEST: &str =
+    "operation:test(-[error]-> [trait|error=client,server]):not(-[error]-> [trait|error=client])";
 const SPLIT_IN: &str = "operation:in(:is([id|name=A] -[error]-> [trait|error=client] <-[error]- [id|name=A], [id|name=B] -[error]-> [trait|error=server] <-[error]- [id|name=B]))";
 const SPLIT_ROOT: &str = " :root([id|name=Z])";
 const SHARED_ERROR: &str =
@@ -842,6 +848,36 @@ fn incomplete_conditional_filters(selector: &str, body: &str, rejected: bool) {
     check_incomplete_relationship(selector, body, None, rejected);
 }
 
+#[test_case(CONTRADICTORY_FILTER_ARMS, "@mark operation S { errors: [Missing] }", 1, Some("example#S"); "contradictory arms cannot qualify the operation")]
+#[test_case("operation:is(:not(-[error]-> [trait|error=client]):test(-[error]-> [trait|error=client]), :not(-[error]-> [trait|error=server]):test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "reversed contradictory arms cannot qualify the operation")]
+#[test_case("operation:is(:in(-[error]-> [trait|error=client] <-[error]-):test(:not(-[error]-> [trait|error=client])), :in(-[error]-> [trait|error=server] <-[error]-):test(:not(-[error]-> [trait|error=server])))", MISSING_ERROR, 1, Some("example#S"); "wrapped negation conflicts with the membership guard")]
+#[test_case("operation:is(:is(:test(-[error]-> [trait|error=client]), service):not(-[error]-> [trait|error=client]), :is(:test(-[error]-> [trait|error=server]), service):not(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "input preserving alternatives retain their neighboring exclusions")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, MISSING_ERROR, 1, None; "compatible arms cover both choices")]
+#[test_case("operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client][trait|documentation]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, Some("example#S"); "possible documentation prevents a definite client witness")]
+#[test_case("operation:is(:test(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server][trait|documentation]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, 1, None; "opposite endpoint value rules out possible documentation")]
+#[test_case(INDEPENDENT_FILTER_ARMS, "@mark operation S { errors: [A, B] }", 2, Some("example#S"); "independent exclusion leaves the both clients gap")]
+#[test_case(&format!("operation:is({INDEPENDENT_FILTER_ARMS}, :test(-[error]-> [id|name=B][trait|error=client]))"), "@mark operation S { errors: [A, B] }", 2, None; "an independent arm covers the remaining gap")]
+fn negation_in_guarded_filter_arms(
+    selector: &str,
+    body: &str,
+    unresolved: usize,
+    rejected: Option<&str>,
+) {
+    check_guarded_selection(selector, body, unresolved, rejected);
+}
+
+#[test_case(CONTRADICTORY_FILTER_ARMS, "client", Some("example#S"); "client does not satisfy conflicting gates")]
+#[test_case(CONTRADICTORY_FILTER_ARMS, "server", Some("example#S"); "server does not satisfy conflicting gates")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, "client", None; "client satisfies its compatible arm")]
+#[test_case(COMPLEMENTARY_FILTER_ARMS, "server", None; "server satisfies its compatible arm")]
+fn resolved_negation_in_guarded_filter_arms(selector: &str, value: &str, rejected: Option<&str>) {
+    check_marked_selector(
+        selector,
+        &format!("@mark operation S {{ errors: [E] }}\n@error(\"{value}\") structure E {{}}"),
+        rejected,
+    );
+}
+
 #[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z", None; "split topdown starts converge on the same output")]
 #[test_case("", "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "split topdown starts emit distinct outputs")]
 #[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent topdown starts can both miss the shared output")]
@@ -860,6 +896,87 @@ fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
 #[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent test guards can both miss the shared root")]
 fn split_predicate_outputs(selector: &str, body: &str, rejected: Option<&str>) {
     check_guarded_selection(selector, body, 2, rejected);
+}
+
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_NOT}{SPLIT_ROOT}"), Some("example#Z"); "direct contradictory guards cannot reach the root")]
+#[test_case(&format!("[trait|error ?= false]{SPLIT_TEST}[trait|error ?= false]{SPLIT_NOT}{SPLIT_ROOT}"), Some("example#Z"); "grouped contradictory guards cannot reach the root")]
+#[test_case(&format!("[trait|error ?= false]{SPLIT_TEST}[trait|error ?= false]:not(:is([id|name=A] -[error]-> [trait|error=server], [id|name=B] -[error]-> [trait|error=client])){SPLIT_ROOT}"), None; "grouped compatible guards converge at the root")]
+#[test_case(&format!(":is({SPLIT_TEST}{SPLIT_NOT}){SPLIT_ROOT}"), Some("example#Z"); "singleton union preserves contradictory guards")]
+#[test_case(&format!("operation{SPLIT_NOT}{}{SPLIT_ROOT}", SPLIT_TEST.strip_prefix("operation").unwrap()), Some("example#Z"); "reversed contradictory guards cannot reach the root")]
+#[test_case(&format!("{SPLIT_TEST}:not(:is([id|name=A] -[error]-> [trait|error=server], [id|name=B] -[error]-> [trait|error=client])){SPLIT_ROOT}"), None; "compatible guards still converge at the root")]
+#[test_case(&format!("operation:not(:is([id|name=A] -[error]-> [trait|error=server], [id|name=B] -[error]-> [trait|error=client])){}{SPLIT_ROOT}", SPLIT_TEST.strip_prefix("operation").unwrap()), None; "reversed compatible guards still converge at the root")]
+#[test_case(&format!("{SPLIT_TEST} :root(operation){SPLIT_NOT}{SPLIT_ROOT}"), None; "root can continue through the other operation")]
+fn guarded_root_exclusions(selector: &str, rejected: Option<&str>) {
+    check_guarded_selection(selector, SHARED_ERROR, 2, rejected);
+}
+
+#[test_case("", None; "ordinary exclusion after an optional split can reach the root")]
+#[test_case(":test(-[error]-> [trait|error=client])", Some("example#Z"); "optional split keeps the exclusion for an earlier positive guard")]
+fn optional_choice_preserves_exclusions(prefix: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "operation{prefix} -[input]-> > member > :is([trait|error ?= false], [trait|error], < service) \
+             < member < structure <-[input]- :not(-[error]-> [trait|error=client]){SPLIT_ROOT}"
+        ),
+        "operation S { input: Holder, errors: [E] }\nstructure Holder { x: Other }\n@mark string Z",
+        2,
+        rejected,
+    );
+}
+
+#[test_case("server", Some("example#Z"); "opposite exclusions across a root cannot both hold")]
+#[test_case("client", None; "repeated exclusions across a root remain satisfiable")]
+fn exclusions_join_across_roots(value: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "operation:not(-[error]-> [trait|error=client]) :root(operation) :not(-[error]-> [trait|error={value}]) :root(string)"
+        ),
+        "operation S { errors: [E] }\n@mark string Z",
+        1,
+        rejected,
+    );
+}
+
+#[test_case("operation:not(-[error]-> [trait|error=client]):is(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server])) :root(string)"; "preceding exclusion reaches the individual positive arms")]
+#[test_case("operation:is(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server])):not(-[error]-> [trait|error=client]) :root(string)"; "following exclusion reaches the individual positive arms")]
+fn exclusion_keeps_positive_alternatives_separate(selector: &str) {
+    check_guarded_selection(
+        selector,
+        "operation S { errors: [E] }\n@mark string Z",
+        1,
+        Some("example#Z"),
+    );
+}
+
+#[test_case(512, false; "512 incompatible root guard pairs")]
+#[test_case(2048, false; "2048 incompatible root guard pairs")]
+#[test_case(2048, true; "2048 compatible root guard pairs")]
+fn shared_root_exclusion_scaling(pairs: usize, compatible: bool) {
+    let positive = ":is([id|name ^= A] -[error]-> [trait|error=client], [id|name ^= B] -[error]-> [trait|error=server])";
+    let excluded = if compatible {
+        ":is([id|name ^= A] -[error]-> [trait|error=server], [id|name ^= B] -[error]-> [trait|error=client])"
+    } else {
+        positive
+    };
+    let mut body = String::from("@mark string Z\n");
+    for i in 0..pairs {
+        writeln!(body, "operation A{i} {{ errors: [E{i}] }}").unwrap();
+        writeln!(body, "operation B{i} {{ errors: [E{i}] }}").unwrap();
+    }
+    check_guarded_selection(
+        &format!("operation:test({positive}):not({excluded}) :root(string)"),
+        &body,
+        2 * pairs,
+        (!compatible).then_some("example#Z"),
+    );
+}
+
+#[test_case(ROOT_NEGATED_TEST; "exhaustive positive leaves ordinary negation uncertain")]
+#[test_case("operation:test(-[error]-> [trait|error=client,server]):is(operation):not(-[error]-> [trait|error=client])"; "identity union does not constrain ordinary negation")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):is(operation):test(-[error]-> [trait|error=client,server])"; "identity union preserves reversed ordinary negation")]
+#[test_case(&format!(":is({ROOT_NEGATED_TEST})"); "wrapped exhaustive positive leaves negation uncertain")]
+fn unconditional_positive_with_exclusion(selector: &str) {
+    check_incomplete_relationship(selector, MISSING_ERROR, None, false);
 }
 
 #[test_case(6, None; "matching pairs cover all three error choices")]
