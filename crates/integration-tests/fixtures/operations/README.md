@@ -13,9 +13,14 @@ Both orders produced identical JSON. `Read` uses custom suffixes and an
 imported enum-keyed map and list of unions. The other file applies `@required` to a generated
 member and uses default suffixes for `Write`. Named I/O has no implicit
 traits. `Empty` has two Unit targets. Both deduplicate error IDs. Java sorts
-them on output. Rust writers emit only locally declared errors in declaration
-order, including explicit restatements. Reload restores effective order by
-taking the first occurrence across mixins in `with` order, then local errors.
+them on output. Rust writers emit locally declared errors, including explicit
+restatements. For compatible repeated declarations, Rust replays the last
+declaration's explicit bindings, reordering local errors when needed to
+reproduce the first declaration's effective order. Reload takes the first
+occurrence across mixins in `with` order, then local errors. In the pinned Java
+probe, reversing compatible declarations with `errors: [A B]` and
+`errors: [B C A]` over a mixin with `errors: [C]` changed whether the serialized
+local list included `C`.
 
 The offline tests compare compact JSON byte for byte and reload both writers'
 IDL. Java emits 2.1 headers and can inline default-named I/O. The fixture

@@ -1039,8 +1039,8 @@ impl Model {
             self.inherit_member_traits(id, &inheritance, &mut sources);
         }
         self.mixins = direct_parents(&parents);
+        self.inherited = std::mem::take(&mut sources.inherited);
         self.infer_enum_values(&sources);
-        self.inherited = sources.inherited;
         Ok(())
     }
 

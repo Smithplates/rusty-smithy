@@ -714,6 +714,30 @@ fn edited_ast_duplicate_local_member_is_rejected(mixins: &str, target: &str) {
     assert_eq!(assemble(&files).unwrap_err().span, duplicate.primary.span);
 }
 
+#[test_case("example#Missing", "smithy.api#Unit", &["example#E", "example#E"], Kind::UnknownTarget("example#Missing".into()); "missing input before duplicate")]
+#[test_case("smithy.api#Unit", "example#Missing", &["example#E", "example#E"], Kind::UnknownTarget("example#Missing".into()); "missing output before duplicate")]
+#[test_case("smithy.api#Unit", "smithy.api#Unit", &["example#E", "example#Missing", "example#E"], Kind::UnknownTarget("example#Missing".into()); "missing error before duplicate")]
+#[test_case("smithy.api#Unit", "smithy.api#Unit", &["example#E", "example#E", "example#Missing"], Kind::DuplicateOperationError { operation: "example#O".into(), target: "example#E".into() }; "duplicate before missing error")]
+fn validates_constructed_operation_relationships_in_order(
+    input: &str,
+    output: &str,
+    errors: &[&str],
+    expected: Kind,
+) {
+    let doc = parse_document(&format!(
+        "{HEADER}@error(\"client\") structure E {{}}\noperation O {{}}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("model", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+        panic!("expected operation");
+    };
+    operation.input = input.into();
+    operation.output = output.into();
+    operation.errors = errors.iter().map(|&id| id.into()).collect();
+    assert_eq!(model.validate_operation_targets(), Err(expected));
+}
+
 #[test_case(false, false; "IDL effective errors")]
 #[test_case(true, false; "JSON effective errors")]
 #[test_case(false, true; "IDL introduced errors")]
@@ -2319,6 +2343,59 @@ fn expand_again(
     } else {
         model.expand_mixins(parents)
     }
+}
+
+const IMPLICIT_ENUM_MIXINS: &str = r#"{"smithy":"2.0","shapes":{
+    "example#Old":{"type":"enum","traits":{"smithy.api#mixin":{}},
+                   "members":{"A":{"target":"smithy.api#Unit"}}},
+    "example#New":{"type":"enum","traits":{"smithy.api#mixin":{}},
+                   "members":{"A":{"target":"smithy.api#Unit","traits":{"smithy.api#enumValue":"new"}}}},
+    "example#Middle":{"type":"enum","mixins":[{"target":"example#Old"}],"traits":{"smithy.api#mixin":{}}},
+    "example#Child":{"type":"enum","mixins":[{"target":"example#Middle"}]},
+    "example#Override":{"type":"enum","mixins":[{"target":"example#Middle"}]},
+    "example#Override$A":{"type":"apply","traits":{"smithy.api#enumValue":"fixed"}}
+}}"#;
+
+#[test]
+fn json_expansion_keeps_inferred_enum_values_out_of_sparse_applies() {
+    let model = from_json_ast(IMPLICIT_ENUM_MIXINS).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    let idl = &to_idl(&model).unwrap()["example.smithy"];
+    for target in ["example#Middle$A", "example#Child$A"] {
+        assert!(!json.contains(&format!("\"{target}\"")), "{json}");
+        assert!(!idl.contains(&format!("apply {target} ")), "{idl}");
+    }
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let edited = json.replace(
+        r#""smithy.api#enumValue":"A""#,
+        r#""smithy.api#enumValue":"edited""#,
+    );
+    let reloaded = from_json_ast(&edited).unwrap();
+    assert_eq!(
+        reloaded.traits["example#Child$A"]["smithy.api#enumValue"],
+        Value::String("edited".into())
+    );
+}
+
+#[test_case(false; "mutable")]
+#[test_case(true; "consuming")]
+fn reexpansion_replaces_inherited_implicit_enum_values(consume: bool) {
+    let mut model = from_json_ast(IMPLICIT_ENUM_MIXINS).unwrap();
+    let mut parents = model.mixins.clone();
+    drop(parents.insert("example#Middle".into(), vec!["example#New".into()]));
+    expand_again(&mut model, &parents, consume).unwrap();
+    for (target, expected) in [
+        ("example#Middle$A", "new"),
+        ("example#Child$A", "new"),
+        ("example#Override$A", "fixed"),
+    ] {
+        assert_eq!(
+            model.traits[target]["smithy.api#enumValue"],
+            Value::String(expected.into()),
+            "{target}"
+        );
+    }
+    model.validate_mixins().unwrap();
 }
 
 #[test_case(false, "assembled"; "mutable assembled")]
