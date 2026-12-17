@@ -263,7 +263,7 @@ impl Applications {
         &mut self,
         file_index: usize,
         applications: impl IntoIterator<Item = Application>,
-        is_trait: impl Fn(&str) -> bool,
+        mut is_trait: impl FnMut(&str) -> bool,
         declarations: &Declarations<'_>,
         defaults: &mut defaults::Sources,
         diagnostics: &mut Vec<Diagnostic>,

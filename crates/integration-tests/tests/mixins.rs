@@ -13,6 +13,41 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("structure T with [Empty] {}", &Kind::NotATrait("example#T".into()); "mixed non trait")]
+#[test_case("@trait @mixin structure T {}", &Kind::MixinTrait("example#T".into()); "trait mixin")]
+#[test_case("@trait @mixin structure T with [Empty] {}", &Kind::MixinTrait("example#T".into()); "mixed trait mixin")]
+fn invalid_local_trait_blocks_marker(definition: &str, expected: &Kind) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin structure Empty {{}}\n{definition}\n\
+         @mixin(localTraits: [T]) @T structure M {{ @required x: S }}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [marker, application] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert!(
+        matches!(&marker.kind, Kind::InvalidMixinTrait { target, .. } if target == "example#M")
+    );
+    assert_eq!(&application.kind, expected);
+}
+
+#[test_case("@trait", ""; "inherited trait")]
+#[test_case("", "apply Base @trait"; "inherited cross file apply")]
+#[test_case("", "apply T @trait"; "direct cross file apply")]
+fn effective_local_trait_enables_marker(annotation: &str, apply: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}{annotation} @mixin structure Base {{}}\nstructure T with [Base] {{}}\n\
+         @mixin(localTraits: [T]) @T structure M {{ x: String }}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let other = parse_document(&format!("{HEADER}{apply}")).unwrap();
+    let model = assemble(&[("model", &doc), ("other", &other)]).unwrap();
+    assert!(model.is_trait("example#T"));
+    assert_eq!(model.shapes["example#S"].members()[0].name, "x");
+    assert!(!model.traits.contains_key("example#S"));
+}
+
 #[test_case("Broken$x", true; "lost inherited privacy restores a consumer member")]
 #[test_case("consumer#C$y", false; "circular inherited privacy terminates conservatively")]
 fn dependent_privacy_rechecks_member_visibility(reference: &str, restored: bool) {

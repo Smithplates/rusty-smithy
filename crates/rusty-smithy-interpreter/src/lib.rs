@@ -593,6 +593,7 @@ fn prepare_mixin_roots(
     parents: &mixins::Parents<'_>,
 ) -> PreparedRoots {
     let mut round = 0;
+    let mut eligible = HashMap::new();
     loop {
         let mut roots = PreparedRoots {
             syntax: vec![Vec::new(); files.len()],
@@ -614,8 +615,13 @@ fn prepare_mixin_roots(
                     file_index,
                     applications,
                     |id| {
-                        !declarations[id].shape.mixins.is_empty()
-                            || relationships.value(id, TRAIT_ID, declarations).is_some()
+                        if let Some(&root) = early.get(id) {
+                            // Like inherited members, assume referenced roots are
+                            // eligible until their effective markers are known.
+                            *eligible.entry(root).or_insert(true)
+                        } else {
+                            relationships.value(id, TRAIT_ID, declarations).is_some()
+                        }
                     },
                     declarations,
                     &mut roots.defaults,
@@ -641,14 +647,23 @@ fn prepare_mixin_roots(
             |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
             operation::is_relationship_trait,
         );
-        if !mixins::reconcile_members(
+        let mut changed = mixins::reconcile_members(
             order,
             parents,
             declarations,
             &roots.traits,
             &roots.exclusions,
             round,
-        ) {
+        );
+        for (&id, allowed) in &mut eligible {
+            let usable = has_trait_definition(&roots.traits, id)
+                && !has_trait(&roots.traits, id, mixins::MIXIN);
+            if *allowed != usable && (!usable || round < mixins::REMOVALS_ONLY) {
+                *allowed = usable;
+                changed = true;
+            }
+        }
+        if !changed {
             return roots;
         }
         // Marker payloads and cached relationship values may name removed slots.
