@@ -486,10 +486,7 @@ impl Attribute<'_> {
                 _ => self.compare(""),
             }),
         };
-        if !matched
-            && let Some(other) = optional
-            && !self.selects_error()
-        {
+        if !matched && let Some(other) = optional {
             // Optional entries can rescue a miss only if their bounds allow it.
             if other.has_unknown_text() {
                 return self.bound_match(other).filter(|matched| !matched);
