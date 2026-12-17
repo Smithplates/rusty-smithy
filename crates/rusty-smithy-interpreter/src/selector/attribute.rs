@@ -861,26 +861,14 @@ impl Comparison<'_> {
         let lhs_uncertain = lhs.is_uncertain();
         let is_same_scalar =
             |value: &Operand<'_>| lhs.projection == Projection::Absent && source == Some(value);
-        if matches!(
-            self.operator,
-            "=" | "<" | "<=" | ">" | ">=" | "^=" | "$=" | "*="
-        ) {
-            let possible = self.values.iter().zip(values).any(|(value, rhs)| {
-                if matches!(self.operator, "<" | ">") && is_same_scalar(value) {
-                    return false;
-                }
-                lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false, self.insensitive)
-                    || rhs.may_match_unknown(lhs, self.operator, true, self.insensitive)
-            });
-            return (!possible).then_some(false);
-        }
-        let uncertain = self.values.iter().zip(values).any(|(value, rhs)| {
-            if self.operator == "!=" && is_same_scalar(value) {
+        let possible = self.values.iter().zip(values).any(|(value, rhs)| {
+            if matches!(self.operator, "!=" | "<" | ">") && is_same_scalar(value) {
                 return false;
             }
-            rhs.has_parts() != Some(false) && (lhs_uncertain || rhs.is_uncertain())
+            lhs_uncertain && lhs.may_match_unknown(&rhs, self.operator, false, self.insensitive)
+                || rhs.may_match_unknown(lhs, self.operator, true, self.insensitive)
         });
-        (!uncertain).then_some(false)
+        (!possible).then_some(false)
     }
 
     fn matches_self(&self, lhs: &Resolved<'_>) -> bool {
@@ -1348,6 +1336,12 @@ fn may_match_unknown_fragment(
 }
 
 fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+    if operator == "!=" {
+        // An optional value can be absent yet still have known text.
+        return !matches!(a, Part::Node(Value::Null))
+            && !matches!(b, Part::Node(Value::Null))
+            && a.text_equality(*b, insensitive) != Some(true);
+    }
     if operator == "=" {
         return a.text_equality(*b, insensitive) != Some(false);
     }

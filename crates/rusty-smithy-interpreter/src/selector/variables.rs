@@ -39,6 +39,28 @@ impl Step<'_> {
     }
 }
 
+impl<'a> Selector<'a> {
+    // Collect reads before an overwrite. A variable projection can depend
+    // on several names, so keep the remaining inputs in that case.
+    fn collect_reads(&self, names: &mut BTreeSet<&'a str>) -> bool {
+        self.steps[..self.stream_len].iter().all(|step| match step {
+            Step::Get(name) => {
+                let _ = names.insert(name);
+                true
+            }
+            Step::Attribute(attr) => !attr.uses_variables(),
+            Step::Store(_, arg) | Step::Recursive(arg, _) => arg.collect_reads(names),
+            Step::Union(args) => args.iter().all(|arg| arg.collect_reads(names)),
+            Step::In(arg) | Step::Not(arg) => arg.selector.collect_reads(names),
+            Step::Test(args) | Step::TopDown(args) => {
+                args.iter().all(|arg| arg.selector.collect_reads(names))
+            }
+            // Roots have their own bindings.
+            _ => true,
+        })
+    }
+}
+
 type Choices = Rc<Conditions>;
 pub(super) type Candidates = BTreeMap<usize, Choices>;
 
@@ -255,7 +277,7 @@ struct Capture {
     definite: Rc<Matches>,
     possible: Option<Rc<Candidates>>,
     // Paths reaching a store on each input, including empty assignments.
-    // Distinct inputs cannot establish a common write. None means definite.
+    // None means the store is definite.
     introduced_under: Option<Rc<Candidates>>,
 }
 
@@ -281,11 +303,14 @@ impl Capture {
     }
 
     fn is_established(&self, choices: &Conditions) -> bool {
-        self.introduced_under.as_ref().is_none_or(|inputs| {
-            inputs
-                .values()
-                .any(|guard| choices.without(guard).0.is_empty())
-        })
+        // Different inputs may still capture the same output on every path.
+        !self.definite.is_empty()
+            || self.introduced_under.as_ref().is_none_or(|inputs| {
+                inputs
+                    .values()
+                    .chain(self.possible.iter().flat_map(|values| values.values()))
+                    .any(|guard| choices.without(guard).0.is_empty())
+            })
     }
 
     fn from_candidates(values: Candidates) -> Self {
@@ -405,10 +430,11 @@ impl<'a> Effects<'a> {
     fn replay(
         &self,
         input: usize,
+        before: &Rc<Bindings<'a>>,
         bindings: &mut Rc<Bindings<'a>>,
         writes: &mut usize,
     ) -> Option<bool> {
-        let (after, matched) = self.entries.get(&(input, Snapshot(Rc::clone(bindings))))?;
+        let (after, matched) = self.entries.get(&(input, Snapshot(Rc::clone(before))))?;
         if bindings != after {
             *bindings = Rc::clone(after);
             *writes += 1;
@@ -1011,12 +1037,13 @@ impl<'a> Context<'a> {
         let speculative = self.probe.is_some();
         let evaluate = || {
             let key = std::ptr::from_ref(arg);
+            let before = Rc::clone(&self.bindings);
             if let Some(effects) = self.predicates.get(&key)
-                && let Some(matched) = effects.replay(i, &mut self.bindings, &mut self.writes)
+                && let Some(matched) =
+                    effects.replay(i, &before, &mut self.bindings, &mut self.writes)
             {
                 return (matched, self.writes == generation);
             }
-            let before = Rc::clone(&self.bindings);
             let matched = run(self, &before);
             if speculative || self.writes != generation {
                 self.predicates.entry(key).or_default().remember(
@@ -1313,6 +1340,34 @@ impl<'a> Context<'a> {
         }
     }
 
+    // A nonempty ordinary read always executes its leading stores. Ignore
+    // their dead inputs only in the key; replay still restores every write.
+    fn read_key(&self, name: &'a str, tail: &'a [Step<'a>]) -> Rc<Bindings<'a>> {
+        let mut key = Rc::clone(&self.bindings);
+        if self.probe.is_some()
+            || !matches!(tail.first(), Some(Step::Store(..)))
+            || key
+                .captures
+                .get(name)
+                .is_none_or(|capture| capture.definite.is_empty())
+        {
+            return key;
+        }
+        let mut reads = BTreeSet::from([name]);
+        for step in tail {
+            let Step::Store(target, arg) = step else {
+                break;
+            };
+            if !arg.collect_reads(&mut reads) {
+                break;
+            }
+            if !reads.contains(target) && key.captures.contains_key(target) {
+                drop(Rc::make_mut(&mut key).captures.remove(target));
+            }
+        }
+        key
+    }
+
     // Only syntactically nested evaluations recurse. A long sequence or
     // repeated fan-out uses an explicit stack of pending continuations.
     fn run(
@@ -1379,22 +1434,24 @@ impl<'a> Context<'a> {
                     | Step::In(_) => self.filter(i, step),
                     _ => {
                         let owner = &mut pending[path.receiver.unwrap_or(0)];
-                        let read = matches!(step, Step::Get(_));
-                        if read
-                            && owner.reads.get(&tail.len()).is_some_and(|effects| {
-                                effects
-                                    .replay(0, &mut self.bindings, &mut self.writes)
+                        let before_read = if let Step::Get(name) = step {
+                            let key = self.read_key(name, tail);
+                            if let Some(effects) = owner.reads.get(&tail.len())
+                                && effects
+                                    .replay(0, &key, &mut self.bindings, &mut self.writes)
                                     .is_some()
-                            })
-                        {
-                            break;
-                        }
-                        let received = owner.received;
+                            {
+                                break;
+                            }
+                            Some((key, owner.received))
+                        } else {
+                            None
+                        };
                         if owner.should_expand(self.writes, step, tail.len(), i)
                             && let Some(source) = self.source(i, step, &mut path, &pending)
                         {
                             let mut frame = Frame::new(source, path, &self.bindings);
-                            frame.before_read = read.then(|| (Rc::clone(&self.bindings), received));
+                            frame.before_read = before_read;
                             pending.push(frame);
                         }
                         break;

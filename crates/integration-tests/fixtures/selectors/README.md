@@ -651,6 +651,14 @@ Repeating a client-only write or reaching it only on a client recursion
 still leaves the name private for a missing error; Java rejects the
 absence check on a resolved client and accepts it on a resolved server.
 
+Different inputs can also establish `x` by capturing the same operation.
+With `a` bound to the error, Java `4a9450b` accepts `[var|x]` and rejects
+`[var|x ?= false]` after
+`:not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*)) integer)`
+for both resolutions. If the client arm captures the error instead, Java
+still rejects absence. Rust keeps the speculative name private when neither
+the input nor the captured shape is common to both paths.
+
 Java rejects `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) [trait|error=client])`
 only for client. The root keeps `e` private, but the emitted error retains
 its client condition even after traversing back through the operation.
@@ -662,6 +670,8 @@ For `errors: [A, B, C]`, Java accepts
 `operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]`
 in all eight resolutions. Every possible client ID is in the known set.
 The proper subset comparison fails when all three errors are clients.
+Java also accepts `:not([var|c|id|namespace != example])` in all eight
+resolutions. Membership is optional, but every namespace is `example`.
 
 With `a` bound to the sole error, Java `4a9450b` accepts
 `:test(${a} [trait|error=client], ${a} [trait|error=server])` for both
@@ -702,6 +712,13 @@ With `@mark service Api { operations: [Get] }` and `operation Get {}`,
 `service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]` succeeds.
 Adding `operation` inside the test after `:topdown` makes it fail: the
 child overwrites `s` only if the parent did not end the test.
+
+With 48 members in `x`, repeating `${x} $s(*) $y(< structure > member :not(:in(${s})))`
+twice or three times before `integer` inside `:not` leaves both captures
+nonempty and `s` outside `y` in Java and Rust. Rust visits `m047` last;
+Java rejected `[var|s|id|member=m047]` after two repetitions.
+The three-repeat Rust debug test timed out at 8 s before excluding unread
+overwrites from cache keys and took 107–182 ms afterward (three runs).
 
 For `service :topdown(resource) operation`, binding `Get` directly to
 `Api` and through resource `R` leaves `Get` unqualified on its first visit.
