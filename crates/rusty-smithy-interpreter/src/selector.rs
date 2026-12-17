@@ -729,7 +729,7 @@ impl Selector<'_> {
 
 // Negation needs a definite miss. If no guaranteed witness exists,
 // try the same paths allowing unknown filters and either fresh value.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Evidence {
     // Layering an ordinary selector changes how choices converge, not how
     // predicates on resolved shapes interpret a missing witness.
@@ -1277,6 +1277,10 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 }
 
 impl Graph<'_> {
+    fn has_partial_vertices(&self) -> bool {
+        self.nodes.len() > self.root_count
+    }
+
     fn select(&self, selector: &Selector<'_>, mut current: Rc<Matches>) -> Rc<Matches> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
         if !stream.is_empty() {

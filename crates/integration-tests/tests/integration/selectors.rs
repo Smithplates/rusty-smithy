@@ -831,6 +831,10 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)) $x(*) integer, [var|x])", false; "ordered union sibling sees both guarded writes")]
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)) integer, [var|x])", true; "ordered union sibling cannot see a single guarded introduction")]
 #[test_case("operation $a(-[error]->) :is([var|a|trait|error=client] $x(*) integer, [var|a|trait|error=server] $x(*) integer, [var|x])", false; "ordered union siblings combine separate guarded introductions")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)), [var|x])", false; "unwrapped union sibling can read guarded introduction")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*))), [var|x])", false; "enclosing union sibling can read guarded introduction")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) integer)) [var|x ?= false], [var|unset])", false; "enclosing arm cannot expose nested speculative store")]
+#[test_case("operation $a(-[error]->) $x(:is(*, ${a})) :is(:not([var|a|trait|error=client] $private(*) integer) ${x} $s(*) ${x} $s(*) integer, [var|s|id|name=Missing])", false; "cached private arm leaves the last overwrite for its sibling")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=server] $x(*)) $x(*) integer, ${x}) [var|x]", false; "nested sibling replay establishes reversed stores")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)), [var|x])", false; "nested sibling sees excluded client store")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)), [var|x]) [var|x ?= false]", false; "nested sibling leaves speculative introduction private")]
@@ -3000,6 +3004,56 @@ fn check_unknown_targets(selector: &str, body: &str, count: usize) {
     );
 }
 
+#[test_case("test", false, true; "test covers optional error without unrelated error")]
+#[test_case("is", false, true; "union covers optional error without unrelated error")]
+#[test_case("test", true, true; "test covers optional error with unrelated error")]
+#[test_case("is", true, true; "union covers optional error with unrelated error")]
+#[test_case("test", false, false; "test misses optional server")]
+#[test_case("is", true, false; "union misses optional server")]
+fn captured_optional_error_coverage(function: &str, unrelated: bool, exhaustive: bool) {
+    let presence = if exhaustive { "" } else { "=client" };
+    let selector = format!(
+        "structure $d(> member >) :{function}([var|d|trait|error{presence}], [var|d|trait|error ?= false])"
+    );
+    let mut body = "@mark structure S { x: Missing }".to_owned();
+    if unrelated {
+        body.push_str("\noperation Other { errors: [UnresolvedError] }");
+    }
+    let text = marked_selector_source(&selector, &body);
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let (targets, rest) = report.diagnostics.split_at(1 + usize::from(unrelated));
+    assert!(
+        targets
+            .iter()
+            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_)))
+    );
+    if exhaustive {
+        assert!(rest.is_empty(), "{report:?}");
+    } else {
+        assert!(
+            matches!(rest, [error] if matches!(&error.kind, DiagnosticKind::InvalidTraitTarget {target, ..} if target == "example#S")),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn local_test_keeps_later_endpoint_coverage() {
+    let names = (0..12).map(|i| format!("E{i}")).collect::<Vec<_>>();
+    let mut selector = String::from("operation ");
+    for name in &names {
+        write!(selector, "${name}(-[error]-> [id|name={name}]) ").unwrap();
+    }
+    selector.push_str(":test(");
+    for name in &names {
+        write!(selector, "[var|{name}|trait|error=client], ").unwrap();
+    }
+    selector.push_str("[var|E11|trait|error=server])");
+    let body = format!("@mark operation S {{ errors: [{}] }}", names.join(", "));
+    check_unknown_targets(&selector, &body, names.len());
+}
+
 #[test_case(1024, "member:in(> < *)"; "wildcard 1024")]
 #[test_case(2048, "member:in(> < *)"; "wildcard 2048")]
 #[test_case(1024, "member:test(> <)"; "existence 1024")]
@@ -3169,6 +3223,29 @@ fn combined_overwrite_fanout(members: usize, missing: bool) {
     let elapsed = start.elapsed();
     eprintln!("{members} members, unrelated error={missing}: {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+}
+
+#[test_case(16, false; "sixteen without guarded write")]
+#[test_case(18, false; "eighteen without guarded write")]
+#[test_case(20, false; "twenty without guarded write")]
+#[test_case(16, true; "sixteen with private guarded write")]
+#[test_case(18, true; "eighteen with private guarded write")]
+#[test_case(20, true; "twenty with private guarded write")]
+fn pending_capture_read_fanout(reads: usize, guarded: bool) {
+    let prefix = if guarded {
+        ":not([var|a|trait|error=client] $private(*) integer) "
+    } else {
+        ""
+    };
+    let reads_sequence = "${x} $s(*) ".repeat(reads);
+    let selector = format!(
+        "operation $a(-[error]->) $x(:is(*, ${{a}})) :is({prefix}{reads_sequence}integer, operation)"
+    );
+    let start = std::time::Instant::now();
+    check_unknown_targets(&selector, MISSING_ERROR, 1);
+    let elapsed = start.elapsed();
+    eprintln!("{reads} reads, guarded={guarded}: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
 }
 
 fn check_capture_fanout(members: usize, depth: usize, filter: &str, missing: bool) {

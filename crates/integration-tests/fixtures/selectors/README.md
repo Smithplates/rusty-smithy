@@ -227,6 +227,12 @@ Across a store and replay, an optional error can be absent, client, or server,
 but it cannot change classes. Java accepts the negated contradiction with a
 plain structure and with either resolved error class.
 
+A nested `:is` passes guarded introductions to the enclosing union.
+The current arm still cannot see a new speculative name. Separate local
+arms cover a captured optional error when they include absence and both
+classes; omitting server leaves the selector unproven. Java `4a9450b`
+agrees for the resolved controls.
+
 For errors `A` and `B`, Java rejects all four client/server assignments
 for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
 :not(-[error]-> [id|name=B][trait|error=server])`. The inner `operation`
