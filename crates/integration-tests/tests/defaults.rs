@@ -301,7 +301,9 @@ fn checks_eligible_defaults_after_target_diagnostics_in_source_order() {
 #[test_case("Timestamp", "\"2000-01-01T12:15:60Z\""; "misplaced leap second")]
 #[test_case("Timestamp", "\"2000-01-01T23:59:60Z\""; "nonexistent leap second")]
 #[test_case("Timestamp", "\"0000-01-01T00:00:00Z\""; "year zero")]
-#[test_case("Timestamp", "\"9999-12-31T23:59:59.999000000001Z\""; "string above maximum")]
+#[test_case("Timestamp", "\"2000-01-01T12:00:00.1234567891Z\""; "tenth timestamp fractional digit")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.9990000000Z\""; "excess trailing zero in timestamp at maximum")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.999000001Z\""; "string above maximum at supported precision")]
 #[test_case("Timestamp", "-62135596800.0000000000000000001"; "epoch below minimum")]
 #[test_case("Timestamp", "253402300799.9990000000000000001"; "epoch above maximum")]
 #[test_case("Timestamp", "253402300800"; "year 10000 epoch")]
@@ -330,6 +332,23 @@ fn rejects_out_of_range_scalar_defaults(target: &str, value: &str) {
         &format!("\"smithy.api#default\":{value}"),
     );
     assert!(from_json_ast(&invalid).unwrap_err().contains("a#S$field"));
+}
+
+#[test_case("2000-01-01t12:00:00.123456789Z"; "nine fractional digits")]
+#[test_case("9999-12-31T23:59:59.999000000Z"; "maximum with nine fractional digits")]
+fn preserves_plain_timestamp_precision(value: &str) {
+    let assembled = model(&format!(
+        "$version: \"2.0\"\nnamespace a\nstructure S {{ field: Timestamp = \"{value}\"\n}}"
+    ));
+    assert_eq!(
+        assembled.traits["a#S$field"]["smithy.api#default"],
+        MetadataValue::String(value.into())
+    );
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+    assert_eq!(model(&to_idl(&assembled).unwrap()["a.smithy"]), assembled);
 }
 
 #[test_case("Integer", "+1"; "integer leading plus")]
@@ -498,6 +517,108 @@ fn unresolved_enum_value_does_not_invalidate_root_or_inline_default(apply_first:
     assert_eq!(&application[error.primary.span.clone()], "Missing");
 }
 
+#[test_case("intEnum E { A }", "A", "signed 32-bit integer", "1", false; "missing intEnum value")]
+#[test_case("intEnum E { A }", "A", "signed 32-bit integer", "\"1\"", true; "missing intEnum value with wrong default type")]
+#[test_case("enum E { @enumValue(1) A }", "@enumValue(1)", "nonempty string", "\"a\"", false; "wrong string enum value type")]
+#[test_case("enum E { A = \"\"\n}", "\"\"", "nonempty string", "\"a\"", false; "empty enum wire value")]
+#[test_case("enum E { A }\napply E$A @enumValue(1)", "@enumValue(1)", "nonempty string", "false", true; "invalid applied enum value with wrong default type")]
+#[test_case("intEnum E { A = false\n}\napply E$A @enumValue(1)", "false", "signed 32-bit integer", "2", true; "replacement restores membership")]
+fn checks_enum_defaults_after_effective_value_error(
+    definition: &str,
+    span: &str,
+    expected: &'static str,
+    default: &str,
+    invalid: bool,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@default({default})\n{definition}\n\
+         operation Run {{ input := {{ field: E = {default}\n}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("definition", &doc)]);
+    assert!(report.model.is_none());
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    let mut expected = vec![(Kind::InvalidEnumValue("a#E$A".into(), expected), span)];
+    if invalid {
+        expected.extend([
+            (
+                Kind::InvalidDefaultValue("a#E".into()),
+                source.lines().nth(2).unwrap(),
+            ),
+            (
+                Kind::InvalidDefaultValue("a#RunInput$field".into()),
+                default,
+            ),
+        ]);
+    }
+    assert_eq!(findings, expected);
+}
+
+#[test]
+fn checks_enum_membership_after_duplicate_wire_value() {
+    let doc = parse_document(
+        "$version: \"2.0\"\nnamespace a\nintEnum E { A = 1\n B = 1\n}\n\
+         structure S { field: E = 2\n}",
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("definition", &doc)]);
+    assert!(report.model.is_none());
+    let kinds: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| error.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::DuplicateEnumValue("a#E$B".into()),
+            Kind::InvalidDefaultValue("a#S$field".into()),
+        ]
+    );
+}
+
+#[test_case("A B = Missing\n", "\"missing\"", Kind::InvalidDefaultValue("a#RunInput$field".into()), "\"missing\""; "rejected duplicate cannot hide an invalid default")]
+#[test_case("A = Missing\nB = \"replacement\"\n", "\"replacement\"", Kind::UnknownTraitValueTarget("a#Missing".into()), "Missing"; "rejected duplicate cannot complete an enum")]
+fn inline_default_uses_only_first_enum_member(
+    members: &str,
+    default: &str,
+    expected: Kind,
+    token: &str,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nenum E {{ {members}}}\n\
+         operation Run {{ input := {{ field: E = {default}\n}} }}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!("expected enum shape");
+    };
+    let ShapeKind::Enum { members, .. } = &mut shape.kind else {
+        panic!("expected enum members");
+    };
+    members[1].name.value = "A".into();
+
+    let report = assemble_with_diagnostics(&[("edited", &doc)]);
+    assert!(report.model.is_none());
+    let collision = (Kind::MemberCaseCollision("a#E$A".into()), "B");
+    let finding = (expected, token);
+    let expected = if matches!(finding.0, Kind::UnknownTraitValueTarget(_)) {
+        [finding, collision]
+    } else {
+        [collision, finding]
+    };
+    let actual: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]
 #[test_case("structure S { field: Short = -32769\n}"; "short underflow")]
 #[test_case("structure S { field: Integer = 1.0\n}"; "decimal integer")]
@@ -506,6 +627,8 @@ fn unresolved_enum_value_does_not_invalidate_root_or_inline_default(apply_first:
 #[test_case("structure S { field: Double = \"1\"\n}"; "quoted number")]
 #[test_case("structure S { field: Timestamp = \"bad\"\n}"; "timestamp")]
 #[test_case("structure S { field: Timestamp = \"2020-01-01T00:00:00+01:00\"\n}"; "timestamp offset")]
+#[test_case("@default(\"2000-01-01T12:00:00.1234567891Z\") timestamp T"; "overprecision on root timestamp")]
+#[test_case("timestamp T\noperation Run { output := { value: T } }\napply RunOutput$value @default(\"2000-01-01T12:00:00.1234567891Z\")"; "overprecision on applied timestamp response")]
 #[test_case("structure S { field: Document = [1]\n}"; "nonempty document")]
 #[test_case("@default(null) string A"; "null root")]
 #[test_case("@default([1]) list L { member: Integer }"; "nonempty list")]
