@@ -36,6 +36,7 @@ type BoundsKey = (&'static str, Option<&'static str>, *const Value);
 
 #[derive(Default)]
 pub(super) struct ValidationCache<'a> {
+    references: crate::selector::References<'a>,
     prelude_definitions: HashMap<(&'static str, *const Value), bool>,
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: BTreeMap<&'a str, EnumValues<usize>>,
@@ -231,24 +232,39 @@ impl<'a> ValidationCache<'a> {
         &mut self,
         model: &'a Model,
         text: &str,
-        config: &BTreeMap<String, Value>,
+        config: &'a BTreeMap<String, Value>,
     ) -> Option<String> {
         let id = match absolute_id(text) {
             Ok(id) => id,
             Err(reason) => return Some(reason),
         };
-        if config.get("failWhenMissing") == Some(&Value::Boolean(true))
-            && !model.schema(id.root).is_some_and(|shape| {
-                id.member
-                    .is_none_or(|name| self.member(model, &shape, name).is_some())
-            })
-        {
-            return Some(match config.get("errorMessage") {
-                Some(Value::String(message)) => message.clone(),
-                _ => format!("shape ID {text:?} does not exist"),
-            });
+        let required = config.get("failWhenMissing") == Some(&Value::Boolean(true));
+        let selector = match config.get("selector") {
+            Some(Value::String(text)) if text != "*" => Some(text),
+            _ => None,
+        };
+        if !required && selector.is_none() {
+            return None;
         }
-        None
+        let exists = model.schema(id.root).is_some_and(|shape| {
+            id.member
+                .is_none_or(|name| self.member(model, &shape, name).is_some())
+        });
+        let reason = if exists {
+            let selector = selector?;
+            if self.references.check(model, selector, Some(text)) != Ok(false) {
+                return None;
+            }
+            format!("shape ID {text} does not match selector {selector:?}")
+        } else if required {
+            format!("shape ID {text:?} does not exist")
+        } else {
+            return None;
+        };
+        Some(match config.get("errorMessage") {
+            Some(Value::String(message)) => message.clone(),
+            _ => reason,
+        })
     }
 }
 
@@ -454,6 +470,15 @@ impl Model {
         {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
             visitor.invalid(reason)?;
+        }
+        if id == ID_REF
+            && let Value::Object(config) = value
+            && let Some(Value::String(selector)) = config.get("selector")
+            && let Err(offset) = visitor.cache.references.check(self, selector, None)
+        {
+            visitor.invalid(format!(
+                "$.selector: invalid or unsupported selector at byte {offset}"
+            ))?;
         }
         visitor.visit(id, value, "$", 0, None)?;
         if id == crate::TRAIT_ID

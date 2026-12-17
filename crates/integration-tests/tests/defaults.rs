@@ -61,6 +61,7 @@ fn model(source: &str) -> Model {
 #[test_case("@length(min: 1) @default({}) map M {key: String value: String}"; "empty map minimum")]
 #[test_case("@range(min: 2) @default(1) intEnum E { ONE = 1\n}"; "integer enum range")]
 #[test_case("@pattern(\"^B\") @default(\"A\") enum E { A }"; "string enum pattern")]
+#[test_case("@idRef(selector:\"integer\") @default(\"smithy.api#String\") string T"; "idRef selector")]
 #[test_case("@range(max: 1.00000000000000001) @default(1.00000000000000002) bigDecimal D"; "exact decimal")]
 #[test_case("@range(max: \"1.00000000000000001\") @default(1.00000000000000002) bigDecimal D"; "quoted exact range bound")]
 #[test_case(r#"@range(max: "1.25") @default("NaN") double T"#; "NaN with quoted maximum")]

@@ -464,6 +464,12 @@ fn matches_java_severities_for_trait_fields_and_omitted_map() {
 #[test_case("@trait @idRef string t\n@t(\"example.schema#Root$\")", "expected absolute shape ID"; "empty idRef member")]
 #[test_case("@trait @idRef string t\n@t(\"example.schema#Root$a$b\")", "expected absolute shape ID"; "multiple idRef members")]
 #[test_case("@trait @idRef(failWhenMissing: true) string t\n@t(\"example.schema#Missing\")", "does not exist"; "missing idRef root")]
+#[test_case("@trait @idRef(selector:\"integer\") string t\n@t(String)", "does not match selector"; "idRef checks present target even when missing allowed")]
+#[test_case("@trait @idRef(selector:\"set\") string t\nlist L { member: String }\n@t(L)", "does not match selector"; "set is not a list")]
+#[test_case("@trait @idRef(selector:\"set\") string t\n@uniqueItems list L { member: String }\n@t(L)", "does not match selector"; "unique list is not a set")]
+#[test_case("@trait @idRef(selector:\"integer\", failWhenMissing:true) string t\n@t(String)", "does not match selector"; "idRef checks present required target")]
+#[test_case("@trait @idRef(selector:\"integer\", errorMessage:\"bad reference\") string t\n@t(String)", "$: bad reference"; "idRef selector custom message")]
+#[test_case("@trait structure t { @idRef(selector:\"integer\") v: String }\n@t(v:String)", "$.v: shape ID smithy.api#String does not match selector"; "member idRef selector")]
 #[test_case("structure Root { a: String }\n@trait @idRef(failWhenMissing: true) string t\n@t(\"example.schema#Root$b\")", "does not exist"; "missing idRef member")]
 #[test_case("@idRef(failWhenMissing: true, errorMessage: \"missing reference\") string Ref\n@trait structure t { v: Ref }\n@t(v:\"example.schema#Missing\")", "$.v: missing reference"; "target idRef fallback and message")]
 #[test_case("@trait @uniqueItems list t { member: BigDecimal }\n@t([1.0, \"1e0\"])", "$[1]: duplicate item"; "numeric value equality")]
@@ -513,7 +519,9 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("@trait @idRef(failWhenMissing: true) string t\n@t(\"smithy.api#http$method\")"; "existing prelude idRef member")]
 #[test_case("@trait @idRef(failWhenMissing: true) string t\n@t(\"smithy.api#NonEmptyString\")"; "idRef existence includes private prelude shapes")]
 #[test_case("@mixin structure Base { a: String }\nstructure Root with [Base] {}\n@trait @idRef(failWhenMissing: true) string t\n@t(Root$a)"; "existing inherited idRef member")]
-#[test_case("@trait @idRef(failWhenMissing: true, selector:\"integer\") string t\n@t(String)"; "idRef leaves selector to separate validation")]
+#[test_case("@trait @idRef(selector:\"integer\") string t\n@t(\"example.schema#Missing\")"; "idRef ignores absent optional target")]
+#[test_case("@trait @idRef(selector:\"structure > member\") string t\nstructure Root { x: String }\n@t(\"example.schema#Root$x\")"; "idRef uses traversal outputs")]
+#[test_case("@idRef(selector:\"integer\") string Ref\n@trait structure t { @idRef(selector:\"string\") v: Ref }\n@t(v:String)"; "member idRef replaces target selector")]
 #[test_case("@idRef(failWhenMissing: true) string Ref\n@trait structure t { @idRef v: Ref }\n@t(v:\"example.schema#Missing\")"; "member idRef replaces target policy")]
 #[test_case("@trait @idRef(failWhenMissing: false) string t\n@t(\"example.schema#Missing$a\")"; "idRef can allow missing member")]
 #[test_case("@trait @uniqueItems list t { member: BigDecimal }\n@t([\"1.000000000000000001\", \"1.000000000000000002\"])"; "unique exact decimals")]
@@ -1405,11 +1413,38 @@ fn checks_equal_range_endpoints_with_different_exponents(limit: &str, actual: &s
     ));
 }
 
+#[test_case("", false; "empty selector")]
+#[test_case("???", false; "invalid syntax")]
+#[test_case("???", true; "applications before definition")]
+fn malformed_id_ref_selector_reports_definition_once(selector: &str, applications_first: bool) {
+    let annotation = format!("@idRef(selector:\"{selector}\")");
+    let definition = format!("@trait {annotation} string t");
+    let applications = "@t(String) string S\n@t(Integer) string Other";
+    let text = if applications_first {
+        format!("{HEADER}{applications}\n{definition}")
+    } else {
+        format!("{HEADER}{definition}\n{applications}")
+    };
+    let doc = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(report.model.is_none());
+    assert_eq!(&text[error.primary.span.clone()], annotation);
+    assert!(
+        matches!(&error.kind, DiagnosticKind::InvalidTraitValue { target, trait_id, reason }
+        if target == "example.schema#t" && trait_id == "smithy.api#idRef"
+        && reason.starts_with("$.selector: invalid or unsupported selector"))
+    );
+}
+
 #[test_case("Relative", "expected absolute shape ID"; "invalid idRef grammar")]
 #[test_case("example.schema#S$missing", "does not exist"; "missing idRef member")]
+#[test_case("smithy.api#Integer", "does not match selector"; "existing incompatible idRef")]
 fn interchange_checks_id_refs(invalid: &str, reason: &str) {
     let doc = parse_document(&format!(
-        "{HEADER}@trait @idRef(failWhenMissing: true) string t\n\
+        "{HEADER}@trait @idRef(failWhenMissing: true, selector:\"string\") string t\n\
         @t(\"smithy.api#String\") string S"
     ))
     .unwrap();
@@ -1431,6 +1466,7 @@ fn interchange_checks_id_refs(invalid: &str, reason: &str) {
 #[test_case("example.schema#f", "0", "\"Infinity\"", "range max"; "special float")]
 #[test_case("example.schema#p", "\"ok\"", "\"no\"", "does not match pattern"; "pattern")]
 #[test_case("smithy.api#auth", "[\"smithy.api#noAuth\"]", "[\"smithy.api#noAuth\",\"smithy.api#noAuth\"]", "duplicate item"; "prelude uniqueness")]
+#[test_case("smithy.api#auth", "[\"smithy.api#noAuth\"]", "[\"smithy.api#String\"]", "does not match selector"; "private prelude auth reference selector")]
 #[test_case("smithy.api#trait", r#"{"breakingChanges":[{"change":"add"},{"change":"add"}]}"#, r#"{"breakingChanges":[{"change":"add"},{"change":"ADD"}]}"#, "$.breakingChanges[1].change: expected enum value"; "private prelude enum membership")]
 fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: &str) {
     let kind = if id == "smithy.api#auth" {
@@ -1457,6 +1493,7 @@ fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: 
 #[test_case("enum E {\n", "v", "", "}\n", "v1023"; "native enum wire value")]
 #[test_case("@enum([\n", "{value:\"v", "\"},", "]) string E\n", "v1023"; "legacy enum wire value")]
 #[test_case("@idRef(failWhenMissing:true) string E\nstructure Wide {\n", "v", ": String", "}\n", "example.schema#Wide$v1023"; "idRef member name")]
+#[test_case("@idRef(selector:\"structure > member\") string E\nstructure Wide {\n", "v", ": String", "}\n", "example.schema#Wide$v1023"; "shared idRef selector outputs")]
 fn checks_repeated_values_against_wide_definitions(
     opening: &str,
     member_prefix: &str,

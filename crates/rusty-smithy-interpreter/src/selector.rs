@@ -38,6 +38,53 @@ struct Selector<'a> {
     choices: RefCell<BTreeMap<(usize, &'static str), Choice>>,
 }
 
+// Parse at the definition. Only build a graph if a reference actually
+// resolves, and share the result across repeated trait values and list items.
+#[derive(Default)]
+pub(super) struct References<'a> {
+    graph: OnceCell<Graph<'a>>,
+    selectors: BTreeMap<&'a str, Result<ReferenceSelector<'a>, usize>>,
+}
+
+struct ReferenceSelector<'a> {
+    selector: Selector<'a>,
+    outputs: OnceCell<Rc<Matches>>,
+}
+
+impl<'a> References<'a> {
+    pub(super) fn check(
+        &mut self,
+        model: &'a Model,
+        text: &'a str,
+        target: Option<&str>,
+    ) -> Result<bool, usize> {
+        if text == "*" {
+            return Ok(true);
+        }
+        let reference = self
+            .selectors
+            .entry(text)
+            .or_insert_with(|| {
+                parser::parse(text).map(|selector| ReferenceSelector {
+                    selector,
+                    outputs: OnceCell::new(),
+                })
+            })
+            .as_ref()
+            .map_err(|&offset| offset)?;
+        let Some(target) = target else {
+            return Ok(true);
+        };
+        let graph = self.graph.get_or_init(|| Graph::new(model, None));
+        Ok(graph.ids.get(target).is_some_and(|index| {
+            reference
+                .outputs
+                .get_or_init(|| graph.all(&reference.selector))
+                .contains(index)
+        }))
+    }
+}
+
 #[derive(Clone, Default)]
 struct Output {
     local: Rc<Matches>,
@@ -403,7 +450,7 @@ fn is_kind(kind: &str, selector: &str) -> bool {
         "aggregateType" => aggregate,
         "serviceType" => service,
         "dataType" => !service && kind != "member",
-        "collection" | "set" => kind == "list",
+        "collection" => kind == "list",
         "number" => matches!(
             kind,
             "byte"

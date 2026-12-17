@@ -128,7 +128,17 @@ ECMAScript pattern once per validation pass.
 
 Both reject malformed absolute `idRef` values and missing shapes when
 `failWhenMissing` is true. Rust checks effective member precedence, absolute
-root and member IDs, and existence; `idRef` selector evaluation is separate.
+root and member IDs, existence and selector membership. Existing references
+must match even when missing references are allowed.
+
+With `@trait @idRef(selector:"integer") string t`, pinned Java reports
+`TraitValue` on `@t(String) string S` but accepts `@t("example.schema#Missing")`.
+`@idRef(selector:"integer") @default("smithy.api#String") string T` produces
+`DefaultTrait`. Rust diagnoses both through the same constraint check.
+`@idRef(selector:"???")` produces Java `Model` at the selector string;
+Rust reports the invalid selector once at `@idRef`, not at each application.
+Like Java, `set` matches neither lists nor lists with `@uniqueItems`.
+
 Both accept `2016-12-31T23:59:60Z` and the following second as distinct list
 items. Both reject a leap second outside the final UTC minute in ordinary trait
 values. Java accepts `2020-01-01T23:59:60Z` in both ordinary trait values and
