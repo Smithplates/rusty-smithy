@@ -702,6 +702,30 @@ fn edited_ast_duplicate_local_member_is_rejected(mixins: &str, target: &str) {
     assert_eq!(assemble(&files).unwrap_err().span, duplicate.primary.span);
 }
 
+#[test_case("example#Missing", "smithy.api#Unit", &["example#E", "example#E"], Kind::UnknownTarget("example#Missing".into()); "missing input before duplicate")]
+#[test_case("smithy.api#Unit", "example#Missing", &["example#E", "example#E"], Kind::UnknownTarget("example#Missing".into()); "missing output before duplicate")]
+#[test_case("smithy.api#Unit", "smithy.api#Unit", &["example#E", "example#Missing", "example#E"], Kind::UnknownTarget("example#Missing".into()); "missing error before duplicate")]
+#[test_case("smithy.api#Unit", "smithy.api#Unit", &["example#E", "example#E", "example#Missing"], Kind::DuplicateOperationError { operation: "example#O".into(), target: "example#E".into() }; "duplicate before missing error")]
+fn validates_constructed_operation_relationships_in_order(
+    input: &str,
+    output: &str,
+    errors: &[&str],
+    expected: Kind,
+) {
+    let doc = parse_document(&format!(
+        "{HEADER}@error(\"client\") structure E {{}}\noperation O {{}}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("model", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+        panic!("expected operation");
+    };
+    operation.input = input.into();
+    operation.output = output.into();
+    operation.errors = errors.iter().map(|&id| id.into()).collect();
+    assert_eq!(model.validate_operation_targets(), Err(expected));
+}
+
 #[test_case(false, false; "IDL effective errors")]
 #[test_case(true, false; "JSON effective errors")]
 #[test_case(false, true; "IDL introduced errors")]

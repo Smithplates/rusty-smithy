@@ -249,8 +249,8 @@ impl Model {
     /// Validate operation declarations and relationships in a constructed or deserialized model.
     ///
     /// # Errors
-    /// Rejects operation trait definitions, malformed mixin markers, non-Unit mixin I/O, and missing,
-    /// ineligible or shared dedicated targets.
+    /// Rejects operation trait definitions, malformed mixin markers, non-Unit mixin I/O,
+    /// missing or ineligible targets, duplicate errors, and shared dedicated I/O.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
@@ -267,9 +267,15 @@ impl Model {
                 .map(TraitValue::of_value);
             let is_mixin = is_operation_mixin(id, mixin)?;
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
-            operation.validate_unique_errors(id)?;
+            let mut errors = HashSet::new();
             for (property, target) in operation.relationships() {
                 self.check_operation_target(namespace, property, target, is_mixin)?;
+                if property == "errors" && !errors.insert(target) {
+                    return Err(DiagnosticKind::DuplicateOperationError {
+                        operation: id.clone(),
+                        target: target.into(),
+                    });
+                }
                 let trait_value = self.operation_target_traits(target);
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.into()));
