@@ -33,6 +33,7 @@ separate lines, then the indicated body:
 | Input, output, or error targeting a structure marked `@private("bad")` | Annotation must be an object in IDL and JSON | Invalid operation target at the reference |
 | `@trait operation O {}` or `apply O @trait` | `TraitTarget`; using `@O` also reports `TraitValue` | Invalid trait definition at `@trait`; `@O` reports that `O` is not a trait definition |
 | `@mixin operation O { input := {} }` or named output with `apply O @mixin` | `Model` error at the operation in IDL and JSON | Invalid operation target at the I/O reference; omitted or explicit `smithy.api#Unit` and valid errors remain accepted |
+| `@mixin("bad") operation O {}` or `apply O @mixin("bad")` | Expected object in IDL and JSON | Same rejection, at the explicit annotation in IDL |
 | `operation O { output := {} }` then `string OOutput` | Conflicting definitions | Duplicate ID with both locations |
 | `operation Read { input := {} }` and `structure READINPUT {}` in either order | `ShapeIdConflict` on both declarations | `ShapeCaseCollision` at the second declaration, related to the first |
 | `operation O {input := {} }` then `structure OInput {}` | Equivalent duplicate accepted | Strict duplicate policy until model reconciliation |

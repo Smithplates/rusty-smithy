@@ -446,16 +446,14 @@ fn index_declarations<'a, E>(
 struct FileState<'d> {
     namespace: &'d str,
     imports: BTreeMap<&'d str, ImportBinding<'d>>,
-    import_count: usize,
     diagnostics: Vec<Diagnostic>,
 }
 
 fn collect_file_state<'d, E>(
     files: &[(&'d str, &'d Document)],
     declarations: &Declarations<'_>,
-    effective: &mut traits::Applications,
     emit: &mut Emit<'_, E>,
-) -> Result<(Vec<FileState<'d>>, HashSet<String>), E> {
+) -> Result<Vec<FileState<'d>>, E> {
     let mut file_state = Vec::with_capacity(files.len());
     for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
@@ -467,32 +465,22 @@ fn collect_file_state<'d, E>(
                 emit(diagnostic)?;
             }
         }
-        let import_count = diagnostics.len();
         file_state.push(FileState {
             namespace,
             imports,
-            import_count,
             diagnostics,
         });
     }
-    let operation_targets = operation::referenced_targets(declarations, &file_state);
-    effective.seed_io_markers(declarations);
-    // Later applications can affect relationships in earlier files.
-    for (file_index, (&file, state)) in files.iter().zip(&mut file_state).enumerate() {
-        let applications = effective.collect(
-            file_index,
-            file,
-            Scope::File {
-                namespace: state.namespace,
-                imports: &state.imports,
-            },
-            declarations,
-            traits::Phase::Relationships(&operation_targets),
-            &mut state.diagnostics,
-        );
-        effective.merge(applications, declarations, &mut state.diagnostics);
+    Ok(file_state)
+}
+
+impl FileState<'_> {
+    fn scope(&self) -> Scope<'_> {
+        Scope::File {
+            namespace: self.namespace,
+            imports: &self.imports,
+        }
     }
-    Ok((file_state, operation_targets))
 }
 
 fn assemble_model<'d, E>(
@@ -500,9 +488,14 @@ fn assemble_model<'d, E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
     let declarations = index_declarations(files, emit)?;
+    let file_state = collect_file_state(files, &declarations, emit)?;
+    let mut relationships = traits::Relationships::default();
+    // Later applications can affect relationships in earlier files.
+    for (file_index, (&file, state)) in files.iter().zip(&file_state).enumerate() {
+        relationships.index(file_index, file, state.scope(), &declarations);
+    }
     let mut effective = traits::Applications::default();
-    let (file_state, operation_targets) =
-        collect_file_state(files, &declarations, &mut effective, emit)?;
+    effective.seed_io_markers(&declarations);
     let mut resolved = BTreeMap::new();
     let mut ordered = Vec::new();
     let mut insert =
@@ -522,35 +515,27 @@ fn assemble_model<'d, E>(
             }
         };
     let mut io_uses = operation::IoUses::default();
-    for (file_index, (&(source, document), state)) in files.iter().zip(file_state).enumerate() {
-        let FileState {
-            namespace,
-            imports,
-            import_count,
-            diagnostics: mut syntax,
-        } = state;
-        for diagnostic in syntax.drain(..import_count) {
-            emit(diagnostic)?;
+    for (file_index, (&(source, document), state)) in files.iter().zip(&file_state).enumerate() {
+        for diagnostic in &state.diagnostics {
+            emit(diagnostic.clone())?;
         }
+        let mut syntax = Vec::new();
         let applications = effective.collect(
             file_index,
             (source, document),
-            Scope::File {
-                namespace,
-                imports: &imports,
-            },
+            state.scope(),
             &declarations,
-            traits::Phase::Remaining(&operation_targets),
+            &relationships,
             &mut syntax,
         );
         effective.merge(applications, &declarations, &mut syntax);
         let file = FileResolver {
             file_index,
             source,
-            namespace,
-            imports: &imports,
+            namespace: state.namespace,
+            imports: &state.imports,
             declarations: &declarations,
-            applications: &effective,
+            relationships: &relationships,
         };
         for shape in top_level_shapes(document) {
             let id = format!("{}#{}", file.namespace, shape.name.value);
@@ -623,10 +608,14 @@ struct FileResolver<'a, 'd> {
     namespace: &'a str,
     imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
     declarations: &'a Declarations<'d>,
-    applications: &'a traits::Applications,
+    relationships: &'a traits::Relationships<'a>,
 }
 
 impl FileResolver<'_, '_> {
+    fn relationship_trait(&self, target: &str, id: &str) -> Option<operation::TraitValue> {
+        self.relationships.value(target, id, self.declarations)
+    }
+
     fn check_import_collision(&self, shape: &Shape, id: &str, diagnostics: &mut Vec<Diagnostic>) {
         if let Some(import) = self.imports.get(shape.name.value.as_str()) {
             diagnostics.push(Diagnostic {
@@ -704,12 +693,14 @@ impl FileResolver<'_, '_> {
             };
             let diagnostic = match root.filter(|_| !is_member_id(&target)) {
                 Some(RootKind::Trait) => Some(DiagnosticKind::TraitTarget(target.clone())),
-                Some(_) if self.applications.has_trait(&target, TRAIT_ID) => {
+                Some(_) if self.relationship_trait(&target, TRAIT_ID).is_some() => {
                     Some(DiagnosticKind::TraitTarget(target.clone()))
                 }
                 Some(kind)
                     if matches!(kind, RootKind::Operation)
-                        || operation::is_io(|id| self.applications.has_trait(&target, id)) =>
+                        || operation::is_io(|id| {
+                            self.relationship_trait(&target, id).is_some()
+                        }) =>
                 {
                     Some(DiagnosticKind::InvalidMemberTarget(target.clone()))
                 }

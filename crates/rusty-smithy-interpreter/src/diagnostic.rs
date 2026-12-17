@@ -133,6 +133,8 @@ pub enum DiagnosticKind {
     NotATrait(String),
     /// An operation marked as a trait definition.
     InvalidOperationTraitDefinition(String),
+    /// An operation's effective mixin trait is not an object.
+    InvalidOperationMixin(String),
     /// Missing shape or member in an apply statement.
     UnknownApplyTarget(String),
     /// A trait cannot be added to a prelude definition.
@@ -227,6 +229,9 @@ impl fmt::Display for DiagnosticKind {
             Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
             Self::InvalidOperationTraitDefinition(id) => {
                 write!(f, "{} cannot apply to operation {id}", crate::TRAIT_ID)
+            }
+            Self::InvalidOperationMixin(id) => {
+                write!(f, "expected object for {} on operation {id}", crate::operation::MIXIN)
             }
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
