@@ -112,6 +112,13 @@ Rust rejects `-[error]-> :not([trait|error])` and
 when the sole error is unresolved. Java `4a9450b` reports only the unresolved
 reference until the target is defined.
 
+For `[trait|(values)|(keys) ?= ...]`, Java `4a9450b` accepts `true, false`
+and rejects `bogus, other` on a client error both with and without an
+additional object trait. Only the object supplies a key, so `true, other`
+and `bogus, false` distinguish the two models. Rust leaves those two
+comparisons uncertain for a missing error. The required `@error` always
+supplies a trait key and value, and its scalar has no `foo` field.
+
 Inequality alternatives are disjunctive. `[trait|(length) != 1, 2]` holds
 for every count, while `!= 1, 1` can fail for an error with only `@error`.
 Java `4a9450b` agrees for resolved errors with one and two traits.
