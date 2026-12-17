@@ -956,12 +956,14 @@ fn resolve_inherited_traits(
             continue;
         };
         if has_local {
-            // Keep the seeded IO value but prefer an explicit inherited site.
-            if !sources
-                .origins
-                .get(target)
-                .and_then(|values| values.get(id))
-                .is_some_and(|site| site.is_synthetic)
+            // Keep the seeded IO value. Only an inherited marker object can
+            // replace its site; unknown fields still warn on the mixin.
+            if !matches!(value, Value::Object(_))
+                || !sources
+                    .origins
+                    .get(target)
+                    .and_then(|values| values.get(id))
+                    .is_some_and(|site| site.is_synthetic)
             {
                 continue;
             }

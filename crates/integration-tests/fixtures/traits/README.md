@@ -233,3 +233,10 @@ directed pairs and the later application linked to the earlier one.
 Both retain known conflicts when a syntactic ID in `conflicts` is missing
 and report the missing reference. Rust omits pairs involving an application
 rejected because the trait definition is a mixin; Java also reports the conflict.
+
+For an inline operation shape that inherits its own IO marker from a mixin,
+Java reports only `Model` if the inherited marker is a string. Rust also
+reports an invalid operation target if the opposite marker is present.
+It retains the inline role as the site for a custom conflict with the
+synthesized marker. Both report an unknown-member warning on the mixin
+if the inherited marker is an object with an unknown field.
