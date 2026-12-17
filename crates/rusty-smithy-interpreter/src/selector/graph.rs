@@ -139,7 +139,12 @@ pub(super) fn kind_edges(kinds: &[Kind]) -> Vec<(usize, &'static str, usize)> {
                 if !sources.iter().any(|name| is_kind(source.name, name)) {
                     continue;
                 }
-                let compatible = match dest {
+                let target_kind = if label.is_empty() && source.is_map_key {
+                    TargetKind::StringFamily
+                } else {
+                    dest
+                };
+                let compatible = match target_kind {
                     TargetKind::Shape("member") => {
                         source.has_members && target.owner == Some(source.name)
                     }
@@ -356,10 +361,14 @@ impl<'a> Graph<'a> {
         let mut groups = BTreeMap::<_, (Vec<usize>, HashSet<String>)>::new();
         for &i in sources {
             let node = &self.nodes[i];
+            let owner = self.member_owner_kind(node);
+            let map_key = matches!(&node.id, VertexId::Known(id)
+                if owner.is_some_and(|kind| is_map_key(kind, ShapeId::split(id).member.unwrap_or_default())));
             let kind = Kind {
                 name: node.kind,
-                owner: self.member_owner_kind(node),
+                owner,
                 has_members: node.neighbors(false, &["member"]).next().is_some(),
+                is_map_key: map_key,
             };
             let (indices, _) = groups.entry(kind).or_default();
             indices.push(i);

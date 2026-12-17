@@ -184,6 +184,12 @@ when the parent is missing because its member could supply documentation
 by name or through either direction of the trait edge. Negated name and
 full-ID filters use the same possible member identity, with or without
 an `enumValue` presence filter.
+Java `4a9450b` cannot reach an enum member through contradictory full-ID
+and member-name filters, in either direction of the `enumValue` edge.
+Rust likewise checks consecutive ID filters against one candidate name
+when an equality supplies it. An unnamed member's ID includes its known
+owner, `$`, and a nonempty name. Rust uses that prefix and UTF-16 length
+bound during recovery.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
 Rust retains the named `member` slot on missing list mixins and `key`
@@ -191,6 +197,9 @@ and `value` slots on missing map mixins. The map key still targets the
 string family. A missing union mixin guarantees an unnamed member.
 Selectors requiring an empty list, map, or union cannot supply optional
 traits; selectors requiring an empty structure still can.
+Java rejects `member:test(> integer)` as a trait selector on a string map
+key and accepts it on an integer map value. Rust preserves the distinction
+when probing optional trait attributes and edges on missing map slots.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
