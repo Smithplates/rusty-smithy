@@ -1,10 +1,10 @@
 //! Check declared incompatibilities after merging applications and mixins.
 
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model,
-    traits::{Origins, declaration_location},
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ShapeId,
+    mixins::TraitOrigins, operation::IoUses, traits::declaration_location,
 };
 
 impl Model {
@@ -12,6 +12,7 @@ impl Model {
         &self,
         mut report: impl FnMut(&str, Vec<(String, String)>) -> Result<(), E>,
     ) -> Result<(), E> {
+        let mut member_names = HashMap::<_, HashSet<_>>::new();
         for (target, traits) in &self.traits {
             let mut pairs = Vec::new();
             for id in traits.keys() {
@@ -31,10 +32,29 @@ impl Model {
                     }
                 }
             }
-            if !pairs.is_empty() {
-                pairs.sort_unstable();
-                report(target, pairs)?;
+            if pairs.is_empty() {
+                continue;
             }
+            let id = ShapeId::split(target);
+            let Some(shape) = self.shapes.get(id.root) else {
+                continue;
+            };
+            if let Some(name) = id.member
+                && !member_names
+                    .entry(id.root)
+                    .or_insert_with(|| {
+                        shape
+                            .members()
+                            .iter()
+                            .map(|field| field.name.as_str())
+                            .collect()
+                    })
+                    .contains(name)
+            {
+                continue;
+            }
+            pairs.sort_unstable();
+            report(target, pairs)?;
         }
         Ok(())
     }
@@ -54,28 +74,19 @@ impl Model {
 
     pub(super) fn check_conflicts<E>(
         &self,
-        origins: &Origins,
+        origins: &TraitOrigins<'_>,
         declarations: &Declarations<'_>,
-        invalid_io: &BTreeSet<String>,
+        io_uses: &IoUses,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_conflicts(|target, mut pairs| {
-            // A contradictory input/output marker already invalidated its operation.
-            if invalid_io.contains(target) {
-                pairs.retain(|(left, right)| {
-                    !matches!(left.as_str(), "smithy.api#input" | "smithy.api#output")
-                        || !matches!(
-                            right.as_str(),
-                            "smithy.api#input" | "smithy.api#output" | "smithy.api#error"
-                        )
-                });
-            }
+            pairs.retain(|(left, right)| !io_uses.covers_conflict(target, left, right, origins));
             let Some((left, right)) = pairs.first() else {
                 return Ok(());
             };
             let mut sites = [left, right]
                 .into_iter()
-                .filter_map(|id| origins.get(target)?.get(id))
+                .filter_map(|id| origins.get(target, id))
                 .collect::<Vec<_>>();
             sites.sort_unstable_by_key(|site| site.order);
             let primary = sites
