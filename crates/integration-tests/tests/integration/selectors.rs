@@ -395,6 +395,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation :not($e(-[error]-> [trait|error=client]) ${e})", MISSING_ERROR, true; "capture inside negation also defeats absence")]
 #[test_case("operation :not(:root(operation -[error]-> [trait|error=client]) $x(*))", MISSING_ERROR, true; "possible root seed reaches store")]
 #[test_case(ROOT_CONTRADICTION, MISSING_ERROR, false; "root emission retains client through store")]
+#[test_case(CAPTURED_ROOT, MISSING_ERROR, false; "conditional capture retains client through root")]
+#[test_case("operation :not(:root(operation $e(-[error]-> [trait|error=client]) $f(${e}) ${f}) $x(*) [trait|error=server])", MISSING_ERROR, false; "copied conditional capture retains client through root")]
+#[test_case("operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) $x(*) [trait|error=client])", MISSING_ERROR, true; "conditional root can still emit client")]
 #[test_case("operation :not(:root(operation $e(-[error]->) ${e} [trait|error=client]) $x(*) [trait|error=server])", MISSING_ERROR, false; "isolated root retains filtered endpoint")]
 #[test_case("operation :not(:root(operation -[error]-> [trait|error=client]) $x(*) [trait|error=client])", MISSING_ERROR, true; "compatible root emission reaches filter")]
 #[test_case("operation :not(:root(operation $e(-[error]->) ${e} [trait|error=client]) $x(*))", MISSING_ERROR, true; "isolated root can read a possible seed")]
@@ -409,6 +412,7 @@ fn incomplete_relationship_preserves_independent_errors(
 
 const ROOT_CONTRADICTION: &str =
     "operation :not(:root(operation -[error]-> [trait|error=client]) $x(*) [trait|error=server])";
+const CAPTURED_ROOT: &str = "operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) $x(*) [trait|error=server])";
 
 #[test_case("client"; "unrelated resolved client")]
 #[test_case("server"; "unrelated resolved server")]
@@ -423,6 +427,9 @@ fn captured_double_negation(error: &str) {
 }
 
 #[test_case(":not(${e})", true; "possible member defeats negation")]
+#[test_case(":topdown(*, ${e})", true; "possible member disqualifies topdown")]
+#[test_case(":topdown($s(*), -[error]-> [trait|error=client])", true; "possible error disqualifies streaming topdown")]
+#[test_case(":topdown(*, ${e} [trait|error=server])", false; "incompatible member cannot disqualify topdown")]
 #[test_case("[var|e ?= false]", true; "possible member prevents absence")]
 #[test_case("[var|e]", true; "possible member cannot prove presence")]
 #[test_case(":test(${e})", true; "possible member cannot prove existence")]
@@ -443,6 +450,8 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 }
 
 #[test_case(ROOT_CONTRADICTION, None, None; "resolved root cannot change error value")]
+#[test_case(CAPTURED_ROOT, None, None; "resolved conditional root cannot change error value")]
+#[test_case("operation $e(-[error]-> [trait|error=client]) :topdown(*, ${e})", Some("example#S"), None; "resolved topdown disqualifier")]
 #[test_case("operation :not($e(-[error]-> [trait|error=client]) ${e})", Some("example#S"), None; "resolved capture inside negation")]
 #[test_case("operation $e(-[error]-> [trait|error=client]) :not(${e})", Some("example#S"), None; "resolved capture negation")]
 #[test_case("operation $e(-[error]-> [trait|error=client]) [var|e ?= false]", Some("example#S"), None; "resolved capture absence")]

@@ -364,7 +364,14 @@ impl<'a> Frame<'a> {
                 let i = walk.top_down(
                     context.graph,
                     args,
-                    |arg, j, _| context.test(j, arg, Check::Exists),
+                    |arg, j, exclude| {
+                        let check = if exclude {
+                            Check::Negated
+                        } else {
+                            Check::Exists
+                        };
+                        context.test(j, arg, check)
+                    },
                     |_, _| true,
                 )?;
                 Some((i, self.tail))
@@ -522,14 +529,7 @@ impl<'a> Context<'a> {
         let mut output = Candidates::new();
         for i in starts {
             let mut probe = self.probe(before, None);
-            let _ = probe.run(i, &arg.steps, &mut |j, ctx| {
-                let choice = ctx.choice(std::ptr::from_ref(&ctx.graph.nodes[j]).cast());
-                let prior = output.entry(j).or_insert(choice);
-                if *prior != choice {
-                    *prior = None;
-                }
-                false
-            });
+            probe.collect_candidates(i, arg, &mut output);
             if matches!(arg.steps.first(), Some(Step::Root(..))) {
                 break;
             }
@@ -537,7 +537,33 @@ impl<'a> Context<'a> {
         Rc::new(output)
     }
 
+    fn collect_candidates(&mut self, i: usize, arg: &'a Selector<'a>, output: &mut Candidates) {
+        let _ = self.run(i, &arg.steps, &mut |j, ctx| {
+            let identity = std::ptr::from_ref(&ctx.graph.nodes[j]).cast();
+            let choice = ctx.bindings.choices.get(&identity).copied();
+            let prior = output.entry(j).or_insert(choice);
+            if *prior != choice {
+                *prior = None;
+            }
+            false
+        });
+    }
+
     fn binding(&mut self, i: usize, arg: &'a Selector<'a>) -> Capture {
+        // Record path choices before the producer backtracks. Nested stores
+        // must run in this probe so later reads can restore those choices.
+        if self.probe == Some(Evidence::Possible) {
+            let mut values = Candidates::new();
+            self.collect_candidates(i, arg, &mut values);
+            let definite: Matches = values
+                .iter()
+                .filter_map(|(&j, choice)| choice.is_none().then_some(j))
+                .collect();
+            return Capture {
+                possible: (values.len() != definite.len()).then(|| Rc::new(values)),
+                definite: Rc::new(definite),
+            };
+        }
         let possible = (self.probe.is_none()
             && self.graph.has_missing_errors
             && (arg.stream_len != 0 || arg.steps.iter().any(Step::reads_error_value)))
@@ -578,6 +604,9 @@ impl<'a> Context<'a> {
     fn test(&mut self, i: usize, arg: &'a Predicate<'a>, check: Check) -> bool {
         let membership = matches!(check, Check::Membership);
         if self.probe.is_none() && arg.selector.stream_len == 0 {
+            if self.graph.has_missing_errors && matches!(check, Check::Negated) {
+                return arg.check(self.graph, (i, None), Goal::Exists) != Some(false);
+            }
             return arg.test(self.graph, i, membership);
         }
         let goal = Goal::predicate(i, membership);

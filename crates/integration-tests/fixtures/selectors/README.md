@@ -307,6 +307,15 @@ cases. Rust agrees on the first two:
   Possible membership prevents proving absence. With `Missing` resolved,
   both implementations reject these selectors for client and accept for server.
 
+Java `4a9450b` also reports only `Target.UnresolvedShape` for these two
+selectors on the same operation:
+
+- `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) $x(*) [trait|error=server])`
+  Rust agrees. The capture emits only clients. Both accept either resolution.
+- `operation $e(-[error]-> [trait|error=client]) :topdown(*, ${e})`
+  Rust also reports `InvalidTraitTarget` because a client could disqualify
+  the operation. Both reject a resolved client and accept a resolved server.
+
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
 
