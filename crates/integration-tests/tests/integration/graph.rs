@@ -138,6 +138,120 @@ fn selector_retry_requires_valid_assembly(extra: &str, kind: Kind) {
     );
 }
 
+#[test_case(""; "resource alone")]
+#[test_case("service Other { operations: [Absent] }"; "disconnected missing operation")]
+fn independent_resource_match(other: &str) {
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "service:test(-[resource]-> *)") structure mark {{}}
+@mark service Api {{ resources: [Text] }}
+string Text
+{other}
+"#
+    );
+    let mut errors = vec![(
+        Kind::InvalidRelationship {
+            property: "resources",
+            target: "example#Text".into(),
+        },
+        "Text",
+    )];
+    if !other.is_empty() {
+        errors.push((Kind::UnknownTarget("example#Absent".into()), "Absent"));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test]
+fn same_selector_checks_placeholder_dependence_per_target() {
+    let selector = "service:test(-[operation]-> operation) -[resource]-> string";
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [Text] }}
+service Other {{ operations: [Read], resources: [Name] }}
+operation Read {{}}
+@mark string Text
+@mark string Name
+"#
+    );
+    check_errors(
+        &source,
+        &[
+            missing_operation(),
+            (
+                Kind::InvalidRelationship {
+                    property: "resources",
+                    target: "example#Text".into(),
+                },
+                "Text",
+            ),
+            (
+                Kind::InvalidRelationship {
+                    property: "resources",
+                    target: "example#Name".into(),
+                },
+                "Name",
+            ),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example#Text".into(),
+                    trait_id: "example#mark".into(),
+                    selector: selector.into(),
+                },
+                "@mark",
+            ),
+        ],
+    );
+}
+
+#[test_case("input", " -[operation]-> operation -[input]-> string", true; "invalid sibling input")]
+#[test_case("output", " -[operation]-> operation -[output]-> string", true; "invalid sibling output")]
+#[test_case("input", "", false; "direct operation role survives invalid input")]
+fn declared_operation_evidence(property: &'static str, traversal: &str, rejected: bool) {
+    let selector = format!("service:test(-[operation]-> operation[id|name = Missing]){traversal}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+{api}service Api {{ operations: [Missing, Read] }}
+service Other {{ operations: [Absent] }}
+operation Read {{ {property}: Text }}
+{text}string Text
+"#,
+        api = if rejected { "" } else { "@mark " },
+        text = if rejected { "@mark " } else { "" }
+    );
+    let mut errors = vec![
+        (
+            Kind::InvalidOperationTarget {
+                property,
+                target: "example#Text".into(),
+            },
+            "Text",
+        ),
+        missing_operation(),
+        (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+    ];
+    if rejected {
+        let error = (
+            Kind::InvalidTraitTarget {
+                target: "example#Text".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        );
+        let corrected = source.replace(": Text", ": Request")
+            + "structure Request {}\noperation Missing {}\noperation Absent {}\n";
+        check_errors(&corrected, std::slice::from_ref(&error));
+        errors.push(error);
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case(
     "", "input: Text", "service -[operation]-> operation -[input]-> string",
     [(Kind::InvalidOperationTarget { property: "input", target: "example#Text".into() }, "Text"), missing_operation()];

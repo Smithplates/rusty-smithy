@@ -133,7 +133,7 @@ pub(super) struct Graph<'a> {
     pub root_count: usize,
     pub has_missing_errors: bool,
     pub string_targets: Vec<usize>,
-    check_relationship_evidence: bool,
+    declared_operations: Vec<(usize, usize)>,
     missing: Vec<MissingEdge<'a>>,
 }
 
@@ -199,38 +199,61 @@ impl<'a> Graph<'a> {
             }
         }
         graph.link_declared(recovery.map(|r| r.missing_members));
-        graph.check_relationship_evidence = recovery.is_some_and(|r| r.service.is_none())
-            && graph.nodes[graph.root_count..].iter().any(|node| {
-                node.reverse.iter().any(|&(label, owner)| {
-                    label == "operation" && graph.nodes[owner].kind == "service"
-                })
-            });
-        graph
-    }
-
-    pub(super) fn without_invalid_relationships(&self, model: &Model) -> Option<Self> {
-        if !self.check_relationship_evidence {
-            return None;
-        }
-        let mut graph = None;
-        for (id, shape) in &model.shapes {
-            if let Some(entity) = shape.entity() {
-                for edge in entity.relationships() {
-                    if let Some(&dest) = self.ids.get(edge.target)
-                        && model
-                            .check_relationship(id, edge.role, edge.target)
-                            .is_err()
-                    {
-                        graph.get_or_insert_with(|| self.clone()).unlink(
-                            self.ids[id],
-                            relationship_label(edge.role),
-                            dest,
-                        );
+        if recovery.is_some_and(|r| r.service.is_none()) {
+            for dest in graph.root_count..graph.nodes.len() {
+                for &(label, owner) in &graph.nodes[dest].reverse {
+                    if label == "operation" && graph.nodes[owner].kind == "service" {
+                        graph.declared_operations.push((owner, dest));
                     }
                 }
             }
         }
         graph
+    }
+
+    pub(super) fn evidence_graphs(&self, model: &Model) -> Option<[Self; 2]> {
+        if self.declared_operations.is_empty() {
+            return None;
+        }
+        let mut valid = None;
+        for (id, shape) in &model.shapes {
+            let mut strip = |role, target: &str| {
+                if let Some(&dest) = self.ids.get(target) {
+                    valid.get_or_insert_with(|| self.clone()).unlink(
+                        self.ids[id],
+                        relationship_label(role),
+                        dest,
+                    );
+                }
+            };
+            if let Some(entity) = shape.entity() {
+                for edge in entity.relationships() {
+                    if model
+                        .check_relationship(id, edge.role, edge.target)
+                        .is_err()
+                    {
+                        strip(edge.role, edge.target);
+                    }
+                }
+            } else if let ResolvedShape::Operation(op) = shape {
+                let namespace = crate::mixins::namespace(id);
+                let is_mixin = model.is_mixin(id);
+                for (role, target) in op.relationships() {
+                    if model
+                        .check_operation_target(namespace, role, target, is_mixin)
+                        .is_err()
+                    {
+                        strip(role, target);
+                    }
+                }
+            }
+        }
+        let valid = valid?;
+        let mut independent = self.clone();
+        for &(owner, dest) in &self.declared_operations {
+            independent.unlink(owner, "operation", dest);
+        }
+        Some([valid, independent])
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
@@ -431,7 +454,7 @@ impl<'a> Graph<'a> {
         match shape {
             ResolvedShape::Operation(op) => {
                 for (role, target) in op.relationships().filter(|&(_, id)| id != crate::UNIT) {
-                    let label = if role == "errors" { "error" } else { role };
+                    let label = relationship_label(role);
                     self.relationship(source, label, target, target_kind(label));
                 }
             }

@@ -767,20 +767,24 @@ impl Graph<'_> {
 
     fn possible_targets(
         &self,
-        (model, stripped): (&Model, &OnceCell<Option<Self>>),
+        (model, evidence): (&Model, &OnceCell<Option<[Self; 2]>>),
         selector: &str,
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
     ) -> Rc<Matches> {
         let mut matches = self.typed_targets(selector, steps, applications);
-        // Keep declared operation edges. A match that also uses a concrete
-        // entity relationship needs evidence independent of invalid edges.
+        // Only matches relying on declared service operations need to
+        // survive removal of invalid concrete relationships. Never add
+        // matches created by negation on either reduced graph.
         if !matches.is_empty()
-            && let Some(graph) = stripped.get_or_init(|| self.without_invalid_relationships(model))
-            && let Ok(steps) = parser::parse(selector)
+            && let Some(graphs) = evidence.get_or_init(|| self.evidence_graphs(model))
         {
-            let independent = graph.typed_targets(selector, &steps, applications);
-            Rc::make_mut(&mut matches).retain(|index| independent.contains(index));
+            let supported = graphs.each_ref().map(|graph| {
+                let steps = parser::parse(selector).ok()?;
+                Some(graph.typed_targets(selector, &steps, applications))
+            });
+            Rc::make_mut(&mut matches)
+                .retain(|index| supported.iter().flatten().any(|set| set.contains(index)));
         }
         matches
     }
