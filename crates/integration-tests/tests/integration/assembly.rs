@@ -7,7 +7,7 @@ use std::process::Command;
 
 use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{
-    DiagnosticKind, Model, ResolvedShape, assemble, assemble_with_diagnostics,
+    DiagnosticKind, MetadataValue, Model, ResolvedShape, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -362,7 +362,7 @@ fn load_mixed_projection() -> Model {
     let model = from_json_ast(MIXED).unwrap();
     assert_eq!(
         model.metadata["signature"],
-        rusty_smithy_interpreter::MetadataValue::String("w6k=".into())
+        MetadataValue::String("w6k=".into())
     );
     model
 }
@@ -488,10 +488,51 @@ fn check_inline_roundtrip(files: &Files, expected: &Model) {
     compare_inline(model, expected);
 }
 
-#[test_case(false; "api first")]
-#[test_case(true; "definitions first")]
-fn assembles_original_mixed_service(reverse: bool) {
-    check_inline_roundtrip(&Fixture::Mixed.inputs(reverse), &load_mixed_projection());
+#[test_case(false, false; "api first")]
+#[test_case(true, false; "definitions first")]
+#[test_case(false, true; "bare major api first")]
+#[test_case(true, true; "bare major api last")]
+fn assembles_mixed_service(reverse: bool, bare: bool) {
+    let mut files = Fixture::Mixed.inputs(false);
+    if bare {
+        let body = files[0].1.strip_prefix("$version: \"2.1\"").unwrap();
+        files[0].1 = format!("$version: \"2\"{body}");
+    }
+    if reverse {
+        files.reverse();
+    }
+    let expected = load_mixed_projection();
+    let [filters, query] = expected.shapes["example.api#SearchInput"].members() else {
+        panic!("expected two request members");
+    };
+    let [results] = expected.shapes["example.api#SearchOutput"].members() else {
+        panic!("expected one response member");
+    };
+    assert_eq!(
+        [filters.name.as_str(), query.name.as_str()],
+        ["filters", "query"]
+    );
+    assert_eq!(query.target, "example.types#Label");
+    assert_eq!(results.name, "results");
+    let map = &expected.shapes[&filters.target];
+    let list = &expected.shapes[&results.target];
+    assert_eq!(map.keyword(), "map");
+    assert_eq!(map.members()[0].target, "smithy.api#String");
+    assert_eq!(map.members()[1].target, results.target);
+    assert_eq!(list.keyword(), "list");
+    assert_eq!(list.members()[0].target, "example.types#Label");
+    check_inline_roundtrip(&files, &expected);
+}
+
+#[test_case("SearchInput$filters", "2"; "map precedes lower index")]
+#[test_case("SearchInput$query", "1"; "elided resource identifier")]
+#[test_case("SearchOutput$results", "1"; "shared output list")]
+fn mixed_wire_index(member: &str, index: &str) {
+    let model = load_idl(&Fixture::Mixed.inputs(false), Origin::Input);
+    assert_eq!(
+        model.traits[&format!("example.api#{member}")]["smithy.protocols#idx"],
+        MetadataValue::Number(index.into())
+    );
 }
 
 #[test_case(false; "bare major last")]
