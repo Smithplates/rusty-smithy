@@ -278,6 +278,10 @@ impl Graph {
             }
             Ok::<_, Infallible>(())
         });
+        // A missing mixin can hide a privacy marker until the next witness.
+        self.early.retain(
+            |d| !matches!(&d.kind, Kind::ReusedOperationIo(id) if self.incomplete.contains(id)),
+        );
         self.late.extend(entities);
         model
     }
@@ -312,20 +316,30 @@ const MAX_WITNESSES: usize = 8;
 // Each document claims every contested ID it declares, even if its
 // declaration was first, identical to the first, or has no outgoing edges.
 fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
-    let (claims, layers): (Vec<Vec<_>>, Vec<BTreeSet<_>>) = files
+    let mut kinds = HashMap::<_, BTreeSet<_>>::new();
+    let claims: Vec<Vec<_>> = files
         .iter()
         .map(|&(_, doc)| {
             let ns = namespace(doc);
             top_level_shapes(doc)
                 .flat_map(operation::definitions)
                 .filter_map(|(shape, _)| {
-                    conflicts
-                        .get(format!("{ns}#{}", shape.name.value).as_str())
-                        .map(|&id| (id, shape.kind.keyword()))
+                    let &id = conflicts.get(format!("{ns}#{}", shape.name.value).as_str())?;
+                    let _ = kinds.entry(id).or_default().insert(shape.kind.keyword());
+                    Some(id)
                 })
-                .unzip()
+                .collect()
         })
-        .unzip();
+        .collect();
+    // A kind change contests both layers in every document claiming that ID.
+    let layers: Vec<BTreeSet<_>> = claims
+        .iter()
+        .map(|ids| {
+            ids.iter()
+                .flat_map(|id| kinds[id].iter().copied())
+                .collect()
+        })
+        .collect();
     let mut covered = vec![false; files.len()];
     let mut results = Graph::default();
     let mut reported = HashSet::new();
@@ -409,6 +423,7 @@ pub(super) fn compare(
     expansion: &mut mixins::Expansion<'_>,
     composition: &mixins::Composition<'_, '_>,
     rejected: &HashSet<String>,
+    defaults: &crate::defaults::Sources,
 ) -> Vec<Diagnostic> {
     let mut findings = Vec::new();
     if candidates.is_empty() {
@@ -437,6 +452,7 @@ pub(super) fn compare(
             .map(|p| p.id)
             .eq(edges.iter().map(|p| p.id));
         let mut origins = HashMap::new();
+        let mut complete = true;
         if !edges.is_empty() {
             // Expand only this declaration against the settled parent definitions.
             let mut local_rejected = HashSet::new();
@@ -444,6 +460,7 @@ pub(super) fn compare(
                 model.shapes.get_mut(&id).expect("indexed shape"),
                 &mut definition,
             );
+            let start = findings.len();
             let (inheritance, _) = composition.compose(
                 model,
                 &id,
@@ -452,29 +469,31 @@ pub(super) fn compare(
                 (&mut local_rejected, Some(&mut candidate_rejections)),
                 (&mut findings, &mut expansion.failures),
             );
+            complete = start == findings.len()
+                && inheritance.is_complete(&edges, |p| expansion.incomplete.contains(p));
             std::mem::swap(
                 model.shapes.get_mut(&id).expect("indexed shape"),
                 &mut definition,
             );
             origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
         }
+        model.check_candidate_aggregate(
+            &id,
+            &definition,
+            (source, shape),
+            complete,
+            defaults,
+            &mut findings,
+        );
         let canonical = &model.shapes[&id];
         let rejections = composition.rejections.get(&id).unwrap_or(&empty);
         if !same_parents
             || !canonical.is_equivalent(&definition, (rejections, &candidate_rejections))
         {
             let names = cases.entry(id.clone()).or_insert_with(|| {
-                let mut names = HashMap::new();
-                for field in canonical.members() {
-                    let name = &field.name;
-                    let _ = crate::aggregate::earlier_spelling(&mut names, name, || {
-                        (
-                            name.clone(),
-                            expansion.target_range(&format!("{id}${name}"), declarations, rejected),
-                        )
-                    });
-                }
-                names
+                canonical_spellings(canonical, |name| {
+                    expansion.target_range(&format!("{id}${name}"), declarations, rejected)
+                })
             });
             check_cases(
                 &id,
@@ -500,6 +519,19 @@ pub(super) fn compare(
         );
     }
     findings
+}
+
+fn canonical_spellings(
+    shape: &ResolvedShape,
+    location: impl Fn(&str) -> SourceRange,
+) -> HashMap<String, (String, SourceRange)> {
+    let mut names = HashMap::new();
+    for field in shape.members() {
+        let name = &field.name;
+        let _ =
+            crate::aggregate::earlier_spelling(&mut names, name, || (name.clone(), location(name)));
+    }
+    names
 }
 
 fn check_cases(
@@ -552,18 +584,18 @@ fn check_cases(
 
 impl ResolvedShape {
     fn is_equivalent(&self, other: &Self, (left, right): (&Rejections, &Rejections)) -> bool {
-        if left.errors != right.errors {
-            return false;
-        }
         if self == other && left == right {
             return true;
         }
         // Compare without reordering the first declaration's vectors.
-        if let (Self::Operation(left), Self::Operation(right)) = (self, other) {
-            return left.input == right.input
-                && left.output == right.output
-                && left.errors.iter().collect::<BTreeSet<_>>()
-                    == right.errors.iter().collect::<BTreeSet<_>>();
+        if let (Self::Operation(a), Self::Operation(b)) = (self, other) {
+            return a.input == b.input
+                && a.output == b.output
+                && a.errors.iter().chain(&left.errors).collect::<BTreeSet<_>>()
+                    == b.errors
+                        .iter()
+                        .chain(&right.errors)
+                        .collect::<BTreeSet<_>>();
         }
         if self.keyword() != other.keyword()
             || self.members().is_empty()

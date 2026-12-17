@@ -28,6 +28,8 @@ on separate lines unless noted. `/` separates files.
 | `operation O { errors: [A B] }` / reversed errors | Merge, identical JSON in both orders | Merge, first error order |
 | `operation S with [b#M] {}` / same with `errors: [b#E]`, where `M` supplies private `b#E` | Equivalent duplicate note and `PrivateAccess` in both orders | `PrivateInheritedOperationError` and `UnknownTarget`, no conflict in either order |
 | Same pair with explicit private `b#Other` instead | `Model` conflict in both orders | Also `IncompatibleShape` in both orders |
+| Private `b#E` inherited from `b#M` through `a#Bridge` into `b#S`, repeated with explicit `errors: [E]` | Equivalent duplicate note and `PrivateAccess` on `Bridge` only | `PrivateInheritedOperationError` on `Bridge` only; compare accepted and rejected IDs together without restoring rejected edges |
+| `map M {key:String,value:String}` / same with `key:Integer` | Definition conflict | `InvalidMapKey` at `Integer` and `IncompatibleShape`, even past the graph budget |
 | `@documentation("a") string S` / same with `"b"` | Conflicting trait | `TraitConflict` |
 | `string Foo` / `string foo`, or `structure S { x: String X: String }` | `ShapeIdConflict` on each ID | One error linking both names |
 | `string Foo` twice in one file | Note | `DuplicateShape` |
@@ -60,9 +62,13 @@ always rejects the model. Further graph errors are supplementary.
   identical declarations. An empty definition removes the previous edges.
   Select all claims of a document together or none of them.
 - Retain stable context, such as a service above repeated operations, and
-  merge traits across files. For each kind with a conflict in a document,
+  merge traits across files. For each kind of a contested ID in a document,
   take all its declarations of that kind together. This prevents a unique
   resource or mixin from closing a cycle through an edge its file removed.
+  If structure `A` mixes in `B` and another file declares union `A` alongside
+  structure `B` mixing in `A`, both kinds are contested. Java reports cycles
+  in both orders. Rust rejects the conflicting definitions without combining
+  mutually exclusive edges.
   If a service reaches an omitted declaration, that pass cannot establish
   that a rename target is unreachable. For `S` renaming `O`'s input `Item`
   alongside an unrelated `P` / `P` with output `Item`, both orders report
@@ -87,6 +93,11 @@ always rejects the model. Further graph errors are supplementary.
   `string P` / `integer P` when parent and child resource identifiers use
   `String` and `example#String` in namespace `example`. Omitted local names
   still shadow the prelude throughout the reduced graph.
+- With `@private @mixin structure Hide {}` beside one definition of `P`,
+  `@input structure T with [Hide] {}` is private. Two cross-namespace inputs
+  targeting `T` give Rust two `UnknownTarget` errors and the conflict on `P`.
+  Java reports only the conflict. Neither order establishes reuse by omitting
+  `Hide`.
 - In input order, pack documents with disjoint claims into one pass. Prefer
   uncovered documents next, then fill with compatible earlier files. Stop
   when all documents have participated or after eight passes. Disjoint
