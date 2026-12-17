@@ -399,6 +399,12 @@ above the lower bound. Trait IDs still require a namespace and name,
 checked after case folding. Java `4a9450b` confirms these comparisons
 on resolved errors.
 
+A fragment of an unknown root ID must fit the namespace, `#`, and name
+grammar. For example, `example.` can start a key and `6#item` can end it,
+but `6` cannot start it, `#` cannot end it, and `$` and `##` cannot occur.
+Java `4a9450b` confirms the rejected fragments and accepts folded
+prefixes of resolved keys.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.

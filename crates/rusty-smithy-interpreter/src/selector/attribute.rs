@@ -777,6 +777,25 @@ fn is_possible_id_fragment(text: &str, operator: &str, namespace: bool) -> bool 
     first_possible && last_possible && components.all(is_valid_identifier)
 }
 
+fn is_possible_root_id_fragment(text: &str, operator: &str) -> bool {
+    let Some((namespace, name)) = text.split_once('#') else {
+        // Without a separator, a suffix must be in the name. A prefix or
+        // substring can lie entirely in the namespace.
+        return is_possible_id_fragment(text, operator, operator != "$=");
+    };
+    let namespace_possible = if operator == "^=" {
+        is_valid_namespace(namespace)
+    } else {
+        is_possible_id_fragment(namespace, "$=", true)
+    };
+    let name_possible = if operator == "$=" {
+        is_valid_identifier(name)
+    } else {
+        is_possible_id_fragment(name, "^=", false)
+    };
+    namespace_possible && name_possible
+}
+
 fn inherited_id_prefix(owner: &str, insensitive: bool) -> String {
     let mut prefix = owner.to_owned();
     if insensitive {
@@ -936,6 +955,7 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
             Part::UnknownIdentifier | Part::UnknownNamespace => {
                 is_possible_id_fragment(&expected, operator, matches!(a, Part::UnknownNamespace))
             }
+            Part::PartialId(None) => is_possible_root_id_fragment(&expected, operator),
             Part::PartialId(Some(owner)) if operator == "^=" => {
                 let prefix = inherited_id_prefix(owner, insensitive);
                 prefix.starts_with(expected.as_ref())
@@ -1034,6 +1054,17 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
 #[cfg(test)]
 mod tests {
     use super::{Part, Resolved, Segment, may_compare};
+
+    #[test]
+    fn long_root_id_fragment_cannot_contain_a_second_shape_separator() {
+        let fragment = format!("{}b##c", "a.".repeat(16_384));
+        assert!(!may_compare(
+            &Part::PartialId(None),
+            &Part::Text(&fragment),
+            "*=",
+            false,
+        ));
+    }
 
     #[test]
     fn long_text_without_digits_cannot_contain_an_unknown_length() {
