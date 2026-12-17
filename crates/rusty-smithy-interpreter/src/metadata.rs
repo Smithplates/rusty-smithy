@@ -168,27 +168,30 @@ pub(super) fn compare_values(left: &MetadataValue, right: &MetadataValue) -> Ord
 }
 
 #[derive(Debug)]
-struct NumberParts<'a> {
+pub(super) struct NumberParts<'a> {
     is_decimal: bool,
     is_negative: bool,
-    coefficient: String,
+    digits: String,
     exponent: &'a str,
     power_offset: i128,
 }
 
 impl<'a> NumberParts<'a> {
-    fn split(number: &'a str) -> Self {
+    pub(super) fn split(number: &'a str) -> Self {
         let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, ""));
         let is_decimal = !exponent.is_empty() || mantissa.contains('.');
         let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
         let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-        let coefficient = [whole, fraction].concat();
-        let without_trailing_zeros = coefficient.trim_end_matches('0');
-        let trailing_zeros = coefficient.len() - without_trailing_zeros.len();
+        let mut digits = [whole, fraction].concat();
+        let end = digits.trim_end_matches('0').len();
+        let trailing_zeros = digits.len() - end;
+        digits.truncate(end);
+        let leading_zeros = digits.len() - digits.trim_start_matches('0').len();
+        drop(digits.drain(..leading_zeros));
         Self {
             is_decimal,
             is_negative: mantissa.starts_with('-'),
-            coefficient,
+            digits,
             exponent,
             power_offset: trailing_zeros as i128 - fraction.len() as i128,
         }
@@ -211,9 +214,7 @@ pub(super) fn compare_numbers(left: &str, right: &str) -> Ordering {
 }
 
 impl NumberParts<'_> {
-    fn compare(&self, other: &Self) -> Ordering {
-        let left = self.coefficient.trim_matches('0');
-        let right = other.coefficient.trim_matches('0');
+    pub(super) fn compare(&self, other: &Self) -> Ordering {
         let sign = |negative, zero| {
             if zero {
                 0
@@ -223,16 +224,17 @@ impl NumberParts<'_> {
                 1
             }
         };
-        let a = sign(self.is_negative, left.is_empty());
-        let b = sign(other.is_negative, right.is_empty());
+        let a = sign(self.is_negative, self.digits.is_empty());
+        let b = sign(other.is_negative, other.digits.is_empty());
         if a != b || a == 0 {
             return a.cmp(&b);
         }
         // Compare decimal point positions, then significant digits.
-        let offset =
-            self.power_offset + left.len() as i128 - other.power_offset - right.len() as i128;
-        let magnitude =
-            compare_powers(self.exponent, other.exponent, offset).then_with(|| left.cmp(right));
+        let offset = self.power_offset + self.digits.len() as i128
+            - other.power_offset
+            - other.digits.len() as i128;
+        let magnitude = compare_powers(self.exponent, other.exponent, offset)
+            .then_with(|| self.digits.cmp(&other.digits));
         if self.is_negative {
             magnitude.reverse()
         } else {

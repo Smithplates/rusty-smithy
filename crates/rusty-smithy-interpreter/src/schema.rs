@@ -10,7 +10,8 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ShapeId, Traits, defaults, metadata, prelude, traits::Origins,
+    ResolvedMember, ShapeId, Traits, defaults, metadata, metadata::NumberParts, prelude,
+    traits::Origins,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -26,6 +27,7 @@ pub(super) struct ValidationCache<'a> {
     // Key by trait node identity; the model is immutable during a pass.
     enum_values: HashMap<*const Value, HashSet<&'a str>>,
     prelude_definitions: HashMap<(&'static str, *const Value), bool>,
+    bounds: HashMap<(&'static str, *const Value), Option<Bounds<'a>>>,
     member_names: HashMap<&'a str, HashSet<&'a str>>,
 }
 
@@ -459,7 +461,7 @@ pub(super) fn constraint_error<'a>(
         _ => None,
     };
     if let Some(length) = length {
-        return bound_error(LENGTH, effective(LENGTH)?, &length.to_string());
+        return cache.bound_error(LENGTH, effective(LENGTH)?, &length.to_string());
     }
     let bounds = effective(RANGE)?;
     if !matches!(
@@ -476,7 +478,7 @@ pub(super) fn constraint_error<'a>(
     ) {
         return None;
     }
-    bound_error(RANGE, bounds, node_text(value)?)
+    cache.bound_error(RANGE, bounds, node_text(value)?)
 }
 
 // The Java decoder allows omitted padding but rejects partial or extra padding.
@@ -559,6 +561,49 @@ impl<'a> ValidationCache<'a> {
         }
         None
     }
+
+    fn bound_error(
+        &mut self,
+        constraint: &'static str,
+        definition: &'a Value,
+        actual: &str,
+    ) -> Option<ConstraintError> {
+        let bounds = self
+            .bounds
+            .entry((constraint, std::ptr::from_ref(definition)))
+            .or_insert_with(|| Bounds::read(constraint, definition))
+            .as_ref()?;
+        let mut number = None;
+        for (name, invalid, limit) in [
+            ("min", Ordering::Less, &bounds.min),
+            ("max", Ordering::Greater, &bounds.max),
+        ] {
+            let Some(limit) = limit else {
+                continue;
+            };
+            if match actual {
+                "NaN" => {
+                    return Some(ConstraintError::Violation(format!(
+                        "{constraint} requires an ordered number, found NaN"
+                    )));
+                }
+                "Infinity" => invalid == Ordering::Greater,
+                "-Infinity" => invalid == Ordering::Less,
+                _ => {
+                    number
+                        .get_or_insert_with(|| NumberParts::split(actual))
+                        .compare(&limit.number)
+                        == invalid
+                }
+            } {
+                return Some(ConstraintError::Violation(format!(
+                    "{constraint} {name} {}, found {actual}",
+                    limit.text
+                )));
+            }
+        }
+        None
+    }
 }
 
 fn node_text(value: &Value) -> Option<&str> {
@@ -568,41 +613,38 @@ fn node_text(value: &Value) -> Option<&str> {
     }
 }
 
-fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<ConstraintError> {
-    let Value::Object(bounds) = bounds else {
-        return None;
-    };
-    // A malformed constraint belongs to trait validation, even if its other bound is usable.
-    let read_bound = |name| match bounds.get(name) {
-        Some(value) if constraint != LENGTH || defaults::is_scalar_value("long", value) => {
-            node_text(value).filter(|s| is_valid_number(s)).map(Some)
-        }
-        Some(_) => None,
-        None => Some(None),
-    };
-    let min = read_bound("min")?;
-    let max = read_bound("max")?;
-    for (name, invalid, limit) in [
-        ("min", Ordering::Less, min),
-        ("max", Ordering::Greater, max),
-    ] {
-        let Some(limit) = limit else {
-            continue;
+struct Bound<'a> {
+    text: &'a str,
+    number: NumberParts<'a>,
+}
+
+struct Bounds<'a> {
+    min: Option<Bound<'a>>,
+    max: Option<Bound<'a>>,
+}
+
+impl<'a> Bounds<'a> {
+    fn read(constraint: &str, definition: &'a Value) -> Option<Self> {
+        let Value::Object(bounds) = definition else {
+            return None;
         };
-        if match actual {
-            "NaN" => {
-                return Some(ConstraintError::Violation(format!(
-                    "{constraint} requires an ordered number, found NaN"
-                )));
+        // A malformed constraint belongs to trait validation, even if its other bound is usable.
+        let read_bound = |name| {
+            let Some(value) = bounds.get(name) else {
+                return Some(None);
+            };
+            if constraint == LENGTH && !defaults::is_scalar_value("long", value) {
+                return None;
             }
-            "Infinity" => invalid == Ordering::Greater,
-            "-Infinity" => invalid == Ordering::Less,
-            _ => metadata::compare_numbers(actual, limit) == invalid,
-        } {
-            return Some(ConstraintError::Violation(format!(
-                "{constraint} {name} {limit}, found {actual}"
-            )));
-        }
+            let text = node_text(value).filter(|s| is_valid_number(s))?;
+            Some(Some(Bound {
+                text,
+                number: NumberParts::split(text),
+            }))
+        };
+        Some(Self {
+            min: read_bound("min")?,
+            max: read_bound("max")?,
+        })
     }
-    None
 }

@@ -1,5 +1,7 @@
 //! Smithy 2.0 defaults through the public parser, assembler and interchange APIs.
 
+use std::fmt::Write;
+
 use rusty_smithy_ast::{NodeKind, StatementKind};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, MetadataValue, Model, assemble, assemble_with_diagnostics,
@@ -300,6 +302,64 @@ fn applies_effective_constraints(body: &str) {
         from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
         assembled
     );
+}
+
+#[test_case("max", "1", "-Infinity", "Infinity"; "positive infinity exceeds shared maximum")]
+#[test_case("min", "-1", "Infinity", "-Infinity"; "negative infinity falls below shared minimum")]
+fn checks_infinite_defaults_against_shared_range(
+    bound: &str,
+    limit: &str,
+    allowed: &str,
+    rejected: &str,
+) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@range({bound}: {limit}) double T\n\
+         structure S {{\nfirst: T = \"{allowed}\"\nsecond: T = \"{rejected}\"\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let error = assemble(&[("range", &doc)]).unwrap_err();
+    let reason = format!("smithy.api#range {bound} {limit}, found {rejected}");
+    assert!(error.message.contains(&reason), "{error:?}");
+    assert_eq!(source[error.span], format!("\"{rejected}\""));
+}
+
+#[test_case("1", true; "exactly at quoted maximum")]
+#[test_case("10000000000000001", false; "just above quoted maximum")]
+fn checks_shared_large_range(fraction: &str, accepted: bool) {
+    let whole = "9".repeat(2048);
+    let limit = format!("{whole}.10E+0");
+    let actual = format!("{whole}.{fraction}");
+    let mut source = format!(
+        "$version: \"2.0\"\nnamespace a\n@range(min: 1, max: \"{limit}\") bigDecimal T\nstructure S {{\n"
+    );
+    for index in 1..=256 {
+        writeln!(source, "    v{index}: T = {index}").unwrap();
+    }
+    writeln!(
+        source,
+        "    @range(max: 0) overridden: T = -1\n    boundary: T = {actual}\n}}"
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("range", &doc)]);
+    if accepted {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+        let assembled = report.model.unwrap();
+        assert_eq!(
+            from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+            assembled
+        );
+    } else {
+        let reason = format!("smithy.api#range max {limit}, found {actual}");
+        assert!(report.model.is_none());
+        assert!(
+            matches!(report.diagnostics.as_slice(), [d]
+                if matches!(&d.kind, Kind::DefaultConstraint(id, message)
+                    if id == "a#S$boundary" && message == &reason)
+                    && source[d.primary.span.clone()] == actual),
+            "{report:?}"
+        );
+    }
 }
 
 #[test]
