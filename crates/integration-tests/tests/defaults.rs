@@ -547,6 +547,40 @@ fn rejects_range_or_mismatch_at_public_boundaries(actual: &str, expected: &Kind)
     assert_eq!(to_idl(&assembled).unwrap_err(), message);
 }
 
+#[test]
+fn repeated_zeros_with_wide_shared_bound_report_only_mismatches() {
+    let target = format!(
+        "$version: \"2.0\"\nnamespace a\n@range(max: -1E-{}1) @default(-1) bigDecimal T",
+        "0".repeat(64 * 1024)
+    );
+    let mut members = String::from("$version: \"2.0\"\nnamespace a\nstructure S {\n");
+    for i in 0..512 {
+        writeln!(members, "m{i}: T = -0.00").unwrap();
+    }
+    members.push('}');
+    let target_doc = parse_document(&target).unwrap();
+    let members_doc = parse_document(&members).unwrap();
+    let report = assemble_with_diagnostics(&[("target", &target_doc), ("members", &members_doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(report.diagnostics.len(), 512);
+    for (i, ((offset, value), diagnostic)) in members
+        .match_indices("-0.00")
+        .zip(&report.diagnostics)
+        .enumerate()
+    {
+        assert_eq!(diagnostic.kind, Kind::DefaultMismatch(format!("a#S$m{i}")));
+        assert_eq!(
+            diagnostic.severity(),
+            rusty_smithy_interpreter::Severity::Error
+        );
+        assert_eq!(diagnostic.primary.source, "members");
+        assert_eq!(diagnostic.primary.span, offset..offset + value.len());
+        let related = diagnostic.related.as_ref().unwrap();
+        assert_eq!(related.source, "target");
+        assert_eq!(&target[related.span.clone()], "@default(-1)");
+    }
+}
+
 #[test_case("bad"; "unknown wire value")]
 #[test_case("OK"; "constant name is not its wire value")]
 fn checks_deprecated_enum_defaults_at_public_boundaries(replacement: &str) {
@@ -588,6 +622,7 @@ fn checks_deprecated_enum_defaults_at_public_boundaries(replacement: &str) {
 
 #[test_case("@range(min: \"1.00E+000\") bigDecimal N\nstructure S { n: N = 0\n other: N = 1\n}", "a#S$n", "min 1.00E+000", "0", "0"; "shared target range keeps bound spelling")]
 #[test_case("structure S { @range(max: -1) n: BigDecimal = -0.00\n}", "a#S$n", "max -1", "-0.00", "-0.00"; "member negative decimal zero")]
+#[test_case(&format!("@default(-0.00) bigDecimal N\nstructure S {{ @range(max: -1E-{}1) n: N = -0.00\n}}", "0".repeat(1024)), "a#S$n", &format!("max -1E-{}1", "0".repeat(1024)), "-0.00", "-0.00"; "matching target default retains padded bound warning")]
 #[test_case("@range(min: 1) @default(0) integer N", "a#N", "min 1", "0", "@default(0)"; "root zero")]
 fn zero_range_warning_retains_model(body: &str, id: &str, limit: &str, actual: &str, span: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
