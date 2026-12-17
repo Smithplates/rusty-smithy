@@ -79,6 +79,14 @@ rejects both. A rejected member target still
 has an edge but supplies no usable ID. An unavailable mixin does not
 guarantee any inherited edge.
 
+For `resource R {identifiers: {x: Missing}}`, Java `4a9450b` reports
+unresolved targets for both the identifier and the member, whether written
+`$x` or `x: Missing`. With `String`, both forms pass
+`resource -[identifier]-> string < member` and fail `member:test(> integer)`.
+Rust can already reject the integer selector while the identifier is missing.
+An elision shares a unique missing provider ID, never a choice between IDs
+or a private or otherwise ineligible resolved target.
+
 Selector recovery shares compatible named
 endpoints by shape ID, and adds anonymous edges after failed mixin expansion.
 Inherited members retain the consumer's namespace and shape name and the
