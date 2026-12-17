@@ -571,22 +571,24 @@ impl Model {
         is_private_from(self.traits.get(target), target, namespace)
     }
 
-    fn inherit_operation_errors<'a>(
+    fn inherit_operation_errors<'a, E>(
         operation: &str,
         parent_errors: &'a [String],
         seen: &mut HashSet<&'a str>,
         errors: &mut Vec<String>,
         is_private: impl Fn(&str, &str) -> bool,
-    ) -> Result<(), Kind> {
+        mut report: impl FnMut(Kind) -> Result<(), E>,
+    ) -> Result<(), E> {
         for target in parent_errors {
             if !seen.insert(target.as_str()) {
                 continue;
             }
             if is_private(target, namespace(operation)) {
-                return Err(Kind::PrivateInheritedOperationError {
+                report(Kind::PrivateInheritedOperationError {
                     operation: operation.into(),
                     target: target.clone(),
-                });
+                })?;
+                continue;
             }
             errors.push(target.clone());
         }
@@ -633,16 +635,15 @@ impl Model {
                 continue;
             }
             inheritance.parents.push(parent);
-            if let ResolvedShape::Operation(operation) = base
-                && let Err(kind) = Self::inherit_operation_errors(
+            if let ResolvedShape::Operation(operation) = base {
+                Self::inherit_operation_errors(
                     id,
                     &operation.errors,
                     &mut seen_errors,
                     &mut errors,
                     is_private,
-                )
-            {
-                report(position, kind)?;
+                    |kind| report(position, kind),
+                )?;
             }
             for field in base.members() {
                 if inheritance.ambiguous.contains(&field.name) {

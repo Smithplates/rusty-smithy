@@ -584,6 +584,42 @@ fn rejected_operation_error_is_not_inherited(include_valid: bool) {
     assert_eq!(findings.next(), None);
 }
 
+#[test_case("example#M"; "continue within one parent")]
+#[test_case("example#M, example#Repeat"; "deduplicate rejected targets across parents")]
+fn reports_each_private_inherited_operation_error(parents: &str) {
+    let provider = parse_document(&format!(
+        "{HEADER}@private @error(\"client\") structure HiddenA {{}}\n\
+         @error(\"client\") structure Visible {{}}\n\
+         @private @error(\"client\") structure HiddenB {{}}\n\
+         @mixin operation M {{ errors: [HiddenA, Visible, HiddenB] }}\n\
+         @mixin operation Repeat {{ errors: [HiddenB, HiddenA] }}"
+    ))
+    .unwrap();
+    let source = format!("namespace consumer\noperation O with [{parents}] {{}}");
+    let consumer = parse_document(&source).unwrap();
+    let files = [("provider", &provider), ("consumer", &consumer)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [first, second] = report.diagnostics.as_slice() else {
+        panic!("expected both private errors: {:?}", report.diagnostics);
+    };
+    for (finding, target) in [(first, "example#HiddenA"), (second, "example#HiddenB")] {
+        assert_eq!(
+            finding.kind,
+            Kind::PrivateInheritedOperationError {
+                operation: "consumer#O".into(),
+                target: target.into(),
+            }
+        );
+        assert_eq!(finding.primary.source, "consumer");
+        assert_eq!(&source[finding.primary.span.clone()], "example#M");
+        assert_eq!(finding.related.as_ref().unwrap().source, "provider");
+    }
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, first.primary.span);
+    assert_eq!(strict.message, first.kind.to_string());
+}
+
 #[test_case("structure S with [M, Missing] { x: N }"; "local member would inherit a default")]
 #[test_case("@mixin structure Broken with [M, Missing] { x: N }\nstructure S with [Broken] { x: N }"; "failed expansion propagates to consumers")]
 fn incomplete_mixins_do_not_create_default_mismatches(body: &str) {
@@ -948,6 +984,48 @@ fn malformed_mixin_markers_follow_file_diagnostic_order(external: bool) {
     let marker_source = if external { &apply } else { &source };
     assert_eq!(&marker_source[config.primary.span.clone()], marker);
     assert_eq!(assemble(files).unwrap_err().span, import.primary.span);
+}
+
+#[test_case("@mixin", "@documentation(\"later\")", None; "plain marker")]
+#[test_case("@mixin(localTraits: [])", "@documentation(\"later\")", None; "empty local traits")]
+#[test_case("@mixin(localTraits: [documentation]) @documentation(\"here\")", "", None; "local trait in same file")]
+#[test_case("@mixin(localTraits: [documentation])", "@documentation(\"later\")", None; "local trait applied later")]
+#[test_case("@mixin(localTraits: [documentation])", "", Some("localTraits entry smithy.api#documentation must be applied directly to the mixin"); "local trait absent")]
+#[test_case("@mixin(localTraits: \"bad\")", "", Some("expected localTraits to be an array"); "malformed local traits")]
+fn unused_mixin_marker_checks_preserve_file_order(marker: &str, apply: &str, reason: Option<&str>) {
+    let source = format!("{HEADER}{marker}\nstring M");
+    let first = parse_document(&source).unwrap();
+    let later_source = if apply.is_empty() {
+        format!("{HEADER}structure Bad {{ x: Missing }}")
+    } else {
+        format!("{HEADER}structure Bad {{ x: Missing }}\napply M {apply}")
+    };
+    let later = parse_document(&later_source).unwrap();
+    let files = [("marker", &first), ("later", &later)];
+    let report = assemble_with_diagnostics(&files);
+    let mut findings = report.diagnostics.iter();
+    if let Some(reason) = reason {
+        let finding = findings.next().unwrap();
+        assert_eq!(
+            finding.kind,
+            Kind::InvalidMixinTrait {
+                target: "example#M".into(),
+                reason: reason.into(),
+            }
+        );
+        assert_eq!(finding.primary.source, "marker");
+        assert_eq!(&source[finding.primary.span.clone()], marker);
+    }
+    let missing = findings.next().unwrap();
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(missing.primary.source, "later");
+    assert_eq!(&later_source[missing.primary.span.clone()], "Missing");
+    assert_eq!(findings.next(), None);
+    let strict = assemble(&files).unwrap_err();
+    let first = &report.diagnostics[0];
+    assert_eq!(strict.source, first.primary.source);
+    assert_eq!(strict.span, first.primary.span);
+    assert_eq!(strict.message, first.kind.to_string());
 }
 
 #[test_case("[]", true; "empty mixin list matches omitted field")]
