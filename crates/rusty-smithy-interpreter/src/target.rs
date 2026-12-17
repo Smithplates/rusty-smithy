@@ -112,11 +112,11 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         } else {
             file.state.scope().parents(shape, self.declarations)
         };
-        let (fields, aggregate, mut rejections) =
+        let (fields, mut aggregate, mut rejections) =
             self.resolve_members(file, &id, shape, (!first).then_some(&parents), diagnostics);
+        aggregate.file_index = file.file_index;
         let definition = match &shape.kind {
             ShapeKind::Resource(_) if first => {
-                let mut aggregate = aggregate;
                 aggregate.definition = Some((id, Origin::Named(NamedOrigin::new(shape))));
                 self.ordered.push((file.source, aggregate));
                 return;
@@ -160,7 +160,6 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             ShapeKind::Map { .. } => ResolvedShape::Map(fields),
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
-        let mut aggregate = aggregate;
         // Reconciliation checks repeats after composition. Keep their inline
         // descendants in the ordinary aggregate traversal.
         if !first && is_indexed_declaration(self.declarations.get(&id), file.file_index, shape) {
@@ -168,6 +167,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 rejections,
                 id,
                 source: file.source,
+                file_index: file.file_index,
                 shape,
                 definition,
                 parents,

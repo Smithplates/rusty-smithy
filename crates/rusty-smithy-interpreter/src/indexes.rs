@@ -154,6 +154,7 @@ impl Model {
     pub fn validate_indexes(&self) -> Result<(), Kind> {
         self.visit_index_errors(
             true,
+            None,
             &MemberCaseConflicts::new(),
             &ValidationSources::default(),
             &mut |_, kind| Err(kind),
@@ -165,9 +166,10 @@ impl Model {
         location: impl Fn(&str) -> SourceRange,
         sources: &ValidationSources,
         case_conflicts: &MemberCaseConflicts<'_>,
+        incomplete: Option<&BTreeSet<String>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_index_errors(false, case_conflicts, sources, &mut |id, kind| {
+        let mut report = |id: &str, kind| {
             let marker = match kind {
                 Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => Some(INDEXED),
                 Kind::MissingIndex(_) => None,
@@ -181,7 +183,8 @@ impl Model {
                 primary,
                 related: None,
             })
-        })?;
+        };
+        self.visit_index_errors(false, incomplete, case_conflicts, sources, &mut report)?;
         check_discarded_targets(
             &sources.conflicting_indexes,
             |id| {
@@ -209,6 +212,7 @@ impl Model {
     fn visit_index_errors<E>(
         &self,
         constructed: bool,
+        incomplete: Option<&BTreeSet<String>>,
         case_conflicts: &MemberCaseConflicts<'_>,
         sources: &ValidationSources,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
@@ -235,7 +239,12 @@ impl Model {
                 }
             }
         }
-        for id in self.service_closure(indexed_services, Some(case_conflicts)) {
+        // An omitted mixin can hide privacy and other relationship markers.
+        let is_unproven = |id: &str| {
+            incomplete.is_some_and(|ids| ids.contains(id))
+                && sources.defaults.incomplete_mixins.contains(id)
+        };
+        for id in self.service_closure(indexed_services, Some(case_conflicts), is_unproven) {
             let _ = candidates.entry(id).or_default();
         }
         for (id, mut applications) in candidates {
@@ -266,6 +275,7 @@ impl Model {
                     }
                     if check_continuity
                         && !is_ambiguous
+                        && !is_unproven(&member.target)
                         && let Some(shape) = shape
                         && let Some(kind) = self
                             .eligible_member_target_kind(id, shape, member)

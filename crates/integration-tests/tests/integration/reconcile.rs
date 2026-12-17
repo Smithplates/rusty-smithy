@@ -157,6 +157,31 @@ fn repeated_map_keys(reverse: bool, count: usize) {
     );
 }
 
+#[test_case(false; "string key declaration first")]
+#[test_case(true; "integer key declaration first")]
+fn checks_map_key_kind_in_compatible_files(reverse: bool) {
+    let map = "map M {key:Key,value:String}";
+    let valid = parse_document(&format!("{HEADER}string Key\n{map}")).unwrap();
+    let source = format!("{HEADER}integer Key\n{map}");
+    let invalid = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("invalid", &invalid)];
+    assert!(assemble(&files[..1]).is_ok());
+    let invalid_alone = assemble(&files[1..]).unwrap_err();
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [key, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(key.kind, Kind::InvalidMapKey("example#Key".into()));
+    assert_eq!(key.primary.source, "invalid");
+    assert_eq!(&source[key.primary.span.clone()], "Key");
+    assert_eq!(assemble(&files).unwrap_err(), invalid_alone);
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#Key".into()));
+    assert_eq!(conflict.primary.source, files[1].0);
+}
+
 #[test_case(false, false; "identifier first")]
 #[test_case(true, false; "identifier last")]
 #[test_case(false, true; "nested list first")]
