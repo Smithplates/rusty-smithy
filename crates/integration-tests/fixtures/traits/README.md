@@ -280,6 +280,10 @@ For `@trait(conflicts: [enumValue]) structure custom {}` and
 `enum E { @custom A }`, pinned Java reports `TraitConflict` at `A`.
 Rust links `@custom` to `A`, including the original mixin member name
 when the value is inferred on an inherited member.
+With an incompatible `@mixin structure Bad {}` in the parent list, Java
+(`4a9450b5`) reports only `Model`. Rust reports `MixinKind` and retains
+the conflict for a local `A` or one supplied by a valid sibling mixin.
+An unresolved assignment or possible inherited override blocks inference.
 
 Both retain known conflicts when a syntactic ID in `conflicts` is missing
 and report the missing reference. Rust omits pairs involving an application
