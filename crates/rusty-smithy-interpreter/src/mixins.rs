@@ -11,7 +11,7 @@ use crate::{
     defaults,
     indexes::{IDX, is_constructible_trait},
     prelude,
-    schema::CONSTRAINTS,
+    schema::{CONSTRAINTS, GapNodes},
     traits::Relationships,
 };
 
@@ -393,20 +393,25 @@ pub(super) fn expand<'a>(
     }
 }
 
-fn local_traits(
+pub(super) fn local_traits(
     config: &Value,
+    gaps: &GapNodes,
     is_applied: impl Fn(&str) -> bool,
 ) -> Result<HashSet<String>, String> {
     let Value::Object(config) = config else {
         return Err("expected an object".into());
     };
-    let Some(local) = config.get("localTraits") else {
+    let Some(local) = config
+        .get("localTraits")
+        .filter(|value| !gaps.is_missing(value))
+    else {
         return Ok(HashSet::new());
     };
     let Value::Array(ids) = local else {
         return Err("expected localTraits to be an array".into());
     };
     ids.iter()
+        .filter(|id| !gaps.is_missing(id))
         .map(|id| {
             let Value::String(id) = id else {
                 return Err("localTraits entries must be strings".into());
@@ -430,9 +435,10 @@ impl ValidationSources {
     // A disputed localTraits list affects exports, not checks on the mixin itself.
     pub(super) fn dispute_exports(&mut self, target: &str, markers: Option<(&Value, &Value)>) {
         let lists = markers.and_then(|(first, second)| {
+            let gaps = GapNodes::default();
             Some((
-                local_traits(first, |_| true).ok()?,
-                local_traits(second, |_| true).ok()?,
+                local_traits(first, &gaps, |_| true).ok()?,
+                local_traits(second, &gaps, |_| true).ok()?,
             ))
         });
         let uncertain = self.uncertain_exports.entry(target.into()).or_default();
@@ -481,7 +487,7 @@ fn mixin_configurations(
         let local = if id.contains('$') {
             Err("@mixin can only be applied to root shapes".into())
         } else {
-            local_traits(config, |key| {
+            local_traits(config, &GapNodes::default(), |key| {
                 applied.contains_key(key) || is_incomplete(id, key)
             })
         };

@@ -46,6 +46,12 @@ pub(super) struct LoweredNode {
     pub malformed: bool,
 }
 
+impl LoweredNode {
+    pub(super) fn known_root(&self) -> Option<&MetadataValue> {
+        (!self.malformed && !self.gaps.iter().any(Vec::is_empty)).then_some(&self.value)
+    }
+}
+
 pub(super) fn assemble_metadata<E>(
     files: &[(&str, &Document)],
     shapes: &Declarations<'_>,
