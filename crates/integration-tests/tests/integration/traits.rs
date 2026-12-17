@@ -110,6 +110,7 @@ fn conflicts_retain_cross_file_origins(original: &str, applied: &str) {
 #[test_case("enum E { @custom A }", "", "@custom", "A"; "inferred member name")]
 #[test_case("@mixin enum Base { A }", "enum E with [Base] {}\napply E$A @custom", "@custom", "A"; "inferred mixin member name")]
 #[test_case("@mixin enum Explicit { A = \"x\"\n}\n@mixin enum Inferred { A }", "enum E with [Explicit, Inferred] { B = \"x\"\n}\napply E$A @custom", "@custom", "A"; "later inferred value overrides explicit value")]
+#[test_case("@mixin enum Base { A }\n@mixin enum String { A = \"shadow\"\n}\n@mixin enum Later with [String] { B }", "enum E with [Base, Later] {}\napply E$A @custom", "@custom", "\"shadow\""; "local enum mixin shadows prelude String")]
 #[test_case("enum E { @custom A = \"x\"\n}", "", "\"x\"", "@custom"; "explicit assignment")]
 #[test_case("enum E { @enumValue(\"x\") @custom A }", "", "@custom", "@enumValue(\"x\")"; "explicit annotation")]
 #[test_case("enum E { @custom A }", "apply E$A @enumValue(\"x\")", "@enumValue(\"x\")", "@custom"; "external application")]
@@ -178,14 +179,16 @@ fn rejected_mixin_preserves_enum_conflict(
     );
 }
 
-#[test_case("enum E { @custom A = Missing\n}", DiagnosticKind::UnknownTraitValueTarget; "unresolved assignment")]
-#[test_case("enum E with [Missing] { @custom A }", DiagnosticKind::UnknownTarget; "unresolved parent")]
-#[test_case("@mixin enum Base { A }\nenum E with [Base, Missing] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved later parent")]
-#[test_case("@mixin enum Base with [Missing] { A }\nenum E with [Base] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved ancestor")]
-#[test_case("@mixin enum Base { A }\n@mixin enum Other with [Missing] { B }\n@mixin enum Later with [Other] { C }\nenum E with [Base, Later] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved ancestor might supply absent member")]
+#[test_case("enum E { @custom A = Missing\n}", DiagnosticKind::UnknownTraitValueTarget, "example.traits#Missing"; "unresolved assignment")]
+#[test_case("enum E with [Missing] { @custom A }", DiagnosticKind::UnknownTarget, "example.traits#Missing"; "unresolved parent")]
+#[test_case("@mixin enum Base { A }\nenum E with [Base, Missing] {}\napply E$A @custom", DiagnosticKind::UnknownTarget, "example.traits#Missing"; "unresolved later parent")]
+#[test_case("@mixin enum Base with [Missing] { A }\nenum E with [Base] {}\napply E$A @custom", DiagnosticKind::UnknownTarget, "example.traits#Missing"; "unresolved ancestor")]
+#[test_case("@mixin enum Base { A }\n@mixin enum Other with [Missing] { B }\n@mixin enum Later with [Other] { C }\nenum E with [Base, Later] {}\napply E$A @custom", DiagnosticKind::UnknownTarget, "example.traits#Missing"; "unresolved ancestor might supply absent member")]
+#[test_case("@mixin enum Base { A }\n@mixin enum Later with [smithy.api#Absent] { B }\nenum E with [Base, Later] {}\napply E$A @custom", DiagnosticKind::UnknownTarget, "smithy.api#Absent"; "unknown ID in prelude namespace might supply absent member")]
 fn uncertain_enum_value_suppresses_inferred_conflict(
     body: &str,
     expected: fn(String) -> DiagnosticKind,
+    missing: &str,
 ) {
     let source = format!("{HEADER}@trait(conflicts: [enumValue]) structure custom {{}}\n{body}");
     let doc = parse_document(&source).unwrap();
@@ -193,11 +196,12 @@ fn uncertain_enum_value_suppresses_inferred_conflict(
     let [error] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
-    assert_eq!(error.kind, expected("example.traits#Missing".into()));
+    assert_eq!(error.kind, expected(missing.into()));
 }
 
 #[test_case("", "@mixin enum Other with [Bad] { B }", &[DiagnosticKind::MixinKind("example.traits#Bad".into())]; "wrong kind ancestor cannot supply member")]
 #[test_case("", "@mixin enum Middle with [Bad] { B }\n@mixin enum Other with [Middle] { C }", &[DiagnosticKind::MixinKind("example.traits#Bad".into())]; "wrong kind ancestor stays rejected transitively")]
+#[test_case("", "@mixin enum Other with [String] { B }", &[DiagnosticKind::UnknownTarget("smithy.api#String".into())]; "known prelude ancestor cannot supply member")]
 #[test_case("@private @mixin enum Hidden with [Missing] { C }", "@mixin enum Other with [shared#Hidden] { B }", &[
     DiagnosticKind::UnknownTarget("shared#Missing".into()),
     DiagnosticKind::PrivateMixin("shared#Hidden".into()),
