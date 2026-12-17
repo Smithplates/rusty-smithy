@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -104,8 +104,19 @@ impl Model {
     /// Whether this ID defines a public prelude trait or a user trait.
     #[must_use]
     pub fn is_trait(&self, id: &str) -> bool {
-        prelude::lookup(id).is_some_and(|shape| shape.is_public && shape.is_trait)
-            || self.shapes.contains_key(id) && has_trait_definition(&self.traits, id)
+        self.trait_kind(id).is_some()
+    }
+
+    /// The Smithy type keyword of a public prelude trait or an effective user trait.
+    #[must_use]
+    pub fn trait_kind(&self, id: &str) -> Option<&'static str> {
+        if let Some(shape) = prelude::lookup(id).filter(|shape| shape.is_public && shape.is_trait) {
+            return Some(shape.kind);
+        }
+        if !has_trait_definition(&self.traits, id) {
+            return None;
+        }
+        self.shapes.get(id).map(ResolvedShape::keyword)
     }
 
     /// Visit metadata by key, then user shapes by absolute ID.
@@ -256,7 +267,7 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 }
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
-type Declarations<'a> = BTreeMap<String, (&'a str, &'a Shape)>;
+type Declarations<'a> = BTreeMap<String, (usize, &'a Shape)>;
 
 struct ImportBinding<'a> {
     target: &'a SpannedText,
@@ -290,7 +301,7 @@ fn index_declarations<'a, E>(
 ) -> Result<Declarations<'a>, E> {
     let mut declarations = Declarations::new();
     let mut folded_ids = HashMap::new();
-    for &(source, document) in files {
+    for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
         for shape in shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
@@ -298,20 +309,20 @@ fn index_declarations<'a, E>(
                 Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
                     let collision = root_case_collision(entry.key(), &mut folded_ids)
                         .map(|previous| (entry.key().clone(), previous));
-                    let _ = entry.insert((source, shape));
+                    let _ = entry.insert((file_index, shape));
                     let Some((id, previous)) = collision else {
                         continue;
                     };
-                    let related = declarations
-                        .get(&previous)
-                        .map(|&(first, original)| SourceRange::new(first, &original.name.span));
+                    let related = declarations.get(&previous).map(|&(first, original)| {
+                        SourceRange::new(files[first].0, &original.name.span)
+                    });
                     (DiagnosticKind::ShapeCaseCollision(id, previous), related)
                 }
                 Entry::Occupied(entry) => {
                     let &(first, original) = entry.get();
                     (
                         DiagnosticKind::DuplicateShape(entry.key().clone()),
-                        Some(SourceRange::new(first, &original.name.span)),
+                        Some(SourceRange::new(files[first].0, &original.name.span)),
                     )
                 }
                 Entry::Vacant(entry) => (DiagnosticKind::DuplicateShape(entry.into_key()), None),
@@ -329,14 +340,14 @@ fn index_declarations<'a, E>(
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
     let declarations = index_declarations(files, emit)?;
-    let mut applications = traits::Applications::default();
     let mut file_state = Vec::with_capacity(files.len());
-    for &(source, document) in files {
+    for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
         let mut diagnostics = Vec::new();
         let imports = resolve_imports(source, document, namespace, &declarations, &mut diagnostics);
         let import_count = diagnostics.len();
-        applications.collect(
+        let applications = traits::collect(
+            file_index,
             source,
             document,
             Scope::File {
@@ -346,28 +357,36 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             &declarations,
             &mut diagnostics,
         );
-        file_state.push((imports, import_count, diagnostics));
+        file_state.push((imports, import_count, diagnostics, applications));
     }
-    let mut model = Model {
-        shapes: BTreeMap::new(),
-        metadata: BTreeMap::new(),
-        traits: applications.into_traits(),
-    };
+    // `apply` can mark a user trait in any file, after uses of that trait.
+    let trait_definitions: HashSet<_> = file_state
+        .iter()
+        .flat_map(|(_, _, _, applications)| applications)
+        .filter(|application| {
+            application.id == TRAIT_ID && declarations.contains_key(&application.target)
+        })
+        .map(|application| application.target.clone())
+        .collect();
+    let mut effective = traits::Applications::default();
+    let mut resolved = BTreeMap::new();
     let mut aggregates = Vec::new();
-    for (&(source, document), (imports, import_count, mut syntax)) in files.iter().zip(file_state) {
+    for (&file, (imports, import_count, mut syntax, applications)) in files.iter().zip(file_state) {
+        let (source, document) = file;
         for diagnostic in syntax.drain(..import_count) {
             emit(diagnostic)?;
         }
         // Discard provisional findings for shapes marked by `@trait` in any file.
         syntax.retain(|diagnostic| {
-            !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if has_trait_definition(&model.traits, id))
+            !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if trait_definitions.contains(id))
         });
+        effective.merge(applications, &trait_definitions, &mut syntax);
         resolve_shapes(
-            source,
-            document,
+            file,
             &imports,
             &declarations,
-            &mut model,
+            &trait_definitions,
+            &mut resolved,
             &mut aggregates,
             &mut syntax,
         );
@@ -386,23 +405,30 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             emit(diagnostic)?;
         }
     }
+    let mut model = Model {
+        shapes: resolved,
+        metadata: BTreeMap::new(),
+        traits: effective.into_traits(),
+    };
     model.check_aggregates(&aggregates, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }
 
+const TRAIT_ID: &str = "smithy.api#trait";
+
 fn has_trait_definition(traits: &BTreeMap<String, Traits>, id: &str) -> bool {
     traits
         .get(id)
-        .is_some_and(|values| values.contains_key("smithy.api#trait"))
+        .is_some_and(|values| values.contains_key(TRAIT_ID))
 }
 
 fn resolve_shapes<'a>(
-    source: &'a str,
-    document: &'a Document,
+    (source, document): (&'a str, &'a Document),
     imports: &BTreeMap<&str, ImportBinding<'_>>,
     declarations: &'a Declarations<'_>,
-    model: &mut Model,
+    trait_definitions: &HashSet<String>,
+    resolved: &mut BTreeMap<String, ResolvedShape>,
     aggregates: &mut Vec<(&'a str, &'a str, &'a Shape)>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -426,8 +452,8 @@ fn resolve_shapes<'a>(
                 || lookup_root(&target, namespace, declarations),
                 |binding| binding.kind,
             );
-            let is_trait = matches!(root, Some(RootKind::Trait))
-                || has_trait_definition(&model.traits, &target);
+            let is_trait =
+                matches!(root, Some(RootKind::Trait)) || trait_definitions.contains(&target);
             if is_trait || root.is_none() {
                 let kind = if is_trait {
                     DiagnosticKind::TraitTarget(target.clone())
@@ -448,7 +474,7 @@ fn resolve_shapes<'a>(
         let Some((declared_id, _)) = declarations.get_key_value(&id) else {
             continue;
         };
-        if let Entry::Vacant(entry) = model.shapes.entry(id) {
+        if let Entry::Vacant(entry) = resolved.entry(id) {
             if !matches!(shape.kind, ShapeKind::Simple(_)) {
                 aggregates.push((declared_id.as_str(), source, shape));
             }
