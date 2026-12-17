@@ -783,7 +783,7 @@ fn assemble_model<'d, E>(
 fn assemble_pass<'d, E>(
     files: &[(&'d str, &'d Document)],
     (mut declarations, folded_ids): reconcile::Index<'d>,
-    mut graph: Option<&mut Vec<Diagnostic>>,
+    graph: Option<reconcile::EntityChecks<'_>>,
     blocked: bool,
     output: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
@@ -857,7 +857,7 @@ fn assemble_pass<'d, E>(
     let service = validate_relationships(
         &model,
         &declarations,
-        (&entities, graph.as_deref_mut()),
+        (&entities, graph),
         &sources,
         checks,
         (&expansion, &rejected),
@@ -866,7 +866,6 @@ fn assemble_pass<'d, E>(
     if let Some(owner) = service
         && !blocked
         && errors == 1
-        && graph.is_none_or(|events| events.is_empty())
     {
         // Metadata errors also block repair. Keep their diagnostics last.
         let mut metadata = Vec::new();
@@ -1054,7 +1053,7 @@ struct ExpansionChecks<'a> {
 fn validate_relationships<'a, E>(
     model: &Model,
     declarations: &Declarations<'a>,
-    (entities, mut graph): (&entity::Locations, Option<&mut Vec<Diagnostic>>),
+    (entities, graph): (&entity::Locations, Option<reconcile::EntityChecks<'_>>),
     sources: &ValidationSources,
     checks: ExpansionChecks<'_>,
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
@@ -1078,6 +1077,7 @@ fn validate_relationships<'a, E>(
         },
         emit,
     )?;
+    let (omitted, mut graph) = graph.unzip();
     let mut collect = |d, emit: &mut Emit<'_, E>| {
         if let Some(graph) = &mut graph {
             graph.push(d);
@@ -1088,7 +1088,7 @@ fn validate_relationships<'a, E>(
     };
     entities.check(
         declarations,
-        |report| model.check_entity_graph(report),
+        |report| model.check_entity_graph(omitted, report),
         &mut |d| collect(d, emit),
     )?;
     model.check_indexes(
@@ -1105,7 +1105,7 @@ fn validate_relationships<'a, E>(
         &mut |d| collect(d, emit),
     )?;
     model.check_conflicts(&sources.origins, declarations, &sources.io_uses, emit)?;
-    Ok(service)
+    Ok(service.filter(|_| graph.is_none_or(|events| events.is_empty())))
 }
 
 fn validate_expansion<'a, E>(
