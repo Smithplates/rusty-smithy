@@ -534,7 +534,9 @@ impl ProjectionIndex<'_> {
 impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
         let result = self.matches_root(vertex, error)?;
-        if vertex.traits.is_none() && vertex.required_trait.is_none() && self.reads_optional_error()
+        if vertex.traits.is_none()
+            && vertex.required_trait.is_none()
+            && self.reads_trait_path(|path| matches!(path, [Key("error"), ..]))
         {
             // Negation can use a definite result only if absence and both
             // legal classes agree. Each assertion sees the same class.
@@ -546,25 +548,34 @@ impl Attribute<'_> {
         Some(result)
     }
 
-    fn reads_optional_error(&self) -> bool {
+    pub(super) fn reads_traits(&self) -> bool {
+        self.reads_trait_path(|_| true)
+    }
+
+    fn reads_trait_path(&self, reads_path: impl Fn(&[Segment<'_>]) -> bool) -> bool {
         let (path, assertions) = match self {
             Self::Plain(path, _) => (path, &[][..]),
             Self::Scoped(path, assertions) => (path, assertions.as_slice()),
         };
+        let reads_root_path =
+            |path: &[Segment<'_>]| matches!(path, [Key("trait"), rest @ ..] if reads_path(rest));
+        if reads_root_path(path) {
+            return true;
+        }
         match path.as_slice() {
-            [Key("trait"), Key("error"), ..] => true,
             [] | [Key("trait")] => {
-                let reads_error = |operand: &Operand<'_>| {
+                let reads_operand = |operand: &Operand<'_>| {
                     let Operand::Path(segments) = operand else {
                         return false;
                     };
-                    match path.as_slice() {
-                        [] => matches!(segments.as_slice(), [Key("trait"), Key("error"), ..]),
-                        _ => matches!(segments.as_slice(), [Key("error"), ..]),
+                    if path.is_empty() {
+                        reads_root_path(segments)
+                    } else {
+                        reads_path(segments)
                     }
                 };
                 assertions.iter().any(|(lhs, comparison)| {
-                    reads_error(lhs) || comparison.values.iter().any(reads_error)
+                    reads_operand(lhs) || comparison.values.iter().any(reads_operand)
                 })
             }
             _ => false,

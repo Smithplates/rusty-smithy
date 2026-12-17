@@ -398,13 +398,8 @@ impl Step<'_> {
     }
 
     fn reads_error_value(&self) -> bool {
-        use attribute::Attribute;
-
         match self {
-            Self::Attribute(Attribute::Plain(path, _) | Attribute::Scoped(path, _)) => {
-                // An empty scope can read traits through relative operands.
-                matches!(path.first(), None | Some(attribute::Segment::Key("trait")))
-            }
+            Self::Attribute(attr) => attr.reads_traits(),
             Self::TopDown(args) => args.iter().any(|arg| arg.steps.reads_error_value()),
             Self::Test(arg) | Self::Not(arg) | Self::In(arg) => arg.steps.reads_error_value(),
             Self::Union(args) => args.iter().any(Selector::reads_error_value),
@@ -1771,11 +1766,8 @@ impl Graph<'_> {
                 .into_iter()
                 .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
         }
-        if node.traits.is_none()
-            && (!matches!(node.id, graph::VertexId::InheritedMember(_)) || step.reads_error_value())
-        {
-            // On unresolved targets, negating an unknown trait does not prove a match.
-            // Inherited members retain ordinary matching for their unknown identity.
+        if node.traits.is_none() {
+            // Negating an unknown predicate cannot prove a placeholder matches.
             return self.error_filter((i, None), step) == Some(true);
         }
         match step {

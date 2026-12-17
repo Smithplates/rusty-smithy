@@ -426,6 +426,11 @@ Its length is at least the owner's length plus two. A trait key name
 cannot contain a dot or start with a digit; namespaces allow dots between
 valid identifiers. Rust applies these bounds to unresolved selectors.
 
+A possible match on an inherited member's unknown name cannot prove its
+negation, whether the comparison is plain or scoped. Java `4a9450b` agrees
+across those forms for resolved mixins and reports only the missing mixin
+when it cannot resolve one.
+
 Identical scoped paths refer to the same value. A required count equals
 itself even when unknown, and a present projection of trait IDs equals
 itself as a set. Nulls can prevent equality, but a projection can never
