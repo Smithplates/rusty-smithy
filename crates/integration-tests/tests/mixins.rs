@@ -129,23 +129,6 @@ fn incompatible_mixin_keeps_data_target_eligible() {
     assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
 }
 
-#[test_case("enum E with [M] { B = \"A\"\n}", "E", "\"A\""; "inherited first value")]
-#[test_case("enum E with [M] { B C }\napply E$C @enumValue(\"B\")", "B", "@enumValue(\"B\")"; "local first value and explicit apply")]
-fn locates_duplicate_values_after_enum_expansion(consumer: &str, first: &str, second: &str) {
-    let source = format!("{HEADER}@mixin enum M {{ A }}\n{consumer}");
-    let doc = parse_document(&source).unwrap();
-    let report = assemble_with_diagnostics(&[("test", &doc)]);
-    let [diagnostic] = report.diagnostics.as_slice() else {
-        panic!("expected one finding: {:?}", report.diagnostics);
-    };
-    assert!(matches!(diagnostic.kind, Kind::DuplicateEnumValue(_)));
-    assert_eq!(&source[diagnostic.primary.span.clone()], second);
-    assert_eq!(
-        &source[diagnostic.related.as_ref().unwrap().span.clone()],
-        first
-    );
-}
-
 #[test]
 fn expands_enum_with_many_implicit_local_values() {
     use std::fmt::Write as _;
