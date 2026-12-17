@@ -1389,7 +1389,7 @@ fn validate_expansion<'a, E>(
     let case_conflicts = model.check_aggregates(
         ordered,
         defaults,
-        (declarations, selected),
+        (declarations, selected, rejected),
         incomplete,
         &mut |mut d| {
             if let DiagnosticKind::MemberCaseConflict(id, previous) = &d.kind

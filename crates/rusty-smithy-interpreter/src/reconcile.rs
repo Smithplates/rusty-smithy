@@ -1,6 +1,6 @@
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedMember, ResolvedShape,
-    SourceRange, aggregate::MapKeys, entity, mixins, namespace, operation, shape_id,
+    SourceRange, aggregate::TargetKinds, entity, mixins, namespace, operation, shape_id,
     top_level_shapes,
 };
 use rusty_smithy_ast::{
@@ -130,6 +130,10 @@ pub(super) struct Rejections {
 }
 
 impl Rejections {
+    pub(super) fn has_rejected_member(&self, name: &str) -> bool {
+        self.members.contains_key(name)
+    }
+
     fn rejected_members(&self, id: &str) -> HashSet<String> {
         self.members
             .keys()
@@ -554,12 +558,12 @@ pub(super) fn compare(
             );
         }
         let occurrence = (source, shape);
-        let keys = MapKeys::for_file((declarations, selected), file_index);
+        let kinds = TargetKinds::for_file((declarations, selected), file_index, &local_rejected);
         model.check_candidate_aggregate(
             &id,
             &definition,
             occurrence,
-            (complete, keys),
+            (complete, kinds),
             defaults,
             &mut findings,
         );

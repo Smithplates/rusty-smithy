@@ -115,34 +115,60 @@ enum Position {
 pub(super) type MemberCaseConflicts<'a> = BTreeMap<&'a str, BTreeSet<usize>>;
 
 #[derive(Clone, Copy)]
-pub(super) enum MapKeys<'a, 'd> {
+pub(super) enum TargetKinds<'a, 'd> {
     Model,
-    Local(&'a Declarations<'d>, usize),
+    Local(&'a Declarations<'d>, usize, &'a HashSet<String>),
     Witness(&'a Declarations<'d>, usize),
     Skip,
 }
 
-impl<'a, 'd> MapKeys<'a, 'd> {
+impl<'a, 'd> TargetKinds<'a, 'd> {
     pub(super) fn for_file(
         (declarations, selected): (&'a Declarations<'d>, Option<&[bool]>),
         file: usize,
+        rejected: &'a HashSet<String>,
     ) -> Self {
         match selected {
-            None => Self::Local(declarations, file),
+            None => Self::Local(declarations, file, rejected),
             Some(files) if files[file] => Self::Witness(declarations, file),
             Some(_) => Self::Skip,
         }
     }
 
-    pub(super) fn local_kind(self, target: &str, syntax: Option<&Target>) -> Option<&'static str> {
-        let Self::Local(declarations, file) = self else {
+    pub(super) fn contested_kind(self, target: &str) -> Option<&'static str> {
+        let Self::Local(declarations, file, _) = self else {
             return None;
         };
         let declaration = declarations.get(target)?;
-        (declaration.has_kind_conflict
-            && matches!(syntax, Some(Target::Absolute(_) | Target::Relative(_))))
-        .then(|| declaration.in_file(file).map(|shape| shape.kind.keyword()))
-        .flatten()
+        let shape = declaration.in_file(file)?;
+        declaration.has_kind_conflict.then(|| shape.kind.keyword())
+    }
+
+    pub(super) fn has_canonical_kind(self, target: &str, kind: &str) -> bool {
+        let Self::Local(declarations, _, _) = self else {
+            return false;
+        };
+        declarations
+            .get(target)
+            .is_some_and(|declaration| declaration.shape.kind.keyword() == kind)
+    }
+
+    pub(super) fn member_default_kind(
+        self,
+        id: &str,
+        target: &str,
+        syntax: Option<&Target>,
+    ) -> Option<&'static str> {
+        let Self::Local(_, _, rejected) = self else {
+            return None;
+        };
+        match syntax {
+            Some(Target::Absolute(_) | Target::Relative(_)) => self.contested_kind(target),
+            // Inheritance and resource binding have already resolved this
+            // occurrence. Do not check an elision whose fallback was rejected.
+            Some(Target::Elided(_)) if !rejected.contains(id) => self.contested_kind(target),
+            _ => None,
+        }
     }
 
     pub(super) fn local_defaults<'s>(
@@ -150,13 +176,13 @@ impl<'a, 'd> MapKeys<'a, 'd> {
         defaults: &'s crate::defaults::Sources,
         id: &str,
     ) -> &'s [crate::defaults::LocalDefault] {
-        let Self::Local(_, file) = self else {
+        let Self::Local(_, file, _) = self else {
             return &[];
         };
         defaults.local(file, id)
     }
 
-    fn target_kind(
+    fn map_key_kind(
         self,
         target: &str,
         syntax: Option<&Target>,
@@ -166,7 +192,7 @@ impl<'a, 'd> MapKeys<'a, 'd> {
         let model_kind = || model.member_target_kind(namespace, target);
         let (declarations, file, witness) = match self {
             Self::Model => return model_kind(),
-            Self::Local(declarations, file) => (declarations, file, false),
+            Self::Local(declarations, file, _) => (declarations, file, false),
             Self::Witness(declarations, file) => (declarations, file, true),
             Self::Skip => return None,
         };
@@ -278,7 +304,7 @@ impl Model {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
             if let Some((_, kind)) = self
-                .aggregate_errors(id, &self.shapes[id], None, true, MapKeys::Model)
+                .aggregate_errors(id, &self.shapes[id], None, true, (TargetKinds::Model, None))
                 .into_iter()
                 .next()
             {
@@ -295,7 +321,7 @@ impl Model {
         &self,
         aggregates: &'a [(&str, Aggregate<'_>)],
         defaults: &crate::defaults::Sources,
-        declarations: (&Declarations<'_>, Option<&[bool]>),
+        (declarations, selected, rejected): (&Declarations<'_>, Option<&[bool]>, &HashSet<String>),
         incomplete: Option<&BTreeSet<String>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<MemberCaseConflicts<'a>, E> {
@@ -311,7 +337,7 @@ impl Model {
             self.check_aggregate(
                 (
                     source,
-                    MapKeys::for_file(declarations, aggregate.file_index),
+                    TargetKinds::for_file((declarations, selected), aggregate.file_index, rejected),
                 ),
                 aggregate,
                 &recursive,
@@ -325,7 +351,7 @@ impl Model {
 
     fn check_aggregate<'a, E>(
         &self,
-        file: (&str, MapKeys<'_, '_>),
+        file: (&str, TargetKinds<'_, '_>),
         aggregate: &'a Aggregate<'_>,
         recursive: &BTreeSet<&str>,
         defaults: &crate::defaults::Sources,
@@ -345,7 +371,7 @@ impl Model {
                 shape,
                 Some(origin),
                 !defaults.incomplete_mixins.contains(id),
-                map_keys,
+                (map_keys, Some(defaults)),
             );
             if matches!(origin, Origin::Inline { reused: true, .. }) {
                 // Interning retains one graph shape, but each map key has a source.
@@ -412,14 +438,18 @@ impl Model {
         id: &str,
         definition: &ResolvedShape,
         (source, shape): (&str, &Shape),
-        (complete, map_keys): (bool, MapKeys<'_, '_>),
+        (complete, map_keys): (bool, TargetKinds<'_, '_>),
         defaults: &crate::defaults::Sources,
         findings: &mut Vec<Diagnostic>,
     ) {
         let origin = Origin::Named(NamedOrigin::new(shape));
-        for (position, kind) in
-            self.aggregate_errors(id, definition, Some(&origin), complete, map_keys)
-        {
+        for (position, kind) in self.aggregate_errors(
+            id,
+            definition,
+            Some(&origin),
+            complete,
+            (map_keys, Some(defaults)),
+        ) {
             let related = match &kind {
                 // Resolution and cross-declaration comparison already link these spans.
                 DiagnosticKind::MemberCaseConflict(..) => continue,
@@ -457,15 +487,18 @@ impl Model {
         shape: &ResolvedShape,
         origin: Option<&Origin<'_>>,
         has_complete_members: bool,
-        map_keys: MapKeys<'_, '_>,
+        (map_keys, defaults): (TargetKinds<'_, '_>, Option<&crate::defaults::Sources>),
     ) -> Vec<(Position, DiagnosticKind)> {
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
-        if self.forbids_aggregate_default(shape, namespace, None)
-            && self
-                .traits
-                .get(id)
-                .is_some_and(|traits| traits.contains_key(DEFAULT))
+        if self
+            .traits
+            .get(id)
+            .is_some_and(|traits| traits.contains_key(DEFAULT))
+            && self.forbids_aggregate_default(shape, namespace, None)
+            && (map_keys.contested_kind(id).is_none()
+                || defaults
+                    .is_some_and(|defaults| !map_keys.local_defaults(defaults, id).is_empty()))
         {
             errors.push((
                 Position::Start,
@@ -513,7 +546,7 @@ impl Model {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if shape.is_invalid_unit_target(target) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
-            } else if !matches!(map_keys, MapKeys::Skip)
+            } else if !matches!(map_keys, TargetKinds::Skip)
                 && shape.is_map_key(name)
                 && let Some(non_string) =
                     self.non_string_target(namespace, target, syntax, map_keys)
@@ -521,14 +554,16 @@ impl Model {
                 DiagnosticKind::InvalidMapKey(non_string.to_owned())
             } else if !matches!(origin, Some(Origin::Inline { .. }))
                 && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
-                && (!matches!(shape, ResolvedShape::Structure(_))
-                    || map_keys.local_kind(target, syntax).map_or_else(
-                        || self.is_invalid_structure_default_target(namespace, target),
-                        is_invalid_structure_default_kind,
-                    ))
+                && let Some(member_id) = self.invalid_member_default(
+                    (id, name),
+                    shape,
+                    (namespace, target),
+                    syntax,
+                    (map_keys, defaults),
+                )
                 && (!is_enum || reported_enum_defaults.insert(name))
             {
-                DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
+                DiagnosticKind::InvalidDefaultTarget(member_id)
             } else {
                 continue;
             };
@@ -547,18 +582,43 @@ impl Model {
         errors
     }
 
+    fn invalid_member_default(
+        &self,
+        (id, name): (&str, &str),
+        shape: &ResolvedShape,
+        (namespace, target): (&str, &str),
+        syntax: Option<&Target>,
+        (scope, defaults): (TargetKinds<'_, '_>, Option<&crate::defaults::Sources>),
+    ) -> Option<String> {
+        let member = format!("{id}${name}");
+        if matches!(shape, ResolvedShape::Structure(_))
+            && let Some(kind) = scope.member_default_kind(&member, target, syntax)
+        {
+            // A merged default may come from a file with a different target kind.
+            return (is_invalid_structure_default_kind(kind)
+                && defaults
+                    .is_some_and(|defaults| !scope.local_defaults(defaults, &member).is_empty()))
+            .then_some(member);
+        }
+        self.forbids_aggregate_default(shape, namespace, Some(target))
+            .then_some(member)
+    }
+
     fn default_origin(
-        scope: MapKeys<'_, '_>,
+        scope: TargetKinds<'_, '_>,
         defaults: &crate::defaults::Sources,
         (origin, shape): (&Origin<'_>, &ResolvedShape),
         position: Position,
         id: &str,
     ) -> Option<SourceRange> {
-        if let Position::Member(index) = position
-            && let Some(member) = shape.members().get(index)
-            && scope
-                .local_kind(&member.target, origin.member_target(shape, index))
-                .is_some()
+        let local_kind = match position {
+            Position::Start => scope.contested_kind(id),
+            Position::Member(index) => shape.members().get(index).and_then(|member| {
+                scope.member_default_kind(id, &member.target, origin.member_target(shape, index))
+            }),
+            Position::End => None,
+        };
+        if local_kind.is_some()
             && let Some(local) = scope.local_defaults(defaults, id).first()
         {
             return Some(local.location.clone());
@@ -635,7 +695,7 @@ impl Model {
         namespace: &str,
         target: &'target str,
         syntax: Option<&Target>,
-        map_keys: MapKeys<'_, '_>,
+        map_keys: TargetKinds<'_, '_>,
     ) -> Option<&'target str> {
         if target.is_empty() {
             // A failed collection still has a known type even without a graph edge.
@@ -646,7 +706,7 @@ impl Model {
             };
         }
         map_keys
-            .target_kind(target, syntax, self, namespace)
+            .map_key_kind(target, syntax, self, namespace)
             .filter(|kind| !is_string_kind(kind))
             .map(|_| target)
     }

@@ -283,6 +283,230 @@ fn checks_defaults_only_at_their_application_origins(reverse: bool, annotations:
     assert_eq!(locals, expected);
 }
 
+#[test_case(false, false; "default-bearing declaration first")]
+#[test_case(true, false; "default-bearing declaration last")]
+#[test_case(false, true; "compatible default-bearing declaration first")]
+#[test_case(true, true; "compatible default-bearing declaration last")]
+fn contested_default_target_requires_a_local_application(reverse: bool, compatible: bool) {
+    let applied = parse_document(&format!(
+        "{HEADER}string Key\nstructure S {{@default(\"x\") k: Key}}"
+    ))
+    .unwrap();
+    let kind = if compatible {
+        "string Key"
+    } else {
+        "structure Key {}"
+    };
+    let plain = parse_document(&format!("{HEADER}{kind}\nstructure S {{k: Key}}")).unwrap();
+    let mut files = [("applied", &applied), ("plain", &plain)];
+    assert!(assemble(&files[..1]).is_ok());
+    assert!(assemble(&files[1..]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    if compatible {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+        let model = report.model.unwrap();
+        assert_eq!(
+            model.traits["example#S$k"]["smithy.api#default"],
+            MetadataValue::String("x".into())
+        );
+    } else {
+        let [conflict] = report.diagnostics.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(conflict.kind, Kind::IncompatibleShape("example#Key".into()));
+    }
+}
+
+#[test_case(false; "local default value and independent selector first")]
+#[test_case(true; "local default value and independent selector last")]
+fn contested_default_preserves_independent_findings(reverse: bool) {
+    let source = format!(
+        "{HEADER}string Key\n@trait(selector: \"string\") structure mark {{}}\nstructure S {{@mark @default(true) k: Key}}"
+    );
+    let applied = parse_document(&source).unwrap();
+    let plain = parse_document(&format!(
+        "{HEADER}structure Key {{}}\nstructure S {{k: Key}}"
+    ))
+    .unwrap();
+    let mut files = [("applied", &applied), ("plain", &plain)];
+    let control = assemble_with_diagnostics(&files[..1]);
+    assert_eq!(control.diagnostics.len(), 2, "{control:?}");
+    assert!(
+        control
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::InvalidDefaultValue("example#S$k".into()))
+    );
+    assert!(control.diagnostics.iter().any(|d| matches!(&d.kind, Kind::InvalidTraitTarget { trait_id, .. } if trait_id == "example#mark")));
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(report.diagnostics.len(), 3, "{report:?}");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::IncompatibleShape("example#Key".into()))
+    );
+    for diagnostic in control.diagnostics {
+        assert!(report.diagnostics.contains(&diagnostic), "{report:?}");
+    }
+}
+
+#[test_case("structure Key {}"; "public selector rejects a structure member target")]
+#[test_case("union Key {v: String}"; "public selector rejects a union member target")]
+fn resolved_default_selector_requires_an_eligible_target(kind: &str) {
+    let document = parse_document(&format!("{HEADER}{kind}\nstructure S {{k: Key}}")).unwrap();
+    let mut model = assemble(&[("plain", &document)]).unwrap();
+    assert!(
+        model
+            .traits
+            .entry("example#S$k".into())
+            .or_default()
+            .insert(
+                "smithy.api#default".into(),
+                MetadataValue::String("x".into())
+            )
+            .is_none()
+    );
+    assert!(
+        matches!(model.validate_trait_selectors(), Err(Kind::InvalidTraitTarget { target, trait_id, .. }) if target == "example#S$k" && trait_id == "smithy.api#default")
+    );
+}
+
+#[test_case(false, r#"@default("x") string Key"#, "integer Key"; "string default first")]
+#[test_case(true, r#"@default("x") string Key"#, "integer Key"; "integer without default first")]
+#[test_case(false, "@default(true) string Key", "integer Key"; "bad string default first")]
+#[test_case(true, "@default(true) string Key", "integer Key"; "bad string default last")]
+#[test_case(false, r#"@default("x") string Key"#, "structure Key {}"; "string default before structure")]
+#[test_case(true, r#"@default("x") string Key"#, "structure Key {}"; "structure before string default")]
+#[test_case(false, r#"@default("x") structure Key {}"#, "string Key"; "forbidden root default first")]
+#[test_case(true, r#"@default("x") structure Key {}"#, "string Key"; "forbidden root default last")]
+fn root_defaults_use_the_application_declaration(reverse: bool, applied: &str, plain: &str) {
+    let expected = if applied.ends_with("structure Key {}") {
+        Some(Kind::InvalidDefaultTarget("example#Key".into()))
+    } else if applied.starts_with("@default(true)") {
+        Some(Kind::InvalidDefaultValue("example#Key".into()))
+    } else {
+        None
+    };
+    let applied = parse_document(&format!("{HEADER}{applied}")).unwrap();
+    let plain = parse_document(&format!("{HEADER}{plain}")).unwrap();
+    let mut files = [("applied", &applied), ("plain", &plain)];
+    let control = assemble_with_diagnostics(&files[..1]);
+    assert_eq!(
+        control
+            .diagnostics
+            .iter()
+            .map(|d| &d.kind)
+            .collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
+    assert!(assemble(&files[1..]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, local): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|finding| finding.kind == Kind::IncompatibleShape("example#Key".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(local, control.diagnostics);
+}
+
+#[test_case(false, "string Key", "structure Key {}"; "valid elided default first")]
+#[test_case(true, "string Key", "structure Key {}"; "valid elided default last")]
+#[test_case(false, "structure Key {}", "string Key"; "forbidden elided default first")]
+#[test_case(true, "structure Key {}", "string Key"; "forbidden elided default last")]
+#[test_case(false, "integer Key", "string Key"; "invalid elided value first")]
+#[test_case(true, "integer Key", "string Key"; "invalid elided value last")]
+fn elided_defaults_use_the_occurrence_target(reverse: bool, applied_kind: &str, plain_kind: &str) {
+    let expected = match applied_kind {
+        "structure Key {}" => Some(Kind::InvalidDefaultTarget("example#S$k".into())),
+        "integer Key" => Some(Kind::InvalidDefaultValue("example#S$k".into())),
+        _ => None,
+    };
+    let provider = "@mixin structure M {k: Key}";
+    let source =
+        format!("{HEADER}{applied_kind}\n{provider}\nstructure S with [M] {{@default(\"x\") $k}}");
+    let applied = parse_document(&source).unwrap();
+    let plain = parse_document(&format!(
+        "{HEADER}{plain_kind}\n{provider}\nstructure S with [M] {{$k}}"
+    ))
+    .unwrap();
+    let mut files = [("applied", &applied), ("plain", &plain)];
+    let control = assemble_with_diagnostics(&files[..1]);
+    assert_eq!(
+        control
+            .diagnostics
+            .iter()
+            .map(|d| &d.kind)
+            .collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
+    assert!(assemble(&files[1..]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (conflicts, local): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|finding| finding.kind == Kind::IncompatibleShape("example#Key".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(local, control.diagnostics);
+}
+
+#[test_case(false, "Missing"; "unresolved inherited override last")]
+#[test_case(true, "Missing"; "unresolved inherited override first")]
+#[test_case(false, "String"; "valid inherited restatement last")]
+#[test_case(true, "String"; "valid inherited restatement first")]
+fn local_mixin_origins_follow_resolved_overrides(reverse: bool, target: &str) {
+    let base = "@mixin structure Base {x: String}";
+    let original = parse_document(&format!(
+        "{HEADER}{base}\n@mixin structure M with [Base] {{}}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let source = format!(
+        "{HEADER}{base}\n@mixin structure M with [Base] {{x: {target}}}\n\
+         structure S with [M] {{X: String}}"
+    );
+    let alternate = parse_document(&source).unwrap();
+    let mut files = [("original", &original), ("alternate", &alternate)];
+    assert!(assemble(&files[..1]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let collision = Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into());
+    let finding = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == collision)
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(finding.primary.source, "alternate");
+    assert_eq!(&source[finding.primary.span.clone()], "X");
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(related.source, "alternate");
+    let expected = if target == "Missing" {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == Kind::UnknownTarget("example#Missing".into()))
+        );
+        source.find("Base {x:").unwrap() + "Base {".len()
+    } else {
+        source.find("[Base] {x:").unwrap() + "[Base] {".len()
+    };
+    assert_eq!(related.span, expected..expected + 1);
+}
+
 #[test_case(false, false; "structure companion first")]
 #[test_case(true, false; "union companion first")]
 #[test_case(false, true; "recursive alternative last")]
