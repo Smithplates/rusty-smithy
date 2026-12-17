@@ -42,7 +42,9 @@ alias. `@mark enum E { X }` matches `[trait|enum]` and `[trait|(length)=2]`.
 The synthetic entry is absent from stored traits and interchange. Integer
 enums do not receive it. Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
-matches a service: the scalar version has no `missing` property.
+matches a service: the scalar version has no `missing` property. ID
+components and length results follow the same rule. An unknown property
+directly on an ID or service remains invalid.
 Rust rejects unknown attribute functions such as `(missing)`. Java
 `4a9450b` accepts `[service|version|(missing) ?= false]` on a service.
 The selector specification says

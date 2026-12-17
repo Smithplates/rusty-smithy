@@ -221,11 +221,11 @@ impl<'a> Parser<'a> {
         match path.as_slice() {
             [Name("service")] | [Name("trait"), ..] | [Name("service"), Name("version"), ..] => {}
             [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..] => {
-                let suffix = match tail {
-                    [Name("name" | "member" | "namespace"), suffix @ ..] => suffix,
-                    _ => tail,
-                };
-                if suffix.iter().any(|segment| *segment != Length) {
+                // ID properties are checked; subsequent scalar lookups can be absent.
+                if !matches!(
+                    tail,
+                    [] | [Name("name" | "member" | "namespace") | Length, ..]
+                ) {
                     return None;
                 }
             }
