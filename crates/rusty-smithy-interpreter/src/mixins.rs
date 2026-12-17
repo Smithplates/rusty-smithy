@@ -330,7 +330,7 @@ pub(super) type Failures = HashSet<(String, Vec<String>, Kind, Option<String>)>;
 type PrivateBindings = HashMap<usize, HashMap<SourceRange, HashSet<String>>>;
 
 type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
-type MemberSites<'a> = HashMap<&'a str, MemberOrigin<'a>>;
+pub(super) type MemberSites<'a> = HashMap<&'a str, MemberOrigin<'a>>;
 type MemberOrigins<'a> = HashMap<&'a str, MemberSites<'a>>;
 
 fn member_origin<'a>(
@@ -631,6 +631,16 @@ impl Composition<'_, '_> {
                     }
                     return Ok(());
                 }
+                match &kind {
+                    Kind::MixinConflict(member) => {
+                        let _ = rejected.insert(member.clone());
+                    }
+                    Kind::ConflictingElision { member, .. } => {
+                        let _ = rejected.insert(format!("{id}${member}"));
+                        span = elisions[member.as_str()];
+                    }
+                    _ => {}
+                }
                 if !declarations[id].repeats.is_empty() {
                     let key = (
                         id.to_owned(),
@@ -641,16 +651,6 @@ impl Composition<'_, '_> {
                     if !failures.insert(key) {
                         return Ok(());
                     }
-                }
-                match &kind {
-                    Kind::MixinConflict(member) => {
-                        let _ = rejected.insert(member.clone());
-                    }
-                    Kind::ConflictingElision { member, .. } => {
-                        let _ = rejected.insert(format!("{id}${member}"));
-                        span = elisions[member.as_str()];
-                    }
-                    _ => {}
                 }
                 diagnostics.push(Diagnostic {
                     kind,

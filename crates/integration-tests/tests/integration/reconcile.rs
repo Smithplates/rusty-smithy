@@ -224,6 +224,110 @@ fn mixed_collection_recursion_requires_a_compatible_selection(reverse: bool) {
     assert_eq!(conflict.kind, Kind::IncompatibleShape("example#C".into()));
 }
 
+#[test_case(false, r#"@default("x")"#; "valid default application on repeat")]
+#[test_case(true, r#"@default("x")"#; "valid default application first")]
+#[test_case(false, "@default(true)"; "invalid default application on repeat")]
+#[test_case(true, "@default(true)"; "invalid default application first")]
+#[test_case(false, r#"@default("x") @default(true)"#; "distinct default origins on repeat")]
+#[test_case(true, r#"@default("x") @default(true)"#; "distinct default origins first")]
+fn checks_defaults_only_at_their_application_origins(reverse: bool, annotations: &str) {
+    let integer = parse_document(&format!("{HEADER}integer Key\nstructure S {{k: Key}}")).unwrap();
+    let source = format!("{HEADER}string Key\nstructure S {{{annotations} k: Key}}");
+    let string = parse_document(&source).unwrap();
+    let mut files = [("integer", &integer), ("string", &string)];
+    assert!(assemble(&files[..1]).is_ok());
+    let expected = assemble_with_diagnostics(&files[1..]).diagnostics;
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut locals = Vec::new();
+    let mut conflicts = Vec::new();
+    for finding in report.diagnostics {
+        if finding.kind == Kind::IncompatibleShape("example#Key".into()) {
+            conflicts.push(finding.primary.source);
+        } else {
+            locals.push(finding);
+        }
+    }
+    assert_eq!(conflicts, [files[1].0]);
+    assert_eq!(locals, expected);
+}
+
+#[test_case(false, false; "structure companion first")]
+#[test_case(true, false; "union companion first")]
+#[test_case(false, true; "recursive alternative last")]
+#[test_case(true, true; "recursive alternative first")]
+fn structure_union_recursion_requires_a_compatible_selection(reverse: bool, cycle: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let a = doc(if cycle {
+        "structure A {}\nstructure C {}"
+    } else {
+        "structure A {@required u: U}\nstructure C {}"
+    });
+    let b = doc(if cycle {
+        "structure A {@required u: U}\nunion U {a: A}\nstructure C {x: String}"
+    } else {
+        "union U {a: A}\nstructure C {x: String}"
+    });
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut recursions = Vec::new();
+    let mut conflicts = Vec::new();
+    for finding in &report.diagnostics {
+        match &finding.kind {
+            Kind::InvalidRecursion(id) => recursions.push(id.as_str()),
+            Kind::IncompatibleShape(id) => conflicts.push(id.as_str()),
+            _ => panic!("{report:?}"),
+        }
+    }
+    if cycle {
+        assert_eq!(recursions, ["example#U"]);
+        assert_eq!(conflicts, ["example#A", "example#C"]);
+    } else {
+        assert_eq!(recursions, Vec::<&str>::new());
+        assert_eq!(conflicts, ["example#C"]);
+    }
+}
+
+#[test_case(false; "rejected override in repeat")]
+#[test_case(true; "rejected override in first declaration")]
+fn case_conflicts_link_to_the_inherited_member_after_rejection(reverse: bool) {
+    let base = format!("{HEADER}@mixin structure M {{x: String}}\nstructure S with [M] {{}}");
+    let source = format!("{HEADER}structure S with [M] {{x: Integer, X: String}}");
+    let a = parse_document(&base).unwrap();
+    let b = parse_document(&source).unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    assert!(assemble(&files[..1]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::MixinConflict("example#S$x".into()))
+    );
+    let case = report
+        .diagnostics
+        .iter()
+        .find(|d| matches!(d.kind, Kind::MemberCaseConflict(..)))
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(
+        case.kind,
+        Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into())
+    );
+    assert_eq!(case.primary.source, "b");
+    assert_eq!(&source[case.primary.span.clone()], "X");
+    let related = case.related.as_ref().unwrap();
+    assert_eq!(related.source, "a");
+    assert_eq!(&base[related.span.clone()], "x");
+}
+
 #[test_case(false, false; "inherited lowercase first")]
 #[test_case(true, false; "inherited uppercase first")]
 #[test_case(false, true; "conflicting local override on repeat")]

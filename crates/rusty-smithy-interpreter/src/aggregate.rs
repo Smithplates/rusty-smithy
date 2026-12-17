@@ -143,13 +143,13 @@ impl<'a, 'd> MapKeys<'a, 'd> {
         .flatten()
     }
 
-    pub(super) fn local_default<'s>(
+    pub(super) fn local_defaults<'s>(
         self,
         defaults: &'s crate::defaults::Sources,
         id: &str,
-    ) -> Option<&'s crate::defaults::LocalDefault> {
+    ) -> &'s [crate::defaults::LocalDefault] {
         let Self::Local(_, file) = self else {
-            return None;
+            return &[];
         };
         defaults.local(file, id)
     }
@@ -557,7 +557,7 @@ impl Model {
             && scope
                 .local_kind(&member.target, origin.member_target(shape, index))
                 .is_some()
-            && let Some(local) = scope.local_default(defaults, id)
+            && let Some(local) = scope.local_defaults(defaults, id).first()
         {
             return Some(local.location.clone());
         }

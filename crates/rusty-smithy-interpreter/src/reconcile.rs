@@ -130,6 +130,13 @@ pub(super) struct Rejections {
 }
 
 impl Rejections {
+    fn rejected_members(&self, id: &str) -> HashSet<String> {
+        self.members
+            .keys()
+            .map(|name| format!("{id}${name}"))
+            .collect()
+    }
+
     fn comparison_target<'a>(&'a self, member: &'a ResolvedMember) -> ComparisonTarget<'a> {
         let rejected = self.members.get(&member.name);
         // A single known ID can match an explicit target without restoring an edge.
@@ -351,6 +358,8 @@ fn selection_layer(shape: &Shape) -> &'static str {
     match shape.kind {
         // List members and map values participate in the same recursion graph.
         ShapeKind::List { .. } | ShapeKind::Map { .. } => "collection",
+        // Required structure members and union alternatives form another graph.
+        ShapeKind::Structure { .. } | ShapeKind::Union { .. } => "record",
         _ => shape.kind.keyword(),
     }
 }
@@ -509,9 +518,9 @@ pub(super) fn compare(
             mixins::has_same_parents(parents.get(id.as_str()).map(Vec::as_slice), &edges);
         let mut origins = HashMap::new();
         let mut complete = true;
+        let mut local_rejected = candidate_rejections.rejected_members(&id);
         if !edges.is_empty() {
             // Expand only this declaration against the settled parent definitions.
-            let mut local_rejected = HashSet::new();
             std::mem::swap(
                 model.shapes.get_mut(&id).expect("indexed shape"),
                 &mut definition,
@@ -563,7 +572,7 @@ pub(super) fn compare(
                 names,
                 &definition,
                 (source, shape),
-                &origins,
+                (&origins, &local_rejected),
                 &mut findings,
             );
             findings.push(Diagnostic {
@@ -633,7 +642,7 @@ fn check_cases(
     names: &mut Spellings,
     definition: &ResolvedShape,
     (source, shape): (&str, &Shape),
-    origins: &HashMap<&str, (&str, &std::ops::Range<usize>)>,
+    (origins, rejected): (&mixins::MemberSites<'_>, &HashSet<String>),
     findings: &mut Vec<Diagnostic>,
 ) {
     let locals: HashMap<_, _> = shape
@@ -643,14 +652,19 @@ fn check_cases(
         .map(|m| (m.name.value.as_str(), &m.name.span))
         .collect();
     let location = |name: &str| {
-        locals
+        let own = locals
             .get(name)
-            .map(|span| (SourceRange::new(source, span), false))
-            .or_else(|| {
-                origins
-                    .get(name)
-                    .map(|&(file, span)| (SourceRange::new(file, span), true))
-            })
+            .map(|span| (SourceRange::new(source, span), false));
+        let inherited = || {
+            origins
+                .get(name)
+                .map(|&(file, span)| (SourceRange::new(file, span), true))
+        };
+        if !rejected.is_empty() && rejected.contains(&format!("{id}${name}")) {
+            inherited().or(own)
+        } else {
+            own.or_else(inherited)
+        }
     };
     for field in definition.members() {
         let name = &field.name;
