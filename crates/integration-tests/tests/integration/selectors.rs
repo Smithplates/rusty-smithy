@@ -294,7 +294,6 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(values)|(first)|(length)])", MISSING_ERROR, true; "first value need not have a length")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(first)|(first) ?= false])", MISSING_ERROR, false; "first consumes the value projection")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(first)|(values)|(first) ?= false])", MISSING_ERROR, true; "first value may supply another projection")]
-#[test_case("operation:test(-[input]-> [trait|(keys)|name|missing ?= false])", MISSING_INPUT, false; "optional projected key name has no fields")]
 #[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name|missing ?= false])", MISSING_INPUT, false; "optional first key name has no fields")]
 #[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name ?= false])", MISSING_INPUT, true; "optional first key may have a name")]
 #[test_case("operation:test(-[input]-> [trait|(values)|(length)|(first)])", MISSING_INPUT, true; "optional projected lengths may be empty")]
@@ -347,6 +346,12 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("map:test(> [id|member=key] > string)", "@mark map S { key: Missing, value: String }", false; "missing map key is string like")]
 #[test_case("map:test(> [id|member=key] > enum)", "@mark map S { key: Missing, value: String }", false; "missing map key could be an enum")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|name|missing ?= false])", MISSING_ERROR, false; "trait key name has no fields")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|member ?= false])", MISSING_ERROR, false; "trait keys have no member")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|member ?= true])", MISSING_ERROR, true; "trait keys cannot supply a member")]
+#[test_case("operation:not(-[error]-> [trait|(keys)|member ?= false])", MISSING_ERROR, true; "cannot negate absent trait key member")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|name|missing ?= false])", MISSING_INPUT, false; "optional trait key name has no fields")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|member ?= false])", MISSING_INPUT, false; "optional trait keys have no member")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|name ?= false])", "@mark operation S { input: Missing }", true; "optional trait keys may have names")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|namespace|(values) ?= false])", MISSING_ERROR, false; "trait key namespace has no values")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|name|missing ?= true])", MISSING_ERROR, true; "trait key name cannot supply a field")]
 #[test_case("map:test(> [id|member=key] > :not(string))", "@mark map S { key: Missing, value: String }", true; "missing map key cannot be nonstring")]
@@ -1165,17 +1170,23 @@ fn recursive_membership_misses_fixed_and_local_results() {
     );
 }
 
-#[test_case(128, ":not(blob)"; "unrelated error 128")]
-#[test_case(256, ":not(blob)"; "unrelated error 256")]
-#[test_case(512, ":not(blob)"; "unrelated error 512")]
-#[test_case(512, ":test(:in(:not(blob)))"; "nested independent predicates")]
-#[test_case(512, ":not([trait|error=client])"; "choice never reached")]
-fn recursive_chain_with_missing_error(count: usize, filter: &str) {
+const CHAIN: &str = "structure :recursive(> :not([trait|error=client]))";
+
+#[test_case(128, "structure :recursive(> :not(blob))"; "unrelated error 128")]
+#[test_case(256, "structure :recursive(> :not(blob))"; "unrelated error 256")]
+#[test_case(512, "structure :recursive(> :not(blob))"; "unrelated error 512")]
+#[test_case(512, "structure :recursive(> :test(:in(:not(blob))))"; "nested independent predicates")]
+#[test_case(512, CHAIN; "choice never reached")]
+#[test_case(512, &format!(":root({CHAIN})"); "root chain")]
+#[test_case(512, &format!(":is({CHAIN}, blob)"); "union chain")]
+#[test_case(512, &format!(":is(:root({CHAIN}), blob) structure"); "fixed chain with suffix")]
+#[test_case(512, &format!(":is({CHAIN}, :root(blob)) structure"); "local chain with suffix")]
+fn recursive_chain_with_missing_error(count: usize, selector: &str) {
     let mut body = String::from("operation Bad { errors: [Missing] }\n@mark structure S0 {}\n");
     for index in 1..count {
         writeln!(body, "structure S{index} {{ tail: S{} }}", index - 1).unwrap();
     }
-    check_unknown_targets(&format!("structure :recursive(> {filter})"), &body, 1);
+    check_unknown_targets(selector, &body, 1);
 }
 
 #[test_case("structure ~> [id=example#End]"; "all structure starts")]

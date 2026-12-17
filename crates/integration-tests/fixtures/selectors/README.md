@@ -156,6 +156,9 @@ Java `4a9450b` accepts `operation:test(-[error]-> [trait|(keys)|name|missing ?= 
 for client and server errors with `@documentation`, also with `namespace`
 instead of `name`. It rejects `?= true` for `name`. Additional trait keys
 cannot supply fields on either scalar, even during Rust recovery.
+Trait keys are root IDs. Java `4a9450b` accepts `[trait|(keys)|member ?= false]`
+on both documented errors and rejects `?= true`. Rust also knows the member
+is absent on unresolved inputs, even when the trait map may be empty.
 
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
