@@ -92,6 +92,17 @@ impl Default for ResolvedOperation {
     }
 }
 
+impl ResolvedOperation {
+    pub(super) fn relationships(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("input", self.input.as_str()),
+            ("output", self.output.as_str()),
+        ]
+        .into_iter()
+        .chain(self.errors.iter().map(|target| ("errors", target.as_str())))
+    }
+}
+
 fn check_properties(
     properties: &[OperationProperty],
 ) -> impl Iterator<Item = (&'static str, &OperationProperty, Option<&OperationProperty>)> {
@@ -209,6 +220,34 @@ pub(super) fn validate_target(
 }
 
 impl Model {
+    fn operation_target_traits(&self, target: &str) -> impl Fn(&str) -> Option<TraitValue> {
+        let traits = self.traits.get(target);
+        move |id| {
+            traits
+                .and_then(|values| values.get(id))
+                .map(TraitValue::of_value)
+        }
+    }
+
+    pub(super) fn check_operation_target(
+        &self,
+        namespace: &str,
+        property: &'static str,
+        target: &str,
+        is_mixin: bool,
+    ) -> Result<(), DiagnosticKind> {
+        validate_target(
+            property,
+            target,
+            namespace,
+            is_mixin,
+            self.shapes
+                .get(target)
+                .map(|shape| matches!(shape, ResolvedShape::Structure(_))),
+            self.operation_target_traits(target),
+        )
+    }
+
     /// Validate operation declarations and relationships in a constructed or deserialized model.
     ///
     /// # Errors
@@ -230,38 +269,18 @@ impl Model {
                 .map(TraitValue::of_value);
             let is_mixin = is_operation_mixin(id, mixin)?;
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
-            let io = [("input", &operation.input), ("output", &operation.output)];
             let mut errors = HashSet::new();
-            for (property, target) in io
-                .into_iter()
-                .chain(operation.errors.iter().map(|id| ("errors", id)))
-            {
-                let traits = self.traits.get(target);
-                let trait_value = |id: &str| {
-                    traits
-                        .and_then(|values| values.get(id))
-                        .map(TraitValue::of_value)
-                };
-                let structure = self
-                    .shapes
-                    .get(target)
-                    .map(|s| matches!(s, ResolvedShape::Structure(_)));
-                validate_target(
-                    property,
-                    target,
-                    namespace,
-                    is_mixin,
-                    structure,
-                    trait_value,
-                )?;
+            for (property, target) in operation.relationships() {
+                self.check_operation_target(namespace, property, target, is_mixin)?;
                 if property == "errors" && !errors.insert(target) {
                     return Err(DiagnosticKind::DuplicateOperationError {
                         operation: id.clone(),
-                        target: target.clone(),
+                        target: target.into(),
                     });
                 }
+                let trait_value = self.operation_target_traits(target);
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
-                    return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
+                    return Err(DiagnosticKind::ReusedOperationIo(target.into()));
                 }
             }
         }

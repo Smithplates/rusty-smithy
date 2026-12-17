@@ -194,6 +194,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
     validate_applications(model, &member_ids, empty_applies)?;
     enums
         .validate_defaults()
+        .and_then(|()| model.validate_indexes())
         .map_err(|error| error.to_string())?;
     model
         .metadata

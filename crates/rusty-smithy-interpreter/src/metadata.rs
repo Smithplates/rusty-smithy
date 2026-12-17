@@ -235,6 +235,31 @@ pub(super) fn is_number_within_bounds(number: &str, lower: &str, upper: &str) ->
     number.magnitude() <= bound.magnitude()
 }
 
+pub(super) fn parse_exact_decimal_i32(number: &str) -> Option<i32> {
+    let parts = NumberParts::split(number);
+    let digits = parts.coefficient.trim_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    let exponent = if parts.exponent.is_empty() {
+        0
+    } else {
+        parts.exponent.parse::<i128>().ok()?
+    };
+    let power = u32::try_from(exponent.checked_add(parts.power_offset)?).ok()?;
+    let magnitude = digits
+        .parse::<u32>()
+        .ok()?
+        .checked_mul(10_u32.checked_pow(power)?)?;
+    let magnitude = i64::from(magnitude);
+    i32::try_from(if parts.is_negative {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()
+}
+
 fn are_numbers_equal(left: &str, right: &str) -> bool {
     if left == right {
         return true;

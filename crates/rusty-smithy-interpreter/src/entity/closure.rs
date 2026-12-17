@@ -4,7 +4,10 @@ use std::rc::Rc;
 use rusty_smithy_ast::SimpleType;
 
 use super::{Relationship, Report, ResolvedService};
-use crate::{DiagnosticKind, Model, ResolvedShape, UNIT, defaults, metadata, prelude};
+use crate::{
+    DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, defaults, metadata,
+    prelude,
+};
 
 impl Model {
     // Enter/leave frames keep deep containment independent of the call stack.
@@ -92,9 +95,14 @@ impl Model {
     }
 
     // Follow effective shapes, not mixin declarations or implicit operation Unit.
-    pub(crate) fn service_closure<'a>(&'a self, root: &'a str) -> BTreeSet<&'a str> {
+    // Supplying aggregate conflicts enables checked edges for index validation.
+    pub(crate) fn service_closure<'a>(
+        &'a self,
+        mut pending: Vec<&'a str>,
+        case_conflicts: Option<&MemberCaseConflicts<'_>>,
+    ) -> BTreeSet<&'a str> {
+        let check_targets = case_conflicts.is_some();
         let mut seen = BTreeSet::new();
-        let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if id.is_empty() || !seen.insert(id) {
                 continue;
@@ -103,16 +111,41 @@ impl Model {
                 continue;
             };
             if let Some(entity) = shape.entity() {
-                pending.extend(entity.relationships().into_iter().map(|edge| edge.target));
+                pending.extend(entity.relationships().into_iter().filter_map(|edge| {
+                    (!check_targets || self.check_relationship(id, edge.role, edge.target).is_ok())
+                        .then_some(edge.target)
+                }));
             } else if let ResolvedShape::Operation(op) = shape {
-                pending.extend(op.errors.iter().map(String::as_str));
-                pending.extend(
-                    [op.input.as_str(), op.output.as_str()]
-                        .into_iter()
-                        .filter(|id| *id != UNIT),
-                );
+                let is_mixin = check_targets && self.is_mixin(id);
+                pending.extend(op.relationships().filter_map(|(role, target)| {
+                    ((target != UNIT || role == "errors")
+                        && (!check_targets
+                            || self
+                                .check_operation_target(
+                                    crate::mixins::namespace(id),
+                                    role,
+                                    target,
+                                    is_mixin,
+                                )
+                                .is_ok()))
+                    .then_some(target)
+                }));
             } else if !matches!(shape, ResolvedShape::Enum(..)) {
-                pending.extend(shape.members().iter().map(|member| member.target.as_str()));
+                let rejected = case_conflicts.and_then(|conflicts| conflicts.get(id));
+                pending.extend(
+                    shape
+                        .members()
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, member)| {
+                            !check_targets
+                                || (rejected.is_none_or(|positions| !positions.contains(index))
+                                    // Prelude leaves cannot contribute candidates.
+                                    && self.shapes.contains_key(&member.target)
+                                    && self.eligible_member_target_kind(id, shape, member).is_some())
+                        })
+                        .map(|(_, member)| member.target.as_str()),
+                );
             }
         }
         seen
@@ -125,7 +158,8 @@ impl Model {
         reported: &mut BTreeSet<(&'a str, &'a str)>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        let seen = self.service_closure(root);
+        // Keep rejected edges when collecting the remaining entity diagnostics.
+        let seen = self.service_closure(vec![root], None);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
         for &id in &seen {

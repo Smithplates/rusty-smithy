@@ -14,6 +14,7 @@ mod defaults;
 mod diagnostic;
 mod entity;
 mod enums;
+mod indexes;
 mod metadata;
 mod mixins;
 mod operation;
@@ -129,18 +130,18 @@ impl<'model> Iterator for MemberIter<'model> {
     type Item = (&'model ResolvedMember, Option<&'model Traits>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let member = self.members.next()?;
-        let traits = member_traits(self.traits, self.id, &member.name);
-        Some((member, traits))
+        self.next_keyed()
+            .map(|(_, member, traits)| (member, traits))
     }
 }
 
-fn member_traits<'model>(
-    traits: &'model BTreeMap<String, Traits>,
-    id: &str,
-    name: &str,
-) -> Option<&'model Traits> {
-    traits.get(&format!("{id}${name}"))
+impl<'model> MemberIter<'model> {
+    fn next_keyed(&mut self) -> Option<(String, &'model ResolvedMember, Option<&'model Traits>)> {
+        let member = self.members.next()?;
+        let key = format!("{}${}", self.id, member.name);
+        let traits = self.traits.get(&key);
+        Some((key, member, traits))
+    }
 }
 
 impl Model {
@@ -574,13 +575,48 @@ fn check_mixin_markers(
 }
 
 #[derive(Default)]
+struct ValidationSources {
+    defaults: defaults::Sources,
+    enum_values: BTreeMap<String, SourceRange>,
+    indexes: indexes::IndexLocations,
+    disputed: HashMap<String, HashSet<&'static str>>,
+    conflicting_indexes: indexes::Conflicts,
+    conflicting_policies: indexes::Conflicts,
+}
+
+impl ValidationSources {
+    fn record_failure(&mut self, id: &str, target: String) {
+        let failed = match id {
+            defaults::ID => &mut self.defaults.unresolved,
+            ENUM_VALUE => &mut self.defaults.failed_enum_values,
+            _ => {
+                self.dispute_index_trait(id, target);
+                return;
+            }
+        };
+        let _ = failed.insert(target);
+    }
+
+    fn dispute_index_trait(&mut self, id: &str, target: String) {
+        if let Some(id) = indexes::TRACKED.into_iter().find(|&key| key == id) {
+            let _ = self.disputed.entry(target).or_default().insert(id);
+        }
+    }
+
+    fn is_disputed(&self, target: &str, id: &str) -> bool {
+        self.disputed
+            .get(target)
+            .is_some_and(|ids| ids.contains(id))
+    }
+}
+
+#[derive(Default)]
 struct PreparedRoots {
     traits: BTreeMap<String, Traits>,
     exclusions: mixins::Exclusions,
-    defaults: defaults::Sources,
+    sources: ValidationSources,
     remaining: traits::Applications,
     syntax: Vec<Vec<Diagnostic>>,
-    enum_values: BTreeMap<String, SourceRange>,
 }
 
 fn prepare_mixin_roots(
@@ -624,16 +660,16 @@ fn prepare_mixin_roots(
                         }
                     },
                     declarations,
-                    &mut roots.defaults,
+                    &mut roots.sources,
                     &mut roots.syntax[file_index],
                 );
             }
         }
-        let (traits, locations) = effective.finish(&mut roots.defaults, &mut roots.enum_values);
+        let (traits, locations) = effective.finish(&mut roots.sources);
         roots.traits = traits;
         roots.exclusions = check_mixin_markers(
             &roots.traits,
-            &roots.defaults,
+            &roots.sources.defaults,
             locations,
             &mut roots.syntax,
             declarations,
@@ -643,7 +679,7 @@ fn prepare_mixin_roots(
             order,
             parents,
             &roots.exclusions,
-            &mut roots.defaults,
+            &mut roots.sources,
             |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
             operation::is_relationship_trait,
         );
@@ -687,10 +723,9 @@ fn assemble_model<'d, E>(
     let PreparedRoots {
         traits,
         exclusions,
-        mut defaults,
+        mut sources,
         mut remaining,
         mut syntax,
-        mut enum_values,
     } = prepare_mixin_roots(
         files,
         &file_state,
@@ -702,14 +737,11 @@ fn assemble_model<'d, E>(
     );
     let mut resolver = target::Resolver::new(&declarations, folded_ids);
     let mut io_uses = operation::IoUses::default();
-    for (file_index, (&(source, document), state)) in files.iter().zip(&file_state).enumerate() {
+    for (file_index, ((&(source, document), state), findings)) in
+        files.iter().zip(&file_state).zip(&mut syntax).enumerate()
+    {
         let file = state.resolver(file_index, source, &declarations, &traits, &relationships);
-        file.resolve_shapes(
-            document,
-            &mut resolver,
-            &mut io_uses,
-            &mut syntax[file_index],
-        );
+        file.resolve_shapes(document, &mut resolver, &mut io_uses, findings);
     }
     // Target conflicts can reject annotations in any file. Settle the slots
     // before merging those annotations with independent member applies.
@@ -743,60 +775,59 @@ fn assemble_model<'d, E>(
             &early,
             &rejected,
             &mut remaining,
-            &mut defaults,
+            &mut sources,
             &mut syntax,
         );
         expansion.locate_member_trait_diagnostics(&declarations, &rejected, &mut syntax);
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
     expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
-    let (traits, _) = remaining.finish(&mut defaults, &mut enum_values);
+    let (traits, _) = remaining.finish(&mut sources);
     for (target, values) in traits {
         model.traits.entry(target).or_default().extend(values);
     }
-    // Do not copy unrelated trait payloads into consumers before strict
-    // assembly has had a chance to stop at a syntax or expansion error.
     mixins::inherit_shape_traits(
         &mut model.traits,
         &order,
         &parents,
         &exclusions,
-        &mut defaults,
+        &mut sources,
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id| !operation::is_relationship_trait(id),
     );
-    validate_expansion(
-        &mut model,
-        &mut ordered,
-        expansion,
-        &mut defaults,
-        &mut enum_values,
+    let case_conflicts =
+        validate_expansion(&mut model, &mut ordered, &mut expansion, &mut sources, emit)?;
+    entities.check(&model, &declarations, emit)?;
+    model.check_indexes(
+        |id| expansion.target_range(id, &declarations, &rejected),
+        &sources,
+        &case_conflicts,
         emit,
     )?;
-    entities.check(&model, &declarations, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }
 
-fn validate_expansion<E>(
+fn validate_expansion<'a, E>(
     model: &mut Model,
-    ordered: &mut [(&str, aggregate::Aggregate<'_>)],
-    expansion: mixins::Expansion<'_>,
-    defaults: &mut defaults::Sources,
-    enum_values: &mut BTreeMap<String, SourceRange>,
+    ordered: &'a mut [(&str, aggregate::Aggregate<'_>)],
+    expansion: &mut mixins::Expansion<'_>,
+    sources: &mut ValidationSources,
     emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
-    defaults.incomplete_mixins = expansion.incomplete;
-    for (id, inheritance) in expansion.members {
-        model.inherit_member_traits(id, &inheritance, defaults);
+) -> Result<aggregate::MemberCaseConflicts<'a>, E> {
+    sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
+    for (id, inheritance) in expansion.members.drain(..) {
+        model.inherit_member_traits(id, &inheritance, sources);
     }
     for (_, aggregate) in &mut *ordered {
         aggregate.align_members(&model.shapes);
     }
+    let defaults = &sources.defaults;
     model.infer_enum_values(&defaults.failed_enum_values, &defaults.incomplete_mixins);
-    let checked = model.check_enums(ordered, enum_values, defaults, emit)?;
-    model.check_aggregates(ordered, defaults, emit)?;
-    model.check_defaults(ordered, defaults, &checked, emit)
+    let checked = model.check_enums(ordered, &sources.enum_values, defaults, emit)?;
+    let case_conflicts = model.check_aggregates(ordered, defaults, emit)?;
+    model.check_defaults(ordered, defaults, &checked, emit)?;
+    Ok(case_conflicts)
 }
 
 fn emit_file_diagnostics<E>(
@@ -864,7 +895,7 @@ impl<'d> FileResolver<'_, 'd> {
         early: &traits::EarlyRoots<'_>,
         rejected: &HashSet<String>,
         remaining: &mut traits::Applications,
-        defaults: &mut defaults::Sources,
+        sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let applications = traits::Applications::collect(
@@ -885,7 +916,7 @@ impl<'d> FileResolver<'_, 'd> {
             }),
             |id| self.has_trait(id, TRAIT_ID),
             self.declarations,
-            defaults,
+            sources,
             diagnostics,
         );
         self.check_trait_definitions(diagnostics);

@@ -5,10 +5,14 @@ use std::convert::Infallible;
 use rusty_smithy_ast::{
     Document, EnumKind, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
 };
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
-    MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, defaults, enums, metadata,
+    MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
+    enums,
+    indexes::{IDX, INDEXED, TRACKED, classify_application},
+    metadata,
     mixins::{MIXIN, Parents},
     operation, prelude, shape_id,
 };
@@ -214,10 +218,15 @@ fn collect_local_traits(
     }
 }
 
-fn index_trait(index: &SpannedText) -> Trait {
-    Trait {
+fn index_trait(index: &SpannedText) -> Option<Trait> {
+    if !matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
+        || index.value.parse::<i32>().is_err()
+    {
+        return None;
+    }
+    Some(Trait {
         id: SpannedText {
-            value: "smithy.protocols#idx".into(),
+            value: IDX.into(),
             span: index.span.clone(),
         },
         value: Some(Node {
@@ -225,6 +234,43 @@ fn index_trait(index: &SpannedText) -> Trait {
             span: index.span.clone(),
         }),
         span: index.span.clone(),
+    })
+}
+
+// Numeric trait equality can discard the original spelling.
+fn should_keep_failure(id: &str) -> bool {
+    matches!(id, defaults::ID | ENUM_VALUE | MIXIN) || TRACKED.contains(&id)
+}
+
+fn check_before_merge(
+    id: &str,
+    target: &str,
+    value: &Value,
+    declarations: &Declarations<'_>,
+) -> Option<Kind> {
+    match id {
+        IDX if matches!(value, Value::Number(text) if !is_valid_number(text)) => {
+            Some(Kind::IndexRange(target.into()))
+        }
+        defaults::ID => defaults::check_number(target, value),
+        ENUM_VALUE => {
+            let member_shape = target
+                .split_once('$')
+                .and_then(|(root, _)| declarations.get(root))
+                .map(|declaration| &declaration.shape.kind);
+            match member_shape {
+                Some(ShapeKind::Enum {
+                    kind: EnumKind::Integer,
+                    ..
+                }) => enums::integer_value(target, Some(value)).err(),
+                Some(ShapeKind::Enum {
+                    kind: EnumKind::String,
+                    ..
+                }) => None,
+                _ => Some(Kind::InvalidEnumValueTarget(target.into())),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -318,7 +364,7 @@ impl Applications {
         applications: impl IntoIterator<Item = Application>,
         mut is_trait: impl FnMut(&str) -> bool,
         declarations: &Declarations<'_>,
-        defaults: &mut defaults::Sources,
+        sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for Application {
@@ -341,36 +387,13 @@ impl Applications {
                         .entry(target)
                         .or_insert((file_index, location));
                 } else {
-                    defaults.record_failure(&id, target);
+                    sources.record_failure(&id, target);
                 }
                 continue;
             };
-            // Numeric trait equality can discard the original spelling.
-            let invalid = if id == defaults::ID {
-                defaults::check_number(&target, &value).map(|kind| (defaults::ID, kind))
-            } else if id == ENUM_VALUE {
-                let member_shape = target
-                    .split_once('$')
-                    .and_then(|(root, _)| declarations.get(root))
-                    .map(|declaration| &declaration.shape.kind);
-                match member_shape {
-                    Some(ShapeKind::Enum {
-                        kind: EnumKind::Integer,
-                        ..
-                    }) => enums::integer_value(&target, Some(&value)).err(),
-                    Some(ShapeKind::Enum {
-                        kind: EnumKind::String,
-                        ..
-                    }) => None,
-                    _ => Some(Kind::InvalidEnumValueTarget(target.clone())),
-                }
-                .map(|kind| (ENUM_VALUE, kind))
-            } else {
-                None
-            };
-            if let Some((trait_id, kind)) = invalid {
+            if let Some(kind) = check_before_merge(&id, &target, &value, declarations) {
                 if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
-                    defaults.record_failure(trait_id, target);
+                    sources.record_failure(&id, target);
                 }
                 diagnostics.push(Diagnostic {
                     kind,
@@ -399,15 +422,33 @@ impl Applications {
                     let _ = entry.insert((value, location));
                 }
                 Entry::Occupied(mut entry) => {
+                    // The index pass only sees the retained value.
+                    let (constructible, error) = classify_application(entry.key(), &target, &value);
                     if !entry.get_mut().0.merge_trait(value, Some(kind)) {
                         diagnostics.push(Diagnostic {
                             kind: Kind::TraitConflict {
-                                target,
+                                target: target.clone(),
                                 trait_id: entry.key().clone(),
                             },
-                            primary: location,
+                            primary: location.clone(),
                             related: Some(entry.get().1.clone()),
                         });
+                        sources.dispute_index_trait(entry.key(), target.clone());
+                        let conflicts = match entry.key().as_str() {
+                            IDX => &mut sources.conflicting_indexes,
+                            INDEXED => &mut sources.conflicting_policies,
+                            _ => continue,
+                        };
+                        if constructible {
+                            conflicts.entry(target).or_default().push(location.clone());
+                        }
+                        if let Some(kind) = error {
+                            diagnostics.push(Diagnostic {
+                                kind,
+                                primary: location,
+                                related: None,
+                            });
+                        }
                     }
                 }
             }
@@ -416,9 +457,14 @@ impl Applications {
 
     pub(super) fn finish(
         self,
-        defaults: &mut defaults::Sources,
-        enum_values: &mut BTreeMap<String, SourceRange>,
+        sources: &mut ValidationSources,
     ) -> (BTreeMap<String, Traits>, MixinLocations) {
+        let ValidationSources {
+            defaults,
+            enum_values,
+            indexes,
+            ..
+        } = sources;
         let traits = self
             .values
             .into_iter()
@@ -430,6 +476,16 @@ impl Applications {
                 ] {
                     if let Some((_, location)) = values.get(id) {
                         drop(spans.insert(target.clone(), location.clone()));
+                    }
+                }
+                for id in [IDX, INDEXED] {
+                    if let Some((_, location)) = values.get(id) {
+                        drop(
+                            indexes
+                                .entry(id.into())
+                                .or_default()
+                                .insert(target.clone(), location.clone()),
+                        );
                     }
                 }
                 (
@@ -567,12 +623,7 @@ impl File<'_> {
                 is_user_trait_reference: false,
             });
         }
-        let shorthand = index
-            .filter(|index| {
-                matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
-                    && index.value.parse::<i32>().is_ok()
-            })
-            .map(index_trait);
+        let shorthand = index.and_then(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
             if !self.includes(&id) {
@@ -623,7 +674,7 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), kind, diagnostics);
-            if value.is_none() && !matches!(id.as_str(), defaults::ID | ENUM_VALUE | MIXIN) {
+            if value.is_none() && !should_keep_failure(&id) {
                 continue;
             }
             applications.push(Application {
@@ -637,10 +688,21 @@ impl File<'_> {
             });
         }
         if let (Some(index), None) = (index, shorthand) {
+            let location = SourceRange::new(source, &index.span);
             diagnostics.push(Diagnostic {
                 kind: Kind::InvalidMemberIndex,
-                primary: SourceRange::new(source, &index.span),
+                primary: location.clone(),
                 related: None,
+            });
+            // Keep the failure subject to the same override filtering as a valid index.
+            applications.push(Application {
+                target: target.to_owned(),
+                id: IDX.into(),
+                value: None,
+                is_apply: false,
+                location,
+                kind: "integer",
+                is_user_trait_reference: false,
             });
         }
     }
