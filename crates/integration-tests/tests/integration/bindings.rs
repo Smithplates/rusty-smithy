@@ -122,7 +122,6 @@ fn binds_eligible_targets_before_they_are_resolved(body: &str, shape: &str, targ
 #[test_case("structure S {$id}", "$id", &Kind::MissingElision("id".into()); "unbound")]
 #[test_case("list S {$member}", "$member", &Kind::MissingElision("member".into()); "unresolved is not absent")]
 #[test_case("union S {$id}", "$id", &Kind::MissingElision("id".into()); "unresolved is not empty")]
-#[test_case("@mixin structure M {id: String}\nstructure S with [M] {$Id}", "$Id", &Kind::MissingElision("Id".into()); "case sensitive mixin lookup")]
 #[test_case("@mixin resource M {}\nstructure S for M {}", "M", &Kind::MixinTarget("ns#M".into()); "direct resource mixin binding")]
 #[test_case("operation O {input := for R {$Id}}\nresource R {identifiers: {id: String}}", "$Id", &Kind::MissingElision("Id".into()); "case sensitive inline lookup")]
 #[test_case("operation O {output := for R {$missing}}\nresource R {}", "$missing", &Kind::MissingElision("missing".into()); "missing output property")]
@@ -142,6 +141,26 @@ fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
         assemble(&[("api", &doc)]).unwrap_err().span,
         finding.primary.span
     );
+}
+
+#[test]
+fn mixin_lookup_reports_mismatched_case_at_elision() {
+    let source = format!("{HEADER}@mixin structure M {{id: String}}\nstructure S with [M] {{$Id}}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [elision, case] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(elision.kind, Kind::MissingElision("Id".into()));
+    assert_eq!(&source[elision.primary.span.clone()], "$Id");
+    assert_eq!(assemble(&files).unwrap_err().span, elision.primary.span);
+    assert_eq!(
+        case.kind,
+        Kind::MemberCaseConflict("ns#S$Id".into(), "ns#S$id".into())
+    );
+    assert_eq!(&source[case.primary.span.clone()], "Id");
 }
 
 #[test_case("Get", Some("other#Get"); "imported leaf")]
@@ -431,6 +450,53 @@ fn reports_conflict_between_resolved_unit_and_string(clause: &str) {
     assert_eq!(invalid_unit.kind, Kind::UnitTarget("ns#A$id".into()));
     assert_eq!(&source[invalid_unit.primary.span.clone()], "Unit");
     assert_eq!(assemble(&files).unwrap_err().span, conflict.primary.span);
+}
+
+#[test]
+fn inherited_input_is_not_a_resource_elision_candidate() {
+    let source = format!(
+        "{HEADER}@mixin @input structure Base {{}}\n\
+         structure Input with [Base] {{}}\n\
+         resource R {{properties: {{id: Input}}}}\n\
+         @mixin structure M {{id: String}}\n\
+         structure S for R with [M] {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [finding, unused] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        finding.kind,
+        Kind::InvalidRelationship {
+            property: "properties",
+            target: "ns#Input".into()
+        }
+    );
+    assert_eq!(unused.kind, Kind::InvalidResourceField("id".into()));
+    assert_eq!(&source[finding.primary.span.clone()], "Input");
+    assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+}
+
+#[test_case("structure S for R with [M] {$id}"; "resource-bound consumer")]
+#[test_case("structure S with [Keys M] {$id}"; "elided mixin consumer")]
+fn conflicting_elision_blocks_inherited_input_trait(consumer: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}}}}\n\
+         @mixin structure Keys for R {{$id}}\n\
+         @mixin @input structure M {{id: Integer}}\n\
+         {consumer}\nstructure View {{value: S}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(finding.kind, Kind::ConflictingElision { .. }));
+    assert_eq!(&source[finding.primary.span.clone()], "$id");
+    assert_eq!(&source[finding.related.as_ref().unwrap().span.clone()], "M");
 }
 
 #[test_case("structure S for R with [A] {$id}", None; "unresolved resource target")]

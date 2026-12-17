@@ -17,6 +17,28 @@ const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.jso
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
+#[test_case("Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()); "unknown field target")]
+#[test_case("Op", &DiagnosticKind::InvalidRelationship { property: "identifiers", target: "example#Op".into() }; "operation field target")]
+fn unresolved_resource_field_does_not_require_index(target: &str, expected: &DiagnosticKind) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#idx\noperation Op {{}}\n\
+         resource R {{ identifiers: {{ id: {target} }} }}\n\
+         structure S for R {{ $id @idx(1) other: String }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(&error.kind, expected);
+    assert_eq!(error.primary.source, "doc");
+    assert_eq!(&source[error.primary.span.clone()], target);
+    assert_eq!(assemble(&files).unwrap_err(), error.clone().into());
+}
+
 #[test_case("2.0", "1"; "explicit 2.0")]
 #[test_case("2", "1"; "bare 2")]
 #[test_case("2.1", "\"2.1\""; "public 2.1 gate")]
@@ -153,25 +175,25 @@ fn missing_index_marks_elision(body: &str, file: &str) {
     assert_missing_index_location(
         PROTOCOL,
         &source,
-        ("keys", &base),
+        &[("keys", &base)],
         "example#Record$id",
         (file, "$id"),
     );
 }
 
-#[test_case("", "1"; "shorthand alone")]
-#[test_case("@smithy.protocols#idx(1)", "1"; "equal absolute application")]
-#[test_case("@idx(1)", "1"; "equal imported application")]
-fn coalesces_matching_indexes(annotation: &str, digits: &str) {
+#[test_case(""; "shorthand alone")]
+#[test_case("@smithy.protocols#idx(1)"; "equal absolute application")]
+#[test_case("@idx(1)"; "equal imported application")]
+fn coalesces_matching_indexes(annotation: &str) {
     let source = EXPLICIT
         .replace("@required", annotation)
-        .replace("@idx(1)\n    name", &format!("{digits}. name"));
-    let doc = indexed(&source, digits);
+        .replace("@idx(1)\n    name", "1. name");
+    let doc = indexed(&source, "1");
     let idx = parse_document(IDX).unwrap();
     let model = assemble(&[("idx", &idx), ("doc", &doc)]).unwrap();
     assert_eq!(
         model.traits["example#Record$name"]["smithy.protocols#idx"],
-        MetadataValue::Number(digits.into())
+        MetadataValue::Number("1".into())
     );
 }
 
@@ -268,6 +290,70 @@ fn rejects_indexed_outside_service() {
     );
 }
 
+#[test_case(include_str!("../../fixtures/protocol-index/service.smithy"), "example#Catalog"; "before checking service closure")]
+#[test_case("namespace example\nuse smithy.protocols#indexed\n@mixin @indexed service Parent {}\nservice Child with [Parent] {}", "example#Parent"; "only at original mixin")]
+fn rejects_numeric_indexed_in_idl(source: &str, target: &str) {
+    let source = source.replace("@indexed", "@indexed(7)");
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::InvalidIndexedValue(target.into())
+    );
+    assert_eq!(error.primary.source, "doc");
+    assert_eq!(&source[error.primary.span.clone()], "@indexed(7)");
+}
+
+#[test_case("", ""; "direct service")]
+#[test_case(r#""smithy.api#mixin": {},"#, r#","example#Child": {"type": "service", "mixins": [{"target": "example#Parent"}]}"#; "only at original mixin")]
+fn rejects_numeric_indexed_in_json(mixin: &str, consumer: &str) {
+    let json = format!(
+        r#"{{
+        "smithy": "2.0",
+        "shapes": {{
+            "smithy.protocols#indexed": {{
+                "type": "structure",
+                "traits": {{"smithy.api#trait": {{"selector": "service"}}}}
+            }},
+            "example#Parent": {{
+                "type": "service",
+                "traits": {{{mixin} "smithy.protocols#indexed": 7}}
+            }}{consumer}
+        }}
+    }}"#
+    );
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&json).unwrap_err(),
+        "indexed on example#Parent must be an object"
+    );
+}
+
+#[test]
+fn locates_overlapping_index_traits_independently() {
+    let source = "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\nuse smithy.protocols#indexed\nstructure S { @idx(0) @indexed name: String }";
+    let doc = parse_document(source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let [selector, range] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        selector.kind,
+        DiagnosticKind::IndexedTarget("example#S$name".into())
+    );
+    assert_eq!(&source[selector.primary.span.clone()], "@indexed");
+    assert_eq!(
+        range.kind,
+        DiagnosticKind::IndexRange("example#S$name".into())
+    );
+    assert_eq!(&source[range.primary.span.clone()], "@idx(0)");
+}
+
 #[test]
 fn shorthand_requires_external_protocol_definition() {
     let doc = indexed(SHORT, "1");
@@ -293,13 +379,15 @@ fn rejects_ineligible_index_targets(body: &str, id: &str) {
     assert_eq!(&source[error.primary.span.clone()], "@idx(1)");
 }
 
-#[test_case("@eventHeader header: String"; "header")]
-#[test_case("@eventPayload body: String"; "payload")]
-#[test_case("data: Data"; "streaming blob")]
-#[test_case("stream: Events"; "streaming union")]
-fn missing_index_exemptions(member: &str) {
+#[test_case("", "@eventHeader header: String"; "header")]
+#[test_case("", "@eventPayload body: String"; "payload")]
+#[test_case("@eventHeader header: String", ""; "inherited header")]
+#[test_case("@eventPayload body: String", ""; "inherited payload")]
+#[test_case("", "data: Data"; "streaming blob")]
+#[test_case("", "stream: Events"; "streaming union")]
+fn missing_index_exemptions(inherited: &str, local: &str) {
     let source = format!(
-        "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\n@streaming blob Data\n@streaming union Events {{ event: Record }}\nstructure Record {{ @idx(1) name: String {member} }}"
+        "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\n@streaming blob Data\n@streaming union Events {{ event: Record }}\n@mixin structure Fields {{ {inherited} }}\nstructure Record with [Fields] {{ @idx(1) name: String {local} }}"
     );
     let doc = parse_document(&source).unwrap();
     let idx = parse_document(IDX).unwrap();
@@ -310,35 +398,59 @@ fn missing_index_exemptions(member: &str) {
     );
 }
 
-#[test]
-fn missing_inherited_index_points_at_defining_file() {
-    assert_missing_index_location(
-        IDX,
-        "namespace example\nstructure Record with [base#Fields] { @smithy.protocols#idx(1) value: String }",
-        (
-            "fields",
-            "namespace base\n@mixin structure Fields { name: String }",
-        ),
-        "example#Record$name",
-        ("fields", "name"),
+#[test_case("", "x: String", "y: String", "", &[]; "mixin alone")]
+#[test_case("", "x: String", "@idx(1) y: String", "", &[DiagnosticKind::MissingIndex("example#A$x".into())]; "consumer index")]
+#[test_case("", "x: String", "y: String", "operation Read { input: A }\n@indexed service Api { version: \"1\", operations: [Read] }", &[DiagnosticKind::MissingIndex("example#A$x".into()), DiagnosticKind::MissingIndex("example#A$y".into())]; "indexed service")]
+#[test_case("for R", "$x", "y: String", "", &[]; "elided mixin alone")]
+#[test_case("for R", "$x", "@idx(1) y: String", "", &[DiagnosticKind::MissingIndex("example#A$x".into())]; "elided mixin with consumer index")]
+fn idl_mixin_index_stays_on_its_declaration(
+    binding: &str,
+    target: &str,
+    member: &str,
+    service: &str,
+    missing: &[DiagnosticKind],
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#idx\nuse smithy.protocols#indexed\n\
+         resource R {{ identifiers: {{ x: String }} }}\n\
+         @mixin structure Z {binding} {{ @idx(1) {target} }}\nstructure A with [Z] {{ {member} }}\n{service}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    assert!(report.model.is_none());
+    let (selector, missing_indexes) = report.diagnostics.split_last().unwrap();
+    assert_eq!(
+        selector.kind,
+        DiagnosticKind::IndexTarget("example#Z$x".into())
+    );
+    assert_eq!(selector.primary.span.start, source.find("@idx(1)").unwrap());
+    assert_eq!(&source[selector.primary.span.clone()], "@idx(1)");
+    assert_eq!(
+        missing_indexes
+            .iter()
+            .map(|d| d.kind.clone())
+            .collect::<Vec<_>>(),
+        missing
     );
 }
 
 fn assert_missing_index_location(
     protocol: &str,
     source: &str,
-    (mixin_file, mixin_source): (&str, &str),
+    mixins: &[(&str, &str)],
     member: &str,
     (file, token): (&str, &str),
 ) {
     let record = parse_document(source).unwrap();
-    let mixin = parse_document(mixin_source).unwrap();
     let protocol = parse_document(protocol).unwrap();
-    let report = assemble_with_diagnostics(&[
-        ("protocol", &protocol),
-        ("record", &record),
-        (mixin_file, &mixin),
-    ]);
+    let parsed: Vec<_> = mixins
+        .iter()
+        .map(|&(name, input)| (name, parse_document(input).unwrap()))
+        .collect();
+    let mut files = vec![("protocol", &protocol), ("record", &record)];
+    files.extend(parsed.iter().map(|(name, doc)| (*name, doc)));
+    let report = assemble_with_diagnostics(&files);
     let [error] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
@@ -347,9 +459,137 @@ fn assert_missing_index_location(
     let input = if file == "record" {
         source
     } else {
-        mixin_source
+        mixins.iter().find(|(name, _)| *name == file).unwrap().1
     };
-    assert_eq!(&input[error.primary.span.clone()], token);
+    let start = input.rfind(token).unwrap();
+    assert_eq!(error.primary.span, start..start + token.len());
+}
+
+#[test]
+fn json_mixin_index_does_not_activate_consumer() {
+    let json = r#"{
+        "smithy": "2.0",
+        "shapes": {
+            "smithy.protocols#idx": {
+                "type": "integer",
+                "traits": {"smithy.api#trait": {"selector": "structure > member"}}
+            },
+            "example#Z": {
+                "type": "structure",
+                "traits": {"smithy.api#mixin": {}},
+                "members": {
+                    "x": {"target": "smithy.api#String", "traits": {"smithy.protocols#idx": 1}}
+                }
+            },
+            "example#A": {
+                "type": "structure",
+                "mixins": [{"target": "example#Z"}],
+                "members": {"y": {"target": "smithy.api#String"}}
+            }
+        }
+    }"#;
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(json).unwrap_err(),
+        "idx cannot target example#Z$x"
+    );
+}
+
+#[test_case("base#A", "first"; "single parent")]
+#[test_case("base#A, base#B, base#A", "second"; "repeated parent preserves later distinct span")]
+fn missing_inherited_index_points_at_defining_file(parents: &str, expected_source: &str) {
+    let first = "namespace base\n@mixin structure A { name: String }";
+    let second = "namespace base\n@mixin structure B {\n    name: String\n}";
+    assert_missing_index_location(
+        IDX,
+        &format!(
+            "namespace example\nstructure Record with [{parents}] {{ @smithy.protocols#idx(1) value: String }}"
+        ),
+        &[("first", first), ("second", second)],
+        "example#Record$name",
+        (expected_source, "name"),
+    );
+}
+
+#[test_case(false, "@idx(1)", None; "consumer apply completes inherited service closure")]
+#[test_case(false, "@idx(2)", Some(("@idx(2)", DiagnosticKind::IndexGap("example#Request$name".into(), 1, 1))); "consumer apply locates inherited member gap")]
+#[test_case(false, "", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "indexed service checks inherited operation")]
+#[test_case(true, "", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "inherited indexed activates consumer closure")]
+fn checks_indexes_through_inherited_service_operation(
+    inherit_indexed: bool,
+    annotation: &str,
+    expected: Option<(&str, DiagnosticKind)>,
+) {
+    let (policy, consumer) = if inherit_indexed {
+        ("@indexed", "")
+    } else {
+        ("", "@indexed")
+    };
+    let application = if annotation.is_empty() {
+        String::new()
+    } else {
+        format!("apply Request$name {annotation}")
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+use smithy.protocols#idx
+use smithy.protocols#indexed
+@mixin structure Fields {{ name: String }}
+structure Request with [Fields] {{}}
+operation Read {{ input: Request }}
+@mixin {policy} service Policy {{}}
+@mixin service Routes {{ operations: [Read] }}
+{consumer} service Api with [Policy, Routes] {{}}
+{application}"#
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    if let Some((span, kind)) = expected {
+        assert!(report.model.is_none());
+        let [error] = report.diagnostics.as_slice() else {
+            panic!("{:?}", report.diagnostics);
+        };
+        assert_eq!(error.kind, kind);
+        assert_eq!(error.primary.source, "doc");
+        assert_eq!(&source[error.primary.span.clone()], span);
+    } else {
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let model = report.model.unwrap();
+        assert_eq!(
+            rusty_smithy_serialization::from_json_ast(&to_json_ast(&model).unwrap()).unwrap(),
+            model
+        );
+    }
+}
+
+#[test_case(r#","example#Request$name":{"type":"apply","traits":{"smithy.protocols#idx":1}}"#, None; "apply completes inherited service closure")]
+#[test_case("", Some("missing idx on example#Request$name"); "inherited policy requires an index")]
+fn json_checks_indexes_after_mixin_and_apply_expansion(application: &str, expected: Option<&str>) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "smithy.protocols#idx":{{"type":"integer","traits":{{"smithy.api#trait":{{}}}}}},
+            "smithy.protocols#indexed":{{"type":"structure","traits":{{"smithy.api#trait":{{}}}}}},
+            "example#Fields":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                "members":{{"name":{{"target":"smithy.api#String"}}}}}},
+            "example#Request":{{"type":"structure","mixins":[{{"target":"example#Fields"}}]}},
+            "example#Read":{{"type":"operation","input":{{"target":"example#Request"}}}},
+            "example#Policy":{{"type":"service",
+                "traits":{{"smithy.api#mixin":{{}},"smithy.protocols#indexed":{{}}}}}},
+            "example#Api":{{"type":"service","mixins":[{{"target":"example#Policy"}}],
+                "operations":[{{"target":"example#Read"}}]}}{application}
+        }}}}"#
+    );
+    let result = rusty_smithy_serialization::from_json_ast(&json);
+    if let Some(expected) = expected {
+        assert_eq!(result.unwrap_err(), expected);
+    } else {
+        let model = result.unwrap();
+        assert_eq!(
+            model.traits["example#Request$name"]["smithy.protocols#idx"],
+            MetadataValue::Number("1".into())
+        );
+    }
 }
 
 #[test]

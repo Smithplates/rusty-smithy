@@ -65,6 +65,7 @@ impl<'a> Resolver<'a, '_> {
         let scope = Scope::File { namespace, imports };
         let binding = crate::binding::Binding::resolve(
             shape,
+            id,
             source,
             scope,
             self.declarations,

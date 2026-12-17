@@ -131,7 +131,8 @@ maps absolute IDs to contextual names without changing targets. Shared errors
 stay on the service. `ModelVisitor::visit_entity` borrows either definition.
 
 Service mixins combine operation, resource and error sets. Later parents
-override earlier renames and nonempty versions; local values take precedence.
+override earlier renames and defined versions, including `""`; local values
+take precedence.
 Resource mixins contribute traits only. Ordinary relationships cannot target
 mixins. IDL and JSON writers emit effective consumers.
 

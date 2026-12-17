@@ -123,11 +123,21 @@ impl Model {
 
     fn is_trait_with_declaration(&self, id: &str, is_declared: bool) -> bool {
         prelude::lookup(id).is_some_and(|shape| shape.is_public && shape.is_trait)
-            || is_declared
-                && self
-                    .traits
-                    .get(id)
-                    .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+            || is_declared && self.has_trait_definition(id)
+    }
+
+    fn has_trait_definition(&self, id: &str) -> bool {
+        self.traits
+            .get(id)
+            .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+    }
+
+    /// Whether the effective traits mark this shape as a mixin.
+    #[must_use]
+    pub fn is_mixin(&self, id: &str) -> bool {
+        self.traits
+            .get(id)
+            .is_some_and(|traits| traits.contains_key(mixins::MIXIN))
     }
 
     /// Visit metadata by key, then user shapes by absolute ID.
@@ -149,15 +159,22 @@ impl Model {
             } else if let Some(entity) = shape.entity() {
                 visitor.visit_entity(id, entity)?;
             } else {
-                let members = MemberIter {
-                    id,
-                    members: shape.members().iter(),
-                    traits: &self.traits,
-                };
-                visitor.visit_aggregate(id, shape.keyword(), members)?;
+                visitor.visit_aggregate(id, shape.keyword(), self.member_iter(id, shape))?;
             }
         }
         Ok(())
+    }
+
+    fn member_iter<'model>(
+        &'model self,
+        id: &'model str,
+        shape: &'model ResolvedShape,
+    ) -> MemberIter<'model> {
+        MemberIter {
+            id,
+            members: shape.members().iter(),
+            traits: &self.traits,
+        }
     }
 }
 
@@ -401,30 +418,36 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     };
     // Keep direct origins for schema validation, which reports each application once.
     let mut effective_origins = mixins::TraitOrigins::new(&origins);
-    mixins::inherit_shape_traits(
-        &mut resolver.model.traits,
+    let (selected, mixin_diagnostics) = mixins::select_idl_parents(
+        &mut resolver,
         &order,
         &mixins,
-        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+        files,
+        &bindings,
         &mut effective_origins,
     );
     applications.check_definitions(&resolver.model, emit)?;
     let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
-    let mut model = resolver.model;
-    mixins::expand(
-        &mut model,
-        &order,
-        &mixins,
+    let target::Resolver {
+        mut model, ordered, ..
+    } = resolver;
+    for diagnostic in mixin_diagnostics {
+        emit(diagnostic)?;
+    }
+    model.inherit_members(&selected, &mut effective_origins);
+    mixins::index_selected_members(&selected, &mut declarations);
+    model.check_enums(&ordered, &origins, emit)?;
+    entities.check(
+        &model,
         &declarations,
-        &mut effective_origins,
+        entity::CheckPhase::ResourceFields,
         emit,
     )?;
-    model.check_enums(&resolver.ordered, &origins, emit)?;
     model.check_indexes(&declarations, &origins, emit)?;
-    model.check_aggregates(&resolver.ordered, emit)?;
-    model.check_defaults(&resolver.ordered, &origins, emit)?;
+    model.check_aggregates(&ordered, emit)?;
+    model.check_defaults(&ordered, &origins, emit)?;
     model.check_trait_values(&origins, emit)?;
-    entities.check(&model, &declarations, emit)?;
+    entities.check(&model, &declarations, entity::CheckPhase::Remaining, emit)?;
     model.check_conflicts(&effective_origins, &declarations, &io_uses, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)

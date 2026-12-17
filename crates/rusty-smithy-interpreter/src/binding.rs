@@ -4,7 +4,7 @@ use rusty_smithy_ast::Shape;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, target::Resolver,
+    SourceRange, mixins::is_private_from, target::Resolver,
 };
 
 pub(super) enum Binding<'a> {
@@ -16,6 +16,7 @@ pub(super) enum Binding<'a> {
 impl<'a> Binding<'a> {
     pub(super) fn resolve<E>(
         shape: &'a Shape,
+        owner: &str,
         source: &str,
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
@@ -31,12 +32,10 @@ impl<'a> Binding<'a> {
         let kind = if model.is_mixin(&target) {
             Kind::MixinTarget(target)
         } else if matches!(model.shapes.get(&target), Some(ResolvedShape::Resource(_))) {
-            let private = model
+            if !model
                 .traits
                 .get(&target)
-                .is_some_and(|t| t.contains_key("smithy.api#private"));
-            if !private
-                || matches!(scope, Scope::File { namespace, .. } if target.split_once('#').is_some_and(|(ns, _)| ns == namespace))
+                .is_some_and(|traits| is_private_from(traits, &target, owner))
             {
                 return Ok(Self::Resource(target, &text.span));
             }
@@ -75,7 +74,7 @@ impl<'a> Binding<'a> {
                 let Some(ResolvedShape::Resource(resource)) = resolver.model.shapes.get(id) else {
                     return Ok(None);
                 };
-                (Some(resource), Some(binding))
+                (Some(resource), Some((id, binding)))
             }
         };
         let identifier = resource.and_then(|r| r.identifiers.get(name));
@@ -85,10 +84,12 @@ impl<'a> Binding<'a> {
                 .declarations
                 .get(target)
                 .map(|d| d.shape.kind.keyword());
-            resolver
-                .model
-                .check_relationship(role, target, kind)
-                .is_ok()
+            related.is_some_and(|(id, _)| {
+                resolver
+                    .model
+                    .check_relationship(id, role, target, kind)
+                    .is_ok()
+            })
         };
         let kind = match (
             identifier.filter(|target| is_eligible("identifiers", target)),
@@ -109,7 +110,7 @@ impl<'a> Binding<'a> {
         emit(Diagnostic {
             kind,
             primary: SourceRange::new(source, span),
-            related: related.map(|binding| SourceRange::new(source, binding)),
+            related: related.map(|(_, binding)| SourceRange::new(source, binding)),
         })?;
         Ok(None)
     }
