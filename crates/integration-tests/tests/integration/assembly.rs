@@ -555,7 +555,7 @@ fn assembles_mixed_service(reverse: bool, bare: bool) {
     };
     assert_eq!(
         [filters.name.as_str(), query.name.as_str()],
-        ["filters", "query"]
+        ["searchFilters", "query"]
     );
     assert_eq!(query.target, "example.types#Label");
     assert_eq!(results.name, "results");
@@ -569,7 +569,7 @@ fn assembles_mixed_service(reverse: bool, bare: bool) {
     check_model_roundtrip(&files, &expected);
 }
 
-#[test_case("SearchInput$filters", "2"; "map precedes lower index")]
+#[test_case("SearchInput$searchFilters", "2"; "map precedes lower index")]
 #[test_case("SearchInput$query", "1"; "elided resource identifier")]
 #[test_case("SearchOutput$results", "1"; "shared output list")]
 fn mixed_wire_index(member: &str, index: &str) {
@@ -592,7 +592,7 @@ fn many_mixed_version_consumers_share_nested_collections(reverse: bool) {
     for index in (0..1024).rev() {
         writeln!(
             source,
-            "structure Batch{index} {{ filters: {{String: [Label]}} }}\r"
+            "structure Batch{index} {{ searchFilters: {{String: [Label]}} }}\r"
         )
         .unwrap();
         assert!(
