@@ -99,16 +99,7 @@ impl Model {
         {
             return finding;
         }
-        // The pinned public primitive aliases have only zero and false defaults.
-        let primitive = prelude::lookup(target)
-            .filter(|shape| shape.name.starts_with("Primitive"))
-            .map(|shape| {
-                if shape.kind == "boolean" {
-                    Value::Boolean(false)
-                } else {
-                    Value::Number("0".into())
-                }
-            });
+        let primitive = prelude::lookup(target).and_then(|shape| shape.primitive_default());
         if let Some(required) = self.default_value(target).or(primitive.as_ref())
             && !value.is_some_and(|v| metadata::are_equal(v, required))
         {
