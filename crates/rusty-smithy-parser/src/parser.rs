@@ -7,8 +7,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Annotations, Document, Member, Shape, ShapeKind, SimpleType, SpannedText, Statement,
-    StatementKind, Target, Version,
+    Annotations, Document, EnumKind, Member, Node, Shape, ShapeKind, SimpleType, SpannedText,
+    Statement, StatementKind, Target, Version,
 };
 
 use crate::lexer::{Kind, Token, next_token};
@@ -37,7 +37,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional controls and namespace
-/// statements, metadata, imports, scalar shapes, and named aggregates with explicit targets.
+/// statements, metadata, imports, scalar shapes, enums and named aggregates with explicit targets.
 /// Imports, annotations, apply statements and member targets remain unresolved.
 ///
 /// # Errors
@@ -315,7 +315,7 @@ impl<'a> Parser<'a> {
             "metadata" => return Err(self.error("expected metadata before namespace")),
             "use" if has_namespace => return Err(self.error("expected use before shapes")),
             "use" => return Err(self.error("expected namespace before use")),
-            "structure" | "list" | "map" | "union" => None,
+            "structure" | "list" | "map" | "union" | "enum" | "intEnum" => None,
             keyword => Some(
                 SimpleType::from_keyword(keyword)
                     .ok_or_else(|| self.error("expected supported shape type"))?,
@@ -334,7 +334,7 @@ impl<'a> Parser<'a> {
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), name_span.end)
         } else {
-            self.parse_aggregate(&self.source[keyword], choices)?
+            self.parse_member_shape(&self.source[keyword], choices)?
         };
         Ok(Statement {
             span: start..end,
@@ -346,14 +346,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_aggregate(
+    fn parse_member_shape(
         &mut self,
         keyword: &str,
         choices: &mut BlockChoices,
     ) -> Result<(ShapeKind, usize), ParseError> {
+        let enumeration = EnumKind::from_keyword(keyword);
         let documentation_start = self.documentation.len();
         self.skip_whitespace();
-        let _ = self.expect(Kind::LeftBrace, "expected opening brace for aggregate")?;
+        let _ = self.expect(Kind::LeftBrace, "expected opening brace")?;
         let mut members = Vec::new();
         let mut member_names = HashSet::new();
         loop {
@@ -362,7 +363,11 @@ impl<'a> Parser<'a> {
                 break;
             }
             let annotations = self.parse_annotations(choices)?;
-            let index = self.parse_member_index()?;
+            let index = if enumeration.is_some() {
+                None
+            } else {
+                self.parse_member_index()?
+            };
             let name = self.expect(Kind::Identifier, "expected member name")?;
             if !member_names.insert(&self.source[name.clone()]) {
                 return Err(ParseError {
@@ -370,12 +375,29 @@ impl<'a> Parser<'a> {
                     message: "duplicate member name",
                 });
             }
-            members.push(self.parse_member(name, annotations, index)?);
+            members.push(self.parse_member(
+                name,
+                annotations,
+                index,
+                enumeration.is_some(),
+                choices,
+            )?);
         }
-        let end = self
-            .expect(Kind::RightBrace, "expected closing brace for aggregate")?
-            .end;
+        if enumeration.is_some() && members.is_empty() {
+            return Err(self.error("expected enum member"));
+        }
+        let end = self.expect(Kind::RightBrace, "expected closing brace")?.end;
         let documentation = self.documentation.split_off(documentation_start);
+        if let Some(kind) = enumeration {
+            return Ok((
+                ShapeKind::Enum {
+                    kind,
+                    members,
+                    documentation,
+                },
+                end,
+            ));
+        }
         let kind = match keyword {
             "list" => ShapeKind::List {
                 members,
@@ -427,8 +449,48 @@ impl<'a> Parser<'a> {
         name: Range<usize>,
         annotations: Annotations,
         index: Option<SpannedText>,
+        is_enum: bool,
+        choices: &mut BlockChoices,
     ) -> Result<Member, ParseError> {
         self.skip_space();
+        let (target, end) = if is_enum {
+            let value = self.parse_enum_assignment(choices)?;
+            let end = value.as_ref().map_or(name.end, |node| node.span.end);
+            (Target::EnumValue(value), end)
+        } else {
+            self.parse_member_target()?
+        };
+        let start = index
+            .as_ref()
+            .map_or(name.start, |digits| digits.span.start);
+        Ok(Member {
+            span: annotations.traits.first().map_or(start, |t| t.span.start)..end,
+            index,
+            annotations,
+            name: self.name(name),
+            target,
+        })
+    }
+
+    fn parse_enum_assignment(
+        &mut self,
+        choices: &mut BlockChoices,
+    ) -> Result<Option<Node>, ParseError> {
+        if self.current.kind != Kind::Equals {
+            return Ok(None);
+        }
+        let _ = self.advance();
+        self.skip_space();
+        let value = self.parse_value(0, NodeContext::Ordinary, choices)?;
+        self.skip_space();
+        if self.current.kind == Kind::Comma {
+            let _ = self.advance();
+        }
+        self.require_statement_end()?;
+        Ok(Some(value))
+    }
+
+    fn parse_member_target(&mut self) -> Result<(Target, usize), ParseError> {
         let _ = self.expect(Kind::Colon, "expected colon after member name")?;
         self.skip_space();
         if matches!(self.current.kind, Kind::LeftBracket | Kind::LeftBrace)
@@ -449,16 +511,7 @@ impl<'a> Parser<'a> {
         if self.current.kind == Kind::Dollar {
             return Err(self.error("expected a root shape ID"));
         }
-        let start = index
-            .as_ref()
-            .map_or(name.start, |digits| digits.span.start);
-        Ok(Member {
-            span: annotations.traits.first().map_or(start, |t| t.span.start)..end,
-            index,
-            annotations,
-            name: self.name(name),
-            target,
-        })
+        Ok((target, end))
     }
 
     fn parse_controls(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
@@ -531,14 +584,25 @@ mod tests {
 
     use super::{Parser, ShapeKind, StatementKind, Version, parse_document, preview};
 
+    fn preview_members(input: &str, keyword: &str) -> Result<ShapeKind, super::ParseError> {
+        preview(input)
+            .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, choices))
+            .map(|(kind, _)| kind)
+    }
+
+    #[test_case("enum"; "string")]
+    #[test_case("intEnum"; "integer")]
+    fn rejects_index_on_enum_even_in_preview(keyword: &str) {
+        let error = preview_members("{ 1. A }", keyword).unwrap_err();
+        assert_eq!(error.message, "expected member name");
+    }
+
     #[test_case("1", " "; "one")]
     #[test_case("2147483648", "\t"; "signed overflow deferred")]
     #[test_case("123456789012345678901234567890", "  "; "unbounded syntax")]
     fn preserves_member_index(digits: &str, gap: &str) {
         let input = format!("{{ @required {digits}.{gap}name: String }}");
-        let (ShapeKind::Structure { members, .. }, _) = preview(&input)
-            .with_block_choices(|parser, choices| parser.parse_aggregate("structure", choices))
-            .unwrap()
+        let ShapeKind::Structure { members, .. } = preview_members(&input, "structure").unwrap()
         else {
             panic!("expected structure");
         };
@@ -560,9 +624,7 @@ mod tests {
     #[test_case("1. @required ", "@"; "trait after index")]
     fn rejects_invalid_member_index(prefix: &str, token: &str) {
         let input = format!("{{ {prefix}name: String }}");
-        let error = preview(&input)
-            .with_block_choices(|parser, choices| parser.parse_aggregate("structure", choices))
-            .unwrap_err();
+        let error = preview_members(&input, "structure").unwrap_err();
         assert_eq!(&input[error.span], token);
     }
 

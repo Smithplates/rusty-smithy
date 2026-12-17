@@ -6,11 +6,12 @@ use std::fmt;
 use std::ops::Range;
 
 use rusty_smithy_ast::{
-    Document, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
+    Document, EnumKind, Shape, ShapeKind, SimpleType, SpannedText, StatementKind, Target,
 };
 
 mod aggregate;
 mod diagnostic;
+mod enums;
 mod metadata;
 pub mod prelude;
 mod shape_id;
@@ -18,6 +19,7 @@ mod traits;
 use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
+pub use enums::{ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 
 /// Effective applications keyed by absolute trait ID.
@@ -64,7 +66,7 @@ pub trait ModelVisitor<'model> {
         Ok(())
     }
 
-    /// Visit an aggregate with its members and their effective traits in declaration order.
+    /// Visit an aggregate or enumeration with members and effective traits in declaration order.
     /// By default, forwards structures to [`Self::visit_structure`] and skips other kinds.
     ///
     /// # Errors
@@ -172,6 +174,8 @@ pub enum ResolvedShape {
     Simple(SimpleType),
     /// A structure with members in declaration order.
     Structure(Vec<ResolvedMember>),
+    /// Enum members target `smithy.api#Unit` and carry effective `enumValue` traits.
+    Enum(EnumKind, Vec<ResolvedMember>),
     /// An ordered collection with a `member` field.
     List(Vec<ResolvedMember>),
     /// A dictionary with `key` and `value` in declaration order.
@@ -181,11 +185,23 @@ pub enum ResolvedShape {
 }
 
 impl ResolvedShape {
+    fn from_members(kind: &ShapeKind, fields: Vec<ResolvedMember>) -> Self {
+        match kind {
+            ShapeKind::Simple(kind) => Self::Simple(*kind),
+            ShapeKind::Enum { kind, .. } => Self::Enum(*kind, fields),
+            ShapeKind::Structure { .. } => Self::Structure(fields),
+            ShapeKind::List { .. } => Self::List(fields),
+            ShapeKind::Map { .. } => Self::Map(fields),
+            ShapeKind::Union { .. } => Self::Union(fields),
+        }
+    }
+
     /// Smithy type name for IDL and JSON AST.
     #[must_use]
     pub const fn keyword(&self) -> &'static str {
         match self {
             Self::Simple(kind) => kind.keyword(),
+            Self::Enum(kind, _) => kind.keyword(),
             Self::Structure(_) => "structure",
             Self::List(_) => "list",
             Self::Map(_) => "map",
@@ -199,6 +215,7 @@ impl ResolvedShape {
         match self {
             Self::Simple(_) => &[],
             Self::Structure(fields)
+            | Self::Enum(_, fields)
             | Self::List(fields)
             | Self::Map(fields)
             | Self::Union(fields) => fields,
@@ -206,10 +223,10 @@ impl ResolvedShape {
     }
 }
 
-/// An aggregate member and its absolute target.
+/// A member and its absolute target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedMember {
-    /// Name local to the aggregate.
+    /// Name local to the containing shape.
     pub name: String,
     /// Absolute shape ID.
     pub target: String,
@@ -257,7 +274,8 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
 /// Findings follow declaration indexing, then each file's imports and
-/// source-ordered syntax diagnostics, then aggregate constraints and metadata.
+/// source-ordered syntax diagnostics, then enum values, aggregate constraints
+/// and metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -402,10 +420,9 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             emit(diagnostic)?;
         }
         let mut syntax = Vec::new();
-        let applications = traits::collect(
+        let applications = effective.collect(
             file_index,
-            source,
-            document,
+            (source, document),
             Scope::File {
                 namespace: namespace(document),
                 imports: &imports,
@@ -414,7 +431,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             &trait_definitions,
             &mut syntax,
         );
-        effective.merge(applications, &mut syntax);
+        effective.merge(applications, &declarations, &mut syntax);
         resolve_shapes(
             (source, document),
             &imports,
@@ -439,6 +456,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             emit(diagnostic)?;
         }
     }
+    effective.resolve_enums(&aggregates, &resolved, emit)?;
     let (traits, defaults) = effective.into_traits();
     let mut model = Model {
         shapes: resolved,
@@ -479,6 +497,7 @@ fn resolve_shapes<'a>(
         }
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
+        let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
         for member in members {
             let (text, target, root, import) = match &member.target {
                 Target::Absolute(text) => (
@@ -491,6 +510,14 @@ fn resolve_shapes<'a>(
                     let (id, root, import) =
                         resolve_relative_root(&text.value, namespace, imports, declarations);
                     (text, id, root, import)
+                }
+                Target::EnumValue(_) => {
+                    // Preserve members after a syntax diagnostic without inventing a target.
+                    fields.push(ResolvedMember {
+                        name: member.name.value.clone(),
+                        target: if is_enum { UNIT.into() } else { String::new() },
+                    });
+                    continue;
                 }
             };
             let diagnostic = match root.filter(|_| !is_member_id(&target)) {
@@ -520,13 +547,7 @@ fn resolve_shapes<'a>(
             if !matches!(shape.kind, ShapeKind::Simple(_)) {
                 aggregates.push((declared_id.as_str(), source, shape));
             }
-            let _ = entry.insert(match &shape.kind {
-                ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
-                ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
-                ShapeKind::List { .. } => ResolvedShape::List(fields),
-                ShapeKind::Map { .. } => ResolvedShape::Map(fields),
-                ShapeKind::Union { .. } => ResolvedShape::Union(fields),
-            });
+            let _ = entry.insert(ResolvedShape::from_members(&shape.kind, fields));
         }
     }
 }

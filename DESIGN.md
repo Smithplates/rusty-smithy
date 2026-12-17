@@ -50,8 +50,8 @@ definitions and general model validation are deferred.
 Both entry points run the same passes. `assemble` stops at the first
 finding, including warnings, and preserves `AssemblyError` formatting.
 `assemble_with_diagnostics` reports declaration findings globally, then each
-file's imports followed by its syntax findings in source order, then aggregate
-constraints in declaration order and finally metadata.
+file's imports followed by its syntax findings in source order, then enum values
+and aggregate constraints in declaration order, and finally metadata.
 First declarations and imports remain bound on collisions. Invalid metadata values do not
 participate in merges. Related ranges identify the original binding or value.
 

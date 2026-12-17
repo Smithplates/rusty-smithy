@@ -6,7 +6,9 @@ mod json;
 
 use std::collections::HashSet;
 
-use rusty_smithy_interpreter::{MetadataValue, Model, prelude};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedShape, prelude,
+};
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
 pub use idl::to_idl;
@@ -30,6 +32,10 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
             {
                 return Err(format!("invalid or repeated member {id}${}", member.name));
             }
+            if matches!(shape, ResolvedShape::Enum(..)) {
+                // Aggregate validation requires enum members to target Unit.
+                continue;
+            }
             if model.is_trait(&member.target) {
                 return Err(format!(
                     "trait {} cannot be a data target for {id}${}",
@@ -49,8 +55,24 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
     model
         .validate_aggregates()
         .map_err(|error| error.to_string())?;
+    for (id, shape) in &model.shapes {
+        if let ResolvedShape::Enum(kind, members) = shape {
+            let mut values = EnumValues::new(*kind);
+            for member in members {
+                let member_id = format!("{id}${}", member.name);
+                let value = model
+                    .traits
+                    .get(&member_id)
+                    .and_then(|traits| traits.get(ENUM_VALUE));
+                values
+                    .check(&member_id, value, ())
+                    .map_err(|(kind, _)| kind.to_string())?;
+            }
+        }
+    }
     for (target, traits) in &model.traits {
-        let exists = match target.split_once('$') {
+        let member = target.split_once('$');
+        let exists = match member {
             Some(member) => member_ids.contains(&member),
             None => model.shapes.contains_key(target),
         };
@@ -59,6 +81,13 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
         }
         if traits.is_empty() && !allow_empty_traits {
             return Err(format!("empty trait set for {target}"));
+        }
+        if traits.contains_key(ENUM_VALUE)
+            && !member.is_some_and(|(root, _)| {
+                matches!(model.shapes.get(root), Some(ResolvedShape::Enum(..)))
+            })
+        {
+            return Err(DiagnosticKind::InvalidEnumValueTarget(target.clone()).to_string());
         }
         for (id, value) in traits {
             if !model.is_trait(id) {

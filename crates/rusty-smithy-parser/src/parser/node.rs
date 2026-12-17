@@ -180,7 +180,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_value(
+    pub(super) fn parse_value(
         &mut self,
         depth: usize,
         context: NodeContext,
