@@ -301,7 +301,10 @@ fn ordinary_control_recovery_bounds_container_depth(depth: usize, message: &str,
 #[test_case("$x:#re\"ok\"\n$x:[\"\" \"abc\" !]\n", "2.1", 12..13, "duplicate control key"; "separated strings in malformed array")]
 #[test_case(HIDDEN_VERSION_AFTER_EMPTY_STRINGS, "2", 12..13, "duplicate control key"; "only real declaration after malformed array")]
 #[test_case(HIDDEN_VERSION_AFTER_ADJACENT_STRINGS, "2.1", 12..13, "duplicate control key"; "real declaration after block following adjacent strings")]
-fn duplicate_diagnostic_survives_control_value_recovery(
+#[test_case("$x:[#re\"ok\" \"\"\"abc\":0]\n", "2", 19..20, "expected node value"; "colon after adjacent ordinary strings with bare major")]
+#[test_case("$x:[#re\"ok\" \"\"\"abc\":0]\n", "2.1", 19..20, "expected node value"; "colon after adjacent ordinary strings with explicit minor")]
+#[test_case("$x:#re\"ok\"\n$x:[\"\"\"abc\":0]\n", "2.1", 12..13, "duplicate control key"; "duplicate before colon after adjacent ordinary strings")]
+fn diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
     span: std::ops::Range<usize>,

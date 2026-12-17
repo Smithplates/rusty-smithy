@@ -935,10 +935,11 @@ impl<'a> Parser<'a> {
                     offset = token.span.start + 2;
                 }
                 Kind::Quoted if self.source[token.span.start..].starts_with("\"\"\"") => {
-                    // Real blocks are already opaque to the lexer. Keep
-                    // separate strings when the array grammar allows them.
+                    // Ordinary array strings are already separate tokens.
+                    // Only a tag can reinterpret them as a malformed block.
                     if delimiters.last() != Some(&Kind::RightBracket)
-                        || !self.can_split_array_string(offset)
+                        || (tag_body_start == Some(token.span.start)
+                            && !self.can_split_array_string(offset))
                     {
                         // Keep an apparent malformed block opaque otherwise.
                         let (_, len) =
