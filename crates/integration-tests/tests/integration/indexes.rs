@@ -198,6 +198,81 @@ fn failed_index_suppresses_only_dependent_continuity_errors(body: &str, digits: 
     );
 }
 
+#[test_case(include_str!("../../fixtures/protocol-index/recovery.smithy"),
+    &DiagnosticKind::UnknownTraitValueTarget("example#Missing".into()); "unresolved first")]
+#[test_case("namespace example\nuse smithy.protocols#idx\n\
+    structure R { y: String, @idx(1) b: String, @idx(1) a: String, @idx(Missing) x: String }",
+    &DiagnosticKind::UnknownTraitValueTarget("example#Missing".into()); "unresolved last")]
+#[test_case(include_str!("../../fixtures/protocol-index/recovery-range.smithy"),
+    &DiagnosticKind::IndexRange("example#R$x".into()); "zero first")]
+#[test_case("namespace example\nuse smithy.protocols#idx\n\
+    structure R { y: String, @idx(1) b: String, @idx(1) a: String, @idx(0) x: String }",
+    &DiagnosticKind::IndexRange("example#R$x".into()); "zero last")]
+#[test_case("namespace example\nuse smithy.protocols#idx\n\
+    union R { @idx(1) b: String, @idx(1) a: String, @idx(\"bad\") x: String, y: String }",
+    &DiagnosticKind::IndexRange("example#R$x".into()); "non numeric union index")]
+fn failed_index_preserves_sibling_errors(source: &str, expected: &DiagnosticKind) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let [failure, missing, duplicate] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&failure.kind, expected);
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::MissingIndex("example#R$y".into())
+    );
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateIndex("example#R$b".into(), 1)
+    );
+    assert_eq!(
+        duplicate.primary.span.start,
+        source.find("@idx(1) b").unwrap()
+    );
+}
+
+#[test_case("Missing", false; "unresolved before consumer")]
+#[test_case("Missing", true; "unresolved after consumer")]
+#[test_case("0", false; "zero before consumer")]
+#[test_case("0", true; "zero after consumer")]
+fn failed_inherited_index_preserves_sibling_errors(value: &str, consumer_first: bool) {
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let consumer = parse_document(
+        "namespace example\nuse smithy.protocols#idx\n\
+        @mixin structure Fields { x: String, y: String }\n\
+        structure R with [Fields] { @idx(2) b: String, @idx(2) a: String }",
+    )
+    .unwrap();
+    let apply = parse_document(&format!(
+        "namespace example\nuse smithy.protocols#idx\napply R$x @idx({value})"
+    ))
+    .unwrap();
+    let mut files = [
+        ("protocol", &protocol),
+        ("apply", &apply),
+        ("consumer", &consumer),
+    ];
+    if consumer_first {
+        files.swap(1, 2);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [failure, missing, duplicate] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(failure.primary.source, "apply");
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::MissingIndex("example#R$y".into())
+    );
+    assert_eq!(missing.primary.source, "consumer");
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateIndex("example#R$b".into(), 2)
+    );
+}
+
 #[test_case("2147483648"; "first out of range")]
 #[test_case("99999999999999999999999999999"; "unbounded digits")]
 #[test_case("+1"; "leading plus")]
@@ -874,6 +949,14 @@ fn indexes_use_complete_mixin_members(
     assert!(request.iter().map(|d| &d.kind).eq(expected), "{request:?}");
 }
 
+#[test_case("@idx(Missing) field: String, other: String", "", &[
+    DiagnosticKind::UnknownTraitValueTarget("example#Missing".into()),
+    DiagnosticKind::MissingIndex("example#Request$other".into()),
+]; "indexed service requires sibling despite unresolved index")]
+#[test_case("other: String, @idx(0) field: String", "", &[
+    DiagnosticKind::IndexRange("example#Request$field".into()),
+    DiagnosticKind::MissingIndex("example#Request$other".into()),
+]; "indexed service requires sibling despite invalid range")]
 #[test_case("@eventHeader field: Speling", "string Spelling", &[DiagnosticKind::UnknownTarget("example#Speling".into())]; "unresolved header target")]
 #[test_case("@eventHeader field: Spelling", "string Spelling", &[]; "resolved header target is exempt")]
 #[test_case("@eventHeader field: Spelling", "float Spelling", &[DiagnosticKind::MissingIndex("example#Request$field".into())]; "resolved ineligible header requires index")]
