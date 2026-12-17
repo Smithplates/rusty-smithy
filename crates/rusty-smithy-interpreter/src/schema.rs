@@ -199,9 +199,7 @@ impl Model {
         mut report: impl FnMut(Option<usize>, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         // The protocol pass checks index values and the indexed marker's node type.
-        if id == crate::indexes::IDX
-            || id == crate::indexes::INDEXED && !crate::indexes::is_valid_indexed_value(value)
-        {
+        if id == crate::indexes::IDX || !crate::indexes::is_constructible_trait(id, value) {
             return Ok(());
         }
         let mut visitor = Visitor {

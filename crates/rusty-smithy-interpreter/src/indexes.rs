@@ -1,10 +1,10 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model,
-    ResolvedShape, SimpleType, SourceRange, Traits,
+    ResolvedShape, SimpleType, SourceRange, Traits, metadata::parse_exact_decimal_i32,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -12,8 +12,29 @@ pub(super) const INDEXED: &str = "smithy.protocols#indexed";
 // Trait ID, then target ID.
 pub(super) type IndexLocations = BTreeMap<String, BTreeMap<String, SourceRange>>;
 
-pub(super) fn is_valid_indexed_value(value: &MetadataValue) -> bool {
+fn is_valid_indexed_value(value: &MetadataValue) -> bool {
     matches!(value, MetadataValue::Object(_))
+}
+
+pub(super) fn is_constructible_trait(id: &str, value: &MetadataValue) -> bool {
+    match id {
+        IDX => parse_idx(value).is_some(),
+        INDEXED => is_valid_indexed_value(value),
+        _ => true,
+    }
+}
+
+fn parse_idx(value: &MetadataValue) -> Option<(i32, bool)> {
+    let MetadataValue::Number(number) = value else {
+        return None;
+    };
+    let is_decimal = number.contains(['.', 'e', 'E']);
+    let index = if is_decimal {
+        parse_exact_decimal_i32(number)?
+    } else {
+        number.parse().ok()?
+    };
+    Some((index, is_decimal))
 }
 
 fn check_index<E>(
@@ -22,13 +43,15 @@ fn check_index<E>(
     eligible: bool,
     emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
 ) -> Result<Option<u16>, E> {
+    let Some((index, is_decimal)) = parse_idx(value) else {
+        emit(id, Kind::IndexRange(id.into()))?;
+        return Ok(None);
+    };
     if !eligible {
         emit(id, Kind::IndexTarget(id.into()))?;
     }
-    let index = match value {
-        MetadataValue::Number(n) => n.parse::<u16>().ok().filter(|&n| n != 0),
-        _ => None,
-    };
+    // The provider accepts exact decimals; the integer trait definition does not.
+    let index = u16::try_from(index).ok().filter(|&n| n != 0 && !is_decimal);
     if index.is_none() {
         emit(id, Kind::IndexRange(id.into()))?;
     }
@@ -83,7 +106,7 @@ impl Model {
         &self,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut candidates = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
         let mut indexed_services = Vec::new();
         for (id, traits) in &self.traits {
             if let Some(value) = traits.get(INDEXED) {
@@ -97,10 +120,7 @@ impl Model {
             }
             if let Some(value) = traits.get(IDX) {
                 if let Some((root, _)) = id.split_once('$') {
-                    let _ = candidates
-                        .entry(root)
-                        .or_default()
-                        .insert(id.as_str(), value);
+                    let _ = candidates.entry(root).or_default().insert(id.as_str());
                 } else {
                     let _ = check_index(id, value, false, emit)?;
                 }
@@ -137,8 +157,8 @@ impl Model {
             }
             // Only applications matched to effective members can require continuity.
             invalid |= !applications.is_empty();
-            for (key, value) in applications {
-                let _ = check_index(key, value, false, emit)?;
+            for key in applications {
+                emit(key, Kind::IndexTarget(key.into()))?;
             }
             if invalid {
                 continue;

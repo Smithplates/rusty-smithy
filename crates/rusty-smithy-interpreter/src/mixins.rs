@@ -7,7 +7,7 @@ use rusty_smithy_ast::is_valid_absolute_root_id;
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
     ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
-    indexes::{IDX, INDEXED, IndexLocations, is_valid_indexed_value},
+    indexes::{IDX, IndexLocations, is_constructible_trait},
 };
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
@@ -131,8 +131,8 @@ struct InheritedTraits {
 
 impl InheritedTraits {
     fn insert(&mut self, id: &str, value: &Value, parent: &str, index_locations: &IndexLocations) {
-        // Keep malformed `indexed` annotations on their original applications.
-        if id == INDEXED && !is_valid_indexed_value(value) {
+        // Keep malformed protocol traits on their original applications.
+        if !is_constructible_trait(id, value) {
             return;
         }
         let location = index_locations
