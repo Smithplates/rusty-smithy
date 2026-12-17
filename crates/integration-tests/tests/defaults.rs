@@ -84,6 +84,9 @@ fn rejects_constrained_default(body: &str) {
 #[test_case("@range(min: true)", r#""NaN""#, "double", "range", "$.min: expected bigDecimal"; "boolean range minimum")]
 #[test_case(r#"@range(min: "NaN")"#, r#""NaN""#, "double", "range", "$.min: expected bigDecimal"; "nonnumeric quoted range minimum")]
 #[test_case("@range()", r#""NaN""#, "double", "range", "requires min or max"; "empty range")]
+#[test_case("@length(max: -1)", r#""x""#, "string", "length", "max must be nonnegative"; "negative length skips default comparison")]
+#[test_case("@range(min: 2, max: 1)", "1", "integer", "range", "min 2 exceeds max 1"; "reversed range skips default comparison")]
+#[test_case("@range(min: 128)", "0", "byte", "range", "does not fit byte"; "invalid bound suppresses zero warning")]
 #[test_case("@enum([])", r#""bad""#, "string", "enum", "length min 1"; "empty deprecated enum")]
 #[test_case(r#"@enum([{name: "OK"}])"#, r#""bad""#, "string", "enum", "missing required member value"; "missing deprecated enum wire value")]
 #[test_case(r#"@enum([{value: "ok", name: true}])"#, r#""bad""#, "string", "enum", ".name: expected string"; "malformed deprecated enum name")]
@@ -1053,6 +1056,7 @@ fn checks_only_known_default_mismatches(
 #[test_case("L", "[]"; "empty list")]
 #[test_case("M", "{}"; "empty map")]
 #[test_case("PrimitiveInteger", "null"; "primitive override")]
+#[test_case("PrimitiveInteger", "-0"; "numeric equality with primitive default")]
 fn equivalent_to_annotation(target: &str, value: &str) {
     let header = "$version: \"2.0\"\nnamespace a\nlist L { member: String }\nmap M { key: String value: L }\nstructure S";
     let assigned = model(&format!(

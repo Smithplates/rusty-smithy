@@ -56,6 +56,12 @@ members must agree on their absolute target. Later parents override earlier
 traits and local traits override both. Never inherit `mixin` or the listed
 `localTraits` on the consuming shape.
 
+Recheck marker dependencies when inherited names or trait eligibility change.
+Losing inherited privacy can restore a name. Allow removals only after a
+state repeats or changes outlast every possible acyclic dependency path.
+Mixins need only relationship markers and listed local traits early;
+lower unrelated applications in file order.
+
 Resolve shape traits before checking operation relationships. Check enum
 values and defaults against expanded members. A redeclaration without an
 explicit enum value keeps its inherited value.

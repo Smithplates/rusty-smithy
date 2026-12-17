@@ -30,7 +30,7 @@ on separate lines before each body:
 | Identifier targeting an operation or a dedicated input/output structure | `Target` | Invalid relationship at the target ID |
 | Identifier targeting a custom string or string enum | Model accepted | Model accepted |
 | Required matching member with `@resourceIdentifier(42)` | `Model` at the trait value | Invalid resource field; no implicit binding |
-| Two required output members explicitly binding `id` on `list` or `collectionOperations` | `ResourceIdentifierBinding` | Invalid resource field at the operation reference |
+| Two required members explicitly binding `id` in one structure, even in one of two candidate output lists | `ResourceIdentifierBinding` | Invalid resource field at the duplicate member |
 | `list` output with one explicit identifier and a list of property structures | Model accepted | Model accepted |
 | `properties: {used: String unused: String}` with only `used` in operation output | `ResourceOperationInputOutput` at the resource | Invalid resource field at the second `String` |
 | `@trait service S {}` or `@trait resource R {}` | `TraitTarget` | Invalid trait definition at `@trait` |
@@ -38,6 +38,12 @@ on separate lines before each body:
 | `resource R { read: O }` then `operation O {}` | `ResourceLifecycle` | Missing `readonly` rejects `O` |
 | `service S { operations: [Missing] }` | `SyntacticShapeIdTarget` and `Target.UnresolvedShape` | One unknown-target error |
 | `service S { bogus: true }` | Model accepted | Reject unknown fields to avoid lossy interchange |
+
+For [closure name conflicts](https://smithy.io/2.0/spec/service-types.html#shape-types-allowed-to-conflict-in-a-closure),
+the pin accepts same-kind `enum` or `intEnum` shapes with equal shape traits,
+even when member names or values differ. It rejects different kinds and
+different shape traits. For `double` defaults, `1.0` and `1.00` agree;
+`1.0` and `1.01` conflict. Rust follows these results.
 
 Rust sorts resolved field maps by key, preserves explicit empty service
 versions through mixin inheritance, and omits advisory diagnostics. Pinned
