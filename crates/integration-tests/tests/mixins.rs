@@ -106,6 +106,45 @@ fn incomplete_mixins_do_not_create_default_mismatches(body: &str) {
     assert_eq!(&source[independent.primary.span.clone()], "y");
 }
 
+#[test_case("@default(\"wrong\") integer N with [Missing]", "example#N", "@default(\"wrong\")"; "root annotation")]
+#[test_case("structure S with [Missing] { x: Integer = \"wrong\"\n}", "example#S$x", "\"wrong\""; "member assignment")]
+#[test_case("structure S with [Missing] { x: Integer }\napply S$x @default(\"wrong\")", "example#S$x", "@default(\"wrong\")"; "member apply")]
+fn incomplete_mixins_keep_invalid_local_defaults(body: &str, id: &str, span: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [missing, invalid] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+    assert_eq!(invalid.kind, Kind::InvalidDefaultValue(id.into()));
+    assert_eq!(invalid.primary.source, "model");
+    assert_eq!(&source[invalid.primary.span.clone()], span);
+}
+
+#[test_case("list L with [Missing] {}", &[]; "missing list member")]
+#[test_case("map M with [Missing] { key: Integer }", &[(Kind::InvalidMapKey("smithy.api#Integer".into()), "Integer")]; "missing map value with invalid local key")]
+#[test_case("enum E with [Missing] {}", &[]; "empty enum")]
+#[test_case("union U with [Missing] {}", &[]; "empty union")]
+#[test_case("union U with [Missing] { next: V }\nunion V { next: U }\nunion Loop { next: Loop }", &[(Kind::InvalidRecursion("example#Loop".into()), "Loop")]; "union may inherit a terminating alternative")]
+fn incomplete_mixins_keep_only_provable_aggregate_findings(body: &str, expected: &[(Kind, &str)]) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let (missing, findings) = report.diagnostics.split_first().unwrap();
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+    assert_eq!(findings.len(), expected.len(), "{findings:?}");
+    for (finding, (kind, span)) in findings.iter().zip(expected) {
+        assert_eq!(&finding.kind, kind);
+        assert_eq!(finding.primary.source, "model");
+        assert_eq!(&source[finding.primary.span.clone()], *span);
+    }
+}
+
 #[test_case("@mixin @default(1) integer M\ninteger N with [M, Missing]", ""; "root default may be overridden by the missing mixin")]
 #[test_case("@mixin enum M { Present }\nenum N with [M, Missing] { Local }", " = \"Present\"\n"; "enum default may match an inherited value")]
 fn defaults_do_not_assume_targets_have_expanded(definition: &str, default: &str) {

@@ -56,9 +56,6 @@ impl Model {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
-            if defaults.incomplete_mixins.contains(root) {
-                continue;
-            }
             self.visit_defaults(root, defaults, |index, id, kind| {
                 let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                     let span = origin.member_name_span(&self.shapes[root], index);
@@ -91,9 +88,13 @@ impl Model {
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
+        let is_complete = !sources.incomplete_mixins.contains(root);
+        // Explicit defaults take precedence even when inherited values are provisional.
+        let is_known = |id: &str| is_complete || sources.locations.contains_key(id);
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
+            && is_known(root)
             && let Some(kind) = self.default_finding(root, root, value, sources)
         {
             report(None, root, kind)?;
@@ -113,8 +114,9 @@ impl Model {
             if value.is_none() && sources.unresolved.contains(&id) {
                 continue;
             }
-            if let Some(kind) =
-                value.and_then(|value| self.default_finding(&id, &member.target, value, sources))
+            if is_known(&id)
+                && let Some(kind) = value
+                    .and_then(|value| self.default_finding(&id, &member.target, value, sources))
             {
                 let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
                 report(Some(i), &id, kind)?;
@@ -122,7 +124,8 @@ impl Model {
                     continue;
                 }
             }
-            if !sources.incomplete_mixins.contains(&member.target)
+            if is_complete
+                && !sources.incomplete_mixins.contains(&member.target)
                 && let Some(kind) = self.member_default_mismatch(&id, &member.target, value)
             {
                 report(Some(i), &id, kind)?;

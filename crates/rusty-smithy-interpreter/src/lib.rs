@@ -606,7 +606,7 @@ fn assemble_model<'d, E>(
     model.infer_enum_values(&defaults.failed_enum_values);
     defaults.incomplete_enums =
         model.check_enums(&ordered, &enum_values, &defaults.failed_enum_values, emit)?;
-    model.check_aggregates(&ordered, emit)?;
+    model.check_aggregates(&ordered, &defaults.incomplete_mixins, emit)?;
     model.check_defaults(&ordered, &defaults, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)

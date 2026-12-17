@@ -162,14 +162,14 @@ impl Model {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
             if let Some((_, kind)) = self
-                .aggregate_errors(id, &self.shapes[id], None)
+                .aggregate_errors(id, &self.shapes[id], None, true)
                 .into_iter()
                 .next()
             {
                 return Err(kind);
             }
         }
-        if let Some(id) = self.invalid_recursions().first() {
+        if let Some(id) = self.invalid_recursions(&HashSet::new()).first() {
             return Err(DiagnosticKind::InvalidRecursion((*id).to_owned()));
         }
         Ok(())
@@ -178,11 +178,12 @@ impl Model {
     pub(super) fn check_aggregates<E>(
         &self,
         aggregates: &[(&str, Aggregate<'_>)],
+        incomplete_mixins: &HashSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let recursive = self.invalid_recursions();
+        let recursive = self.invalid_recursions(incomplete_mixins);
         for (source, aggregate) in aggregates {
-            self.check_aggregate(source, aggregate, &recursive, emit)?;
+            self.check_aggregate(source, aggregate, &recursive, incomplete_mixins, emit)?;
         }
         Ok(())
     }
@@ -192,6 +193,7 @@ impl Model {
         source: &str,
         aggregate: &Aggregate<'_>,
         recursive: &BTreeSet<&str>,
+        incomplete_mixins: &HashSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut inline = aggregate.inline.iter().peekable();
@@ -201,7 +203,8 @@ impl Model {
                 Origin::Named(..) => None,
             };
             let shape = rejected.unwrap_or_else(|| &self.shapes[id]);
-            let mut errors = self.aggregate_errors(id, shape, Some(origin));
+            let mut errors =
+                self.aggregate_errors(id, shape, Some(origin), !incomplete_mixins.contains(id));
             if rejected.is_none() && recursive.contains(id.as_str()) {
                 errors.push((Position::End, DiagnosticKind::InvalidRecursion(id.clone())));
             }
@@ -210,7 +213,7 @@ impl Model {
                 while let Some((_, child)) =
                     inline.next_if(|(member, _)| Position::Member(*member) < position)
                 {
-                    self.check_aggregate(source, child, recursive, emit)?;
+                    self.check_aggregate(source, child, recursive, incomplete_mixins, emit)?;
                 }
                 emit(Diagnostic {
                     primary: SourceRange::new(source, origin.span(shape, position, &kind)),
@@ -220,7 +223,7 @@ impl Model {
             }
         }
         for (_, child) in inline {
-            self.check_aggregate(source, child, recursive, emit)?;
+            self.check_aggregate(source, child, recursive, incomplete_mixins, emit)?;
         }
         Ok(())
     }
@@ -230,6 +233,7 @@ impl Model {
         id: &str,
         shape: &ResolvedShape,
         origin: Option<&Origin<'_>>,
+        has_complete_members: bool,
     ) -> Vec<(Position, DiagnosticKind)> {
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
@@ -247,11 +251,11 @@ impl Model {
         let required: &[&str] = match shape {
             ResolvedShape::List(_) => &["member"],
             ResolvedShape::Map(_) => &["key", "value"],
-            ResolvedShape::Union(members) if members.is_empty() => {
+            ResolvedShape::Union(members) if has_complete_members && members.is_empty() => {
                 errors.push((Position::Start, DiagnosticKind::EmptyUnion(id.to_owned())));
                 return errors;
             }
-            ResolvedShape::Enum(_, members) if members.is_empty() => {
+            ResolvedShape::Enum(_, members) if has_complete_members && members.is_empty() => {
                 errors.push((Position::Start, DiagnosticKind::EmptyEnum(id.to_owned())));
                 return errors;
             }
@@ -313,12 +317,14 @@ impl Model {
             };
             errors.push((Position::Member(i), kind));
         }
-        for name in required {
-            if !shape.members().iter().any(|member| member.name == *name) {
-                errors.push((
-                    Position::End,
-                    DiagnosticKind::MissingMember(format!("{id}${name}")),
-                ));
+        if has_complete_members {
+            for name in required {
+                if !shape.members().iter().any(|member| member.name == *name) {
+                    errors.push((
+                        Position::End,
+                        DiagnosticKind::MissingMember(format!("{id}${name}")),
+                    ));
+                }
             }
         }
         errors
@@ -368,7 +374,7 @@ impl Model {
             .map(|_| target)
     }
 
-    fn invalid_recursions(&self) -> BTreeSet<&str> {
+    fn invalid_recursions(&self, incomplete_mixins: &HashSet<String>) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
         let mut pending_unions = BTreeSet::new();
@@ -414,8 +420,10 @@ impl Model {
                         let _ = remaining.insert(id, count);
                     }
                 }
-                ResolvedShape::Union(fields) if fields.is_empty() => {
-                    // The empty-union diagnostic already accounts for this failure.
+                ResolvedShape::Union(fields)
+                    if fields.is_empty() || incomplete_mixins.contains(id) =>
+                {
+                    // Empty unions are checked separately; incomplete ones may inherit an exit.
                     terminating.push(id);
                 }
                 ResolvedShape::Union(fields) => {
