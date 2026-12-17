@@ -15,7 +15,8 @@ GitHub mirrors Git branches and tags. Open issues and pull requests on Forgejo.
 omitted directive select 2.0. `Document::effective_version` applies per file;
 `StatementKind::Version` retains the decoded declaration and its byte span.
 Version text blocks must decode to an accepted value without a trailing
-newline. Controls precede metadata and namespace. Keys are unique
+newline. The version applies even to [earlier controls](crates/integration-tests/fixtures/controls).
+Controls precede metadata and namespace. Keys are unique
 after decoding. `Document::operation_input_suffix()` and `operation_output_suffix()`
 read `$operationInputSuffix` and `$operationOutputSuffix` per file, defaulting
 to `Input` and `Output`. Unknown controls remain in the syntax tree only.
