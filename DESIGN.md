@@ -24,8 +24,10 @@ The [IDL grammar](https://smithy.io/2.0/spec/idl.html) and
    after selection, without falling back from a missing import. Keep the
    resolved model separate. Check metadata member suffixes on all aggregates.
 
-Both parser and interpreter depend on the AST. `integration-tests` exercises
-the pipeline through public APIs.
+Both parser and interpreter depend on the AST. The interpreter uses the
+parser's number grammar to validate numeric defaults and enum values
+supplied through the public AST. `integration-tests` exercises the
+pipeline through public APIs.
 
 `rusty-smithy-serialization` transforms an assembled model into Smithy JSON
 AST or IDL with `Model::visit`. The visitor dispatches metadata, simple shapes

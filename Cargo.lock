@@ -202,12 +202,16 @@ dependencies = [
 [[package]]
 name = "rusty-smithy-ast"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+]
 
 [[package]]
 name = "rusty-smithy-interpreter"
 version = "0.1.0"
 dependencies = [
  "rusty-smithy-ast",
+ "rusty-smithy-parser",
 ]
 
 [[package]]
@@ -215,7 +219,6 @@ name = "rusty-smithy-parser"
 version = "0.1.0"
 dependencies = [
  "base64",
- "chrono",
  "rusty-smithy-ast",
  "test-case",
 ]

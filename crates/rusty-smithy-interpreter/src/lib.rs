@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -10,6 +10,7 @@ use rusty_smithy_ast::{
 };
 
 mod aggregate;
+mod defaults;
 mod diagnostic;
 mod enums;
 mod metadata;
@@ -20,7 +21,7 @@ mod traits;
 use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
-pub use enums::{ENUM_VALUE, EnumValues, UNIT};
+pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
 
@@ -285,8 +286,9 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
 /// Findings follow declaration indexing, then each file's imports and
-/// source-ordered syntax diagnostics, then enum values, aggregate constraints
-/// and metadata.
+/// source-ordered syntax diagnostics, then enum values, aggregate constraints,
+/// defaults and metadata. Default checks skip rejected member targets and
+/// suppress missing defaults when an explicit default failed to resolve.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -318,6 +320,19 @@ impl Declaration<'_> {
     fn name_range(&self) -> SourceRange {
         SourceRange::new(self.source, &self.shape.name.span)
     }
+}
+
+struct IndexedShape<'a> {
+    id: &'a str,
+    source: &'a str,
+    shape: &'a Shape,
+    // Member indices in syntax order, including inline operation I/O.
+    rejected_members: Vec<usize>,
+}
+
+struct MemberResolution {
+    fields: Vec<ResolvedMember>,
+    rejected: Vec<usize>,
 }
 
 fn is_indexed_declaration(
@@ -482,22 +497,23 @@ fn assemble_model<'d, E>(
     let mut effective = traits::Applications::default();
     effective.seed_io_markers(&declarations);
     let mut resolved = BTreeMap::new();
-    let mut aggregates = Vec::new();
-    let mut insert = |id: String, file_index, source, shape: &'d Shape, definition| {
-        // Only the indexed definition participates in aggregate validation.
-        if let Some((declared_id, definition_entry)) = declarations.get_key_value(&id)
-            && is_indexed_declaration(Some(definition_entry), file_index, shape)
-            && let Entry::Vacant(entry) = resolved.entry(id)
-        {
-            if !matches!(
-                shape.kind,
-                ShapeKind::Simple(_) | ShapeKind::Operation { .. }
-            ) {
-                aggregates.push((declared_id.as_str(), source, shape));
+    let mut ordered = Vec::new();
+    let mut insert =
+        |id: String, file_index, source, shape: &'d Shape, definition, rejected_members| {
+            // Only the indexed definition participates in validation.
+            if let Some((declared_id, definition_entry)) = declarations.get_key_value(&id)
+                && is_indexed_declaration(Some(definition_entry), file_index, shape)
+                && let Entry::Vacant(entry) = resolved.entry(id)
+            {
+                ordered.push(IndexedShape {
+                    id: declared_id,
+                    source,
+                    shape,
+                    rejected_members,
+                });
+                let _ = entry.insert(definition);
             }
-            let _ = entry.insert(definition);
-        }
-    };
+        };
     let mut io_uses = operation::IoUses::default();
     for (file_index, (&(source, document), state)) in files.iter().zip(&file_state).enumerate() {
         for diagnostic in &state.diagnostics {
@@ -528,48 +544,54 @@ fn assemble_model<'d, E>(
             {
                 continue;
             }
-            let definition = file.resolve_shape(
+            let (definition, rejected) = file.resolve_shape(
                 &id,
                 shape,
                 &mut io_uses,
-                &mut |id, shape, fields| {
+                &mut |id, shape, members| {
                     insert(
                         id,
                         file_index,
                         source,
                         shape,
-                        ResolvedShape::Structure(fields),
+                        ResolvedShape::Structure(members.fields),
+                        members.rejected,
                     );
                 },
                 &mut syntax,
             );
-            insert(id, file_index, source, shape, definition);
+            insert(id, file_index, source, shape, definition, rejected);
         }
-        syntax.extend(
-            document
-                .dangling_documentation
-                .iter()
-                .map(|span| Diagnostic {
-                    kind: DiagnosticKind::DanglingDocumentation,
-                    primary: SourceRange::new(source, span),
-                    related: None,
-                }),
-        );
-        syntax.sort_by_key(|diagnostic| diagnostic.primary.span.start);
-        for diagnostic in syntax {
-            emit(diagnostic)?;
-        }
+        emit_file_diagnostics(source, document, syntax, emit)?;
     }
-    effective.resolve_enums(&aggregates, &resolved, emit)?;
+    let enum_values = effective.resolve_enums(&ordered, &resolved, emit)?;
     let (traits, defaults) = effective.into_traits();
     let mut model = Model {
         shapes: resolved,
         metadata: BTreeMap::new(),
         traits,
     };
-    model.check_aggregates(&aggregates, &defaults, emit)?;
+    model.check_aggregates(&ordered, &defaults.locations, emit)?;
+    model.check_defaults(&ordered, &defaults, &enum_values, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
+}
+
+fn emit_file_diagnostics<E>(
+    source: &str,
+    document: &Document,
+    mut syntax: Vec<Diagnostic>,
+    emit: &mut Emit<'_, E>,
+) -> Result<(), E> {
+    for span in &document.dangling_documentation {
+        syntax.push(Diagnostic {
+            kind: DiagnosticKind::DanglingDocumentation,
+            primary: SourceRange::new(source, span),
+            related: None,
+        });
+    }
+    syntax.sort_by_key(|diagnostic| diagnostic.primary.span.start);
+    syntax.into_iter().try_for_each(emit)
 }
 
 const TRAIT_ID: &str = "smithy.api#trait";
@@ -609,12 +631,12 @@ impl FileResolver<'_, '_> {
         id: &str,
         shape: &'d Shape,
         io_uses: &mut operation::IoUses,
-        insert_inline: &mut impl FnMut(String, &'d Shape, Vec<ResolvedMember>),
+        insert_inline: &mut impl FnMut(String, &'d Shape, MemberResolution),
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> ResolvedShape {
+    ) -> (ResolvedShape, Vec<usize>) {
         self.check_import_collision(shape, id, diagnostics);
-        let fields = self.resolve_members(shape, diagnostics);
-        match &shape.kind {
+        let MemberResolution { fields, rejected } = self.resolve_members(shape, diagnostics);
+        let definition = match &shape.kind {
             ShapeKind::Operation { properties, .. } => ResolvedShape::Operation(
                 operation::resolve(id, properties, self, io_uses, insert_inline, diagnostics),
             ),
@@ -624,18 +646,23 @@ impl FileResolver<'_, '_> {
             ShapeKind::List { .. } => ResolvedShape::List(fields),
             ShapeKind::Map { .. } => ResolvedShape::Map(fields),
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
-        }
+        };
+        (definition, rejected)
     }
 
     fn resolve_members(
         &self,
         shape: &Shape,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Vec<ResolvedMember> {
+    ) -> MemberResolution {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
+        let mut rejected = Vec::new();
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
-        for member in members {
+        let is_structure = matches!(shape.kind, ShapeKind::Structure { .. });
+        let mut names = HashSet::new();
+        for (index, member) in members.iter().enumerate() {
+            let duplicate = is_structure && !names.insert(member.name.value.as_str());
             let (text, target, root, import) = match &member.target {
                 Target::Absolute(text) => (
                     text,
@@ -654,6 +681,9 @@ impl FileResolver<'_, '_> {
                 }
                 Target::EnumValue(_) => {
                     // Preserve members after a syntax diagnostic without inventing a target.
+                    if !is_enum {
+                        rejected.push(index);
+                    }
                     fields.push(ResolvedMember {
                         name: member.name.value.clone(),
                         target: if is_enum { UNIT.into() } else { String::new() },
@@ -677,6 +707,9 @@ impl FileResolver<'_, '_> {
                 Some(_) => None,
                 None => Some(DiagnosticKind::UnknownTarget(target.clone())),
             };
+            if duplicate || diagnostic.is_some() {
+                rejected.push(index);
+            }
             if let Some(kind) = diagnostic {
                 diagnostics.push(Diagnostic {
                     kind,
@@ -689,7 +722,7 @@ impl FileResolver<'_, '_> {
                 target,
             });
         }
-        fields
+        MemberResolution { fields, rejected }
     }
 }
 

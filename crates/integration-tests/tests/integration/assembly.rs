@@ -15,6 +15,7 @@ const FIXTURES: &str = "fixtures/assembly";
 const EXPECTED: &str = include_str!("../../fixtures/assembly/expected/model.json");
 const TRAITS: &str = include_str!("../../fixtures/assembly/traits/model.json");
 const OPERATIONS: &str = include_str!("../../fixtures/operations/model.json");
+const DEFAULTS: &str = include_str!("../../fixtures/defaults/expected/model.json");
 const DIAGNOSTIC: &str = include_str!("../../fixtures/assembly/rejected/diagnostic.txt");
 type Files = Vec<(String, String)>;
 
@@ -281,6 +282,8 @@ fn live_interchange() {
     Output::read(&java(&work.join("annotated"), &annotated.idl)).verify(TRAITS);
     let operations = Output::from_model(&from_json_ast(OPERATIONS).unwrap());
     Output::read(&java(&work.join("operations"), &operations.idl)).verify(OPERATIONS);
+    let defaults = Output::from_model(&from_json_ast(DEFAULTS).unwrap());
+    Output::read(&java(&work.join("defaults"), &defaults.idl)).verify(DEFAULTS);
     let collision = colliding_namespace();
     let loaded = java(&work.join("collision"), &collision.idl);
     assert_eq!(Output::read(&loaded).json, collision.json);

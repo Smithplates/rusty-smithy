@@ -122,7 +122,10 @@ mod tests {
     #[test_case("input"; "inline request")]
     #[test_case("output"; "inline response")]
     fn preview_preserves_index_and_decodes_member_trait(role: &str) {
-        let source = format!(r#"{{ {role} := {{ @pattern(#re "^\d+$") 1. code: String }} }}"#);
+        let source = format!(
+            r#"{{ {role} := {{ @pattern(#re "^\d+$") 1. code: String = #re "123"
+        }} }}"#
+        );
         let (ShapeKind::Operation { properties, .. }, _) = preview(&source)
             .with_block_choices(|parser, choices| {
                 parser.parse_operation("Read", ("Input", "Output"), choices)
@@ -139,6 +142,10 @@ mod tests {
         let member = &shape.kind.members()[0];
         let index = member.index.as_ref().unwrap();
         assert_eq!(&source[index.span.clone()], "1");
+        assert_eq!(
+            member.default.as_ref().unwrap().kind,
+            NodeKind::String("123".into())
+        );
         assert_eq!(
             member.annotations.traits[0].value.as_ref().unwrap().kind,
             NodeKind::String(r"^\d+$".into())

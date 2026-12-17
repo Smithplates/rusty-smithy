@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+pub mod timestamp;
+
 /// A single file, before import lookup or model assembly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
@@ -425,6 +427,8 @@ pub struct Member {
     pub name: SpannedText,
     /// Target spelling or enum assignment as written.
     pub target: Target,
+    /// Structure member assignment. An explicit `null` is a node, not omission.
+    pub default: Option<Node>,
 }
 
 /// An explicit root reference or an implicit enum member target.

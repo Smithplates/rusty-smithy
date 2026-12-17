@@ -6,8 +6,8 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, FileResolver, ImportBinding, MetadataValue, Model,
-    ResolvedMember, ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT,
+    Declarations, Diagnostic, DiagnosticKind, FileResolver, ImportBinding, MemberResolution,
+    MetadataValue, Model, ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT,
     has_trait_definition, is_indexed_declaration, prelude, shape_id,
 };
 
@@ -274,7 +274,7 @@ pub(super) fn resolve<'d>(
     properties: &'d [OperationProperty],
     file: &FileResolver<'_, '_>,
     used: &mut IoUses,
-    inline_shape: &mut impl FnMut(String, &'d Shape, Vec<ResolvedMember>),
+    inline_shape: &mut impl FnMut(String, &'d Shape, MemberResolution),
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedOperation {
     let mut operation = ResolvedOperation::default();

@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::{Shape, SimpleType, Target};
+use rusty_smithy_ast::{SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, UNIT, member_traits,
-    prelude,
+    Diagnostic, DiagnosticKind, Emit, IndexedShape, Model, ResolvedShape, SourceRange, UNIT,
+    member_traits, prelude,
 };
 
-pub(super) const DEFAULT: &str = "smithy.api#default";
+use crate::defaults::ID as DEFAULT;
 const REQUIRED: &str = "smithy.api#required";
 
 impl Model {
@@ -24,7 +24,7 @@ impl Model {
             if let Some(previous) = root_case_collision(id, &mut folded_ids) {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
-            if let Some((_, kind)) = self.aggregate_errors(id).into_iter().next() {
+            if let Some((_, kind)) = self.aggregate_errors(id, &[]).into_iter().next() {
                 return Err(kind);
             }
         }
@@ -36,16 +36,31 @@ impl Model {
 
     pub(super) fn check_aggregates<E>(
         &self,
-        aggregates: &[(&str, &str, &Shape)],
-        defaults: &BTreeMap<String, SourceRange>,
+        ordered: &[IndexedShape<'_>],
+        default_locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
-        for &(id, source, shape) in aggregates {
+        for &IndexedShape {
+            id,
+            source,
+            shape,
+            ref rejected_members,
+        } in ordered
+        {
+            if matches!(
+                shape.kind,
+                rusty_smithy_ast::ShapeKind::Simple(_)
+                    | rusty_smithy_ast::ShapeKind::Operation { .. }
+            ) {
+                continue;
+            }
             let name = &shape.name.span;
-            for (index, kind) in self.aggregate_errors(id) {
+            for (index, kind) in self.aggregate_errors(id, rejected_members) {
                 let related = match &kind {
-                    DiagnosticKind::InvalidDefaultTarget(target) => defaults.get(target).cloned(),
+                    DiagnosticKind::InvalidDefaultTarget(target) => {
+                        default_locations.get(target).cloned()
+                    }
                     _ => None,
                 };
                 let span = index
@@ -77,7 +92,11 @@ impl Model {
         Ok(())
     }
 
-    fn aggregate_errors(&self, id: &str) -> Vec<(Option<usize>, DiagnosticKind)> {
+    fn aggregate_errors(
+        &self,
+        id: &str,
+        rejected_members: &[usize],
+    ) -> Vec<(Option<usize>, DiagnosticKind)> {
         let shape = &self.shapes[id];
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
@@ -134,7 +153,8 @@ impl Model {
                 DiagnosticKind::InvalidMapKey(target.clone())
             } else if traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(namespace, target))
+                    || rejected_members.binary_search(&i).is_err()
+                        && self.is_invalid_structure_default_target(namespace, target))
                 && (!is_enum || reported_enum_defaults.insert(name))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
@@ -164,7 +184,11 @@ impl Model {
             .or_else(|| prelude::member_target_from(target, namespace).map(|shape| shape.kind))
     }
 
-    fn is_invalid_structure_default_target(&self, namespace: &str, target: &str) -> bool {
+    pub(super) fn is_invalid_structure_default_target(
+        &self,
+        namespace: &str,
+        target: &str,
+    ) -> bool {
         self.member_target_kind(namespace, target)
             .is_some_and(|kind| {
                 !matches!(kind, "list" | "map" | "enum" | "intEnum")
