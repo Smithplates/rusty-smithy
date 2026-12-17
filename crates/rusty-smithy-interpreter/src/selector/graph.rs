@@ -105,7 +105,7 @@ pub(super) struct Vertex<'a> {
     pub kind: &'static str,
     pub traits: Option<Cow<'a, Traits>>,
     settled_traits: Option<&'a HashSet<String>>,
-    inheritable_traits: Rc<BTreeMap<String, bool>>,
+    inheritable_traits: Option<Rc<BTreeMap<String, bool>>>,
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
@@ -119,26 +119,31 @@ impl Vertex<'_> {
     }
 
     pub(super) fn has_open_traits(&self) -> bool {
-        self.settled_traits.is_some() || self.requires_trait(crate::mixins::MIXIN)
+        self.inheritable_traits.is_some()
     }
 
     pub(super) fn may_inherit(&self, id: &str) -> bool {
-        self.inheritable_traits.contains_key(id)
-            && self.settled_traits.map_or_else(
-                || self.requires_trait(crate::mixins::MIXIN),
-                |settled| !settled.contains(id),
-            )
+        self.inheritable_traits
+            .as_ref()
+            .is_some_and(|traits| traits.contains_key(id))
+            && self
+                .settled_traits
+                .is_none_or(|settled| !settled.contains(id))
     }
 
     pub(super) fn possible_trait_ids(&self) -> impl Iterator<Item = &str> {
         self.inheritable_traits
-            .keys()
+            .iter()
+            .flat_map(|traits| traits.keys())
             .filter(|id| self.may_inherit(id))
             .map(String::as_str)
     }
 
     pub(super) fn may_inherit_null(&self, id: &str) -> bool {
-        self.inheritable_traits.get(id) == Some(&true)
+        self.inheritable_traits
+            .as_ref()
+            .and_then(|traits| traits.get(id))
+            == Some(&true)
     }
 
     pub(super) fn requires_trait(&self, id: &str) -> bool {
@@ -301,18 +306,42 @@ impl<'a> Graph<'a> {
         if self.open_trait_sources.is_empty() {
             return;
         }
-        let definitions = Rc::new(
-            self.trait_definitions
-                .iter()
-                .filter_map(|&i| match &self.nodes[i].id {
-                    VertexId::Known(id) => Some((id.clone(), self.nodes[i].kind == "document")),
-                    _ => None,
-                })
-                .collect(),
-        );
         self.has_required_traits = true;
+        // Parse each definition once; members with different owner kinds
+        // can inherit different traits even though their vertex kinds match.
+        let mut groups = BTreeMap::<_, (Vec<usize>, BTreeMap<String, bool>)>::new();
         for &i in &self.open_trait_sources {
-            self.nodes[i].inheritable_traits = Rc::clone(&definitions);
+            let node = &self.nodes[i];
+            let owner = node
+                .edges(true)
+                .iter()
+                .find_map(|&(label, j)| (label == "member").then_some(self.nodes[j].kind));
+            groups.entry((node.kind, owner)).or_default().0.push(i);
+        }
+        for &i in &self.trait_definitions {
+            let node = &self.nodes[i];
+            let VertexId::Known(id) = &node.id else {
+                continue;
+            };
+            let rule = node
+                .traits
+                .as_deref()
+                .and_then(super::constraint)
+                .and_then(|text| super::parser::parse(text).ok());
+            for (&(kind, owner), (_, traits)) in &mut groups {
+                if rule
+                    .as_ref()
+                    .is_none_or(|rule| rule.permits_output(kind, owner))
+                {
+                    let _ = traits.insert(id.clone(), node.kind == "document");
+                }
+            }
+        }
+        for (indices, traits) in groups.into_values() {
+            let traits = Rc::new(traits);
+            for i in indices {
+                self.nodes[i].inheritable_traits = Some(Rc::clone(&traits));
+            }
         }
     }
 
@@ -536,7 +565,7 @@ impl<'a> Graph<'a> {
             kind,
             traits: traits.map(Cow::Borrowed),
             settled_traits: None,
-            inheritable_traits: Rc::default(),
+            inheritable_traits: None,
             required_trait: None,
             version: None,
             unresolved_member: false,

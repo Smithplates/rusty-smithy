@@ -40,6 +40,22 @@ not the absence of `@error`. The equivalent `:not(-[trait]-> [id=smithy.api#erro
 uses the same rule. Recovery considers other known trait definitions only
 as possible destinations, not as actual edges or ordinary neighbors.
 
+Java `4a9450b` accepts `enum:test(> member [trait|enumValue=A])` when
+an inferred `A` follows an explicit `A = "Z"` from an earlier mixin.
+Reversing the parents gives `TraitTarget`. Rust treats the inferred export
+as settled even when the earlier parent is missing.
+
+With `@required x: String` inherited by an input structure, Java accepts
+negating `required` on the structure by name, key or either edge direction.
+Negating it on the member gives `TraitTarget`. Missing parents give Java
+model errors. Rust checks optional applications against selector kinds
+and member containers, leaving attribute-dependent matches open.
+
+Java `4a9450b` rejects a trait on an input structure for `string`, `string
+:is(*)`, and `structure -[member]->`. Nested identity arms keep the same
+restriction. `operation :is(*, -[input]-> structure)` and `operation
+-[member, input]->` both accept the input through the `input` edge.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`

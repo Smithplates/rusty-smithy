@@ -461,6 +461,34 @@ fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> 
 }
 
 impl Step<'_> {
+    fn permits_kind(&self, kind: &str, input: bool, owner: bool) -> bool {
+        match self {
+            Self::Neighbor(false, labels) if kind == "member" => {
+                owner && (labels.is_empty() || labels.contains(&"member"))
+            }
+            Self::Neighbor(false, labels) => {
+                labels.is_empty() || labels.iter().any(|&label| label != "member")
+            }
+            Self::TopDown(_) => is_kind(kind, "serviceType"),
+            step if step.is_filter() => input && step.kind_filter(kind) != Some(false),
+            // Other traversals can reach the kind from a different input.
+            _ => true,
+        }
+    }
+
+    fn kind_filter(&self, kind: &str) -> Option<bool> {
+        match self {
+            Self::Type(name) => Some(is_kind(kind, name)),
+            Self::Test(args) => {
+                local_result(args.iter().map(|arg| arg.selector.kind_test(kind)), true)
+            }
+            Self::In(arg) => arg.selector.kind_test(kind),
+            Self::Not(arg) => arg.selector.kind_test(kind).map(|matched| !matched),
+            Self::Union(arms) => local_result(arms.iter().map(|arm| arm.kind_test(kind)), true),
+            _ => None,
+        }
+    }
+
     fn needs_error_layers(&self) -> bool {
         match self {
             Self::Union(args) => ErrorFlow::union(args).branches,
@@ -616,7 +644,68 @@ impl ErrorFlow {
     }
 }
 
+// Only a forward member edge needs the kind of the previous vertex.
+#[derive(Clone, Copy, Default)]
+struct KindMatches {
+    target: bool,
+    owner: bool,
+}
+
+impl KindMatches {
+    const ALL: Self = Self {
+        target: true,
+        owner: true,
+    };
+}
+
 impl Selector<'_> {
+    // Inspect only syntax: an optional trait's selector can read that trait.
+    fn permits_output(&self, kind: &str, owner: Option<&str>) -> bool {
+        self.output_kinds(kind, owner, KindMatches::ALL).target
+    }
+
+    fn output_kinds(&self, kind: &str, owner: Option<&str>, mut input: KindMatches) -> KindMatches {
+        for step in &self.steps {
+            input = match step {
+                Step::Union(arms) => {
+                    // Every arm inherits the same prefix, including nested unions.
+                    let mut combined = KindMatches::default();
+                    for arm in arms {
+                        let output = arm.output_kinds(kind, owner, input);
+                        combined.target |= output.target;
+                        combined.owner |= output.owner;
+                    }
+                    combined
+                }
+                Step::Root(_, arg, _) => arg.output_kinds(kind, owner, KindMatches::ALL),
+                _ => KindMatches {
+                    target: step.permits_kind(kind, input.target, input.owner),
+                    owner: owner.is_none_or(|parent| step.permits_kind(parent, input.owner, true)),
+                },
+            };
+        }
+        input
+    }
+
+    // A predicate tests its input, not the kind reached after a traversal.
+    fn kind_test(&self, kind: &str) -> Option<bool> {
+        if let [step] = self.steps.as_slice() {
+            return step.kind_filter(kind);
+        }
+        let mut result = Some(true);
+        for step in &self.steps {
+            if !step.is_filter() {
+                return None;
+            }
+            match step.kind_filter(kind) {
+                Some(false) => return Some(false),
+                None => result = None,
+                Some(true) => {}
+            }
+        }
+        result
+    }
+
     // Local gates retain the input vertex. Once their outcomes agree,
     // roots and their projected predicates have the same existence answer.
     // A union before a suffix must also preserve the input in every arm.
@@ -1262,17 +1351,28 @@ impl Witness {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Projection {
     Input(ErrorState),
+    Membership(ErrorState, usize),
     Gates(Vec<bool>),
+}
+
+impl Projection {
+    fn input(state: ErrorState, goal: Goal) -> Self {
+        if let Goal::Contains(target) = goal {
+            Self::Membership(state, target)
+        } else {
+            Self::Input(state)
+        }
+    }
 }
 
 // Nested predicates can revisit the same vertex along many paths. Cache
 // only the answer per assumption; root continuations are shared by all.
 struct Predicate<'a> {
     selector: Selector<'a>,
-    results: RefCell<BTreeMap<(ErrorState, usize), Option<bool>>>,
+    results: RefCell<BTreeMap<(Projection, usize), Option<bool>>>,
     // Keep only the latest binding generation for each input.
     binding_results: RefCell<BTreeMap<usize, (usize, bool)>>,
-    ordinary: RefCell<BTreeMap<(usize, usize), bool>>,
+    ordinary: RefCell<BTreeMap<(Projection, usize), bool>>,
     witnesses: RefCell<BTreeMap<(Projection, usize), Witness>>,
     mixin_continuations: [RefCell<ErrorCache>; 2],
     definite_continuations: [RefCell<ErrorCache>; 2],
@@ -1298,7 +1398,7 @@ impl<'a> Predicate<'a> {
         *self
             .ordinary
             .borrow_mut()
-            .entry((i, evidence.index()))
+            .entry((Projection::input((i, None), goal), evidence.index()))
             .or_insert_with(|| {
                 if evidence.probes_mixins() {
                     return matches!(
@@ -1346,7 +1446,7 @@ impl<'a> Predicate<'a> {
         *self
             .results
             .borrow_mut()
-            .entry((state, evidence.index()))
+            .entry((Projection::input(state, goal), evidence.index()))
             .or_insert_with(|| {
                 if let [step] = self.selector.steps.as_slice()
                     && step.is_single_filter()
@@ -1432,7 +1532,7 @@ impl<'a> Predicate<'a> {
         {
             Projection::Gates(gates)
         } else {
-            Projection::Input(state)
+            Projection::input(state, goal)
         };
         self.witnesses
             .borrow_mut()
