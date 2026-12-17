@@ -30,6 +30,7 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText,
+    NonemptyText,
     UnknownIdentifier,
     UnknownNamespace,
     UnknownLength(usize),
@@ -39,6 +40,7 @@ enum Part<'a> {
         synthetic_enum: bool,
     },
     EnumList,
+    EnumEntry,
     OptionalTraits,
     UnknownNode,
     Node(&'a Value),
@@ -52,6 +54,22 @@ enum Required<'a> {
 }
 
 impl<'a> Required<'a> {
+    fn project_entries(
+        error: Option<&'a str>,
+        synthetic_enum: bool,
+        key: &Segment<'_>,
+        out: &mut Vec<Part<'a>>,
+    ) {
+        let entries = [error.map(Self::Error), synthetic_enum.then_some(Self::Enum)]
+            .into_iter()
+            .flatten();
+        if matches!(key, Segment::Length) {
+            out.push(Part::UnknownLength(entries.count()));
+        } else {
+            out.extend(entries.filter_map(|entry| entry.project(key)));
+        }
+    }
+
     fn project(self, key: &Segment<'_>) -> Option<Part<'a>> {
         match key {
             Segment::Keys => return Some(Part::Id(self.id())),
@@ -103,6 +121,7 @@ impl Part<'_> {
         matches!(
             self,
             Self::PartialId(_)
+                | Self::NonemptyText
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
                 | Self::UnknownLength(_)
@@ -119,6 +138,7 @@ impl Part<'_> {
                 })
             }
             Self::UnknownIdentifier => is_valid_identifier(expected),
+            Self::NonemptyText => !expected.is_empty(),
             Self::UnknownNamespace => is_valid_namespace(expected),
             Self::UnknownLength(minimum) => is_possible_length(expected, minimum),
             _ => true,
@@ -174,9 +194,20 @@ impl Part<'_> {
             }
             // An absolute ID contains at least a namespace, '#', and a name.
             (Self::PartialId(None), Length) => out.push(Self::UnknownLength(3)),
-            (Self::EnumList | Self::UnknownIdentifier | Self::UnknownNamespace, Length) => {
+            (
+                Self::EnumList
+                | Self::NonemptyText
+                | Self::UnknownIdentifier
+                | Self::UnknownNamespace,
+                Length,
+            ) => {
                 out.push(Self::UnknownLength(1));
             }
+            (Self::EnumList, Values) => out.push(Self::EnumEntry),
+            (Self::EnumEntry, Length) => out.push(Self::UnknownLength(2)),
+            (Self::EnumEntry, Keys) => out.extend([Self::Text("name"), Self::Text("value")]),
+            (Self::EnumEntry, Name("name")) => out.push(Self::UnknownIdentifier),
+            (Self::EnumEntry, Values | Name("value")) => out.push(Self::NonemptyText),
             (Self::UnknownText | Self::OptionalTraits | Self::UnknownNode, Length) => {
                 out.push(Self::UnknownLength(0));
             }
@@ -214,19 +245,7 @@ impl Part<'_> {
                     synthetic_enum,
                 },
                 key,
-            ) => {
-                let entries = [
-                    error.map(Required::Error),
-                    synthetic_enum.then_some(Required::Enum),
-                ]
-                .into_iter()
-                .flatten();
-                if matches!(key, Length) {
-                    out.push(Self::UnknownLength(entries.count()));
-                } else {
-                    out.extend(entries.filter_map(|entry| entry.project(key)));
-                }
-            }
+            ) => Required::project_entries(error, synthetic_enum, key, out),
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
             }
@@ -540,7 +559,7 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) | Part::EnumList => false,
+                Part::Node(Value::Null) | Part::EnumList | Part::EnumEntry => false,
                 part if part.has_unknown_text() => self.bound_match(*part) == Some(true),
                 Part::Length(n) => self.compare(&n.to_string()),
                 _ => self.compare(""),

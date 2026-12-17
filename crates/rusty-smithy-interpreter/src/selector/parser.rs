@@ -315,7 +315,9 @@ impl<'a> Parser<'a> {
             )),
             "topdown" => None,
             "not" | "in" | "recursive" | "root" if arguments.len() != 1 => None,
-            "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
+            // Negate local exclusions while their paths are still factored.
+            // Projecting a multi-endpoint miss first would lose its pins.
+            "not" => Some(Self::miss(arguments.pop()?)),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?, Box::default())),
             "root" => Some(Step::Root(self.0.len(), arguments.pop()?, OnceCell::new())),
