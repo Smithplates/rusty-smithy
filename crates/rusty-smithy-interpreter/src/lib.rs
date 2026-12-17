@@ -903,7 +903,7 @@ fn assemble_pass<'d, E>(
     let service = validate_relationships(
         &model,
         &declarations,
-        (&entities, graph),
+        (&entities, &parents, graph),
         &sources,
         checks,
         (&expansion, &rejected),
@@ -912,6 +912,8 @@ fn assemble_pass<'d, E>(
     if let Some(owner) = service
         && !blocked
         && errors == 1
+        // Replacing a mixin binding would also change its expanded consumers.
+        && !parents.values().flatten().any(|parent| parent.id == owner)
     {
         // Metadata errors also block repair. Keep their diagnostics last.
         let mut metadata = Vec::new();
@@ -1099,7 +1101,11 @@ struct ExpansionChecks<'a> {
 fn validate_relationships<'a, E>(
     model: &Model,
     declarations: &Declarations<'a>,
-    (entities, graph): (&entity::Locations, Option<reconcile::EntityChecks<'_>>),
+    (entities, parents, graph): (
+        &entity::Locations,
+        &mixins::Parents<'_>,
+        Option<reconcile::EntityChecks<'_>>,
+    ),
     sources: &ValidationSources,
     checks: ExpansionChecks<'_>,
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
@@ -1112,9 +1118,7 @@ fn validate_relationships<'a, E>(
             model.check_entity_targets(
                 |target| declarations.contains_key(target),
                 &mut |id, edge, kind| {
-                    if edge.role == "operations"
-                        && matches!(model.shapes.get(id), Some(ResolvedShape::Service(_)))
-                    {
+                    if entities.has_local_service_operation(model, parents, id, edge) {
                         service = Some(id.to_owned());
                     }
                     report(id, edge, kind)

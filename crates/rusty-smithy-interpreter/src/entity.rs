@@ -211,6 +211,29 @@ impl Locations {
         }
     }
 
+    pub(super) fn has_local_service_operation(
+        &self,
+        model: &Model,
+        parents: &crate::mixins::Parents<'_>,
+        id: &str,
+        edge: Relationship<'_>,
+    ) -> bool {
+        if edge.role != "operations"
+            || !matches!(model.shapes.get(id), Some(ResolvedShape::Service(_)))
+            || !self
+                .0
+                .get(id)
+                .is_some_and(|locations| locations.contains_key(&(edge.role, edge.key.to_owned())))
+        {
+            return false;
+        }
+        // Overlay unions bindings. A local edit cannot remove a parent's copy.
+        !parents.get(id).into_iter().flatten().any(|parent| {
+            matches!(model.shapes.get(parent.id), Some(ResolvedShape::Service(base))
+                if base.operations.contains(edge.target))
+        })
+    }
+
     pub(super) fn check<E>(
         &self,
         declarations: &Declarations<'_>,

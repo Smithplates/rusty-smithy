@@ -64,7 +64,9 @@ match `operation:not(<-[operation]- service)` during recovery.
 Assembly retries selectors against a concrete operation only when the broken direct service
 operation is the sole non-selector `Error` or `Danger`, including deferred
 graph and metadata findings.
-That service must have no other direct operation, and exactly one operation
+The binding must be authored locally, absent from all inherited operation
+sets and not shared with mixin consumers. The service must have no other
+effective operation, and exactly one operation
 must be an eligible target. Assembly copies the model, replaces the invalid
 edge and checks the corrected model's service, resource and operation
 relationships, protocol indexes, defaults and trait values, including service closure checks.
@@ -74,6 +76,12 @@ graph, assembly keeps all original selector errors. Otherwise it drops errors
 only for applications that now match and reports the remaining errors in their
 original order. The relationship error still prevents publication. Public
 `validate_trait_selectors` uses the original bindings.
+
+When `b#Api` inherits `a#Base.operations: [Hidden]` and `a#Hidden` is private,
+Rust reports `PrivateTarget` and retains `InvalidTraitTarget` on `b#Read`
+for a selector requiring `Api` but excluding `Base`. Editing `Base` to bind
+`b#Read` binds both services. Pinned Java reports only `TraitTarget` on
+`b#Read` before and after that edit.
 
 [Java stops after correctness errors](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelValidator.java#L294-L302).
 Rust continues. With `[Read, Missing]` **and** `label: Integer`, Java reports

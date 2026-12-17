@@ -373,6 +373,44 @@ service Api { operations: [Missing] }
     );
 }
 
+#[test_case("@mixin service Base { operations: [Hidden] }", "service Api with [a#Base] {}", "Api", true; "inherited private operation")]
+#[test_case("@mixin service Base { operations: [Hidden] }", "service Api with [a#Base] { operations: [a#Hidden] }", "a#Hidden", true; "local binding also inherited")]
+#[test_case("@mixin service Base { operations: [Hidden] }\n@mixin service Mid with [Base] {}", "service Api with [a#Mid] { operations: [a#Hidden] }", "a#Hidden", true; "local binding also inherited transitively")]
+#[test_case("service Base with [b#Api] {}", "@mixin service Api { operations: [a#Hidden] }", "a#Hidden", true; "mixin binding shared with consumer")]
+#[test_case("@mixin service Base {}", "service Api with [a#Base] { operations: [a#Hidden] }", "a#Hidden", false; "local binding with unrelated mixin")]
+#[test_case("@mixin service Base { operations: [b#Read] }", "service Api with [a#Base] {}", "", true; "corrected parent binds both services")]
+fn selector_retry_requires_local_binding(base: &str, api: &str, private: &str, rejected: bool) {
+    let selector = "operation:test(<-[operation]- service[id|name = Api]):not(<-[operation]- service[id|name = Base])";
+    let parent = parse_document(&format!(
+        "$version: \"2.0\"\nnamespace a\n@private operation Hidden {{}}\n{base}"
+    ))
+    .unwrap();
+    let source = format!(
+        r#"$version: "2.0"
+namespace b
+@trait(selector: "{selector}") structure bound {{}}
+@bound operation Read {{}}
+{api}"#
+    );
+    let service = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("parent", &parent), ("service.smithy", &service)]);
+    let mut expected = Vec::new();
+    if !private.is_empty() {
+        expected.push((Kind::PrivateTarget("a#Hidden".into()), private));
+    }
+    if rejected {
+        expected.push((
+            Kind::InvalidTraitTarget {
+                target: "b#Read".into(),
+                trait_id: "b#bound".into(),
+                selector: selector.into(),
+            },
+            "@bound",
+        ));
+    }
+    check_report(&source, report, &expected);
+}
+
 #[test]
 fn selector_retry_cannot_break_a_matching_application() {
     let source = r#"$version: "2.0"
