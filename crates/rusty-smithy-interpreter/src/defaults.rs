@@ -1,45 +1,83 @@
+use std::collections::{BTreeMap, HashSet};
+
+use rusty_smithy_ast::timestamp;
+use rusty_smithy_parser::is_valid_number;
+
 use crate::{
-    Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model, ResolvedShape,
-    SourceRange, aggregate::Origin, metadata, prelude,
+    CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
+    MetadataValue as Value, Model, ResolvedShape, SourceRange,
+    aggregate::{Aggregate, Origin},
+    metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
 
+#[derive(Default)]
+pub(super) struct Sources {
+    pub(super) locations: BTreeMap<String, SourceRange>,
+    pub(super) unresolved: HashSet<String>,
+    pub(super) failed_enum_values: HashSet<String>,
+    pub(super) incomplete_mixins: HashSet<String>,
+}
+
+impl Sources {
+    pub(super) fn record_failure(&mut self, id: &str, target: String) {
+        let failed = match id {
+            ID => &mut self.unresolved,
+            ENUM_VALUE => &mut self.failed_enum_values,
+            _ => return,
+        };
+        let _ = failed.insert(target);
+    }
+
+    fn is_default_known(&self, root: &str, id: &str) -> bool {
+        // A successful local application takes precedence over provisional inheritance.
+        self.locations.contains_key(id)
+            || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
+    }
+}
+
+pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
+    if let Value::Number(text) = value
+        && !is_valid_number(text)
+    {
+        return Some(Kind::InvalidDefaultValue(id.to_owned()));
+    }
+    None
+}
+
 impl Model {
-    /// Check default applications after resolving member targets and merging traits.
+    /// Check enum wire values, defaults and inheritance after [`Self::validate_aggregates`].
     ///
     /// # Errors
-    /// Returns the first forbidden, incompatible or missing default.
+    /// Returns the first enum wire value error, or the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
-        for root in self.shapes.keys() {
-            self.visit_defaults(root, |_, _, kind| match kind {
-                Kind::InvalidBlobEncoding(_) => Ok(()),
-                _ => Err(kind),
-            })?;
-        }
-        Ok(())
+        self.validate_enum_values()?.validate_defaults()
     }
 
     pub(super) fn check_defaults<E>(
         &self,
-        ordered: &[(String, &str, Origin<'_>)],
-        origins: &crate::traits::Origins,
+        ordered: &[(&str, Aggregate<'_>)],
+        defaults: &Sources,
+        enum_values: &BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let location = |id: &str| crate::traits::location(origins, id, ID);
-        for (root, source, origin) in ordered {
-            let Origin::Named(shape) = origin else {
+        for (source, aggregate) in ordered {
+            let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
-            self.visit_defaults(root, |index, id, kind| {
-                let primary = location(id).unwrap_or_else(|| {
-                    let span = index
-                        .and_then(|i| origin.local_member(&self.shapes[root], i))
-                        .map_or(&shape.name.span, |m| &m.name.span);
+            self.visit_defaults(root, defaults, enum_values, |index, id, kind| {
+                let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
+                    let span = origin.member_name_span(&self.shapes[root], index);
                     SourceRange::new(source, span)
                 });
                 let related = if matches!(kind, Kind::DefaultMismatch(_)) {
-                    index.and_then(|i| location(&self.shapes[root].members()[i].target))
+                    index.and_then(|i| {
+                        defaults
+                            .locations
+                            .get(&self.shapes[root].members()[i].target)
+                            .cloned()
+                    })
                 } else {
                     None
                 };
@@ -53,27 +91,51 @@ impl Model {
         Ok(())
     }
 
-    fn visit_defaults<E>(
+    fn visit_defaults<E, T>(
         &self,
         root: &str,
+        sources: &Sources,
+        enum_values: &BTreeMap<&str, EnumValues<T>>,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
-        if let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value)
+        // Aggregate validation owns forbidden aggregate and member locations.
+        if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+            && let Some(value) = self.default_value(root)
+            && sources.is_default_known(root, root)
+            && let Some(kind) = self.default_finding(root, root, value, enum_values)
         {
             report(None, root, kind)?;
         }
-        for (i, member) in shape.members().iter().enumerate() {
+        let ResolvedShape::Structure(members) = shape else {
+            return Ok(());
+        };
+        let namespace = root.split_once('#').map_or("", |(namespace, _)| namespace);
+        let mut names = HashSet::new();
+        for (i, member) in members.iter().enumerate() {
+            if !names.insert(member.name.to_ascii_lowercase())
+                || member.target.is_empty()
+                || self.is_invalid_structure_default_target(namespace, &member.target)
+            {
+                continue;
+            }
             let id = format!("{root}${}", member.name);
+            if !sources.is_default_known(root, &id) {
+                continue;
+            }
             let value = self.default_value(&id);
-            let target = &member.target;
-            let error = if matches!(shape, ResolvedShape::Structure(_)) {
-                self.member_default_error(&id, target, value)
-            } else {
-                value.map(|_| Kind::InvalidDefaultTarget(id.clone()))
-            };
-            if let Some(kind) = error {
+            if let Some(kind) = value
+                .and_then(|value| self.default_finding(&id, &member.target, value, enum_values))
+            {
+                let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
+                report(Some(i), &id, kind)?;
+                if !is_warning {
+                    continue;
+                }
+            }
+            if sources.is_default_known(&member.target, &member.target)
+                && let Some(kind) = self.member_default_mismatch(&id, &member.target, value)
+            {
                 report(Some(i), &id, kind)?;
             }
         }
@@ -84,40 +146,53 @@ impl Model {
         self.schema_traits(id).get(ID)
     }
 
-    fn member_default_error(&self, id: &str, target: &str, value: Option<&Value>) -> Option<Kind> {
-        let finding = value.and_then(|value| self.default_finding(id, target, value));
-        if matches!(value, Some(Value::Null))
-            || matches!(
-                finding,
-                Some(Kind::InvalidDefaultTarget(_) | Kind::InvalidDefaultValue(_))
-            )
-        {
-            return finding;
+    fn member_default_mismatch(
+        &self,
+        id: &str,
+        target: &str,
+        value: Option<&Value>,
+    ) -> Option<Kind> {
+        if matches!(value, Some(Value::Null)) {
+            return None;
         }
         if let Some(required) = self.default_value(target)
             && !value.is_some_and(|v| metadata::are_equal(v, required))
         {
             return Some(Kind::DefaultMismatch(id.to_owned()));
         }
-        finding
+        None
     }
 
-    fn default_finding(&self, id: &str, target: &str, value: &Value) -> Option<Kind> {
+    fn default_finding<T>(
+        &self,
+        id: &str,
+        target: &str,
+        value: &Value,
+        enum_values: &BTreeMap<&str, EnumValues<T>>,
+    ) -> Option<Kind> {
         let shape = self.shapes.get(target);
+        let catalog = prelude::lookup(target);
         let keyword = shape
             .map(ResolvedShape::keyword)
-            .or_else(|| prelude::lookup(target).map(|shape| shape.kind))?;
-        if matches!(
-            keyword,
-            "structure" | "union" | "operation" | "service" | "resource"
-        ) {
+            .or_else(|| catalog.map(|shape| shape.kind))?;
+        if matches!(keyword, "operation" | "service" | "resource") {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
+        }
+        if let Some(kind) = check_number(id, value) {
+            return Some(kind);
         }
         let valid = match (value, shape) {
             (Value::Null, _) => id != target,
-            (_, Some(ResolvedShape::Enum(_, members))) => self.matches_enum(target, members, value),
+            (_, Some(ResolvedShape::Enum(..))) => enum_values
+                .get(target)
+                .is_some_and(|values| values.allows_value(id, value)),
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
+            (Value::String(_), _) if keyword == "enum" => catalog?.members.iter().any(|member| {
+                self.schema_traits(&format!("{target}${}", member.name))
+                    .get(ENUM_VALUE)
+                    == Some(value)
+            }),
             (Value::String(text), _) if keyword == "blob" && base64_len(text).is_none() => {
                 return Some(Kind::InvalidBlobEncoding(id.to_owned()));
             }
@@ -127,33 +202,74 @@ impl Model {
     }
 }
 
+impl CheckedEnums<'_> {
+    /// Check defaults and inheritance using the collected enum wire values.
+    ///
+    /// # Errors
+    /// Returns the first forbidden, incompatible or missing default.
+    pub fn validate_defaults(&self) -> Result<(), Kind> {
+        let sources = Sources::default();
+        for root in self.model.shapes.keys() {
+            self.model
+                .visit_defaults(root, &sources, &self.values, |_, _, kind| match kind {
+                    Kind::InvalidBlobEncoding(_) => Ok(()),
+                    _ => Err(kind),
+                })?;
+        }
+        Ok(())
+    }
+}
+
+fn is_timestamp_string(text: &str) -> bool {
+    let Some(utc) = text.strip_suffix('Z') else {
+        return false;
+    };
+    // Check the original precision before the shared parser reduces it to milliseconds.
+    let fraction = utc.split_once('.').map_or("", |(_, fraction)| fraction);
+    if fraction.len() > 9 {
+        return false;
+    }
+    let Some((seconds, _)) = timestamp::parse_rfc3339(text) else {
+        return false;
+    };
+    match seconds {
+        -62_135_596_800..253_402_300_799 => true,
+        253_402_300_799 => fraction.trim_end_matches('0') <= "999",
+        _ => false,
+    }
+}
+
 pub(super) fn is_scalar_value(keyword: &str, value: &Value) -> bool {
     match value {
         Value::Boolean(_) => matches!(keyword, "boolean" | "document"),
         Value::String(text) => match keyword {
             "string" | "blob" | "document" => true,
-            "timestamp" => parse_timestamp(text).is_some(),
+            "timestamp" => is_timestamp_string(text),
             "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
             _ => false,
         },
         Value::Number(text) => match keyword {
-            "byte" => text.parse::<i8>().is_ok(),
-            "short" => text.parse::<i16>().is_ok(),
-            "integer" => text.parse::<i32>().is_ok(),
-            "long" => text.parse::<i64>().is_ok(),
-            "bigInteger" => !text.contains(['.', 'e', 'E']),
-            "float" | "double" | "bigDecimal" | "timestamp" | "document" => true,
-            _ => false,
+            "float" => text.parse::<f32>().is_ok_and(f32::is_finite),
+            "double" => text.parse::<f64>().is_ok_and(f64::is_finite),
+            "timestamp" => {
+                !metadata::compare_numbers(text, "-62135596800").is_lt()
+                    && !metadata::compare_numbers(text, "253402300799.999").is_gt()
+            }
+            "bigDecimal" | "document" => true,
+            _ => is_integer_value(keyword, text),
         },
         _ => keyword == "document",
     }
 }
 
-pub(super) fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    if text.ends_with('Z') && matches!(text.as_bytes().get(10), Some(b'T' | b't')) {
-        chrono::DateTime::parse_from_rfc3339(text).ok()
-    } else {
-        None
+pub(super) fn is_integer_value(keyword: &str, text: &str) -> bool {
+    match keyword {
+        "byte" => text.parse::<i8>().is_ok(),
+        "short" => text.parse::<i16>().is_ok(),
+        "integer" => text.parse::<i32>().is_ok(),
+        "long" => text.parse::<i64>().is_ok(),
+        "bigInteger" => !text.contains(['.', 'e', 'E']),
+        _ => false,
     }
 }
 

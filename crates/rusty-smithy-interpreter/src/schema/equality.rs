@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use super::{Model, Schema, Value, defaults, is_valid_number};
+use super::{
+    Model, Schema, ValidationCache, Value, is_valid_number, parse_timestamp, timestamp_fraction,
+};
 use crate::metadata::compare_values;
 
 struct ItemKey<'a>(Cow<'a, Value>);
@@ -28,9 +30,14 @@ impl PartialEq for ItemKey<'_> {
 impl Eq for ItemKey<'_> {}
 
 impl Model {
-    pub(super) fn duplicate_item(&self, shape: &Schema<'_>, items: &[Value]) -> Option<usize> {
-        let member = shape.members.first()?;
-        let target = self.schema(&member.target)?;
+    pub(super) fn duplicate_item<'a>(
+        &'a self,
+        cache: &mut ValidationCache<'a>,
+        shape: &Schema<'a>,
+        items: &[Value],
+    ) -> Option<usize> {
+        let member = cache.member(self, shape, "member")?;
+        let target = self.schema(&member.definition.target)?;
         let mut seen = BTreeSet::new();
         items.iter().position(|item| {
             let value = if matches!(
@@ -45,7 +52,7 @@ impl Model {
                     | "union"
             ) {
                 let mut key = item.clone();
-                self.normalize_item(&target, &mut key);
+                self.normalize_item(cache, &target, &mut key);
                 Cow::Owned(key)
             } else {
                 Cow::Borrowed(item)
@@ -55,36 +62,42 @@ impl Model {
     }
 
     // Normalize alternate representations only for equality, leaving the model untouched.
-    fn normalize_item(&self, shape: &Schema<'_>, item: &mut Value) {
+    fn normalize_item<'a>(
+        &'a self,
+        cache: &mut ValidationCache<'a>,
+        shape: &Schema<'a>,
+        item: &mut Value,
+    ) {
         match (shape.kind, item) {
             ("bigInteger" | "bigDecimal" | "timestamp", value) => {
                 normalize_number(shape.kind, value);
             }
             ("blob", Value::String(text)) => normalize_blob(text),
             ("list", Value::Array(items)) => {
-                if let Some(member) = shape.members.first()
-                    && let Some(schema) = self.schema(&member.target)
+                if let Some(member) = cache.member(self, shape, "member")
+                    && let Some(schema) = self.schema(&member.definition.target)
                 {
                     for item in items {
-                        self.normalize_item(&schema, item);
+                        self.normalize_item(cache, &schema, item);
                     }
                 }
             }
             ("map", Value::Object(entries)) => {
-                if let Some(member) = shape.members.iter().find(|m| m.name == "value")
-                    && let Some(schema) = self.schema(&member.target)
+                if let Some(member) = cache.member(self, shape, "value")
+                    && let Some(schema) = self.schema(&member.definition.target)
                 {
                     for item in entries.values_mut() {
-                        self.normalize_item(&schema, item);
+                        self.normalize_item(cache, &schema, item);
                     }
                 }
             }
             ("structure" | "union", Value::Object(entries)) => {
-                for member in shape.members {
-                    if let Some(item) = entries.get_mut(&member.name)
-                        && let Some(schema) = self.schema(&member.target)
-                    {
-                        self.normalize_item(&schema, item);
+                let index = cache.member_index(self, shape);
+                for (name, item) in entries {
+                    for member in index.named(name).into_iter().flatten() {
+                        if let Some(schema) = self.schema(&member.definition.target) {
+                            self.normalize_item(cache, &schema, item);
+                        }
                     }
                 }
             }
@@ -112,14 +125,9 @@ fn normalize_number(kind: &str, value: &mut Value) {
 }
 
 fn timestamp_key(text: &str) -> Option<Value> {
-    let date = defaults::parse_timestamp(text)?;
-    let seconds = date.timestamp();
-    // Keep all accepted fractional digits; the parsed date only carries nanoseconds.
-    let fraction = text
-        .strip_suffix('Z')?
-        .split_once('.')
-        .map_or("", |(_, digits)| digits.trim_end_matches('0'));
-    if date.timestamp_subsec_nanos() >= 1_000_000_000 {
+    let (seconds, millis) = parse_timestamp(text)?;
+    let fraction = timestamp_fraction(text);
+    if millis >= 1000 {
         // Epoch values cannot represent the intervening leap second.
         return Some(Value::String(format!("{seconds}:60.{fraction}")));
     }

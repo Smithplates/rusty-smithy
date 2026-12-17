@@ -15,12 +15,24 @@ under explicit `"2.0"`, both loaders reject `#` at 2:12.
 
 Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-string-literals):
 
-- Java combines `#hex "a b"` into `"qw=="`. Rust requires adjacent `HexPair` digits.
+- Both split `[true#re"x"]` and `[1e2#b"x"]` into two values. Rust also splits
+  `[false#re "x"]` using the tag's optional `SP`; Java rejects it.
+- Java combines `#hex "a b"` into `"qw=="` and rejects `#hex "ff,00"`.
+  Rust requires adjacent `HexPair` digits and accepts commas as `WS` between pairs.
+  Both reject `#hex "f,f"`.
+- Rust accepts `//` and `///` as `WS` between hex pairs when terminated by LF
+  or CRLF. `//` limits its first scalar to tab, U+0020–U+002E, or
+  U+0030–U+10FFF. Java rejects `/` in hex contents. Both accept `#` comments
+  through the end of the literal.
 - Java removes a backslash followed by LF in `#b` and strips bare CR in `#re`.
   Rust rejects both: `RawQuotedChar` excludes escaped newlines and `NL` requires LF.
-- Java accepts `2024-01-01T24:00:00Z` and `2024-01-01T23:59:60Z`.
-  Rust requires hours 00–23 and checks leap-second placement at the end of
-  June or December UTC, without consulting a historical leap-second table.
+- Java rejects `#re """ \r\nfoo"""` with `Text block must start with a new line`.
+  Rust accepts it because `RawTextBlock` allows optional `SP` before `NL`.
+- Java accepts `2024-01-01T24:00:00Z` and `1970-06-30T23:59:60Z`.
+  Rust requires hours 00–23 and checks UTC leap seconds against the pinned
+  IERS Bulletin C 72 table, per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).
+  Rust projects `2017-01-01T00:59:60.123456+01:00` to `1483228799.123`,
+  matching the equivalent UTC spelling. Java rejects the offset spelling.
 - Java rejects `2024-01-01T00:00:00.1234567891Z`. RFC 3339 allows unbounded
   fractional digits; Rust truncates to `1704067200.123`.
 - Java throws for invalid contents such as `#b "\400"` or `#hex "abc"`.
