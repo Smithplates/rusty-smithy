@@ -3,7 +3,7 @@ use rusty_smithy_ast::{Lifecycle, SimpleType};
 
 use super::{
     Predicate, Selector, Step,
-    attribute::{Attribute, Comparison, Operand},
+    attribute::{Attribute, Comparison, Operand, Segment, Segment::Key},
 };
 
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
@@ -159,7 +159,7 @@ impl<'a> Parser<'a> {
         let path = if scoped && self.0.starts_with(':') {
             Vec::new()
         } else {
-            let first = self.identifier()?;
+            let first = Key(self.identifier()?);
             let path = self.path(first)?;
             validate_root(&path)?;
             path
@@ -185,7 +185,7 @@ impl<'a> Parser<'a> {
         self.take("]").then_some(attribute)
     }
 
-    fn path(&mut self, first: &'a str) -> Option<Vec<&'a str>> {
+    fn path(&mut self, first: Segment<'a>) -> Option<Vec<Segment<'a>>> {
         let mut path = vec![first];
         self.skip_space();
         while self.take("|") {
@@ -195,23 +195,23 @@ impl<'a> Parser<'a> {
         Some(path)
     }
 
-    fn segment(&mut self) -> Option<&'a str> {
+    fn segment(&mut self) -> Option<Segment<'a>> {
         self.skip_space();
         if !self.take("(") {
-            return self.literal();
+            return self.literal().map(Key);
         }
         let property = self.identifier()?;
         self.take(")").then_some(())?;
         match property {
-            "first" => Some("(first)"),
-            "length" => Some("(length)"),
-            "values" => Some("(values)"),
-            "keys" => Some("(keys)"),
+            "first" => Some(Segment::First),
+            "length" => Some(Segment::Length),
+            "values" => Some(Segment::Values),
+            "keys" => Some(Segment::Keys),
             _ => None,
         }
     }
 
-    fn operand(&mut self, scope: Option<&[&str]>) -> Option<Operand<'a>> {
+    fn operand(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Operand<'a>> {
         self.skip_space();
         let value = if self.take("@{") {
             let prefix = scope?;
@@ -220,7 +220,7 @@ impl<'a> Parser<'a> {
             self.take("}").then_some(())?;
             if prefix.is_empty() {
                 validate_root(&path)?;
-            } else if !prefix.starts_with(&["trait"]) {
+            } else if !matches!(prefix, [Key("trait"), ..]) {
                 validate_root(&[prefix, &path].concat())?;
             }
             Operand::Path(path)
@@ -231,7 +231,7 @@ impl<'a> Parser<'a> {
         Some(value)
     }
 
-    fn comparison(&mut self, scope: Option<&[&str]>) -> Option<Comparison<'a>> {
+    fn comparison(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Comparison<'a>> {
         let operator = [
             "!=", "=", "^=", "$=", "*=", "?=", ">=", "<=", ">", "<", "{<}", "{<<}", "{=}", "{!=}",
         ]
@@ -279,16 +279,16 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn validate_root(path: &[&str]) -> Option<()> {
+fn validate_root(path: &[Segment<'_>]) -> Option<()> {
     match path {
-        ["service"]
-        | ["service", "version"]
-        | ["service", "version", "(length)"]
-        | ["trait", ..] => Some(()),
-        ["id", tail @ ..] | ["service", "id", tail @ ..] => matches!(
+        [Key("service")]
+        | [Key("service"), Key("version")]
+        | [Key("service"), Key("version"), Segment::Length]
+        | [Key("trait"), ..] => Some(()),
+        [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => matches!(
             tail,
-            [] | ["(length)" | "name" | "member" | "namespace"]
-                | ["name" | "member" | "namespace", "(length)"]
+            [] | [Segment::Length | Key("name" | "member" | "namespace")]
+                | [Key("name" | "member" | "namespace"), Segment::Length]
         )
         .then_some(()),
         _ => None,

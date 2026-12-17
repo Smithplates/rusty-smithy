@@ -4,15 +4,25 @@ use rusty_smithy_ast::lexical::is_valid_number;
 
 use super::graph::Vertex;
 use crate::{MetadataValue as Value, Traits};
+use Segment::Key;
+
+#[derive(Clone, Copy)]
+pub(super) enum Segment<'a> {
+    Key(&'a str),
+    First,
+    Keys,
+    Values,
+    Length,
+}
 
 pub(super) enum Attribute<'a> {
-    Plain(Vec<&'a str>, Option<Comparison<'a>>),
-    Scoped(Vec<&'a str>, Vec<(Operand<'a>, Comparison<'a>)>),
+    Plain(Vec<Segment<'a>>, Option<Comparison<'a>>),
+    Scoped(Vec<Segment<'a>>, Vec<(Operand<'a>, Comparison<'a>)>),
 }
 
 pub(super) enum Operand<'a> {
     Literal(&'a str),
-    Path(Vec<&'a str>),
+    Path(Vec<Segment<'a>>),
 }
 
 pub(super) struct Comparison<'a> {
@@ -33,21 +43,23 @@ enum Part<'a> {
 }
 
 impl Part<'_> {
-    fn descend(self, key: &str, out: &mut Vec<Self>) {
-        match (self, key) {
-            (Self::Shape(vertex) | Self::Service(vertex), "id") => out.push(Self::Id(&vertex.id)),
-            (Self::Shape(vertex), "trait") => out.push(Self::Traits(vertex.traits)),
-            (Self::Shape(vertex), "service") if vertex.kind == "service" => {
+    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
+        match (self, segment) {
+            (Self::Shape(vertex) | Self::Service(vertex), Key("id")) => {
+                out.push(Self::Id(&vertex.id));
+            }
+            (Self::Shape(vertex), Key("trait")) => out.push(Self::Traits(vertex.traits)),
+            (Self::Shape(vertex), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
-            (Self::Service(vertex), "version") => out.extend(vertex.version.map(Self::Text)),
-            (Self::Id(id) | Self::Text(id), "(length)") => {
+            (Self::Service(vertex), Key("version")) => out.extend(vertex.version.map(Self::Text)),
+            (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::Node(Value::String(value)), "(length)") => {
+            (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.chars().count()));
             }
-            (Self::Id(id), property) => {
+            (Self::Id(id), Key(property)) => {
                 if let Some((namespace, name)) = id.split_once('#') {
                     let member = name.split_once('$');
                     match property {
@@ -58,21 +70,23 @@ impl Part<'_> {
                     }
                 }
             }
-            (Self::Traits(map), "(keys)") => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::Node(Value::Object(map)), "(keys)") => {
+            (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
+            (Self::Node(Value::Object(map)), Segment::Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
             }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), "(values)") => {
+            (Self::Traits(map) | Self::Node(Value::Object(map)), Segment::Values) => {
                 out.extend(map.values().map(Self::Node));
             }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), "(length)") => {
+            (Self::Traits(map) | Self::Node(Value::Object(map)), Segment::Length) => {
                 out.push(Self::Length(map.len()));
             }
-            (Self::Node(Value::Array(items)), "(values)") => {
+            (Self::Node(Value::Array(items)), Segment::Values) => {
                 out.extend(items.iter().map(Self::Node));
             }
-            (Self::Node(Value::Array(items)), "(length)") => out.push(Self::Length(items.len())),
-            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), name) => {
+            (Self::Node(Value::Array(items)), Segment::Length) => {
+                out.push(Self::Length(items.len()));
+            }
+            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), Key(name)) => {
                 let node = if matches!(part, Self::Traits(_)) && !name.contains('#') {
                     map.get(&format!("smithy.api#{name}"))
                 } else {
@@ -113,31 +127,31 @@ struct Resolved<'a> {
 }
 
 impl<'a> Resolved<'a> {
-    fn resolve(scope: Part<'a>, path: &[&str]) -> Self {
+    fn resolve(scope: Part<'a>, path: &[Segment<'_>]) -> Self {
         let mut parts = vec![scope];
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
-        for &key in path {
+        for &segment in path {
             if parts.is_empty() {
                 break;
             }
-            if projected && key == "(first)" {
+            if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
                 parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
                 projected = false;
                 continue;
             }
             projected |= matches!(
-                (parts.first(), key),
+                (parts.first(), segment),
                 (
                     Some(Part::Traits(_) | Part::Node(Value::Object(_))),
-                    "(keys)" | "(values)"
-                ) | (Some(Part::Node(Value::Array(_))), "(values)")
+                    Segment::Keys | Segment::Values
+                ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
             );
             let mut next = Vec::new();
             for value in parts {
-                value.descend(key, &mut next);
+                value.descend(segment, &mut next);
             }
             parts = next;
         }
