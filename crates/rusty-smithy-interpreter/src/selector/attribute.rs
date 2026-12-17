@@ -44,6 +44,8 @@ enum Part<'a> {
     PositiveLength,
     Traits(&'a Traits),
     RequiredTrait(&'a str, &'a str),
+    OptionalTraits,
+    UnknownNode,
     Node(&'a Value),
     Length(usize),
 }
@@ -62,7 +64,26 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
-    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) -> Option<()> {
+    fn projects(self, segment: Segment<'_>) -> bool {
+        matches!(
+            (self, segment),
+            (
+                Self::Traits(_)
+                    | Self::RequiredTrait(..)
+                    | Self::OptionalTraits
+                    | Self::UnknownNode
+                    | Self::Node(Value::Object(_)),
+                Segment::Keys | Segment::Values
+            ) | (Self::Node(Value::Array(_)), Segment::Values)
+        )
+    }
+
+    fn descend(
+        self,
+        segment: Segment<'_>,
+        out: &mut Vec<Self>,
+        optional: &mut Option<Self>,
+    ) -> Option<()> {
         match (self, segment) {
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(match &vertex.id {
@@ -71,10 +92,13 @@ impl Part<'_> {
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex, value), Key("trait")) => out.push(match vertex.required_trait {
-                Some(id) => Self::RequiredTrait(id, value?),
-                None => Self::Traits(vertex.traits.as_deref()?),
-            }),
+            (Self::Shape(vertex, value), Key("trait")) => match vertex.required_trait {
+                Some(id) => out.push(Self::RequiredTrait(id, value?)),
+                None => match vertex.traits.as_deref() {
+                    Some(map) => out.push(Self::Traits(map)),
+                    None => *optional = Some(Self::OptionalTraits),
+                },
+            },
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
@@ -87,17 +111,20 @@ impl Part<'_> {
                 Self::RequiredTrait(..) | Self::UnknownLength | Self::PositiveLength,
                 Segment::Length,
             ) => out.push(Self::PositiveLength),
-            (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
+            (Self::PartialId(_) | Self::UnknownText | Self::OptionalTraits, Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
-            (Self::RequiredTrait(id, _), Segment::Keys) => out.push(Self::Id(id)),
-            (Self::RequiredTrait(id, value), Key(_) | Segment::Values) => {
-                if let Key(name) = segment
-                    && id != name
-                    && id.strip_prefix("smithy.api#") != Some(name)
-                {
-                    return None;
-                }
+            (Self::RequiredTrait(id, _), Segment::Keys) => {
+                out.push(Self::Id(id));
+                *optional = Some(Self::PartialId(None));
+            }
+            (Self::RequiredTrait(_, value), Segment::Values) => {
+                out.push(Self::Text(value));
+                *optional = Some(Self::UnknownNode);
+            }
+            (Self::RequiredTrait(id, value), Key(name))
+                if id == name || id.strip_prefix("smithy.api#") == Some(name) =>
+            {
                 out.push(Self::Text(value));
             }
             (Self::PartialId(Some(_)), Key("member"))
@@ -105,7 +132,7 @@ impl Part<'_> {
                 out.push(Self::UnknownText);
             }
             (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
-                Self::Id(owner).descend(segment, out)?;
+                Self::Id(owner).descend(segment, out, optional)?;
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
@@ -122,6 +149,13 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
+            (Self::OptionalTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
+            (Self::UnknownNode, Segment::Keys) => *optional = Some(Self::UnknownText),
+            (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength),
+            (Self::RequiredTrait(..), Key(_))
+            | (Self::OptionalTraits | Self::UnknownNode, Segment::Values | Key(_)) => {
+                *optional = Some(Self::UnknownNode);
+            }
             (Self::Node(Value::Object(map)), Segment::Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
             }
@@ -162,6 +196,8 @@ impl Part<'_> {
             | Self::UnknownText
             | Self::UnknownLength
             | Self::PositiveLength
+            | Self::UnknownNode
+            | Self::OptionalTraits
             | Self::RequiredTrait(..) => true,
             _ => false,
         }
@@ -206,6 +242,8 @@ impl Part<'_> {
             | Self::PartialId(_)
             | Self::UnknownText
             | Self::UnknownLength
+            | Self::UnknownNode
+            | Self::OptionalTraits
             | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             _ => "",
@@ -221,63 +259,62 @@ impl Part<'_> {
 struct Resolved<'a> {
     parts: Vec<Part<'a>>,
     projected: bool,
-    incomplete: bool,
+    // The type of results that may occur in addition to the known parts.
+    optional: Option<Part<'a>>,
 }
 
 impl<'a> Resolved<'a> {
-    // None means unavailable facts. An empty result means known absence.
+    // None means a required error value has not been assigned.
     fn resolve(scope: Part<'a>, path: &[Segment<'_>]) -> Option<Self> {
         let mut parts = vec![scope];
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
-        let mut incomplete = None;
+        let mut optional = None::<Part<'a>>;
         for &segment in path {
             if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
                 parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
+                // An earlier result may change the identity of the first
+                // element. Only an unfiltered node can be a leading null.
+                if let Some(other) = optional {
+                    if matches!(other, Part::UnknownNode) {
+                        parts.clear();
+                    } else if let Some(first) = parts.first_mut() {
+                        *first = other;
+                        optional = None;
+                    }
+                }
                 projected = false;
                 continue;
             }
-            if parts.is_empty() {
-                continue;
-            }
-            projected |= matches!(
-                (parts.first(), segment),
-                (
-                    Some(Part::Traits(_) | Part::RequiredTrait(..) | Part::Node(Value::Object(_))),
-                    Segment::Keys | Segment::Values
-                ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
-            );
-            if projected && matches!(parts.as_slice(), [Part::RequiredTrait(..)]) {
-                incomplete = Some(segment);
-                if path.iter().any(|s| matches!(s, Segment::First)) {
-                    if matches!(segment, Segment::Values) {
-                        return None;
-                    }
-                    parts[0] = Part::PartialId(None);
-                    continue;
-                }
-            }
+            projected |= parts
+                .iter()
+                .chain(&optional)
+                .any(|part| part.projects(segment));
             let mut next = Vec::new();
-            for value in parts {
-                value.descend(segment, &mut next)?;
+            if let Some(source) = optional.take() {
+                source.descend(segment, &mut next, &mut optional)?;
+                optional = next.pop().or(optional);
+            }
+            for part in parts {
+                part.descend(segment, &mut next, &mut optional)?;
             }
             parts = next;
-        }
-        if parts.is_empty() {
-            // Other values may supply a missing field. Every key is a root
-            // shape ID, so the same properties are absent on all keys.
-            if matches!(incomplete, Some(Segment::Values)) {
-                return None;
-            }
-            incomplete = None;
         }
         Some(Self {
             parts,
             projected,
-            incomplete: incomplete.is_some(),
+            optional,
         })
+    }
+
+    fn is_uncertain(&self) -> bool {
+        self.optional.is_some() || self.parts.iter().any(Part::is_unknown)
+    }
+
+    fn has_parts(&self) -> Option<bool> {
+        (!self.parts.is_empty() || self.optional.is_none()).then_some(!self.parts.is_empty())
     }
 
     fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
@@ -311,37 +348,36 @@ impl Attribute<'_> {
         match self {
             Self::Plain(path, comparison) => {
                 if let [Key("trait"), Key(id)] = path.as_slice()
-                    && vertex.required_trait.is_none()
+                    && let Some(map) = vertex.traits.as_deref()
                     && comparison.is_none()
                 {
-                    return Some(
-                        vertex
-                            .traits
-                            .as_deref()
-                            .is_some_and(|map| trait_value(map, id).is_some()),
-                    );
+                    return Some(trait_value(map, id).is_some());
                 }
                 let lhs = Resolved::resolve(root, path)?;
-                comparison.as_ref().map_or_else(
-                    || Some(!lhs.parts.is_empty()),
-                    |test| test.result(&lhs, root),
-                )
+                comparison
+                    .as_ref()
+                    .map_or_else(|| lhs.has_parts(), |test| test.result(&lhs, root))
             }
             // Bind once per element, not once per assertion.
             Self::Scoped(path, assertions) => {
                 let resolved = Resolved::resolve(root, path)?;
-                let matched = super::local_result(
-                    resolved.parts.into_iter().map(|scope| {
-                        super::local_result(
-                            assertions
-                                .iter()
-                                .map(|(lhs, test)| test.result(&lhs.resolve(scope)?, scope)),
-                            false,
-                        )
-                    }),
+                let check_scope = |scope| {
+                    super::local_result(
+                        assertions
+                            .iter()
+                            .map(|(lhs, test)| test.result(&lhs.resolve(scope)?, scope)),
+                        false,
+                    )
+                };
+                super::local_result(
+                    resolved.parts.into_iter().map(check_scope).chain(
+                        resolved
+                            .optional
+                            .into_iter()
+                            .map(|scope| check_scope(scope).filter(|matched| !matched)),
+                    ),
                     true,
-                );
-                matched.filter(|matched| *matched || !resolved.incomplete)
+                )
             }
         }
     }
@@ -358,10 +394,36 @@ impl Operand<'_> {
 
 impl Comparison<'_> {
     fn result(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> Option<bool> {
+        if self.operator == "?=" {
+            let presence =
+                |expected: &str| {
+                    super::local_result(
+                        self.values.iter().map(|value| {
+                            let rhs = value.resolve(scope)?;
+                            if rhs.parts.iter().any(|part| {
+                                part.text(self.insensitive).as_deref() == Some(expected)
+                            }) {
+                                Some(true)
+                            } else {
+                                (!rhs.is_uncertain()).then_some(false)
+                            }
+                        }),
+                        true,
+                    )
+                };
+            return match lhs.has_parts() {
+                Some(true) => presence("true"),
+                Some(false) => presence("false"),
+                None => {
+                    let present = presence("true");
+                    present.filter(|_| present == presence("false"))
+                }
+            };
+        }
         if self.matches(lhs, scope) {
             return Some(true);
         }
-        if lhs.incomplete {
+        if lhs.optional.is_some() {
             return None;
         }
         if let [Part::PositiveLength] = lhs.parts.as_slice() {
@@ -377,13 +439,19 @@ impl Comparison<'_> {
                         self.operator,
                         self.insensitive,
                     ),
-                    "?=" => true,
                     _ => false,
                 }
             });
             return impossible.then_some(false);
         }
-        (!lhs.parts.iter().any(Part::is_unknown)).then_some(false)
+        let rhs_matters = !lhs.parts.is_empty() || self.operator.starts_with('{');
+        let uncertain = lhs.is_uncertain()
+            || rhs_matters
+                && self
+                    .values
+                    .iter()
+                    .any(|value| value.resolve(scope).is_none_or(|rhs| rhs.is_uncertain()));
+        (!uncertain).then_some(false)
     }
 
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
@@ -436,10 +504,7 @@ impl Comparison<'_> {
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
             let left = lhs.index(self.insensitive);
             return values.any(|rhs| {
-                if lhs.incomplete
-                    || rhs.incomplete
-                    || lhs.parts.iter().chain(&rhs.parts).any(Part::is_unknown)
-                {
+                if lhs.is_uncertain() || rhs.is_uncertain() {
                     return false;
                 }
                 let (Some(a), Some(b)) = (&left, rhs.index(self.insensitive)) else {
@@ -452,22 +517,12 @@ impl Comparison<'_> {
                 }
             });
         }
-        values.any(|rhs| match self.operator {
-            "?=" => {
-                let expected = if lhs.parts.is_empty() {
-                    "false"
-                } else {
-                    "true"
-                };
+        values.any(|rhs| {
+            lhs.parts.iter().any(|a| {
                 rhs.parts
                     .iter()
-                    .any(|part| part.text(self.insensitive).as_deref() == Some(expected))
-            }
-            op => lhs.parts.iter().any(|a| {
-                rhs.parts
-                    .iter()
-                    .any(|b| compare(a, b, op, self.insensitive))
-            }),
+                    .any(|b| compare(a, b, self.operator, self.insensitive))
+            })
         })
     }
 }

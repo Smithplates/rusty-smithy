@@ -156,6 +156,9 @@ Java `4a9450b` accepts `operation:test(-[error]-> [trait|(keys)|name|missing ?= 
 for client and server errors with `@documentation`, also with `namespace`
 instead of `name`. It rejects `?= true` for `name`. Additional trait keys
 cannot supply fields on either scalar, even during Rust recovery.
+Trait keys are root IDs. Java `4a9450b` accepts `[trait|(keys)|member ?= false]`
+on both documented errors and rejects `?= true`. Rust also knows the member
+is absent on unresolved inputs, even when the trait map may be empty.
 
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
@@ -195,6 +198,14 @@ with selector `[trait|example#info|x|(values)|(first) = z]` and reject it
 for `= a` (Java: `TraitTarget`). Both implementations flatten nested
 projections before selecting. An empty projection or a leading null gives
 an absent value. Applying `(first)` directly to an array also yields absence.
+
+Java `4a9450b` accepts `[trait|(values)|(length)|(first)]` and
+`[trait|(values)|(first)|(first) ?= false]` on resolved client and server
+errors. Rust preserves both facts during recovery: `@error` supplies a
+length, but another length can come first. The first `(first)` consumes
+the projection. On inputs with or without traits, both implementations
+match `[trait|(keys)|name|missing ?= false]` with or without `(first)`
+after `(keys)`: a key name cannot have fields.
 
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)

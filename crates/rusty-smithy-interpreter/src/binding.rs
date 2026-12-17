@@ -25,7 +25,8 @@ pub(super) struct MarkerRounds<'a> {
     round: usize,
     checkpoint: HashSet<(&'a str, &'a str)>,
     varying: HashSet<(&'a str, &'a str)>,
-    elisions: HashSet<(&'a str, &'a str)>,
+    checkpoint_elisions: HashSet<(&'a str, &'a str)>,
+    varying_elisions: HashSet<(&'a str, &'a str)>,
 }
 
 pub(super) enum MarkerStep {
@@ -63,7 +64,11 @@ impl<'a> MarkerRounds<'a> {
         if !changed {
             return MarkerStep::Settled;
         }
-        self.elisions.extend(&expansion.conflicting_elisions);
+        // Persistent mixin disagreements do not depend on resource markers.
+        self.varying_elisions.extend(
+            self.checkpoint_elisions
+                .symmetric_difference(&expansion.conflicting_elisions),
+        );
         self.round += 1;
         // Independent cycles need not synchronize within a practical period.
         // Allow a full dependency chain to settle before the fallback window.
@@ -82,7 +87,9 @@ impl<'a> MarkerRounds<'a> {
         if self.round.is_power_of_two() {
             self.checkpoint.clone_from(&expansion.conflicts);
             self.varying.clear();
-            self.elisions.clear();
+            self.checkpoint_elisions
+                .clone_from(&expansion.conflicting_elisions);
+            self.varying_elisions.clear();
         }
         MarkerStep::Retry
     }
@@ -103,7 +110,7 @@ impl<'a> MarkerRounds<'a> {
                 consumers.entry(base.id).or_default().push(id);
             }
         }
-        for &(id, name) in &self.elisions {
+        for &(id, name) in &self.varying_elisions {
             let declaration = &declarations[id];
             let Some(binding) = &declaration.shape.resource else {
                 continue;
