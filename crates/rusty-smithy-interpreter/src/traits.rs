@@ -11,7 +11,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
     enums,
-    indexes::IDX,
+    indexes::{IDX, is_valid_index},
     metadata::{self, IdContext},
     mixins::{MIXIN, Parents},
     operation, prelude, shape_id,
@@ -308,6 +308,45 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
     })
 }
 
+fn should_track_failure(id: &str, kind: &str, node: Option<&Node>) -> bool {
+    matches!(id, defaults::ID | ENUM_VALUE | IDX | MIXIN)
+        || (matches!(kind, "list" | "set")
+            && node.is_some_and(|node| matches!(node.kind, NodeKind::Array(_))))
+}
+
+// Numeric trait equality can discard the original spelling.
+fn check_before_merge(
+    id: &str,
+    target: &str,
+    value: &Value,
+    declarations: &Declarations<'_>,
+) -> Option<Kind> {
+    match id {
+        IDX if matches!(value, Value::Number(text) if !is_valid_number(text)) => {
+            Some(Kind::IndexRange(target.into()))
+        }
+        defaults::ID => defaults::check_number(target, value),
+        ENUM_VALUE => {
+            let member_shape = target
+                .split_once('$')
+                .and_then(|(root, _)| declarations.get(root))
+                .map(|declaration| &declaration.shape.kind);
+            match member_shape {
+                Some(ShapeKind::Enum {
+                    kind: EnumKind::Integer,
+                    ..
+                }) => enums::integer_value(target, Some(value)).err(),
+                Some(ShapeKind::Enum {
+                    kind: EnumKind::String,
+                    ..
+                }) => None,
+                _ => Some(Kind::InvalidEnumValueTarget(target.into())),
+            }
+        }
+        _ => None,
+    }
+}
+
 impl Applications {
     pub(super) fn seed_io_markers(
         &mut self,
@@ -418,7 +457,9 @@ impl Applications {
                 continue;
             }
             let Some(value) = value else {
-                if id == MIXIN {
+                if matches!(kind, "list" | "set") {
+                    sources.incomplete_arrays.push((target, id));
+                } else if id == MIXIN {
                     let _ = self
                         .mixin_locations
                         .entry(target)
@@ -429,32 +470,7 @@ impl Applications {
                 continue;
             };
             let value = crate::normalize_trait_value(&id, value);
-            // Numeric trait equality can discard the original spelling.
-            let invalid =
-                if id == IDX && matches!(&value, Value::Number(text) if !is_valid_number(text)) {
-                    Some(Kind::IndexRange(target.clone()))
-                } else if id == defaults::ID {
-                    defaults::check_number(&target, &value)
-                } else if id == ENUM_VALUE {
-                    let member_shape = target
-                        .split_once('$')
-                        .and_then(|(root, _)| declarations.get(root))
-                        .map(|declaration| &declaration.shape.kind);
-                    match member_shape {
-                        Some(ShapeKind::Enum {
-                            kind: EnumKind::Integer,
-                            ..
-                        }) => enums::integer_value(&target, Some(&value)).err(),
-                        Some(ShapeKind::Enum {
-                            kind: EnumKind::String,
-                            ..
-                        }) => None,
-                        _ => Some(Kind::InvalidEnumValueTarget(target.clone())),
-                    }
-                } else {
-                    None
-                };
-            if let Some(kind) = invalid {
+            if let Some(kind) = check_before_merge(&id, &target, &value, declarations) {
                 if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
                     sources.record_failure(&id, target);
                 }
@@ -485,18 +501,30 @@ impl Applications {
                     let _ = entry.insert((value, Origin::new(location, file_index, false)));
                 }
                 Entry::Occupied(mut entry) => {
+                    // The index pass only sees the retained value.
+                    let invalid_index = entry.key() == IDX && !is_valid_index(&value);
                     let (previous, origin) = entry.get_mut();
                     if origin.is_synthetic && *previous == value {
                         *origin = Origin::new(location, file_index, false);
                     } else if let Err(location) = origin.merge(previous, value, location, kind) {
+                        if entry.key() == IDX {
+                            let _ = sources.conflicting_indexes.insert(target.clone());
+                        }
                         diagnostics.push(Diagnostic {
                             kind: Kind::TraitConflict {
-                                target,
+                                target: target.clone(),
                                 trait_id: entry.key().clone(),
                             },
-                            primary: location,
+                            primary: location.clone(),
                             related: Some(entry.get().1.first.clone()),
                         });
+                        if invalid_index {
+                            diagnostics.push(Diagnostic {
+                                kind: Kind::IndexRange(target),
+                                primary: location,
+                                related: None,
+                            });
+                        }
                     }
                 }
             }
@@ -721,7 +749,7 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), &id, kind, diagnostics);
-            if value.is_none() && !matches!(id.as_str(), defaults::ID | ENUM_VALUE | IDX | MIXIN) {
+            if value.is_none() && !should_track_failure(&id, kind, annotation.value.as_ref()) {
                 continue;
             }
             applications.push(Application {

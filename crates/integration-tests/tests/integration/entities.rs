@@ -901,6 +901,58 @@ structure Item {{{members}}}"
     assert_resource_fields(&source, errors);
 }
 
+#[test_case("collectionOperations: [O]", "Data", "Envelope", "@nestedProperties", r#"@property(name:"ghost") bad: String title: String"#, &["ghost"]; "input envelope and explicit output element")]
+#[test_case("collectionOperations: [O]", "Envelope", "Data", "@nestedProperties", r#"@required @resourceIdentifier("ghost") bad: String title: String"#, &["ghost"]; "output envelope and explicit input element")]
+#[test_case("create: O collectionOperations: [O]", "Envelope", "Data", "@nestedProperties", "title: Integer", &["title"]; "create output and explicit input element")]
+#[test_case("list: O", "Data", "Envelope", "", r#"@resourceIdentifier("id") bad: String @property(name:"ghost") label: String title: Integer"#, &["id","ghost"]; "input envelope and inferred output element")]
+#[test_case("list: O", "Explicit", "Envelope", "", r#"@resourceIdentifier("id") bad: String title: Integer"#, &["id","title"]; "explicit and inferred elements")]
+#[test_case("create: O collectionOperations: [O]", "Nested", "Envelope", "@nestedProperties", "@required id: String title: Integer", &["id","title"]; "nested structure and explicit element")]
+#[test_case("collectionOperations: [O]", "Data", "Envelope", "@nestedProperties", r#"@property(name:"ghost") a: String @property(name:"ghost") b: String title: String"#, &["ghost","ghost","ghost"]; "two invalid aliases and one conflict")]
+#[test_case("collectionOperations: [O]", "Data", "Envelope", "@nestedProperties", r#"@notProperty @property(name:"title") label: String"#, &[]; "element alias still supplies property")]
+#[test_case("create: O collectionOperations: [O]", "Nested", "Envelope", "@nestedProperties", r#"@required @property(name:"title") id: String @notProperty @property(name:"title") label: String"#, &[]; "disjoint aliases do not conflict across roles")]
+#[test_case("collectionOperations: [O]", "Data", "Envelope", "@nestedProperties", r#"@required @resourceIdentifier("ghost") bad: String @property(name:"ghost") label: String title: String"#, &["ghost","ghost"]; "identifier and property independently reject same name")]
+fn overlapping_carriers(
+    roles: &str,
+    input: &str,
+    output: &str,
+    marker: &str,
+    members: &str,
+    errors: &[&str],
+) {
+    let traits = if roles == "list: O" { "@readonly" } else { "" };
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} {roles}}}
+{traits} operation O {{input: {input} output: {output}}}
+structure Data {{{members}}}
+structure Envelope {{{marker} items: Items}}
+structure Explicit {{@nestedProperties items: Items}}
+structure Nested {{@nestedProperties data: Data}}
+list Items {{member: Data}}"
+    );
+    assert_resource_fields(&source, errors);
+}
+
+#[test_case("@readonly", "create"; "readonly conflicts with create")]
+#[test_case("", "list"; "mutating conflicts with list")]
+fn shared_lifecycle_carriers(traits: &str, invalid_role: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} create: O list: O collectionOperations: [O]}}
+{traits} operation O {{input: Data output: Envelope}}
+structure Data {{title: Integer}}
+structure Envelope {{@nestedProperties items: Items}}
+list Items {{member: Data}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("roles", &doc)]);
+    assert_eq!(report.diagnostics.len(), 2);
+    assert!(report.diagnostics.iter().any(|d| matches!(&d.kind, DiagnosticKind::InvalidRelationship { property, .. } if *property == invalid_role)));
+    assert!(
+        report.diagnostics.iter().any(
+            |d| matches!(&d.kind, DiagnosticKind::InvalidResourceField(name) if name == "title")
+        )
+    );
+}
+
 #[test_case("input: Data", &["second"]; "shared carrier input")]
 #[test_case("output: Data", &["second"]; "shared carrier output")]
 #[test_case("input: Data output: Data", &["second"]; "shared carrier structure")]
