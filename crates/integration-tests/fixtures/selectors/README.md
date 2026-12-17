@@ -449,6 +449,9 @@ Concrete projected comparisons fold each value once. Prefix and suffix
 comparisons use ordered lookups. Substring comparisons build one
 Aho-Corasick automaton for the right alternatives and search each
 left value separately, including when the left side is a singleton.
+Repeated right operand paths are removed before expansion, and equal
+needles are coalesced after case folding. Empty needles still match
+present text, including empty text.
 Numeric ordering compares one left extreme against right values
 using exact number ordering.
 
@@ -477,6 +480,18 @@ Singleton cases grow both the haystack and the number of disjoint needles.
 | Singleton, 4,096 needles | 0.68 s | 0.08 s |
 | Singleton, 8,192 needles | 4.43 s | 0.09 s |
 | Singleton, 16,384 needles | 11.30 s | 0.18 s |
+
+Duplicate-heavy substring timings from the same test profile:
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| 4,096 folded duplicates | 0.28 s | 0.02 s |
+| 8,192 folded duplicates | 1.45 s | 0.02 s |
+| 16,384 folded duplicates | 6.19 s | 0.03 s |
+| 512-element projection repeated 32 times | 0.23 s | 0.03 s |
+| 512-element projection repeated 64 times | 0.49 s | 0.03 s |
+| 512-element projection repeated 128 times | 0.90 s | 0.02 s |
+| 512-element projection repeated 512 times | Not rerun | 0.01 s |
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
