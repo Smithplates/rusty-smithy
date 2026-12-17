@@ -17,14 +17,16 @@ impl Parser<'_> {
         self.skip_space();
         let start = self.current.span.start;
         // A tagged block opener requires a newline.
-        if self.current.kind == Kind::Quoted && self.source[start..].starts_with("\"\"\"") {
+        let is_malformed_block =
+            self.current.kind == Kind::Quoted && self.source[start..].starts_with("\"\"\"");
+        let split_empty = is_shorthand_value
+            && (is_malformed_block || self.current.kind == Kind::UnterminatedTextBlock)
+            && self.split_empty_string_before_quoted_key();
+        if is_malformed_block && !split_empty {
             return Err(ParseError {
                 span: start..start + 3,
                 message: "raw text block must start with a newline",
             });
-        }
-        if is_shorthand_value {
-            self.split_empty_string_before_quoted_key();
         }
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));
@@ -223,12 +225,18 @@ mod tests {
         );
     }
 
-    #[test_case("\n"; "LF")]
-    #[test_case("\r\n"; "CRLF")]
-    fn lowers_empty_tag_before_adjacent_multiline_shorthand_key(line_break: &str) {
+    #[test_case(r#""next""#, "next", ""; "single line")]
+    #[test_case(r#""""#, "", ""; "empty key")]
+    #[test_case(r#""né\"xt""#, "né\"xt", " // note\n"; "escaped key with trivia before colon")]
+    #[test_case("\"\nnext\"", "\nnext", ""; "LF")]
+    #[test_case("\"\r\nnext\"", "\nnext", ""; "CRLF")]
+    fn lowers_empty_tag_before_adjacent_shorthand_key(
+        quoted_key: &str,
+        decoded_key: &str,
+        trivia: &str,
+    ) {
         let tagged = r#"#re"""#;
-        let quoted_key = format!("\"{line_break}next\"");
-        let source = format!("apply S @example#data(value:{tagged}{quoted_key}:0)");
+        let source = format!("apply S @example#data(value:{tagged}{quoted_key}{trivia}:0)");
         let mut parser = preview(&source);
         let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
             panic!("expected apply");
@@ -242,9 +250,23 @@ mod tests {
         assert_eq!(first.value, "value");
         assert_eq!(value.kind, NodeKind::String(String::new()));
         assert_eq!(&source[value.span.clone()], tagged);
-        assert_eq!(next.value, "\nnext");
+        assert_eq!(next.value, decoded_key);
         assert_eq!(&source[next.span.clone()], quoted_key);
         assert_eq!(number.kind, NodeKind::Number("0".into()));
+    }
+
+    #[test_case(r#"#re"""next""#, "\"\"\"", "raw text block must start with a newline"; "no colon after adjacent string")]
+    #[test_case(r#"#re"""next" other:0"#, "\"\"\"", "raw text block must start with a newline"; "colon beyond next token")]
+    #[test_case("#re\"\"\"\"\"\nnext\":0", "\"\"\"", "raw text block must start with a newline"; "text block cannot be a key")]
+    #[test_case(r#"[#re"""next":0]"#, "\"\"\"", "raw text block must start with a newline"; "quoted key pattern inside array")]
+    #[test_case(r#"#timestamp"""next":0"#, "\"\"", "invalid RFC 3339 timestamp"; "empty timestamp fails at raw string")]
+    fn rejects_invalid_adjacent_shorthand_value(input: &str, token: &str, message: &str) {
+        let prefix = "apply S @example#data(value:";
+        let source = format!("{prefix}{input})");
+        let error = preview(&source).parse_apply().unwrap_err();
+        let start = prefix.len() + input.find(token).unwrap();
+        assert_eq!(error.span, start..start + token.len());
+        assert_eq!(error.message, message);
     }
 
     #[test]

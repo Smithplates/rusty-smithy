@@ -196,20 +196,26 @@ impl Parser<'_> {
         if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
             self.split_shorthand_exponent();
         }
-        self.split_empty_string_before_quoted_key();
+        if self.current.kind == Kind::UnterminatedTextBlock {
+            let _ = self.split_empty_string_before_quoted_key();
+        }
         self.parse_node(depth, NodeContext::Shorthand)
     }
 
-    pub(super) fn split_empty_string_before_quoted_key(&mut self) {
-        if self.current.kind == Kind::UnterminatedTextBlock {
-            // An empty string may touch a quoted key whose first line is blank.
-            let end = self.current.span.start + 2;
-            let key = next_token(self.source, end, self.supports_2_1_syntax());
-            if key.kind == Kind::Quoted && self.is_followed_by_colon(key.span.end) {
-                self.current.span.end = end;
-                self.current.kind = Kind::Quoted;
-            }
+    // Called at an ambiguous run of at least three opening quotes.
+    pub(super) fn split_empty_string_before_quoted_key(&mut self) -> bool {
+        let end = self.current.span.start + 2;
+        // At the key, three quotes cannot be a quoted key followed by a colon.
+        if self.source[end..].starts_with("\"\"\"") {
+            return false;
         }
+        let key = next_token(self.source, end, self.supports_2_1_syntax());
+        if key.kind != Kind::Quoted || !self.is_followed_by_colon(key.span.end) {
+            return false;
+        }
+        self.current.span.end = end;
+        self.current.kind = Kind::Quoted;
+        true
     }
 
     fn split_shorthand_exponent(&mut self) {
