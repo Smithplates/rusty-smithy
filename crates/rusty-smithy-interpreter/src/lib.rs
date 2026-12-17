@@ -16,7 +16,7 @@ mod metadata;
 pub mod prelude;
 mod shape_id;
 mod traits;
-use shape_id::{Scope, resolve_relative_root, root_case_collision};
+use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use enums::{ENUM_VALUE, EnumValues, UNIT};
@@ -265,8 +265,8 @@ impl std::error::Error for AssemblyError {}
 ///
 /// # Errors
 ///
-/// Returns a located error for duplicate shape IDs, conflicting imports or
-/// declarations, unknown references, and conflicting metadata values.
+/// Returns a located error for duplicate shape IDs, member imports, conflicting
+/// imports or declarations, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
     assemble_model(files, &mut |diagnostic| Err(diagnostic.into()))
 }
@@ -293,7 +293,20 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 }
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
-type Declarations<'a> = BTreeMap<String, (usize, &'a Shape)>;
+type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
+
+struct Declaration<'a> {
+    file_index: usize,
+    source: &'a str,
+    shape: &'a Shape,
+    members: HashMap<&'a str, &'a Range<usize>>,
+}
+
+impl Declaration<'_> {
+    fn name_range(&self) -> SourceRange {
+        SourceRange::new(self.source, &self.shape.name.span)
+    }
+}
 
 struct ImportBinding<'a> {
     target: &'a SpannedText,
@@ -334,28 +347,35 @@ fn index_declarations<'a, E>(
                             DiagnosticKind::ShapeCaseCollision(id, canonical)
                         };
                         (kind, None)
-                    } else if let Some(previous) = root_case_collision(entry.key(), &mut folded_ids)
-                    {
-                        let id = entry.into_key();
-                        let (first, original) = declarations[&previous];
-                        let related = SourceRange::new(files[first].0, &original.name.span);
-                        let _ = declarations.insert(id.clone(), (file_index, shape));
+                    } else {
+                        let members = shape
+                            .kind
+                            .members()
+                            .iter()
+                            .map(|member| (member.name.value.as_str(), &member.name.span))
+                            .collect();
+                        let entry = entry.insert_entry(Declaration {
+                            file_index,
+                            source,
+                            shape,
+                            members,
+                        });
+                        let Some(previous) = root_case_collision(entry.key(), &mut folded_ids)
+                        else {
+                            continue;
+                        };
+                        let id = entry.key().clone();
+                        let related = declarations[&previous].name_range();
                         (
                             DiagnosticKind::ShapeCaseCollision(id, previous),
                             Some(related),
                         )
-                    } else {
-                        let _ = entry.insert((file_index, shape));
-                        continue;
                     }
                 }
-                Entry::Occupied(entry) => {
-                    let &(first, original) = entry.get();
-                    (
-                        DiagnosticKind::DuplicateShape(entry.key().clone()),
-                        Some(SourceRange::new(files[first].0, &original.name.span)),
-                    )
-                }
+                Entry::Occupied(entry) => (
+                    DiagnosticKind::DuplicateShape(entry.key().clone()),
+                    Some(entry.get().name_range()),
+                ),
             };
             emit(Diagnostic {
                 kind,
@@ -370,14 +390,14 @@ fn index_declarations<'a, E>(
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
     let declarations = index_declarations(files, emit)?;
-    let mut effective = traits::Applications::default();
     let mut file_state = Vec::with_capacity(files.len());
+    // A later `apply` can mark a trait used in an earlier file.
+    let mut trait_definitions = HashSet::new();
     for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
         let mut diagnostics = Vec::new();
         let imports = resolve_imports(source, document, namespace, &declarations, &mut diagnostics);
-        let import_count = diagnostics.len();
-        let applications = effective.collect(
+        traits::discover_definitions(
             file_index,
             source,
             document,
@@ -386,33 +406,34 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 imports: &imports,
             },
             &declarations,
-            &mut diagnostics,
+            &mut trait_definitions,
         );
-        file_state.push((imports, import_count, diagnostics, applications));
+        file_state.push((imports, diagnostics));
     }
-    // `apply` can mark a user trait in any file, after uses of that trait.
-    let trait_definitions: HashSet<_> = file_state
-        .iter()
-        .flat_map(|(_, _, _, applications)| applications)
-        .filter(|application| {
-            application.id == TRAIT_ID && declarations.contains_key(&application.target)
-        })
-        .map(|application| application.target.clone())
-        .collect();
+    let mut effective = traits::Applications::default();
     let mut resolved = BTreeMap::new();
     let mut aggregates = Vec::new();
-    for (&file, (imports, import_count, mut syntax, applications)) in files.iter().zip(file_state) {
-        let (source, document) = file;
-        for diagnostic in syntax.drain(..import_count) {
+    for (file_index, (&(source, document), (imports, diagnostics))) in
+        files.iter().zip(file_state).enumerate()
+    {
+        for diagnostic in diagnostics {
             emit(diagnostic)?;
         }
-        // Discard provisional findings for shapes marked by `@trait` in any file.
-        syntax.retain(|diagnostic| {
-            !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if trait_definitions.contains(id))
-        });
-        effective.merge(applications, &trait_definitions, &declarations, &mut syntax);
+        let mut syntax = Vec::new();
+        let applications = effective.collect(
+            file_index,
+            (source, document),
+            Scope::File {
+                namespace: namespace(document),
+                imports: &imports,
+            },
+            &declarations,
+            &trait_definitions,
+            &mut syntax,
+        );
+        effective.merge(applications, &declarations, &mut syntax);
         resolve_shapes(
-            file,
+            (source, document),
             &imports,
             &declarations,
             &trait_definitions,
@@ -498,7 +519,7 @@ fn resolve_shapes<'a>(
                     continue;
                 }
             };
-            let diagnostic = match root.filter(|_| !target.contains('$')) {
+            let diagnostic = match root.filter(|_| !is_member_id(&target)) {
                 Some(RootKind::Trait) => Some(DiagnosticKind::TraitTarget(target.clone())),
                 Some(RootKind::Data) if trait_definitions.contains(&target) => {
                     Some(DiagnosticKind::TraitTarget(target.clone()))
@@ -564,6 +585,14 @@ fn resolve_imports<'a>(
             continue;
         };
         let id = import.value.as_str();
+        if is_member_id(id) {
+            diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::MemberImport(id.to_owned()),
+                primary: SourceRange::new(source, &import.span),
+                related: None,
+            });
+            continue;
+        }
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         match imports.entry(name) {
             Entry::Occupied(entry) => {

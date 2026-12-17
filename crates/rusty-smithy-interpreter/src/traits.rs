@@ -7,8 +7,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, ResolvedShape, Scope, SourceRange, Traits, UNIT, enums, metadata,
-    namespace, prelude, shape_id,
+    MetadataValue as Value, ResolvedShape, Scope, SourceRange, TRAIT_ID, Traits, UNIT, enums,
+    metadata, namespace, prelude, shape_id,
 };
 
 #[derive(Default)]
@@ -18,12 +18,11 @@ pub(super) struct Applications {
 }
 
 pub(super) struct Application {
-    pub(super) target: String,
-    pub(super) id: String,
+    target: String,
+    id: String,
     value: Value,
     location: SourceRange,
     kind: &'static str,
-    is_user_trait_reference: bool,
 }
 
 struct File<'a> {
@@ -31,6 +30,7 @@ struct File<'a> {
     scope: Scope<'a>,
     declarations: &'a Declarations<'a>,
     failed_enum_values: &'a mut HashSet<String>,
+    definitions: &'a HashSet<String>,
 }
 
 fn index_trait(index: &SpannedText) -> Trait {
@@ -51,10 +51,10 @@ impl Applications {
     pub(super) fn collect(
         &mut self,
         file_index: usize,
-        source: &str,
-        document: &Document,
+        (source, document): (&str, &Document),
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
+        definitions: &HashSet<String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
         let mut applications = Vec::new();
@@ -62,18 +62,17 @@ impl Applications {
             source,
             scope,
             declarations,
+            definitions,
             failed_enum_values: &mut self.failed_enum_values,
         };
         let namespace = namespace(document);
         for statement in &document.statements {
             match &statement.kind {
                 StatementKind::Shape(shape) => {
-                    let id = format!("{namespace}#{}", shape.name.value);
-                    if !declarations.get(&id).is_some_and(|&(index, accepted)| {
-                        index == file_index && std::ptr::eq(accepted, shape)
-                    }) {
+                    let Some(id) = accepted_shape_id(file_index, namespace, shape, declarations)
+                    else {
                         continue;
-                    }
+                    };
                     file.attach(
                         &id,
                         shape.annotations.documentation.as_ref(),
@@ -152,7 +151,6 @@ impl Applications {
     pub(super) fn merge(
         &mut self,
         applications: Vec<Application>,
-        trait_definitions: &HashSet<String>,
         declarations: &Declarations<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
@@ -162,17 +160,13 @@ impl Applications {
             value,
             location,
             kind,
-            is_user_trait_reference,
         } in applications
         {
-            if is_user_trait_reference && !trait_definitions.contains(&id) {
-                continue;
-            }
             if id == ENUM_VALUE {
                 let member_shape = target
                     .split_once('$')
                     .and_then(|(root, _)| declarations.get(root))
-                    .map(|(_, shape)| &shape.kind);
+                    .map(|declaration| &declaration.shape.kind);
                 let result = match member_shape {
                     // Numeric trait equality can discard the original spelling.
                     Some(ShapeKind::Enum {
@@ -314,6 +308,7 @@ impl File<'_> {
             source,
             scope,
             declarations,
+            definitions,
             ..
         } = *self;
         if let Some(doc) = documentation {
@@ -323,7 +318,6 @@ impl File<'_> {
                 value: Value::String(doc.value.clone()),
                 location: SourceRange::new(source, &doc.span),
                 kind: "string",
-                is_user_trait_reference: false,
             });
         }
         let shorthand = index
@@ -335,23 +329,26 @@ impl File<'_> {
         for annotation in traits.iter().chain(&shorthand) {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
             let related = import.map(|target| SourceRange::new(source, &target.span));
-            let (kind, is_user_trait_reference) = if let Some((_, shape)) = declarations.get(&id) {
-                // `apply` can provide `@trait` in any file. Verify after all applications.
-                diagnostics.push(Diagnostic {
-                    kind: Kind::NotATrait(id.clone()),
-                    primary: SourceRange::new(source, &annotation.id.span),
-                    related,
-                });
-                (shape.kind.keyword(), true)
+            let (kind, is_trait) = if let Some(declaration) = declarations.get(&id) {
+                let is_trait = definitions.contains(&id);
+                if !is_trait {
+                    diagnostics.push(Diagnostic {
+                        kind: Kind::NotATrait(id.clone()),
+                        primary: SourceRange::new(source, &annotation.id.span),
+                        related: related.or_else(|| Some(declaration.name_range())),
+                    });
+                }
+                (declaration.shape.kind.keyword(), is_trait)
             } else if let Some(shape) =
                 prelude::lookup(&id).filter(|shape| exists && shape.is_trait)
             {
-                (shape.kind, false)
+                (shape.kind, true)
             } else {
-                let kind = if exists {
-                    Kind::NotATrait(id)
+                let (kind, related) = if exists {
+                    let related = related.or_else(|| shape_id::member_range(&id, declarations));
+                    (Kind::NotATrait(id), related)
                 } else {
-                    Kind::UnknownTrait(id)
+                    (Kind::UnknownTrait(id), related)
                 };
                 diagnostics.push(Diagnostic {
                     kind,
@@ -366,13 +363,16 @@ impl File<'_> {
                 }
                 continue;
             };
+            // Report unresolved arguments even on a non-trait, but never merge it.
+            if !is_trait {
+                continue;
+            }
             applications.push(Application {
                 target: target.to_owned(),
                 id,
                 value,
                 location: SourceRange::new(source, &annotation.span),
                 kind,
-                is_user_trait_reference,
             });
         }
         if let (Some(index), None) = (index, shorthand) {
@@ -399,10 +399,62 @@ impl File<'_> {
                 value,
                 location: SourceRange::new(self.source, &node.span),
                 kind,
-                is_user_trait_reference: false,
             });
         } else {
             let _ = self.failed_enum_values.insert(target.to_owned());
+        }
+    }
+}
+
+fn accepted_shape_id(
+    file_index: usize,
+    namespace: &str,
+    shape: &Shape,
+    declarations: &Declarations<'_>,
+) -> Option<String> {
+    let id = format!("{namespace}#{}", shape.name.value);
+    let declaration = declarations.get(&id)?;
+    (declaration.file_index == file_index && std::ptr::eq(declaration.shape, shape)).then_some(id)
+}
+
+pub(super) fn discover_definitions(
+    file_index: usize,
+    source: &str,
+    document: &Document,
+    scope: Scope<'_>,
+    declarations: &Declarations<'_>,
+    definitions: &mut HashSet<String>,
+) {
+    let namespace = namespace(document);
+    let is_marker = |annotation: &Trait| {
+        let name = annotation.id.value.as_str();
+        if !matches!(name, "trait" | TRAIT_ID) {
+            return false;
+        }
+        let (id, exists, _) = shape_id::resolve(name, scope, declarations);
+        // An unresolved marker argument invalidates the application. Report it in file order.
+        exists
+            && id == TRAIT_ID
+            && annotation.value.as_ref().is_none_or(|node| {
+                matches!(
+                    metadata::resolve_node(source, node, scope, declarations, &mut |_| Err(())),
+                    Ok(Some(_))
+                )
+            })
+    };
+    for statement in &document.statements {
+        let target = match &statement.kind {
+            StatementKind::Shape(shape) if shape.annotations.traits.iter().any(is_marker) => {
+                accepted_shape_id(file_index, namespace, shape, declarations)
+            }
+            StatementKind::Apply { target, traits, .. } if traits.iter().any(is_marker) => {
+                let (id, exists, _) = shape_id::resolve(&target.value, scope, declarations);
+                (exists && declarations.contains_key(&id)).then_some(id)
+            }
+            _ => None,
+        };
+        if let Some(id) = target {
+            let _ = definitions.insert(id);
         }
     }
 }
