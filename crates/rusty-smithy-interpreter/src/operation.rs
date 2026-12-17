@@ -1,16 +1,34 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_ast::{
     OperationIo, OperationProperty, OperationPropertyKind as Property, Shape, ShapeKind,
+    SpannedText,
 };
 
 use crate::{
-    Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedShape, RootKind,
-    SourceRange, TRAIT_ID, UNIT, has_trait_definition, is_indexed_declaration, prelude, shape_id,
+    Declarations, Diagnostic, DiagnosticKind, FileResolver, FileState, ImportBinding,
+    MetadataValue, Model, ResolvedShape, RootKind, Scope, SourceRange, TRAIT_ID, UNIT,
+    has_trait_definition, is_indexed_declaration, prelude, shape_id,
 };
 
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
+const MIXIN: &str = "smithy.api#mixin";
+const PRIVATE: &str = "smithy.api#private";
+const ERROR: &str = "smithy.api#error";
+
+pub(super) fn is_relationship_trait(
+    id: &str,
+    is_operation: impl FnOnce() -> bool,
+    is_target: impl FnOnce() -> bool,
+) -> bool {
+    match id {
+        TRAIT_ID | INPUT | OUTPUT => true,
+        MIXIN => is_operation() || is_target(),
+        PRIVATE | ERROR => is_target(),
+        _ => false,
+    }
+}
 
 /// Absolute operation relationships, independent of inline or named syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +83,68 @@ pub(super) fn definitions(shape: &Shape) -> impl Iterator<Item = (&Shape, Option
     std::iter::once((shape, None)).chain(inline)
 }
 
+fn references(property: &OperationProperty) -> (&[SpannedText], Option<&Shape>) {
+    match &property.kind {
+        Property::Input(OperationIo::Named(text)) | Property::Output(OperationIo::Named(text)) => {
+            (std::slice::from_ref(text), None)
+        }
+        Property::Input(OperationIo::Inline(shape))
+        | Property::Output(OperationIo::Inline(shape)) => {
+            (std::slice::from_ref(&shape.name), Some(shape))
+        }
+        Property::Errors(errors) => (errors, None),
+    }
+}
+
+fn resolve_reference<'a>(
+    text: &SpannedText,
+    inline: Option<&Shape>,
+    file_index: usize,
+    namespace: &'a str,
+    imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
+    declarations: &Declarations<'_>,
+) -> Option<(String, Option<&'a SpannedText>)> {
+    if let Some(shape) = inline {
+        let id = format!("{namespace}#{}", text.value);
+        return is_indexed_declaration(declarations.get(&id), file_index, shape)
+            .then_some((id, None));
+    }
+    let scope = Scope::File { namespace, imports };
+    let (id, _, import) = shape_id::resolve(&text.value, scope, declarations);
+    Some((id, import))
+}
+
+pub(super) fn referenced_targets(
+    declarations: &Declarations<'_>,
+    files: &[FileState<'_>],
+) -> HashSet<String> {
+    let mut targets = HashSet::new();
+    for declaration in declarations.values() {
+        let ShapeKind::Operation { properties, .. } = &declaration.shape.kind else {
+            continue;
+        };
+        let state = &files[declaration.file_index];
+        for (_, property, _) in check_properties(properties).filter(|(_, _, first)| first.is_none())
+        {
+            let (texts, inline) = references(property);
+            for text in texts {
+                if let Some((id, _)) = resolve_reference(
+                    text,
+                    inline,
+                    declaration.file_index,
+                    state.namespace,
+                    &state.imports,
+                    declarations,
+                ) && declarations.contains_key(&id)
+                {
+                    let _ = targets.insert(id);
+                }
+            }
+        }
+    }
+    targets
+}
+
 pub(super) fn is_io(has_trait: impl Fn(&str) -> bool) -> bool {
     has_trait(INPUT) || has_trait(OUTPUT)
 }
@@ -73,6 +153,7 @@ fn validate_target<'a>(
     property: &'static str,
     target: &str,
     namespace: &str,
+    is_mixin: bool,
     structure: Option<bool>,
     trait_value: impl Fn(&str) -> Option<&'a MetadataValue>,
 ) -> Result<(), DiagnosticKind> {
@@ -83,7 +164,7 @@ fn validate_target<'a>(
     };
     let is_optional_marker =
         |value: Option<&MetadataValue>| matches!(value, None | Some(MetadataValue::Object(_)));
-    let private = trait_value("smithy.api#private");
+    let private = trait_value(PRIVATE);
     if !is_optional_marker(private) {
         return Err(invalid_target());
     }
@@ -98,10 +179,11 @@ fn validate_target<'a>(
     }) else {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
-    let error = trait_value("smithy.api#error");
+    let error = trait_value(ERROR);
     if is_structure
         && !has_trait(TRAIT_ID)
-        && !has_trait("smithy.api#mixin")
+        && !has_trait(MIXIN)
+        && (!is_mixin || property == "errors" || target == UNIT)
         && match property {
             "input" => {
                 error.is_none() && !has_trait(OUTPUT) && is_optional_marker(trait_value(INPUT))
@@ -125,7 +207,8 @@ impl Model {
     /// Validate operation declarations and relationships in a constructed or deserialized model.
     ///
     /// # Errors
-    /// Rejects operation trait definitions and missing, ineligible or shared dedicated targets.
+    /// Rejects operation trait definitions, non-Unit mixin I/O, and missing,
+    /// ineligible or shared dedicated targets.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
@@ -135,6 +218,10 @@ impl Model {
             if has_trait_definition(&self.traits, id) {
                 return Err(DiagnosticKind::InvalidOperationTraitDefinition(id.clone()));
             }
+            let is_mixin = self
+                .traits
+                .get(id)
+                .is_some_and(|traits| traits.contains_key(MIXIN));
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let io = [("input", &operation.input), ("output", &operation.output)];
             for (property, target) in io
@@ -147,7 +234,14 @@ impl Model {
                     .shapes
                     .get(target)
                     .map(|s| matches!(s, ResolvedShape::Structure(_)));
-                validate_target(property, target, namespace, structure, trait_value)?;
+                validate_target(
+                    property,
+                    target,
+                    namespace,
+                    is_mixin,
+                    structure,
+                    trait_value,
+                )?;
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
                 }
@@ -168,6 +262,7 @@ impl Model {
 pub(super) type IoUses = BTreeMap<String, SourceRange>;
 
 pub(super) fn resolve<'d>(
+    operation_id: &str,
     properties: &'d [OperationProperty],
     file: &FileResolver<'_, '_>,
     used: &mut IoUses,
@@ -175,6 +270,7 @@ pub(super) fn resolve<'d>(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedOperation {
     let mut operation = ResolvedOperation::default();
+    let is_mixin = file.applications.has_trait(operation_id, MIXIN);
     for (role, property, first) in check_properties(properties) {
         if let Some(first) = first {
             diagnostics.push(Diagnostic {
@@ -184,34 +280,29 @@ pub(super) fn resolve<'d>(
             });
             continue;
         }
-        let mut resolve = |text: &rusty_smithy_ast::SpannedText, inline: Option<&'d Shape>| {
-            let (id, import) = if inline.is_some() {
-                (format!("{}#{}", file.namespace, text.value), None)
-            } else {
-                let (id, _, import) =
-                    shape_id::resolve(&text.value, file.scope(), file.declarations);
-                (id, import)
-            };
+        let mut resolve = |text: &SpannedText, inline: Option<&'d Shape>| {
+            let (id, import) = resolve_reference(
+                text,
+                inline,
+                file.file_index,
+                file.namespace,
+                file.imports,
+                file.declarations,
+            )?;
             let definition = file.declarations.get(&id);
-            if inline
-                .is_some_and(|shape| !is_indexed_declaration(definition, file.file_index, shape))
-            {
-                return None;
-            }
-            let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
+            let structure = definition
+                .map(|declaration| matches!(declaration.shape.kind, ShapeKind::Structure { .. }));
             let trait_value = |trait_id: &str| file.applications.trait_value(&id, trait_id);
             let location = || SourceRange::new(file.source, &text.span);
-            if let Err(kind) = validate_target(role, &id, file.namespace, structure, trait_value) {
+            if let Err(kind) =
+                validate_target(role, &id, file.namespace, is_mixin, structure, trait_value)
+            {
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: location(),
                     related: import
                         .map(|target| SourceRange::new(file.source, &target.span))
-                        .or_else(|| {
-                            definition.map(|&(index, shape)| {
-                                SourceRange::new(file.files[index].0, &shape.name.span)
-                            })
-                        }),
+                        .or_else(|| definition.map(crate::Declaration::name_range)),
                 });
             } else if is_io(|id| trait_value(id).is_some()) {
                 if let Some(first) = used.get(&id) {
@@ -230,22 +321,15 @@ pub(super) fn resolve<'d>(
             }
             Some(id)
         };
-        let (target, slot) = match &property.kind {
-            Property::Input(target) => (target, &mut operation.input),
-            Property::Output(target) => (target, &mut operation.output),
-            Property::Errors(errors) => {
-                operation
-                    .errors
-                    .extend(errors.iter().filter_map(|error| resolve(error, None)));
-                continue;
+        let (texts, inline) = references(property);
+        for id in texts.iter().filter_map(|text| resolve(text, inline)) {
+            match property.kind {
+                Property::Input(_) => operation.input = id,
+                Property::Output(_) => operation.output = id,
+                Property::Errors(_) => {
+                    let _ = operation.errors.insert(id);
+                }
             }
-        };
-        let id = match target {
-            OperationIo::Named(text) => resolve(text, None),
-            OperationIo::Inline(shape) => resolve(&shape.name, Some(shape)),
-        };
-        if let Some(id) = id {
-            *slot = id;
         }
     }
     operation

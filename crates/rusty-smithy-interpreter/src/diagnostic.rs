@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import or metadata value when applicable.
+    /// Earlier declaration, import, trait application or metadata value when applicable.
     pub related: Option<SourceRange>,
 }
 
@@ -76,6 +76,8 @@ pub enum DiagnosticKind {
     ConflictingImports(String, String),
     /// Declaration and import with the same local name.
     ImportCollision(String, String),
+    /// Import naming a member instead of a root shape.
+    MemberImport(String),
     /// Import naming an undefined shape.
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
@@ -189,6 +191,7 @@ impl fmt::Display for DiagnosticKind {
             Self::ImportCollision(id, import) => {
                 write!(f, "declaration {id} conflicts with import {import}")
             }
+            Self::MemberImport(id) => write!(f, "cannot import member {id}"),
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
             Self::InvalidMemberTarget(id) => write!(
@@ -253,7 +256,10 @@ impl fmt::Display for DiagnosticKind {
 impl From<Diagnostic> for AssemblyError {
     fn from(diagnostic: Diagnostic) -> Self {
         let message = match (&diagnostic.kind, diagnostic.related) {
-            (DiagnosticKind::MetadataConflict(_), Some(first)) => format!(
+            (
+                DiagnosticKind::MetadataConflict(_) | DiagnosticKind::TraitConflict { .. },
+                Some(first),
+            ) => format!(
                 "{}; first defined in {} at bytes {}..{}",
                 diagnostic.kind, first.source, first.span.start, first.span.end
             ),

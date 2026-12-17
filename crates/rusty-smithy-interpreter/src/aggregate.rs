@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{Shape, SimpleType, Target};
 
@@ -115,11 +115,12 @@ impl Model {
     pub(super) fn check_aggregates<E>(
         &self,
         aggregates: &[(&str, Aggregate<'_>)],
+        default_locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
         for (source, aggregate) in aggregates {
-            self.check_aggregate(source, aggregate, &recursive, emit)?;
+            self.check_aggregate(source, aggregate, &recursive, default_locations, emit)?;
         }
         Ok(())
     }
@@ -129,6 +130,7 @@ impl Model {
         source: &str,
         aggregate: &Aggregate<'_>,
         recursive: &BTreeSet<&str>,
+        default_locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut inline = aggregate.inline.iter().peekable();
@@ -147,17 +149,22 @@ impl Model {
                 while let Some((_, child)) =
                     inline.next_if(|(member, _)| Position::Member(*member) < position)
                 {
-                    self.check_aggregate(source, child, recursive, emit)?;
+                    self.check_aggregate(source, child, recursive, default_locations, emit)?;
                 }
                 emit(Diagnostic {
                     primary: SourceRange::new(source, origin.span(position, &kind)),
+                    related: match &kind {
+                        DiagnosticKind::InvalidDefaultTarget(target) => {
+                            default_locations.get(target).cloned()
+                        }
+                        _ => None,
+                    },
                     kind,
-                    related: None,
                 })?;
             }
         }
         for (_, child) in inline {
-            self.check_aggregate(source, child, recursive, emit)?;
+            self.check_aggregate(source, child, recursive, default_locations, emit)?;
         }
         Ok(())
     }
@@ -257,7 +264,9 @@ impl Model {
     }
 
     fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
-        self.shapes.get(target).filter(|_| !self.is_trait(target))
+        self.shapes
+            .get(target)
+            .filter(|_| !self.is_trait(target) && !self.is_operation_or_io(target))
     }
 
     // Leave unresolved and forbidden targets to the resolution diagnostic.
