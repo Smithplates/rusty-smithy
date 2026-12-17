@@ -147,6 +147,7 @@ struct Failure {
 #[derive(Default)]
 pub(crate) struct Expansion<'a> {
     pub available: HashSet<&'a str>,
+    pub conflicts: HashSet<&'a str>,
     failures: HashMap<String, Vec<FailureKey>>,
 }
 
@@ -208,6 +209,7 @@ impl<'a> IdlSelection<'a> {
         model: &mut Model,
         declarations: &mut Declarations<'_>,
         origins: &mut TraitOrigins<'_>,
+        missing_members: &mut BTreeMap<String, String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<Expansion<'a>, E> {
         let mut expansion = Expansion::default();
@@ -215,16 +217,25 @@ impl<'a> IdlSelection<'a> {
             expansion.report(diagnostic, emit)?;
         }
         for selection in &self.selected {
-            if !expansion.failures.contains_key(selection.id)
-                && selection.parents.iter().all(|parent| {
-                    declarations[*parent].shape.mixins.is_empty()
-                        || expansion.available.contains(parent)
-                })
-            {
+            if let Some(errors) = expansion.failures.get(selection.id) {
+                if errors.iter().any(|e| e.conflict.is_some()) {
+                    let _ = expansion.conflicts.insert(selection.id);
+                }
+            } else if selection.parents.iter().all(|parent| {
+                declarations[*parent].shape.mixins.is_empty()
+                    || expansion.available.contains(parent)
+            }) {
                 let _ = expansion.available.insert(selection.id);
             }
         }
-        model.inherit_members(&self.selected, origins, Some(declarations));
+        model.inherit_members(
+            &self.selected,
+            origins,
+            Some(super::MemberIndex {
+                declarations,
+                missing_members,
+            }),
+        );
         for selection in self.selected {
             let id = selection.id;
             let declaration = &declarations[id];
