@@ -519,6 +519,8 @@ mod tests {
     #[test_case("#other \"x\"", "other", "unknown string tag"; "unknown tag")]
     #[test_case("# re \"x\"", " ", "expected tag name after #"; "space before name")]
     #[test_case("#re\n\"x\"", "\n", "expected string after tag"; "newline before quote")]
+    #[test_case("#re\"\"\"é\"\"\"", "\"\"\"", "raw text block must start with a newline"; "raw text block missing opening newline")]
+    #[test_case("#re\"\"\"\r\né\r\n\"\"", "\"\"\"\r\né\r\n\"\"", "expected string after tag"; "raw text block with two quote closer")]
     #[test_case("[#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed regex block in array")]
     #[test_case(r#"[#re"""status="200" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with quoted number")]
     #[test_case(r##"[#re"""status="#b"x"" done"""]"##, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with embedded tag")]
@@ -548,13 +550,12 @@ mod tests {
     #[test_case(r#"[1E#re"x"]"#, "1E", "expected node value"; "incomplete uppercase exponent before tag")]
     #[test_case("{#re \"key\":0}", "#", "expected identifier or quoted key"; "object key")]
     fn rejects_invalid_tagged_nodes(input: &str, token: &str, message: &str) {
-        let source = format!("metadata x={input}");
+        let prefix = "metadata x=";
+        let source = format!("{prefix}{input}");
         let error = preview_metadata(&source).unwrap_err();
+        let start = prefix.len() + input.find(token).unwrap();
+        assert_eq!(error.span, start..start + token.len());
         assert_eq!(error.message, message);
-        if token == "\"\"\"" {
-            assert_eq!(error.span.start, source.find(token).unwrap());
-        }
-        assert_eq!(&source[error.span], token);
     }
 
     #[test]
