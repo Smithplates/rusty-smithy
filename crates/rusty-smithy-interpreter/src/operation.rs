@@ -16,8 +16,10 @@ const OUTPUT: &str = "smithy.api#output";
 const PRIVATE: &str = "smithy.api#private";
 pub(super) const ERROR: &str = "smithy.api#error";
 
+pub(super) const ELISION_MARKERS: [&str; 4] = [INPUT, OUTPUT, PRIVATE, TRAIT_ID];
+
 pub(super) fn is_relationship_trait(id: &str) -> bool {
-    matches!(id, INPUT | OUTPUT | ERROR | PRIVATE | TRAIT_ID)
+    id == ERROR || ELISION_MARKERS.contains(&id)
 }
 
 pub(super) fn is_operation(id: &str, declarations: &Declarations<'_>) -> bool {
@@ -233,15 +235,16 @@ impl Model {
         property: &'static str,
         target: &str,
         is_mixin: bool,
+        local_kind: Option<&str>,
     ) -> Result<(), DiagnosticKind> {
         validate_target(
             property,
             target,
             namespace,
             is_mixin,
-            self.shapes
-                .get(target)
-                .map(|shape| matches!(shape, ResolvedShape::Structure(_))),
+            local_kind
+                .or_else(|| self.shapes.get(target).map(ResolvedShape::keyword))
+                .map(|kind| kind == "structure"),
             self.operation_target_traits(target),
         )
     }
@@ -269,7 +272,7 @@ impl Model {
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let mut errors = HashSet::new();
             for (property, target) in operation.relationships() {
-                self.check_operation_target(namespace, property, target, is_mixin)?;
+                self.check_operation_target(namespace, property, target, is_mixin, None)?;
                 if property == "errors" && !errors.insert(target) {
                     return Err(DiagnosticKind::DuplicateOperationError {
                         operation: id.clone(),
@@ -288,9 +291,13 @@ impl Model {
     /// Whether an operation or dedicated input/output excludes this member target.
     #[must_use]
     pub fn is_operation_or_io(&self, id: &str) -> bool {
-        let traits = self.traits.get(id);
         matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_)))
-            || is_io(|id| traits.is_some_and(|values| values.contains_key(id)))
+            || self.has_dedicated_io_marker(id)
+    }
+
+    pub(super) fn has_dedicated_io_marker(&self, target: &str) -> bool {
+        let traits = self.traits.get(target);
+        is_io(|id| traits.is_some_and(|values| values.contains_key(id)))
     }
 }
 
@@ -379,8 +386,12 @@ pub(super) fn resolve<'d>(
             let (id, import) =
                 resolve_reference(text, inline, file.file_index, file.state, file.declarations)?;
             let definition = file.declarations.get(&id);
-            let structure = definition
-                .map(|declaration| matches!(declaration.shape.kind, ShapeKind::Structure { .. }));
+            let structure = definition.map(|declaration| {
+                matches!(
+                    declaration.shape_for(file.local_file).kind,
+                    ShapeKind::Structure { .. }
+                )
+            });
             let trait_value = |trait_id: &str| file.relationship_trait(&id, trait_id);
             let location = || SourceRange::new(file.source, &text.span);
             if let Err(kind) = validate_target(
@@ -413,7 +424,11 @@ pub(super) fn resolve<'d>(
                     primary: location(),
                     related: import
                         .map(|target| SourceRange::new(file.source, &target.span))
-                        .or_else(|| definition.map(crate::Declaration::name_range)),
+                        .or_else(|| {
+                            definition.map(|d| {
+                                d.name_range_from(file.local_file.map(|index| (index, file.source)))
+                            })
+                        }),
                 });
                 if role == "errors" {
                     let _ = rejected_errors.insert(id);

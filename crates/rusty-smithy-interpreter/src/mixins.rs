@@ -319,7 +319,7 @@ pub(super) struct Inheritance<'a> {
 }
 
 pub(super) struct Expansion<'a> {
-    private_bindings: HashMap<SourceRange, HashSet<String>>,
+    pub(super) private_bindings: PrivateBindings,
     pub(super) members: Vec<(&'a str, Inheritance<'a>)>,
     pub(super) incomplete: HashSet<String>,
     pub(super) diagnostics: Vec<Diagnostic>,
@@ -330,6 +330,7 @@ pub(super) struct Expansion<'a> {
 }
 
 pub(super) type Failures = HashSet<(String, Vec<String>, Kind, Option<String>)>;
+type PrivateBindings = HashMap<usize, HashMap<SourceRange, HashSet<String>>>;
 
 type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
 type MemberOrigins<'a> = HashMap<&'a str, HashMap<&'a str, MemberOrigin<'a>>>;
@@ -352,20 +353,6 @@ fn member_origin<'a>(
 }
 
 impl<'a> Expansion<'a> {
-    // A resource and a mixin can supply the same inaccessible target.
-    // Wait for repeated declarations before filtering either set of findings.
-    pub(super) fn prefer_resource_diagnostics(&mut self, comparisons: &mut Vec<Diagnostic>) {
-        if self.private_bindings.is_empty() {
-            return;
-        }
-        let keep = |d: &Diagnostic| {
-            !matches!(&d.kind, Kind::PrivateTarget(target)
-                if self.private_bindings.get(&d.primary).is_some_and(|ids| ids.contains(target)))
-        };
-        self.diagnostics.retain(keep);
-        comparisons.retain(keep);
-    }
-
     pub(super) fn record_contributions(
         &self,
         model: &Model,
@@ -382,32 +369,13 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    pub(super) fn inheritance_consumers(&self) -> HashMap<&'a str, Vec<&'a str>> {
-        let mut consumers = HashMap::<_, Vec<_>>::new();
-        for (child, inheritance) in &self.members {
-            // Leaves can still supply resource fields to other consumers.
-            let _ = consumers.entry(*child).or_default();
-            for &parent in &inheritance.parents {
-                consumers.entry(parent).or_default().push(*child);
-            }
-        }
-        consumers
-    }
-
     pub(super) fn locate_member_trait_diagnostics(
-        &mut self,
+        &self,
         declarations: &Declarations<'a>,
         rejected: &HashSet<String>,
         syntax: &mut [Diagnostic],
     ) {
         for diagnostic in syntax {
-            if let Kind::PrivateTarget(target) = &diagnostic.kind {
-                let _ = self
-                    .private_bindings
-                    .entry(diagnostic.primary.clone())
-                    .or_default()
-                    .insert(target.clone());
-            }
             if let Kind::NotATrait(id) = &diagnostic.kind
                 && diagnostic.related.is_none()
             {
@@ -458,7 +426,7 @@ pub(super) fn expand<'a>(
     model: &mut Model,
     ordered: &[&'a str],
     parents: &Parents<'a>,
-    exclusions: &Exclusions,
+    (exclusions, syntax): (&Exclusions, &[Vec<Diagnostic>]),
     declarations: &Declarations<'a>,
     relationships: &Relationships<'_>,
     (rejected, rejections, comparing): (
@@ -475,6 +443,19 @@ pub(super) fn expand<'a>(
     let mut conflicts = HashSet::new();
     let mut failures = Failures::default();
     let mut conflicting_elisions = HashSet::new();
+    let mut private_bindings = PrivateBindings::new();
+    for (file, diagnostics) in syntax.iter().enumerate() {
+        for diagnostic in diagnostics {
+            if let Kind::PrivateTarget(target) = &diagnostic.kind {
+                let _ = private_bindings
+                    .entry(file)
+                    .or_default()
+                    .entry(diagnostic.primary.clone())
+                    .or_default()
+                    .insert(target.clone());
+            }
+        }
+    }
     for &id in ordered {
         let edges = &parents[id];
         let declaration = &declarations[id];
@@ -488,12 +469,17 @@ pub(super) fn expand<'a>(
             relationships,
             exclusions,
             rejections,
+            private_bindings: &private_bindings,
         };
         let inheritance = composition.compose(
             model,
             id,
             edges,
-            (declaration.source, declaration.shape),
+            (
+                declaration.source,
+                declaration.shape,
+                declaration.file_index,
+            ),
             (rejected, local.as_mut()),
             (&mut diagnostics, &mut failures),
         );
@@ -525,7 +511,7 @@ pub(super) fn expand<'a>(
         members.push((id, inheritance));
     }
     Expansion {
-        private_bindings: HashMap::new(),
+        private_bindings,
         members,
         incomplete: incomplete.into_iter().map(str::to_owned).collect(),
         diagnostics,
@@ -541,6 +527,7 @@ pub(super) struct Composition<'a, 'd> {
     pub relationships: &'a Relationships<'a>,
     pub exclusions: &'a Exclusions,
     pub rejections: &'a HashMap<String, Rejections>,
+    pub private_bindings: &'a PrivateBindings,
 }
 impl Composition<'_, '_> {
     pub(super) fn compose<'a>(
@@ -548,7 +535,7 @@ impl Composition<'_, '_> {
         model: &mut Model,
         id: &'a str,
         edges: &[Parent<'a>],
-        (source, shape): (&str, &rusty_smithy_ast::Shape),
+        (source, shape, file): (&str, &rusty_smithy_ast::Shape, usize),
         (rejected, mut rejections): (&mut HashSet<String>, Option<&mut Rejections>),
         (diagnostics, failures): (&mut Vec<Diagnostic>, &mut Failures),
     ) -> Inheritance<'a> {
@@ -557,6 +544,7 @@ impl Composition<'_, '_> {
             relationships,
             exclusions,
             rejections: identities,
+            private_bindings,
         } = *self;
         // Unmixed targets may still have unlowered annotations in later files.
         let is_directly_private = |target: &str, namespace: &str| {
@@ -591,6 +579,26 @@ impl Composition<'_, '_> {
                 if let Some(original) = &mut original {
                     original.capture(&kind);
                 }
+                if let Kind::PrivateInheritedTarget { member, target } = &kind
+                    && let Some((_, name)) = member.split_once('$')
+                    && let Some(span) = elisions.get(name)
+                {
+                    // The same elision may also have failed through a resource.
+                    // Keep a finding for every declaration that elides the target.
+                    let primary = SourceRange::new(source, span);
+                    if !private_bindings
+                        .get(&file)
+                        .and_then(|sites| sites.get(&primary))
+                        .is_some_and(|targets| targets.contains(target))
+                    {
+                        diagnostics.push(Diagnostic {
+                            kind: Kind::PrivateTarget(target.clone()),
+                            primary,
+                            related: declarations.get(target).map(crate::Declaration::name_range),
+                        });
+                    }
+                    return Ok(());
+                }
                 if !declarations[id].repeats.is_empty() {
                     let key = (
                         id.to_owned(),
@@ -601,17 +609,6 @@ impl Composition<'_, '_> {
                     if !failures.insert(key) {
                         return Ok(());
                     }
-                }
-                if let Kind::PrivateInheritedTarget { member, target } = &kind
-                    && let Some((_, name)) = member.split_once('$')
-                    && let Some(span) = elisions.get(name)
-                {
-                    diagnostics.push(Diagnostic {
-                        kind: Kind::PrivateTarget(target.clone()),
-                        primary: SourceRange::new(source, span),
-                        related: declarations.get(target).map(crate::Declaration::name_range),
-                    });
-                    return Ok(());
                 }
                 match &kind {
                     Kind::MixinConflict(member) => {
@@ -671,7 +668,9 @@ impl Inheritance<'_> {
         edges: &[Parent<'_>],
         incomplete: impl Fn(&str) -> bool,
     ) -> bool {
-        self.parents.len() == edges.len() && edges.iter().all(|parent| !incomplete(parent.id))
+        self.inaccessible.is_empty()
+            && self.parents.len() == edges.len()
+            && edges.iter().all(|parent| !incomplete(parent.id))
     }
 
     pub(super) fn member_origins<'d>(
@@ -862,21 +861,25 @@ pub(super) fn mixin_exclusions<E>(
     Ok(exclusions)
 }
 
-// Operation and data targets depend on effective input, output and error traits.
-pub(super) fn inherit_shape_traits(
+pub(super) type MarkerEdges<'a> = HashSet<(&'a str, &'a str, &'static str)>;
+
+// Record only winning inherited markers, after local and later overrides.
+pub(super) fn inherit_shape_traits<'a>(
     traits: &mut BTreeMap<String, Traits>,
-    ordered: &[&str],
-    parents: &Parents<'_>,
+    ordered: &[&'a str],
+    parents: &Parents<'a>,
     exclusions: &Exclusions,
     sources: &mut ValidationSources,
     keyword: impl Fn(&str) -> Option<&'static str>,
     include: impl Fn(&str) -> bool,
-) {
+) -> MarkerEdges<'a> {
+    let mut edges = MarkerEdges::new();
     for &id in ordered {
         let Some(local_kind) = keyword(id) else {
             continue;
         };
         let mut inherited = InheritedTraits::new();
+        let mut providers = HashMap::new();
         let mut constraints = ProvisionalConstraints::default();
         for &Parent {
             id: parent,
@@ -905,6 +908,11 @@ pub(super) fn inherit_shape_traits(
                         && (!blocks_markers || !operation::is_relationship_trait(id))
                 };
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
+                for name in operation::ELISION_MARKERS {
+                    if exports(name) && values.contains_key(name) {
+                        let _ = providers.insert(name, parent);
+                    }
+                }
                 constraints.inherit(parent, sources, exports, |id| values.contains_key(id));
                 if let Some(uncertain) = sources.uncertain_exports.get(parent) {
                     constraints.missing(|id| {
@@ -923,9 +931,15 @@ pub(super) fn inherit_shape_traits(
             }
         }
         let inherited = resolve_inherited_traits(id, inherited, traits.get(id), sources);
+        for (name, parent) in providers {
+            if inherited.values.contains_key(name) {
+                let _ = edges.insert((parent, id, name));
+            }
+        }
         constraints.finish(id, traits.get(id), sources);
         inherited.apply(id, traits, sources);
     }
+    edges
 }
 
 impl Model {
@@ -1134,7 +1148,7 @@ impl Model {
         // Replay without materialized defaults, so they neither override a
         // parent's assignment nor become explicit assignments on a mixin.
         self.clear_inferred_enum_values();
-        inherit_shape_traits(
+        drop(inherit_shape_traits(
             &mut self.traits,
             &ordered,
             &parents,
@@ -1142,7 +1156,7 @@ impl Model {
             &mut sources,
             |id| self.shapes.get(id).map(ResolvedShape::keyword),
             |_| true,
-        );
+        ));
         for id in ordered {
             let edges = &parents[id];
             // Composition deduplicates errors and would hide local duplicates.

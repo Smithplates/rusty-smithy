@@ -45,10 +45,13 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
     pub(super) fn new(
         declarations: &'d Declarations<'a>,
         folded_ids: HashMap<String, String>,
-        states: &[crate::FileState<'_>],
-        files: &[(&str, &rusty_smithy_ast::Document)],
+        (states, files): (
+            &[crate::FileState<'_>],
+            &[(&str, &rusty_smithy_ast::Document)],
+        ),
         parents: &'d mixins::Parents<'p>,
         exclusions: &'d mixins::Exclusions,
+        use_local: bool,
     ) -> Self {
         let mut entities = crate::entity::Locations::default();
         let mut shapes = BTreeMap::new();
@@ -65,7 +68,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 );
                 drop(shapes.insert(id.clone(), resource));
             }
-            for (&file, shape) in &declaration.repeats {
+            for (&file, shape) in declaration.repeats.iter().filter(|_| use_local) {
                 if let ShapeKind::Resource(properties) = &shape.kind {
                     let resource = crate::entity::Locations::default().resolve(
                         id,

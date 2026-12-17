@@ -499,8 +499,21 @@ impl<'a> Declaration<'a> {
         }
     }
 
+    fn shape_for(&self, file: Option<usize>) -> &'a Shape {
+        file.and_then(|file| self.in_file(file))
+            .unwrap_or(self.shape)
+    }
+
     fn name_range(&self) -> SourceRange {
         SourceRange::new(self.source, &self.shape.name.span)
+    }
+
+    fn name_range_from(&self, local: Option<(usize, &str)>) -> SourceRange {
+        local
+            .and_then(|(file, source)| {
+                Some(SourceRange::new(source, &self.in_file(file)?.name.span))
+            })
+            .unwrap_or_else(|| self.name_range())
     }
 }
 
@@ -695,6 +708,7 @@ impl FileState<'_> {
     ) -> FileResolver<'a, 'd> {
         FileResolver {
             file_index,
+            local_file: None,
             source,
             state: self,
             declarations,
@@ -828,15 +842,15 @@ struct PreparedRoots {
     syntax: Vec<Vec<Diagnostic>>,
 }
 
-fn prepare_mixin_roots(
+fn prepare_mixin_roots<'a>(
     files: &[(&str, &Document)],
     file_state: &[FileState<'_>],
     declarations: &mut Declarations<'_>,
     early: &traits::EarlyRoots<'_>,
     relationships: &traits::Relationships<'_>,
-    order: &[&str],
-    parents: &mixins::Parents<'_>,
-) -> PreparedRoots {
+    order: &[&'a str],
+    parents: &mixins::Parents<'a>,
+) -> (PreparedRoots, mixins::MarkerEdges<'a>) {
     let mut reconciliation = mixins::Reconciliation::new(declarations, early.len());
     let mut eligible = HashMap::new();
     loop {
@@ -883,7 +897,7 @@ fn prepare_mixin_roots(
             &mut roots.syntax,
             declarations,
         );
-        mixins::inherit_shape_traits(
+        let marker_edges = mixins::inherit_shape_traits(
             &mut roots.traits,
             order,
             parents,
@@ -909,7 +923,7 @@ fn prepare_mixin_roots(
             }
         }
         if !changed {
-            return roots;
+            return (roots, marker_edges);
         }
         // Marker payloads and cached relationship values may name removed slots.
         relationships.invalidate();
@@ -953,12 +967,17 @@ fn assemble_pass<'d, E>(
     let order = mixins::index(&mut parents, &mut declarations, emit)?;
     reconcile::propagate_omissions(&mut graph, &order, &parents);
     let relationships = traits::Relationships::index(files, &file_state, &declarations);
+    // The first reconciliation pass validates co-located definitions. Witnesses
+    // resolve graph edges against the selected definitions.
     let pass = TargetPass {
         files,
         states: &file_state,
         early: &relationships.early_roots(&parents, &declarations),
         relationships: &relationships,
         order: &order,
+        use_local: graph
+            .as_ref()
+            .is_some_and(|checks| checks.selected.is_none()),
     };
     let ResolvedTargets {
         resolution: (mut model, mut ordered, entities, candidates, rejections),
@@ -978,7 +997,7 @@ fn assemble_pass<'d, E>(
         (&mut expansion, &rejected),
         &mut record,
     )?;
-    mixins::inherit_shape_traits(
+    drop(mixins::inherit_shape_traits(
         &mut model.traits,
         &order,
         &parents,
@@ -986,9 +1005,10 @@ fn assemble_pass<'d, E>(
         &mut sources,
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id| !operation::is_relationship_trait(id),
-    );
+    ));
     let selected = graph.as_ref().and_then(|checks| checks.selected);
-    let mut comparisons = reconcile::compare(
+    let private_bindings = std::mem::take(&mut expansion.private_bindings);
+    let comparisons = reconcile::compare(
         candidates,
         &mut model,
         &parents,
@@ -998,10 +1018,10 @@ fn assemble_pass<'d, E>(
             relationships: &relationships,
             exclusions: &exclusions,
             rejections: &rejections,
+            private_bindings: &private_bindings,
         },
         (&sources.defaults, selected),
     );
-    expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
     // Defaults and trait values can traverse mixin edges through @idRef.
     model.mixins = mixins::direct_parents(&parents);
@@ -1011,6 +1031,7 @@ fn assemble_pass<'d, E>(
         &mut expansion,
         &mut sources,
         (&declarations, &rejected, selected),
+        graph.as_ref().map(|checks| &*checks.incomplete),
         &mut record,
     )?;
     comparisons.into_iter().try_for_each(&mut record)?;
@@ -1023,27 +1044,50 @@ fn assemble_pass<'d, E>(
         (&expansion, &rejected),
         &mut record,
     )?;
-    if let Some(owner) = service.filter(|_| !blocked && errors == 1)
-        // Replacing a mixin binding would also change its expanded consumers.
-        && !parents.values().flatten().any(|parent| parent.id == owner)
-    {
+    let retry = service.filter(|owner| {
+        !blocked && errors == 1
+            // Replacing a mixin binding would also change its expanded consumers.
+            && !parents.values().flatten().any(|parent| parent.id == owner)
+    });
+    finish_assembly(
+        &mut model,
+        files,
+        &declarations,
+        &sources,
+        &invalid,
+        retry.as_deref(),
+        output,
+    )?;
+    Ok(model)
+}
+
+fn finish_assembly<E>(
+    model: &mut Model,
+    files: &[(&str, &Document)],
+    declarations: &Declarations<'_>,
+    sources: &ValidationSources,
+    invalid: &selector::Rejected,
+    retry: Option<&str>,
+    output: &mut Emit<'_, E>,
+) -> Result<(), E> {
+    if let Some(owner) = retry {
         // Metadata errors also block repair. Keep their diagnostics last.
         let mut metadata = Vec::new();
-        model.metadata = metadata::assemble_metadata(files, &declarations, &mut |d| {
+        model.metadata = metadata::assemble_metadata(files, declarations, &mut |d| {
             metadata.push(d);
             Ok::<_, E>(())
         })?;
         let retry = metadata
             .iter()
             .all(|d| d.severity() == Severity::Warning)
-            .then_some(owner.as_str());
-        model.check_selectors(&sources, &declarations, &invalid, retry, output)?;
+            .then_some(owner);
+        model.check_selectors(sources, declarations, invalid, retry, output)?;
         metadata.into_iter().try_for_each(output)?;
     } else {
-        model.check_selectors(&sources, &declarations, &invalid, None, output)?;
-        model.metadata = metadata::assemble_metadata(files, &declarations, output)?;
+        model.check_selectors(sources, declarations, invalid, None, output)?;
+        model.metadata = metadata::assemble_metadata(files, declarations, output)?;
     }
-    Ok(model)
+    Ok(())
 }
 
 struct TargetPass<'a, 'd> {
@@ -1052,6 +1096,7 @@ struct TargetPass<'a, 'd> {
     early: &'a traits::EarlyRoots<'a>,
     relationships: &'a traits::Relationships<'a>,
     order: &'a [&'a str],
+    use_local: bool,
 }
 
 struct ResolvedTargets<'a> {
@@ -1117,7 +1162,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         let mut markers = binding::MarkerRounds::default();
         let mut unstable = None;
         loop {
-            let mut roots = prepare_mixin_roots(
+            let (mut roots, marker_edges) = prepare_mixin_roots(
                 self.files,
                 self.states,
                 declarations,
@@ -1129,10 +1174,10 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             let mut resolver = target::Resolver::new(
                 declarations,
                 folded_ids,
-                self.states,
-                self.files,
+                (self.states, self.files),
                 parents,
                 &roots.exclusions,
+                self.use_local,
             );
             for (file_index, ((&(source, document), state), findings)) in self
                 .files
@@ -1141,13 +1186,14 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 .zip(&mut roots.syntax)
                 .enumerate()
             {
-                let file = state.resolver(
+                let mut file = state.resolver(
                     file_index,
                     source,
                     declarations,
                     &roots.traits,
                     self.relationships,
                 );
+                file.local_file = self.use_local.then_some(file_index);
                 file.resolve_shapes(
                     document,
                     &mut resolver,
@@ -1166,7 +1212,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 model,
                 self.order,
                 parents,
-                &roots.exclusions,
+                (&roots.exclusions, &roots.syntax),
                 declarations,
                 self.relationships,
                 (&mut rejected, rejections, !candidates.is_empty()),
@@ -1174,10 +1220,17 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             if let Some(diagnostic) = unstable {
                 expansion.diagnostics.insert(0, diagnostic);
             } else if let step @ (binding::MarkerStep::Retry | binding::MarkerStep::Unstable) =
-                markers.advance(parents, &expansion, model, declarations, participating)
+                markers.advance(
+                    parents,
+                    &expansion,
+                    model,
+                    declarations,
+                    participating,
+                    marker_edges,
+                )
             {
                 if matches!(step, binding::MarkerStep::Unstable) {
-                    let id = markers.unstable_root(&expansion);
+                    let id = markers.unstable_root();
                     unstable = Some(Diagnostic {
                         kind: DiagnosticKind::UnstableMixinTargets(id.into()),
                         primary: declarations[id].name_range(),
@@ -1219,19 +1272,20 @@ fn validate_relationships<'a, E>(
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<String>, E> {
+    let use_local = graph
+        .as_ref()
+        .is_some_and(|checks| checks.selected.is_none());
     let mut service = None;
     entities.check(
         declarations,
+        |id| use_local.then(|| declarations[id].file_index),
         |report| {
-            model.check_entity_targets(
-                |target| declarations.contains_key(target),
-                &mut |id, edge, kind| {
-                    if entities.has_local_service_operation(model, parents, id, edge) {
-                        service = Some(id.to_owned());
-                    }
-                    report(id, edge, kind)
-                },
-            )
+            model.check_entity_targets(Some((declarations, use_local)), &mut |id, edge, kind| {
+                if entities.has_local_service_operation(model, parents, id, edge) {
+                    service = Some(id.to_owned());
+                }
+                report(id, edge, kind)
+            })
         },
         emit,
     )?;
@@ -1248,6 +1302,7 @@ fn validate_relationships<'a, E>(
     };
     entities.check(
         declarations,
+        |_| None,
         |report| model.check_entity_graph(incomplete.as_deref(), report),
         &mut |d| collect(d, emit),
     )?;
@@ -1262,6 +1317,7 @@ fn validate_relationships<'a, E>(
     model.check_trait_values(sources, checks.enums, emit)?;
     entities.check(
         declarations,
+        |_| None,
         |report| model.check_resource_bindings(incomplete.as_deref(), report),
         &mut |d| collect(d, emit),
     )?;
@@ -1275,6 +1331,7 @@ fn validate_expansion<'a, E>(
     expansion: &mut mixins::Expansion<'_>,
     sources: &mut ValidationSources,
     (declarations, rejected, selected): (&Declarations<'_>, &HashSet<String>, Option<&[bool]>),
+    incomplete: Option<&BTreeSet<String>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<ExpansionChecks<'a>, E> {
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
@@ -1288,8 +1345,12 @@ fn validate_expansion<'a, E>(
     model.inherited = std::mem::take(&mut sources.inherited);
     model.infer_enum_values(sources);
     let checked = model.check_enums(ordered, sources, emit)?;
-    let case_conflicts =
-        model.check_aggregates(ordered, defaults, (declarations, selected), &mut |mut d| {
+    let case_conflicts = model.check_aggregates(
+        ordered,
+        defaults,
+        (declarations, selected),
+        incomplete,
+        &mut |mut d| {
             if let DiagnosticKind::MemberCaseConflict(id, previous) = &d.kind
                 && id != previous
             {
@@ -1303,7 +1364,8 @@ fn validate_expansion<'a, E>(
                 d.related = Some(expansion.target_range(previous, declarations, rejected));
             }
             emit(d)
-        })?;
+        },
+    )?;
     model.check_defaults(ordered, sources, &checked, emit)?;
     Ok(ExpansionChecks {
         case_conflicts,
@@ -1342,6 +1404,7 @@ fn has_trait(traits: &BTreeMap<String, Traits>, id: &str, trait_id: &str) -> boo
 
 struct FileResolver<'a, 'd> {
     file_index: usize,
+    local_file: Option<usize>,
     source: &'d str,
     state: &'a FileState<'a>,
     declarations: &'a Declarations<'d>,
@@ -1473,6 +1536,11 @@ impl<'d> FileResolver<'_, 'd> {
         } else {
             resolve_relative_root(&text.value, self.state, self.declarations)
         };
+        let root = self
+            .local_file
+            .and_then(|file| self.declarations.get(&target)?.in_file(file))
+            .map(RootKind::of_declaration)
+            .or(root);
         let kind = match root.filter(|_| !is_member_id(&target)) {
             Some(_)
                 if self.has_trait(&target, "smithy.api#private")
