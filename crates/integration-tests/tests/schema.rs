@@ -194,6 +194,61 @@ fn failed_array_counts_toward_merged_max(
     assert_eq!(length.primary.source, excess);
 }
 
+#[test_case("[Missing,42]", "false", "", 1, 1, None; "partial before scalar")]
+#[test_case("false", "[Missing,42]", "", 1, 1, None; "partial after scalar")]
+#[test_case("false", "[Missing,42]", "apply S @t([true])", 2, 1, Some(2); "later complete array")]
+#[test_case("false", "[true]", "apply S @t([Missing,42])", 2, 2, Some(0); "earlier complete array")]
+#[test_case("[true]", "false", "apply S @t([Missing,42])", 1, 2, Some(0); "retained array before scalar")]
+#[test_case("[Missing,42]", "[true]", "apply S @t(false)", 1, 1, Some(2); "retained array after partial")]
+fn mixed_array_evidence(
+    first: &str,
+    second: &str,
+    extra: &str,
+    conflicts: usize,
+    partial: usize,
+    complete: Option<usize>,
+) {
+    let source = format!(
+        "{HEADER}@trait @length(max:1) list t {{ member: String }}\n@t({first}) string S\napply S @t({second})\n{extra}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("schema", &doc)]);
+    let mut errors = Vec::new();
+    let mut found_conflicts = 0;
+    let mut missing = 0;
+    for finding in &report.diagnostics {
+        match &finding.kind {
+            DiagnosticKind::TraitConflict { .. } => found_conflicts += 1,
+            DiagnosticKind::UnknownTraitValueTarget(_) => missing += 1,
+            DiagnosticKind::InvalidTraitValue { reason, .. } => {
+                errors.push((reason.as_str(), &source[finding.primary.span.clone()]));
+            }
+            _ => panic!("{report:?}"),
+        }
+    }
+    assert_eq!(missing, 1);
+    assert_eq!(found_conflicts, conflicts, "{report:?}");
+    let count = 2 + usize::from(complete.is_some());
+    assert_eq!(errors.len(), count + 1, "{report:?}");
+    let check = |text: &str, annotation: &str| {
+        assert!(
+            errors
+                .iter()
+                .any(|(reason, span)| reason.contains(text) && *span == annotation),
+            "{report:?}"
+        );
+    };
+    check("$: expected list", "@t(false)");
+    check(&format!("length max 1, found {count}"), "@t([Missing,42])");
+    check(
+        &format!("$[{partial}]: expected string"),
+        "@t([Missing,42])",
+    );
+    if let Some(index) = complete {
+        check(&format!("$[{index}]: expected string"), "@t([true])");
+    }
+}
+
 #[test_case("[Missing, 42]", "", 1, "first"; "sibling in the same array")]
 #[test_case("[Missing]", r#"apply S @t(["x",1])"#, 2, "second"; "missing before another contribution")]
 #[test_case(r#"["x",1]"#, "apply S @t([Missing])", 1, "first"; "missing after a retained contribution")]
@@ -568,6 +623,12 @@ fn disputed_partial_values(apply_first: bool, definition: &str, application: &st
     );
 }
 
+#[test_case(false, "@trait structure t {}", "apply t @trait(false)", "{}", &["expected structure"]; "invalid relationship last")]
+#[test_case(true, "@trait structure t {}", "apply t @trait(false)", "{}", &["expected structure"]; "invalid relationship first")]
+#[test_case(false, "@trait structure t {}", r#"apply t @trait(conflicts:["example.schema#x",42])"#, "{}", &["$.conflicts[1]: expected string"]; "complete relationship array last")]
+#[test_case(true, "@trait structure t {}", r#"apply t @trait(conflicts:["example.schema#x",42])"#, "{}", &["$.conflicts[1]: expected string"]; "complete relationship array first")]
+#[test_case(false, "@trait string t", "apply S @t(false)", "\"ok\"", &["expected string"]; "invalid user value last")]
+#[test_case(true, "@trait string t", "apply S @t(false)", "\"ok\"", &["expected string"]; "invalid user value first")]
 #[test_case(false, "@trait enum t { @enumValue(\"x\") X\n}\n@t(false) string Bad", "apply t$X @enumValue(\"y\")", "\"y\"", &["expected enum"]; "string wire first")]
 #[test_case(true, "@trait enum t { @enumValue(\"x\") X\n}\n@t(false) string Bad", "apply t$X @enumValue(\"y\")", "\"y\"", &["expected enum"]; "string wire last")]
 #[test_case(false, "@mixin intEnum M { X = 1\n}\n@trait intEnum t with [M] {}\n@t(false) string Bad", "apply M$X @enumValue(2)", "2", &["expected intEnum"]; "inherited integer wire first")]

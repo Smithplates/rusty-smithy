@@ -147,22 +147,22 @@ impl Settled {
 struct ArrayEvidence {
     length: usize,
     origin: Origin,
-    partial: Vec<(usize, LoweredNode)>,
+    // Contributions absent from the retained value, including rejected arrays.
+    supplemental: Vec<(usize, LoweredNode)>,
 }
 
 impl ArrayEvidence {
     fn finish(self, complete: Option<&Value>) -> Option<TraitEvidence> {
-        if self.partial.is_empty() {
+        if self.supplemental.is_empty() {
             return None;
         }
         let mut complete = match complete {
             Some(Value::Array(items)) => items.clone().into_iter(),
-            None => Vec::new().into_iter(),
-            Some(_) => return None,
+            _ => Vec::new().into_iter(),
         };
         let mut items = Vec::with_capacity(self.length);
         let mut gaps = Vec::new();
-        for (start, node) in self.partial {
+        for (start, node) in self.supplemental {
             items.extend(complete.by_ref().take(start - items.len()));
             let Value::Array(children) = node.value else {
                 unreachable!("array contribution");
@@ -479,10 +479,36 @@ impl Applications {
             ..
         } = application;
         let retained = self.values.get(target).and_then(|ids| ids.get(id));
+        // Appendable arrays agree regardless of their contents. Their root
+        // kind is still known even when every contribution has gaps.
+        if matches!(*kind, "list" | "set")
+            && retained.is_none()
+            && let Some(array) = self.arrays.get(target).and_then(|ids| ids.get(id))
+        {
+            let root = match value {
+                ApplicationValue::Complete(value) => value,
+                ApplicationValue::Partial(node)
+                    if !node.malformed && !node.gaps.iter().any(Vec::is_empty) =>
+                {
+                    &node.value
+                }
+                _ => return None,
+            };
+            if !matches!(root, Value::Array(_)) {
+                return Some(&array.origin);
+            }
+        }
         let (evidence, witness) = match value {
             ApplicationValue::Partial(node) if !node.malformed => {
                 if matches!(*kind, "list" | "set") && matches!(node.value, Value::Array(_)) {
-                    return None;
+                    if let Some((previous, origin)) = retained {
+                        return (!matches!(previous, Value::Array(_))).then_some(origin);
+                    }
+                    let evidence = self.incomplete.get(target)?.get(id)?;
+                    let (Witness::Partial(index), _) = evidence.settled.0.as_ref()? else {
+                        return None;
+                    };
+                    return Some(&evidence.applications[*index].origin);
                 }
                 let evidence = self
                     .incomplete
@@ -571,7 +597,7 @@ impl Applications {
                 .or_insert_with(|| ArrayEvidence {
                     length: 0,
                     origin: Origin::new(location.clone(), file_index),
-                    partial: Vec::new(),
+                    supplemental: Vec::new(),
                 });
             if len != 0 {
                 array.origin.appended.push((array.length, location.clone()));
@@ -581,7 +607,7 @@ impl Applications {
                     node.value = Value::Array(vec![Value::Null; len]);
                     node.gaps = (0..len).map(|i| vec![GapStep::Index(i)]).collect();
                 }
-                array.partial.push((array.length, node));
+                array.supplemental.push((array.length, node));
             }
             array.length += len;
         } else if let Some(node) = partial {
@@ -686,6 +712,48 @@ impl Applications {
         applications
     }
 
+    fn record_rejected(
+        &mut self,
+        target: String,
+        id: String,
+        evidence: TraitEvidence,
+        sources: &mut ValidationSources,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        // The index pass only sees the retained value.
+        if matches!(id.as_str(), IDX | INDEXED) {
+            let (constructible, error) = classify_application(&id, &target, &evidence.node.value);
+            let location = evidence.origin.first;
+            if constructible {
+                let conflicts = if id == IDX {
+                    &mut sources.conflicting_indexes
+                } else {
+                    &mut sources.conflicting_policies
+                };
+                conflicts.entry(target).or_default().push(location.clone());
+            }
+            if let Some(kind) = error {
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: location,
+                    related: None,
+                });
+            }
+        } else if let Value::Array(items) = &evidence.node.value
+            && let Some(array) = self
+                .arrays
+                .get_mut(&target)
+                .and_then(|ids| ids.get_mut(&id))
+        {
+            // record_evidence already counted this contribution.
+            array
+                .supplemental
+                .push((array.length - items.len(), evidence.node));
+        } else {
+            sources.evidence.push((target, id, evidence));
+        }
+    }
+
     pub(super) fn merge(
         &mut self,
         file_index: usize,
@@ -761,8 +829,6 @@ impl Applications {
                     let _ = entry.insert((value, Origin::new(location, file_index)));
                 }
                 Entry::Occupied(mut entry) => {
-                    // The index pass only sees the retained value.
-                    let (constructible, error) = classify_application(entry.key(), &target, &value);
                     let (previous, origin) = entry.get_mut();
                     if let Err(value) = origin.merge(previous, value, &location, kind) {
                         if entry.key() == MIXIN {
@@ -770,28 +836,21 @@ impl Applications {
                         }
                         diagnostics.push(entry.get().1.conflict(&target, entry.key(), &location));
                         sources.dispute_trait(entry.key(), target.clone());
-                        if CONSTRAINTS.contains(&entry.key().as_str()) {
-                            sources.evidence.push((
+                        let id = entry.key().as_str();
+                        if application.is_user_trait_reference
+                            || matches!(kind, "list" | "set")
+                            || matches!(id, IDX | INDEXED)
+                            || operation::is_relationship_trait(id)
+                            || CONSTRAINTS.contains(&id)
+                        {
+                            let id = id.to_owned();
+                            self.record_rejected(
                                 target,
-                                entry.key().clone(),
+                                id,
                                 TraitEvidence::rejected(value, location, file_index),
-                            ));
-                            continue;
-                        }
-                        let conflicts = match entry.key().as_str() {
-                            IDX => &mut sources.conflicting_indexes,
-                            INDEXED => &mut sources.conflicting_policies,
-                            _ => continue,
-                        };
-                        if constructible {
-                            conflicts.entry(target).or_default().push(location.clone());
-                        }
-                        if let Some(kind) = error {
-                            diagnostics.push(Diagnostic {
-                                kind,
-                                primary: location,
-                                related: None,
-                            });
+                                sources,
+                                diagnostics,
+                            );
                         }
                     }
                 }
@@ -868,11 +927,12 @@ impl Applications {
             .retain(|id| !defaults.locations.contains_key(id));
         for (target, arrays) in self.arrays {
             for (id, array) in arrays {
-                if let Some(evidence) =
-                    array.finish(traits.get(&target).and_then(|ids| ids.get(&id)))
-                {
+                let retained = traits.get(&target).and_then(|ids| ids.get(&id));
+                if let Some(evidence) = array.finish(retained) {
                     // The merged list includes every complete contribution.
-                    if let Some(local) = origins.get_mut(&target) {
+                    if matches!(retained, Some(Value::Array(_)))
+                        && let Some(local) = origins.get_mut(&target)
+                    {
                         drop(local.remove(&id));
                     }
                     let _ = sources
