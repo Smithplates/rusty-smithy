@@ -10,6 +10,7 @@ use rusty_smithy_ast::{
 };
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
+use crate::operation::{ERROR, ERROR_CLASSES};
 use crate::{MetadataValue as Value, Traits, metadata};
 use Segment::Key;
 
@@ -127,7 +128,8 @@ impl<'a> Part<'a> {
                 Some(id) => out.push(Self::RequiredTrait(id, value?)),
                 None => match vertex.traits.as_deref() {
                     Some(map) => out.push(Self::Traits(map)),
-                    None => out.push(Self::UnknownTraits),
+                    None => out
+                        .push(value.map_or(Self::UnknownTraits, |v| Self::RequiredTrait(ERROR, v))),
                 },
             },
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
@@ -180,6 +182,8 @@ impl<'a> Part<'a> {
             (Self::UnknownTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
             (Self::UnknownNode, Segment::Keys) => *optional = Some(Self::UnknownText),
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength(0)),
+            // Direct error lookups evaluate absence and legal classes separately.
+            (Self::UnknownTraits, Key("error")) => {}
             (Self::RequiredTrait(..) | Self::UnknownTraits, Key(id)) if id.contains('$') => {}
             (Self::RequiredTrait(..), Key(_))
             | (Self::UnknownTraits | Self::UnknownNode, Segment::Values | Key(_)) => {
@@ -529,6 +533,45 @@ impl ProjectionIndex<'_> {
 
 impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
+        let result = self.matches_root(vertex, error)?;
+        if vertex.traits.is_none() && vertex.required_trait.is_none() && self.reads_optional_error()
+        {
+            // Negation can use a definite result only if absence and both
+            // legal classes agree. Each assertion sees the same class.
+            return ERROR_CLASSES
+                .into_iter()
+                .all(|value| self.matches_root(vertex, Some(value)) == Some(result))
+                .then_some(result);
+        }
+        Some(result)
+    }
+
+    fn reads_optional_error(&self) -> bool {
+        let (path, assertions) = match self {
+            Self::Plain(path, _) => (path, &[][..]),
+            Self::Scoped(path, assertions) => (path, assertions.as_slice()),
+        };
+        match path.as_slice() {
+            [Key("trait"), Key("error"), ..] => true,
+            [] | [Key("trait")] => {
+                let reads_error = |operand: &Operand<'_>| {
+                    let Operand::Path(segments) = operand else {
+                        return false;
+                    };
+                    match path.as_slice() {
+                        [] => matches!(segments.as_slice(), [Key("trait"), Key("error"), ..]),
+                        _ => matches!(segments.as_slice(), [Key("error"), ..]),
+                    }
+                };
+                assertions.iter().any(|(lhs, comparison)| {
+                    reads_error(lhs) || comparison.values.iter().any(reads_error)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn matches_root(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
         let root = Part::Shape(vertex, error);
         match self {
             Self::Plain(path, comparison) => {

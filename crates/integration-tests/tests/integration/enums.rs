@@ -85,7 +85,7 @@ fn applies_value_across_files(first: bool) {
 #[test_case("enum E { A = \"B\"\n}"; "rejected assignment")]
 #[test_case("enum E { @enumValue(\"B\") A }"; "rejected annotation")]
 #[test_case("intEnum E { C }"; "rejected missing integer")]
-fn repeated_shape_merges_enum_values_before_comparison(rejected: &str) {
+fn repeated_shape_keeps_rejected_enum_wires_separate(rejected: &str) {
     let first = format!("{HEADER}enum E {{ A B = \"B\"\n}}");
     let second = format!("{HEADER}{rejected}");
     let accepted = parse_document(&first).unwrap();
@@ -106,11 +106,7 @@ fn repeated_shape_merges_enum_values_before_comparison(rejected: &str) {
         assert_eq!(missing.primary.source, "second");
         assert_eq!(&second[missing.primary.span.clone()], "C");
     } else {
-        assert_eq!(extra.len(), 1);
-        assert_eq!(
-            extra[0].kind,
-            DiagnosticKind::DuplicateEnumValue("ns#E$B".into())
-        );
+        assert!(extra.is_empty(), "{report:?}");
     }
     assert_eq!(error.kind, DiagnosticKind::IncompatibleShape("ns#E".into()));
     assert_eq!(error.primary.source, "second");
@@ -118,6 +114,233 @@ fn repeated_shape_merges_enum_values_before_comparison(rejected: &str) {
     let related = error.related.as_ref().unwrap();
     assert_eq!(related.source, "first");
     assert_eq!(&first[related.span.clone()], "E");
+}
+
+#[test_case(false, "A = \"B\"\n"; "incompatible assignment larger first")]
+#[test_case(true, "A = \"B\"\n"; "incompatible assignment smaller first")]
+#[test_case(false, "@enumValue(\"B\") A"; "incompatible annotation larger first")]
+#[test_case(true, "@enumValue(\"B\") A"; "incompatible annotation smaller first")]
+fn incompatible_enums_do_not_combine_wires(reverse: bool, smaller: &str) {
+    let larger = parse_document(&format!("{HEADER}enum E {{ A B }}")).unwrap();
+    let smaller = parse_document(&format!("{HEADER}enum E {{ {smaller} }}")).unwrap();
+    let mut files = [("larger", &larger), ("smaller", &smaller)];
+    assert!(assemble(&files[..1]).is_ok());
+    assert!(assemble(&files[1..]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::IncompatibleShape("ns#E".into())
+    );
+    assert_eq!(conflict.primary.source, files[1].0);
+    assert_eq!(conflict.related.as_ref().unwrap().source, files[0].0);
+}
+
+#[test_case(false; "compatible first wire first")]
+#[test_case(true; "compatible second wire first")]
+fn compatible_enums_check_the_merged_wires(reverse: bool) {
+    let first_source = format!("{HEADER}enum E {{ A = \"wire\"\n B }}");
+    let second_source = format!("{HEADER}enum E {{ A B = \"wire\"\n }}");
+    let first = parse_document(&first_source).unwrap();
+    let second = parse_document(&second_source).unwrap();
+    let mut files = [("first", &first), ("second", &second)];
+    assert!(assemble(&files[..1]).is_ok());
+    assert!(assemble(&files[1..]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [duplicate] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateEnumValue("ns#E$B".into())
+    );
+    assert_eq!(duplicate.primary.source, "second");
+    assert_eq!(&second_source[duplicate.primary.span.clone()], "\"wire\"");
+    let related = duplicate.related.as_ref().unwrap();
+    assert_eq!(related.source, "first");
+    assert_eq!(&first_source[related.span.clone()], "\"wire\"");
+}
+
+#[test_case(false; "invalid occurrence first")]
+#[test_case(true; "invalid occurrence last")]
+fn incompatible_enums_preserve_independent_duplicate_wires(reverse: bool) {
+    let invalid = parse_document(&format!(
+        "{HEADER}enum E {{ A = \"wire\"\n B = \"wire\"\n }}"
+    ))
+    .unwrap();
+    let smaller = parse_document(&format!("{HEADER}enum E {{ A }}")).unwrap();
+    let control = assemble_with_diagnostics(&[("invalid", &invalid)]);
+    let [duplicate] = control.diagnostics.as_slice() else {
+        panic!("{control:?}");
+    };
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateEnumValue("ns#E$B".into())
+    );
+    assert!(assemble(&[("smaller", &smaller)]).is_ok());
+    let mut files = [("invalid", &invalid), ("smaller", &smaller)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [finding, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(finding, duplicate);
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::IncompatibleShape("ns#E".into())
+    );
+}
+
+#[test_case(false; "incompatible wire applications first")]
+#[test_case(true; "incompatible wire applications last")]
+fn incompatible_enums_preserve_local_wire_trait_conflicts(reverse: bool) {
+    let invalid = parse_document(&format!(
+        "{HEADER}enum E {{ A = \"wire\"\n }}\napply E$A @enumValue(\"other\")"
+    ))
+    .unwrap();
+    let larger = parse_document(&format!("{HEADER}enum E {{ A B }}")).unwrap();
+    let control = assemble_with_diagnostics(&[("invalid", &invalid)]);
+    let [trait_conflict] = control.diagnostics.as_slice() else {
+        panic!("{control:?}");
+    };
+    assert_eq!(
+        trait_conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: "ns#E$A".into(),
+            trait_id: "smithy.api#enumValue".into(),
+        }
+    );
+    let mut files = [("invalid", &invalid), ("larger", &larger)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [local, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(local, trait_conflict);
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::IncompatibleShape("ns#E".into())
+    );
+}
+
+#[test_case(false, false; "direct larger provider first")]
+#[test_case(true, false; "direct smaller provider first")]
+#[test_case(false, true; "transitive larger provider first")]
+#[test_case(true, true; "transitive smaller provider first")]
+fn unique_enum_uses_selected_provider_wires(reverse: bool, transitive: bool) {
+    let larger =
+        parse_document(&format!("{HEADER}@mixin enum Base {{ A = \"wire\"\n B }}")).unwrap();
+    let (bridge, parent) = if transitive {
+        ("@mixin enum Bridge with [Base] {}\n", "Bridge")
+    } else {
+        ("", "Base")
+    };
+    let consumer = parse_document(&format!(
+        "{HEADER}@mixin enum Base {{ A }}\n{bridge}@default(\"A\") enum E with [{parent}] {{ C = \"wire\"\n }}"
+    ))
+    .unwrap();
+    assert!(assemble(&[("consumer", &consumer)]).is_ok());
+    let mut files = [("larger", &larger), ("consumer", &consumer)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        diagnostic.kind,
+        DiagnosticKind::IncompatibleShape("ns#Base".into())
+    );
+}
+
+#[test_case(false; "inherited duplicate first")]
+#[test_case(true; "inherited duplicate last")]
+fn inherited_duplicate_enum_wire_links_to_provider_assignment(reverse: bool) {
+    let base_source = format!("{HEADER}@mixin enum Base {{ A = \"wire\"\n }}");
+    let annotated_source = format!("{HEADER}enum E with [Base] {{ B = \"wire\"\n }}");
+    let base = parse_document(&base_source).unwrap();
+    let annotated = parse_document(&annotated_source).unwrap();
+    let other = parse_document(&format!("{HEADER}enum E {{ A }}")).unwrap();
+    let mut files = [
+        ("base", &base),
+        ("annotated", &annotated),
+        ("other", &other),
+    ];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [duplicate, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::IncompatibleShape("ns#E".into())
+    );
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateEnumValue("ns#E$B".into())
+    );
+    assert_eq!(duplicate.primary.source, "annotated");
+    assert_eq!(
+        &annotated_source[duplicate.primary.span.clone()],
+        "\"wire\""
+    );
+    let related = duplicate.related.as_ref().unwrap();
+    assert_eq!(related.source, "base");
+    assert_eq!(&base_source[related.span.clone()], "\"wire\"");
+}
+
+#[test_case([0, 1, 2]; "incompatible enum first")]
+#[test_case([2, 1, 0]; "incompatible enum last")]
+#[test_case([1, 0, 2]; "incompatible enum between compatible repeats")]
+#[test_case([0, 2, 1]; "incompatible enum first with reversed repeats")]
+fn compatible_enum_wires_merge_independently_of_first_definition(order: [usize; 3]) {
+    let incompatible = parse_document(&format!("{HEADER}enum E {{ A }}")).unwrap();
+    let first_source = format!("{HEADER}enum E {{ A = \"wire\"\n B }}");
+    let second_source = format!("{HEADER}enum E {{ A B = \"wire\"\n }}");
+    let first = parse_document(&first_source).unwrap();
+    let second = parse_document(&second_source).unwrap();
+    let files = [
+        ("incompatible", &incompatible),
+        ("a", &first),
+        ("b", &second),
+    ];
+    let report = assemble_with_diagnostics(&order.map(|index| files[index]));
+    let (conflicts, local): (Vec<_>, Vec<_>) =
+        report.diagnostics.into_iter().partition(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::IncompatibleShape("ns#E".into())
+        });
+    assert_eq!(
+        conflicts.len(),
+        if order[0] == 0 { 2 } else { 1 },
+        "{conflicts:?}"
+    );
+    let [duplicate] = local.as_slice() else {
+        panic!("{local:?}");
+    };
+    assert_eq!(
+        duplicate.kind,
+        DiagnosticKind::DuplicateEnumValue("ns#E$B".into())
+    );
+    assert_eq!(duplicate.primary.source, "b");
+    assert_eq!(&second_source[duplicate.primary.span.clone()], "\"wire\"");
+    let related = duplicate.related.as_ref().unwrap();
+    assert_eq!(related.source, "a");
+    assert_eq!(&first_source[related.span.clone()], "\"wire\"");
 }
 
 #[test_case("enum E { A B }"; "inferred value")]
