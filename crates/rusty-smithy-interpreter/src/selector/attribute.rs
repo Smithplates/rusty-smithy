@@ -24,7 +24,7 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText,
+    UnknownText { nonempty: bool },
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
@@ -60,18 +60,19 @@ impl Part<'_> {
             (
                 Self::PartialTraits(Some(_))
                 | Self::PartialId(_)
+                | Self::UnknownText { nonempty: true }
                 | Self::UnknownLength
                 | Self::PositiveLength,
                 Length,
             ) => {
                 out.push(Self::PositiveLength);
             }
-            (Self::PartialTraits(None) | Self::UnknownText, Length) => {
+            (Self::PartialTraits(None) | Self::UnknownText { nonempty: false }, Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::PartialId(Some(_)), Name("member"))
             | (Self::PartialId(None), Name("namespace" | "name")) => {
-                out.push(Self::UnknownText);
+                out.push(Self::UnknownText { nonempty: true });
             }
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
                 Self::Id(owner).descend(key, out);
@@ -92,7 +93,7 @@ impl Part<'_> {
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::OptionalTraits, Keys) => out.push(Self::PartialId(None)),
-            (Self::UnknownNode, Keys) => out.push(Self::UnknownText),
+            (Self::UnknownNode, Keys) => out.push(Self::UnknownText { nonempty: false }),
             (Self::OptionalTraits | Self::UnknownNode, Values | Name(_)) => {
                 out.push(Self::UnknownNode);
             }
@@ -281,7 +282,7 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) => false,
-                Part::PartialId(_) | Part::UnknownText | Part::UnknownLength => {
+                Part::PartialId(_) | Part::UnknownText { .. } | Part::UnknownLength => {
                     self.operator == "!="
                         && self.values.first().is_some_and(|first| self.compare(first))
                 }
