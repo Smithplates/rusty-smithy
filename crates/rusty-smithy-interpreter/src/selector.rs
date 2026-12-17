@@ -41,7 +41,6 @@ struct Selector<'a> {
 struct Output {
     local: Rc<Matches>,
     fixed: Fixed,
-    has_declared_neighbor: bool,
 }
 
 impl Output {
@@ -97,9 +96,7 @@ impl Goal {
     }
 
     fn satisfied(self, output: &Output) -> bool {
-        (matches!(self, Self::Exists) && output.has_declared_neighbor)
-            || self.accepts(&output.local)
-            || output.fixed.values().any(|set| self.accepts(set))
+        self.accepts(&output.local) || output.fixed.values().any(|set| self.accepts(set))
     }
 }
 
@@ -218,7 +215,6 @@ impl Graph<'_> {
                         return Output {
                             local: Rc::default(),
                             fixed,
-                            has_declared_neighbor: false,
                         };
                     }
                 }
@@ -227,7 +223,6 @@ impl Graph<'_> {
         Output {
             local: current,
             fixed,
-            has_declared_neighbor: false,
         }
     }
 
@@ -245,21 +240,28 @@ impl Graph<'_> {
         }
     }
 
-    fn recover_targets(
+    fn possible_targets(
         &self,
         selector: &str,
+        steps: &Selector<'_>,
         applications: &[(&str, &str)],
-        matched: &Matches,
-    ) -> Matches {
-        let mut recovered = self.recover_data_targets(selector, applications, matched);
-        if !self.string_targets.is_empty() {
+    ) -> Rc<Matches> {
+        let mut recovered = self.recover_data_targets(selector, steps, applications);
+        if !self.string_targets.is_empty()
+            && let Ok(steps) = parser::parse(selector)
+        {
             // Probe the other legal string-target kind independently of
             // generic data targets. Named compatible edges share a vertex.
             let mut graph = self.clone();
             for &i in &self.string_targets {
                 graph.nodes[i].kind = STRING_TARGET_KINDS[1];
             }
-            recovered.extend(graph.recover_data_targets(selector, applications, matched));
+            Rc::make_mut(&mut recovered).extend(
+                graph
+                    .recover_data_targets(selector, &steps, applications)
+                    .iter()
+                    .copied(),
+            );
         }
         recovered
     }
@@ -267,25 +269,20 @@ impl Graph<'_> {
     fn recover_data_targets(
         &self,
         selector: &str,
+        steps: &Selector<'_>,
         applications: &[(&str, &str)],
-        matched: &Matches,
-    ) -> Matches {
-        let Ok(steps) = parser::parse(selector) else {
-            return Matches::new();
-        };
-        let partial = self.targets(&steps, applications);
+    ) -> Rc<Matches> {
+        let partial = self.targets(steps, applications);
         let targets: Vec<_> = (self.root_count..self.nodes.len())
             .filter(|&i| self.nodes[i].kind == "dataType")
             .collect();
         if targets.is_empty() {
-            return partial.as_ref().clone();
+            return partial;
         }
         let mut pending: Matches = applications
             .iter()
             .filter_map(|&(target, _)| self.ids.get(target).copied())
-            .filter(|&i| {
-                !matched.contains(&i) && (partial.contains(&i) || self.nodes[i].unresolved_member)
-            })
+            .filter(|&i| partial.contains(&i) || self.nodes[i].unresolved_member)
             .collect();
         let kinds: BTreeSet<_> = crate::prelude::SHAPES
             .iter()
@@ -314,7 +311,7 @@ impl Graph<'_> {
             rescued.extend(pending.intersection(&selected).copied());
             pending.retain(|i| !selected.contains(i));
         }
-        rescued
+        Rc::new(rescued)
     }
 
     // Advance only the local frontier. Each reached fixed seed contributes
@@ -348,7 +345,6 @@ impl Graph<'_> {
                             return Output {
                                 local: current,
                                 fixed,
-                                has_declared_neighbor: false,
                             };
                         }
                     } else {
@@ -368,7 +364,6 @@ impl Graph<'_> {
         Output {
             local: Rc::new(visited),
             fixed,
-            has_declared_neighbor: false,
         }
     }
 
@@ -392,16 +387,6 @@ impl Graph<'_> {
                 Rc::make_mut(&mut current).retain(|&i| attr.matches(&self.nodes[i]));
             }
             Step::Neighbor(reverse, labels) => {
-                if matches!(goal, Goal::Exists)
-                    && !reverse
-                    && self.has_declared_missing_neighbor(&current, labels)
-                {
-                    // A declared edge can prove existence without yielding a shape.
-                    return Output {
-                        has_declared_neighbor: true,
-                        ..Output::default()
-                    };
-                }
                 current = Rc::new(
                     current
                         .iter()
@@ -456,7 +441,6 @@ impl Graph<'_> {
         Output {
             local: current,
             fixed,
-            has_declared_neighbor: false,
         }
     }
 
@@ -638,16 +622,13 @@ impl Model {
             if selector == "*" || applications.is_empty() {
                 continue;
             }
-            let graph = graph.get_or_init(|| Graph::new(self));
-            let matches = graph.targets(&steps, &applications);
+            let graph = graph.get_or_init(|| Graph::new(self, recovery.map(|r| r.missing_members)));
+            let matches = graph.possible_targets(selector, &steps, &applications);
             let incomplete = || {
                 incomplete
                     .get_or_init(|| {
                         let recovery = recovery?;
-                        graph.with_missing_edges(
-                            recovery.unavailable_mixins,
-                            recovery.missing_members,
-                        )
+                        graph.with_inherited_edges(recovery.unavailable_mixins)
                     })
                     .as_ref()
             };
@@ -657,11 +638,12 @@ impl Model {
                     continue;
                 };
                 if !matches.contains(&index) {
-                    // Only defer a failure if it matches when the missing
-                    // relationships are present. Each graph needs its own caches.
+                    // Unavailable mixins may supply edges, but need not.
+                    // Each graph needs its own selector caches.
                     let rescued = recovered.get_or_init(|| {
-                        incomplete()
-                            .map(|graph| graph.recover_targets(selector, &applications, &matches))
+                        let graph = incomplete()?;
+                        let steps = parser::parse(selector).ok()?;
+                        Some(graph.possible_targets(selector, &steps, &applications))
                     });
                     if rescued.as_ref().is_some_and(|set| set.contains(&index)) {
                         continue;
@@ -689,9 +671,9 @@ mod tests {
     #[test]
     fn generated_prelude_selectors_parse_and_evaluate() {
         let model = Model::default();
-        let graph = Graph::new(&model);
+        let graph = Graph::new(&model, None);
         for node in &graph.nodes {
-            if let Some(selector) = constraint(node.traits) {
+            if let Some(selector) = node.traits.and_then(constraint) {
                 let steps = parser::parse(selector)
                     .unwrap_or_else(|at| panic!("{:?}: {selector} at {at}", node.id));
                 drop(graph.all(&steps));
