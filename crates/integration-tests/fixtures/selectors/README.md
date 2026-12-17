@@ -67,6 +67,12 @@ Adding a `string` union arm cannot return the input; adding `*` can.
 `structure <-[input, output]-` returns operations, so Java rejects that
 selector on the input but accepts `:test(<-[input, output]-)`.
 
+Java `4a9450b` rejects `:test(-[member]-> structure)`, `:test(-[unknown]->)`,
+`:in(-[input]->)` and `string -[input]->` on the same input. It accepts
+`:test(-[member]-> > string)` and `:in(-[member]-> <-[member]-)`.
+Rust tracks possible kinds from each starting kind, including the member's
+container. A root resets the kind only if the prefix can reach it.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`
@@ -156,6 +162,14 @@ on a resource declaring `put`, even if their targets are missing. Java
 rejects both. A rejected member target still
 has an edge but supplies no usable ID. An unavailable mixin does not
 guarantee any inherited edge.
+
+For `resource R {identifiers: {x: Missing}}`, Java `4a9450b` reports
+unresolved targets for both the identifier and the member, whether written
+`$x` or `x: Missing`. With `String`, both forms pass
+`resource -[identifier]-> string < member` and fail `member:test(> integer)`.
+Rust can already reject the integer selector while the identifier is missing.
+An elision shares a unique missing provider ID, never a choice between IDs
+or a private or otherwise ineligible resolved target.
 
 Selector recovery shares compatible named
 endpoints by shape ID, and adds anonymous edges after failed mixin expansion.

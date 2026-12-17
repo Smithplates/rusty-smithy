@@ -1,25 +1,41 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 
 use crate::{
-    Declaration, Declarations, DiagnosticKind, Model, ResolvedShape,
+    Declaration, Declarations, DiagnosticKind, Emit, Model, ResolvedShape, ValidationSources,
+    aggregate::NamedOrigin,
+    enums::{ENUM_VALUE, LocalWires, Wire, Wires, wire_key},
     reconcile::{Candidate, MixinRejections, Rejections},
     traits::Relationships,
 };
 
 use super::{
-    Exclusions, MemberSites, MixinMarker, Parent, Parents, elision_spans, is_directly_private,
+    Exclusions, Inheritance, MemberSites, MixinMarker, Parent, Parents, elision_spans,
+    is_directly_private,
 };
 
 pub(in crate::mixins) struct Provider<'d> {
     pub(super) definition: ResolvedShape,
     rejections: Rejections,
     pub(super) origins: MemberSites<'d>,
+    enum_inheritance: Option<EnumInheritance>,
+    source: &'d str,
+}
+
+type Occurrence = (String, usize);
+
+struct EnumInheritance {
+    parents: Vec<Occurrence>,
+    last_missing_parent: Option<usize>,
+    ambiguous: HashSet<String>,
+    inaccessible: HashSet<String>,
+    complete: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct LocalMixins<'d> {
     providers: HashMap<String, HashMap<usize, Provider<'d>>>,
+    enum_order: Vec<Occurrence>,
 }
 
 impl<'d> LocalMixins<'d> {
@@ -44,11 +60,7 @@ impl<'d> LocalMixins<'d> {
         rejected: &HashMap<String, Rejections>,
     ) -> Self {
         let mut result = Self::default();
-        let mut pending: Vec<_> = candidates
-            .iter()
-            .filter(|c| matches!(exclusions.get(&c.id), Some(MixinMarker::Valid(_))))
-            .map(|c| (c.id.as_str(), c.file_index))
-            .collect();
+        let mut pending = pending_occurrences(model, declarations, candidates, exclusions);
         if pending.is_empty() {
             return result;
         }
@@ -66,8 +78,7 @@ impl<'d> LocalMixins<'d> {
             })
         };
         let node_id = |id: &str, file| format!("{file}:{id}");
-        // Schedule only repeated mixins and their ancestors. Dependencies refer
-        // to source occurrences, so a local chain can differ from the model graph.
+        // Schedule repeated mixins, enums and their ancestors by source occurrence.
         let mut raw = BTreeMap::new();
         let mut nodes = HashMap::new();
         while let Some((id, file)) = pending.pop() {
@@ -135,6 +146,9 @@ impl<'d> LocalMixins<'d> {
                 |parent| parent_file(parent, file),
                 |target, ns| is_directly_private(target, ns, relationships, declarations),
             );
+            if provider.enum_inheritance.is_some() {
+                result.enum_order.push((id.into(), file));
+            }
             drop(
                 result
                     .providers
@@ -162,9 +176,19 @@ impl<'d> LocalMixins<'d> {
             .collect();
         if edges.is_empty() {
             return Provider {
+                enum_inheritance: matches!(definition, ResolvedShape::Enum(..)).then(|| {
+                    EnumInheritance {
+                        parents: Vec::new(),
+                        last_missing_parent: None,
+                        ambiguous: HashSet::new(),
+                        inaccessible: HashSet::new(),
+                        complete: shape.mixins.is_empty(),
+                    }
+                }),
                 definition,
                 rejections,
                 origins: local_sites,
+                source,
             };
         }
         // Resolve the occurrence with the ordinary composition rules, while
@@ -174,6 +198,7 @@ impl<'d> LocalMixins<'d> {
             .insert(id.into(), definition)
             .expect("indexed mixin");
         let mut rejected_targets = MixinRejections::new(model.shapes[id].members());
+        let mut has_errors = false;
         let Ok(inheritance) = model.inherit(
             (id, false),
             edges,
@@ -186,6 +211,7 @@ impl<'d> LocalMixins<'d> {
                 std::mem::take(&mut rejections.ambiguous),
             ),
             |_, kind, _| {
+                has_errors = true;
                 rejected_targets.capture(&kind);
                 if let DiagnosticKind::MixinConflict(member) = kind
                     && let Some((_, name)) = member.split_once('$')
@@ -216,10 +242,205 @@ impl<'d> LocalMixins<'d> {
             },
         );
         origins.extend(local_sites);
+        let enum_inheritance = matches!(definition, ResolvedShape::Enum(..)).then(|| {
+            let complete = !has_errors
+                && inheritance.is_complete(edges, |parent| {
+                    local_parent(parent)
+                        .and_then(|provider| provider.enum_inheritance.as_ref())
+                        .is_none_or(|scope| !scope.complete)
+                });
+            EnumInheritance {
+                parents: inheritance
+                    .parents
+                    .iter()
+                    .filter_map(|&parent| Some((parent.to_owned(), parent_file(parent)?)))
+                    .collect(),
+                last_missing_parent: inheritance.last_missing_parent,
+                ambiguous: inheritance.ambiguous,
+                inaccessible: inheritance.inaccessible,
+                complete,
+            }
+        });
         Provider {
             definition,
             rejections,
             origins,
+            enum_inheritance,
+            source,
         }
     }
+
+    pub(crate) fn check_enum_occurrences<E>(
+        &self,
+        declarations: &Declarations<'_>,
+        wires: &mut LocalWires,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        let contested: HashSet<_> = self
+            .enum_order
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|&id| self.is_contested_enum(id, &declarations[id]))
+            .collect();
+        if contested.is_empty() {
+            return Ok(());
+        }
+        let mut effective = HashMap::<&Occurrence, Wires>::new();
+        for occurrence @ (id, file) in &self.enum_order {
+            let provider = &self.providers[id][file];
+            let scope = provider.enum_inheritance.as_ref().expect("scheduled enum");
+            // Reuse member-trait inheritance with only this occurrence's wire applications.
+            let mut model = Model::default();
+            let mut sources = ValidationSources::default();
+            for parent in &scope.parents {
+                let base = &self.providers[&parent.0][&parent.1];
+                drop(
+                    model
+                        .shapes
+                        .insert(parent.0.clone(), base.definition.clone()),
+                );
+                if base.enum_inheritance.as_ref().is_some_and(|p| !p.complete) {
+                    let _ = sources.uncertain_member_suppliers.insert(parent.0.clone());
+                }
+                for (id, wire) in &effective[parent] {
+                    load_wire(&mut model, &mut sources, id, wire);
+                }
+            }
+            drop(model.shapes.insert(id.clone(), provider.definition.clone()));
+            let ResolvedShape::Enum(kind, members) = &provider.definition else {
+                unreachable!("scheduled enum");
+            };
+            for member in members {
+                let id = format!("{id}${}", member.name);
+                if let Some(wire) = wires.application(*file, &id) {
+                    let wire = match wire {
+                        Wire::Known(value, _) if wire_key(*kind, &id, Some(value)).is_ok() => wire,
+                        _ => &Wire::Unavailable,
+                    };
+                    load_wire(&mut model, &mut sources, &id, wire);
+                }
+            }
+            let inheritance = Inheritance {
+                parents: scope.parents.iter().map(|(id, _)| id.as_str()).collect(),
+                declarations: Vec::new(),
+                last_missing_parent: scope.last_missing_parent,
+                ambiguous: scope.ambiguous.clone(),
+                inaccessible: scope.inaccessible.clone(),
+            };
+            model.inherit_member_traits(id, inheritance, &mut sources);
+            drop(effective.insert(
+                occurrence,
+                effective_wires(id, &provider.definition, &model, &sources),
+            ));
+            if contested.contains(id.as_str()) {
+                model.infer_enum_values(&sources);
+                let origin = NamedOrigin::new(declarations[id].shape_for(Some(*file)));
+                let values = model.check_enum(
+                    id,
+                    (provider.source, &origin),
+                    &sources,
+                    scope.complete,
+                    &mut |diagnostic| wires.emit_finding(diagnostic, emit),
+                )?;
+                drop(
+                    wires
+                        .checked
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(*file, values),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn is_contested_enum(&self, id: &str, declaration: &Declaration<'_>) -> bool {
+        if declaration.has_kind_conflict {
+            return true;
+        }
+        let providers = &self.providers[id];
+        let Some(first) = providers.get(&declaration.file_index) else {
+            return false;
+        };
+        providers.values().any(|other| {
+            !first
+                .definition
+                .is_equivalent(&other.definition, (&first.rejections, &other.rejections))
+                || !first
+                    .enum_inheritance
+                    .iter()
+                    .flat_map(|p| &p.parents)
+                    .map(|(id, _)| id)
+                    .eq(other
+                        .enum_inheritance
+                        .iter()
+                        .flat_map(|p| &p.parents)
+                        .map(|(id, _)| id))
+        })
+    }
+}
+
+fn pending_occurrences<'a>(
+    model: &Model,
+    declarations: &Declarations<'_>,
+    candidates: &'a [Candidate<'_>],
+    exclusions: &Exclusions,
+) -> Vec<(&'a str, usize)> {
+    let alternates = candidates
+        .iter()
+        .filter(|c| {
+            matches!(exclusions.get(&c.id), Some(MixinMarker::Valid(_)))
+                || matches!(c.definition, ResolvedShape::Enum(..))
+        })
+        .map(|c| (c.id.as_str(), c.file_index));
+    let first_enums = candidates
+        .iter()
+        .filter(|c| matches!(model.shapes[&c.id], ResolvedShape::Enum(..)))
+        .map(|c| (c.id.as_str(), declarations[&c.id].file_index));
+    alternates.chain(first_enums).collect()
+}
+
+fn load_wire(model: &mut Model, sources: &mut ValidationSources, id: &str, wire: &Wire) {
+    if let Wire::Known(value, origin) = wire {
+        drop(
+            model
+                .traits
+                .entry(id.into())
+                .or_default()
+                .insert(ENUM_VALUE.into(), value.clone()),
+        );
+        drop(
+            sources
+                .origins
+                .entry(id.into())
+                .or_default()
+                .insert(ENUM_VALUE.into(), origin.clone()),
+        );
+        drop(sources.enum_values.insert(id.into(), origin.first.clone()));
+    } else {
+        sources.record_failure(ENUM_VALUE, id.into());
+    }
+}
+
+fn effective_wires(
+    root: &str,
+    definition: &ResolvedShape,
+    model: &Model,
+    sources: &ValidationSources,
+) -> Wires {
+    definition
+        .members()
+        .iter()
+        .filter_map(|member| {
+            let id = format!("{root}${}", member.name);
+            if sources.constraint_status(&id).is_unavailable(ENUM_VALUE) {
+                return Some((id, Wire::Unavailable));
+            }
+            let value = model.traits.get(&id)?.get(ENUM_VALUE)?;
+            let origin = sources.origins.get(&id)?.get(ENUM_VALUE)?;
+            Some((id, Wire::Known(value.clone(), origin.clone())))
+        })
+        .collect()
 }
