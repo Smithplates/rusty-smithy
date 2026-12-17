@@ -23,6 +23,10 @@ events as `severity ID shape line:column message`. Pass `--regenerate` to
 refresh it.
 
 - Duplicate indexes break ties by member name. Gaps point at the next index.
+- In `recovery*.smithy` the pinned Java assembler reports only the unresolved
+  value or range failure on `x`. Rust also reports the duplicate on `b` and
+  missing index on `y`: [uniqueness and coverage](https://smithy.io/2.0/spec/protocol-traits.html#idx-trait)
+  fail regardless of `x`. Rust defers gaps that a corrected index could fill.
 - The Java pin accepts explicit IDL `@idx(01)`. Rust follows the
   [IDL number grammar](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-Number)
   and rejects leading zeros in parsed and constructed index numbers.
