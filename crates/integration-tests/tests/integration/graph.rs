@@ -411,6 +411,35 @@ namespace b
     check_report(&source, report, &expected);
 }
 
+#[test_case(""; "unchanged malformed selector permits repair")]
+#[test_case(
+    r#"@trait(selector: "operation:not(<-[operation]- service)") structure unbound {}
+apply Read @unbound"#;
+    "new target failure blocks repair despite unchanged malformed selector"
+)]
+fn selector_retry_preserves_malformed_selector(extra: &str) {
+    let source = SERVICE.replace("[Read]", "[Missing]");
+    let malformed = r#"@trait(selector: "service:test(")"#;
+    let mut expected = vec![(
+        Kind::UnknownTarget("example.graph#Missing".into()),
+        "Missing",
+    )];
+    if !extra.is_empty() {
+        expected.push(rejected_rank());
+    }
+    expected.push((
+        Kind::InvalidTraitSelector {
+            trait_id: "example.graph#broken".into(),
+            offset: 13,
+        },
+        malformed,
+    ));
+    check_errors(
+        &format!("{source}\n{malformed} structure broken {{}}\n{extra}"),
+        &expected,
+    );
+}
+
 #[test]
 fn selector_retry_cannot_break_a_matching_application() {
     let source = r#"$version: "2.0"
