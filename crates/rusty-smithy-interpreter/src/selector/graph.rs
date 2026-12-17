@@ -99,25 +99,28 @@ const RELATIONSHIPS: &[(&str, &[&str], TargetKind)] = {
 
 pub(super) fn kind_edges(kinds: &[Kind]) -> Vec<(usize, &'static str, usize)> {
     let mut edges = Vec::new();
-    for (i, &(source, owner)) in kinds.iter().enumerate() {
-        if owner.is_none() {
-            edges.push((i, "mixin", i));
-        }
-        for (j, &(target, container)) in kinds.iter().enumerate() {
-            if container.is_none() && crate::traits::can_define_trait(target) {
+    for (i, source) in kinds.iter().enumerate() {
+        for (j, target) in kinds.iter().enumerate() {
+            if source.owner.is_none() && source.name == target.name {
+                edges.push((i, "mixin", j));
+            }
+            if target.owner.is_none() && crate::traits::can_define_trait(target.name) {
                 edges.push((i, "trait", j));
             }
             for &(label, sources, dest) in RELATIONSHIPS {
-                if !sources.iter().any(|name| is_kind(source, name)) {
+                if !sources.iter().any(|name| is_kind(source.name, name)) {
                     continue;
                 }
                 let compatible = match dest {
-                    TargetKind::Shape("member") => container == Some(source),
-                    TargetKind::Shape(kind) => is_kind(target, kind),
-                    TargetKind::Error => target == "structure",
-                    TargetKind::StringFamily => is_kind(target, "string"),
+                    TargetKind::Shape("member") => {
+                        source.has_members && target.owner == Some(source.name)
+                    }
+                    TargetKind::Shape(kind) => is_kind(target.name, kind),
+                    TargetKind::Error => target.name == "structure",
+                    TargetKind::StringFamily => is_kind(target.name, "string"),
                 };
-                if compatible && (!label.is_empty() || owner.is_some_and(has_member_targets)) {
+                if compatible && (!label.is_empty() || source.owner.is_some_and(has_member_targets))
+                {
                     edges.push((i, label, j));
                 }
             }
@@ -306,7 +309,7 @@ impl<'a> Graph<'a> {
     }
 
     // Parse each definition once and share the allowed keys across open
-    // vertices of the same kind, distinguishing members by container.
+    // vertices with the same owner and known member presence.
     fn index_eligible_traits(&mut self) {
         if self.open_trait_sources.is_empty() {
             return;
@@ -318,7 +321,12 @@ impl<'a> Graph<'a> {
                 .neighbors(true, &["member"])
                 .next()
                 .map(|j| self.nodes[j].kind);
-            let (indices, _) = groups.entry((node.kind, owner)).or_default();
+            let kind = Kind {
+                name: node.kind,
+                owner,
+                has_members: node.neighbors(false, &["member"]).next().is_some(),
+            };
+            let (indices, _) = groups.entry(kind).or_default();
             indices.push(i);
         }
         for &i in &self.trait_definitions {
@@ -333,7 +341,7 @@ impl<'a> Graph<'a> {
                 .and_then(|s| super::parser::parse(s).ok())
                 .map(|rule| super::kinds::outputs(&rule));
             for (kind, (_, keys)) in &mut groups {
-                if outputs.as_ref().is_none_or(|kinds| kinds.contains(kind)) {
+                if outputs.as_ref().is_none_or(|kinds| kind.can_match(kinds)) {
                     let _ = keys.insert(id.clone());
                 }
             }

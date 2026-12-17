@@ -73,6 +73,23 @@ Java `4a9450b` rejects `:test(-[member]-> structure)`, `:test(-[unknown]->)`,
 Rust tracks possible kinds from each starting kind, including the member's
 container. A root resets the kind only if the prefix can reach it.
 
+Java `4a9450b` rejects `:not(:root(structure))` and
+`:not(:in(:root(structure)))` on a structure. A structure member always
+reaches its owner and can return to itself, so Java also rejects
+`:not(<-[member]- structure)` and `:not(:in(<-[member]- -[member]->))`
+on that member. An empty structure still matches `:not(-[member]->)`.
+On a service operation, Java rejects `:topdown(string)` and
+`:topdown(*, serviceType)` but accepts `service :topdown(service)` and
+`service :topdown(operation, service)`. A child can qualify independently
+of an excluded parent.
+
+For `structure S { next: S }`, Java `4a9450b` rejects `:not(:root(string))`
+and `:not(:in(:root(string) :root(structure)))`. The prelude supplies
+strings, but `:not(:in(:root(string)))` still accepts `S`. Java rejects
+`:in(~>)` and accepts `:in(:recursive(>))` on the cycle. It rejects
+`:not(-[member]->)` and `:not(:in(-[member]-> <-[member]-))` on `S`
+and accepts both on an empty structure.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`
@@ -196,6 +213,13 @@ Rust rejects `-[error]-> :not([trait|error])` and
 when the sole error is unresolved. Java `4a9450b` reports only the unresolved
 reference until the target is defined.
 
+For `[trait|(values)|(keys) ?= ...]`, Java `4a9450b` accepts `true, false`
+and rejects `bogus, other` on a client error both with and without an
+additional object trait. Only the object supplies a key, so `true, other`
+and `bogus, false` distinguish the two models. Rust leaves those two
+comparisons uncertain for a missing error. The required `@error` always
+supplies a trait key and value, and its scalar has no `foo` field.
+
 Inequality alternatives are disjunctive. `[trait|(length) != 1, 2]` holds
 for every count, while `!= 1, 1` can fail for an error with only `@error`.
 Java `4a9450b` agrees for resolved errors with one and two traits.
@@ -228,6 +252,11 @@ Repeating the client exclusion accepts server. Negating the two opposite
 exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
 missing error; Rust also rejects exclusions that leave no legal value on
 the same endpoint.
+Wrapping the client exclusion in `:test` or `:in`, even nested across an
+`:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
+An alternative `operation` arm admits client; `service` does not. Traversing
+to the error before the client exclusion admits client under `:test`, but
+`:in` rejects both because the traversal does not return the operation.
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the
 negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->

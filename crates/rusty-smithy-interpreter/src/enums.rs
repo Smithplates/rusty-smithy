@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
+use std::rc::Rc;
 
 use rusty_smithy_ast::EnumKind;
 use rusty_smithy_parser::is_valid_number;
@@ -19,8 +20,10 @@ pub const UNIT: &str = "smithy.api#Unit";
 #[derive(Default)]
 pub(super) struct LocalWires {
     // An application with no co-located declaration can supplement any occurrence.
-    applications: HashMap<Option<usize>, Wires>,
-    pub(super) checked: HashMap<String, HashMap<usize, EnumValues<usize>>>,
+    shared: Wires,
+    grouped: HashMap<usize, Wires>,
+    disputed_groups: HashMap<usize, HashSet<String>>,
+    pub(super) checked: HashMap<String, HashMap<usize, Rc<EnumValues<usize>>>>,
     findings: HashSet<(DiagnosticKind, SourceRange, Option<SourceRange>)>,
 }
 
@@ -32,6 +35,38 @@ pub(super) enum Wire {
 }
 
 impl LocalWires {
+    pub(super) fn note_unavailable(&mut self, group: usize, id: &str) {
+        drop(
+            self.grouped
+                .entry(group)
+                .or_default()
+                .insert(id.into(), Wire::Unavailable),
+        );
+    }
+
+    pub(super) fn dispute(&mut self, group: usize, id: String) {
+        let _ = self.disputed_groups.entry(group).or_default().insert(id);
+    }
+
+    pub(super) fn finish_group_wire(
+        &mut self,
+        group: usize,
+        id: String,
+        value: MetadataValue,
+        origin: traits::Origin,
+    ) {
+        let wire = if self
+            .disputed_groups
+            .get(&group)
+            .is_some_and(|ids| ids.contains(&id))
+        {
+            Wire::Unavailable
+        } else {
+            Wire::Known(value, origin)
+        };
+        drop(self.grouped.entry(group).or_default().insert(id, wire));
+    }
+
     pub(super) fn emit_finding<E>(
         &mut self,
         diagnostic: Diagnostic,
@@ -47,17 +82,14 @@ impl LocalWires {
         Ok(())
     }
 
-    pub(super) fn record(
+    pub(super) fn record_shared(
         &mut self,
-        file: Option<usize>,
         id: &str,
         value: Option<&MetadataValue>,
         origin: traits::Origin,
     ) {
         let _ = self
-            .applications
-            .entry(file)
-            .or_default()
+            .shared
             .entry(id.to_owned())
             .and_modify(|previous| {
                 if !matches!((&*previous, value), (Wire::Known(a, _), Some(b)) if metadata::are_equal(a, b)) {
@@ -67,12 +99,9 @@ impl LocalWires {
             .or_insert_with(|| value.cloned().map_or(Wire::Unavailable, |value| Wire::Known(value, origin)));
     }
 
-    pub(super) fn application(&self, file: usize, id: &str) -> Option<&Wire> {
-        let local = self
-            .applications
-            .get(&Some(file))
-            .and_then(|wires| wires.get(id));
-        let shared = self.applications.get(&None).and_then(|wires| wires.get(id));
+    pub(super) fn application(&self, group: usize, id: &str) -> Option<&Wire> {
+        let local = self.grouped.get(&group).and_then(|wires| wires.get(id));
+        let shared = self.shared.get(id);
         match (local, shared) {
             (Some(Wire::Known(a, _)), Some(Wire::Known(b, _))) if metadata::are_equal(a, b) => {
                 local
@@ -159,24 +188,23 @@ impl Model {
             if !matches!(self.shapes[root], ResolvedShape::Enum(..)) {
                 continue;
             }
-            let is_complete = !sources.defaults.incomplete_mixins.contains(root);
-            let values = self.check_enum(
-                root,
-                (source, origin),
-                sources,
-                is_complete,
-                &mut |diagnostic| {
-                    if sources.defaults.enum_wires.findings.contains(&(
-                        diagnostic.kind.clone(),
-                        diagnostic.primary.clone(),
-                        diagnostic.related.clone(),
-                    )) {
-                        Ok(())
-                    } else {
-                        emit(diagnostic)
-                    }
-                },
-            )?;
+            let values = if let Some(values) = sources
+                .defaults
+                .enum_wires
+                .checked
+                .get(root)
+                .and_then(|occurrences| occurrences.get(&aggregate.file_index))
+            {
+                values.as_ref().clone()
+            } else {
+                self.check_enum(
+                    root,
+                    (source, origin),
+                    sources,
+                    !sources.defaults.incomplete_mixins.contains(root),
+                    emit,
+                )?
+            };
             drop(checked.insert(root.as_str(), values));
         }
         Ok(checked)
@@ -197,9 +225,15 @@ impl Model {
         let locations = &sources.enum_values;
         let locate = |index: usize| {
             let id = format!("{root}${}", members[index].name);
-            locations.get(&id).cloned().unwrap_or_else(|| {
-                SourceRange::new(source, origin.member_name_span(resolved, Some(index)))
-            })
+            sources
+                .origins
+                .get(&id)
+                .and_then(|values| values.get(ENUM_VALUE))
+                .map(|origin| origin.first.clone())
+                .or_else(|| locations.get(&id).cloned())
+                .unwrap_or_else(|| {
+                    SourceRange::new(source, origin.member_name_span(resolved, Some(index)))
+                })
         };
         let mut values = EnumValues::new(*kind);
         values.incomplete = !is_complete;
@@ -239,7 +273,7 @@ fn has_inferred_value(target: &str, value: Option<&MetadataValue>) -> bool {
 }
 
 /// Checks effective values within one enum, retaining the first occurrence.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EnumValues<T> {
     kind: EnumKind,
     seen: BTreeMap<String, T>,
