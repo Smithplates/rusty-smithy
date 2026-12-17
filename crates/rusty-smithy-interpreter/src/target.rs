@@ -174,7 +174,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 locations,
             });
         } else if first && let Entry::Vacant(entry) = self.model.shapes.entry(id) {
-            if self.has_repeats && rejections != Rejections::default() {
+            if rejections != Rejections::default() {
                 drop(self.rejections.insert(entry.key().clone(), rejections));
             }
             aggregate.definition =
@@ -182,6 +182,26 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             let _ = entry.insert(definition);
         }
         self.ordered.push((file.source, aggregate));
+    }
+
+    fn repeat_names(
+        &self,
+        file: &FileResolver<'_, 'a>,
+        id: &str,
+        shape: &Shape,
+        raw: &[String],
+    ) -> (HashSet<&'a str>, bool) {
+        let edges = mixins::distinct(raw, |p| self.cyclic_parents.contains(p));
+        mixins::inherited_names(&edges, self.declarations, |parent, kind| {
+            mixins::parent_status(
+                id,
+                shape.kind.keyword(),
+                parent,
+                kind,
+                file.traits.get(parent),
+                self.exclusions,
+            )
+        })
     }
 
     fn resolve_members(
@@ -196,23 +216,11 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
-        let is_mixed = !shape.mixins.is_empty()
-            && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let indexed = is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let is_mixed = !shape.mixins.is_empty() && indexed;
         let repeat_names = parents
             .filter(|_| is_mixed && !members.is_empty())
-            .map(|raw| {
-                let edges = mixins::distinct(raw, |p| self.cyclic_parents.contains(p));
-                mixins::inherited_names(&edges, self.declarations, |parent, kind| {
-                    mixins::accepts_parent(
-                        id,
-                        shape.kind.keyword(),
-                        parent,
-                        kind,
-                        file.traits.get(parent),
-                        self.exclusions,
-                    )
-                })
-            });
+            .map(|raw| self.repeat_names(file, id, shape, raw));
         let unknown = is_mixed
             && repeat_names.as_ref().map_or_else(
                 || self.declarations[id].has_unknown_ancestor,
@@ -236,12 +244,11 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     inherited || unknown,
                     |target| {
                         if parents.is_none()
-                            && inherited
+                            && indexed
                             && !local_names.contains_key(name)
                             && let Some((&target, _)) = self.parents.get_key_value(target)
-                            && let Some((&owner, _)) = self.parents.get_key_value(id)
                         {
-                            let _ = self.candidates.insert((owner, name, target));
+                            let _ = self.candidates.insert((id.to_owned(), name, target));
                         }
                     },
                     diagnostics,
@@ -249,6 +256,13 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 let (target, rejected) = match result {
                     Elision::Resolved(id) => (id, false),
                     Elision::Inherited => (String::new(), false),
+                    Elision::Ambiguous(fields) => {
+                        if inherited && !local_names.contains_key(name) {
+                            let _ = rejections.ambiguous.insert(name.to_owned());
+                        }
+                        rejected_fields = fields;
+                        (String::new(), true)
+                    }
                     Elision::Failed(fields) => {
                         rejected_fields = fields;
                         (String::new(), true)

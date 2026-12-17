@@ -122,6 +122,8 @@ type ComparisonTarget<'a> = (&'a str, Option<&'a RejectedTargets>);
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Rejections {
+    // Consumed during composition, before comparing rejected target identities.
+    pub ambiguous: HashSet<String>,
     members: RejectedMembers,
     pub errors: BTreeSet<String>,
 }

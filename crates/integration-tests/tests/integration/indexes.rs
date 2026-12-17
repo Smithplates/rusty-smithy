@@ -604,6 +604,44 @@ fn conflicting_index_is_unknown_for_continuity(apply_first: bool, value: &str) {
     }
 }
 
+#[test_case(false, "string S", true; "partial indexed object last")]
+#[test_case(true, "string S", true; "partial indexed object first")]
+#[test_case(false, "service S { operations: [Read] }\noperation Read { input: R }\nstructure R { x: String }", false; "partial policy last stays inactive")]
+#[test_case(true, "service S { operations: [Read] }\noperation Read { input: R }\nstructure R { x: String }", false; "partial policy first stays inactive")]
+fn partial_indexed_object_checks_eligibility(apply_first: bool, body: &str, misplaced: bool) {
+    let application =
+        "namespace example\nuse smithy.protocols#indexed\napply S @indexed(extra:Missing)";
+    let findings = protocol_diagnostics(
+        apply_first,
+        &format!("namespace example\n{body}"),
+        application,
+    );
+    assert_eq!(findings.len(), 2 + usize::from(misplaced), "{findings:?}");
+    assert_eq!(
+        findings[0].kind,
+        DiagnosticKind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    if misplaced {
+        assert_eq!(
+            findings[1].kind,
+            DiagnosticKind::IndexedTarget("example#S".into())
+        );
+        assert_eq!(findings[1].primary.source, "apply");
+        assert_eq!(
+            &application[findings[1].primary.span.clone()],
+            "@indexed(extra:Missing)"
+        );
+    }
+    assert_eq!(
+        findings.last().unwrap().kind,
+        DiagnosticKind::UnknownTraitField(
+            "example#S".into(),
+            "smithy.protocols#indexed".into(),
+            "$.extra".into()
+        )
+    );
+}
+
 #[test_case(false, true, "[Missing]"; "indexed wrong root declaration first")]
 #[test_case(true, true, "[Missing]"; "indexed wrong root apply first")]
 #[test_case(false, false, "[Missing]"; "idx wrong root declaration first")]
