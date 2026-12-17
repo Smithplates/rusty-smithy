@@ -95,9 +95,17 @@ impl<'model> Iterator for MemberIter<'model> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let member = self.members.next()?;
-        let traits = self.traits.get(&format!("{}${}", self.id, member.name));
+        let traits = member_traits(self.traits, self.id, &member.name);
         Some((member, traits))
     }
+}
+
+fn member_traits<'model>(
+    traits: &'model BTreeMap<String, Traits>,
+    id: &str,
+    name: &str,
+) -> Option<&'model Traits> {
+    traits.get(&format!("{id}${name}"))
 }
 
 impl Model {
