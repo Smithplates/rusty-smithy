@@ -109,6 +109,12 @@ impl Step<'_> {
                 .map(|arg| InputPrefix::sequence(&arg.selector.steps).reads)
                 .sum(),
             Self::Not(arg) | Self::In(arg) => InputPrefix::sequence(&arg.selector.steps).reads,
+            Self::TopDown(args) => {
+                may_keep_input = false;
+                args.iter()
+                    .map(|arg| InputPrefix::sequence(&arg.selector.steps).reads)
+                    .sum()
+            }
             Self::Recursive(arg, _) => return InputPrefix::sequence(&arg.steps),
             // Any identity arm can carry the input choice into the suffix.
             // Traversing arms still contribute reads before their first hop.
@@ -157,6 +163,7 @@ impl Step<'_> {
         match self {
             _ if self.uses_variables() => Effect::Boundary,
             Self::Not(arg) if arg.selector.needs_error_choices(false) => Effect::Exclusion,
+            Self::Local(steps) => Effect::of(steps),
             Self::Union(arms) => {
                 let mut steps = arms.iter().flat_map(|arm| &arm.steps);
                 let effect = Effect::of(steps.clone());
@@ -412,6 +419,9 @@ impl<'a> Parser<'a> {
         for step in steps {
             match (step.effect(), step) {
                 (Effect::Exclusion, Step::Not(arg)) => excluded.push(arg.selector),
+                (Effect::Exclusion, Step::Local(steps)) => {
+                    excluded.extend(Self::excluded_paths(steps, gates));
+                }
                 // A local union fails only when every arm misses.
                 (Effect::Exclusion, Step::Union(arms)) => {
                     let position = arms[0].error_continuations[0].borrow().position;
