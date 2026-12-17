@@ -374,6 +374,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         mut declarations,
         candidates,
         roots,
+        member_cases,
     } = reconcile::index(files, emit)?;
     let mut applications = traits::Applications::default();
     let Dependencies {
@@ -434,8 +435,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     }
     reconcile::check_generated(roots, &ordered, emit)?;
     let expansion = selection.apply(&mut model, &mut declarations, &mut effective_origins, emit)?;
-    let entity_graphs =
-        reconcile::check_definitions(repeated, &model, &mixins, expansion, &declarations, emit)?;
+    let entity_graphs = reconcile::check_definitions(
+        repeated,
+        &model,
+        &mixins,
+        expansion,
+        &declarations,
+        member_cases,
+        emit,
+    )?;
     model.check_enums(&ordered, &origins, emit)?;
     entity::Locations::check(
         &entities,
@@ -445,7 +453,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         Vec::new(),
         emit,
     )?;
-    model.check_indexes(&declarations, &origins, emit)?;
+    model.check_indexes(&declarations, &origins, &entity_graphs, emit)?;
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &origins, emit)?;
     model.check_trait_values(&origins, emit)?;
@@ -469,11 +477,12 @@ fn resolve_shapes<'a, E>(
     resolver: &mut target::Resolver<'a, '_>,
     entities: &mut BTreeMap<String, entity::Locations>,
     emit: &mut Emit<'_, E>,
-) -> Result<(Vec<reconcile::Candidate<'a>>, operation::IoUses), E> {
+) -> Result<(Vec<Vec<reconcile::Candidate<'a>>>, operation::IoUses), E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
     let mut repeated = Vec::new();
     for ((&(source, document), imports), shapes) in files.iter().zip(bindings).zip(candidates) {
+        let mut replacements = Vec::new();
         let namespace = namespace(document);
         let scope = Scope::File {
             namespace,
@@ -552,7 +561,7 @@ fn resolve_shapes<'a, E>(
                     ));
                     let _ = entry.insert(definition);
                 }
-                Entry::Occupied(entry) => repeated.push(reconcile::Candidate {
+                Entry::Occupied(entry) => replacements.push(reconcile::Candidate {
                     id: entry.key().clone(),
                     source,
                     shape,
@@ -563,6 +572,9 @@ fn resolve_shapes<'a, E>(
                     failed,
                 }),
             }
+        }
+        if !replacements.is_empty() {
+            repeated.push(replacements);
         }
     }
     Ok((repeated, io_uses))

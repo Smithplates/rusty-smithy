@@ -81,9 +81,8 @@ impl ResolvedShape {
                     || a.errors != b.errors
                     || a.rename != b.rename
             }
-            (Self::Service(_), _) => true,
-            (Self::Resource(a), Self::Resource(b)) => a.resources != b.resources,
-            (Self::Resource(a), _) => !a.resources.is_empty(),
+            (Self::Resource(a), Self::Resource(b)) => a != b,
+            (Self::Service(_) | Self::Resource(_), _) => true,
             _ => false,
         }
     }
@@ -252,7 +251,20 @@ impl Locations {
             };
             let result = match &model.shapes[id] {
                 ResolvedShape::Service(service) => model.check_service(id, service, &mut report),
-                ResolvedShape::Resource(_) => model.check_containment(&mut report),
+                ResolvedShape::Resource(resource) => {
+                    model.check_containment(&mut report).and_then(|()| {
+                        if model.is_mixin(id) {
+                            report_mixin_resource(
+                                id,
+                                &EntityRef::Resource(resource).relationships(),
+                                |_| true,
+                                &mut report,
+                            )
+                        } else {
+                            model.check_resource(id, resource, &mut report)
+                        }
+                    })
+                }
                 _ => Ok(()),
             };
             std::mem::swap(model.shapes.get_mut(id).unwrap(), &mut candidate.definition);
@@ -271,6 +283,9 @@ impl Locations {
         let Some(entity) = candidate.definition.entity() else {
             return Ok(());
         };
+        if matches!(entity, EntityRef::Resource(_)) && model.is_mixin(&candidate.id) {
+            return Ok(());
+        }
         let canonical: BTreeSet<_> = model.shapes[&candidate.id]
             .entity()
             .into_iter()
@@ -332,6 +347,20 @@ fn is_resource_field(role: &str) -> bool {
     matches!(role, "identifiers" | "properties")
 }
 
+fn report_mixin_resource<E>(
+    id: &str,
+    relationships: &[(&'static str, &str)],
+    should_check: impl Fn(&'static str) -> bool,
+    report: &mut Report<'_, E>,
+) -> Result<(), E> {
+    if let Some(&(role, target)) = relationships.first()
+        && should_check(role)
+    {
+        report(id, role, target, DiagnosticKind::MixinResource(id.into()))?;
+    }
+    Ok(())
+}
+
 impl Model {
     /// Validate service and resource targets, bindings, cycles and contextual names.
     ///
@@ -356,13 +385,8 @@ impl Model {
         for (id, shape) in &self.shapes {
             if let Some(entity) = shape.entity() {
                 let relationships = entity.relationships();
-                if matches!(entity, EntityRef::Resource(_))
-                    && self.is_mixin(id)
-                    && let Some(&(role, target)) = relationships.first()
-                {
-                    if should_check(role) {
-                        report(id, role, target, DiagnosticKind::MixinResource(id.clone()))?;
-                    }
+                if matches!(entity, EntityRef::Resource(_)) && self.is_mixin(id) {
+                    report_mixin_resource(id, &relationships, &should_check, report)?;
                     continue;
                 }
                 for (role, target) in relationships {
