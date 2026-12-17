@@ -302,6 +302,7 @@ fn complete_shorthand_blocks_with_key_like_content() {
 #[test_case("false", "", 1; "end of trait")]
 #[test_case("false", "\nz:\"\"\"w\":0", 3; "adjacent empty string and key after block")]
 #[test_case("", "\nz:\"\"\"w\":0", 3; "trailing colon before adjacent empty string and key")]
+#[test_case("!", "\n// \"\"\")\nz:0", 2; "triple quotes inside trailing comment")]
 fn prefers_complete_shorthand_text_block(content: &str, suffix: &str, count: usize) {
     let block = format!("\"\"\"\ny\":{content}\n\"\"\"");
     let source = format!("{HEADER}@t(x:{block}{suffix}) string S");

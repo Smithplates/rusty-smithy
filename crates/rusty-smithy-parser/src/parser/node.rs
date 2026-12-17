@@ -215,7 +215,9 @@ impl Parser<'_> {
             // Preserve complete blocks and the error for paired malformed
             // triple delimiters. A colon cannot follow an array element.
             if !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
-                || self.source[next.span.end..].starts_with("\"\"")
+                || self.source[next.span.end..]
+                    .strip_prefix("\"\"")
+                    .is_some_and(|tail| !tail.starts_with('"'))
                 || self.is_followed_by_colon(next.span.end)
                 || (self.current.kind == Kind::TextBlock && !self.starts_later_block(context))
             {
@@ -248,9 +250,18 @@ impl Parser<'_> {
         {
             return false;
         }
-        // Preserve successive complete blocks when the apparent closer
-        // is itself another block opener.
-        token(block.span.end - 3).kind != Kind::TextBlock
+        // A delimiter inside a trailing comment belongs to trivia, not
+        // to the alternate block. Keep successive complete blocks intact.
+        let closer = block.span.end - 3;
+        let mut offset = self.current.span.end;
+        while offset < closer {
+            offset = self.source.len() - after_trivia(&self.source[offset..]).len();
+            if offset >= closer {
+                break;
+            }
+            offset = token(offset).span.end;
+        }
+        offset == closer && token(closer).kind != Kind::TextBlock
     }
 
     fn shorthand_boundary(&self, end: usize) -> bool {
