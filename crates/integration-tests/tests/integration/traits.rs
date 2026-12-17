@@ -109,6 +109,7 @@ fn conflicts_retain_cross_file_origins(original: &str, applied: &str) {
 
 #[test_case("enum E { @custom A }", "", "@custom", "A"; "inferred member name")]
 #[test_case("@mixin enum Base { A }", "enum E with [Base] {}\napply E$A @custom", "@custom", "A"; "inferred mixin member name")]
+#[test_case("@mixin enum Explicit { A = \"x\"\n}\n@mixin enum Inferred { A }", "enum E with [Explicit, Inferred] { B = \"x\"\n}\napply E$A @custom", "@custom", "A"; "later inferred value overrides explicit value")]
 #[test_case("enum E { @custom A = \"x\"\n}", "", "\"x\"", "@custom"; "explicit assignment")]
 #[test_case("enum E { @enumValue(\"x\") @custom A }", "", "@custom", "@enumValue(\"x\")"; "explicit annotation")]
 #[test_case("enum E { @custom A }", "apply E$A @enumValue(\"x\")", "@enumValue(\"x\")", "@custom"; "external application")]
@@ -138,9 +139,17 @@ fn enum_value_conflict_origins(definition: &str, extra: &str, primary: &str, rel
     assert_eq!(&base[other.span.clone()], related);
 }
 
-#[test_case("enum E with [Bad] { @custom A }"; "local member")]
-#[test_case("@mixin enum Base { A }\nenum E with [Base Bad] {}\napply E$A @custom"; "valid sibling supplies member")]
-fn rejected_mixin_preserves_inferred_enum_conflict(body: &str) {
+#[test_case("enum E with [Bad] { @custom A }", DiagnosticKind::MixinKind, "Bad", "A }"; "local member")]
+#[test_case("@mixin enum Base { A }\nenum E with [Base Bad] {}\napply E$A @custom", DiagnosticKind::MixinKind, "Bad", "A }"; "valid sibling supplies member")]
+#[test_case("@mixin enum Base { A }\nenum E with [Missing, Base] {}\napply E$A @custom", DiagnosticKind::UnknownTarget, "Missing", "A }"; "settled inferred value after missing parent")]
+#[test_case("@mixin enum Base { A = \"x\"\n}\nenum E with [Missing, Base] {}\napply E$A @custom", DiagnosticKind::UnknownTarget, "Missing", "\"x\""; "settled explicit value after missing parent")]
+#[test_case("@mixin enum Explicit { A = \"x\"\n}\n@mixin enum Inferred { A }\nenum E with [Explicit, Missing, Inferred] {}\napply E$A @custom", DiagnosticKind::UnknownTarget, "Missing", "A }"; "settled inferred override after missing parent")]
+fn rejected_mixin_preserves_enum_conflict(
+    body: &str,
+    expected: fn(String) -> DiagnosticKind,
+    rejected: &str,
+    winner: &str,
+) {
     let source = format!(
         "{HEADER}@trait(conflicts: [enumValue]) structure custom {{}}\n@mixin structure Bad {{}}\n{body}"
     );
@@ -149,10 +158,7 @@ fn rejected_mixin_preserves_inferred_enum_conflict(body: &str) {
     let [bad, conflict] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
-    assert_eq!(
-        bad.kind,
-        DiagnosticKind::MixinKind("example.traits#Bad".into())
-    );
+    assert_eq!(bad.kind, expected(format!("example.traits#{rejected}")));
     assert_eq!(
         conflict.kind,
         DiagnosticKind::ConflictingTraits {
@@ -164,12 +170,17 @@ fn rejected_mixin_preserves_inferred_enum_conflict(body: &str) {
         }
     );
     assert_eq!(&source[conflict.primary.span.clone()], "@custom");
-    let member = source.find("A }").unwrap();
-    assert_eq!(conflict.related.as_ref().unwrap().span, member..member + 1);
+    let start = source.find(winner).unwrap();
+    let length = winner.strip_suffix(" }").unwrap_or(winner).len();
+    assert_eq!(
+        conflict.related.as_ref().unwrap().span,
+        start..start + length
+    );
 }
 
 #[test_case("enum E { @custom A = Missing\n}", DiagnosticKind::UnknownTraitValueTarget; "unresolved assignment")]
 #[test_case("enum E with [Missing] { @custom A }", DiagnosticKind::UnknownTarget; "unresolved parent")]
+#[test_case("@mixin enum Base { A }\nenum E with [Base, Missing] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved later parent")]
 #[test_case("@mixin enum Base with [Missing] { A }\nenum E with [Base] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved ancestor")]
 fn uncertain_enum_value_suppresses_inferred_conflict(
     body: &str,
@@ -182,6 +193,53 @@ fn uncertain_enum_value_suppresses_inferred_conflict(
         panic!("{report:?}")
     };
     assert_eq!(error.kind, expected("example.traits#Missing".into()));
+}
+
+#[test_case(r#""valid""#, false; "retained list with partial application")]
+#[test_case("false", true; "invalid retained element is checked once")]
+fn partial_list_preserves_retained_conflict_origin(item: &str, invalid: bool) {
+    let retained = format!("@values([{item}])");
+    let source = format!(
+        "{HEADER}@trait(conflicts: [values]) structure custom {{}}\n\
+         @trait list values {{ member: String }}\n\
+         @custom {retained} string S\n\
+         apply S @values([Missing])"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("list", &doc)]);
+    let [missing, values @ .., conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example.traits#Missing".into())
+    );
+    assert_eq!(values.len(), usize::from(invalid), "{report:?}");
+    if let [value] = values {
+        assert!(matches!(
+            &value.kind,
+            DiagnosticKind::InvalidTraitValue { target, trait_id, reason }
+                if target == "example.traits#S"
+                    && trait_id == "example.traits#values"
+                    && reason.contains("expected string")
+        ));
+        assert_eq!(&source[value.primary.span.clone()], retained);
+    }
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#S".into(),
+            pairs: vec![(
+                "example.traits#custom".into(),
+                "example.traits#values".into()
+            )],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], retained);
+    assert_eq!(
+        &source[conflict.related.as_ref().unwrap().span.clone()],
+        "@custom"
+    );
 }
 
 #[test]

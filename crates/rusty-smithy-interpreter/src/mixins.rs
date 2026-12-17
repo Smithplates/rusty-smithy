@@ -588,7 +588,7 @@ pub(super) fn inherit_shape_traits(
             {
                 let exports = |id: &str| include(id) && !local.contains(id);
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
-                constraints.inherit(parent, Some(values), sources, exports);
+                constraints.inherit(parent, sources, exports, |id| values.contains_key(id));
                 if let Some(uncertain) = sources.uncertain_exports.get(parent) {
                     constraints.missing(|id| {
                         include(id)
@@ -1007,6 +1007,7 @@ impl Inheritance<'_> {
         let Some(shape) = model.shapes.get(id) else {
             return;
         };
+        let is_string_enum = matches!(shape, ResolvedShape::Enum(EnumKind::String, _));
         let parents: Vec<_> = self
             .parents
             .iter()
@@ -1028,11 +1029,16 @@ impl Inheritance<'_> {
                 }
                 if fields.contains(member.name.as_str()) {
                     let parent_member = format!("{parent}${}", member.name);
+                    let values = model.traits.get(&parent_member);
                     constraints.inherit(
                         &parent_member,
-                        model.traits.get(&parent_member),
                         sources,
                         |_| true,
+                        // String enum members supply a value even before inference.
+                        |id| {
+                            (id == ENUM_VALUE && is_string_enum)
+                                || values.is_some_and(|values| values.contains_key(id))
+                        },
                     );
                 } else if sources.defaults.incomplete_mixins.contains(*parent) {
                     constraints.missing(|_| true);
@@ -1059,17 +1065,16 @@ impl ProvisionalConstraints {
     fn inherit(
         &mut self,
         parent: &str,
-        values: Option<&Traits>,
         sources: &ValidationSources,
         include: impl Fn(&str) -> bool,
+        is_applied: impl Fn(&str) -> bool,
     ) {
         let status = sources.constraint_status(parent);
         let provisional = sources.provisional_constraints.get(parent);
         for id in CONSTRAINTS.into_iter().filter(|id| include(id)) {
             if provisional.is_some_and(|traits| traits.contains(id)) {
                 let _ = self.0.insert(id);
-            } else if status.has_failed(id) || values.is_some_and(|values| values.contains_key(id))
-            {
+            } else if status.has_failed(id) || is_applied(id) {
                 let _ = self.0.remove(id);
             }
         }
