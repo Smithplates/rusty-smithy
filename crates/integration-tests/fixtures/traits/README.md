@@ -112,9 +112,12 @@ one model error on the definition. Rust reports the invalid `$.min` at the
 constraint annotation and skips the dependent comparison.
 
 Both enforce legacy [`@enum`](https://smithy.io/2.0/spec/constraint-traits.html#enum-trait)
-membership by wire value and reject repeated wire values in the merged
-definition, even with distinct names. Rust points at the application
-contributing the repeated value; Java reports `EnumTrait` on the shape.
+membership by wire value. In the merged list, wires and names must be unique,
+and either every entry has a name or none does. Rust points at the application
+contributing the duplicate or unnamed entry; Java reports `EnumTrait` on the
+shape. Lowercase ASCII and leading underscores are valid; Java warns about
+these names and all-unnamed lists. Rust rejects trailing newlines per the
+ASCII name grammar; Java accepts them with a warning.
 Rust uses the effective member definition in the schema pass; Java rejects
 a member annotation with `TraitTarget` and checks the target's wire values.
 Both enforce range on `intEnum` trait nodes. For

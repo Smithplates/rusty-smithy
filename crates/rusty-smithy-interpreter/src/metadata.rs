@@ -272,11 +272,36 @@ impl NumberParts<'_> {
         if self.digits.is_empty() || other.digits.is_empty() {
             return other.digits.is_empty().cmp(&self.digits.is_empty());
         }
-        // Compare decimal point positions digit by digit without expanding exponents.
-        let width = self.exponent.len().max(other.exponent.len());
-        let mut carry = self.power_offset + self.digits.len() as i128
+        // Compare decimal point positions, then significant digits.
+        let offset = self.power_offset + self.digits.len() as i128
             - other.power_offset
             - other.digits.len() as i128;
+        self.compare_powers(other, offset)
+            .then_with(|| self.digits.cmp(&other.digits))
+    }
+
+    fn compare_powers(&self, other: &Self, offset: i128) -> Ordering {
+        let left_width = self.exponent.len();
+        let right_width = other.exponent.len();
+        let width = left_width.max(right_width);
+        if left_width.abs_diff(right_width) >= 2 {
+            let offset_width = offset
+                .unsigned_abs()
+                .checked_ilog10()
+                .map_or(0, |log| log as usize + 1);
+            // The shorter exponent and offset each have magnitude below 10^(width - 2).
+            // Their sum cannot cancel the wider exponent, at least 10^(width - 1).
+            if width >= offset_width + 2 {
+                return if left_width > right_width {
+                    self.exponent_sign.cmp(&0)
+                } else {
+                    0.cmp(&other.exponent_sign)
+                };
+            }
+        }
+
+        // Compare powers digit by digit, without parsing or expanding the exponents.
+        let mut carry = offset;
         let mut nonzero = false;
         for (left, right) in self
             .exponent_digits()
@@ -287,10 +312,7 @@ impl NumberParts<'_> {
             nonzero |= carry % 10 != 0;
             carry = carry.div_euclid(10);
         }
-        carry
-            .cmp(&0)
-            .then(nonzero.cmp(&false))
-            .then_with(|| self.digits.cmp(&other.digits))
+        carry.cmp(&0).then(nonzero.cmp(&false))
     }
 
     fn exponent_digits(&self) -> impl Iterator<Item = i128> {

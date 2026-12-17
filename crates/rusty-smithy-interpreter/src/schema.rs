@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use chrono::Datelike as _;
@@ -26,13 +27,14 @@ const PATTERN: &str = "smithy.api#pattern";
 const RANGE: &str = "smithy.api#range";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
-type Patterns<'a> = HashMap<&'a str, Result<regress::Regex, regress::Error>>;
+type CompiledPattern = Result<regress::Regex, regress::Error>;
 
 #[derive(Default)]
 struct ValidationCache<'a> {
-    patterns: Patterns<'a>,
+    patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: EnumMembership<'a>,
     // Effective trait nodes are immutable during a pass.
+    pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
     bounds: HashMap<(&'static str, *const Value), Option<Bounds<'a>>>,
     members: HashMap<&'a str, HashMap<&'a str, &'a ResolvedMember>>,
@@ -41,10 +43,41 @@ struct ValidationCache<'a> {
 #[derive(Default)]
 struct LegacyEnum<'a> {
     wires: HashSet<&'a str>,
-    duplicates: Vec<(usize, &'a str)>,
+    errors: Vec<(usize, LegacyEnumError<'a>)>,
+}
+
+enum LegacyEnumError<'a> {
+    DuplicateWire(&'a str),
+    DuplicateName(&'a str),
+    MissingName,
+}
+
+impl LegacyEnumError<'_> {
+    fn reason(&self, position: usize) -> String {
+        match self {
+            Self::DuplicateWire(wire) => {
+                format!("$[{position}].value: duplicate wire value {wire:?}")
+            }
+            Self::DuplicateName(name) => format!("$[{position}].name: duplicate name {name:?}"),
+            Self::MissingName => format!("$[{position}].name: missing name in a named enum"),
+        }
+    }
 }
 
 impl<'a> ValidationCache<'a> {
+    fn compile_pattern(&mut self, node: &'a Value, pattern: &'a str) -> &CompiledPattern {
+        self.pattern_nodes
+            .entry(std::ptr::from_ref(node))
+            .or_insert_with(|| {
+                Rc::clone(self.patterns.entry(pattern).or_insert_with(|| {
+                    Rc::new(regress::Regex::from_unicode(
+                        pattern.encode_utf16().map(u32::from),
+                        "",
+                    ))
+                }))
+            })
+    }
+
     fn legacy_enum(&mut self, definition: &'a Value) -> Option<&LegacyEnum<'a>> {
         let Value::Array(items) = definition else {
             return None;
@@ -54,13 +87,36 @@ impl<'a> ValidationCache<'a> {
                 .entry(std::ptr::from_ref(definition))
                 .or_insert_with(|| {
                     let mut index = LegacyEnum::default();
+                    let mut names = HashSet::new();
+                    let mut unnamed = Vec::new();
                     for (position, item) in items.iter().enumerate() {
-                        if let Value::Object(fields) = item
-                            && let Some(Value::String(wire)) = fields.get("value")
+                        let Value::Object(fields) = item else {
+                            continue;
+                        };
+                        if let Some(Value::String(wire)) = fields.get("value")
                             && !index.wires.insert(wire)
                         {
-                            index.duplicates.push((position, wire));
+                            index
+                                .errors
+                                .push((position, LegacyEnumError::DuplicateWire(wire)));
                         }
+                        match fields.get("name") {
+                            Some(Value::String(name)) if !names.insert(name) => {
+                                index
+                                    .errors
+                                    .push((position, LegacyEnumError::DuplicateName(name)));
+                            }
+                            None => unnamed.push(position),
+                            // Field types are checked by the prelude schema.
+                            Some(_) => {}
+                        }
+                    }
+                    if !names.is_empty() {
+                        index.errors.extend(
+                            unnamed
+                                .into_iter()
+                                .map(|position| (position, LegacyEnumError::MissingName)),
+                        );
                     }
                     index
                 }),
@@ -308,7 +364,7 @@ impl Model {
         }
         if id == PATTERN
             && let Value::String(pattern) = value
-            && let Err(error) = compile_pattern(&mut visitor.cache.patterns, pattern)
+            && let Err(error) = visitor.cache.compile_pattern(value, pattern)
         {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
             visitor.invalid(reason)?;
@@ -317,13 +373,13 @@ impl Model {
         if id == ENUM
             && let Some(index) = visitor.cache.legacy_enum(value)
         {
-            for &(position, wire) in &index.duplicates {
+            for (position, error) in &index.errors {
                 (visitor.report)(
-                    Some(position),
+                    Some(*position),
                     Kind::InvalidTraitValue {
                         target: target.into(),
                         trait_id: id.into(),
-                        reason: format!("$[{position}].value: duplicate wire value {wire:?}"),
+                        reason: error.reason(*position),
                     },
                 )?;
             }
@@ -570,8 +626,8 @@ fn constraint_error<'a>(
             {
                 return Some(format!("{text:?} is not a member of {ENUM}"));
             }
-            if let Some(Value::String(pattern)) = effective(PATTERN)
-                && let Ok(regex) = compile_pattern(&mut cache.patterns, pattern)
+            if let Some(node @ Value::String(pattern)) = effective(PATTERN)
+                && let Ok(regex) = cache.compile_pattern(node, pattern)
                 && regex
                     .find_from_ucs2(&text.encode_utf16().collect::<Vec<_>>(), 0)
                     .next()
@@ -608,15 +664,6 @@ fn constraint_error<'a>(
     cache
         .bounds(RANGE, bounds)?
         .value_error(RANGE, node_text(value)?)
-}
-
-fn compile_pattern<'cache, 'a>(
-    patterns: &'cache mut Patterns<'a>,
-    pattern: &'a str,
-) -> &'cache Result<regress::Regex, regress::Error> {
-    patterns
-        .entry(pattern)
-        .or_insert_with(|| regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), ""))
 }
 
 fn node_text(value: &Value) -> Option<&str> {

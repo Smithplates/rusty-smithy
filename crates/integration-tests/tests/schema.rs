@@ -28,21 +28,72 @@ fn validates_length_after_concatenating_applications() {
     r#"@enum([{value:"one",name:"FIRST"},{value:"one",name:"SECOND"}]) string E"#,
     "",
     "definition",
-    r#"@enum([{value:"one",name:"FIRST"},{value:"one",name:"SECOND"}])"#;
-    "duplicate in one application"
+    r#"@enum([{value:"one",name:"FIRST"},{value:"one",name:"SECOND"}])"#,
+    r#"$[1].value: duplicate wire value "one""#;
+    "duplicate wire in one application"
 )]
 #[test_case(
     r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
     r#"apply E @enum([{value:"one",name:"SECOND"}])"#,
     "apply",
-    r#"@enum([{value:"one",name:"SECOND"}])"#;
-    "duplicate in another file"
+    r#"@enum([{value:"one",name:"SECOND"}])"#,
+    r#"$[1].value: duplicate wire value "one""#;
+    "duplicate wire in another file"
 )]
-fn rejects_duplicate_legacy_enum_wire_at_contributing_application(
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:"FIRST"}])"#,
+    "apply",
+    r#"@enum([{value:"two",name:"FIRST"}])"#,
+    r#"$[1].name: duplicate name "FIRST""#;
+    "duplicate name in another file"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two"}])"#,
+    "apply",
+    r#"@enum([{value:"two"}])"#,
+    "$[1].name: missing name in a named enum";
+    "unnamed contribution after named declaration"
+)]
+#[test_case(
+    r#"@enum([{value:"one"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:"SECOND"}])"#,
+    "definition",
+    r#"@enum([{value:"one"}])"#,
+    "$[0].name: missing name in a named enum";
+    "unnamed declaration before named contribution"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:2}])"#,
+    "apply",
+    r#"@enum([{value:"two",name:2}])"#,
+    "$[1].name: expected string value for smithy.api#EnumConstantBodyName";
+    "invalid name type uses prelude diagnostic"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:"2BAD"}])"#,
+    "apply",
+    r#"@enum([{value:"two",name:"2BAD"}])"#,
+    r#"$[1].name: does not match pattern "^[a-zA-Z_][a-zA-Z_0-9]*$""#;
+    "invalid name grammar uses prelude diagnostic"
+)]
+#[test_case(
+    r#"@enum([{value:"one",name:"FIRST"}]) string E"#,
+    r#"apply E @enum([{value:"two",name:"SECOND\n"}])"#,
+    "apply",
+    r#"@enum([{value:"two",name:"SECOND\n"}])"#,
+    r#"$[1].name: does not match pattern "^[a-zA-Z_][a-zA-Z_0-9]*$""#;
+    "name cannot end in a newline"
+)]
+fn rejects_legacy_enum_at_contributing_application(
     definition: &str,
     application: &str,
     source: &str,
     annotation: &str,
+    reason: &str,
 ) {
     let definition = format!("{HEADER}{definition}");
     let application = format!("{HEADER}{application}");
@@ -57,7 +108,7 @@ fn rejects_duplicate_legacy_enum_wire_at_contributing_application(
     let expected = DiagnosticKind::InvalidTraitValue {
         target: "example.schema#E".into(),
         trait_id: "smithy.api#enum".into(),
-        reason: r#"$[1].value: duplicate wire value "one""#.into(),
+        reason: reason.into(),
     };
     assert_eq!(finding.kind, expected);
     assert_eq!(finding.primary.source, source);
@@ -72,8 +123,16 @@ fn rejects_duplicate_legacy_enum_wire_at_contributing_application(
     assert_eq!(first.message, expected.to_string());
 }
 
-#[test]
-fn rejects_duplicate_legacy_enum_wire_across_interchange() {
+#[test_case("value", Some("one"), r#""value":"two""#, r#""value":"one""#, r#"$[1].value: duplicate wire value "one""#; "duplicate wire")]
+#[test_case("name", Some("FIRST"), r#""name":"SECOND""#, r#""name":"FIRST""#, r#"$[1].name: duplicate name "FIRST""#; "duplicate name")]
+#[test_case("name", None, r#""name":"SECOND","#, "", "$[1].name: missing name in a named enum"; "mixed names")]
+fn rejects_legacy_enum_across_interchange(
+    field: &str,
+    replacement: Option<&str>,
+    json_field: &str,
+    json_replacement: &str,
+    reason: &str,
+) {
     const TRAIT: &str = "smithy.api#enum";
     let source = format!(
         r#"{HEADER}@enum([{{value:"one",name:"FIRST"}},{{value:"two",name:"SECOND"}}]) string E"#
@@ -91,14 +150,26 @@ fn rejects_duplicate_legacy_enum_wire_across_interchange() {
     let MetadataValue::Object(second) = &mut entries[1] else {
         panic!("expected legacy enum definition");
     };
-    *second.get_mut("value").unwrap() = MetadataValue::String("one".into());
+    drop(second.remove(field).unwrap());
+    if let Some(replacement) = replacement {
+        drop(second.insert(field.into(), MetadataValue::String(replacement.into())));
+    }
     let expected = model.validate_trait_values().unwrap_err().to_string();
-    assert!(expected.contains(r#"$[1].value: duplicate wire value "one""#));
+    assert!(expected.ends_with(reason), "{expected}");
     assert_eq!(to_idl(&model).unwrap_err(), expected);
     assert_eq!(to_json_ast(&model).unwrap_err(), expected);
-    let invalid = valid.replace(r#""value":"two""#, r#""value":"one""#);
+    let invalid = valid.replace(json_field, json_replacement);
     assert_ne!(invalid, valid);
     assert_eq!(from_json_ast(&invalid).unwrap_err(), expected);
+}
+
+#[test_case(r#"{value:"one"},{value:"two"}"#; "all unnamed")]
+#[test_case(r#"{value:"one",name:"first"},{value:"two",name:"FIRST"},{value:"three",name:"_a0"}"#; "case sensitive names and underscore")]
+fn accepts_legacy_enum_names(entries: &str) {
+    let doc = parse_document(&format!("{HEADER}@enum([{entries}]) string E")).unwrap();
+    let model = assemble(&[("enum", &doc)]).unwrap();
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
 }
 
 #[test_case("@mixin structure Fields { @required label: String }\n@trait structure note with [Fields] {}"; "inherited member")]
@@ -637,28 +708,70 @@ fn diagnoses_shared_invalid_pattern_at_each_definition() {
     assert!(second.kind.to_string().contains("invalid pattern"));
 }
 
-#[test]
-fn checks_pattern_through_repeated_collection_items() {
-    let alternatives = (0..160)
-        .map(|i| format!("item{i}"))
-        .collect::<Vec<_>>()
-        .join("|");
-    let items = vec!["\"item159\""; 1000].join(",");
+#[test_case(false; "target pattern")]
+#[test_case(true; "member override")]
+fn checks_pattern_through_repeated_collection_items(use_override: bool) {
+    let pattern = format!("@pattern(\"^ok$|^[{}]$\")", "a".repeat(64_000));
+    let (member, target) = if use_override {
+        (pattern.as_str(), "@pattern(\"^no$\")")
+    } else {
+        ("", pattern.as_str())
+    };
+    let items = vec!["\"ok\""; 1000].join(",");
     let source = format!(
-        "{HEADER}@trait list t {{ member: Text }}\n\
-        @pattern(\"^({alternatives})$\") string Text\n@t([{items}]) string S"
+        "{HEADER}@trait list t {{ {member} member: Text }}\n\
+        {target} string Text\n@t([{items}]) string S"
     );
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
     let json = to_json_ast(&model).unwrap();
     assert_eq!(from_json_ast(&json).unwrap(), model);
-    let invalid = json.replacen("\"item159\"", "\"other\"", 1);
+    let invalid = json.replacen("\"ok\"", "\"no\"", 1);
     assert!(
         from_json_ast(&invalid)
             .unwrap_err()
             .contains("$[0]: does not match pattern")
     );
     assert!(to_idl(&model).is_ok());
+}
+
+#[test_case("max", "1E+", "1", true, false; "short power below wide positive maximum")]
+#[test_case("min", "1E-", "1", true, false; "short power above wide negative minimum")]
+#[test_case("min", "1E+", "1", false, false; "wide positive minimum preserves text")]
+#[test_case("max", "-1E+", "-1", false, false; "negative coefficient reverses power ordering")]
+#[test_case("max", "1E+", "1", false, true; "wide supplied power exceeds short maximum")]
+fn checks_range_with_wide_exponents(
+    bound: &str,
+    prefix: &str,
+    short: &str,
+    accepted: bool,
+    wide_value: bool,
+) {
+    let wide = format!("{prefix}{}", "9".repeat(4096));
+    let (limit, actual) = if wide_value {
+        (short, wide.as_str())
+    } else {
+        (wide.as_str(), short)
+    };
+    let values = vec![actual; if accepted { 1024 } else { 1 }].join(",");
+    let body = format!(
+        "@range({bound}:{limit}) bigDecimal D\n@trait list t {{ member: D }}\n@t([{values}])"
+    );
+    if accepted {
+        accepts_valid_values(&body);
+    } else {
+        let reason = format!("$[0]: smithy.api#range {bound} {limit}, found {actual}");
+        rejects_invalid_values(&body, &reason);
+    }
+}
+
+#[test_case("1e9", &format!("0.{}1e100", "0".repeat(90)); "offset cancels width gap")]
+#[test_case("1e1000000000000000000000000000000000000000", "10e999999999999999999999999999999999999999"; "positive exponent carry")]
+#[test_case("1e-1000000000000000000000000000000000000000", "0.1e-999999999999999999999999999999999999999"; "negative exponent borrow")]
+fn checks_equal_range_endpoints_with_different_exponents(limit: &str, actual: &str) {
+    accepts_valid_values(&format!(
+        "@trait @range(min:{limit},max:{limit}) bigDecimal t\n@t({actual})"
+    ));
 }
 
 #[test_case("Relative", "expected absolute shape ID"; "invalid idRef grammar")]
