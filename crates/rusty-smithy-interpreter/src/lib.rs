@@ -471,17 +471,19 @@ impl FileResolver<'_, '_> {
         text: &SpannedText,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (String, bool) {
-        let (target, import) = ShapeId::split(&text.value).resolve(self.scope(), self.declarations);
-        let root = import.map_or_else(
-            || lookup_root(&target, self.namespace, self.declarations),
-            |binding| binding.kind,
-        );
-        let is_trait =
-            matches!(root, Some(RootKind::Trait)) || self.applications.is_trait_definition(&target);
-        let kind = if is_trait {
-            DiagnosticKind::TraitTarget(target.clone())
-        } else if root.is_none() {
+        let id = ShapeId::split(&text.value);
+        let (target, import) = id.resolve(self.scope(), self.declarations);
+        let root = match (id.is_root(), import) {
+            (true, Some(binding)) => binding.kind,
+            (true, None) => lookup_root(&target, self.namespace, self.declarations),
+            (false, _) => None,
+        };
+        let kind = if root.is_none() {
             DiagnosticKind::UnknownTarget(target.clone())
+        } else if matches!(root, Some(RootKind::Trait))
+            || self.applications.is_trait_definition(&target)
+        {
+            DiagnosticKind::TraitTarget(target.clone())
         } else if matches!(root, Some(RootKind::Operation))
             || operation::is_io(|id| self.applications.has_trait(&target, id))
         {
