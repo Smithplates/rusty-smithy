@@ -287,7 +287,7 @@ type Declarations<'a> = BTreeMap<String, Declaration<'a>>;
 struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
-    inherited: BTreeMap<&'a str, (&'a str, &'a rusty_smithy_ast::Member)>,
+    inherited: mixins::MemberOrigins<'a>,
 }
 
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
@@ -372,13 +372,14 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         },
     )?;
     let mut model = resolver.model;
-    reconcile::check_generated(roots, &resolver.ordered, &declarations, &model, emit)?;
-    mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
+    let ordered = resolver.ordered;
+    reconcile::check_generated(roots, &ordered, emit)?;
+    mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
     reconcile::check_definitions(repeated, &model, &mixins, &declarations, emit)?;
-    model.check_enums(&resolver.ordered, &origins, emit)?;
+    model.check_enums(&ordered, &origins, emit)?;
     model.check_indexes(&declarations, &origins, emit)?;
-    model.check_aggregates(&resolver.ordered, emit)?;
-    model.check_defaults(&resolver.ordered, &origins, emit)?;
+    model.check_aggregates(&ordered, emit)?;
+    model.check_defaults(&ordered, &origins, emit)?;
     model.check_trait_values(&origins, emit)?;
     entities.check(&model, &declarations, emit)?;
     model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
@@ -393,7 +394,7 @@ fn resolve_shapes<'a, E>(
     resolver: &mut target::Resolver<'a, '_>,
     entities: &mut entity::Locations,
     emit: &mut Emit<'_, E>,
-) -> Result<Vec<reconcile::Candidate>, E> {
+) -> Result<Vec<reconcile::Candidate<'a>>, E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
     let mut repeated = Vec::new();
@@ -465,7 +466,8 @@ fn resolve_shapes<'a, E>(
                 }
                 Entry::Occupied(entry) => repeated.push(reconcile::Candidate {
                     id: entry.key().clone(),
-                    primary: SourceRange::new(source, &shape.name.span),
+                    source,
+                    shape,
                     definition,
                     parents: reconcile::parents(shape, scope, declarations),
                 }),
