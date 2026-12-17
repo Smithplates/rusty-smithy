@@ -3,14 +3,15 @@ use std::collections::HashSet;
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
 use super::{IdContext, Kind, ParseError, Parser};
-use crate::lexer::{has_known_tagged_literal_prefix, tagged_literal_name};
+use crate::lexer::{after_trivia, has_known_tagged_literal_prefix, tagged_literal_name};
 use crate::literal::decode_string;
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after metadata")?;
-        let key = self.parse_key()?;
+        let key = self.decode_current_key()?;
+        let _ = self.advance();
         self.skip_space();
         let _ = self.expect(Kind::Equals, "expected = after metadata key")?;
         self.skip_space();
@@ -21,14 +22,15 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
+    fn decode_current_key(&self) -> Result<SpannedText, ParseError> {
         const EXPECTED_KEY: &str = "expected identifier or quoted key";
+        let span = self.current.span.clone();
         match self.current.kind {
-            Kind::Identifier => {
-                let span = self.advance();
-                Ok(self.name(span))
-            }
-            Kind::Quoted => self.parse_string(EXPECTED_KEY),
+            Kind::Identifier => Ok(self.name(span)),
+            Kind::Quoted => Ok(SpannedText {
+                value: self.decode_current_string(EXPECTED_KEY)?,
+                span,
+            }),
             _ => Err(self.error(EXPECTED_KEY)),
         }
     }
@@ -38,28 +40,25 @@ impl Parser<'_> {
         keys: &mut HashSet<String>,
         duplicate_message: &'static str,
     ) -> Result<SpannedText, ParseError> {
-        let key = self.parse_key()?;
+        let key = self.decode_current_key()?;
         if !keys.insert(key.value.clone()) {
             return Err(ParseError {
                 span: key.span,
                 message: duplicate_message,
             });
         }
+        let _ = self.advance();
         Ok(key)
     }
 
-    pub(super) fn parse_string(
-        &mut self,
+    pub(super) fn decode_current_string(
+        &self,
         message: &'static str,
-    ) -> Result<SpannedText, ParseError> {
+    ) -> Result<String, ParseError> {
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error(message));
         }
-        let value = decode_string(self.text()).ok_or_else(|| self.error(message))?;
-        Ok(SpannedText {
-            value,
-            span: self.advance(),
-        })
+        decode_string(self.text()).ok_or_else(|| self.error(message))
     }
 
     pub(super) fn parse_node(
@@ -91,7 +90,9 @@ impl Parser<'_> {
                 object.kind
             }
             Kind::Quoted | Kind::TextBlock => {
-                NodeKind::String(self.parse_string("invalid string literal")?.value)
+                let value = self.decode_current_string("invalid string literal")?;
+                let _ = self.advance();
+                NodeKind::String(value)
             }
             Kind::Number => {
                 let value = self.text().to_owned();
@@ -163,11 +164,7 @@ impl Parser<'_> {
     }
 
     fn is_followed_by_colon(&self, end: usize) -> bool {
-        let mut next = self.token_at(end);
-        while next.kind.is_whitespace() {
-            next = self.token_at(next.span.end);
-        }
-        next.kind == Kind::Colon
+        after_trivia(&self.source[end..]).starts_with(':')
     }
 
     fn parse_shorthand_value(&mut self, depth: usize) -> Result<Node, ParseError> {
@@ -259,6 +256,19 @@ fn identifier_kind(text: &str) -> NodeKind {
 #[cfg(test)]
 mod tests {
     use crate::parse_document;
+    use test_case::test_case;
+
+    #[test_case("b.T", "", ""; "dotted relative name at EOF")]
+    #[test_case("b.T", "\n", ""; "dotted relative name at newline")]
+    #[test_case("b#T$", "", ""; "missing member name at EOF")]
+    #[test_case("b#T$", "\n", ""; "missing member name at newline")]
+    #[test_case("T$x", "$", "y"; "second dollar")]
+    #[test_case("b#T$x", ".", "y"; "dotted member")]
+    fn rejects_malformed_metadata_shape_id(before: &str, token: &str, after: &str) {
+        let prefix = format!("$version: \"2.0\"\n// café\nmetadata ref = {before}");
+        let error = parse_document(&format!("{prefix}{token}{after}")).unwrap_err();
+        assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+    }
 
     #[test]
     fn rejects_malformed_metadata_at_the_first_bad_token() {
@@ -276,8 +286,6 @@ mod tests {
             ("metadata x=", r#""\q""#, ""),
             ("metadata x=\"\"", "\"hello\"", ""),
             ("metadata x=", "#", "hex \"01\""),
-            ("metadata x=foo.bar", "", ""),
-            ("metadata x=a#B$", "", ""),
             ("metadata x=[1", "", ""),
             ("metadata x={a:", "}", ""),
             ("metadata x={a:1 ", r#""\u0061""#, ":2}"),
