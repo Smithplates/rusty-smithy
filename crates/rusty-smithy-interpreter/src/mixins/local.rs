@@ -27,6 +27,7 @@ pub(in crate::mixins) struct Provider<'d> {
 }
 
 type Occurrence = (String, usize);
+type MemberDefaultContexts<'a> = HashMap<(&'a str, usize), HashMap<DefaultGroup, usize>>;
 
 #[derive(Default)]
 pub(crate) struct Occurrences {
@@ -35,26 +36,47 @@ pub(crate) struct Occurrences {
     members: HashMap<String, BTreeMap<usize, MemberSite>>,
     rejected: HashMap<String, HashSet<usize>>,
     contested: HashSet<String>,
+    default_consumers: HashSet<String>,
 }
 
 struct MemberSite {
     target: String,
-    target_group: Option<usize>,
+    target_group: TargetGroup,
+    unindexed_target_file: Option<usize>,
     owner_group: usize,
     rejected: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum DefaultOwner {
-    Selected(usize),
+pub(crate) enum DefaultSelection {
+    Anchored(usize),
+    Unique(usize),
     Ambiguous,
     Missing,
+}
+
+impl DefaultSelection {
+    pub(crate) fn file(self) -> Option<usize> {
+        match self {
+            Self::Anchored(file) | Self::Unique(file) => Some(file),
+            Self::Ambiguous | Self::Missing => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetGroup {
+    Indexed(usize),
+    Unindexed,
+    Ambiguous,
 }
 
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) enum DefaultGroup {
     Indexed(usize, Option<usize>),
     Unindexed(usize),
+    // The member owner group is known, but the target group needs consumer context.
+    Unanchored(usize),
 }
 
 impl Occurrences {
@@ -62,8 +84,56 @@ impl Occurrences {
         self.incompatible.contains(root)
     }
 
-    pub(crate) fn affects_default(&self, id: &str, target: &str) -> bool {
-        self.contested.contains(id) || self.is_incompatible(target)
+    pub(crate) fn affects_default(&self, root: &str, id: &str, target: &str) -> bool {
+        self.contested.contains(id)
+            || self.is_incompatible(target)
+            || self.default_consumers.contains(root)
+            || self.default_consumers.contains(target)
+    }
+
+    fn index_default_consumers(&mut self, order: &[(&str, usize, Vec<Parent<'_>>)]) {
+        // All conflicts are indexed before this provider-first pass.
+        for &(root, _, ref parents) in order {
+            if parents.iter().any(|parent| {
+                !parent.cyclic
+                    && (self.is_incompatible(parent.id)
+                        || self.default_consumers.contains(parent.id))
+            }) {
+                let _ = self.default_consumers.insert(root.into());
+            }
+        }
+    }
+
+    fn group_at(&self, root: &str, file: usize) -> Option<usize> {
+        self.roots.get(root)?.get(&file).copied()
+    }
+
+    pub(crate) fn select_root(
+        &self,
+        root: &str,
+        anchors: impl IntoIterator<Item = usize>,
+        fallback: Option<usize>,
+    ) -> DefaultSelection {
+        if let Some(file) = anchors
+            .into_iter()
+            .find(|&file| self.group_at(root, file).is_some())
+        {
+            DefaultSelection::Anchored(file)
+        } else if self.is_incompatible(root) {
+            DefaultSelection::Ambiguous
+        } else {
+            fallback.map_or(DefaultSelection::Missing, DefaultSelection::Unique)
+        }
+    }
+
+    pub(crate) fn default_parent_file(
+        &self,
+        parent: &str,
+        owner: usize,
+        fallback: usize,
+    ) -> Option<usize> {
+        let root = parent.split_once('$').map_or(parent, |(root, _)| root);
+        self.select_root(root, [owner], Some(fallback)).file()
     }
 
     pub(crate) fn is_rejected(&self, member: &str, file: usize) -> Option<bool> {
@@ -84,15 +154,12 @@ impl Occurrences {
         })
     }
 
-    fn member_group(
-        &self,
-        site: &MemberSite,
-        application: Option<usize>,
-    ) -> (usize, Option<usize>) {
-        let target = application
-            .and_then(|file| self.roots.get(&site.target)?.get(&file).copied())
-            .or(site.target_group);
-        (site.owner_group, target)
+    fn application_target_group(&self, site: &MemberSite, file: usize) -> Option<TargetGroup> {
+        self.group_at(&site.target, file)
+            .map(TargetGroup::Indexed)
+            .or_else(|| {
+                (site.unindexed_target_file == Some(file)).then_some(TargetGroup::Unindexed)
+            })
     }
 
     pub(crate) fn default_group(
@@ -100,17 +167,40 @@ impl Occurrences {
         id: &str,
         owner: usize,
         application: Option<usize>,
-    ) -> DefaultGroup {
+    ) -> Option<DefaultGroup> {
         if let Some(site) = self.members.get(id).and_then(|members| members.get(&owner)) {
-            let (owner, target) = self.member_group(site, application);
-            return DefaultGroup::Indexed(owner, target);
+            let target = application
+                .and_then(|file| self.application_target_group(site, file))
+                .unwrap_or(site.target_group);
+            return match target {
+                TargetGroup::Indexed(group) => {
+                    Some(DefaultGroup::Indexed(site.owner_group, Some(group)))
+                }
+                TargetGroup::Unindexed => Some(DefaultGroup::Indexed(site.owner_group, None)),
+                TargetGroup::Ambiguous => None,
+            };
         }
-        self.roots
-            .get(id)
-            .and_then(|groups| groups.get(&owner))
-            .map_or(DefaultGroup::Unindexed(owner), |&group| {
-                DefaultGroup::Indexed(group, None)
-            })
+        Some(
+            self.group_at(id, owner)
+                .map_or(DefaultGroup::Unindexed(owner), |group| {
+                    DefaultGroup::Indexed(group, None)
+                }),
+        )
+    }
+
+    pub(crate) fn unanchored_default_group(&self, id: &str, owner: usize) -> Option<DefaultGroup> {
+        let site = self.members.get(id)?.get(&owner)?;
+        Some(DefaultGroup::Unanchored(site.owner_group))
+    }
+
+    pub(crate) fn application_default_group(
+        &self,
+        id: &str,
+        owner: usize,
+        file: usize,
+    ) -> Option<DefaultGroup> {
+        self.default_group(id, owner, Some(file))
+            .or_else(|| self.unanchored_default_group(id, owner))
     }
 
     pub(crate) fn external_default_owner(
@@ -118,28 +208,73 @@ impl Occurrences {
         id: &str,
         file: usize,
         canonical: usize,
-    ) -> DefaultOwner {
+    ) -> DefaultSelection {
         let Some(members) = self.members.get(id) else {
-            return DefaultOwner::Selected(canonical);
+            return self.select_root(id, [file], Some(canonical));
         };
-        let mut eligible = members.iter().filter(|(_, site)| !site.rejected);
-        let Some((&owner, site)) = eligible.next() else {
+        let (anchored, mut matching) = self.matching_default_owners(id, file);
+        let Some((&owner, site)) = matching.next() else {
             return if members.contains_key(&canonical) {
-                DefaultOwner::Selected(canonical)
+                DefaultSelection::Unique(canonical)
             } else {
-                DefaultOwner::Missing
+                DefaultSelection::Missing
             };
         };
-        let group = self.member_group(site, Some(file));
-        if eligible.any(|(_, candidate)| self.member_group(candidate, Some(file)) != group) {
-            return DefaultOwner::Ambiguous;
+        let key = |site: &MemberSite| {
+            let natural = site.target_group;
+            let target = if anchored {
+                self.application_target_group(site, file).unwrap_or(natural)
+            } else {
+                natural
+            };
+            (site.owner_group, target)
+        };
+        let group = key(site);
+        if matching.any(|(_, site)| key(site) != group) {
+            return DefaultSelection::Ambiguous;
         }
-        DefaultOwner::Selected(
-            members
-                .get(&canonical)
-                .filter(|site| !site.rejected)
-                .map_or(owner, |_| canonical),
+        if anchored {
+            DefaultSelection::Anchored(owner)
+        } else {
+            DefaultSelection::Unique(owner)
+        }
+    }
+
+    fn matching_default_owners(
+        &self,
+        id: &str,
+        file: usize,
+    ) -> (bool, impl Iterator<Item = (&usize, &MemberSite)>) {
+        let eligible = self
+            .members
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, site)| !site.rejected);
+        let matches_anchor = move |site: &MemberSite| {
+            self.application_target_group(site, file)
+                .is_some_and(|group| {
+                    site.target_group == group || site.target_group == TargetGroup::Ambiguous
+                })
+        };
+        let anchored = eligible.clone().any(|(_, site)| matches_anchor(site));
+        (
+            anchored,
+            eligible.filter(move |(_, site)| !anchored || matches_anchor(site)),
         )
+    }
+
+    pub(crate) fn possible_default_groups(
+        &self,
+        id: &str,
+        file: usize,
+    ) -> impl Iterator<Item = DefaultGroup> {
+        let (_, members) = self.matching_default_owners(id, file);
+        let roots = self.roots.get(id).into_iter().flat_map(HashMap::keys);
+        members
+            .map(|(owner, _)| owner)
+            .chain(roots)
+            .filter_map(move |&owner| self.application_default_group(id, owner, file))
     }
 }
 
@@ -312,7 +447,7 @@ impl<'d> LocalMixins<'d> {
         rejected: &HashMap<String, Rejections>,
     ) -> Self {
         let mut result = Self::default();
-        let mut pending = pending_occurrences(parents, declarations, candidates);
+        let mut pending = pending_occurrences(model, parents, declarations, candidates);
         if pending.is_empty() {
             return result;
         }
@@ -413,13 +548,59 @@ impl<'d> LocalMixins<'d> {
     }
 
     pub(crate) fn settle_defaults(&self, defaults: &mut defaults::Sources) {
+        let contexts = self.member_default_contexts();
         for scope in &self.default_parents {
             let (id, file) = &scope.owner;
-            defaults.inherit_occurrence_default(id, *file, (&scope.parents, scope.incomplete));
+            defaults.inherit_occurrence_default(
+                id,
+                (*file, None),
+                (&scope.parents, scope.incomplete),
+            );
             for (member, parents) in &scope.members {
-                defaults.inherit_occurrence_default(member, *file, (parents, scope.incomplete));
+                if let Some(targets) = contexts.get(&(member.as_str(), *file)) {
+                    for &target_file in targets.values() {
+                        defaults.inherit_occurrence_default(
+                            member,
+                            (*file, Some(target_file)),
+                            (parents, scope.incomplete),
+                        );
+                    }
+                }
             }
         }
+    }
+
+    fn member_default_contexts(&self) -> MemberDefaultContexts<'_> {
+        let mut contexts = MemberDefaultContexts::new();
+        // Pass each distinct consumer target group to its suppliers before
+        // settling defaults in provider order.
+        for scope in self.default_parents.iter().rev() {
+            let owner = scope.owner.1;
+            for (member, parents) in &scope.members {
+                let key = (member.as_str(), owner);
+                let mut targets = contexts.remove(&key).unwrap_or_default();
+                if let Some(group) = self.occurrences.default_group(member, owner, None) {
+                    let _ = targets.entry(group).or_insert(owner);
+                }
+                for (parent, file) in parents {
+                    let Some(provider) = self.occurrences.default_parent_file(parent, owner, *file)
+                    else {
+                        continue;
+                    };
+                    let supplied = contexts.entry((parent.as_str(), provider)).or_default();
+                    for &target_file in targets.values() {
+                        if let Some(group) =
+                            self.occurrences
+                                .default_group(parent, provider, Some(target_file))
+                        {
+                            let _ = supplied.entry(group).or_insert(target_file);
+                        }
+                    }
+                }
+                drop(contexts.insert(key, targets));
+            }
+        }
+        contexts
     }
 
     fn index_occurrences<'a>(
@@ -469,18 +650,29 @@ impl<'d> LocalMixins<'d> {
                     file,
                     MemberSite {
                         target: member.target.clone(),
-                        target_group: None,
+                        target_group: TargetGroup::Unindexed,
+                        unindexed_target_file: None,
                         owner_group: group,
                         rejected,
                     },
                 ));
             }
         }
-        for (id, files) in &mut index.members {
+        let mut members = std::mem::take(&mut index.members);
+        for (id, files) in &mut members {
             for (&file, site) in &mut *files {
-                site.target_group = parent_file(&site.target, file).and_then(|target_file| {
-                    index.roots.get(&site.target)?.get(&target_file).copied()
-                });
+                let fallback = parent_file(&site.target, file);
+                let selection = index.select_root(&site.target, [file], fallback);
+                if matches!(selection, DefaultSelection::Ambiguous) {
+                    site.target_group = TargetGroup::Ambiguous;
+                } else if let Some(group) = selection
+                    .file()
+                    .and_then(|target_file| index.group_at(&site.target, target_file))
+                {
+                    site.target_group = TargetGroup::Indexed(group);
+                } else {
+                    site.unindexed_target_file = fallback;
+                }
             }
             let (root, _) = id.split_once('$').expect("indexed member ID");
             if files.len() != index.roots[root].len()
@@ -503,6 +695,8 @@ impl<'d> LocalMixins<'d> {
                 let _ = index.contested.insert(id.clone());
             }
         }
+        index.members = members;
+        index.index_default_consumers(order);
         index
     }
 
@@ -813,8 +1007,9 @@ impl<'d> LocalMixins<'d> {
 }
 
 fn pending_occurrences<'a>(
+    model: &Model,
     parents: &'a Parents<'_>,
-    declarations: &Declarations<'_>,
+    declarations: &'a Declarations<'_>,
     candidates: &'a [Candidate<'_>],
 ) -> Vec<(&'a str, usize)> {
     let alternates = candidates.iter().map(|c| (c.id.as_str(), c.file_index));
@@ -825,6 +1020,16 @@ fn pending_occurrences<'a>(
     if !pending.is_empty() {
         // A unique consumer can still select a noncanonical mixin occurrence.
         pending.extend(parents.keys().map(|&id| (id, declarations[id].file_index)));
+        // A unique member owner can also reference competing default targets.
+        pending.extend(declarations.iter().filter_map(|(id, declaration)| {
+            (declaration.repeats.is_empty()
+                && model.shapes.get(id)?.members().iter().any(|member| {
+                    declarations
+                        .get(&member.target)
+                        .is_some_and(|target| !target.repeats.is_empty())
+                }))
+            .then_some((id.as_str(), declaration.file_index))
+        }));
     }
     pending
 }
