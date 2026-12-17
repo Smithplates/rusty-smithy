@@ -150,6 +150,89 @@ fn expands_enum_with_many_implicit_local_values() {
     );
 }
 
+#[test]
+fn reports_every_missing_mixed_enum_value_at_its_local_name() {
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}@mixin intEnum M {{ BASE = 1\n}}\nintEnum E with [M] {{\n");
+    for index in 0..4096 {
+        writeln!(source, "V{index}").unwrap();
+    }
+    source.push('}');
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed-enum", &doc)]);
+    assert!(report.model.is_none());
+    assert_eq!(report.diagnostics.len(), 4096);
+    for (index, diagnostic) in report.diagnostics.iter().enumerate() {
+        assert!(matches!(
+            &diagnostic.kind,
+            Kind::InvalidEnumValue(id, _) if id == &format!("example#E$V{index}")
+        ));
+        assert_eq!(diagnostic.primary.source, "mixed-enum");
+        assert_eq!(
+            &source[diagnostic.primary.span.clone()],
+            format!("V{index}")
+        );
+    }
+}
+
+#[test_case(r#""smithy.api#documentation""#, "expected localTraits to be an array"; "scalar")]
+#[test_case("null", "expected localTraits to be an array"; "null list")]
+#[test_case("[false]", "entries must be strings"; "non-string entry")]
+#[test_case(r#"["documentation"]"#, "must be an absolute trait ID"; "quoted relative ID")]
+#[test_case(r#"["bad..ns#Trait"]"#, "must be an absolute trait ID"; "invalid namespace")]
+#[test_case(r#"["example#M$x"]"#, "must be an absolute trait ID"; "member ID")]
+#[test_case(r#"["example#Absent"]"#, "must be applied directly"; "unknown trait")]
+#[test_case(r#"["smithy.api#String"]"#, "must be applied directly"; "data shape")]
+#[test_case(r#"["smithy.api#tags"]"#, "must be applied directly"; "unapplied trait")]
+fn rejects_malformed_local_traits(local: &str, reason: &str) {
+    let annotation = format!("@mixin(localTraits: {local})");
+    let source =
+        format!("{HEADER}{annotation} @documentation(\"local\") string M\nstring S with [M]");
+    let doc = parse_document(&source).unwrap();
+    let files = [("mixin", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert!(matches!(
+        &diagnostic.kind,
+        Kind::InvalidMixinTrait { target, reason: detail }
+            if target == "example#M" && detail.contains(reason)
+    ));
+    assert_eq!(&source[diagnostic.primary.span.clone()], annotation);
+    assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
+    let error = from_json_ast(&local_traits_json(local)).unwrap_err();
+    assert_eq!(error, diagnostic.kind.to_string());
+}
+
+#[test_case("documentation", r#""smithy.api#documentation""#; "bare reference")]
+#[test_case(r#""smithy.api#documentation""#, r#""smithy.api#documentation""#; "quoted absolute ID")]
+fn filters_valid_local_traits(idl: &str, json: &str) {
+    let source = format!(
+        "{HEADER}@mixin(localTraits: [{idl}]) @documentation(\"local\") string M\nstring S with [M]"
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("mixin", &doc)]).unwrap();
+    assert!(model.traits["example#M"].contains_key("smithy.api#documentation"));
+    assert!(!model.traits.contains_key("example#S"));
+    assert_eq!(
+        model,
+        from_json_ast(&local_traits_json(&format!("[{json}]"))).unwrap()
+    );
+}
+
+fn local_traits_json(local: &str) -> String {
+    format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#M":{{"type":"string","traits":{{
+                "smithy.api#mixin":{{"localTraits":{local}}},"smithy.api#documentation":"local"}}}},
+            "example#S":{{"type":"string","mixins":[{{"target":"example#M"}}]}}
+        }}}}"#
+    )
+}
+
 #[test_case("enum", "\"first\"", ""; "all string members inherited")]
 #[test_case("intEnum", "42", ""; "all integer members inherited")]
 #[test_case("enum", "\"first\"", "A B"; "redeclared string keeps inherited value")]
@@ -327,11 +410,16 @@ fn cycle_keeps_independent_mixin_diagnostics() {
     let files = [("test", &doc)];
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
-    let [cycle, missing] = report.diagnostics.as_slice() else {
-        panic!("expected cycle and missing mixin: {:?}", report.diagnostics);
+    let [cycle, absent, missing] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected cycle and missing mixins: {:?}",
+            report.diagnostics
+        );
     };
     assert_eq!(cycle.kind, Kind::MixinCycle("example#Loop".into()));
     assert_eq!(&source[cycle.primary.span.clone()], "Loop");
+    assert_eq!(absent.kind, Kind::UnknownTarget("example#Absent".into()));
+    assert_eq!(&source[absent.primary.span.clone()], "Absent");
     assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
     assert_eq!(&source[missing.primary.span.clone()], "Missing");
     assert_eq!(assemble(&files).unwrap_err().span, cycle.primary.span);
