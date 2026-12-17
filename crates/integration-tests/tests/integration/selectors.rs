@@ -152,6 +152,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member)", "@mark structure S with [Missing] {}", false; "failed mixin can supply a member")]
 #[test_case("structure:test(> member[id|member=''])", "@mark structure S with [Missing] {}", true; "failed mixin cannot supply an empty member name")]
 #[test_case("structure $fields(> member) [var|fields|id='']", "@mark structure S with [Missing] {}", true; "captured placeholder has no empty ID")]
+#[test_case("structure $fields(> member) [var|fields='']", "@mark structure S with [Missing] {}", true; "anonymous member projection has no text")]
+#[test_case("structure $fields(> member) [var|fields|(first)='']", "@mark structure S with [Missing] {}", true; "first anonymous member has no text")]
+#[test_case("structure $fields(> member) [var|fields]", "@mark structure S with [Missing] {}", false; "anonymous member still satisfies capture presence")]
 #[test_case("structure:test(> member) [id|name=Other]", "@mark structure S with [Missing] {}", true; "failed mixin cannot change consumer id")]
 #[test_case("resource:test(-[put]->) [trait|sensitive]", "@mark resource S { put: Missing }", true; "missing put cannot supply an owner trait")]
 #[test_case("resource:test(-[put]->)", "resource Other { put: Missing }\n@mark resource S {}", true; "missing put belongs to another resource")]
@@ -792,11 +795,13 @@ fn topdown_shares_deep_resource_subtrees(selector: &str) {
     check_marked_selector(selector, &body, None);
 }
 
-#[test]
-fn repeated_variable_reads_share_failed_continuations() {
+#[test_case(""; "read only")]
+#[test_case("$s(integer) "; "redundant empty capture")]
+#[test_case("$s(${x}) "; "redundant nonempty capture")]
+fn repeated_variable_reads_share_failed_continuations(store: &str) {
     let reads = "${x} ".repeat(40);
     check_marked_selector(
-        &format!("structure $x(> member) :not({reads}integer)"),
+        &format!("structure $x(> member) :not({reads}{store}integer)"),
         "@mark structure A { a: String, b: String }",
         None,
     );

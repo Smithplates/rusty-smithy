@@ -230,8 +230,11 @@ impl<'a> Context<'a> {
                 let keep = match step {
                     Step::Store(name, arg) => {
                         let values = self.capture(i, arg);
-                        drop(self.bindings.insert(name, values));
-                        self.writes += 1;
+                        // Nested captures may have changed the binding during evaluation.
+                        if self.bindings.get(name) != Some(&values) {
+                            drop(self.bindings.insert(name, values));
+                            self.writes += 1;
+                        }
                         true
                     }
                     Step::Type(name) => is_kind(graph.nodes[i].kind, name),

@@ -136,6 +136,7 @@ impl Part<'_> {
             });
         }
         let text: &str = match self {
+            Self::Shape(vertex, _) if vertex.id.is_empty() => return None,
             Self::Shape(vertex, _) | Self::Service(vertex) => &vertex.id,
             Self::Id(s) | Self::Text(s) => s,
             Self::Node(Value::String(s) | Value::Number(s)) => s,
