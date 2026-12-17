@@ -19,6 +19,7 @@ pub(super) type Resolution<'a> = (
     Vec<(&'a str, Aggregate<'a>)>,
     crate::entity::Locations,
     Vec<Candidate<'a>>,
+    HashMap<String, Rejections>,
 );
 
 pub(super) struct Resolver<'a, 'd> {
@@ -31,7 +32,7 @@ pub(super) struct Resolver<'a, 'd> {
     entities: crate::entity::Locations,
     unknown_ancestors: HashSet<String>,
     repeats: Vec<Candidate<'a>>,
-    rejections: HashMap<String, Rejections<'a>>,
+    rejections: HashMap<String, Rejections>,
 }
 
 impl<'a, 'd> Resolver<'a, 'd> {
@@ -85,7 +86,13 @@ impl<'a, 'd> Resolver<'a, 'd> {
     }
 
     pub(super) fn finish(self) -> Resolution<'a> {
-        (self.model, self.ordered, self.entities, self.repeats)
+        (
+            self.model,
+            self.ordered,
+            self.entities,
+            self.repeats,
+            self.rejections,
+        )
     }
 
     pub(super) fn resolve_shape(
@@ -155,12 +162,11 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
         let mut aggregate = aggregate;
-        let rejections = (rejections != Rejections::default()).then_some(rejections);
         // Only the indexed named definition is checked. Keep inline descendants
         // of duplicates for diagnostics.
         if !first && is_indexed_declaration(self.declarations.get(&id), file.file_index, shape) {
             self.repeats.push(Candidate {
-                different_rejections: self.rejections.get(&id) != rejections.as_ref(),
+                rejections,
                 id,
                 source: file.source,
                 shape,
@@ -169,7 +175,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 locations,
             });
         } else if first && let Entry::Vacant(entry) = self.model.shapes.entry(id) {
-            if let Some(rejections) = rejections
+            if rejections != Rejections::default()
                 && !self.declarations[entry.key()].repeats.is_empty()
             {
                 drop(self.rejections.insert(entry.key().clone(), rejections));
@@ -188,7 +194,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         shape: &'a Shape,
         parents: Option<&[String]>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> (Vec<ResolvedMember>, Aggregate<'a>, Rejections<'a>) {
+    ) -> (Vec<ResolvedMember>, Aggregate<'a>, Rejections) {
         let mut rejections = Rejections::default();
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());

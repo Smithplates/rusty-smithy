@@ -206,6 +206,127 @@ fn rejected_elision_identity(reverse: bool, distinct: bool) {
     );
 }
 
+#[test_case(false, "Key"; "matching explicit target last")]
+#[test_case(true, "Key"; "matching explicit target first")]
+#[test_case(false, "Other"; "different explicit target last")]
+#[test_case(true, "Other"; "different explicit target first")]
+fn rejected_inherited_elision_identity(reverse: bool, target: &str) {
+    let base = parse_document(
+        "namespace b\n@private string Key\n@private string Other\n\
+         @mixin structure M {id: Key}",
+    )
+    .unwrap();
+    let inherited = parse_document(&format!("{HEADER}structure S with [b#M] {{$id}}")).unwrap();
+    let explicit = parse_document(&format!(
+        "{HEADER}structure S with [b#M] {{id: b#{target}}}"
+    ))
+    .unwrap();
+    let mut files = [
+        ("inherited", &inherited),
+        ("explicit", &explicit),
+        ("b", &base),
+    ];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let mut expected = vec![
+        Kind::UnknownTarget(format!("b#{target}")),
+        Kind::PrivateTarget("b#Key".into()),
+    ];
+    if reverse {
+        expected[1] = Kind::PrivateInheritedTarget {
+            member: "example#S$id".into(),
+            target: "b#Key".into(),
+        };
+    }
+    if target != "Key" {
+        expected.push(Kind::IncompatibleShape("example#S".into()));
+    }
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
+#[test_case(false, "String"; "different resource targets forward")]
+#[test_case(true, "String"; "different resource targets reverse")]
+#[test_case(false, "Key"; "same resource target forward")]
+#[test_case(true, "Key"; "same resource target reverse")]
+fn conflicting_resource_elision_identity(reverse: bool, second: &str) {
+    let base = parse_document(&format!(
+        "{HEADER}string Key\n@mixin structure M {{id: Integer}}\n\
+         resource R {{identifiers: {{id: Key}}}}\nresource Q {{identifiers: {{id: {second}}}}}"
+    ))
+    .unwrap();
+    let r = parse_document(&format!("{HEADER}structure S for R with [M] {{$id}}")).unwrap();
+    let q = parse_document(&format!("{HEADER}structure S for Q with [M] {{$id}}")).unwrap();
+    let mut files = [("r", &r), ("q", &q), ("base", &base)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let conflict = |target: &str| Kind::ConflictingElision {
+        member: "id".into(),
+        first: "smithy.api#Integer".into(),
+        second: target.into(),
+    };
+    let mut expected = vec![conflict("example#Key")];
+    if second != "Key" {
+        expected.push(conflict("smithy.api#String"));
+        if reverse {
+            expected.reverse();
+        }
+        expected.push(Kind::IncompatibleShape("example#S".into()));
+    }
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(&expected),
+        "{report:?}"
+    );
+}
+
+const DIRECT_PROPERTY: &str = "resource R {properties: {used: T} operations: [O]}\n\
+    operation O {input: I }\nstructure I {used: T}";
+const NESTED_PROPERTY: &str = "resource R {properties: {used: String} operations: [O]}\n\
+    operation O {input: I }\nstructure I {@nestedProperties data: T}";
+const NESTED_ELEMENT: &str = "resource R {identifiers: {id: String} properties: {used: String} list: O}\n\
+    @readonly operation O {output: Out }\nstructure Out {@nestedProperties data: Items}\n\
+    list Items {member: T}";
+const EXPLICIT_IDENTIFIER: &str = "resource R {identifiers: {id: T} operations: [O]}\n\
+    operation O {input: I }\nstructure I {@required @resourceIdentifier(\"id\") alias: T}";
+const MIXED_READ: &str = "resource R {read: O}\noperation O with [T] {}";
+
+#[test_case(false, DIRECT_PROPERTY, "string T\nstring P", "integer P"; "property target first")]
+#[test_case(true, DIRECT_PROPERTY, "string T\nstring P", "integer P"; "property target last")]
+#[test_case(false, NESTED_PROPERTY, "structure T {used: String}\nstructure P {}", "structure P {x: String}"; "nested structure first")]
+#[test_case(true, NESTED_PROPERTY, "structure T {used: String}\nstructure P {}", "structure P {x: String}"; "nested structure last")]
+#[test_case(false, NESTED_ELEMENT, "structure T {used: String}\nstructure P {}", "structure P {x: String}"; "nested list element first")]
+#[test_case(true, NESTED_ELEMENT, "structure T {used: String}\nstructure P {}", "structure P {x: String}"; "nested list element last")]
+#[test_case(false, EXPLICIT_IDENTIFIER, "string T\nstring P", "integer P"; "explicit identifier target first")]
+#[test_case(true, EXPLICIT_IDENTIFIER, "string T\nstring P", "integer P"; "explicit identifier target last")]
+#[test_case(false, MIXED_READ, "@readonly @mixin operation T {}\noperation P {}", "operation P {input: I }\nstructure I {}"; "readonly mixin first")]
+#[test_case(true, MIXED_READ, "@readonly @mixin operation T {}\noperation P {}", "operation P {input: I }\nstructure I {}"; "readonly mixin last")]
+fn partial_witness_resource_binding(reverse: bool, body: &str, first: &str, second: &str) {
+    let doc = |body| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let resource = doc(body);
+    let dependency = doc(first);
+    let alternative = doc(second);
+    let mut files = [
+        ("resource", &resource),
+        ("dependency", &dependency),
+        ("alternative", &alternative),
+    ];
+    drop(assemble(&files[..2]).unwrap());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(error.kind, Kind::IncompatibleShape("example#P".into()));
+}
+
 #[test_case(false, "@readonly", "id"; "complete read forward")]
 #[test_case(true, "@readonly", "id"; "complete read reverse")]
 #[test_case(false, "", "id"; "missing readonly forward")]

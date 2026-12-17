@@ -805,7 +805,7 @@ fn assemble_pass<'d, E>(
         order: &order,
     };
     let ResolvedTargets {
-        resolution: (mut model, mut ordered, entities, candidates),
+        resolution: (mut model, mut ordered, entities, candidates, rejections),
         mut expansion,
         rejected,
         roots,
@@ -864,7 +864,7 @@ fn assemble_pass<'d, E>(
             relationships: &relationships,
             exclusions: &exclusions,
         },
-        &rejected,
+        (&rejected, &rejections),
     );
     expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
@@ -950,7 +950,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             // Settle targets before merging local annotations and independent applies.
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
             let mut resolution = resolver.finish();
-            let model = &mut resolution.0;
+            let (model, _, _, _, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
             let expansion = mixins::expand(
                 model,
@@ -959,7 +959,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &roots.exclusions,
                 declarations,
                 self.relationships,
-                &mut rejected,
+                (&mut rejected, rejections),
             );
             let changed = binding::update_markers(parents, &expansion, model);
             if !changed.is_empty() {
