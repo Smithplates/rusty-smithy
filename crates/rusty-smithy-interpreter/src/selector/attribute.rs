@@ -1,4 +1,6 @@
-use rusty_smithy_ast::lexical::is_valid_number;
+use std::borrow::Cow;
+
+use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier, lexical::is_valid_number};
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
@@ -24,7 +26,9 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText { nonempty: bool },
+    UnknownText,
+    UnknownIdentifier,
+    UnknownNamespace,
     UnknownLength(usize),
     Traits(&'a Traits),
     PartialTraits(Option<(&'a str, &'a str)>),
@@ -48,12 +52,31 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
-    fn has_nonempty_unknown_text(self) -> bool {
-        // Even a length of zero renders as nonempty text.
+    fn has_unknown_text(self) -> bool {
         matches!(
             self,
-            Self::PartialId(_) | Self::UnknownText { nonempty: true } | Self::UnknownLength(_)
+            Self::PartialId(_)
+                | Self::UnknownIdentifier
+                | Self::UnknownNamespace
+                | Self::UnknownLength(_)
+                | Self::UnknownText
         )
+    }
+
+    fn can_equal(self, expected: &str, insensitive: bool) -> bool {
+        match self {
+            Self::PartialId(None) => is_valid_absolute_root_id(expected),
+            Self::PartialId(Some(owner)) => {
+                expected.split_once('$').is_some_and(|(root, member)| {
+                    (owner == root || insensitive && owner.eq_ignore_ascii_case(root))
+                        && is_valid_identifier(member)
+                })
+            }
+            Self::UnknownIdentifier => is_valid_identifier(expected),
+            Self::UnknownNamespace => expected.split('.').all(is_valid_identifier),
+            Self::UnknownLength(minimum) => is_possible_length(expected, minimum),
+            _ => true,
+        }
     }
 
     fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>) {
@@ -73,20 +96,23 @@ impl Part<'_> {
             }
             // An absolute ID contains at least a namespace, '#', and a name.
             (Self::PartialId(None), Length) => out.push(Self::UnknownLength(3)),
-            (Self::PartialTraits(Some(_)) | Self::UnknownText { nonempty: true }, Length) => {
+            (
+                Self::PartialTraits(Some(_)) | Self::UnknownIdentifier | Self::UnknownNamespace,
+                Length,
+            ) => {
                 out.push(Self::UnknownLength(1));
             }
             (
                 Self::PartialTraits(None)
-                | Self::UnknownText { nonempty: false }
+                | Self::UnknownText
                 | Self::OptionalTraits
                 | Self::UnknownNode,
                 Length,
             ) => out.push(Self::UnknownLength(0)),
-            (Self::PartialId(Some(_)), Name("member"))
-            | (Self::PartialId(None), Name("namespace" | "name")) => {
-                out.push(Self::UnknownText { nonempty: true });
+            (Self::PartialId(Some(_)), Name("member")) | (Self::PartialId(None), Name("name")) => {
+                out.push(Self::UnknownIdentifier);
             }
+            (Self::PartialId(None), Name("namespace")) => out.push(Self::UnknownNamespace),
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
                 Self::Id(owner).descend(key, out);
             }
@@ -106,7 +132,7 @@ impl Part<'_> {
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::OptionalTraits, Keys) => out.push(Self::PartialId(None)),
-            (Self::UnknownNode, Keys) => out.push(Self::UnknownText { nonempty: false }),
+            (Self::UnknownNode, Keys) => out.push(Self::UnknownText),
             (Self::OptionalTraits | Self::UnknownNode, Values | Name(_)) => {
                 out.push(Self::UnknownNode);
             }
@@ -146,31 +172,55 @@ impl Part<'_> {
     }
 }
 
+fn is_possible_length(text: &str, minimum: usize) -> bool {
+    (minimum == 0 && text == "0")
+        || matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+            && text
+                .parse::<usize>()
+                .map_or(true, |length| length >= minimum)
+}
+
 impl Attribute<'_> {
-    fn length_bound_match(&self, minimum: usize) -> Option<bool> {
-        let minimum = minimum.to_string();
-        let digits = |value: &&str| value.as_bytes().iter().all(u8::is_ascii_digit);
-        let possible = |value: &&str| {
-            if value.starts_with('0') {
-                return *value == "0" && minimum == "0";
-            }
-            // A nonzero prefix can gain digits, even when it is below the bound.
-            !value.is_empty()
-                && digits(value)
-                && (self.operator == "^=" || !metadata::compare_numbers(value, &minimum).is_lt())
-        };
-        match self.operator {
-            ">" | ">=" if !self.values.iter().any(|value| is_valid_number(value)) => Some(false),
-            ">" | ">=" => self.compare(&minimum).then_some(true),
-            "<" | "<=" => (!self.compare(&minimum)).then_some(false),
-            "=" | "^=" => (!self.values.iter().any(possible)).then_some(false),
-            "$=" | "*=" => (!self.values.iter().any(digits)).then_some(false),
-            "!=" => self
+    fn fold<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.insensitive {
+            Cow::Owned(text.to_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
+    fn bound_match(&self, part: Part<'_>) -> Option<bool> {
+        let possible = |value: &&str| part.can_equal(&self.fold(value), self.insensitive);
+        match (self.operator, part) {
+            ("=", _) => (!self.values.iter().any(possible)).then_some(false),
+            ("!=", _) => self
                 .values
                 .first()
                 .and_then(|first| (!possible(first) || self.compare(first)).then_some(true)),
-            "" => Some(true),
-            "?=" => Some(self.values.contains(&"true")),
+            ("^=" | "$=" | "*=", _) if self.values.contains(&"") => Some(true),
+            ("", _) => Some(true),
+            ("?=", _) => Some(self.values.contains(&"true")),
+            (_, Part::UnknownLength(minimum)) => self.length_bound_match(minimum),
+            _ => None,
+        }
+    }
+
+    fn length_bound_match(&self, minimum: usize) -> Option<bool> {
+        match self.operator {
+            ">" | ">=" if !self.values.iter().any(|value| is_valid_number(value)) => Some(false),
+            ">" | ">=" => self.compare(&minimum.to_string()).then_some(true),
+            "<" | "<=" => (!self.compare(&minimum.to_string())).then_some(false),
+            // Any nonzero prefix can be extended past the bound.
+            "^=" => (!self
+                .values
+                .iter()
+                .any(|value| is_possible_length(value, minimum.min(1))))
+            .then_some(false),
+            "$=" | "*=" => (!self
+                .values
+                .iter()
+                .any(|value| value.as_bytes().iter().all(u8::is_ascii_digit)))
+            .then_some(false),
             _ => None,
         }
     }
@@ -270,18 +320,10 @@ impl Attribute<'_> {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
-        if matches!(self.operator, "!=" | "^=" | "$=" | "*=")
-            && self.values.contains(&"")
-            && parts
-                .first()
-                .copied()
-                .or(optional)
-                .is_some_and(Part::has_nonempty_unknown_text)
+        if let [part] = parts
+            && part.has_unknown_text()
         {
-            return (!parts.is_empty()).then_some(true);
-        }
-        if let [Part::UnknownLength(minimum)] = parts {
-            return self.length_bound_match(*minimum);
+            return self.bound_match(*part);
         }
         let matched = match self.operator {
             "" => !parts.is_empty(),
@@ -299,10 +341,7 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) => false,
-                Part::PartialId(_) | Part::UnknownText { .. } | Part::UnknownLength(_) => {
-                    self.operator == "!="
-                        && self.values.first().is_some_and(|first| self.compare(first))
-                }
+                part if part.has_unknown_text() => self.bound_match(*part) == Some(true),
                 Part::Length(n) => self.compare(&n.to_string()),
                 _ => self.compare(""),
             }),
@@ -312,14 +351,8 @@ impl Attribute<'_> {
             && !self.selects_error()
         {
             // Optional entries can rescue a miss only if their bounds allow it.
-            if other.has_nonempty_unknown_text()
-                && self.operator == "="
-                && self.values.iter().all(|value| value.is_empty())
-            {
-                return Some(false);
-            }
-            if let Part::UnknownLength(minimum) = other {
-                return self.length_bound_match(minimum).filter(|matched| !matched);
+            if other.has_unknown_text() {
+                return self.bound_match(other).filter(|matched| !matched);
             }
             return None;
         }
@@ -327,15 +360,10 @@ impl Attribute<'_> {
     }
 
     fn compare(&self, text: &str) -> bool {
+        let left = self.fold(text);
         self.values.iter().any(|&expected| {
-            let (lower, pattern);
-            let (left, right) = if self.insensitive {
-                lower = text.to_lowercase();
-                pattern = expected.to_lowercase();
-                (lower.as_str(), pattern.as_str())
-            } else {
-                (text, expected)
-            };
+            let right = self.fold(expected);
+            let (left, right) = (left.as_ref(), right.as_ref());
             match self.operator {
                 "=" => left == right,
                 "!=" => left != right,
