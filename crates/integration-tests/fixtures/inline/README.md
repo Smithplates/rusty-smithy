@@ -51,6 +51,10 @@ Named and inline maps report only the resolution error for an operation
 used as a key, following `5b79eca`. A bad key with a known collection or
 non-string data type still gets a key diagnostic when a different target
 fails to resolve.
+In missing-operation selector recovery, a rejected inline leaf excludes
+the containing member target from positive matches even if another leaf
+is unresolved. A collection with only unresolved leaf failures remains
+possible.
 For `field: [Missing] = ["x"]`, both report only the unresolved leaf. With
 `list L { member: Missing }` and `field: L = ["x"]`, Rust also checks the
 default because `L` resolves. Java reports only the unresolved leaf.

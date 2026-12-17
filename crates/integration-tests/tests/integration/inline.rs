@@ -21,6 +21,68 @@ const OPERATION: &str = include_str!("../../fixtures/inline/operation.smithy");
 const SERVICE: &str = include_str!("../../fixtures/inline/service.smithy");
 const MIXINS: &str = include_str!("../../fixtures/inline/mixins.smithy");
 
+#[test_case("{Absent: Read}", ":test(> *)", &["Absent", "Read"], true; "rejected value dominates an unresolved key")]
+#[test_case("{Read: Absent}", ":test(> *)", &["Read", "Absent"], true; "rejected key dominates an unresolved value")]
+#[test_case("{Absent: [Read]}", ":test(> *)", &["Absent", "Read"], true; "nested rejected leaf dominates an unresolved key")]
+#[test_case("{Read: [Absent]}", ":test(> *)", &["Read", "Absent"], true; "rejected key dominates a nested unresolved leaf")]
+#[test_case("{Absent: [Read]}", ":is(:test(> *), :not(> *))", &["Absent", "Read"], true; "rejected inline target remains possible under negation")]
+#[test_case("{String: [Absent]}", ":test(> *)", &["Absent"], false; "only unresolved leaves keep possible evidence")]
+#[test_case("{String: [Integer]}", ":test(> map)", &[], false; "resolved collection supplies a map")]
+fn declared_operation_evidence_checks_inline_leaves(
+    target: &str,
+    predicate: &str,
+    leaves: &[&str],
+    rejected: bool,
+) {
+    let selector = format!(
+        "service:test(-[operation]-> operation[id|name=Missing]) -[operation]-> operation -[input]-> structure > member{predicate}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+structure Input {{ @mark value: {target} }}
+"#
+    );
+    let document = fixture(&source, &[target]);
+    let report = assemble_with_diagnostics(&[("input", &document)]);
+    assert!(report.model.is_none());
+    let mut expected: Vec<_> = leaves
+        .iter()
+        .map(|&leaf| {
+            let id = format!("example#{leaf}");
+            let kind = if leaf == "Read" {
+                DiagnosticKind::InvalidMemberTarget(id)
+            } else {
+                DiagnosticKind::UnknownTarget(id)
+            };
+            (kind, leaf)
+        })
+        .collect();
+    expected.push((
+        DiagnosticKind::UnknownTarget("example#Missing".into()),
+        "Missing",
+    ));
+    if rejected {
+        expected.push((
+            DiagnosticKind::InvalidTraitTarget {
+                target: "example#Input$value".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    assert_eq!(findings, expected);
+}
+
 #[test_case(false; "string key first")]
 #[test_case(true; "integer key first")]
 fn reused_inline_maps_check_their_local_key_kind(reverse: bool) {

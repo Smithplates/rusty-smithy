@@ -7,7 +7,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
     ResolvedShape, SourceRange, UNIT,
     aggregate::{Aggregate, NamedOrigin, Origin},
-    binding::{Contribution, Contributions, Elision},
+    binding::{Binding, Contribution, Contributions, Elision},
     is_indexed_declaration, mixins, operation,
     reconcile::{Candidate, Rejections},
     root_case_collision,
@@ -374,22 +374,20 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             let mut rejected_fields = Vec::new();
             let mut failure = None;
             let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
-                let result = file.elide(
+                let (target, rejected) = match self.resolve_elision(
+                    file,
                     &binding,
-                    |id| {
-                        self.resource_repeats
-                            .get(id)
-                            .and_then(|repeats| repeats.get(&file.file_index))
-                            .or_else(|| self.model.shapes.get(id))
-                    },
                     (name, span),
                     inherited || unknown,
-                    |target, foreign| self.contributions.extend(contribution(target, foreign)),
+                    contribution,
                     diagnostics,
-                );
-                let (target, rejected) = match result {
+                ) {
                     Elision::Resolved(id) => (id, false),
                     Elision::Inherited => (String::new(), false),
+                    Elision::Rejected => {
+                        failure = Some(MemberTargetFailure::Rejected);
+                        (String::new(), true)
+                    }
                     Elision::Ambiguous(fields) => {
                         if inherited && !local_names.contains_key(name) {
                             let _ = rejections.ambiguous.insert(name.to_owned());
@@ -450,6 +448,30 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         (fields, aggregate, rejections)
     }
 
+    fn resolve_elision(
+        &mut self,
+        file: &FileResolver<'_, 'a>,
+        binding: &Binding<'_>,
+        member: (&str, &Range<usize>),
+        inherited: bool,
+        contribution: impl Fn(&str, bool) -> Option<Contribution<'p>>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Elision {
+        file.elide(
+            binding,
+            |id| {
+                self.resource_repeats
+                    .get(id)
+                    .and_then(|repeats| repeats.get(&file.file_index))
+                    .or_else(|| self.model.shapes.get(id))
+            },
+            member,
+            inherited,
+            |target, foreign| self.contributions.extend(contribution(target, foreign)),
+            diagnostics,
+        )
+    }
+
     fn occurrence_names(
         &self,
         file: &FileResolver<'_, 'a>,
@@ -506,6 +528,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let mut aggregate = Aggregate::default();
         let (first, second, span) = match target {
             Target::Elided(span) => {
+                *failure = Some(MemberTargetFailure::Rejected);
                 diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::NestedElision,
                     primary: SourceRange::new(file.source, span),
@@ -523,12 +546,15 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 ) {
                     Ok(id) => (id, false, aggregate),
                     Err(reason) => {
-                        let _ = failure.get_or_insert(reason);
+                        if matches!(reason, MemberTargetFailure::Rejected) || failure.is_none() {
+                            *failure = Some(reason);
+                        }
                         (String::new(), true, aggregate)
                     }
                 };
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
+                *failure = Some(MemberTargetFailure::Rejected);
                 diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::InlineDepthExceeded,
                     primary: SourceRange::new(file.source, span),
@@ -572,6 +598,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 return (id, false, aggregate);
             }
             if let Some(diagnostic) = self.reserve(&id, file, span) {
+                *failure = Some(MemberTargetFailure::Rejected);
                 diagnostics.push(diagnostic);
                 complete = false;
             }

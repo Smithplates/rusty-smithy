@@ -528,6 +528,61 @@ string Text
 
 const MISSING_OPERATION_TEST: &str = ":test(-[operation]-> operation[id|name=Missing])";
 
+#[test_case("for Read", "", ":test(> number)", &[(
+    Kind::InvalidRelationship { property: "for", target: "example#Read".into() }, "Read"
+)], true; "non-resource binding cannot supply an elided endpoint")]
+#[test_case("for Read", "", ":is(:test(> number), :not(> *))", &[(
+    Kind::InvalidRelationship { property: "for", target: "example#Read".into() }, "Read"
+)], true; "invalid binding remains possible under negation")]
+#[test_case("for Absent", "", ":test(> number)", &[(
+    Kind::UnknownTarget("example#Absent".into()), "Absent"
+)], false; "unresolved resource could still supply the field")]
+#[test_case("", "", ":test(> number)", &[(Kind::MissingElision("id".into()), "$id")], true;
+    "an unbound field has no supplier")]
+#[test_case("for R", "resource R {}", ":test(> number)", &[(Kind::MissingElision("id".into()), "$id")], true;
+    "a known resource without the field has no supplier")]
+#[test_case("for Read with [Fields]", "@mixin structure Fields { id: Integer }", ":test(> number)", &[(
+    Kind::InvalidRelationship { property: "for", target: "example#Read".into() }, "Read"
+)], false; "invalid binding preserves the inherited numeric target")]
+#[test_case("for Read with [Fields]", "@mixin structure Fields { id: Absent }", ":test(> [id=example#Absent] number)", &[
+    (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+    (Kind::InvalidRelationship { property: "for", target: "example#Read".into() }, "Read")
+], false; "invalid binding preserves an unresolved inherited target")]
+fn declared_operation_evidence_checks_elision_bindings(
+    binding: &str,
+    provider: &str,
+    predicate: &str,
+    findings: &[(Kind, &str)],
+    rejected: bool,
+) {
+    let selector = format!(
+        "service{MISSING_OPERATION_TEST} -[operation]-> operation -[input]-> structure > member{predicate}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read] }}
+operation Read {{ input: Input }}
+{provider}
+structure Input {binding} {{ @mark $id }}
+"#
+    );
+    let mut errors = findings.to_vec();
+    errors.push(missing_operation());
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Input$id".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case("Integer", "", ":test(> number)", true; "invalid identifier cannot supply a number")]
 #[test_case("Integer", "", ":is(:test(> number), :not(> *))", true; "invalid identifier still defeats negation")]
 #[test_case("Absent", "", ":test(> [id=example#Absent] string)", false; "unresolved identifier preserves its identity and string role")]
