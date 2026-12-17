@@ -217,8 +217,7 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties data: Item}}\nstructure Item {@required id: String value: String}", "resource field id"; "plain nested property structure cannot infer identifiers")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required @property(name:\"value\") id: String}}", "resource field value"; "input identifier alias cannot supply property")]
 #[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {@nestedProperties items: Items}}\nlist Items {member: Item}\nstructure Item {@required @property(name:\"value\") id: String}", "resource field value"; "element identifier alias cannot supply property")]
-#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(42) key: String}", "resource field key"; "nested property cannot hide malformed identifier")]
-#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(\"\") key: String}", "resource field key"; "nested property cannot hide empty identifier")]
+#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(\"\") key: String}", "length min 1"; "nested property cannot hide empty identifier")]
 fn rejects_invalid_graph(body: &str, reason: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
     let error = assemble(&[("api", &doc)]).unwrap_err();
@@ -230,6 +229,7 @@ fn rejects_invalid_graph(body: &str, reason: &str) {
 #[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required @resourceIdentifier(42) id: String}}", "resourceIdentifier", "$", "id"; "malformed identifier trait cannot fall back")]
 #[test_case("resource R {identifiers: {id: String} operations: [O]}\noperation O {input := {@required id: String}}\napply OInput$id @resourceIdentifier(42)", "resourceIdentifier", "$", "id"; "malformed applied identifier trait cannot fall back")]
 #[test_case("resource R {properties: {title: String} operations: [O]}\noperation O {output := {@property(name: 42) title: String}}", "property", "$.name", "title"; "non string property alias cannot fall back")]
+#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties item: Item}}\nstructure Item {value: String @required @resourceIdentifier(42) key: String}", "resourceIdentifier", "$", "key"; "nested property cannot hide malformed identifier")]
 fn rejects_malformed_binding(body: &str, marker: &str, path: &str, field: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
