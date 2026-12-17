@@ -136,6 +136,9 @@ impl Model {
                 shape,
                 Some(ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             ) && !self.is_mixin(id);
+            if !eligible && applications.is_empty() {
+                continue;
+            }
             let mut indexes = Vec::new();
             let mut missing = Vec::new();
             let mut invalid = false;
