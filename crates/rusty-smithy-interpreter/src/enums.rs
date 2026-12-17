@@ -41,10 +41,20 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         for (root, source, origin) in ordered {
-            let (Origin::Named(shape), ResolvedShape::Enum(kind, members)) =
-                (origin, &self.shapes[root])
+            let resolved = &self.shapes[root];
+            let (Origin::Named(shape), ResolvedShape::Enum(kind, members)) = (origin, resolved)
             else {
                 continue;
+            };
+            // Mixed enums may need a local name scan to locate an effective member.
+            let locate = |index: usize| {
+                let id = format!("{root}${}", members[index].name);
+                crate::traits::location(origins, &id, ENUM_VALUE).unwrap_or_else(|| {
+                    let span = origin
+                        .local_member(resolved, index)
+                        .map_or(&shape.name.span, |m| &m.name.span);
+                    SourceRange::new(source, span)
+                })
             };
             let mut values = EnumValues::new(*kind);
             for (i, member) in members.iter().enumerate() {
@@ -53,18 +63,11 @@ impl Model {
                     .traits
                     .get(&id)
                     .and_then(|traits| traits.get(ENUM_VALUE));
-                let primary =
-                    crate::traits::location(origins, &id, ENUM_VALUE).unwrap_or_else(|| {
-                        let span = origin
-                            .local_member(&self.shapes[root], i)
-                            .map_or(&shape.name.span, |m| &m.name.span);
-                        SourceRange::new(source, span)
-                    });
-                if let Err((kind, related)) = values.check(&id, value, primary.clone()) {
+                if let Err((kind, related)) = values.check(&id, value, i) {
                     emit(Diagnostic {
                         kind,
-                        primary,
-                        related: related.cloned(),
+                        primary: locate(i),
+                        related: related.copied().map(locate),
                     })?;
                 }
             }

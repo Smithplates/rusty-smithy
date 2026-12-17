@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use rusty_smithy_ast::{EnumKind, Lifecycle, SimpleType};
 use rusty_smithy_interpreter::{
-    MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedResource, ResolvedService,
-    ResolvedShape, Traits,
+    DiagnosticKind, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedResource,
+    ResolvedService, ResolvedShape, Traits, normalize_trait_value,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -26,11 +26,13 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
         traits: BTreeMap::new(),
     };
     let mut parents = BTreeMap::new();
+    let mut empty_applies = Vec::new();
     for (id, raw) in root.object_or_empty("shapes")?.0 {
-        read_entry(raw.get(), &id, &mut model, &mut parents)
+        read_entry(raw.get(), &id, &mut model, &mut parents, &mut empty_applies)
             .map_err(|error| format!("shape {id:?}: {error}"))?;
     }
     model.expand_mixins(&parents).map_err(|e| e.to_string())?;
+    crate::validate_model(&model, &empty_applies)?;
     Ok(model)
 }
 
@@ -39,22 +41,26 @@ fn read_entry(
     id: &str,
     model: &mut Model,
     parents: &mut BTreeMap<String, Vec<String>>,
+    empty_applies: &mut Vec<String>,
 ) -> Result<(), String> {
     let shape: InputObject<'_> = parse(json)?;
     let kind: String = shape.require("type")?;
     let has_traits = shape.read_traits(id, &mut model.traits)?;
     if kind == "apply" {
         shape.check_fields(&["type", "traits"])?;
-        if !id.contains('$') || !has_traits {
-            return Err("apply requires a member ID and nonempty traits".into());
+        if !id.contains('$') {
+            return Err("apply requires a member ID".into());
+        }
+        if !has_traits {
+            empty_applies.push(id.to_owned());
         }
         return Ok(());
     }
     if let Some(references) = shape.field::<Vec<InputObject<'_>>>("mixins")? {
-        let mut targets = Vec::with_capacity(references.len());
-        for reference in references {
-            targets.push(reference.reference()?);
-        }
+        let targets = references
+            .iter()
+            .map(InputObject::reference)
+            .collect::<Result<_, _>>()?;
         drop(parents.insert(id.to_owned(), targets));
     }
     let resolved = read_shape(shape, &kind, id, &mut model.traits)?;
@@ -81,9 +87,7 @@ fn read_shape(
                 "rename",
             ])?;
             return Ok(ResolvedShape::Service(ResolvedService {
-                version: shape
-                    .field::<String>("version")?
-                    .filter(|version| !version.is_empty()),
+                version: shape.field("version")?,
                 operations: shape.references("operations")?,
                 resources: shape.references("resources")?,
                 errors: shape.references("errors")?,
@@ -260,8 +264,20 @@ impl<'a> InputObject<'a> {
         }
         let existing = traits.entry(target.to_owned()).or_default();
         for (id, value) in values {
-            if existing.insert(id, value).is_some() {
-                return Err(format!("duplicate trait on {target}"));
+            let value = normalize_trait_value(&id, value);
+            match existing.entry(id) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert(value);
+                }
+                Entry::Occupied(mut entry) => {
+                    if !entry.get_mut().merge(value) {
+                        return Err(DiagnosticKind::TraitConflict {
+                            target: target.to_owned(),
+                            trait_id: entry.key().clone(),
+                        }
+                        .to_string());
+                    }
+                }
             }
         }
         Ok(true)

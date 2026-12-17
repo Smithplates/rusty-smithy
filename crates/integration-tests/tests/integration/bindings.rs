@@ -3,16 +3,18 @@ use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::from_json_ast;
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace ns\n";
 
-#[test_case("structure S", ""; "named structure")]
-#[test_case("operation O {input := @sensitive", "}"; "annotated inline input")]
-#[test_case("operation O {output :=", "}"; "inline output")]
+#[test_case("structure S ", ""; "named structure")]
+#[test_case("operation O {input := @sensitive ", "}"; "annotated inline input")]
+#[test_case("operation O {output :=\t", "}"; "inline output with tab")]
+#[test_case("operation O {input := @sensitive()\n\t", "}"; "annotated inline input with indentation")]
 fn preserves_binding_and_elision(prefix: &str, suffix: &str) {
     let source =
-        format!("{HEADER}// café\r\n{prefix} for\tother#R {{ @required $id, $code }}{suffix}");
+        format!("{HEADER}// café\r\n{prefix}for\tother#R {{ @required $id, $code }}{suffix}");
     let doc = parse_document(&source).unwrap();
     let StatementKind::Shape(shape) = &doc.statements.last().unwrap().kind else {
         panic!()
@@ -52,6 +54,12 @@ fn preserves_binding_and_elision(prefix: &str, suffix: &str) {
 #[test_case("operation O for R {}", "for"; "operation binding")]
 #[test_case("structure S with [M] for R {}", "for"; "resource must precede mixins")]
 #[test_case("operation O {output := with [M] for R {}}", "for"; "inline binding order")]
+#[test_case("operation O {input :=for R {$id } }", "for"; "inline binding without space")]
+#[test_case("operation O {input := @sensitive()for R {$id } }", "for"; "inline binding without space after trait")]
+#[test_case("operation O {input := @sensitive()\nfor R {$id } }", "for"; "newline alone before inline binding")]
+#[test_case("operation O {input :=,for R {$id } }", "for"; "comma alone before inline binding")]
+#[test_case("structure S for R {x: String$id}", "$"; "dollar adjacent to explicit target")]
+#[test_case("structure S for R {@required$id}", "}"; "dollar adjacent to bare trait")]
 fn rejects_invalid_syntax(body: &str, token: &str) {
     let source = format!("{HEADER}{body}");
     let error = parse_document(&source).unwrap_err();
@@ -61,6 +69,8 @@ fn rejects_invalid_syntax(body: &str, token: &str) {
 
 #[test_case("structure S", "$id other: Integer", "id: Key other: Integer"; "subset and order")]
 #[test_case("structure S", "id: Integer", "id: Integer"; "explicit target wins")]
+#[test_case("structure S", "x: String $id", "x: String id: Key"; "dollar separated from explicit target")]
+#[test_case("structure S", "@required()$id", "@required id: Key"; "dollar adjacent to parenthesized trait")]
 #[test_case("list S", "$member", "member: Key"; "list member")]
 #[test_case("map S", "$key value: String", "key: Key value: String"; "map key")]
 #[test_case("union S", "$id", "id: Key"; "union variant")]
@@ -96,15 +106,30 @@ fn resolves_in_resource_scope(import: &str, target: &str) {
     assert_eq!(model.shapes["ns#S"].members()[0].target, target);
 }
 
+#[test_case("structure S for R {$id}\nresource R {identifiers: {id: Key}}\nenum Key { One = \"one\"\n}", "S", "Key"; "forward string enum identifier")]
+#[test_case("@readonly operation Read {\noutput := for R {$id}\n}\nresource R {properties: {id: Data} read: Read}\nstructure Data {}", "ReadOutput", "Data"; "forward aggregate property")]
+fn binds_eligible_targets_before_they_are_resolved(body: &str, shape: &str, target: &str) {
+    let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
+    let model = assemble(&[("api", &doc)]).unwrap();
+    assert_eq!(
+        model.shapes[&format!("ns#{shape}")].members()[0].target,
+        format!("ns#{target}")
+    );
+}
+
 #[test_case("structure S for Missing {}", "Missing", &Kind::UnknownTarget("ns#Missing".into()); "missing without elisions")]
 #[test_case("structure S for String {$id}", "String", &Kind::InvalidRelationship { property: "for", target: "smithy.api#String".into() }; "prelude is not a resource")]
 #[test_case("structure S {$id}", "$id", &Kind::MissingElision("id".into()); "unbound")]
 #[test_case("list S {$member}", "$member", &Kind::MissingElision("member".into()); "unresolved is not absent")]
 #[test_case("union S {$id}", "$id", &Kind::MissingElision("id".into()); "unresolved is not empty")]
-#[test_case("@mixin structure M {id: String}\nstructure S with [M] {$Id}", "$Id", &Kind::MissingElision("Id".into()); "case sensitive mixin lookup")]
 #[test_case("@mixin resource M {}\nstructure S for M {}", "M", &Kind::MixinTarget("ns#M".into()); "direct resource mixin binding")]
 #[test_case("operation O {input := for R {$Id}}\nresource R {identifiers: {id: String}}", "$Id", &Kind::MissingElision("Id".into()); "case sensitive inline lookup")]
 #[test_case("operation O {output := for R {$missing}}\nresource R {}", "$missing", &Kind::MissingElision("missing".into()); "missing output property")]
+#[test_case("structure S with [Unknown] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown mixin")]
+#[test_case("operation O {input := with [Unknown] {$id}}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown inline mixin")]
+#[test_case("@mixin structure M with [Unknown] {}\nstructure S with [M] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown ancestor mixin")]
+#[test_case("resource R {identifiers: {id: String}}\nstructure S for R with [Unknown] {$id}", "Unknown", &Kind::UnknownTarget("ns#Unknown".into()); "unknown mixin with valid resource binding")]
+#[test_case("@mixin structure M {}\nstructure S with [M] {$missing}", "$missing", &Kind::MissingElision("missing".into()); "valid mixin missing name")]
 fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
     let source = format!("{HEADER}// café\r\n{body}");
     let doc = parse_document(&source).unwrap();
@@ -123,10 +148,64 @@ fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
     );
 }
 
-#[test_case("structure S for R {$id}\nresource R {identifiers: {id: Unit}}", "$id"; "inferred unit")]
-#[test_case("structure S for R {$missing, x: Unit}\nresource R {}", "Unit"; "explicit after failed elision")]
-fn locates_invalid_unit(body: &str, token: &str) {
-    let source = format!("{HEADER}{body}");
+#[test_case("structure M {}", &Kind::NotAMixin("ns#M".into()); "not a mixin")]
+#[test_case("@mixin list M {member: String}", &Kind::MixinKind("ns#M".into()); "wrong kind")]
+fn invalid_mixin_keeps_its_diagnostic(parent: &str, kind: &Kind) {
+    let doc = parse_document(&format!("{HEADER}{parent}\nstructure S with [M] {{$id}}")).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [missing, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(missing.kind, Kind::MissingElision("id".into()));
+    assert_eq!(&invalid.kind, kind);
+}
+
+#[test]
+fn mixin_lookup_reports_mismatched_case_at_elision() {
+    let source = format!("{HEADER}@mixin structure M {{id: String}}\nstructure S with [M] {{$Id}}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [elision, case] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(elision.kind, Kind::MissingElision("Id".into()));
+    assert_eq!(&source[elision.primary.span.clone()], "$Id");
+    assert_eq!(assemble(&files).unwrap_err().span, elision.primary.span);
+    assert_eq!(
+        case.kind,
+        Kind::MemberCaseConflict("ns#S$Id".into(), "ns#S$id".into())
+    );
+    assert_eq!(&source[case.primary.span.clone()], "Id");
+}
+
+#[test_case("Get", Some("other#Get"); "imported leaf")]
+#[test_case("other#Get", None; "absolute leaf")]
+fn locates_invalid_explicit_leaf(target: &str, import: Option<&str>) {
+    let use_clause = import.map_or_else(String::new, |id| format!("use {id}\n"));
+    let source = format!("{HEADER}{use_clause}structure S {{id: {target}}}");
+    let doc = parse_document(&source).unwrap();
+    let other = parse_document("namespace other\noperation Get {}").unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc), ("other", &other)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.kind, Kind::InvalidMemberTarget("other#Get".into()));
+    assert_eq!(finding.primary.source, "api");
+    assert_eq!(&source[finding.primary.span.clone()], target);
+    assert_eq!(
+        finding.related.as_ref().map(|related| {
+            assert_eq!(related.source, "api");
+            &source[related.span.clone()]
+        }),
+        import
+    );
+}
+
+#[test]
+fn locates_explicit_unit_after_failed_elision() {
+    let source = format!("{HEADER}structure S for R {{$missing, x: Unit}}\nresource R {{}}");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
     let finding = report
@@ -134,7 +213,7 @@ fn locates_invalid_unit(body: &str, token: &str) {
         .iter()
         .find(|d| matches!(d.kind, Kind::UnitTarget(_)))
         .unwrap();
-    assert_eq!(&source[finding.primary.span.clone()], token);
+    assert_eq!(&source[finding.primary.span.clone()], "Unit");
 }
 
 #[test_case("Integer", true; "contradictory candidates")]
@@ -167,6 +246,149 @@ fn distinguishes_elision_conflicts_from_invalid_resource_fields(property: &str, 
     }
 }
 
+#[test_case("Unknown", "String"; "unknown identifier")]
+#[test_case("String", "Unknown"; "unknown property")]
+#[test_case("Unknown", "Missing"; "both unknown")]
+fn locates_unknown_resource_candidates_at_the_declaration(identifier: &str, property: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: {identifier}}} properties: {{id: {property}}}}}\nstructure S for R {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let unknown: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter_map(|finding| match &finding.kind {
+            Kind::UnknownTarget(id) => {
+                let token = &source[finding.primary.span.clone()];
+                assert_eq!(finding.primary.source, "api");
+                assert_eq!(id, &format!("ns#{token}"));
+                Some(token)
+            }
+            Kind::ConflictingElision { .. } | Kind::MissingElision(_) => panic!("{finding:?}"),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = [identifier, property]
+        .into_iter()
+        .filter(|&target| target != "String")
+        .collect();
+    assert_eq!(unknown, expected);
+}
+
+#[test_case("identifiers", "Op", "operation Op {}", &Kind::InvalidRelationship {property: "identifiers", target: "ns#Op".into()}; "forward operation identifier")]
+#[test_case("properties", "Op", "operation Op {}", &Kind::InvalidRelationship {property: "properties", target: "ns#Op".into()}; "forward operation property")]
+#[test_case("identifiers", "Integer", "", &Kind::InvalidRelationship {property: "identifiers", target: "smithy.api#Integer".into()}; "non-string prelude identifier")]
+#[test_case("identifiers", "Unit", "", &Kind::InvalidRelationship {property: "identifiers", target: "smithy.api#Unit".into()}; "unit identifier")]
+#[test_case("properties", "Unit", "", &Kind::InvalidRelationship {property: "properties", target: "smithy.api#Unit".into()}; "unit property")]
+#[test_case("properties", "Service", "service Service {}", &Kind::InvalidRelationship {property: "properties", target: "ns#Service".into()}; "forward service property")]
+#[test_case("properties", "Child", "resource Child {}", &Kind::InvalidRelationship {property: "properties", target: "ns#Child".into()}; "resource property")]
+#[test_case("properties", "OpOutput", "operation Op {output := {}}", &Kind::InvalidRelationship {property: "properties", target: "ns#OpOutput".into()}; "forward generated output property")]
+#[test_case("properties", "Input", "@mixin @input structure Base {}\nstructure Input with [Base] {}", &Kind::InvalidRelationship {property: "properties", target: "ns#Input".into()}; "forward inherited input property")]
+#[test_case("identifiers", "Input", "@input string Input", &Kind::InvalidRelationship {property: "identifiers", target: "ns#Input".into()}; "string marked as input")]
+#[test_case("properties", "M", "@mixin string M", &Kind::MixinTarget("ns#M".into()); "mixin property")]
+#[test_case("identifiers", "M", "@mixin string M", &Kind::MixinTarget("ns#M".into()); "mixin identifier")]
+#[test_case("properties", "required", "", &Kind::InvalidRelationship {property: "properties", target: "smithy.api#required".into()}; "prelude trait property")]
+#[test_case("identifiers", "Custom", "@trait string Custom", &Kind::InvalidRelationship {property: "identifiers", target: "ns#Custom".into()}; "forward trait identifier")]
+#[test_case("properties", "smithy.api#NonEmptyString", "", &Kind::UnknownTarget("smithy.api#NonEmptyString".into()); "private prelude property")]
+fn rejects_ineligible_resource_candidates(
+    role: &str,
+    target: &str,
+    definition: &str,
+    expected: &Kind,
+) {
+    let other_role = if role == "identifiers" {
+        "properties"
+    } else {
+        "identifiers"
+    };
+    let source = format!(
+        "{HEADER}structure S for R {{$id}}\nresource R {{{role}: {{id: {target}}} {other_role}: {{id: String}}}}\n{definition}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let first = &report.diagnostics[0];
+    assert_eq!(&first.kind, expected, "{report:?}");
+    assert_eq!(first.primary.source, "api");
+    assert_eq!(&source[first.primary.span.clone()], target);
+    assert_eq!(
+        assemble(&[("api", &doc)]).unwrap_err().span,
+        first.primary.span
+    );
+    assert!(!report.diagnostics.iter().any(|finding| matches!(
+        finding.kind,
+        Kind::ConflictingElision { .. } | Kind::MissingElision(_)
+    )));
+}
+
+const SYNTHETIC_LIST: &str = "_Syntheticlist_tsmithy_dapi_hString";
+
+#[test_case(true; "resource first")]
+#[test_case(false; "inline collection first")]
+fn rejects_synthetic_resource_target_in_public_ast(resource_first: bool) {
+    let resource = format!("resource R {{properties: {{id: {SYNTHETIC_LIST}}} read: Get}}");
+    let operation = "@readonly operation Get {output := {id: String}}";
+    let declarations = if resource_first {
+        [&resource, operation]
+    } else {
+        [operation, &resource]
+    };
+    let source = format!(
+        "{HEADER}{}\nstructure View for R {{$id}}",
+        declarations.join("\n")
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let operation_index = usize::from(resource_first) + 2;
+    let StatementKind::Shape(operation) = &mut doc.statements[operation_index].kind else {
+        panic!("expected Get")
+    };
+    let ShapeKind::Operation(properties) = &mut operation.kind else {
+        panic!("expected operation")
+    };
+    let OperationPropertyKind::Output(OperationIo::Inline(output)) = &mut properties[0].kind else {
+        panic!("expected inline output")
+    };
+    let ShapeKind::Structure { members, .. } = &mut output.kind else {
+        panic!("expected output structure")
+    };
+    let target = &mut members[0].target;
+    *target = Target::List {
+        span: target.span().unwrap().clone(),
+        member: Box::new(target.clone()),
+    };
+
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none(), "{report:?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        finding.kind,
+        Kind::UnknownTarget(format!("ns#{SYNTHETIC_LIST}"))
+    );
+    assert_eq!(finding.primary.source, "api");
+    assert_eq!(&source[finding.primary.span.clone()], SYNTHETIC_LIST);
+    assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+}
+
+#[test]
+fn json_resource_can_reference_explicit_synthetic_collection() {
+    let json = r#"{"smithy":"2","shapes":{
+        "ns#R":{"type":"resource","properties":{"id":{"target":"ns#_Syntheticlist_tsmithy_dapi_hString"}},"read":{"target":"ns#Get"}},
+        "ns#Get":{"type":"operation","output":{"target":"ns#GetOutput"},"traits":{"smithy.api#readonly":{}}},
+        "ns#GetOutput":{"type":"structure","members":{"id":{"target":"ns#_Syntheticlist_tsmithy_dapi_hString"}}},
+        "ns#_Syntheticlist_tsmithy_dapi_hString":{"type":"list","member":{"target":"smithy.api#String"},"traits":{"smithy.api#synthetic":{}}}
+    }}"#;
+    let model = from_json_ast(json).unwrap();
+    assert_eq!(
+        model.shapes["ns#GetOutput"].members()[0].target,
+        format!("ns#{SYNTHETIC_LIST}")
+    );
+}
+
 #[test_case("string R", Severity::Error; "wrong kind")]
 #[test_case("@private resource R {}", Severity::Danger; "private across namespaces")]
 #[test_case("@mixin @private resource Base {}\nresource R with [Base] {}", Severity::Danger; "inherited private resource")]
@@ -184,6 +406,159 @@ fn links_invalid_resource_declaration(body: &str, severity: Severity) {
     let related = finding.related.as_ref().unwrap();
     assert_eq!(related.source, "data");
     assert_eq!(&other[related.span.clone()], "R");
+}
+
+#[test_case("ns", "structure S for data#R {$id}", "identifiers", "@private string Key"; "cross namespace identifier")]
+#[test_case("ns", "operation S {input := for data#R {$id}}", "identifiers", "@private string Key"; "cross namespace inline input")]
+#[test_case(
+    "ns", "@mixin structure Fields {id: String}\nstructure S for data#R with [Fields] {$id}", "properties",
+    "@mixin @private structure Base {}\nstructure Key with [Base] {}";
+    "cross namespace inherited private property"
+)]
+#[test_case("data", "structure S for data#R {$id}", "identifiers", "@private string Key"; "same namespace private target")]
+fn checks_elided_target_visibility(namespace: &str, body: &str, role: &str, definition: &str) {
+    let source = format!("namespace {namespace}\n{body}");
+    let api = parse_document(&source).unwrap();
+    let read = if role == "properties" {
+        "read: Read"
+    } else {
+        ""
+    };
+    let data = parse_document(&format!(
+        "namespace data\n{definition}\nresource R {{{role}: {{id: Key}} {read}}}\n\
+         @readonly operation Read {{output := {{id: Key}}}}"
+    ))
+    .unwrap();
+    let files = [("api", &api), ("data", &data)];
+    if namespace == "data" {
+        let model = assemble(&files).unwrap();
+        assert_eq!(model.shapes["data#S"].members()[0].target, "data#Key");
+    } else {
+        let report = assemble_with_diagnostics(&files);
+        assert!(report.model.is_none(), "{report:?}");
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(finding.kind, Kind::PrivateTarget("data#Key".into()));
+        assert_eq!(finding.primary.source, "api");
+        assert_eq!(&source[finding.primary.span.clone()], "$id");
+        let binding = finding.related.as_ref().unwrap();
+        assert_eq!(binding.source, "api");
+        assert_eq!(&source[binding.span.clone()], "data#R");
+        assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+    }
+}
+
+#[test_case("structure S with [data#Fields] {$id}", "api", "$id"; "local elision from resource mixin")]
+#[test_case("structure S with [data#Explicit] {$id}", "api", "$id"; "local elision from explicit parent target")]
+#[test_case("structure S for data#R {id: data#Key}", "api", "data#Key"; "absolute resource bound explicit leaf")]
+#[test_case("use data#Key\nstructure S for data#R {id: Key}", "api", "Key"; "imported resource bound explicit leaf")]
+#[test_case("operation O {output := for data#R {id: data#Key} }", "api", "data#Key"; "resource bound explicit inline output")]
+#[test_case("structure S {id: data#Key}", "api", "data#Key"; "unbound explicit leaf")]
+#[test_case("structure S for data#R with [data#Fields] {id: data#Key}", "api", "data#Key"; "same private explicit and mixin target")]
+#[test_case("structure S for data#R {id: data#Derived}", "api", "data#Derived"; "explicit leaf with inherited private trait")]
+#[test_case("structure S with [data#Explicit] {id: data#Key}", "api", "data#Key"; "explicit override of private target")]
+#[test_case("use data#Key\noperation O {input := with [data#Nested] {id: Key}}", "api", "Key"; "imported explicit override in inline input")]
+#[test_case("structure S with [data#Fields] {}", "data", "$id"; "inherited only from resource mixin")]
+#[test_case("structure S with [data#Explicit] {}", "data", "id"; "inherited only from explicit parent target")]
+#[test_case("operation O {input := with [data#Nested] {$id}}", "api", "$id"; "nested mixin in inline input")]
+#[test_case("structure S for data#R with [data#Fields] {$id}", "api", "$id"; "same private resource and mixin target")]
+#[test_case("resource Empty {}\nstructure S for Empty with [data#Fields] {$id}", "api", "$id"; "private mixin target with no resource field")]
+#[test_case("resource Empty {}\noperation O {input := for Empty with [data#Explicit] {$id}}", "api", "$id"; "private mixin target in inline input with no resource field")]
+fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str) {
+    let api = format!("namespace api\n{body}");
+    let data = "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
+                @mixin structure Fields for R {$id}\n@mixin structure Explicit {id: Key}\n\
+                @mixin structure Nested with [Fields] {}\n\
+                @mixin @private string Base\nstring Derived with [Base]";
+    let api_doc = parse_document(&api).unwrap();
+    let data_doc = parse_document(data).unwrap();
+    let files = [("api", &api_doc), ("data", &data_doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none(), "{report:?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    let private = if token == "data#Derived" {
+        "Derived"
+    } else {
+        "Key"
+    };
+    assert_eq!(finding.kind, Kind::PrivateTarget(format!("data#{private}")));
+    assert_eq!(finding.primary.source, file);
+    let source = if file == "api" { &api } else { data };
+    assert_eq!(&source[finding.primary.span.clone()], token);
+    if file == "api" {
+        assert_eq!(finding.primary.span.start, api.rfind(token).unwrap());
+    }
+    let related = finding.related.as_ref().unwrap();
+    if token == "$id" && body.contains("for data#R") {
+        assert_eq!(related.source, "api");
+        assert_eq!(&api[related.span.clone()], "data#R");
+    } else {
+        assert_eq!(related.source, "data");
+        assert_eq!(related.span.start, data.find(private).unwrap());
+        assert_eq!(&data[related.span.clone()], private);
+    }
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, file);
+    assert_eq!(error.span, finding.primary.span);
+}
+
+#[test_case("structure S for R {id: Key}"; "relative leaf")]
+#[test_case("structure S for R {id: data#Key}"; "absolute leaf")]
+#[test_case("structure S for R with [Fields] {id: Key}"; "agreeing mixin leaf")]
+fn allows_explicit_private_targets_in_same_namespace(body: &str) {
+    let api = parse_document(&format!("namespace data\n{body}")).unwrap();
+    let data = parse_document(
+        "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
+         @mixin structure Fields for R {$id}",
+    )
+    .unwrap();
+    let model = assemble(&[("api", &api), ("data", &data)]).unwrap();
+    assert_eq!(model.shapes["data#S"].members()[0].target, "data#Key");
+}
+
+#[test_case("identifiers: {id: Unknown}", &Kind::UnknownTarget("ns#Unknown".into()), "Unknown"; "unknown resource field")]
+#[test_case("identifiers: {id: Integer}", &Kind::InvalidRelationship { property: "identifiers", target: "smithy.api#Integer".into() }, "Integer"; "wrong resource field kind")]
+fn checks_recovered_mixin_target_visibility(field: &str, resource_error: &Kind, token: &str) {
+    let api = format!("{HEADER}resource R {{{field}}}\nstructure S for R with [data#Keys] {{$id}}");
+    let data = "namespace data\n@private string Key\n@mixin structure Keys {id: Key}";
+    let api_doc = parse_document(&api).unwrap();
+    let data_doc = parse_document(data).unwrap();
+    let files = [("api", &api_doc), ("data", &data_doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [privacy, resource] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(privacy.kind, Kind::PrivateTarget("data#Key".into()));
+    assert_eq!(privacy.primary.source, "api");
+    assert_eq!(&api[privacy.primary.span.clone()], "$id");
+    let related = privacy.related.as_ref().unwrap();
+    assert_eq!(related.source, "data");
+    assert_eq!(related.span.start, data.find("Key").unwrap());
+    assert_eq!(&data[related.span.clone()], "Key");
+    assert_eq!(&resource.kind, resource_error);
+    assert_eq!(resource.primary.source, "api");
+    assert_eq!(&api[resource.primary.span.clone()], token);
+    assert_eq!(assemble(&files).unwrap_err().span, privacy.primary.span);
+}
+
+#[test_case("structure S with [Unknown] {x: Missing}"; "named structure")]
+#[test_case("operation O {input := with [Unknown] {x: Missing}}"; "inline input")]
+fn reports_shape_resolution_before_buffered_parent_findings(body: &str) {
+    let source = format!("{HEADER}{body}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [member, parent] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(member.kind, Kind::UnknownTarget("ns#Missing".into()));
+    assert_eq!(parent.kind, Kind::UnknownTarget("ns#Unknown".into()));
+    assert_eq!(&source[member.primary.span.clone()], "Missing");
+    assert_eq!(&source[parent.primary.span.clone()], "Unknown");
+    assert_eq!(assemble(&files).unwrap_err().span, member.primary.span);
 }
 
 #[test_case("structure S with [A B]", "B"; "two inherited targets")]
@@ -215,6 +590,201 @@ fn conflicting_sources_point_to_elision(header: &str, parent: &str) {
         &source[finding.related.as_ref().unwrap().span.clone()],
         parent
     );
+}
+
+#[test_case("with [A B]"; "unit and string mixins")]
+#[test_case("for R with [A]"; "unit mixin and string resource identifier")]
+fn reports_conflict_between_resolved_unit_and_string(clause: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure A {{id: Unit}}\n\
+         @mixin structure B {{id: String}}\n\
+         resource R {{identifiers: {{id: String}}}}\n\
+         structure S {clause} {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [conflict, invalid_unit] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        conflict.kind,
+        Kind::ConflictingElision {
+            member: "id".into(),
+            first: "smithy.api#Unit".into(),
+            second: "smithy.api#String".into(),
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "$id");
+    assert_eq!(invalid_unit.kind, Kind::UnitTarget("ns#A$id".into()));
+    assert_eq!(&source[invalid_unit.primary.span.clone()], "Unit");
+    assert_eq!(assemble(&files).unwrap_err().span, conflict.primary.span);
+}
+
+#[test]
+fn inherited_input_is_not_a_resource_elision_candidate() {
+    let source = format!(
+        "{HEADER}@mixin @input structure Base {{}}\n\
+         structure Input with [Base] {{}}\n\
+         resource R {{properties: {{id: Input}}}}\n\
+         @mixin structure M {{id: String}}\n\
+         structure S for R with [M] {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [finding, unused] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        finding.kind,
+        Kind::InvalidRelationship {
+            property: "properties",
+            target: "ns#Input".into()
+        }
+    );
+    assert_eq!(unused.kind, Kind::InvalidResourceField("id".into()));
+    assert_eq!(&source[finding.primary.span.clone()], "Input");
+    assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+}
+
+#[test]
+fn chained_inherited_input_is_not_a_resource_elision_candidate() {
+    let source = format!(
+        "{HEADER}@mixin @input structure Mark {{id: String}}\n\
+         structure Input with [Mark] {{}}\n\
+         resource A {{properties: {{id: Input}}}}\n\
+         structure Derived for A with [Mark] {{$id}}\n\
+         resource B {{properties: {{id: Derived}}}}\n\
+         @mixin structure Fields {{id: String}}\n\
+         structure S for B with [Fields] {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none(), "{report:?}");
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(&source[error.span.clone()], "Input");
+    assert_eq!(error.span, report.diagnostics[0].primary.span);
+    assert!(report.diagnostics.iter().any(|finding| matches!(
+        &finding.kind,
+        Kind::InvalidRelationship { property: "properties", target }
+            if target == "ns#Derived" && &source[finding.primary.span.clone()] == "Derived"
+    )));
+    assert!(!report.diagnostics.iter().any(|finding| matches!(
+        finding.kind,
+        Kind::ConflictingElision { .. } | Kind::MissingElision(_)
+    )));
+}
+
+#[test]
+fn recursive_resource_property_converges() {
+    let doc = parse_document(&format!(
+        "{HEADER}resource R {{properties: {{id: S}} read: Read}}\n\
+         @readonly operation Read {{output := {{id: S}}}}\n\
+         @mixin @sensitive structure Fields {{}}\n\
+         structure S for R with [Fields] {{$id}}"
+    ))
+    .unwrap();
+    let model = assemble(&[("api", &doc)]).unwrap();
+    assert_eq!(model.shapes["ns#S"].members()[0].target, "ns#S");
+    assert!(model.traits["ns#S"].contains_key("smithy.api#sensitive"));
+}
+
+#[test]
+fn inconsistent_marker_cycle_terminates() {
+    let source = format!(
+        "{HEADER}@mixin @input structure Fields {{id: Integer}}\n\
+         resource R {{identifiers: {{id: String}} properties: {{id: S}}}}\n\
+         structure S for R with [Fields] {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none(), "{report:?}");
+    let finding = &report.diagnostics[0];
+    assert_eq!(finding.kind, Kind::UnstableMixinTargets("ns#S".into()));
+    assert_eq!(&source[finding.primary.span.clone()], "S");
+    assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+}
+
+#[test_case("structure S for R with [M] {$id}"; "resource-bound consumer")]
+#[test_case("structure S with [Keys M] {$id}"; "elided mixin consumer")]
+fn conflicting_elision_blocks_inherited_input_trait(consumer: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}}}}\n\
+         @mixin structure Keys for R {{$id}}\n\
+         @mixin @input structure M {{id: Integer}}\n\
+         {consumer}\nstructure View {{value: S}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(finding.kind, Kind::ConflictingElision { .. }));
+    assert_eq!(&source[finding.primary.span.clone()], "$id");
+    assert_eq!(&source[finding.related.as_ref().unwrap().span.clone()], "M");
+}
+
+#[test_case("structure S for R with [A] {$id}", None; "unresolved resource target")]
+#[test_case("structure S with [U A] {$id}", None; "unresolved first parent")]
+#[test_case("structure S with [A U] {$id}", None; "unresolved later parent")]
+#[test_case("structure S with [U A A2] {$id}", None; "resolved parents agree")]
+#[test_case("structure S with [U A B] {$id}", Some(("smithy.api#Integer", "B")); "resolved parents conflict")]
+#[test_case("structure S for V with [U A] {$id}", Some(("ns#Key", "A")); "resolved parent conflicts with resource")]
+#[test_case("@mixin structure L with [U] {id: String}\nstructure S with [L B] {$id}", Some(("smithy.api#Integer", "B")); "local resolved target inherited through failed parent")]
+fn compares_only_resolved_targets(body: &str, conflict: Option<(&str, &str)>) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: Unknown}}}}
+resource V {{identifiers: {{id: Key}}}}
+string Key
+@mixin structure U {{id: Unknown}}
+@mixin structure A {{id: String}}
+@mixin structure A2 {{id: String}}
+@mixin structure B {{id: Integer}}
+{body}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    assert!(report.diagnostics.iter().any(|d| matches!(
+        &d.kind, Kind::UnknownTarget(target) if target == "ns#Unknown"
+    )));
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, Kind::MixinConflict(_))),
+        "{report:?}"
+    );
+    let conflicts: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, Kind::ConflictingElision { .. }))
+        .collect();
+    if let Some((target, parent)) = conflict {
+        let [finding] = conflicts.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            finding.kind,
+            Kind::ConflictingElision {
+                member: "id".into(),
+                first: "smithy.api#String".into(),
+                second: target.into(),
+            }
+        );
+        assert_eq!(&source[finding.primary.span.clone()], "$id");
+        assert_eq!(
+            &source[finding.related.as_ref().unwrap().span.clone()],
+            parent
+        );
+    } else {
+        assert!(conflicts.is_empty(), "{report:?}");
+    }
 }
 
 #[test_case("with [M]"; "single mixin")]

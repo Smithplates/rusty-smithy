@@ -334,6 +334,10 @@ impl Parser<'_> {
         if self.text() != "for" {
             return Ok(None);
         }
+        // Inline I/O may already have consumed the whitespace before `for`.
+        if !self.source[..self.current.span.start].ends_with([' ', '\t']) {
+            return Err(self.error("expected space before for"));
+        }
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after for")?;
         let first = self.expect(Kind::Identifier, "expected resource shape ID")?;

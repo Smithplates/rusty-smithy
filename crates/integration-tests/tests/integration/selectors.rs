@@ -148,6 +148,23 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 
 #[test_case("resource:test(-[put]->)", "@noReplace @mark resource S { put: Missing }", false; "custom and prelude share a missing put")]
 #[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
+#[test_case("operation:test(-[error]-> [trait|error])", "@mark operation S { errors: [Missing] }", false; "missing error guarantees trait presence")]
+#[test_case("operation:test(-[error]-> [trait|(length) >= 1])", "@mark operation S { errors: [Missing] }", false; "missing error guarantees one or more traits")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) >= 1]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot negate trait minimum")]
+#[test_case("operation:test(-[error]-> [trait|(length) > 0])", "@mark operation S { errors: [Missing] }", false; "missing error has positive trait count")]
+#[test_case("operation:test(-[error]-> [trait|(length) != 0])", "@mark operation S { errors: [Missing] }", false; "missing error has nonzero trait count")]
+#[test_case("operation:test(-[error]-> [trait|(length) = 1])", "@mark operation S { errors: [Missing] }", true; "missing error has no exact trait count")]
+#[test_case("operation:test(-[error]-> [trait|(length) != 2])", "@mark operation S { errors: [Missing] }", true; "missing error may have two traits")]
+#[test_case("operation:test(-[error]-> [trait|(length) != 1, 2])", "@mark operation S { errors: [Missing] }", false; "distinct inequalities cover every trait count")]
+#[test_case("operation:test(-[error]-> [trait|(length) != 1, 1])", "@mark operation S { errors: [Missing] }", true; "repeated inequality can miss the trait count")]
+#[test_case("operation:test(-[error]-> :not([trait|(length) != 1, 2]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive trait count alternatives")]
+#[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [Missing] }", true; "missing error has no known server value")]
+#[test_case("operation:test(-[error]-> [trait|(length) <= 1])", "@mark operation S { errors: [Missing] }", true; "missing error has no trait upper bound")]
+#[test_case("operation:test(-[error]-> [trait|(length) > 1])", "@mark operation S { errors: [Missing] }", true; "missing error need not have extra traits")]
+#[test_case("operation:test(-[error]-> :not([trait|error]))", "@mark operation S { errors: [Missing] }", true; "missing error cannot lack error trait")]
+#[test_case("operation:test(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", true; "missing error has no known client value")]
+#[test_case("service:test(-[error]-> [trait|smithy.api#error ?= true])", "@mark service S { errors: [Missing] }", false; "missing service error requires qualified trait")]
+#[test_case("operation:test(-[error]-> -[trait]-> [id=smithy.api#error])", "@mark operation S { errors: [Missing] }", false; "missing error exposes required trait edge")]
 #[test_case("operation:test(-[input]-> string)", "@mark operation S { input: Missing }", true; "required input kind cannot match")]
 #[test_case("structure:test(-[mixin]-> structure)", "@mark structure S with [Missing] {}", false; "missing direct mixin has the consumer kind")]
 #[test_case("structure:test(-[mixin]-> union)", "@mark structure S with [Missing] {}", true; "missing direct mixin cannot change kind")]
@@ -533,6 +550,12 @@ const RECURSIVE_MIXED_UNION: &str =
 #[test_case("structure:in(> :is(:root(string), member) member :root([id|name=T]))", "@mark structure S { x: String }\nstructure T {}", Some("example#S"); "a nonempty fixed suffix can miss the original input")]
 #[test_case("string:in(:recursive(:each(:root(blob[id|name=Missing]), :is(blob, string[trait|sensitive]) string :root([id|name=S]))))", "@sensitive @mark string S", None; "recursion reaches the gated suffix through the varying arm")]
 #[test_case("string:in(:recursive(:each(:root(blob[id|name=Missing]), :is(blob, string[trait|sensitive]) string :root([id|name=S]))))", "@mark string S", Some("example#S"); "recursion cannot treat a gated suffix as an unconditional result")]
+#[test_case("string:in(:is(:root(blob[id|name=Missing]), blob) :is(:root(string), string[trait|sensitive]) string)", MARKED_STRING, Some("example#S"); "empty mixed stage gates the second root")]
+#[test_case("string:in(:recursive(:is(blob :is(:root(string), string[trait|sensitive]) string, blob)))", MARKED_STRING, Some("example#S"); "recursive frontier misses gate")]
+#[test_case(&format!("string:in(:recursive(:is(string {MIXED_UNION} string, blob)))"), "string S\n@mark string X", Some("example#X"); "recursive gated root misses original input")]
+#[test_case(&format!("[id|name=X] :recursive(:is(string {MIXED_UNION} string, blob))"), "@mark string S\n@sensitive @mark string X", None; "recursive set retains gated root and local output")]
+#[test_case("string:in(:recursive(:is(string :root([id|name=A]), >)))", "@mark string X\nstructure A { x: X }", None; "gated seed reaches input through local edges")]
+#[test_case("string:in(:recursive(:is(string :root([id|name=A]), structure :root([id|name=X]))))", "@mark string X\nstructure A {}", None; "fixed closure reaches another gated seed")]
 fn mixed_union_predicate(selector: &str, body: &str, rejected: Option<&str>) {
     check_marked_selector(selector, body, rejected);
 }
@@ -600,6 +623,8 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("map:test(> [id|member=key] > string)", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved string enum map key matches string")]
 #[test_case("map:test(> [id|member=key] > :not(string))", "@mark map S { key: Key, value: String }\nstring Key", Some("example#S"); "resolved map key rejects negated string")]
 #[test_case("operation:test(-[error]-> structure)", "@mixin operation Base { errors: [Failure] }\n@error(\"client\") structure Failure {}\n@mark operation S with [Base] {}", None; "valid operation mixin supplies an error edge")]
+#[test_case("operation:test(-[error]-> [trait|error])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "resolved error has required trait")]
+#[test_case("operation:test(-[error]-> :not([trait|error]))", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "resolved error fails negated presence")]
 #[test_case("structure:test(> member > dataType)", "@mixin structure Base { x: String }\n@mark structure S with [Base] {}", None; "valid aggregate mixin supplies a member target")]
 #[test_case("[trait|'example#info']", NULL_DOCUMENT_TRAIT, None; "applied null document trait exists")]
 #[test_case("[trait|example#info ?= false]", NULL_DOCUMENT_TRAIT, None; "null document value is absent")]
@@ -622,6 +647,8 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("integer:in(:recursive(:is(:root(number), :root(string)) string))", "@mark integer N", Some("example#N"); "recursive union still filters by membership")]
 #[test_case("integer:not(:recursive(:is(blob :root(number), :root(number) blob)))", "@mark integer N", None; "empty inputs cannot restart nested roots")]
 #[test_case("[id=example#T] :recursive(:is(>)) string", MARKED_STRING, None; "input dependent recursion still takes multiple steps")]
+#[test_case("[id=example#S] :recursive(:recursive(>))", "@mark structure S { next: S }", None; "nested cycle emits its start")]
+#[test_case("[id=example#S] :recursive(:recursive(>))", "@mark structure S { next: String }", Some("example#S"); "nested closure excludes unreached start")]
 #[test_case("string:in(:is(:root(blob), string))", MARKED_STRING, None; "mixed union still evaluates input dependent arm")]
 #[test_case("[id=example#A] ~> [id=example#A]", SELF_CYCLE, Some("example#A"); "closure excludes its own start on a cycle")]
 #[test_case("structure ~> [id=example#A]", SELF_CYCLE, None; "closure includes a start reached from another start")]
@@ -671,12 +698,44 @@ fn check_marked_selector(selector: &str, body: &str, rejected: Option<&str>) {
 #[test_case("string:in(:each(string :recursive(:is(:root(string), string[trait|sensitive])), blob) string)"; "nested prefixed recursive arm with a shared suffix")]
 #[test_case("string:in(string :recursive(:each(:root(string), string[trait|sensitive])) string)"; "mixed recursion after a prefix with a suffix")]
 #[test_case("string:in(:is(:root(string), string[trait|sensitive]) string :root(string))"; "mixed prefix gates a fixed suffix")]
+#[test_case("string:in(:is(:root(blob[id|name=Missing]), string) :is(:root(string), string[trait|sensitive]) string)"; "consecutive mixed stages reach the second root")]
+#[test_case("string:in(:recursive(:is(string :is(:root(string), string[trait|sensitive]) string, blob)))"; "recursive frontier reaches gated root")]
 fn cached_root_membership_across_many_applications(selector: &str) {
     let mut body = String::new();
     for index in 0..2048 {
         writeln!(body, "@mark string S{index}").unwrap();
     }
     check_marked_selector(selector, &body, None);
+}
+
+fn nested_selector(depth: usize, prefix: &str, step: &str) -> String {
+    format!(
+        "{}{step}{}",
+        format!(":recursive({prefix}").repeat(depth),
+        ")".repeat(depth)
+    )
+}
+
+#[test_case(16, ""; "depth sixteen")]
+#[test_case(18, ""; "depth eighteen")]
+#[test_case(20, ""; "depth twenty")]
+#[test_case(30, "string "; "filtered closures do not reexpand starts")]
+fn nested_recursive_filter(depth: usize, prefix: &str) {
+    let selector = format!(
+        "[id=example#S] {}",
+        nested_selector(depth, prefix, "string")
+    );
+    check_marked_selector(&selector, "@mark string S", None);
+}
+
+#[test_case(14, "* "; "wildcard depth fourteen")]
+#[test_case(18, "* "; "wildcard depth eighteen")]
+#[test_case(30, "[id|namespace=example] "; "namespace filter depth thirty")]
+#[test_case(30, ":is(member, structure) "; "branching prefix depth thirty")]
+#[test_case(30, "> "; "neighbor prefix depth thirty")]
+fn nested_recursive_cycle(depth: usize, prefix: &str) {
+    let selector = format!("[id=example#S] {}", nested_selector(depth, prefix, ">"));
+    check_marked_selector(&selector, "@mark structure S { @mark next: S }", None);
 }
 
 #[test]
@@ -696,14 +755,15 @@ fn recursive_membership_misses_fixed_and_local_results() {
     );
 }
 
-#[test]
-fn overlapping_closures_across_many_starts() {
+#[test_case("structure ~> [id=example#End]"; "all structure starts")]
+#[test_case(&format!("[id=example#S2047] {} [id=example#End]", nested_selector(30, "[id|namespace=example] ", ">")); "nested filtered closures on a long path")]
+fn overlapping_closures_across_many_starts(selector: &str) {
     let mut body = String::from("@mark structure End {}\n");
     for index in 1..2048 {
         writeln!(body, "structure S{index} {{ tail: S{} }}", index - 1).unwrap();
     }
     body.push_str("structure S0 { tail: End }");
-    check_marked_selector("structure ~> [id=example#End]", &body, None);
+    check_marked_selector(selector, &body, None);
 }
 
 #[test]
