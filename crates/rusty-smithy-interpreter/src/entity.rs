@@ -72,21 +72,6 @@ impl ResolvedShape {
             _ => None,
         }
     }
-
-    pub(super) fn changes_entity_graph(&self, original: &Self) -> bool {
-        match (self, original) {
-            (Self::Service(a), Self::Service(b)) => {
-                a.operations != b.operations
-                    || a.resources != b.resources
-                    || a.errors != b.errors
-                    || a.rename != b.rename
-            }
-            (Self::Resource(a), Self::Resource(b)) => a != b,
-            (Self::Operation(a), Self::Operation(b)) => a != b,
-            (Self::Service(_) | Self::Resource(_) | Self::Operation(_), _) => true,
-            _ => false,
-        }
-    }
 }
 
 impl<'a> EntityRef<'a> {

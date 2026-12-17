@@ -348,14 +348,49 @@ fn normalizes_service_versions_in_both_writers(version: &str, expected_field: &s
 
 #[test_case(false; "empty version first")]
 #[test_case(true; "omitted version first")]
-fn reconciles_empty_and_omitted_versions(reverse: bool) {
+fn rejects_empty_and_omitted_versions(reverse: bool) {
     let empty = parse_document(&format!("{HEADER}service S {{version: \"\"}}")).unwrap();
     let omitted = parse_document(&format!("{HEADER}service S {{}}")).unwrap();
     let mut files = [("empty", &empty), ("omitted", &omitted)];
     if reverse {
         files.reverse();
     }
-    assert_eq!(assemble(&files).unwrap(), assemble(&files[..1]).unwrap());
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(
+        report.diagnostics[0].kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+}
+
+#[test_case(false; "omitted mixin version first")]
+#[test_case(true; "empty mixin version first")]
+fn rejects_distinct_service_overlays(reverse: bool) {
+    let omitted = parse_document(&format!("{HEADER}@mixin service A {{version: \"1\"}}\n@mixin service B {{}}\nservice S with [A B] {{}}")).unwrap();
+    let empty = parse_document(&format!(
+        "{HEADER}@mixin service B {{version: \"\"}}\nservice S with [A B] {{version: \"1\"}}"
+    ))
+    .unwrap();
+    let mut files = [("omitted", &omitted), ("empty", &empty)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::IncompatibleShape("example#B".into())),
+        "{report:?}"
+    );
+}
+
+#[test_case("a"; "same filename")]
+#[test_case("b"; "different filenames")]
+fn repeated_document_has_one_inline_input_owner(second: &str) {
+    let doc = parse_document(&format!("{HEADER}operation O {{input := {{}}}}")).unwrap();
+    let expected = assemble(&[("a", &doc), (second, &doc.clone())]).unwrap();
+    assert_eq!(assemble(&[("a", &doc), (second, &doc)]).unwrap(), expected);
 }
 
 #[test_case("operation O {}\noperation P {}\nservice S {operations: [O P]}", "service S {operations: [example#P O]}"; "service operation set")]
