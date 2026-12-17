@@ -43,6 +43,7 @@ enum Part<'a> {
     Text(&'a str),
     UnknownText,
     UnknownLength,
+    Unavailable,
     Traits(&'a Traits),
     Node(&'a Value),
     Length(usize),
@@ -57,7 +58,7 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
-    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) -> Option<()> {
+    fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
         match (self, segment) {
             // Bindings belong to the traversal, even on an anonymous recovery vertex.
             (Self::Shape(_, bindings), Key("var")) if out.is_empty() => {
@@ -77,7 +78,10 @@ impl Part<'_> {
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex, _), Key("trait")) => out.push(Self::Traits(vertex.traits?)),
+            (Self::Shape(vertex, _), Key("trait")) => {
+                out.push(vertex.traits.map_or(Self::Unavailable, Self::Traits));
+            }
+            (Self::Unavailable, _) => out.push(Self::Unavailable),
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
@@ -91,7 +95,7 @@ impl Part<'_> {
             (Self::PartialId(Some(_)), Key("member"))
             | (Self::PartialId(None), Key("namespace" | "name")) => out.push(Self::UnknownText),
             (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
-                Self::Id(owner).descend(segment, out)?;
+                Self::Id(owner).descend(segment, out);
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.chars().count()));
@@ -136,7 +140,6 @@ impl Part<'_> {
             }
             _ => {}
         }
-        Some(())
     }
 
     fn is_unknown(&self) -> bool {
@@ -185,6 +188,7 @@ impl Part<'_> {
                 }
             }
             Self::Node(Value::Null)
+            | Self::Unavailable
             | Self::PartialId(_)
             | Self::UnknownText
             | Self::UnknownLength => return None,
@@ -202,6 +206,7 @@ impl Part<'_> {
 struct Resolved<'a> {
     parts: Vec<Part<'a>>,
     projected: bool,
+    incomplete: bool,
 }
 
 impl<'a> Resolved<'a> {
@@ -231,11 +236,23 @@ impl<'a> Resolved<'a> {
             );
             let mut next = Vec::new();
             for value in parts {
-                value.descend(segment, &mut next)?;
+                value.descend(segment, &mut next);
             }
             parts = next;
         }
-        Some(Self { parts, projected })
+        // Keep gaps in order until after (first). Known siblings can witness
+        // a match, but gaps cannot establish absence or a complete set.
+        let count = parts.len();
+        parts.retain(|part| !matches!(part, Part::Unavailable));
+        let incomplete = parts.len() != count;
+        if incomplete && parts.is_empty() {
+            return None;
+        }
+        Some(Self {
+            parts,
+            projected,
+            incomplete,
+        })
     }
 
     fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
@@ -348,7 +365,10 @@ impl Comparison<'_> {
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
             let left = lhs.index(self.insensitive);
             return values.any(|rhs| {
-                if lhs.parts.iter().chain(&rhs.parts).any(Part::is_unknown) {
+                if lhs.incomplete
+                    || rhs.incomplete
+                    || lhs.parts.iter().chain(&rhs.parts).any(Part::is_unknown)
+                {
                     return false;
                 }
                 let (Some(a), Some(b)) = (&left, rhs.index(self.insensitive)) else {

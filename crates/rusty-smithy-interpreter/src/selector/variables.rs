@@ -28,6 +28,10 @@ impl Step<'_> {
 
 type Bindings<'a> = BTreeMap<&'a str, Rc<Matches>>;
 
+// Keep recurring inputs even when siblings alternate writes. Once full,
+// evaluate new states normally rather than retaining every combination.
+const MAX_READ_STATES: usize = 64;
+
 struct ReadEffect<'a> {
     before: Rc<Bindings<'a>>,
     after: Rc<Bindings<'a>>,
@@ -51,7 +55,7 @@ struct Frame<'a> {
     source: Source<'a>,
     tail: Path<'a>,
     before_read: Option<(Rc<Bindings<'a>>, usize)>,
-    reads: BTreeMap<usize, ReadEffect<'a>>,
+    reads: BTreeMap<usize, Vec<ReadEffect<'a>>>,
     received: usize,
     writes: usize,
     seen: BTreeSet<(usize, usize)>,
@@ -148,11 +152,13 @@ impl<'a> Frame<'a> {
         };
         let owner = &mut pending[self.tail.receiver.unwrap_or(0)];
         if owner.received == received {
-            let effect = ReadEffect {
-                before,
-                after: Rc::clone(bindings),
-            };
-            drop(owner.reads.insert(self.tail.steps.len(), effect));
+            let effects = owner.reads.entry(self.tail.steps.len()).or_default();
+            if effects.len() < MAX_READ_STATES {
+                effects.push(ReadEffect {
+                    before,
+                    after: Rc::clone(bindings),
+                });
+            }
         }
     }
 }
@@ -294,10 +300,9 @@ impl<'a> Context<'a> {
                         let owner = &mut pending[path.receiver.unwrap_or(0)];
                         let read = matches!(step, Step::Get(_));
                         if read
-                            && owner
-                                .reads
-                                .get(&tail.len())
-                                .is_some_and(|effect| self.replay(effect))
+                            && owner.reads.get(&tail.len()).is_some_and(|effects| {
+                                effects.iter().any(|effect| self.replay(effect))
+                            })
                         {
                             break;
                         }

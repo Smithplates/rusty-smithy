@@ -220,6 +220,19 @@ fn incomplete_relationship_preserves_independent_errors(
     check_incomplete_relationship(selector, body, None, rejected);
 }
 
+#[test_case("[var|t|trait|sensitive]", false; "known trait survives unavailable traits")]
+#[test_case("[@var|t|trait: @{sensitive} ?= true]", false; "known trait scope survives unavailable traits")]
+#[test_case("[var|t|trait|documentation ?= false]", true; "unavailable traits cannot establish absence")]
+#[test_case("[@: @{var|t|trait|(keys)} {!=} @{var|unset}]", true; "partial keys cannot establish set inequality")]
+fn mixed_target_projection(assertion: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("structure $t(> member >) [var|t|id|name=Missing] {assertion}"),
+        "@sensitive string Known\n@mark structure S { a: Known, b: Missing }",
+        None,
+        rejected,
+    );
+}
+
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]
@@ -1058,6 +1071,7 @@ fn topdown_shares_deep_resource_subtrees(selector: &str) {
 }
 
 #[test_case("${x} ", ""; "read only")]
+#[test_case("${x} $s(*) ", ""; "alternating capture after every read")]
 #[test_case("${x} ", "$s(integer) "; "redundant empty capture")]
 #[test_case("${x} ", "$s(${x}) "; "redundant nonempty capture")]
 #[test_case("${x} ", "$s(*) "; "alternating member capture")]
@@ -1075,12 +1089,24 @@ fn repeated_variable_reads_share_failed_continuations(read: &str, store: &str) {
 #[test_case(":is"; "union branch")]
 #[test_case(":recursive"; "recursive argument")]
 fn nested_failed_reads_preserve_last_write(receiver: &str) {
-    let reads = "${x} * ".repeat(40);
+    let reads = "${x} * $s(*) ".repeat(40);
     check_marked_selector(
-        &format!(
-            "structure $x(> member) :not({receiver}({reads}$s(*) integer)) [var|s|id|member=b]"
-        ),
+        &format!("structure $x(> member) :not({receiver}({reads}integer)) [var|s|id|member=b]"),
         "@mark structure A { a: String, b: String }",
+        None,
+    );
+}
+
+#[test]
+fn uncached_read_states_still_apply_late_writes() {
+    let mut body = String::from("@mark structure A {\n");
+    for i in 100..200 {
+        writeln!(body, "m{i}: String").unwrap();
+    }
+    body.push('}');
+    check_marked_selector(
+        "structure $a(*) :not(> member $m(*) ${a} $last(${m}) integer) [var|last|id|member=m199]",
+        &body,
         None,
     );
 }
