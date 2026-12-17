@@ -46,11 +46,16 @@ Differences observed with `$version: "2.0"`:
 - Java reads `01` as `1` in integer and `intEnum` defaults. Rust rejects
   leading zeroes per the IDL number grammar, including numbers supplied
   directly through the public AST in applications that would merge with `1`.
-- Rust matches inherited numeric defaults by exact value, so the root
-  `1.0000000000000000001` and member `1.00000000000000000010` in
-  `decimal-scale.smithy` are equal. The pinned Java validator compares decimal
-  scale as well and reports `DefaultTrait` for the source and Rust's IDL and
-  JSON output. Use the same numeric spelling at both sites for Java interchange.
+- Rust compares inherited numeric defaults by exact value within the same
+  category: integer literals, or decimal literals (including exponent
+  notation). For a `bigDecimal` target, both implementations reject a
+  root default of `1` repeated as `1.0` on the member and accept `1.0`
+  repeated as `1.00`.
+- The pinned Java implementation retains scale when it parses a literal as
+  `BigDecimal`. Rust accepts the root `1.0000000000000000001` and member
+  `1.00000000000000000010` in `decimal-scale.smithy` as equal. Java reports
+  `DefaultTrait` for that source and for Rust's emitted IDL and JSON.
+  All three inputs pass Java validation when the member uses the root spelling.
 
 Both report one target error for `field: Op = null` when `Op` is an
 operation, and for `field: Count = false` when `Count` defines a trait.
