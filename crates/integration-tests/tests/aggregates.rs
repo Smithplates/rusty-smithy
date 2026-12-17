@@ -162,11 +162,48 @@ fn propagates_termination_through_deep_recursive_unions() {
 #[test_case("structure S { child: S }"; "optional edge")]
 #[test_case("structure S { @required next: U }\nunion U { loop: S stop: Unit }"; "terminating alternative")]
 #[test_case("structure S { @required items: L }\nlist L { member: S }"; "empty list")]
-#[test_case("structure S { @required x: T @required y: T }\nstructure T { back: S }\nunion U { only: S }"; "shared required target")]
 fn accepts_finite_instances(body: &str) {
     let doc = parse_document(&format!("$version: \"2.0\"\nnamespace a\n{body}")).unwrap();
     let model = assemble(&[("finite", &doc)]).unwrap();
     assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+}
+
+#[test_case("structure S {}"; "empty structure")]
+#[test_case("structure S { @required x: T @required y: T }\nstructure T { back: S }"; "shared required target")]
+fn accepts_repeated_union_targets(structures: &str) {
+    let alternatives = 10_000;
+    let mut source = format!("$version: \"2.0\"\nnamespace a\n{structures}\nunion U {{\n");
+    for i in 0..alternatives {
+        writeln!(source, "alt{i}: S").unwrap();
+    }
+    source.push('}');
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("finite", &doc)]).unwrap();
+    assert_eq!(model.shapes["a#U"].members().len(), alternatives);
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+}
+
+#[test_case("@required ", ""; "local required annotation")]
+#[test_case("", "apply a#S$next @required"; "cross file required apply")]
+fn recursion_uses_effective_member_traits(annotation: &str, application: &str) {
+    let definition =
+        format!("$version: \"2.0\"\nnamespace a\nstructure S {{ {annotation}next: S }}");
+    let applications = format!("$version: \"2.0\"\nnamespace b\n{application}");
+    let definition = parse_document(&definition).unwrap();
+    let applications = parse_document(&applications).unwrap();
+    let report = assemble_with_diagnostics(&[
+        ("applications.smithy", &applications),
+        ("definition.smithy", &definition),
+    ]);
+    assert!(report.model.is_none());
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [DiagnosticKind::InvalidRecursion("a#S".into())]
+    );
 }
 
 #[test]

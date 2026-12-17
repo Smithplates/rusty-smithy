@@ -32,8 +32,11 @@ on separate lines before each body:
 | `service S { operations: [Missing] }` | `SyntacticShapeIdTarget` and `Target.UnresolvedShape` | One unknown-target error |
 | `service S { bogus: true }` | Model accepted | Reject unknown fields to avoid lossy interchange |
 
-Rust sorts resolved field maps by key, preserves explicit blank service
-versions and omits advisory diagnostics. Java omits blank versions.
+Rust sorts resolved field maps by key, preserves explicit empty service
+versions and omits advisory diagnostics. Pinned Java treats empty service
+versions as unset, even when they would override a mixin's version. The
+[mixin specification](https://smithy.io/2.0/spec/mixins.html#mixins-on-shapes-with-non-member-properties)
+keeps locally defined scalars.
 Resource state checks cover direct, renamed, nested and list-element
 properties. Custom lifecycle association traits and general trait selector
 validation are outside this increment.

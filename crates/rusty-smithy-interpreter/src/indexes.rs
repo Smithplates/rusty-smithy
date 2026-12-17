@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedMember,
     ResolvedShape, SimpleType, SourceRange,
+    traits::{self, Origins},
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -22,16 +23,22 @@ impl Model {
     pub(super) fn check_indexes<E>(
         &self,
         declarations: &Declarations<'_>,
-        origins: &crate::traits::Origins,
+        origins: &Origins,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_index_errors(&mut |id, kind| {
-            let marker = if matches!(kind, Kind::IndexedTarget(_)) {
-                INDEXED
-            } else {
-                IDX
+            let location = match kind {
+                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => {
+                    // Inherited applications already have a diagnostic on their mixin.
+                    let Some(location) = traits::location(origins, id, INDEXED) else {
+                        return Ok(());
+                    };
+                    Some(location)
+                }
+                Kind::MissingIndex(_) => None,
+                _ => traits::location(origins, id, IDX),
             };
-            let primary = crate::traits::location(origins, id, marker).unwrap_or_else(|| {
+            let primary = location.unwrap_or_else(|| {
                 let (root, name) = id.split_once('$').unwrap_or((id, ""));
                 let declaration = &declarations[root];
                 let shape = declaration.shape;
@@ -59,8 +66,10 @@ impl Model {
     ) -> Result<(), E> {
         let mut candidates = BTreeSet::new();
         for (id, traits) in &self.traits {
-            if traits.contains_key(INDEXED) {
-                if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
+            if let Some(value) = traits.get(INDEXED) {
+                if !matches!(value, MetadataValue::Object(_)) {
+                    emit(id, Kind::InvalidIndexedValue(id.clone()))?;
+                } else if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
                     candidates.extend(self.service_closure(id));
                 } else {
                     emit(id, Kind::IndexedTarget(id.clone()))?;
@@ -79,7 +88,7 @@ impl Model {
                 continue;
             };
             let eligible = matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
-                && !self.has_marker(id, "smithy.api#mixin");
+                && !self.is_mixin(id);
             let mut indexes = Vec::new();
             let mut missing = Vec::new();
             let mut invalid = false;

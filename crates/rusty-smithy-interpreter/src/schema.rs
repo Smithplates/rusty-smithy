@@ -138,7 +138,7 @@ impl Model {
         for (target, traits) in origins {
             for (id, origin) in traits {
                 // Invalid trait references already have a resolution diagnostic.
-                if self.is_trait(id) {
+                if self.is_trait(id) && !self.is_mixin(id) {
                     ordered.push((target, id, origin));
                 }
             }
@@ -163,8 +163,10 @@ impl Model {
         value: &Value,
         mut report: impl FnMut(Option<usize>, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
-        // The protocol pass checks both the integer type and the full wire range.
-        if id == crate::indexes::IDX {
+        // The protocol pass checks index values and the indexed marker's node type.
+        if id == crate::indexes::IDX
+            || id == crate::indexes::INDEXED && !matches!(value, Value::Object(_))
+        {
             return Ok(());
         }
         Visitor {

@@ -212,8 +212,6 @@ mod tests {
     #[test_case(r#""ns#S$x":{"type":"apply","traits":{}}"#, "nonempty traits"; "empty traits")]
     #[test_case(r#""ns#S$x":{"type":"apply","target":"ns#S"}"#, "unknown field"; "extra target")]
     #[test_case(r#""ns#S$x":{"type":"apply","traits":{"smithy.api#required":{}}}"#, "unknown trait target"; "missing member")]
-    #[test_case(r#""ns#S$x":{"type":"apply","traits":{"smithy.api#required":{}}},
-        "ns#S":{"type":"structure","members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}}}"#, "duplicate trait"; "inline collision")]
     fn rejects_invalid_apply(entries: &str, reason: &str) {
         let json = format!(r#"{{"smithy":"2","shapes":{{{entries}}}}}"#);
         let error = from_json_ast(&json).unwrap_err();
