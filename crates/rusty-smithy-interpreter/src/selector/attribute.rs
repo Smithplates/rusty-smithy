@@ -54,11 +54,20 @@ enum IdDomain<'a> {
     Member(&'a str),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum EnumKeyMeasure {
     Name,
     Length,
     LengthDigits,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FiniteDomain {
+    EnumKey {
+        includes_required: bool,
+        measure: EnumKeyMeasure,
+    },
+    EnumEntryLength,
 }
 
 #[derive(Clone, Copy)]
@@ -80,10 +89,7 @@ enum Part<'a> {
     },
     EnumList,
     EnumEntry,
-    EnumKey {
-        includes_required: bool,
-        measure: EnumKeyMeasure,
-    },
+    Finite(FiniteDomain),
     EnumFieldValue,
     Tags,
     UnknownNode,
@@ -145,41 +151,81 @@ fn project_partial_traits<'a>(
     }
 }
 
-impl<'a> Part<'a> {
-    const REQUIRED_ENUM_KEYS: [&str; 2] = ["name", "value"];
-    const OPTIONAL_ENUM_KEYS: [&str; 3] = ["documentation", "deprecated", "tags"];
+const REQUIRED_ENUM_KEYS: [&str; 2] = ["name", "value"];
+const OPTIONAL_ENUM_KEYS: [&str; 3] = ["documentation", "deprecated", "tags"];
 
-    fn enum_key_values(self) -> Option<impl Iterator<Item = Self>> {
-        let Self::EnumKey {
-            includes_required,
-            measure,
-        } = self
-        else {
-            return None;
+impl FiniteDomain {
+    fn values<'a>(self) -> impl Iterator<Item = Part<'a>> {
+        let (keys, lengths) = match self {
+            Self::EnumKey {
+                includes_required,
+                measure,
+            } => (Some((includes_required, measure)), None),
+            Self::EnumEntryLength => (
+                None,
+                Some(
+                    REQUIRED_ENUM_KEYS.len()..=REQUIRED_ENUM_KEYS.len() + OPTIONAL_ENUM_KEYS.len(),
+                ),
+            ),
         };
-        let required = includes_required.then_some(Self::REQUIRED_ENUM_KEYS);
-        Some(
-            Self::OPTIONAL_ENUM_KEYS
-                .into_iter()
-                .chain(required.into_iter().flatten())
-                .map(move |key| match measure {
-                    EnumKeyMeasure::Name => Self::Text(key),
-                    EnumKeyMeasure::Length => Self::Length(key.len()),
-                    EnumKeyMeasure::LengthDigits => Self::Length(key.len().to_string().len()),
-                }),
-        )
+        keys.into_iter()
+            .flat_map(|(includes_required, measure)| {
+                OPTIONAL_ENUM_KEYS
+                    .into_iter()
+                    .chain(
+                        includes_required
+                            .then_some(REQUIRED_ENUM_KEYS)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .map(move |key| match measure {
+                        EnumKeyMeasure::Name => Part::Text(key),
+                        EnumKeyMeasure::Length => Part::Length(key.len()),
+                        EnumKeyMeasure::LengthDigits => Part::Length(key.len().to_string().len()),
+                    })
+            })
+            .chain(lengths.into_iter().flatten().map(Part::Length))
     }
 
-    fn enum_key_length(includes_required: bool, measure: EnumKeyMeasure) -> Self {
-        let measure = match measure {
-            EnumKeyMeasure::Name => EnumKeyMeasure::Length,
-            EnumKeyMeasure::Length => EnumKeyMeasure::LengthDigits,
-            // Every enumerated digit count is itself a single digit.
-            EnumKeyMeasure::LengthDigits => return Self::Length(1),
+    fn length<'a>(self) -> Part<'a> {
+        match self {
+            Self::EnumKey {
+                includes_required,
+                measure: EnumKeyMeasure::Name,
+            } => Part::Finite(Self::EnumKey {
+                includes_required,
+                measure: EnumKeyMeasure::Length,
+            }),
+            Self::EnumKey {
+                includes_required,
+                measure: EnumKeyMeasure::Length,
+            } => Part::Finite(Self::EnumKey {
+                includes_required,
+                measure: EnumKeyMeasure::LengthDigits,
+            }),
+            Self::EnumKey {
+                measure: EnumKeyMeasure::LengthDigits,
+                ..
+            }
+            | Self::EnumEntryLength => Part::Length(1),
+        }
+    }
+}
+
+impl<'a> Part<'a> {
+    fn finite_values(self) -> Option<impl Iterator<Item = Self>> {
+        let Self::Finite(domain) = self else {
+            return None;
         };
-        Self::EnumKey {
-            includes_required,
-            measure,
+        Some(domain.values())
+    }
+
+    fn may_project_finite_domain(self) -> bool {
+        match self {
+            Self::Shape(vertex, _) => vertex.traits.is_none() && vertex.kind == "enum",
+            Self::PartialTraits { synthetic_enum, .. } => synthetic_enum,
+            Self::EnumList | Self::EnumEntry | Self::Finite(_) => true,
+            _ => false,
         }
     }
 
@@ -242,13 +288,13 @@ impl<'a> Part<'a> {
 
     fn project_enum_entry(segment: Segment<'_>, out: &mut Vec<Self>, optional: &mut Option<Self>) {
         match segment {
-            Segment::Length => out.push(Self::UnknownLength(2)),
+            Segment::Length => out.push(Self::Finite(FiniteDomain::EnumEntryLength)),
             Segment::Keys => {
-                out.extend(Self::REQUIRED_ENUM_KEYS.map(Self::Text));
-                let _ = optional.get_or_insert(Self::EnumKey {
+                out.extend(REQUIRED_ENUM_KEYS.map(Self::Text));
+                let _ = optional.get_or_insert(Self::Finite(FiniteDomain::EnumKey {
                     includes_required: false,
                     measure: EnumKeyMeasure::Name,
-                });
+                }));
             }
             Segment::Values => {
                 out.extend([Self::UnknownIdentifier, Self::NonemptyText]);
@@ -318,13 +364,7 @@ impl<'a> Part<'a> {
             (Self::EnumList, Segment::Values) => out.push(Self::EnumEntry),
             (Self::Tags, Segment::Values) => out.push(Self::UnknownText),
             (Self::EnumEntry, segment) => Self::project_enum_entry(segment, out, optional),
-            (
-                Self::EnumKey {
-                    includes_required,
-                    measure,
-                },
-                Segment::Length,
-            ) => out.push(Self::enum_key_length(includes_required, measure)),
+            (Self::Finite(domain), Segment::Length) => out.push(domain.length()),
             (Self::UnknownText, Segment::Length) => out.push(Self::UnknownLength(0)),
             (
                 Self::PartialTraits {
@@ -402,7 +442,7 @@ impl<'a> Part<'a> {
             }
             Self::PartialId(_)
             | Self::UnknownText
-            | Self::EnumKey { .. }
+            | Self::Finite(_)
             | Self::EnumFieldValue
             | Self::NonemptyText
             | Self::UnknownIdentifier
@@ -417,7 +457,7 @@ impl<'a> Part<'a> {
         matches!(
             self,
             Self::PartialId(_)
-                | Self::EnumKey { .. }
+                | Self::Finite(_)
                 | Self::NonemptyText
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
@@ -436,7 +476,7 @@ impl<'a> Part<'a> {
 
     fn number_or_bound(&self, lower_bound: bool) -> Option<Cow<'_, str>> {
         self.number().or_else(|| {
-            let bound = if let Some(values) = self.enum_key_values() {
+            let bound = if let Some(values) = self.finite_values() {
                 let lengths = values.filter_map(|value| match value {
                     Self::Length(length) => Some(length),
                     _ => None,
@@ -493,7 +533,7 @@ impl<'a> Part<'a> {
             }
             Self::Node(Value::Null)
             | Self::PartialId(_)
-            | Self::EnumKey { .. }
+            | Self::Finite(_)
             | Self::UnknownText
             | Self::EnumFieldValue
             | Self::NonemptyText
@@ -520,7 +560,7 @@ impl<'a> Part<'a> {
         if let Some(text) = self.text(insensitive) {
             return Some(text == expected);
         }
-        if let Some(mut values) = self.enum_key_values() {
+        if let Some(mut values) = self.finite_values() {
             return (!values.any(|value| value.text_equals(expected, insensitive) != Some(false)))
                 .then_some(false);
         }
@@ -554,9 +594,9 @@ impl<'a> Part<'a> {
             return self.text_equals(&text, insensitive);
         }
         if let Some((mut values, candidate)) = self
-            .enum_key_values()
+            .finite_values()
             .map(|values| (values, other))
-            .or_else(|| other.enum_key_values().map(|values| (values, self)))
+            .or_else(|| other.finite_values().map(|values| (values, self)))
         {
             return (!values
                 .any(|value| candidate.text_equality(value, insensitive) != Some(false)))
@@ -579,7 +619,7 @@ impl<'a> Part<'a> {
     }
 
     fn guarantees_fragment(self, expected: &str, operator: &str, insensitive: bool) -> bool {
-        if let Some(mut values) = self.enum_key_values() {
+        if let Some(mut values) = self.finite_values() {
             return values.all(|value| {
                 value
                     .text(insensitive)
@@ -630,11 +670,12 @@ impl<'a> Resolved<'a> {
                     if matches!(other, Part::UnknownNode) {
                         parts.clear();
                     } else if let Some(first) = parts.first_mut() {
-                        *first = if let Part::EnumKey { measure, .. } = other {
-                            Part::EnumKey {
+                        *first = if let Part::Finite(FiniteDomain::EnumKey { measure, .. }) = other
+                        {
+                            Part::Finite(FiniteDomain::EnumKey {
                                 includes_required: true,
                                 measure,
-                            }
+                            })
                         } else {
                             other
                         };
@@ -743,6 +784,14 @@ impl ProjectionIndex<'_> {
         // Keep concrete comparisons hash-indexed; recovery domains only
         // participate when a required value has no known match.
         let possible = other.unknown.iter().copied().chain(other.optional);
+        let known_match = |part: Part<'_>| {
+            part.text(insensitive)
+                .is_some_and(|text| other.texts.contains(&text))
+        };
+        let covered = |part: Part<'_>| {
+            part.finite_values()
+                .map_or_else(|| known_match(part), |mut values| values.all(known_match))
+        };
         let mut missing = self.texts.difference(&other.texts).peekable();
         let known_subset = missing.peek().is_none();
         if missing.any(|text| {
@@ -753,14 +802,22 @@ impl ProjectionIndex<'_> {
             possible
                 .clone()
                 .all(|candidate| part.text_equality(candidate, insensitive) == Some(false))
-                && other
-                    .texts
-                    .iter()
-                    .all(|text| part.text_equals(text, insensitive) == Some(false))
+                && part.finite_values().map_or_else(
+                    || {
+                        other
+                            .texts
+                            .iter()
+                            .all(|text| part.text_equals(text, insensitive) == Some(false))
+                    },
+                    |mut values| !values.any(known_match),
+                )
         }) {
             return Some(false);
         }
-        (known_subset && self.unknown.is_empty() && self.optional.is_none()).then_some(true)
+        (known_subset
+            && self.unknown.iter().copied().all(covered)
+            && self.optional.is_none_or(covered))
+        .then_some(true)
     }
 }
 
@@ -963,7 +1020,9 @@ impl Comparison<'_> {
             return Some(true);
         }
         if self.matches(lhs, scope)
-            || self.operator == "=" && self.covers_enum_key_domain(lhs, scope)
+            || matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
+                && scope.may_project_finite_domain()
+                && self.covers_finite_domains(lhs, scope)
         {
             return Some(true);
         }
@@ -1001,31 +1060,39 @@ impl Comparison<'_> {
         }
     }
 
-    fn covers_enum_key_domain(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
-        let mut domains = lhs
+    fn covers_finite_domains(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
+        let domains = lhs
             .parts
             .iter()
-            .filter_map(|part| part.enum_key_values())
-            .map(|values| {
-                values
-                    .filter_map(|value| value.text(false).map(Cow::into_owned))
-                    .collect::<HashSet<_>>()
+            .filter_map(|part| match part {
+                Part::Finite(domain) => Some(*domain),
+                _ => None,
             })
+            .collect::<HashSet<_>>();
+        let mut remaining = domains
+            .into_iter()
+            .map(|domain| domain.values().collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        if domains.is_empty() {
-            return false;
-        }
-        // Only required right-hand values can cover a required left domain.
+        let proves = |left, right| proves_comparison(left, right, self.operator, self.insensitive);
+        let mut checked = HashSet::new();
+        // Cover one required domain with required values on the other side.
+        // Scan the left projection once per alternative of each distinct right domain.
         self.values
             .iter()
             .filter_map(|value| value.resolve(scope))
             .flat_map(|resolved| resolved.parts)
-            .any(|part| {
-                part.text(self.insensitive).is_some_and(|text| {
-                    domains.iter_mut().any(|remaining| {
-                        let _ = remaining.remove(text.as_ref());
-                        remaining.is_empty()
-                    })
+            .any(|right| {
+                if let Part::Finite(domain) = right
+                    && checked.insert(domain)
+                    && domain
+                        .values()
+                        .all(|value| lhs.parts.iter().any(|&left| proves(left, value)))
+                {
+                    return true;
+                }
+                remaining.iter_mut().any(|choices| {
+                    choices.retain(|&left| !proves(left, right));
+                    choices.is_empty()
                 })
             })
     }
@@ -1478,10 +1545,10 @@ fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) ->
             && !matches!(b, Part::Node(Value::Null))
             && a.text_equality(*b, insensitive) != Some(operator == "!=");
     }
-    if let Some(mut values) = a.enum_key_values() {
+    if let Some(mut values) = a.finite_values() {
         return values.any(|value| may_compare(&value, b, operator, insensitive));
     }
-    if let Some(mut values) = b.enum_key_values() {
+    if let Some(mut values) = b.finite_values() {
         return values.any(|value| may_compare(a, &value, operator, insensitive));
     }
     if matches!(operator, "^=" | "$=" | "*=") {
@@ -1539,6 +1606,21 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
         return false;
     };
     matches_fragment(&text, &expected, operator)
+}
+
+fn proves_comparison(a: Part<'_>, b: Part<'_>, operator: &str, insensitive: bool) -> bool {
+    if let Some(mut values) = a.finite_values() {
+        return values.all(|value| proves_comparison(value, b, operator, insensitive));
+    }
+    if let Some(mut values) = b.finite_values() {
+        return values.all(|value| proves_comparison(a, value, operator, insensitive));
+    }
+    if matches!(operator, "^=" | "$=" | "*=") && a.has_unknown_text() {
+        return b
+            .text(insensitive)
+            .is_some_and(|expected| a.guarantees_fragment(&expected, operator, insensitive));
+    }
+    compare(&a, &b, operator, insensitive)
 }
 
 fn matches_fragment(left: &str, right: &str, operator: &str) -> bool {

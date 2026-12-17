@@ -57,10 +57,12 @@ For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
 positive length, and the entry has at least two keys. Neither entry has
 documentation. During recovery, documentation may be text, deprecation
 may be `true`, and tags may be a nonempty array. Other fields are absent.
-The key projection allows only those optional fields and the required `name`
+An entry contains exactly two to five fields. Its length has one digit.
+The key projection allows only the optional fields and the required `name`
 and `value` fields. Key lengths are 4, 5, 10, or 13; their digit counts are
-1 or 2. These limits survive `(first)`, and an equality list covering every
-possible key matches the first key.
+1 or 2. These limits survive `(first)`. A scalar comparison matches if
+required values on one side cover every possibility for a required value
+on the other.
 Java rejects an empty wire value with `EnumShape`, and matches both the
 synthetic list and its entry objects against `''` in plain and scoped
 comparisons. A projected name cannot be a subset of those empty texts.
