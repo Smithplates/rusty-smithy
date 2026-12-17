@@ -48,6 +48,14 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
+    fn has_nonempty_unknown_text(self) -> bool {
+        // Even a length of zero renders as nonempty text.
+        matches!(
+            self,
+            Self::PartialId(_) | Self::UnknownText { nonempty: true } | Self::UnknownLength(_)
+        )
+    }
+
     fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>) {
         use Segment::{Keys, Length, Name, Values};
 
@@ -262,24 +270,15 @@ impl Attribute<'_> {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
-        let scalar = match parts {
-            [part] => Some(*part),
-            [] => optional,
-            _ => None,
-        };
-        if matches!(
-            scalar,
-            Some(
-                Part::PartialId(_) | Part::UnknownText { nonempty: true } | Part::UnknownLength(_)
-            )
-        ) && self.values.contains(&"")
+        if matches!(self.operator, "!=" | "^=" | "$=" | "*=")
+            && self.values.contains(&"")
+            && parts
+                .first()
+                .copied()
+                .or(optional)
+                .is_some_and(Part::has_nonempty_unknown_text)
         {
-            // Even zero renders as nonempty text. Absence matches no operand.
-            match self.operator {
-                "=" if self.values.iter().all(|value| value.is_empty()) => return Some(false),
-                "!=" | "^=" | "$=" | "*=" => return (!parts.is_empty()).then_some(true),
-                _ => {}
-            }
+            return (!parts.is_empty()).then_some(true);
         }
         if let [Part::UnknownLength(minimum)] = parts {
             return self.length_bound_match(*minimum);
@@ -313,10 +312,16 @@ impl Attribute<'_> {
             && !self.selects_error()
         {
             // Optional entries can rescue a miss only if their bounds allow it.
-            return match other {
-                Part::UnknownLength(minimum) => self.length_bound_match(minimum).filter(|m| !m),
-                _ => None,
-            };
+            if other.has_nonempty_unknown_text()
+                && self.operator == "="
+                && self.values.iter().all(|value| value.is_empty())
+            {
+                return Some(false);
+            }
+            if let Part::UnknownLength(minimum) = other {
+                return self.length_bound_match(minimum).filter(|matched| !matched);
+            }
+            return None;
         }
         Some(matched)
     }
