@@ -9,7 +9,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
 pub(super) type Index<'a> = (Declarations<'a>, HashMap<String, String>);
-pub(super) type EntityChecks<'a> = (&'a mut BTreeSet<String>, &'a mut Vec<Diagnostic>);
+pub(super) struct GraphChecks<'a> {
+    pub incomplete: &'a mut BTreeSet<String>,
+    pub entities: &'a mut Vec<Diagnostic>,
+    // Stable declarations from other files can still supply context.
+    pub selected: Option<&'a [bool]>,
+}
 
 // Resolve before pruning: a missing local name can fall back to the prelude.
 // Service traversal sees dangling entity IDs, but resolution can discard
@@ -117,6 +122,8 @@ type ComparisonTarget<'a> = (&'a str, Option<&'a RejectedTargets>);
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Rejections {
+    // Consumed during composition, before comparing rejected target identities.
+    pub ambiguous: HashSet<String>,
     members: RejectedMembers,
     pub errors: BTreeSet<String>,
 }
@@ -234,11 +241,11 @@ impl MixinRejections {
 
 // Propagate lost edges in parent-first expansion order.
 pub(super) fn propagate_omissions(
-    checks: &mut Option<EntityChecks<'_>>,
+    checks: &mut Option<GraphChecks<'_>>,
     order: &[&str],
     parents: &mixins::Parents<'_>,
 ) {
-    let Some((incomplete, _)) = checks else {
+    let Some(GraphChecks { incomplete, .. }) = checks else {
         return;
     };
     if incomplete.is_empty() {
@@ -256,6 +263,7 @@ struct Graph {
     incomplete: BTreeSet<String>,
     early: Vec<Diagnostic>,
     late: Vec<Diagnostic>,
+    map_keys: Vec<Diagnostic>,
 }
 
 impl Graph {
@@ -264,16 +272,22 @@ impl Graph {
         files: &[(&'a str, &'a Document)],
         index: Index<'a>,
         omitted: &'a BTreeSet<String>,
+        selected: Option<&[bool]>,
         mut local: impl FnMut(Diagnostic),
     ) -> Model {
         let mut entities = Vec::new();
-        let checks = (&mut self.incomplete, &mut entities);
+        let checks = GraphChecks {
+            incomplete: &mut self.incomplete,
+            entities: &mut entities,
+            selected,
+        };
         let Ok(model) = crate::assemble_pass(files, index, omitted, Some(checks), &mut |d| {
             match d.kind {
                 Kind::MixinCycle(_) | Kind::ReusedOperationIo(_) => self.early.push(d),
                 Kind::MissingIndex(_) | Kind::DuplicateIndex(..) | Kind::IndexGap(..) => {
                     self.late.push(d);
                 }
+                Kind::InvalidMapKey(_) if selected.is_some() => self.map_keys.push(d),
                 _ => local(d),
             }
             Ok::<_, Infallible>(())
@@ -292,9 +306,19 @@ pub(super) fn validate<'a, E>(
     index: Index<'a>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
+    let kind_changes: HashSet<_> = index
+        .0
+        .iter()
+        .filter(|(_, d)| {
+            d.repeats
+                .values()
+                .any(|shape| shape.kind.keyword() != d.shape.kind.keyword())
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     let mut local = Vec::new();
     let mut graph = Graph::default();
-    let model = graph.collect(files, index, &BTreeSet::new(), |d| local.push(d));
+    let model = graph.collect(files, index, &BTreeSet::new(), None, |d| local.push(d));
     let conflicts: BTreeSet<_> = local
         .iter()
         .filter_map(|d| match &d.kind {
@@ -303,7 +327,16 @@ pub(super) fn validate<'a, E>(
         })
         .collect();
     if !conflicts.is_empty() {
-        graph = witnesses(files, &conflicts);
+        // An incompatible target's kind is only evidence in the selection
+        // where it was resolved. Independent key checks stay in local order.
+        let is_contested_key = |d: &Diagnostic| matches!(&d.kind, Kind::InvalidMapKey(id) if kind_changes.contains(id));
+        graph = witnesses(files, &conflicts, is_contested_key);
+        let position = local
+            .iter()
+            .position(|d| matches!(d.kind, Kind::IncompatibleShape(_)) || is_contested_key(d))
+            .expect("at least one conflict");
+        local.retain(|d| !is_contested_key(d));
+        drop(local.splice(position..position, graph.map_keys));
     }
     for diagnostic in graph.early.into_iter().chain(local).chain(graph.late) {
         emit(diagnostic)?;
@@ -315,7 +348,11 @@ const MAX_WITNESSES: usize = 8;
 
 // Each document claims every contested ID it declares, even if its
 // declaration was first, identical to the first, or has no outgoing edges.
-fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
+fn witnesses(
+    files: &[(&str, &Document)],
+    conflicts: &BTreeSet<&str>,
+    is_contested_key: impl Fn(&Diagnostic) -> bool,
+) -> Graph {
     let mut kinds = HashMap::<_, BTreeSet<_>>::new();
     let claims: Vec<Vec<_>> = files
         .iter()
@@ -343,6 +380,7 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
     let mut covered = vec![false; files.len()];
     let mut results = Graph::default();
     let mut reported = HashSet::new();
+    let mut reported_keys = HashSet::new();
     for _ in 0..MAX_WITNESSES {
         let mut selected = vec![false; files.len()];
         let mut taken = BTreeSet::new();
@@ -382,7 +420,18 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
             graph.incomplete.extend(omitted.iter().cloned());
         }
         folded.retain(|_, id| declarations.contains_key(id));
-        drop(graph.collect(files, (declarations, folded), &omitted, |_| {}));
+        drop(graph.collect(
+            files,
+            (declarations, folded),
+            &omitted,
+            Some(&selected),
+            |_| {},
+        ));
+        results
+            .map_keys
+            .extend(graph.map_keys.into_iter().filter(|d| {
+                is_contested_key(d) && reported_keys.insert((d.kind.clone(), d.primary.clone()))
+            }));
         let mut fresh = HashSet::new();
         for (source, target) in [
             (graph.early, &mut results.early),
@@ -409,6 +458,7 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
 pub(super) struct Candidate<'a> {
     pub id: String,
     pub source: &'a str,
+    pub file_index: usize,
     pub shape: &'a Shape,
     pub definition: ResolvedShape,
     pub parents: Vec<String>,
@@ -423,7 +473,7 @@ pub(super) fn compare(
     expansion: &mut mixins::Expansion<'_>,
     composition: &mixins::Composition<'_, '_>,
     rejected: &HashSet<String>,
-    defaults: &crate::defaults::Sources,
+    (defaults, selected): (&crate::defaults::Sources, Option<&[bool]>),
 ) -> Vec<Diagnostic> {
     let mut findings = Vec::new();
     if candidates.is_empty() {
@@ -436,6 +486,7 @@ pub(super) fn compare(
     for Candidate {
         id,
         source,
+        file_index,
         shape,
         mut definition,
         parents: raw,
@@ -481,7 +532,7 @@ pub(super) fn compare(
             &id,
             &definition,
             (source, shape),
-            complete,
+            (complete, selected.is_none_or(|files| files[file_index])),
             defaults,
             &mut findings,
         );
