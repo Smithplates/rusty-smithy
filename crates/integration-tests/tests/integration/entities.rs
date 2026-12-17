@@ -218,6 +218,8 @@ fn reports_relationship_at_target(body: &str, token: &str) {
 #[test_case("service S {rename: {\"ns#Data\": \"Other\"}}\nstructure Data {}", "invalid service rename"; "unreachable rename")]
 #[test_case("service S {errors: [E] rename: {\"ns#E\": \"E\"}}\n@error(\"client\") structure E {}", "invalid service rename"; "no change")]
 #[test_case("service S {errors: [E] rename: {\"ns#E\": \"s\"}}\n@error(\"client\") structure E {}", "closure collision"; "rename to service")]
+#[test_case("resource R {identifiers: {id: String} properties: {value: String} list: All}\n@readonly operation All {output := {items: Items}}\nlist Items {member: Item}\nstructure Item {@required @resourceIdentifier(\"foreign\") value: String}\nresource Other {identifiers: {foreign: String} read: GetOther}\n@readonly operation GetOther {input: Item}", "resource field value"; "foreign identifier cannot supply inferred list property")]
+#[test_case("resource R {identifiers: {id: String} properties: {value: String} read: Get}\n@readonly operation Get {input := {@required id: String} output := {@nestedProperties data: Item}}\nstructure Item {@required id: String value: String}", "resource field id"; "plain nested property structure cannot infer identifiers")]
 fn rejects_invalid_graph(body: &str, reason: &str) {
     let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
     let error = assemble(&[("api", &doc)]).unwrap_err();
