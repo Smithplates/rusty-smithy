@@ -28,6 +28,14 @@ enum Part<'a> {
     Length(usize),
 }
 
+fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
+    if name.contains('#') {
+        map.get(name)
+    } else {
+        map.get(&format!("smithy.api#{name}"))
+    }
+}
+
 impl Part<'_> {
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
         match (self, segment) {
@@ -65,10 +73,9 @@ impl Part<'_> {
                 out.push(Self::Length(items.len()));
             }
             (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), Key(name)) => {
-                let node = if matches!(part, Self::Traits(_)) && !name.contains('#') {
-                    map.get(&format!("smithy.api#{name}"))
-                } else {
-                    map.get(name)
+                let node = match part {
+                    Self::Traits(_) => trait_value(map, name),
+                    _ => map.get(name),
                 };
                 // A null field is absent; a projection can still contain null elements.
                 out.extend(
@@ -83,6 +90,11 @@ impl Part<'_> {
 
 impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
+        if let [Key("trait"), Key(id)] = self.path.as_slice()
+            && self.operator.is_empty()
+        {
+            return trait_value(vertex.traits, id).is_some();
+        }
         let (first, path) = match self.path.as_slice() {
             [Key("id"), rest @ ..] => (Some(Part::Id(vertex.id.as_str())), rest),
             [Key("trait"), rest @ ..] => (Some(Part::Traits(vertex.traits)), rest),

@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+
+use rusty_smithy_ast::Lifecycle;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
@@ -33,7 +35,11 @@ enum Step<'a> {
     Test(Vec<Predicate<'a>>),
     Not(Predicate<'a>),
     In(Predicate<'a>),
-    Root(Selector<'a>, OnceCell<Matches>),
+    Root {
+        argument: Selector<'a>,
+        suffix: Selector<'a>,
+        results: OnceCell<Matches>,
+    },
     Recursive(Selector<'a>),
     TopDown(Vec<Predicate<'a>>),
 }
@@ -139,7 +145,7 @@ impl Graph<'_> {
                     );
                 }
                 Step::Closure => {
-                    current = Cow::Owned(current.iter().flat_map(|&i| self.closure(i)).collect());
+                    current = Cow::Owned(self.closure(&current));
                 }
                 Step::Union(args) => {
                     let mut union = Matches::new();
@@ -155,9 +161,15 @@ impl Graph<'_> {
                 }
                 Step::Not(arg) => current.to_mut().retain(|&i| !arg.test(self, i, false)),
                 Step::In(arg) => current.to_mut().retain(|&i| arg.test(self, i, true)),
-                Step::Root(arg, results) => {
-                    // Terminal predicates can test the cached set without copying it.
-                    current = Cow::Borrowed(results.get_or_init(|| self.all(arg).into_owned()));
+                Step::Root {
+                    argument,
+                    suffix,
+                    results,
+                } => {
+                    current = Cow::Borrowed(
+                        results
+                            .get_or_init(|| self.select(suffix, self.all(argument)).into_owned()),
+                    );
                 }
                 Step::Recursive(arg) => {
                     let mut visited = Matches::new();
@@ -177,18 +189,32 @@ impl Graph<'_> {
         self.select(steps, Cow::Owned((0..self.nodes.len()).collect()))
     }
 
-    fn closure(&self, start: usize) -> Matches {
-        let mut pending = vec![start];
-        let mut visited = Matches::from([start]);
-        while let Some(i) = pending.pop() {
+    fn closure(&self, starts: &Matches) -> Matches {
+        let mut pending: Vec<_> = starts.iter().map(|&i| (i, i)).collect();
+        let mut visited = BTreeMap::new();
+        let mut result = Matches::new();
+        while let Some((i, origin)) = pending.pop() {
+            // Two distinct origins suffice: at least one is different from
+            // any vertex reached along the rest of this path.
+            match visited.entry(i) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert(Some(origin));
+                }
+                Entry::Occupied(mut entry) if entry.get().is_some_and(|first| first != origin) => {
+                    let _ = entry.insert(None);
+                }
+                Entry::Occupied(_) => continue,
+            }
+            if i != origin {
+                let _ = result.insert(i);
+            }
             pending.extend(
                 self.nodes[i]
                     .neighbors(false, &[])
-                    .filter(|&n| visited.insert(n)),
+                    .map(|next| (next, origin)),
             );
         }
-        let _ = visited.remove(&start);
-        visited
+        result
     }
 
     fn top_down(&self, args: &[Predicate<'_>], current: &Matches) -> Matches {
@@ -240,6 +266,16 @@ impl Rejected {
             _ => return,
         };
         let _ = self.0.entry(target.clone()).or_default().insert(id.into());
+    }
+
+    pub(super) fn record_relationship(&mut self, owner: &str, role: &str, kind: &DiagnosticKind) {
+        if role == Lifecycle::Put.keyword() && matches!(kind, DiagnosticKind::UnknownTarget(_)) {
+            let _ = self
+                .0
+                .entry(owner.into())
+                .or_default()
+                .insert("smithy.api#noReplace".into());
+        }
     }
 }
 

@@ -44,7 +44,7 @@ impl<'a> Parser<'a> {
         let mut steps = Vec::new();
         self.skip_space();
         while !self.0.is_empty() && !self.0.starts_with([',', ')']) {
-            steps.push(if self.take("*") {
+            let step = if self.take("*") {
                 Step::Type("*")
             } else if self.take(":") {
                 self.function(depth + 1)?
@@ -86,7 +86,16 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 Step::Type(name)
-            });
+            };
+            // After a root, steps depend only on its result until another root
+            // is reached. Keep each suffix with the root that caches it.
+            if !matches!(step, Step::Root { .. })
+                && let Some(Step::Root { suffix, .. }) = steps.last_mut()
+            {
+                suffix.push(step);
+            } else {
+                steps.push(step);
+            }
             self.skip_space();
         }
         (!steps.is_empty()).then_some(steps)
@@ -114,7 +123,11 @@ impl<'a> Parser<'a> {
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?)),
-            "root" => Some(Step::Root(arguments.pop()?, std::cell::OnceCell::new())),
+            "root" => Some(Step::Root {
+                argument: arguments.pop()?,
+                suffix: Vec::new(),
+                results: std::cell::OnceCell::new(),
+            }),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }
@@ -170,7 +183,16 @@ impl<'a> Parser<'a> {
                     _ => return None,
                 }
             } else {
-                Key(self.literal()?)
+                let start = self.0;
+                let segment = self.literal()?;
+                if matches!(path.as_slice(), [Key("trait")]) {
+                    let mut id = Self(segment);
+                    if id.shape_id().is_none() || !id.0.is_empty() {
+                        self.0 = start;
+                        return None;
+                    }
+                }
+                Key(segment)
             };
             path.push(segment);
             self.skip_space();
@@ -237,6 +259,11 @@ impl<'a> Parser<'a> {
             let value = text.get(..text.len() - self.0.len())?;
             return is_valid_number(value).then_some(value);
         }
+        self.shape_id()
+    }
+
+    fn shape_id(&mut self) -> Option<&'a str> {
+        let text = self.0;
         let _ = self.identifier()?;
         let qualified = self.0.starts_with('.');
         while self.take(".") {
