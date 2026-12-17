@@ -310,14 +310,14 @@ fn preview_inputs<'a, 'd, 's>(
         )
         .collect();
     let mut inputs = HashMap::new();
-    for (&(source, document), imports) in files.iter().zip(bindings) {
+    for (file_index, (&(source, document), imports)) in files.iter().zip(bindings).enumerate() {
         let namespace = namespace(document);
         for (shape, _) in shapes(document) {
             if let Some(&id) =
                 participants.get(format!("{namespace}#{}", shape.name.value).as_str())
                 && declarations
                     .get(id)
-                    .is_some_and(|d| std::ptr::eq(d.shape, shape))
+                    .is_some_and(|d| d.is_occurrence(file_index, shape))
             {
                 let _ = inputs.insert(
                     id,
