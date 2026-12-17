@@ -63,7 +63,7 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
     }
 }
 
-impl Part<'_> {
+impl<'a> Part<'a> {
     fn projects(self, segment: Segment<'_>) -> bool {
         matches!(
             (self, segment),
@@ -76,6 +76,17 @@ impl Part<'_> {
                 Segment::Keys | Segment::Values
             ) | (Self::Node(Value::Array(_)), Segment::Values)
         )
+    }
+
+    fn id_component(id: &'a str, property: &str) -> Option<Self> {
+        let (namespace, name) = id.split_once('#')?;
+        let member = name.split_once('$');
+        match property {
+            "namespace" => Some(Self::Text(namespace)),
+            "name" => Some(Self::Text(member.map_or(name, |(root, _)| root))),
+            "member" => member.map(|(_, field)| Self::Text(field)),
+            _ => None,
+        }
     }
 
     fn descend(
@@ -108,10 +119,13 @@ impl Part<'_> {
             }
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
             (
-                Self::RequiredTrait(..) | Self::UnknownLength | Self::PositiveLength,
+                Self::RequiredTrait(..)
+                | Self::PartialId(_)
+                | Self::UnknownLength
+                | Self::PositiveLength,
                 Segment::Length,
             ) => out.push(Self::PositiveLength),
-            (Self::PartialId(_) | Self::UnknownText | Self::UnknownTraits, Segment::Length) => {
+            (Self::UnknownText | Self::UnknownTraits, Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::RequiredTrait(id, _), Segment::Keys) => {
@@ -131,23 +145,11 @@ impl Part<'_> {
             | (Self::PartialId(None), Key("namespace" | "name")) => {
                 out.push(Self::UnknownText);
             }
-            (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
-                Self::Id(owner).descend(segment, out, optional)?;
-            }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
             }
-            (Self::Id(id), Key(property)) => {
-                if let Some((namespace, name)) = id.split_once('#') {
-                    let member = name.split_once('$');
-                    match property {
-                        "namespace" => out.push(Self::Text(namespace)),
-                        "name" => out.push(Self::Text(member.map_or(name, |(root, _)| root))),
-                        "member" => out.extend(member.map(|(_, field)| Self::Text(field))),
-                        _ => {}
-                    }
-                }
-            }
+            (Self::PartialId(Some(id)), Key(property @ ("namespace" | "name")))
+            | (Self::Id(id), Key(property)) => out.extend(Self::id_component(id, property)),
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
             (Self::UnknownTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
             (Self::UnknownNode, Segment::Keys) => *optional = Some(Self::UnknownText),
