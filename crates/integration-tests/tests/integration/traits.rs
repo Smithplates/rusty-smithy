@@ -656,17 +656,15 @@ fn rejects_invalid_applications(body: &str, expected: &str, kind: DiagnosticKind
     assert_eq!(&source[assemble(&files).unwrap_err().span], expected);
 }
 
-#[test_case("tags", "[]"; "list")]
-#[test_case("externalDocumentation", "{}"; "map")]
-#[test_case("notes", "[]"; "custom list")]
-#[test_case("attrs", "{}"; "custom map")]
-#[test_case("note", "{}"; "structure")]
-#[test_case("marker", "null"; "document")]
-fn omitted_trait_matches_explicit_value(id: &str, value: &str) {
+#[test_case("tags", "[]", ""; "list")]
+#[test_case("externalDocumentation", "{}", ""; "map")]
+#[test_case("notes", "[]", "@trait list notes { member: String }"; "custom list")]
+#[test_case("attrs", "{}", "@trait map attrs { key: String value: String }"; "custom map")]
+#[test_case("note", "{}", "structure note {}\napply note @trait"; "structure")]
+#[test_case("marker", "null", "@trait document marker"; "document")]
+fn omitted_trait_matches_explicit_value(id: &str, value: &str, declaration: &str) {
     let source = format!(
-        "{HEADER}@{id}\nstring A\n@{id}()\nstring B\n@{id}({value})\nstring C\n\
-         structure note {{}}\napply note @trait\n@trait document marker\n\
-         @trait list notes {{ member: String }}\n@trait map attrs {{ key: String value: String }}"
+        "{HEADER}@{id}\nstring A\n@{id}()\nstring B\n@{id}({value})\nstring C\n{declaration}"
     );
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
@@ -1322,13 +1320,22 @@ fn stops_at_first_target_before_lowering_later_tag_arrays() {
 #[test_case("private", ""; "unused private")]
 #[test_case("error", ""; "unused error")]
 fn stops_at_first_target_before_lowering_relationship_arrays(marker: &str, operation: &str) {
+    let local_traits = "\"smithy.api#documentation\",".repeat(16_384);
+    let application = format!("@{marker}(localTraits: [{local_traits}])");
+    check_unused_relationships(operation, &application);
+}
+
+#[test_case("trait"; "unused trait annotations")]
+#[test_case("input"; "unused input annotations")]
+fn stops_before_resolving_unused_annotation_blocks(marker: &str) {
+    let annotations = format!("@{marker}\n").repeat(16_384);
+    check_unused_relationships("", &format!("{{\n{annotations}}}"));
+}
+
+fn check_unused_relationships(operation: &str, annotations: &str) {
     let first = format!("{HEADER}structure S {{ m: Missing }}");
     let target = parse_document(&first).unwrap();
-    let local_traits = "\"smithy.api#documentation\",".repeat(16_384);
-    let application = parse_document(&format!(
-        "{HEADER}apply T @{marker}(localTraits: [{local_traits}])"
-    ))
-    .unwrap();
+    let application = parse_document(&format!("{HEADER}apply T {annotations}")).unwrap();
     let declaration = parse_document(&format!("{HEADER}structure T {{}}\n{operation}")).unwrap();
     // Reuse the parsed application to stress lowering independently of parsing.
     let mut files = vec![("first", &target), ("declaration", &declaration)];
