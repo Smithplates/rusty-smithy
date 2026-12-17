@@ -8,6 +8,149 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case([0, 1, 2]; "integer string application")]
+#[test_case([0, 2, 1]; "integer application string")]
+#[test_case([1, 0, 2]; "string integer application")]
+#[test_case([1, 2, 0]; "string application integer")]
+#[test_case([2, 0, 1]; "application integer string")]
+#[test_case([2, 1, 0]; "application string integer")]
+fn application_local_target_only_supplies_its_matching_member_group(order: [usize; 3]) {
+    let integer_text = format!("{HEADER}@default(1) integer K\nstructure S {{x: K}}");
+    let integer = parse_document(&integer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}string K\nstructure S {{x: K}}")).unwrap();
+    let applied = parse_document(&format!("{HEADER}string K\napply S$x @default(\"s\")")).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("applied", &applied),
+    ];
+    let control = assemble_with_diagnostics(&files[..1]);
+    let [missing] = control.diagnostics.as_slice() else {
+        panic!("{control:?}");
+    };
+    assert_eq!(missing.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer_text[missing.primary.span.clone()], "x");
+    assert_eq!(
+        &integer_text[missing.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
+    assert!(assemble(&files[1..]).is_ok());
+
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.kind == Kind::IncompatibleShape("example#K".into()));
+    assert_eq!(
+        conflicts.len(),
+        1 + usize::from(order[0] == 0),
+        "{conflicts:?}"
+    );
+    assert_eq!(defaults, control.diagnostics);
+}
+
+#[test_case([0, 1]; "owner first")]
+#[test_case([1, 0]; "application first")]
+fn application_using_an_incompatible_target_does_not_supply_the_owners_default(order: [usize; 2]) {
+    compare_default_with_conflict(
+        &[
+            ("owner", "@default(1) integer K\nstructure S {x: K}"),
+            ("applied", "string K\napply S$x @default(\"s\")"),
+        ],
+        &order,
+        1,
+        "example#K",
+        Some(&Kind::DefaultMismatch("example#S$x".into())),
+    );
+}
+
+#[test_case([0, 1, 2]; "integer string application")]
+#[test_case([0, 2, 1]; "integer application string")]
+#[test_case([1, 0, 2]; "string integer application")]
+#[test_case([1, 2, 0]; "string application integer")]
+#[test_case([2, 0, 1]; "application integer string")]
+#[test_case([2, 1, 0]; "application string integer")]
+fn ambiguous_external_root_default_is_unavailable_to_its_consumers(order: [usize; 3]) {
+    let integer = format!("{HEADER}integer K\nstructure S {{x: K}}");
+    let applied = format!("{HEADER}apply K @default(1)");
+    let (int_control, str_control) = unanchored_default_controls(order, &integer, &applied);
+    let [missing] = int_control.as_slice() else {
+        panic!("{int_control:?}");
+    };
+    assert_eq!(missing.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer[missing.primary.span.clone()], "x");
+    let root_default = missing.related.as_ref().unwrap();
+    assert_eq!(root_default.source, "applied");
+    assert_eq!(&applied[root_default.span.clone()], "@default(1)");
+    let [invalid] = str_control.as_slice() else {
+        panic!("{str_control:?}");
+    };
+    assert_eq!(invalid.kind, Kind::InvalidDefaultValue("example#K".into()));
+    assert_eq!(&applied[invalid.primary.span.clone()], "@default(1)");
+}
+
+#[test_case([0, 1, 2]; "anchored root first")]
+#[test_case([1, 0, 2]; "incompatible root first")]
+fn ambiguous_root_application_does_not_mask_an_independent_root_default(order: [usize; 3]) {
+    compare_default_with_conflict(
+        &[
+            ("owner", "@default(1) integer K\nstructure S {x: K}"),
+            ("other", "string K"),
+            ("applied", "apply K @default(1)"),
+        ],
+        &order,
+        1,
+        "example#K",
+        Some(&Kind::DefaultMismatch("example#S$x".into())),
+    );
+}
+
+#[test_case([0, 1, 2]; "integer string owner")]
+#[test_case([0, 2, 1]; "integer owner string")]
+#[test_case([1, 0, 2]; "string integer owner")]
+#[test_case([1, 2, 0]; "string owner integer")]
+#[test_case([2, 0, 1]; "owner integer string")]
+#[test_case([2, 1, 0]; "owner string integer")]
+fn member_default_without_a_target_anchor_does_not_use_the_canonical_kind(order: [usize; 3]) {
+    let owner = format!("{HEADER}structure S {{x: K = 1\n}}");
+    let (int_control, str_control) =
+        unanchored_default_controls(order, &format!("{HEADER}integer K"), &owner);
+    assert!(int_control.is_empty(), "{int_control:?}");
+    let [invalid] = str_control.as_slice() else {
+        panic!("{str_control:?}");
+    };
+    assert_eq!(
+        invalid.kind,
+        Kind::InvalidDefaultValue("example#S$x".into())
+    );
+    assert_eq!(invalid.primary.source, "applied");
+    assert_eq!(&owner[invalid.primary.span.clone()], "1");
+}
+
+fn unanchored_default_controls(
+    order: [usize; 3],
+    integer: &str,
+    applied: &str,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let integer = parse_document(integer).unwrap();
+    let string = parse_document(&format!("{HEADER}string K")).unwrap();
+    let applied = parse_document(applied).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("applied", &applied),
+    ];
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#K".into()));
+    (
+        assemble_with_diagnostics(&[files[0], files[2]]).diagnostics,
+        assemble_with_diagnostics(&files[1..]).diagnostics,
+    )
+}
+
 #[test_case([0, 1, 2]; "default owner peer incompatible target")]
 #[test_case([0, 2, 1]; "default owner incompatible target peer")]
 #[test_case([1, 0, 2]; "peer default owner incompatible target")]

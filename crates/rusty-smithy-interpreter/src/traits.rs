@@ -1476,11 +1476,12 @@ fn visit_external_defaults<'a>(
     };
     let occurrences = &mixins.occurrences;
     let reachable = match occurrences.external_default_owner(id, file, declaration.file_index) {
-        crate::mixins::DefaultOwner::Selected(owner) => {
+        crate::mixins::DefaultSelection::Anchored(owner)
+        | crate::mixins::DefaultSelection::Unique(owner) => {
             occurrences.has_member_in_file(id, owner) == Some(true)
         }
-        crate::mixins::DefaultOwner::Ambiguous => true,
-        crate::mixins::DefaultOwner::Missing => false,
+        crate::mixins::DefaultSelection::Ambiguous => true,
+        crate::mixins::DefaultSelection::Missing => false,
     };
     if declaration.in_file(file).is_some() || !reachable {
         return false;
