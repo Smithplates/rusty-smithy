@@ -160,14 +160,10 @@ impl Model {
                 let MetadataValue::String(name) = value else {
                     return Err(member.name.clone());
                 };
-                let declared = resource.identifiers.contains_key(name);
-                if inferred && !declared {
-                    continue;
-                }
-                if !declared
+                if explicit.insert(name.as_str(), (member, required)).is_some()
+                    || (!inferred && !resource.identifiers.contains_key(name))
                     || !required
                     || !self.is_string_target(namespace(structure), &member.target)
-                    || explicit.insert(name.as_str(), (member, required)).is_some()
                 {
                     return Err(name.clone());
                 }
