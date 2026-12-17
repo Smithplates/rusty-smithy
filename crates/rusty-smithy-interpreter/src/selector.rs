@@ -285,7 +285,7 @@ impl Model {
     /// # Errors
     /// Returns the first invalid selector or incompatible target.
     pub fn validate_trait_selectors(&self) -> Result<(), DiagnosticKind> {
-        self.visit_selectors(false, |_, _, kind| Err(kind))
+        self.visit_selectors(|_, _, kind| Err(kind))
     }
 
     pub(super) fn check_selectors<E>(
@@ -297,7 +297,7 @@ impl Model {
         recover_service: bool,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_selectors(recover_service, |target, id, kind| {
+        let mut report = |target: &str, id: &str, kind| {
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(
@@ -317,13 +317,52 @@ impl Model {
                 })?;
             }
             Ok(())
-        })
+        };
+        if !recover_service {
+            return self.visit_selectors(report);
+        }
+
+        let mut original = Vec::new();
+        let mut failed = BTreeSet::new();
+        self.visit_selectors(|target, id, kind| {
+            if matches!(kind, DiagnosticKind::InvalidTraitTarget { .. }) {
+                let _ = failed.insert((target, id));
+            }
+            original.push((target, id, kind));
+            Ok::<(), E>(())
+        })?;
+
+        if !failed.is_empty()
+            && let Some(corrected) = self.repair_service_operation()
+        {
+            let mut remaining = BTreeSet::new();
+            // A separate visit keeps predicate and :root caches local to the graph.
+            let checked = corrected.visit_selectors(|target, id, kind| {
+                if matches!(kind, DiagnosticKind::InvalidTraitTarget { .. }) {
+                    if !failed.contains(&(target, id)) {
+                        return Err(());
+                    }
+                    let _ = remaining.insert((target, id));
+                }
+                Ok(())
+            });
+            if checked.is_ok() {
+                original.retain(|&(target, id, ref kind)| {
+                    !matches!(kind, DiagnosticKind::InvalidTraitTarget { .. })
+                        || remaining.contains(&(target, id))
+                });
+            }
+        }
+
+        for (target, id, kind) in original {
+            report(target, id, kind)?;
+        }
+        Ok(())
     }
 
-    fn visit_selectors<E>(
-        &self,
-        recover_service: bool,
-        mut report: impl FnMut(&str, &str, DiagnosticKind) -> Result<(), E>,
+    fn visit_selectors<'a, E>(
+        &'a self,
+        mut report: impl FnMut(&'a str, &'a str, DiagnosticKind) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.traits.is_empty() {
             return Ok(());
@@ -344,8 +383,6 @@ impl Model {
             }
         }
         let graph = OnceCell::new();
-        let corrected_model = OnceCell::new();
-        let corrected_graph = OnceCell::new();
         for (selector, group) in groups {
             let applications = group.applications;
             let steps = match parser::parse(selector) {
@@ -371,25 +408,6 @@ impl Model {
             }
             let graph = graph.get_or_init(|| Graph::new(self));
             let matches = graph.targets(&steps, &applications);
-            let retry = if recover_service
-                && applications.iter().any(|(target, _)| {
-                    graph.ids.get(*target).is_some_and(|&index| {
-                        !graph.nodes[index].unresolved_member && !matches.contains(&index)
-                    })
-                })
-                && let Some(model) = corrected_model
-                    .get_or_init(|| self.repair_service_operation())
-                    .as_ref()
-                && let Ok(fresh) = parser::parse(selector)
-            {
-                // Predicates and :root cache results for one graph.
-                Some((corrected_graph.get_or_init(|| Graph::new(model)), fresh))
-            } else {
-                None
-            };
-            let corrected_matches = retry
-                .as_ref()
-                .map(|(other, fresh)| (other, other.targets(fresh, &applications)));
             for (target, id) in applications {
                 let Some(&index) = graph.ids.get(target) else {
                     continue;
@@ -397,11 +415,7 @@ impl Model {
                 if graph.nodes[index].unresolved_member {
                     continue; // Unresolved target already diagnosed.
                 }
-                if !matches.contains(&index)
-                    && !corrected_matches.as_ref().is_some_and(|(other, matches)| {
-                        other.ids.get(target).is_some_and(|id| matches.contains(id))
-                    })
-                {
+                if !matches.contains(&index) {
                     report(
                         target,
                         id,

@@ -46,16 +46,18 @@ events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
 `InvalidRelationship`. Both edits previously caused a second Rust error on
 `@rank(5)` because the service could no longer reach `Branch`.
 
-Assembly retries failed selector groups only when the broken direct service
+Assembly retries selectors only when the broken direct service
 operation is the sole `Error` or `Danger` reported before selector validation.
 That service must have no other direct operation, and exactly one operation
 must be an eligible target. Assembly copies the model, replaces the invalid
-edge and builds the retry graph only if the corrected model passes service,
-resource and operation relationship validation, including service closure
-checks. It reparses each retried selector to reset predicate and `:root` caches.
-Only applications selected on the retry lose the secondary error. The original
-relationship error still prevents publication. Public `validate_trait_selectors`
-uses the original bindings.
+edge and checks the corrected model's service, resource and operation
+relationships and protocol indexes, including service closure checks.
+The same selector validation runs on both graphs with separate predicate and
+`:root` caches. If any previously matching application fails on the corrected
+graph, assembly keeps all original selector errors. Otherwise it drops errors
+only for applications that now match and reports the remaining errors in their
+original order. The relationship error still prevents publication. Public
+`validate_trait_selectors` uses the original bindings.
 
 [Java stops after correctness errors](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelValidator.java#L294-L302).
 Rust continues. With `[Read, Missing]` **and** `label: Integer`, Java reports
@@ -91,3 +93,18 @@ bind `Read` twice (Java reports `SingleOperationBinding` for that replacement).
 The same applies when `R` is nested. If `R` is reachable only through the
 wrong-kind `operations: [R]` edge, replacing that edge introduces no duplicate.
 Java reports `Target`; Rust reports only `InvalidRelationship` on `R`.
+
+On `Read`, `operation:test(<-[operation]- service)` requires a service
+binding and `operation:not(<-[operation]- service)` forbids one. Pinned Java
+reports `TraitTarget` on the first application with `operations: []` and on
+the second with `[Read]`. With `[Missing]`, Java stops after the relationship
+events; Rust also retains `InvalidTraitTarget` on the first application.
+
+For an `@indexed` service and `Read.input: Request`, replacing `[Missing]`
+with `[Read]` makes `Request` match `service ~> structure` but brings its
+unindexed `value` member into the service closure. Rust reports `MissingIndex`
+on that member with `[Read]`; pinned Java with the
+[protocol validator](../protocol-index) reports `IndexedTrait`. With
+`[Missing]`, Rust keeps `InvalidTraitTarget` alongside `UnknownTarget`.
+Adding `@idx(1)` to `value` makes the replacement valid and leaves only
+`UnknownTarget` on `Missing`.

@@ -289,6 +289,7 @@ impl Model {
         service.operations = [operation.to_owned()].into();
         corrected.validate_operation_targets().ok()?;
         corrected.validate_entities().ok()?;
+        corrected.validate_indexes().ok()?;
         Some(corrected)
     }
 

@@ -1,7 +1,8 @@
 //! Service reachability, recursive data and effective trait validation.
 
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, ResolvedShape, Severity, assemble, assemble_with_diagnostics,
+    AssemblyReport, DiagnosticKind as Kind, ResolvedShape, Severity, assemble,
+    assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -29,6 +30,10 @@ fn recursive_service_matches_java_and_round_trips() {
 fn check_errors(source: &str, expected: &[(Kind, &str)]) {
     let doc = parse_document(source).unwrap();
     let report = assemble_with_diagnostics(&[("service.smithy", &doc)]);
+    check_report(source, report, expected);
+}
+
+fn check_report(source: &str, report: AssemblyReport, expected: &[(Kind, &str)]) {
     assert!(report.model.is_none(), "{report:?}");
     let errors: Vec<_> = report
         .diagnostics
@@ -241,6 +246,92 @@ operation Read {{ input: Request }}
 
 fn missing_operation() -> (Kind, &'static str) {
     (Kind::UnknownTarget("example#Missing".into()), "Missing")
+}
+
+#[test]
+fn selector_retry_cannot_break_a_matching_application() {
+    let source = r#"$version: "2.0"
+namespace example
+
+@trait(selector: "operation:test(<-[operation]- service)")
+structure bound {}
+
+@trait(selector: "operation:not(<-[operation]- service)")
+structure unbound {}
+
+service Api { operations: [Missing] }
+@bound
+@unbound
+operation Read {}
+"#;
+    let bound = (
+        Kind::InvalidTraitTarget {
+            target: "example#Read".into(),
+            trait_id: "example#bound".into(),
+            selector: "operation:test(<-[operation]- service)".into(),
+        },
+        "@bound",
+    );
+    let unbound = (
+        Kind::InvalidTraitTarget {
+            target: "example#Read".into(),
+            trait_id: "example#unbound".into(),
+            selector: "operation:not(<-[operation]- service)".into(),
+        },
+        "@unbound",
+    );
+    check_errors(&source.replace("[Missing]", "[Read]"), &[unbound]);
+    check_errors(
+        &source.replace("[Missing]", "[]"),
+        std::slice::from_ref(&bound),
+    );
+    check_errors(source, &[missing_operation(), bound]);
+}
+
+#[test]
+fn selector_retry_requires_valid_service_indexes() {
+    let source = r#"$version: "2.0"
+namespace example
+use smithy.protocols#indexed
+
+@trait(selector: "service ~> structure")
+structure mark {}
+
+@indexed
+service Api { operations: [Missing] }
+operation Read { input: Request }
+@mark
+structure Request { value: String }
+"#;
+    let protocol =
+        parse_document(include_str!("../../fixtures/protocol-index/indexed.smithy")).unwrap();
+    let check = |source: &str, expected: &[(Kind, &str)]| {
+        let doc = parse_document(source).unwrap();
+        let report =
+            assemble_with_diagnostics(&[("indexed.smithy", &protocol), ("service.smithy", &doc)]);
+        check_report(source, report, expected);
+    };
+    let rejected = (
+        Kind::InvalidTraitTarget {
+            target: "example#Request".into(),
+            trait_id: "example#mark".into(),
+            selector: "service ~> structure".into(),
+        },
+        "@mark",
+    );
+    check(
+        &source.replace("[Missing]", "[Read]"),
+        &[(Kind::MissingIndex("example#Request$value".into()), "value")],
+    );
+    check(
+        &source.replace("[Missing]", "[]"),
+        std::slice::from_ref(&rejected),
+    );
+    check(
+        &source.replace("value: String", "@smithy.protocols#idx(1) value: String"),
+        &[missing_operation()],
+    );
+    check(source, &[missing_operation(), rejected]);
 }
 
 #[test_case("resources: [R]", ""; "direct resource")]
