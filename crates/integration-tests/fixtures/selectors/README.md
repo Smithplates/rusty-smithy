@@ -239,6 +239,12 @@ Java accepts `^= ''` on the first trait name's length and `*= ''` or
 `$= 'x', '' i` on the first projected value length of a client error.
 Even zero renders as nonempty text. An absent length matches none of these.
 
+On a client error Java accepts the negation of `> ''`, `$= 'x'`,
+`^= '01', '-1'` and `*= '1.0', '٣'` on the first projected value length.
+It accepts `> 'x', '9e-1'` on the first key length. Rust ignores invalid
+numeric alternatives and checks text against ASCII decimal digits. A positive
+length can contain or end in `01`, but cannot start with `0`.
+
 Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
 its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
 Rust retains these facts and the positive length bound for unresolved errors

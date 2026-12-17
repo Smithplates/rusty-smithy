@@ -136,15 +136,19 @@ impl Part<'_> {
 
 impl Attribute<'_> {
     fn length_bound_match(&self, minimum: &str) -> Option<bool> {
+        let digits = |value: &&str| value.as_bytes().iter().all(u8::is_ascii_digit);
         let possible = |value: &&str| {
             *value == minimum
                 || matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
         };
-        // The minimum proves bounds; equality still compares the rendered integer.
+        // Every nonempty prefix is itself a possible length. Only interior
+        // digits and suffixes can start with zero in a multi-digit length.
         match self.operator {
+            ">" | ">=" if !self.values.iter().any(|value| is_valid_number(value)) => Some(false),
             ">" | ">=" => self.compare(minimum).then_some(true),
             "<" | "<=" => (!self.compare(minimum)).then_some(false),
-            "=" => (!self.values.iter().any(possible)).then_some(false),
+            "=" | "^=" => (!self.values.iter().any(possible)).then_some(false),
+            "$=" | "*=" => (!self.values.iter().any(digits)).then_some(false),
             "!=" => self
                 .values
                 .first()
