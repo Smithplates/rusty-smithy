@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::rc::Rc;
 
 use crate::{
-    ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits,
+    DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits,
     entity::ResourceBindingReport, prelude, shape_id::ShapeId, target::MemberTargetFailure,
 };
 
@@ -408,14 +408,7 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let Ok(()) = model.check_containment(&mut |id, edge, _| {
-            mark_uncertain(
-                self.ids[id],
-                relationship_label(edge.role),
-                self.ids.get(edge.target).copied(),
-            );
-            Ok::<_, Infallible>(())
-        });
+        self.mark_invalid_entity_graph(model, &mut mark_uncertain);
         self.mark_invalid_resource_bindings(model, mark_uncertain);
         if !self.rejected_member_edges.is_empty() {
             valid
@@ -437,6 +430,37 @@ impl<'a> Graph<'a> {
                 .map(|&(owner, dest)| (owner, "operation", dest)),
         );
         Some([valid, independent])
+    }
+
+    fn mark_invalid_entity_graph(
+        &self,
+        model: &Model,
+        mut mark_uncertain: impl FnMut(usize, &'static str, Option<usize>),
+    ) {
+        let mut rejected_bindings = BTreeMap::<_, BTreeSet<_>>::new();
+        let Ok(()) = model.check_entity_graph(None, &mut |id, edge, kind| {
+            if matches!(
+                kind,
+                DiagnosticKind::ResourceCycle(_) | DiagnosticKind::MultipleBindings(_)
+            ) {
+                let owner = self.ids[id];
+                let dest = self.ids[edge.target];
+                if self.nodes[dest].kind == "operation" {
+                    let _ = rejected_bindings.entry(owner).or_default().insert(dest);
+                } else {
+                    mark_uncertain(owner, relationship_label(edge.role), Some(dest));
+                }
+            }
+            Ok::<_, Infallible>(())
+        });
+        for (owner, rejected) in rejected_bindings {
+            // A duplicate owner is reported once even if it binds several roles.
+            for &(label, dest) in self.nodes[owner].edges(false) {
+                if label != "trait" && rejected.contains(&dest) {
+                    mark_uncertain(owner, label, Some(dest));
+                }
+            }
+        }
     }
 
     fn mark_invalid_resource_bindings(

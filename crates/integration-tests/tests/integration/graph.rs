@@ -1055,6 +1055,78 @@ service Api {{ operations: [Missing], resources: [R] }}
     );
 }
 
+#[test_case("", ":test(-[operation]-> operation[id|name=Read]) -[resource]-> resource -[operation]-> operation[id|name=Read]", "Read", true; "requires both conflicting operation owners")]
+#[test_case("", "-[resource]-> resource:not(-[operation]-> operation[id|name=Read]) :root(operation[id|name=Read])", "Read", true; "rejected operation binding still defeats negation")]
+#[test_case("", "-[resource]-> resource:not(:not(-[operation]-> operation[id|name=Read])) :root(operation[id|name=Read])", "Read", true; "double negation needs an eligible operation binding")]
+#[test_case("", "-[resource]-> resource -[operation]-> operation[id|name=Sibling]", "Sibling", false; "nonconflicting sibling remains eligible")]
+#[test_case("", ":is(-[resource]-> resource -[operation]-> operation[id|name=Read], -[operation]-> operation[id|name=Read])", "Read", false; "accepted owner still supplies a single role alternative")]
+#[test_case("read: Read", "-[resource]-> resource -[operation]-> operation[id|name=Read]", "Read", true; "one rejection excludes both roles of the rejected owner")]
+#[test_case("read: Read", "-[resource]-> resource -[read]-> operation[id|name=Read]", "Read", true; "lifecycle role of rejected owner is excluded")]
+fn declared_operation_evidence_checks_conflicting_owners(
+    lifecycle: &str,
+    suffix: &str,
+    target: &str,
+    rejected: bool,
+) {
+    let selector = format!("service{MISSING_OPERATION_TEST} {suffix}");
+    let readonly = if lifecycle.is_empty() {
+        ""
+    } else {
+        "@readonly "
+    };
+    let read_mark = if target == "Read" { "@mark " } else { "" };
+    let sibling_mark = if target == "Sibling" { "@mark " } else { "" };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing, Read], resources: [R] }}
+resource R {{ {lifecycle} operations: [Read, Sibling] }}
+{read_mark}{readonly}operation Read {{}}
+{sibling_mark}operation Sibling {{}}
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: format!("example#{target}"),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("service Other { operations: [Read] }", "-[operation]->"; "same operation in independent service closures")]
+#[test_case("", "-[read]->"; "lifecycle and ordinary roles on one owner are legal")]
+fn declared_operation_evidence_keeps_independent_bindings(other: &str, traversal: &str) {
+    let selector =
+        format!("service{MISSING_OPERATION_TEST} -[resource]-> resource {traversal} operation");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Api {{ operations: [Missing], resources: [R], rename: {{ "example#R": "Renamed" }} }}
+resource R {{ read: Read, operations: [Read] }}
+@mark @readonly operation Read {{}}
+{other}
+"#
+    );
+    check_errors(
+        &source,
+        &[
+            missing_operation(),
+            (Kind::InvalidRename("example#R".into()), "\"example#R\""),
+        ],
+    );
+}
+
 #[test_case(false, ":test(-[resource]-> resource[id|name=R])", true; "self containment cannot support a direct test")]
 #[test_case(false, ":not(-[resource]-> resource[id|name=R])", true; "self containment still defeats negation")]
 #[test_case(false, ":not(:not(-[resource]-> resource[id|name=R]))", true; "self containment cannot support double negation")]
