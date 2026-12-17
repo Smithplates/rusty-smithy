@@ -172,6 +172,78 @@ fn locates_both_duplicate_values(body: &str, first: &str, second: &str) {
     assert_eq!(&source[error.related.as_ref().unwrap().span.clone()], first);
 }
 
+#[test_case(true; "applications first")]
+#[test_case(false; "declarations first")]
+fn locates_duplicate_enum_value_across_files(applications_first: bool) {
+    let definitions = format!("{HEADER}enum E {{ A = \"same\"\nB }}");
+    let applications = "$version: \"2.0\"\nnamespace app\nuse ns#E\napply E$B @enumValue(\"same\")";
+    let defs = parse_document(&definitions).unwrap();
+    let apps = parse_document(applications).unwrap();
+    let mut files = [("defs.smithy", &defs), ("apply.smithy", &apps)];
+    if applications_first {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(report.model.is_none());
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::DuplicateEnumValue("ns#E$B".into())
+    );
+    assert_eq!(error.primary.source, "apply.smithy");
+    assert_eq!(
+        &applications[error.primary.span.clone()],
+        "@enumValue(\"same\")"
+    );
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "defs.smithy");
+    assert_eq!(&definitions[related.span.clone()], "\"same\"");
+}
+
+#[test]
+fn orders_enum_resolution_errors_with_other_file_findings() {
+    let definitions = format!("{HEADER}enum E {{ A B = \"A\"\nC = UnknownAssignment\n}}");
+    let applications = concat!(
+        "$version: \"2.0\"\nnamespace app\nuse ns#E\nuse missing#Unused\n",
+        "structure Before { member: UnknownMember }\n",
+        "apply E$A @enumValue(UnknownApply)\n",
+        "intEnum N { @enumValue(UnknownAnnotation) A }\n",
+    );
+    let defs = parse_document(&definitions).unwrap();
+    let apps = parse_document(applications).unwrap();
+    let files = [("defs.smithy", &defs), ("apply.smithy", &apps)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|error| {
+            let source = error.primary.source.as_str();
+            let text = if source == "defs.smithy" {
+                &definitions
+            } else {
+                applications
+            };
+            (source, &text[error.primary.span.clone()])
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("defs.smithy", "UnknownAssignment"),
+            ("apply.smithy", "missing#Unused"),
+            ("apply.smithy", "UnknownMember"),
+            ("apply.smithy", "UnknownApply"),
+            ("apply.smithy", "UnknownAnnotation"),
+        ]
+    );
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.source, "defs.smithy");
+    assert_eq!(&definitions[first.span], "UnknownAssignment");
+}
+
 #[test_case(true, "expected enum member in ns#E", "E"; "empty enum")]
 #[test_case(false, "expected smithy.api#Unit target for ns#E$A", "String"; "wrong target")]
 fn rejects_mutated_enum_document(empty: bool, message: &str, token: &str) {
