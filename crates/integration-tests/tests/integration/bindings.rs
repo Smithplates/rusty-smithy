@@ -709,8 +709,11 @@ fn recursive_resource_property_converges() {
 }
 
 #[test_case("", "$id"; "isolated cycle")]
+#[test_case("@mixin structure B {x: String}\nstructure A with [B] {$x}\n", "$id"; "one unrelated elision")]
+#[test_case("@mixin structure B {x: String}\nstructure A with [B] {$x}\nstructure C with [B] {$x}\n", "$id"; "two unrelated elisions")]
 #[test_case("@mixin structure Base {}\nstructure A with [Base] {next: A}\n", "$id"; "unrelated stable recursion")]
 #[test_case("structure A { x: Missing }\n", "Missing"; "earlier unknown target")]
+#[test_case("structure A { x: Missing }\n@mixin structure B {x: String}\nstructure C with [B] {$x}\n", "Missing"; "earlier target with unrelated elision")]
 fn inconsistent_marker_cycle_terminates(prefix: &str, first_span: &str) {
     let source = format!(
         "{HEADER}{prefix}@mixin @input structure Fields {{id: Integer}}\n\
@@ -735,12 +738,48 @@ fn inconsistent_marker_cycle_terminates(prefix: &str, first_span: &str) {
             (Kind::UnknownTarget(target), "Missing") if target == "ns#Missing"
         ) || matches!(
             (&first.kind, first_span),
-            (Kind::ConflictingElision { .. }, "$id")
+            (Kind::ConflictingElision { first, second, .. }, "$id")
+                if first == "smithy.api#String" && second == "ns#S"
         )
     );
     let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.span, first.primary.span);
     assert_eq!(strict.message, first.kind.to_string());
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, Kind::InvalidRelationship { .. }))
+    );
+}
+
+#[test_case("", "next: A"; "explicit recursion")]
+#[test_case("", "$other"; "downstream marker cycle")]
+#[test_case("$unrelated", ""; "nonconflicting elision back to consumer")]
+#[test_case("", ""; "plain consumer")]
+fn unstable_marker_origin_ignores_consumers(source_extra: &str, consumer_extra: &str) {
+    let source = format!(
+        "{HEADER}@mixin @input structure Fields {{id: Integer other: Integer}}\n\
+         resource R {{identifiers: {{id: String other: String}} properties: {{id: S other: A unrelated: A}}}}\n\
+         structure S for R with [Fields] {{$id {source_extra}}}\n\
+         structure A for R with [Fields] {{$id {consumer_extra}}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let origins: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| match &d.kind {
+            Kind::UnstableMixinTargets(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(origins, ["ns#S"]);
+    assert_eq!(
+        assemble(&files).unwrap_err().span.start,
+        source.find("$id").unwrap()
+    );
 }
 
 #[test_case("private"; "shadowed private")]
