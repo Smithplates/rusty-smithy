@@ -170,7 +170,7 @@ pub(super) fn inherited_names<'a>(
             continue;
         }
         let Some(base) = declarations.get(parent.id) else {
-            unknown = true;
+            unknown |= !crate::is_prelude_id(parent.id);
             continue;
         };
         match status(parent.id, base.shape.kind.keyword()) {
@@ -1062,7 +1062,9 @@ impl Model {
         inheritance: &mut Inheritance<'_>,
     ) -> Result<Option<&ResolvedShape>, Kind> {
         let Some(base) = self.shapes.get(parent) else {
-            inheritance.last_missing_parent = Some(inheritance.parents.len());
+            if !crate::is_prelude_id(parent) {
+                inheritance.last_missing_parent = Some(inheritance.parents.len());
+            }
             return Err(Kind::UnknownTarget(parent.into()));
         };
         // Marker errors have already been reported at their applications.
