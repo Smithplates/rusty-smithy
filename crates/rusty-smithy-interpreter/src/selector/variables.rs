@@ -889,13 +889,10 @@ impl<'a> Context<'a> {
             let mut probe = self.probe(&self.bindings, None);
             let mut values = Candidates::new();
             probe.collect_candidates(i, &arg.steps, &mut values);
-            // Ordinary negation can accept a missing witness. It cannot
-            // promote guarded outputs or overwrites to definite captures.
-            if self.graph.has_missing_errors
-                && self.probe.is_none()
-                && (self.apply_effects(probe)
-                    || values.values().any(|paths| !paths.unconditional()))
-            {
+            // Guarded writes can restore the initial bindings. Ordinary
+            // replay would then read stale intermediate values.
+            if self.graph.has_missing_errors && self.probe.is_none() {
+                self.apply_effects(probe);
                 return Capture::from_candidates(values);
             }
             Some(Rc::new(values))
@@ -911,13 +908,11 @@ impl<'a> Context<'a> {
         Capture { definite, possible }
     }
 
-    fn apply_effects(&mut self, probe: Self) -> bool {
-        if self.bindings == probe.bindings {
-            return false;
+    fn apply_effects(&mut self, probe: Self) {
+        if self.bindings != probe.bindings {
+            self.bindings = probe.bindings;
+            self.writes += 1;
         }
-        self.bindings = probe.bindings;
-        self.writes += 1;
-        true
     }
 
     fn capture(&mut self, i: usize, selector: &'a Selector<'a>) -> Rc<Matches> {
@@ -1045,7 +1040,7 @@ impl<'a> Context<'a> {
                 }
                 // A possible witness defeats negation but must not stop
                 // later paths from performing their writes.
-                if negated && !possible {
+                if negated && !graph.has_missing_errors && !possible {
                     let evidence = graph.negated_evidence(Evidence::POSSIBLE);
                     possible = goal.satisfied(&graph.resolve_errors(
                         [(j, None)].into(),
@@ -1057,9 +1052,17 @@ impl<'a> Context<'a> {
                 }
                 false
             });
-            let matched =
-                matched || possible || (negated && ctx.possible(i, &selector.steps, before));
-            if negated && !matched && !ctx.bindings.captures.is_empty() {
+            if !negated {
+                return matched;
+            }
+            // Ordinary paths establish visible names, but can read a stale
+            // capture when complementary guards both overwrite it.
+            if ctx.possible(i, &selector.steps, before)
+                || (!graph.has_missing_errors && (matched || possible))
+            {
+                return true;
+            }
+            if !ctx.bindings.captures.is_empty() {
                 // Ordinary evaluation may create a name before a conditional
                 // overwrite. Only names exclusive to the probe stay private.
                 let mut probe = ctx.probe(before, None);
@@ -1070,7 +1073,7 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            matched
+            false
         })
     }
 
@@ -1192,7 +1195,7 @@ impl<'a> Context<'a> {
     fn guaranteed_witness(&mut self, i: usize, args: &'a [Predicate<'a>], check: Check) -> bool {
         let mut probe = self.probe(&self.bindings, None);
         let result = probe.witnesses(i, args, check);
-        let _ = self.apply_effects(probe);
+        self.apply_effects(probe);
         result.unconditional()
     }
 

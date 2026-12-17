@@ -326,11 +326,26 @@ Java accepts `^= ''` on the first trait name's length and `*= ''` or
 `$= 'x', '' i` on the first projected value length of a client error.
 Even zero renders as nonempty text. An absent length matches none of these.
 
+On a client error Java accepts the negation of `> ''`, `$= 'x'`,
+`^= '01', '-1'` and `*= '1.0', '٣'` on the first projected value length.
+It accepts `> 'x', '9e-1'` on the first key length. Rust ignores invalid
+numeric alternatives and checks text against ASCII decimal digits. A positive
+length can contain or end in `01`, but cannot start with `0`.
+
 Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
 its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
-Rust retains these facts and the positive length bound for unresolved errors
-because `@error` guarantees a key. An unresolved input may have no keys:
+Java accepts `>= 3` and `!= 2` on the first key length of a client error.
+With `@B` as the only trait in namespace `a`, `a#B` has length three;
+its namespace and name each have length one. Rust retains these lower bounds
+for unresolved errors because `@error` guarantees a key. A length of two is
+impossible, but `2` can start a longer length. An unresolved input may have no keys:
 absence matches neither `= ''` nor `!= ''`.
+
+Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
+On an unresolved error, neither the required key nor any additional key
+can have length two. Java also counts an inherited `x` on `example#S` as
+`example#S$x` (11 characters). With an unresolved mixin, Rust uses the
+consumer ID plus `$` and one character as the minimum member ID length.
 
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
@@ -420,6 +435,26 @@ Trait key names and namespaces also retain their grammar through projection
 and case folding. Unknown counts still render decimal text, so `^= ''`,
 `$= ''`, and `*= ''` match when the count exists. Java `4a9450b` confirms
 these comparisons on resolved inherited members and errors.
+
+An inherited member ID also has the owner and `$` as a guaranteed prefix.
+Its length is at least the owner's length plus two. A trait key name
+cannot contain a dot or start with a digit; namespaces allow dots between
+valid identifiers. Rust applies these bounds to unresolved selectors.
+
+Identical scoped paths refer to the same value. A required count equals
+itself even when unknown, and a present projection of trait IDs equals
+itself as a set. Nulls can prevent equality, but a projection can never
+be a proper subset of itself.
+Java `4a9450b` confirms these cases in resolved models.
+
+An identical required numeric scalar matches `<=` and `>=` but cannot
+match `<` or `>`. A required scalar also matches its own prefix, suffix,
+and substring. These shortcuts do not replace pairwise projection
+comparisons: distinct projected lengths can still satisfy `<`.
+
+An inherited member cannot match an incompatible owner prefix or an
+invalid member name continuation. An absolute root ID needs at least
+three characters; Java `4a9450b` confirms the bound on `a#b`.
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
@@ -554,6 +589,17 @@ Moving the first store inside the negation has the same outcome:
 `:not($x(*) [var|a|trait|error=client] $x(integer) integer) [var|x]`.
 The failed predicate creates `x` for both resolutions, then clears it
 only for client.
+
+Java `4a9450b` accepts
+`:not($x(*) :is([var|a|trait|error=client] $x(integer) integer, [var|a|trait|error=server] $x(integer) integer, [var|x]))`
+for both resolutions. Each failed arm clears `x` before the final read
+in its own resolution. Removing either arm leaves a witness only for
+the omitted resolution.
+
+With `x` initially empty, capturing that same predicate body in `$y(...)`
+instead of negating it leaves both `x` and `y` empty. Java `4a9450b`
+rejects `[var|y]` for both client and server. Replacing the final
+`[var|x]` with `operation` populates `y` but still leaves `x` empty.
 
 `:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
 server. A different output vertex cannot stop the membership check.
