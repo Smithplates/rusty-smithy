@@ -596,7 +596,8 @@ fn check_mixin_markers(
 #[derive(Default)]
 struct ValidationSources {
     origins: traits::Origins,
-    incomplete_arrays: traits::IncompleteArrays,
+    incomplete_traits: traits::IncompleteTraits,
+    provisional_constraints: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
@@ -753,7 +754,7 @@ fn assemble_model<'d, E>(
         relationships: &relationships,
         order: &order,
     }
-    .resolve(&mut declarations, folded_ids, &mut parents, emit)?;
+    .resolve(&mut declarations, folded_ids, &mut parents);
     let PreparedRoots {
         exclusions,
         mut sources,
@@ -837,13 +838,12 @@ struct ResolvedTargets<'a> {
 }
 
 impl<'a, 'd: 'a> TargetPass<'a, 'd> {
-    fn resolve<E>(
+    fn resolve(
         &self,
         declarations: &mut Declarations<'d>,
         mut folded_ids: HashMap<String, String>,
         parents: &mut mixins::Parents<'a>,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<ResolvedTargets<'a>, E> {
+    ) -> ResolvedTargets<'a> {
         let mut retries = 0;
         loop {
             let mut roots = prepare_mixin_roots(
@@ -883,7 +883,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             let mut resolution = resolver.finish();
             let model = &mut resolution.0;
             model.traits.append(&mut roots.traits);
-            let expansion = mixins::expand(
+            let mut expansion = mixins::expand(
                 model,
                 self.order,
                 parents,
@@ -917,18 +917,21 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 }
                 let id =
                     binding::unstable_root(parents, declarations, self.states, model, &changed);
-                emit(Diagnostic {
-                    kind: DiagnosticKind::UnstableMixinTargets(id.into()),
-                    primary: declarations[id].name_range(),
-                    related: None,
-                })?;
+                expansion.diagnostics.insert(
+                    0,
+                    Diagnostic {
+                        kind: DiagnosticKind::UnstableMixinTargets(id.into()),
+                        primary: declarations[id].name_range(),
+                        related: None,
+                    },
+                );
             }
-            return Ok(ResolvedTargets {
+            return ResolvedTargets {
                 resolution,
                 expansion,
                 rejected,
                 roots,
-            });
+            };
         }
     }
 }
