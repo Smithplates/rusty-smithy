@@ -13,6 +13,8 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const MISSING_ERROR_WITH_EXTRA: &str =
+    "@trait structure extra {}\n@mark operation S { errors: [Missing] }";
 const MISSING_INPUT: &str = "@mark operation S { input: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
@@ -422,6 +424,7 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member >)", "@mark structure S with [Missing] {}", false; "failed aggregate mixin can supply a member target")]
 #[test_case("structure:test(> member > operation)", "@mark structure S with [Missing] {}", true; "failed aggregate mixin cannot supply an operation target")]
 #[test_case("enum:test(> member >)", "@mark enum S with [Missing] { X }", true; "failed enum mixin cannot supply a member target")]
+#[test_case("operation:not(-[error]-> [@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}])", MISSING_ERROR_WITH_EXTRA, false; "optional trait projection does not guarantee empty set equality")]
 fn incomplete_relationship_preserves_independent_errors(
     selector: &str,
     body: &str,
@@ -443,6 +446,16 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case("input", MISSING_INPUT, ":not([@: @{trait|(keys)|(first)|namespace|(length)} = 0])", false; "optional input trait namespace cannot be empty")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|(first)} {!=} x]", false; "unknown first trait key cannot equal a set")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)|(first)} {=} x])", false; "unknown first trait key is not a projection")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, "[@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}]", true; "optional trait projection does not guarantee presence")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, ":not([@: @{trait|example#extra|(keys)|member} {=} @{trait|(keys)|member}])", true; "optional empty projection can equal a guaranteed empty projection")]
+#[test_case("error", MISSING_ERROR_WITH_EXTRA, "[@: @{trait|example#extra|(keys)|member} ?= false]", false; "optional empty projection never has an element")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)} {!=} @{trait|(keys)|member}]", false; "required error key witnesses set inequality")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{trait|(keys)} {<} @{trait|(keys)|member}])", false; "required error key cannot be in the empty set")]
+#[test_case("error", MISSING_ERROR, "[@: @{trait|(keys)|member} {<<} @{trait|(keys)}]", false; "empty set is a proper subset of required error keys")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{id} ?= @{trait|(length)}])", false; "unknown positive count cannot render a boolean")]
+#[test_case("input", MISSING_INPUT, ":not([@: @{id} ?= @{trait|(length)}])", false; "unknown nonnegative count cannot render a boolean")]
+#[test_case("error", MISSING_ERROR, ":not([@: @{id} ?= @{trait|documentation}])", true; "optional text could render a boolean")]
+#[test_case("error", MISSING_ERROR, "[@: @{id} ?= @{trait|(length)}, TRUE i]", false; "known boolean alternative still matches")]
 #[test_case("error", MISSING_ERROR, "[@: @{trait|extra} != @{id|member}]", true; "absent member cannot witness inequality")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{trait|extra} != @{id|member}])", false; "absent member makes inequality a definite miss")]
 #[test_case("error", MISSING_ERROR, ":not([@: @{id|member} != @{trait|extra}])", false; "absent left member also makes inequality a definite miss")]
