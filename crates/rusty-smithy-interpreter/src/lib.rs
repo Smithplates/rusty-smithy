@@ -596,7 +596,8 @@ fn check_mixin_markers(
 #[derive(Default)]
 struct ValidationSources {
     origins: traits::Origins,
-    incomplete_arrays: traits::IncompleteArrays,
+    incomplete_traits: traits::IncompleteTraits,
+    provisional_constraints: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
