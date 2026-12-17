@@ -1794,6 +1794,10 @@ impl Graph<'_> {
                 .into_iter()
                 .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
         }
+        if self.nodes[i].traits.is_none() && self.nodes[i].eligible_traits.is_none() {
+            // Only open mixins can use possible trait witnesses below.
+            return self.error_filter((i, None), step) == Some(true);
+        }
         match step {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
             Step::Attribute(attr) => attr

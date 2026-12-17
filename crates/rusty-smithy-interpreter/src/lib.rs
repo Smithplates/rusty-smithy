@@ -843,7 +843,7 @@ fn prepare_mixin_roots<'a>(
                     file_index,
                     file,
                     state.scope(),
-                    declarations,
+                    (declarations, None),
                     (early, true),
                     &mut roots.syntax[file_index],
                 );
@@ -1285,7 +1285,12 @@ fn validate_expansion<'a, E>(
     let defaults = &sources.defaults;
     model.inherited = std::mem::take(&mut sources.inherited);
     model.infer_enum_values(sources);
-    let checked = model.check_enums(ordered, sources, emit)?;
+    let checked = model.check_enums(
+        ordered,
+        sources,
+        |id| expansion.member_range(id, declarations, rejected),
+        emit,
+    )?;
     let case_conflicts = model.check_aggregates(
         ordered,
         defaults,
@@ -1396,7 +1401,7 @@ impl<'d> FileResolver<'_, 'd> {
             self.file_index,
             (self.source, document),
             self.state.scope(),
-            self.declarations,
+            (self.declarations, Some(local_mixins)),
             (early, false),
             diagnostics,
         );
