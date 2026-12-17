@@ -139,6 +139,19 @@ enums do not receive it. For a map key `enum Key { X }`, Java accepts
 `[trait|(length) >= 1]`. A plain `string Key` fails all three. Rust
 preserves these guarantees when probing a missing key as an enum, without
 assuming a member name or wire value.
+For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
+`trait|enum|(values)` and its `name` and `value` fields. Both fields have
+positive length, and the entry has at least two keys. Neither entry has
+documentation. Java rejects an empty wire value with `EnumShape`.
+
+For `enum E with [Base] { Y }`, Java `4a9450b` accepts either enum alias
+on a resolved `@mixin enum Base { X }`. Negating that parent match or
+negating `[trait|enum|(length)>1]` on `E` gives `TraitTarget`. If `Base`
+is missing, Java reports the missing mixin. Rust still knows that `Base`
+has both the `@mixin` and synthetic enum keys. On `E`, Rust retains `Y`
+and any settled wire value, but the parent may supply more members. A
+complete enum has an exact array length. On legacy `@enum` strings the
+aliases still look up the ordinary trait.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
@@ -269,6 +282,10 @@ for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
 filter does not change the exclusion on `B`. On a structure member target,
 `:not([trait|error])` accepts a plain structure and rejects a client error.
 Rust cannot prove this negation on an undeclared data target.
+Java also rejects all four assignments when the client exclusion is
+`:not(:not(:not(-[error]-> [trait|error=client])))` and the server
+exclusion still targets `B`. Rust keeps both endpoint alternatives through
+the inner double negation.
 
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the
