@@ -397,6 +397,13 @@ on an error with `@k`. Trait keys are absolute root IDs, names are identifiers,
 and namespace components are identifiers. Rust checks these rules after case
 folding: like Java, `[trait|(keys)|name = 'K' i]` can match `k`.
 
+Java `4a9450b` accepts the negations of `name ^= '1'` and `name *= '.'`
+on the first trait key of an `@input` structure. Digits can end a name;
+dots can separate namespace components. Every absolute key contains `#`,
+but an input need not have a key. Java also matches `^= 'EXAMPLE#s$' i`
+and `*= '#S$'` on `example#S$x` inherited from a mixin. Rust retains the
+owner prefix when the member name is unknown.
+
 Java `4a9450b` accepts `:not([trait|(keys)|(length) = 2])` on a client error.
 On an unresolved error, neither the required key nor any additional key
 can have length two. Java also counts an inherited `x` on `example#S` as
@@ -531,12 +538,17 @@ Java `4a9450b` confirms the fragment comparisons on resolved errors
 and inherited members.
 
 Concrete projected comparisons fold each value once. Prefix and suffix
-comparisons use ordered lookups; substring comparisons search suffixes
-against sorted needles with redundant extensions removed. Numeric
-ordering compares one left extreme against right values using exact
-number ordering.
+comparisons use ordered lookups. Substring comparisons build one
+Aho-Corasick automaton for the right alternatives and search each
+left value separately, including when the left side is a singleton.
+Repeated right operand paths are removed before expansion, and equal
+needles are coalesced after case folding. Empty needles still match
+present text, including empty text.
+Numeric ordering compares one left extreme against right values
+using exact number ordering.
 
-Single-test timings, including assembly, from an unoptimized local build:
+Initial projection indexing timings, including assembly, from an
+unoptimized local build:
 
 | Disjoint operands per side | Comparison | Before | After |
 | --- | --- | ---: | ---: |
@@ -546,6 +558,32 @@ Single-test timings, including assembly, from an unoptimized local build:
 | 2,000 | Suffix | 0.63 s | 0.03 s |
 | 2,000 | Substring | 0.73 s | 0.02 s |
 | 2,000 | Numeric ordering | 12.68 s | 0.03 s |
+
+Substring scaling, including assembly, from the same unoptimized test
+profile. Repeated-prefix cases compare two `a…` needles ending in
+different letters against a haystack twice their shared prefix length.
+Singleton cases grow both the haystack and the number of disjoint needles.
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| 32 KiB shared prefix | 0.15 s | 0.23 s |
+| 64 KiB shared prefix | 0.39 s | 0.33 s |
+| 128 KiB shared prefix | 2.41 s | 0.77 s |
+| Singleton, 4,096 needles | 0.68 s | 0.08 s |
+| Singleton, 8,192 needles | 4.43 s | 0.09 s |
+| Singleton, 16,384 needles | 11.30 s | 0.18 s |
+
+Duplicate-heavy substring timings from the same test profile:
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| 4,096 folded duplicates | 0.28 s | 0.02 s |
+| 8,192 folded duplicates | 1.45 s | 0.02 s |
+| 16,384 folded duplicates | 6.19 s | 0.03 s |
+| 512-element projection repeated 32 times | 0.23 s | 0.03 s |
+| 512-element projection repeated 64 times | 0.49 s | 0.03 s |
+| 512-element projection repeated 128 times | 0.90 s | 0.02 s |
+| 512-element projection repeated 512 times | Not rerun | 0.01 s |
 
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
@@ -720,6 +758,19 @@ Repeating a client-only write or reaching it only on a client recursion
 still leaves the name private for a missing error; Java rejects the
 absence check on a resolved client and accepts it on a resolved server.
 
+Different inputs can also establish `x` by capturing the same operation.
+With `a` bound to the error, Java `4a9450b` accepts `[var|x]` and rejects
+`[var|x ?= false]` after
+`:not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*)) integer)`
+for both resolutions. If the client arm captures the error instead, Java
+still rejects absence. Rust keeps the speculative name private when neither
+the input nor the captured shape is common to both paths.
+
+After both arms capture the operation, a third arm
+`${a} [trait|error=client] $x(*)` replaces it only for clients. Java
+`4a9450b` rejects `[var|x ?= false]` for both resolutions. Rust retains the
+established name even when the two resolutions no longer share a member.
+
 Java rejects `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) [trait|error=client])`
 only for client. The root keeps `e` private, but the emitted error retains
 its client condition even after traversing back through the operation.
@@ -731,6 +782,8 @@ For `errors: [A, B, C]`, Java accepts
 `operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]`
 in all eight resolutions. Every possible client ID is in the known set.
 The proper subset comparison fails when all three errors are clients.
+Java also accepts `:not([var|c|id|namespace != example])` in all eight
+resolutions. Membership is optional, but every namespace is `example`.
 
 With `a` bound to the sole error, Java `4a9450b` accepts
 `:test(${a} [trait|error=client], ${a} [trait|error=server])` for both
@@ -771,6 +824,27 @@ With `@mark service Api { operations: [Get] }` and `operation Get {}`,
 `service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]` succeeds.
 Adding `operation` inside the test after `:topdown` makes it fail: the
 child overwrites `s` only if the parent did not end the test.
+
+With 48 members in `x`, repeating `${x} $s(*) $y(< structure > member :not(:in(${s})))`
+twice or three times before `integer` inside `:not` leaves both captures
+nonempty and `s` outside `y` in Java and Rust. Rust visits `m047` last;
+Java rejected `[var|s|id|member=m047]` after two repetitions.
+The three-repeat Rust debug test timed out at 8 s before excluding unread
+overwrites from cache keys and took 107–182 ms afterward (three runs).
+
+With `member` after each `${x}` or an unrelated operation referencing a
+missing error, three repetitions again exceeded 8 s. After checking that
+the first emission reaches the stores unconditionally, debug timings
+over three runs were:
+
+| 48 members | Two repetitions | Three repetitions |
+| --- | ---: | ---: |
+| Unrelated missing error | 417–477 ms | 726–1,408 ms |
+| `member` filter | 102–169 ms | 110–215 ms |
+
+With both changes, three repetitions took 1,241–1,917 ms. Pinned Java
+with the unrelated error resolved also kept both captures nonempty and
+`s` outside `y`.
 
 For `service :topdown(resource) operation`, binding `Get` directly to
 `Api` and through resource `R` leaves `Get` unqualified on its first visit.

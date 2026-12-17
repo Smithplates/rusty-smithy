@@ -442,6 +442,30 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|name = '\u{212a}' i]))", MISSING_ERROR, true; "typed equality validates the folded identifier")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) = 'a#\u{212a}' i]))", MISSING_ERROR, true; "typed equality validates the folded absolute ID")]
 #[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) = 'a.b']))", MISSING_ERROR, true; "typed equality object keys remain arbitrary text")]
+#[test_case("operation:test(-[input]-> :not([trait|(keys)|(first)|name ^= '1']))", MISSING_INPUT, false; "ID fragment optional name cannot start with digit")]
+#[test_case("operation:test(-[input]-> :not([trait|(keys)|(first)|name *= '.']))", MISSING_INPUT, false; "ID fragment optional name excludes dots")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name ^= '1']))", MISSING_ERROR, false; "ID fragment required name cannot start with digit")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|name *= '.']))", MISSING_ERROR, false; "ID fragment additional names exclude dots")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|name ^= '1', '_']))", MISSING_ERROR, true; "ID fragment underscore prefix can extend to valid name")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name $= '1']))", MISSING_ERROR, true; "ID fragment name can end in digit")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|namespace *= '.1', '..']))", MISSING_ERROR, false; "ID fragment additional namespace must have valid components")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|namespace *= '.']))", MISSING_ERROR, true; "ID fragment namespace can contain dots")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) ^= 'a.#']))", MISSING_ERROR, false; "ID fragment root prefix requires complete namespace before hash")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys) $= '#1', 'a.b']))", MISSING_ERROR, false; "ID fragment root suffix must end in name")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) *= 'a##b', '$']))", MISSING_ERROR, false; "ID fragment root cannot include two hashes or a dollar")]
+#[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) *= '1.#', '1#_']))", MISSING_ERROR, true; "ID fragment root substring can cross hash")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first) *= 'a', '#'])", MISSING_ERROR, false; "ID fragment required key always contains hash")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first) *= '#'])", MISSING_INPUT, true; "ID fragment hash does not guarantee optional key presence")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys)|(first) ?= bogus, other]))", MISSING_ERROR, false; "optional presence rejects nonboolean alternatives")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(keys)|(first) ?= true, false])", MISSING_ERROR, false; "optional presence accepts both boolean alternatives")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(keys)|(first) ?= true, other])", MISSING_ERROR, true; "optional presence cannot prove a key exists")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(keys)|(first) ?= bogus, false])", MISSING_ERROR, true; "optional presence cannot prove a key is absent")]
+#[test_case("operation:test(-[error]-> :not([trait|(values) ?= false]))", MISSING_ERROR, false; "optional presence preserves a required value")]
+#[test_case("operation:test(-[error]-> [trait|'example#info$foo'|(values)|(first) ?= false])", MISSING_ERROR, false; "optional trait lookup cannot name a member")]
+#[test_case("operation:test(-[error]-> :not([trait|'example#info$foo']))", MISSING_ERROR, false; "optional trait map has no member keys")]
+#[test_case("operation:test(-[error]-> [trait|'example#info'|(values)|(first) ?= false])", MISSING_ERROR, true; "optional trait lookup can name a root")]
+#[test_case("operation:test(-[error]-> [trait|(values)|'example#info$foo' ?= false])", MISSING_ERROR, true; "optional object fields can name members")]
+#[test_case("operation:test(-[error]-> :not([trait|(values)|(keys) ^= '1.']))", MISSING_ERROR, true; "ID fragment rules do not restrict arbitrary object keys")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first)|name > 0]))", MISSING_ERROR, false; "numeric ordering excludes first trait name")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|name >= 0]))", MISSING_ERROR, false; "numeric ordering excludes additional trait names")]
 #[test_case("operation:test(-[error]-> :not([trait|(keys)|(first) < 1]))", MISSING_ERROR, false; "numeric ordering excludes first absolute trait ID")]
@@ -646,6 +670,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member[id|member != '1x'])", "@mark structure S with [Missing] {}", false; "typed equality inherited member must be an identifier")]
 #[test_case("structure:test(> member[id != 'example#Other$x'])", "@mark structure S with [Missing] {}", false; "typed equality inherited member requires consumer ID")]
 #[test_case("structure:test(> member[id != 'EXAMPLE#s$x' i])", "@mark structure S with [Missing] {}", true; "typed equality inherited owner can match after folding")]
+#[test_case("structure:test(> member[id ^= 'EXAMPLE#s$' i])", "@mark structure S with [Missing] {}", false; "ID fragment inherited prefix follows folded owner")]
+#[test_case("structure:test(> member[id *= '#S$'])", "@mark structure S with [Missing] {}", false; "ID fragment inherited owner guarantees separator substring")]
 #[test_case("structure:test(> member[id|member|(length) >= 1])", "@mark structure S with [Missing] {}", false; "inherited member name has positive length")]
 #[test_case("structure:test(> member[id|(length) >= 11])", "@mark structure S with [Missing] {}", false; "projection bound includes owner dollar and member name")]
 #[test_case("structure:test(> member[id|(length) != 13])", "@mark structure Long with [Missing] {}", false; "projection bound follows longer owner")]
@@ -831,6 +857,17 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case(":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation)) :is(< operation, operation) $x(*) [var|x]", false; "coverage pure root converges before presence")]
 #[test_case(":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation)) :is(< operation, operation) $x(*) ${x}", false; "coverage pure root converges before replay")]
 #[test_case(":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation)) operation $x(*) [var|x]", true; "coverage pure root server alone misses client")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*), ${a} [trait|error=client] $x(*)) integer) [var|x ?= false]", true; "established output survives conditional replacement")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*), ${a} [trait|error=client] $x(*)) integer) :not(${x} operation [var|a|trait|error=client]) :not(${x} structure [trait|error=server])", false; "established output keeps replacement guards")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*), ${a} [trait|error=client] $x(integer)) integer) :not(${x} operation)", true; "established output survives guarded empty assignment")]
+#[test_case("operation $a(-[error]->) $x(*) :not(:is([var|a|trait|error=client] ${a} structure $x(*), [var|a|trait|error=server] ${a} member $x(*)) integer) :not(${x} operation)", true; "filtered read preserves unmodified server assignment")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*)) integer) [var|x]", false; "shared output establishes capture across inputs")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*)) integer) [var|x ?= false]", true; "shared output disproves absence across inputs")]
+#[test_case("operation $a(-[error]->) :not(:is([var|a|trait|error=server] $x(*), ${a} [trait|error=client] $x(< operation)) integer) ${x}", false; "shared output replays after reversed stores")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(*), [var|a|trait|error=server] $x(*)) integer) [var|x ?= false]", false; "shared output requires same captured shape")]
+#[test_case("operation $a(-[error]->) :not(:is(${a} [trait|error=client] $x(< operation), [var|a|trait|error=server] $x(*)) integer) [var|x] :is(*, [var|unset])", false; "shared output survives guarded suffix")]
+#[test_case("operation $x(*) :not(:not(-[error]-> [trait|error=client]) $x(integer) :not(-[error]-> [trait|error=server])) [var|x]", true; "exclusion group stops before overwrite")]
+#[test_case("operation $x(*) :not(:not(-[error]-> [trait|error=client]) [var|x] $x(integer) :not(-[error]-> [trait|error=server])) [var|x]", true; "exclusion group stops before read")]
 #[test_case("operation $a(-[error]->) :not(:is([var|a|trait|error=client] $x(*) integer, [var|a|trait|error=server] $x(*) integer)) [var|x ?= false]", true; "coverage complementary stores disprove absence")]
 #[test_case("operation $a(-[error]->) :not(:is([var|a|trait|error=server] $x(*) integer, [var|a|trait|error=client] $x(*) integer)) [var|x]", false; "coverage reversed complementary stores establish name")]
 #[test_case("operation $a(-[error]->) :not(:is([var|a|trait|error=client] $x(*) integer, [var|a|trait|error=server] $x(integer) integer)) [var|x ?= false]", true; "coverage empty store establishes name without a value")]
@@ -1305,6 +1342,11 @@ fn conditional_error_pair(selector: &str, rejected: bool) {
 #[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<<} @{var|all|id}]", true; "all clients prevent proper subset")]
 #[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|all|id} {<} @{var|c|id}]", true; "optional right IDs cannot prove coverage")]
 #[test_case("operation $all(-[error]-> [id|name=A,B]) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]", true; "optional C can fall outside known IDs")]
+#[test_case("operation $c(-[error]-> [trait|error=client]) :not([var|c|id|namespace != example])", false; "optional namespaces all match")]
+#[test_case("operation $c(-[error]-> [trait|error=client]) :not([var|c|id|namespace != EXAMPLE i])", false; "optional namespaces all match folded")]
+#[test_case("operation $c(-[error]-> [trait|error=client]) :not([var|c|id|namespace != other])", true; "optional namespaces can differ")]
+#[test_case("operation $c(-[error]-> [trait|error=client]) :not([@: example != @{var|c|id|namespace}])", false; "optional namespaces on right all match")]
+#[test_case("operation $c(-[error]-> [trait|error=client]) :not([var|c|id|name != A])", true; "optional names include a differing value")]
 fn conditional_subset(selector: &str, rejected: bool) {
     check_error_choices(selector, &["A", "B", "C"], rejected);
 }
@@ -2286,6 +2328,13 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("structure $x(> member) :test(${x} :test($s(*)) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", None; "nested write invalidates read continuation")]
 #[test_case("structure $x(> member) :test(${x} ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", None; "failed suffix writes require replay")]
 #[test_case("structure $x(> member) :not(${x} ${x} $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "failed reads leave the last member bound")]
+#[test_case("structure $x(*) :not(> member $s(*) ${x} member $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "read cache keeps writes when type filter fails")]
+#[test_case("structure $x(integer) :not(> member $s(*) ${x} member $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "read cache keeps writes on empty filtered read")]
+#[test_case("structure $x(*) :not(> member $s(*) ${x} structure [var|s|id|member=a] $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "read cache stops at observable variable filter")]
+#[test_case("structure $x(*) :not(:is(*, *) ${x} $s(:not(${s})) integer) [var|s ?= false]", "@mark structure A {}", None; "read cache keeps nested self read before overwrite")]
+#[test_case("structure $x(*) :not(:is(*, *) ${x} $s(:not([var|s])) integer) [var|s ?= false]", "@mark structure A {}", None; "read cache keeps projection before overwrite")]
+#[test_case("structure $x(*) :not(:is(*, *) ${x} $s(${y}) $y(*) integer) [var|s]", "@mark structure A {}", None; "read cache keeps earlier use of later store")]
+#[test_case("structure $x(*) :not(:is(*, *) ${x} $x(integer) $s(:not(${s})) integer) [var|s]", "@mark structure A {}", None; "read cache keeps overwritten source and skips empty read")]
 #[test_case("structure $x(> member) :not(${x} $s(integer) ${x} $s(*) integer) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", None; "replayed read restores the final binding after reset")]
 #[test_case("structure $x(> member) :test(${x} [id|member=a] ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", Some("example#A"); "filter prevents retry after failed suffix writes")]
 #[test_case("structure $x(> member) :test(${x} ${x} $s(*) member) [var|s|id|member=a]", "@mark structure A { a: String, b: String }", None; "successful reads stop at the first write")]
@@ -2515,6 +2564,9 @@ fn projected_existence_operands(assertion: &str, accepted: bool) {
 #[test_case("@{a|(values)} = @{b|(values)}", true; "scalar comparison crosses projections")]
 #[test_case("@{b|(values)} != @{b|(values)}", true; "existential inequality")]
 #[test_case("@{a|(length)} = 1, @{b|(length)}", true; "computed rhs alternative")]
+#[test_case("@{a|(values)|(first)} *= 'other', @{b|(values)}, 'X' i", true; "substring combines literal and projected alternatives")]
+#[test_case("@{a|(values)|(first)} *= @{empty|(values)}, @{empty| (values)}, @{b|(values)}", true; "duplicate empty rhs paths keep a distinct match")]
+#[test_case("@{a|(values)|(first)} *= @{B|(values)}, @{b|(values)} i", true; "case folding does not merge distinct property paths")]
 fn scoped_operands(assertion: &str, accepted: bool) {
     check_document_selector(
         r#"{a:["x","x"],b:["y","x"],c:["X"],d:["x","y"],empty:[]}"#,
@@ -2603,6 +2655,10 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
 #[test_case("*=", r#"["zABZ","zzz"]"#, r#"["abq","abc"]"#, false; "substring search does not match a lexicographic predecessor")]
 #[test_case("*=", r#"[null,""]"#, r#"["unmatched",""]"#, true; "empty needle can match empty text")]
 #[test_case("*=", "[null]", r#"["unmatched",""]"#, false; "empty needle cannot match null")]
+#[test_case("*=", r#"[""]"#, r#"["OTHER","","other",""]"#, true; "folded duplicates preserve empty needle")]
+#[test_case("*=", "[null]", r#"["",""]"#, false; "duplicate empty needles cannot match null")]
+#[test_case("*=", r#"["ab","cd"]"#, r#"["bc","other"]"#, false; "substring cannot cross projected values")]
+#[test_case("*=", r#"["A\u212aÄ"]"#, r#"["other","kä"]"#, true; "singleton substring keeps unicode folding")]
 #[test_case(">=", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", true; "ordering uses an exact extreme")]
 #[test_case(">", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", false; "strict ordering rejects equal extrema")]
 fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accepted: bool) {
@@ -2610,6 +2666,64 @@ fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accept
         &format!("{{a:{left},b:{right}}}"),
         &format!("[@trait|example#info|x: @{{a|(values)}} {operator} @{{b|(values)}} i]"),
         accepted,
+    );
+}
+
+#[test_case(32_768; "repeated prefix 32 kib")]
+#[test_case(65_536; "repeated prefix 64 kib")]
+#[test_case(131_072; "repeated prefix 128 kib")]
+fn disjoint_substrings_with_repeated_prefixes(size: usize) {
+    let prefix = "a".repeat(size);
+    check_document_selector(
+        &format!(r#"{{a:["{prefix}{prefix}","z"],b:["{prefix}b","{prefix}c"]}}"#),
+        "[@trait|example#info|x: @{a|(values)} *= @{b|(values)} i]",
+        false,
+    );
+}
+
+#[test_case(4_096; "singleton 4k patterns")]
+#[test_case(8_192; "singleton 8k patterns")]
+#[test_case(16_384; "singleton 16k patterns")]
+fn disjoint_substrings_with_singleton_source(size: usize) {
+    let left = "a".repeat(size * 32);
+    let mut right = String::new();
+    for index in 0..size {
+        write!(right, "\"a{index:06}a\",").unwrap();
+    }
+    check_document_selector(
+        &format!(r#"{{a:"{left}",b:[{right}]}}"#),
+        "[@trait|example#info|x: @{a} *= @{b|(values)} i]",
+        false,
+    );
+}
+
+#[test_case(4_096, "haystack", false; "duplicate needles 4k")]
+#[test_case(8_192, "haystack", false; "duplicate needles 8k")]
+#[test_case(16_384, "haystack", false; "duplicate needles 16k")]
+#[test_case(4_096, "has a NEEDLE", true; "duplicate needles still match")]
+fn duplicate_substring_needles(size: usize, left: &str, accepted: bool) {
+    let right = r#""NEEDLE","needle","#.repeat(size / 2);
+    check_document_selector(
+        &format!(r#"{{a:"{left}",b:[{right}]}}"#),
+        "[@trait|example#info|x: @{a} *= @{b|(values)} i]",
+        accepted,
+    );
+}
+
+#[test_case(32; "repeated projection 32 times")]
+#[test_case(64; "repeated projection 64 times")]
+#[test_case(128; "repeated projection 128 times")]
+#[test_case(512; "repeated projection 512 times")]
+fn duplicate_substring_projection_operands(repetitions: usize) {
+    let mut right = String::new();
+    for index in 0..512 {
+        write!(right, "\"NEEDLE{index}\",").unwrap();
+    }
+    let alternatives = "@{b|(values)}, @{b| (values)}, ".repeat(repetitions / 2);
+    check_document_selector(
+        &format!(r#"{{a:"haystack",b:[{right}]}}"#),
+        &format!("[@trait|example#info|x: @{{a}} *= {alternatives}'not a match' i]"),
+        false,
     );
 }
 
@@ -3038,6 +3152,33 @@ fn check_nested_reads(tail: &str, missing: bool, rejected: bool) {
     } else {
         check_marked_selector(&selector, body, rejected.then_some("example#S"));
     }
+}
+
+#[test_case(2, "", false; "two large overwrites")]
+#[test_case(3, "", false; "three large overwrites")]
+#[test_case(2, "", true; "two probed overwrites")]
+#[test_case(3, "", true; "three probed overwrites")]
+#[test_case(2, "member", false; "two filtered overwrites")]
+#[test_case(3, "member", false; "three filtered overwrites")]
+#[test_case(3, "member", true; "three combined overwrites")]
+fn repeated_capture_fanout(depth: usize, filter: &str, missing: bool) {
+    let mut body = String::from("@mark structure A {\n");
+    for i in 0..48 {
+        writeln!(body, "m{i:03}: String").unwrap();
+    }
+    body.push('}');
+    if missing {
+        body.push_str("\noperation Other { errors: [Missing] }");
+    }
+    let reads =
+        format!("${{x}} {filter} $s(*) $y(< structure > member :not(:in(${{s}}))) ").repeat(depth);
+    check_unknown_targets(
+        &format!(
+            "structure $x(> member) :not({reads}integer) [var|s|id|member=m047] [var|y|id|member=m000] :not([var|y|id|member=m047])"
+        ),
+        &body,
+        usize::from(missing),
+    );
 }
 
 #[test_case(64; "sixty four members")]

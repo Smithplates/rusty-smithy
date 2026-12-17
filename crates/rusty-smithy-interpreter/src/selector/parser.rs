@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rusty_smithy_ast::SimpleType;
 use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, number_prefix};
 
@@ -9,6 +11,23 @@ use super::{
 fn is_filtered_closure(steps: &[Step<'_>]) -> bool {
     let mut traversals = steps.iter().filter(|step| !step.is_single_filter());
     matches!(traversals.next(), Some(Step::Recursive(..))) && traversals.next().is_none()
+}
+
+fn dedup_substring_operands(values: &mut Vec<Operand<'_>>) {
+    if values.len() <= 2 {
+        values.dedup();
+        return;
+    }
+    // Keep the first occurrence without copying any parsed operand paths.
+    let mut keep = {
+        let mut seen = HashSet::new();
+        values
+            .iter()
+            .map(|operand| seen.insert(operand))
+            .collect::<Vec<_>>()
+            .into_iter()
+    };
+    values.retain(|_| keep.next().unwrap_or_default());
 }
 
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
@@ -362,6 +381,9 @@ impl<'a> Parser<'a> {
         let mut values = vec![self.operand(scope)?];
         while self.take(",") {
             values.push(self.operand(scope)?);
+        }
+        if operator == "*=" {
+            dedup_substring_operands(&mut values);
         }
         let insensitive = self.take("i");
         self.skip_space();
