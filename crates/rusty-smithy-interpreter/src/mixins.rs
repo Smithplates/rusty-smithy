@@ -321,13 +321,25 @@ impl<'a> Expansion<'a> {
         &self,
         model: &Model,
         declarations: &Declarations<'a>,
+        parents: &Parents<'a>,
         contributions: &mut HashMap<(&'a str, &'a str), HashSet<&'a str>>,
+        candidates: &mut crate::binding::Candidates<'a>,
     ) {
         for &(id, ref inheritance) in &self.members {
             let names = &declarations[id].inherited;
             for (parent, field) in inheritance.supplied_targets(model) {
                 if let Some(&name) = names.get(field.name.as_str()) {
                     let _ = contributions.entry((id, name)).or_default().insert(parent);
+                    if namespace(id) != namespace(&field.target)
+                        && let Some((&target, _)) = parents.get_key_value(field.target.as_str())
+                    {
+                        let _ = candidates.insert((
+                            id.into(),
+                            name,
+                            target,
+                            crate::binding::Decision::Visibility,
+                        ));
+                    }
                 }
             }
         }

@@ -110,6 +110,58 @@ fn marker_cycle_follows_contributions(
     assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
 }
 
+#[test_case("ns", "ns", "ns", "@input", "ns#Z"; "same namespace ignores varying privacy")]
+#[test_case("data", "ns", "ns", "@error(\"client\")", "ns#A"; "resource checks target privacy")]
+#[test_case("ns", "data", "ns", "@error(\"client\")", "ns#A"; "eliding provider checks target privacy")]
+#[test_case("ns", "ns", "data", "@error(\"client\")", "ns#A"; "inheriting bridge checks target privacy")]
+fn marker_cycle_uses_target_visibility(
+    resource: &str,
+    provider: &str,
+    bridge: &str,
+    mark: &str,
+    expected: &str,
+) {
+    let roots = parse_document(&format!(
+        "{HEADER}@mixin {mark} structure Mark {{id: String}}\n\
+         @mixin structure Fields {{id: Integer}}\n\
+         structure Z with [Mark {bridge}#Bridge A] {{$id}}\n\
+         @mixin @input @private structure MarkOther {{other: String}}\n\
+         @mixin structure OtherFields {{other: Integer}}\n\
+         @input @mixin(localTraits: [input]) structure A with [MarkOther {bridge}#OtherBridge] {{$other}}"
+    )).unwrap();
+    let resources = parse_document(&format!(
+        "namespace {resource}\nresource R {{properties: {{id: ns#Z}}}}\n\
+         resource Back {{properties: {{other: ns#Z}}}}"
+    ))
+    .unwrap();
+    let providers = parse_document(&format!(
+        "namespace {provider}\n@mixin structure Provider for {resource}#R {{$id}}\n\
+         @mixin structure Other for {resource}#Back {{$other}}"
+    ))
+    .unwrap();
+    let bridges = parse_document(&format!(
+        "namespace {bridge}\n@mixin structure Bridge with [ns#Fields {provider}#Provider] {{$id}}\n\
+         @mixin structure OtherBridge with [ns#OtherFields {provider}#Other] {{$other}}"
+    ))
+    .unwrap();
+    let files = [
+        ("roots", &roots),
+        ("resources", &resources),
+        ("providers", &providers),
+        ("bridges", &bridges),
+    ];
+    let report = assemble_with_diagnostics(&files);
+    let origins: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter_map(|d| match &d.kind {
+            Kind::UnstableMixinTargets(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(origins, [expected], "{report:?}");
+}
+
 #[test_case(false, true; "private identifier first")]
 #[test_case(true, true; "private identifier last")]
 #[test_case(false, false; "conflicting resource first")]

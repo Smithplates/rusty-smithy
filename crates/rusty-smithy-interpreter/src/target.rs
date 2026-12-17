@@ -177,7 +177,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     &self.model,
                     (&member.name.value, span),
                     inherited || (is_mixed && self.declarations[id].has_unknown_ancestor),
-                    |target| {
+                    |target, decision| {
                         if indexed
                             && !local_names.contains(member.name.value.as_str())
                             && let Some((&target, _)) = self.parents.get_key_value(target)
@@ -186,6 +186,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                                 id.to_owned(),
                                 member.name.value.as_str(),
                                 target,
+                                decision,
                             ));
                         }
                     },
