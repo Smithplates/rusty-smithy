@@ -8,8 +8,8 @@ use rusty_smithy_parser::is_valid_number;
 use crate::{
     Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
     ValidationSources,
-    aggregate::{Aggregate, NamedOrigin, Origin},
-    metadata, traits,
+    aggregate::{Aggregate, Origin},
+    traits,
 };
 
 /// Absolute trait ID used by both enum kinds.
@@ -19,8 +19,6 @@ pub const UNIT: &str = "smithy.api#Unit";
 
 #[derive(Default)]
 pub(super) struct LocalWires {
-    // An application with no co-located declaration can supplement any occurrence.
-    shared: Wires,
     grouped: HashMap<usize, Wires>,
     disputed_groups: HashMap<usize, HashSet<String>>,
     pub(super) checked: HashMap<String, HashMap<usize, Rc<EnumValues<usize>>>>,
@@ -72,44 +70,22 @@ impl LocalWires {
         diagnostic: Diagnostic,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        if self.findings.insert((
-            diagnostic.kind.clone(),
-            diagnostic.primary.clone(),
-            diagnostic.related.clone(),
-        )) {
+        if self.remember_finding(&diagnostic) {
             emit(diagnostic)?;
         }
         Ok(())
     }
 
-    pub(super) fn record_shared(
-        &mut self,
-        id: &str,
-        value: Option<&MetadataValue>,
-        origin: traits::Origin,
-    ) {
-        let _ = self
-            .shared
-            .entry(id.to_owned())
-            .and_modify(|previous| {
-                if !matches!((&*previous, value), (Wire::Known(a, _), Some(b)) if metadata::are_equal(a, b)) {
-                    *previous = Wire::Unavailable;
-                }
-            })
-            .or_insert_with(|| value.cloned().map_or(Wire::Unavailable, |value| Wire::Known(value, origin)));
+    pub(super) fn remember_finding(&mut self, diagnostic: &Diagnostic) -> bool {
+        self.findings.insert((
+            diagnostic.kind.clone(),
+            diagnostic.primary.clone(),
+            diagnostic.related.clone(),
+        ))
     }
 
     pub(super) fn application(&self, group: usize, id: &str) -> Option<&Wire> {
-        let local = self.grouped.get(&group).and_then(|wires| wires.get(id));
-        let shared = self.shared.get(id);
-        match (local, shared) {
-            (Some(Wire::Known(a, _)), Some(Wire::Known(b, _))) if metadata::are_equal(a, b) => {
-                local
-            }
-            (Some(_), Some(_)) => Some(&Wire::Unavailable),
-            (Some(wire), None) | (None, Some(wire)) => Some(wire),
-            (None, None) => None,
-        }
+        self.grouped.get(&group)?.get(id)
     }
 }
 
@@ -178,6 +154,7 @@ impl Model {
         &self,
         ordered: &'a [(&str, Aggregate<'_>)],
         sources: &ValidationSources,
+        member_range: impl Fn(&str) -> Option<SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<BTreeMap<&'a str, EnumValues<usize>>, E> {
         let mut checked = BTreeMap::new();
@@ -199,9 +176,16 @@ impl Model {
             } else {
                 self.check_enum(
                     root,
-                    (source, origin),
                     sources,
                     !sources.defaults.incomplete_mixins.contains(root),
+                    |index, id| {
+                        member_range(id).unwrap_or_else(|| {
+                            SourceRange::new(
+                                source,
+                                origin.member_name_span(&self.shapes[root], Some(index)),
+                            )
+                        })
+                    },
                     emit,
                 )?
             };
@@ -213,9 +197,9 @@ impl Model {
     pub(super) fn check_enum<E>(
         &self,
         root: &str,
-        (source, origin): (&str, &NamedOrigin<'_>),
         sources: &ValidationSources,
         is_complete: bool,
+        member_range: impl Fn(usize, &str) -> SourceRange,
         emit: &mut Emit<'_, E>,
     ) -> Result<EnumValues<usize>, E> {
         let resolved = &self.shapes[root];
@@ -231,9 +215,7 @@ impl Model {
                 .and_then(|values| values.get(ENUM_VALUE))
                 .map(|origin| origin.first.clone())
                 .or_else(|| locations.get(&id).cloned())
-                .unwrap_or_else(|| {
-                    SourceRange::new(source, origin.member_name_span(resolved, Some(index)))
-                })
+                .unwrap_or_else(|| member_range(index, &id))
         };
         let mut values = EnumValues::new(*kind);
         values.incomplete = !is_complete;

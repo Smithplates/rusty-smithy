@@ -29,16 +29,40 @@ enum Part<'a> {
     Traits(&'a Vertex<'a>, &'a Traits),
     // The key is present even if a later mixin replaces its value.
     Provisional(&'a str),
-    PartialTraits(Option<&'a str>, Option<&'a str>),
+    PartialTraits(Option<Required<'a>>),
     PartialObject,
+    EnumList,
     Node(&'a Value),
     Length(usize),
 }
 
+enum Required<'a> {
+    Error(&'a str),
+    Enum,
+    Mixin,
+}
+
+impl Required<'_> {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Error(_) => crate::operation::ERROR,
+            Self::Enum => SYNTHETIC_ENUM,
+            Self::Mixin => crate::mixins::MIXIN,
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.id() == name
+            || match self {
+                Self::Error(_) => name == "error",
+                Self::Enum => matches!(name, "enum" | "smithy.api#enum"),
+                Self::Mixin => name == "mixin",
+            }
+    }
+}
+
 fn trait_id<'a>(map: Option<&Traits>, name: &'a str) -> Cow<'a, str> {
-    if matches!(name, "enum" | "smithy.api#enum")
-        && map.is_some_and(|map| map.contains_key(SYNTHETIC_ENUM))
-    {
+    if Required::Enum.matches(name) && map.is_some_and(|map| map.contains_key(SYNTHETIC_ENUM)) {
         return Cow::Borrowed(SYNTHETIC_ENUM);
     }
     if name.contains('#') {
@@ -72,9 +96,10 @@ impl<'a> Part<'a> {
             (Self::UnknownLength(minimum), Length) => {
                 out.push(Self::UnknownLength(minimum.to_string().len()));
             }
-            (Self::PartialTraits(required, _), Length) => {
+            (Self::PartialTraits(required), Length) => {
                 out.push(Self::UnknownLength(usize::from(required.is_some())));
             }
+            (Self::EnumList, Length) => out.push(Self::UnknownLength(1)),
             (Self::PartialObject | Self::PartialId(_) | Self::UnknownText, Length) => {
                 out.push(Self::UnknownLength(0));
             }
@@ -100,13 +125,16 @@ impl<'a> Part<'a> {
                 }
             }
             (Self::Traits(_, map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::PartialTraits(Some(id), _), Keys) => out.push(Self::Id(id)),
-            (Self::PartialTraits(Some(id), value), key)
-                if matches!(key, Values)
-                    || matches!(key, Name(name) if id == *name || id.strip_prefix("smithy.api#") == Some(*name)) =>
+            (Self::PartialTraits(Some(required)), Keys) => out.push(Self::Id(required.id())),
+            (Self::PartialTraits(Some(required)), key)
+                if matches!(key, Values) || matches!(key, Name(name) if required.matches(name)) =>
             {
-                // @mixin is present, but its localTraits field is optional.
-                out.push(value.map_or(Self::PartialObject, Self::Text));
+                out.push(match required {
+                    Required::Error(value) => Self::Text(value),
+                    Required::Enum => Self::EnumList,
+                    // @mixin is present, but its localTraits field is optional.
+                    Required::Mixin => Self::PartialObject,
+                });
             }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -282,12 +310,19 @@ impl Attribute<'_> {
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
             [Name("trait"), rest @ ..] => {
-                let traits = vertex
-                    .traits
-                    .as_deref()
-                    .map_or(Part::PartialTraits(vertex.required_trait, error), |map| {
-                        Part::Traits(vertex, map)
-                    });
+                let traits = match vertex.traits.as_deref() {
+                    Some(map) => Part::Traits(vertex, map),
+                    None if vertex.requires_trait(crate::mixins::MIXIN) => {
+                        Part::PartialTraits(Some(Required::Mixin))
+                    }
+                    // Probing an enum guarantees its synthetic entry, not
+                    // the names or wire values of its members.
+                    None if vertex.kind == "enum" => Part::PartialTraits(Some(Required::Enum)),
+                    None if vertex.requires_trait(crate::operation::ERROR) => {
+                        Part::PartialTraits(error.map(Required::Error))
+                    }
+                    None => Part::PartialTraits(None),
+                };
                 (Some(traits), rest)
             }
             [Name("service"), Name("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
@@ -342,7 +377,7 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) | Part::Provisional(_) => false,
+                Part::Node(Value::Null) | Part::Provisional(_) | Part::EnumList => false,
                 Part::PartialId(_) | Part::UnknownText => {
                     self.operator == "!="
                         && self.values.first().is_some_and(|first| self.compare(first))
