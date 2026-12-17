@@ -1417,7 +1417,7 @@ fn visit_roots<'a>(
             StatementKind::Apply { target, traits, .. } if visits(traits) => {
                 let (id, exists, import) = shape_id::resolve(&target.value, scope, declarations);
                 let exists = local_mixins
-                    .and_then(|mixins| enum_apply_target(&id, file_index, declarations, mixins))
+                    .and_then(|mixins| local_apply_target(&id, file_index, declarations, mixins))
                     .unwrap_or(exists);
                 let kind = if !exists {
                     Kind::UnknownApplyTarget(id)
@@ -1442,16 +1442,22 @@ fn visit_roots<'a>(
     }
 }
 
-fn enum_apply_target(
+fn local_apply_target(
     id: &str,
     file: usize,
     declarations: &Declarations<'_>,
     mixins: &LocalMixins<'_>,
 ) -> Option<bool> {
     let (root, member) = id.split_once('$')?;
-    let groups = mixins.enum_member_groups(root, member);
-    if let Some(group) = mixins.enum_group(root, file) {
-        return Some(groups.binary_search(&group).is_ok());
+    if let Some(definition) = mixins.definition(root, file) {
+        return Some(
+            definition
+                .members()
+                .iter()
+                .any(|field| field.name == member),
+        );
     }
-    (declarations.get(root)?.in_file(file).is_none() && !groups.is_empty()).then_some(true)
+    (declarations.get(root)?.in_file(file).is_none()
+        && !mixins.enum_member_groups(root, member).is_empty())
+    .then_some(true)
 }
