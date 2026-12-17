@@ -17,10 +17,11 @@ pub(super) enum Binding<'a> {
 pub(super) enum Elision {
     Resolved(String),
     Inherited,
+    Ambiguous(Vec<String>),
     Failed(Vec<String>),
 }
 
-pub(super) type Candidates<'a> = HashSet<(&'a str, &'a str, &'a str)>;
+pub(super) type Candidates<'a> = HashSet<(String, &'a str, &'a str)>;
 
 #[derive(Default)]
 pub(super) struct MarkerRounds<'a> {
@@ -29,7 +30,8 @@ pub(super) struct MarkerRounds<'a> {
     varying: HashSet<(&'a str, &'a str)>,
     checkpoint_elisions: HashSet<(&'a str, &'a str)>,
     varying_elisions: HashSet<(&'a str, &'a str)>,
-    candidates: Candidates<'a>,
+    checkpoint_candidates: Candidates<'a>,
+    varying_candidates: Candidates<'a>,
 }
 
 pub(super) enum MarkerStep {
@@ -84,11 +86,15 @@ impl<'a> MarkerRounds<'a> {
             self.checkpoint_elisions
                 .clone_from(&expansion.conflicting_elisions);
             self.varying_elisions.clear();
-            self.candidates.clear();
+            self.checkpoint_candidates = candidates;
+            self.varying_candidates.clear();
+        } else {
+            self.varying_candidates.extend(
+                self.checkpoint_candidates
+                    .symmetric_difference(&candidates)
+                    .cloned(),
+            );
         }
-        // Eligibility can oscillate. Keep every participating target since
-        // the checkpoint, even if it is ineligible in the repeating round.
-        self.candidates.extend(candidates);
         if unstable {
             // Suppress every oscillating contribution for the diagnostic pass,
             // regardless of which phase repeated.
@@ -107,11 +113,13 @@ impl<'a> MarkerRounds<'a> {
     pub(super) fn unstable_root(&self, expansion: &mixins::Expansion<'a>) -> &'a str {
         let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
         let mut consumers = expansion.inheritance_consumers();
-        for &(id, name, target) in &self.candidates {
-            if self.varying_elisions.contains(&(id, name))
+        let providers = expansion.elision_providers(&self.varying_elisions);
+        for (id, name, target) in &self.varying_candidates {
+            if let Some((&owner, names)) = providers.get_key_value(id.as_str())
+                && names.contains(name)
                 && let Some(dependents) = consumers.get_mut(target)
             {
-                dependents.push(id);
+                dependents.push(owner);
             }
         }
         let mut downstream = HashSet::new();
@@ -233,13 +241,19 @@ impl FileResolver<'_, '_> {
                 related = Some(SourceRange::new(self.source, reference));
                 let identifier = identifiers.get(name);
                 let property = properties.get(name);
-                match (
-                    identifier.filter(|t| self.eligible_field(id, t, true)),
-                    property.filter(|t| self.eligible_field(id, t, false)),
-                ) {
-                    (Some(a), Some(b)) if a != b => {
-                        participate(a);
-                        participate(b);
+                let key = identifier.filter(|t| self.eligible_field(id, t, true));
+                let value =
+                    property.filter(|t| Some(*t) != key && self.eligible_field(id, t, false));
+                let mut visible = key.into_iter().chain(value).filter(|target| {
+                    if self.is_private_from(target, self.state.namespace) {
+                        report(Kind::PrivateTarget((*target).clone()), related.clone());
+                        return false;
+                    }
+                    participate(target);
+                    true
+                });
+                match (visible.next(), visible.next()) {
+                    (Some(a), Some(b)) => {
                         report(
                             Kind::ConflictingElision {
                                 member: name.into(),
@@ -248,14 +262,9 @@ impl FileResolver<'_, '_> {
                             },
                             related,
                         );
-                        return Elision::Failed(vec![a.clone(), b.clone()]);
+                        return Elision::Ambiguous(vec![a.clone(), b.clone()]);
                     }
                     (Some(target), _) | (_, Some(target)) => {
-                        if self.is_private_from(target, self.state.namespace) {
-                            report(Kind::PrivateTarget(target.clone()), related);
-                            return Elision::Failed(vec![target.clone()]);
-                        }
-                        participate(target);
                         return Elision::Resolved(target.clone());
                     }
                     // Invalid fields are diagnosed at the resource declaration.
