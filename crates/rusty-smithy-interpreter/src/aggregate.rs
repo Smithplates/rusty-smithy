@@ -123,7 +123,7 @@ impl Model {
             errors.push((Some(i), kind));
         }
         for name in required {
-            if !shape.members().iter().any(|member| member.name == *name) {
+            if !shape.has_member(name) {
                 errors.push((None, DiagnosticKind::MissingMember(format!("{id}${name}"))));
             }
         }

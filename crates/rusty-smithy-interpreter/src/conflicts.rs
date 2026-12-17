@@ -1,10 +1,8 @@
 //! Check declared incompatibilities after merging applications and mixins.
 
-use std::collections::BTreeSet;
-
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, SourceRange,
-    traits::Origins,
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ShapeId,
+    SourceRange, mixins::TraitOrigins, operation::IoUses,
 };
 
 impl Model {
@@ -13,6 +11,14 @@ impl Model {
         mut report: impl FnMut(&str, Vec<(String, String)>) -> Result<(), E>,
     ) -> Result<(), E> {
         for (target, traits) in &self.traits {
+            let id = ShapeId::split(target);
+            if !self
+                .shapes
+                .get(id.root)
+                .is_some_and(|shape| id.member.is_none_or(|name| shape.has_member(name)))
+            {
+                continue;
+            }
             let mut pairs = Vec::new();
             for id in traits.keys() {
                 let Some(Value::Object(definition)) =
@@ -54,34 +60,24 @@ impl Model {
 
     pub(super) fn check_conflicts<E>(
         &self,
-        origins: &Origins,
+        origins: &TraitOrigins<'_>,
         declarations: &Declarations<'_>,
-        invalid_io: &BTreeSet<String>,
+        io_uses: &IoUses,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_conflicts(|target, mut pairs| {
-            // A contradictory input/output marker already invalidated its operation.
-            if invalid_io.contains(target) {
-                pairs.retain(|(left, right)| {
-                    !matches!(left.as_str(), "smithy.api#input" | "smithy.api#output")
-                        || !matches!(
-                            right.as_str(),
-                            "smithy.api#input" | "smithy.api#output" | "smithy.api#error"
-                        )
-                });
-            }
+            pairs.retain(|(left, right)| !io_uses.covers_conflict(target, left, right, origins));
             let Some((left, right)) = pairs.first() else {
                 return Ok(());
             };
             let mut sites = [left, right]
                 .into_iter()
-                .filter_map(|id| origins.get(target)?.get(id))
+                .filter_map(|id| origins.get(target, id))
                 .collect::<Vec<_>>();
             sites.sort_unstable_by_key(|site| site.order);
             let primary = sites.pop().map(|site| site.first.clone()).or_else(|| {
-                let root = target.split_once('$').map_or(target, |(root, _)| root);
                 declarations
-                    .get(root)
+                    .get(ShapeId::split(target).root)
                     .map(|d| SourceRange::new(d.source, &d.shape.name.span))
             });
             if let Some(primary) = primary {
