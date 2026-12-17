@@ -62,7 +62,7 @@ impl Sources {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn checked_at(&self, id: &str, origin: &traits::Origin) -> Option<bool> {
+    pub(super) fn checked_at(&self, id: &str, origin: &traits::Origin) -> Option<bool> {
         self.local(origin.order.0, id).iter().find_map(|local| {
             (local.location == origin.first)
                 .then(|| local.invalid.get())
