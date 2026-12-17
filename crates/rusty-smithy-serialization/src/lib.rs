@@ -124,9 +124,7 @@ fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
 fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_operation_targets()
-        .map_err(|error| error.to_string())?;
-    model
-        .validate_entities()
+        .and_then(|()| model.validate_entities())
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
@@ -216,9 +214,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_defaults()
         .and_then(|()| model.validate_indexes())
-        .map_err(|error| error.to_string())?;
-    model
-        .validate_trait_values()
+        .and_then(|()| model.validate_trait_values())
         .map_err(|error| error.to_string())?;
     model
         .metadata

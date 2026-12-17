@@ -227,12 +227,9 @@ impl fmt::Display for DiagnosticKind {
         match self {
             Self::InvalidTraitValue {
                 target,
-                trait_id,
+                trait_id: id,
                 reason,
-            } => write!(
-                f,
-                "invalid trait value for {trait_id} on {target}: {reason}"
-            ),
+            } => write!(f, "invalid trait value for {id} on {target}: {reason}"),
             Self::UnknownTraitField(target, id, path) => {
                 write!(f, "unknown structure field {path} in {id} on {target}")
             }
@@ -299,9 +296,7 @@ impl fmt::Display for DiagnosticKind {
             Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
             Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
-            Self::InvalidEnumValue(id, expected) => {
-                write!(f, "expected {expected} enum value for {id}")
-            }
+            Self::InvalidEnumValue(id, kind) => write!(f, "expected {kind} enum value for {id}"),
             Self::DuplicateEnumValue(id) => write!(f, "duplicate enum value for {id}"),
             Self::InvalidMemberIndex => {
                 f.write_str("member index must be between 1 and 2147483647")

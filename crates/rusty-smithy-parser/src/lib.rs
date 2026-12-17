@@ -26,6 +26,14 @@ pub fn is_valid_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// Returns whether `value` is an absolute root shape ID.
+#[must_use]
+pub fn is_valid_absolute_root_id(value: &str) -> bool {
+    value.split_once('#').is_some_and(|(namespace, name)| {
+        namespace.split('.').all(is_valid_identifier) && is_valid_identifier(name)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_valid_identifier, is_valid_number};

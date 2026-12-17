@@ -1,7 +1,7 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use rusty_smithy_parser::is_valid_number;
@@ -10,11 +10,16 @@ mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedMember, Traits, defaults, metadata, prelude, traits::Origins,
+    ResolvedMember, ShapeId, Traits, defaults, metadata, prelude, traits::Origins,
 };
 
+const ID_REF: &str = "smithy.api#idRef";
+const LENGTH: &str = "smithy.api#length";
 const PATTERN: &str = "smithy.api#pattern";
+const RANGE: &str = "smithy.api#range";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
+
+type Patterns<'a> = HashMap<&'a str, Result<regress::Regex, regress::Error>>;
 
 struct Catalog {
     members: BTreeMap<String, Vec<ResolvedMember>>,
@@ -87,14 +92,12 @@ impl Model {
             .unwrap_or(&EMPTY)
     }
 
-    fn schema<'a>(&'a self, id: &'a str) -> Option<Schema<'a>> {
-        let (kind, members) = if let Some(shape) = self.shapes.get(id) {
-            (shape.keyword(), shape.members())
+    fn schema(&self, id: &str) -> Option<Schema<'_>> {
+        let (id, kind, members) = if let Some((id, shape)) = self.shapes.get_key_value(id) {
+            (id, shape.keyword(), shape.members())
         } else {
-            (
-                prelude::lookup(id)?.kind,
-                CATALOG.members.get(id)?.as_slice(),
-            )
+            let (id, members) = CATALOG.members.get_key_value(id)?;
+            (id, prelude::lookup(id)?.kind, members.as_slice())
         };
         Some(Schema {
             id,
@@ -118,9 +121,10 @@ impl Model {
     /// # Errors
     /// Returns the first value that violates its trait schema.
     pub fn validate_trait_values(&self) -> Result<(), Kind> {
+        let mut patterns = Patterns::new();
         for (target, traits) in &self.traits {
             for (id, value) in traits {
-                self.visit_trait_value(target, id, value, |_, kind| match kind {
+                self.visit_trait_value(target, id, value, &mut patterns, |_, kind| match kind {
                     Kind::UnknownTraitField(..) => Ok(()),
                     _ => Err(kind),
                 })?;
@@ -144,23 +148,31 @@ impl Model {
             }
         }
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
+        let mut patterns = Patterns::new();
         for (target, id, origin) in ordered {
-            self.visit_trait_value(target, id, &self.traits[target][id], |index, kind| {
-                emit(Diagnostic {
-                    kind,
-                    primary: origin.location(index).clone(),
-                    related: None,
-                })
-            })?;
+            self.visit_trait_value(
+                target,
+                id,
+                &self.traits[target][id],
+                &mut patterns,
+                |index, kind| {
+                    emit(Diagnostic {
+                        kind,
+                        primary: origin.location(index).clone(),
+                        related: None,
+                    })
+                },
+            )?;
         }
         Ok(())
     }
 
-    fn visit_trait_value<E>(
-        &self,
+    fn visit_trait_value<'a, E>(
+        &'a self,
         target: &str,
         id: &str,
-        value: &Value,
+        value: &'a Value,
+        patterns: &mut Patterns<'a>,
         mut report: impl FnMut(Option<usize>, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         // The protocol pass checks index values and the indexed marker's node type.
@@ -169,26 +181,42 @@ impl Model {
         {
             return Ok(());
         }
-        Visitor {
+        let mut visitor = Visitor {
             model: self,
             target,
             id,
             index: None,
             report: &mut report,
+            patterns,
+        };
+        if matches!(id, LENGTH | RANGE)
+            && let Value::Object(bounds) = value
+            && !bounds.contains_key("min")
+            && !bounds.contains_key("max")
+        {
+            visitor.invalid(format!("$: {id} requires min or max"))?;
         }
-        .visit(id, value, "$", 0, None)
+        if id == PATTERN
+            && let Value::String(pattern) = value
+            && let Err(error) = compile_pattern(visitor.patterns, pattern)
+        {
+            let reason = format!("$: invalid pattern {pattern:?}: {error}");
+            visitor.invalid(reason)?;
+        }
+        visitor.visit(id, value, "$", 0, None)
     }
 }
 
-struct Visitor<'a, E> {
-    model: &'a Model,
+struct Visitor<'model, 'a, E> {
+    model: &'model Model,
     target: &'a str,
     id: &'a str,
     index: Option<usize>,
     report: &'a mut dyn FnMut(Option<usize>, Kind) -> Result<(), E>,
+    patterns: &'a mut Patterns<'model>,
 }
 
-impl<E> Visitor<'_, E> {
+impl<'model, E> Visitor<'model, '_, E> {
     fn invalid(&mut self, reason: String) -> Result<(), E> {
         (self.report)(
             self.index,
@@ -206,7 +234,7 @@ impl<E> Visitor<'_, E> {
         value: &Value,
         path: &str,
         depth: usize,
-        member: Option<&Traits>,
+        member: Option<&'model Traits>,
     ) -> Result<(), E> {
         let Some(shape) = self.model.schema(id) else {
             return Ok(());
@@ -233,14 +261,10 @@ impl<E> Visitor<'_, E> {
                 .and_then(|traits| traits.get(id))
                 .or_else(|| shape.traits.get(id))
         };
-        if let Some(reason) = constraint_error(shape.kind, value, effective) {
-            self.invalid(format!("{path}: {reason}"))?;
-        }
-        if id == PATTERN
-            && let Value::String(pattern) = value
-            && let Err(error) = compile_pattern(pattern)
+        if let Some(reason) =
+            constraint_error(self.model, self.patterns, shape.kind, value, effective)
         {
-            self.invalid(format!("{path}: invalid pattern {pattern:?}: {error}"))?;
+            self.invalid(format!("{path}: {reason}"))?;
         }
         match value {
             Value::Array(items) => {
@@ -360,6 +384,8 @@ impl<E> Visitor<'_, E> {
 }
 
 fn constraint_error<'a>(
+    model: &Model,
+    patterns: &mut Patterns<'a>,
     kind: &str,
     value: &Value,
     effective: impl Fn(&'static str) -> Option<&'a Value>,
@@ -370,37 +396,60 @@ fn constraint_error<'a>(
             None => return Some("invalid Base64 blob".into()),
         },
         ("string", Value::String(text)) => {
+            if let Some(Value::Object(config)) = effective(ID_REF)
+                && let Some(reason) = id_ref_error(model, text, config)
+            {
+                return Some(reason);
+            }
             if let Some(Value::String(pattern)) = effective(PATTERN)
-                && let Ok(regex) = compile_pattern(pattern)
-                && regex.find(text).is_none()
+                && let Ok(regex) = compile_pattern(patterns, pattern)
+                && regex
+                    .find_from_ucs2(&text.encode_utf16().collect::<Vec<_>>(), 0)
+                    .next()
+                    .is_none()
             {
                 return Some(format!("does not match pattern {pattern:?}"));
             }
-            effective("smithy.api#length").map(|_| text.chars().count())
+            effective(LENGTH).map(|_| text.chars().count())
         }
         ("list", Value::Array(items)) => Some(items.len()),
         ("map", Value::Object(entries)) => Some(entries.len()),
         _ => None,
     };
     if let Some(length) = length {
-        return bound_error(
-            "smithy.api#length",
-            effective("smithy.api#length")?,
-            &length.to_string(),
-        );
+        return bound_error(LENGTH, effective(LENGTH)?, &length.to_string());
     }
-    let bounds = effective("smithy.api#range")?;
+    let bounds = effective(RANGE)?;
     if !matches!(
         kind,
         "byte" | "short" | "integer" | "long" | "float" | "double" | "bigInteger" | "bigDecimal"
     ) {
         return None;
     }
-    bound_error("smithy.api#range", bounds, node_text(value)?)
+    bound_error(RANGE, bounds, node_text(value)?)
 }
 
-fn compile_pattern(pattern: &str) -> Result<regress::Regex, regress::Error> {
-    regress::Regex::with_flags(pattern, "u")
+fn compile_pattern<'cache, 'a>(
+    patterns: &'cache mut Patterns<'a>,
+    pattern: &'a str,
+) -> &'cache Result<regress::Regex, regress::Error> {
+    patterns
+        .entry(pattern)
+        .or_insert_with(|| regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), ""))
+}
+
+fn id_ref_error(model: &Model, text: &str, config: &BTreeMap<String, Value>) -> Option<String> {
+    let id = ShapeId::split(text);
+    if !id.is_absolute() {
+        return Some(format!("expected absolute shape ID, found {text:?}"));
+    }
+    if config.get("failWhenMissing") == Some(&Value::Boolean(true)) && !id.exists_in_model(model) {
+        return Some(match config.get("errorMessage") {
+            Some(Value::String(message)) => message.clone(),
+            _ => format!("shape ID {text:?} does not exist"),
+        });
+    }
+    None
 }
 
 fn node_text(value: &Value) -> Option<&str> {
