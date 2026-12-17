@@ -1,7 +1,7 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -93,15 +93,9 @@ struct SchemaMember<'a> {
 
 #[derive(Default)]
 struct MemberIndex<'a> {
-    by_name: HashMap<&'a str, (SchemaMember<'a>, Vec<SchemaMember<'a>>)>,
+    by_name: HashMap<&'a str, SchemaMember<'a>>,
     required: Vec<SchemaMember<'a>>,
-}
-
-impl<'a> MemberIndex<'a> {
-    fn named(&self, name: &str) -> Option<impl Iterator<Item = SchemaMember<'a>> + '_> {
-        let (first, rest) = self.by_name.get(name)?;
-        Some(std::iter::once(*first).chain(rest.iter().copied()))
-    }
+    conflicting_member: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -195,6 +189,14 @@ impl<'a> ValidationCache<'a> {
         index.by_name.reserve(shape.members.len());
         for (position, member) in shape.members.iter().enumerate() {
             let name = member.name.as_str();
+            // Constructed models may repeat a declaration. Re-entering the same
+            // child for each copy multiplies work at every recursive level.
+            if let Some(first) = index.by_name.get(name) {
+                if member.target != first.definition.target {
+                    let _ = index.conflicting_member.get_or_insert(name);
+                }
+                continue;
+            }
             let id = format!("{}${name}", shape.id);
             let traits = model.schema_traits(&id);
             let constraints = self.constraint_status(&id);
@@ -213,16 +215,7 @@ impl<'a> ValidationCache<'a> {
             if required {
                 index.required.push(entry);
             }
-            match index.by_name.entry(name) {
-                Entry::Vacant(slot) => {
-                    let _ = slot.insert((entry, Vec::new()));
-                }
-                // Direct validation of constructed structures visits every declaration.
-                Entry::Occupied(mut slot) if shape.kind == "structure" => {
-                    slot.get_mut().1.push(entry);
-                }
-                Entry::Occupied(_) => {}
-            }
+            let _ = index.by_name.insert(name, entry);
         }
         let index = Rc::new(index);
         drop(self.members.insert(shape.id, Rc::clone(&index)));
@@ -235,7 +228,7 @@ impl<'a> ValidationCache<'a> {
         shape: &Schema<'a>,
         name: &str,
     ) -> Option<SchemaMember<'a>> {
-        self.member_index(model, shape).named(name)?.next()
+        self.member_index(model, shape).by_name.get(name).copied()
     }
 
     fn bounds(
@@ -604,7 +597,7 @@ impl GapNodes {
                 let _ = nodes.parents.insert(std::ptr::from_ref(value));
                 value = match (step, value) {
                     (GapStep::Index(i), Value::Array(items)) => &items[*i],
-                    (GapStep::Field(name), Value::Object(fields)) => &fields[name],
+                    (GapStep::Field(name), Value::Object(fields)) => &fields[name.as_ref()],
                     _ => unreachable!("path in lowered node"),
                 };
             }
@@ -845,11 +838,14 @@ impl<'model, E> Visitor<'model, '_, E> {
             return self.visit_member(member, value, &path, depth);
         }
         let index = self.cache.member_index(self.model, shape);
+        if let Some(name) = index.conflicting_member {
+            return self.invalid(format!("{path}: conflicting targets for member {name}"));
+        }
         let mut known = Vec::new();
         let mut unknown = Vec::new();
         for (name, value) in entries {
-            if let Some(members) = index.named(name) {
-                known.extend(members.map(|member| (member, Some(value))));
+            if let Some(&member) = index.by_name.get(name.as_str()) {
+                known.push((member, Some(value)));
             } else {
                 unknown.push((name, value));
             }

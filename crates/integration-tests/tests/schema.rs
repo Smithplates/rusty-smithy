@@ -2523,6 +2523,35 @@ fn traverses_recursive_schema_to_node_depth_limit() {
     ));
 }
 
+#[test_case("example.schema#Row", true; "equivalent recursive declaration visits each node once")]
+#[test_case("smithy.api#String", false; "conflicting recursive declaration is ambiguous")]
+fn repeated_constructed_member(target: &str, compatible: bool) {
+    let depth = MAX_NODE_DEPTH - 2;
+    let row = format!("{}{{}}{}", "{child:".repeat(depth), "}".repeat(depth));
+    let source = format!(
+        "{HEADER}structure Row {{ child: Row }}\n\
+         @trait @uniqueItems list rows {{ member: Row }}\n@rows([{row}]) string S"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("input", &doc)]).unwrap();
+    let ResolvedShape::Structure(members) = model.shapes.get_mut("example.schema#Row").unwrap()
+    else {
+        panic!("expected Row structure");
+    };
+    let mut repeated = members[0].clone();
+    repeated.target = target.into();
+    members.push(repeated);
+    let result = model.validate_trait_values();
+    if compatible {
+        result.unwrap();
+    } else {
+        assert!(
+            matches!(result, Err(DiagnosticKind::InvalidTraitValue { reason, .. })
+            if reason == "$[0]: conflicting targets for member child")
+        );
+    }
+}
+
 #[test_case(false, false; "duplicate at the limit")]
 #[test_case(true, false; "over-limit duplicates")]
 #[test_case(true, true; "over-limit arrays do not lower descendants")]
