@@ -42,7 +42,7 @@ pub(super) struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    pub(super) fn new(model: &'a Model) -> Self {
+    pub(super) fn new(model: &'a Model, replacement: Option<(&str, &str)>) -> Self {
         let mut graph = Self::default();
         for shape in prelude::SHAPES {
             let id = format!("smithy.api#{}", shape.name);
@@ -64,7 +64,7 @@ impl<'a> Graph<'a> {
             }
         }
         for (id, shape) in &model.shapes {
-            graph.connect(id, shape);
+            graph.connect(id, shape, replacement);
         }
         for index in 0..graph.nodes.len() {
             let traits = graph.nodes[index].traits;
@@ -100,7 +100,7 @@ impl<'a> Graph<'a> {
         self.edge(self.ids[&member], "", target);
     }
 
-    fn connect(&mut self, id: &str, shape: &'a ResolvedShape) {
+    fn connect(&mut self, id: &str, shape: &'a ResolvedShape, replacement: Option<(&str, &str)>) {
         let source = self.ids[id];
         match shape {
             ResolvedShape::Operation(op) => {
@@ -115,11 +115,15 @@ impl<'a> Graph<'a> {
             }
             ResolvedShape::Service(service) => {
                 self.nodes[source].version = service.version.as_deref();
-                for (label, targets) in [
-                    ("operation", &service.operations),
-                    ("resource", &service.resources),
-                    ("error", &service.errors),
-                ] {
+                let operation = replacement
+                    .filter(|(owner, _)| *owner == id)
+                    .map(|(_, op)| op);
+                for target in &service.operations {
+                    self.edge(source, "operation", operation.unwrap_or(target));
+                }
+                for (label, targets) in
+                    [("resource", &service.resources), ("error", &service.errors)]
+                {
                     for target in targets {
                         self.edge(source, label, target);
                     }

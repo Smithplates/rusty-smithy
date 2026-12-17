@@ -38,16 +38,30 @@ unless noted. Shape IDs omit `example.graph#`.
 | `[Read, Node]` | `Target` Tree 8:1 | `InvalidRelationship` on Node |
 | `[Read, Missing]` | `Target.UnresolvedShape` Tree 8:1; `DANGER SyntacticShapeIdTarget` 10:24 | `UnknownTarget` on Missing |
 
-## Sole-path probe
+## Assembly recovery for a broken service operation
 
 Replacing `[Read]` with `[Missing]` produces the same Java relationship
-events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports
-`UnknownTarget` **and** `InvalidTraitTarget` on `@rank(5)`: the unresolved
-edge leaves no path to `Branch`. `[ReadOutput]` similarly produces Java
-`Target` on Tree 8:1 and Rust `InvalidRelationship` plus `InvalidTraitTarget`.
+events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
+`UnknownTarget`. `[ReadOutput]` produces Java `Target` on Tree 8:1 and Rust
+`InvalidRelationship`. Both edits previously caused a second Rust error on
+`@rank(5)` because the service could no longer reach `Branch`.
+
+Assembly retries failed selector groups only if exactly one direct service
+operation reference is invalid across the model, that service has no other
+direct operation, and exactly one operation is an eligible target. It replaces
+the edge in a separate graph and reparses the selector to reset predicate and
+`:root` caches. Only applications selected there lose the secondary error.
+The relationship error still prevents publication. The model and public
+`validate_trait_selectors` use the original bindings.
+
+This check considers effective direct operation sets, not resource bindings,
+operation input/output edges or empty lists. It tests a possible correction;
+it cannot determine which operation the author intended.
 
 [Java stops after correctness errors](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelValidator.java#L294-L302).
 Rust continues. With `[Read, Missing]` **and** `label: Integer`, Java reports
 only the relationship events; Rust also catches the independent selector
-error. Skipping all selector checks on a broken service would lose this
-finding. The sole-path cascade remains unresolved.
+error. With `[Missing]` and any one of `label: Integer`, `root: String` or
+an additional `operation Other {}`, Java still reports only the relationship
+events. Rust retains `InvalidTraitTarget`: the first two edits still fail
+after replacement and the third makes the replacement ambiguous.

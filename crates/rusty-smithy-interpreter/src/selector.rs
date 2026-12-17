@@ -229,7 +229,7 @@ impl Model {
     /// # Errors
     /// Returns the first invalid selector or incompatible target.
     pub fn validate_trait_selectors(&self) -> Result<(), DiagnosticKind> {
-        self.visit_selectors(|_, _, kind| Err(kind))
+        self.visit_selectors(false, |_, _, kind| Err(kind))
     }
 
     pub(super) fn check_selectors<E>(
@@ -240,7 +240,7 @@ impl Model {
         rejected: &Rejected,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_selectors(|target, id, kind| {
+        self.visit_selectors(true, |target, id, kind| {
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(
@@ -269,6 +269,7 @@ impl Model {
 
     fn visit_selectors<E>(
         &self,
+        recover_service: bool,
         mut report: impl FnMut(&str, &str, DiagnosticKind) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.traits.is_empty() {
@@ -290,6 +291,7 @@ impl Model {
             }
         }
         let graph = OnceCell::new();
+        let alternate = OnceCell::new();
         for (selector, group) in groups {
             let applications = group.applications;
             let steps = match parser::parse(selector) {
@@ -313,8 +315,21 @@ impl Model {
             if selector == "*" || applications.is_empty() {
                 continue;
             }
-            let graph = graph.get_or_init(|| Graph::new(self));
-            let matches = graph.targets(&steps, &applications);
+            let graph = graph.get_or_init(|| Graph::new(self, None));
+            let mut matches = graph.targets(&steps, &applications);
+            if recover_service
+                && applications.iter().any(|(target, _)| {
+                    graph.ids.get(*target).is_some_and(|i| !matches.contains(i))
+                })
+                && let Some(other) = alternate.get_or_init(|| {
+                    self.sole_operation_replacement().map(|edge| Graph::new(self, Some(edge)))
+                })
+                // Predicates and :root cache results for one graph.
+                && let Ok(fresh) = parser::parse(selector)
+            {
+                // Only edges change, so both graphs have the same vertex indices.
+                matches.extend(other.targets(&fresh, &applications));
+            }
             for (target, id) in applications {
                 let Some(&index) = graph.ids.get(target) else {
                     continue;
@@ -352,7 +367,7 @@ mod tests {
             traits: BTreeMap::new(),
             metadata: BTreeMap::new(),
         };
-        let graph = Graph::new(&model);
+        let graph = Graph::new(&model, None);
         for node in &graph.nodes {
             if let Some(selector) = constraint(node.traits) {
                 let steps = parser::parse(selector)

@@ -250,6 +250,36 @@ impl Model {
         Ok(())
     }
 
+    /// A single counterfactual binding for selector diagnostics only.
+    pub(super) fn sole_operation_replacement(&self) -> Option<(&str, &str)> {
+        let mut broken = None;
+        let mut operation = None;
+        for (id, shape) in &self.shapes {
+            match shape {
+                ResolvedShape::Service(service) => {
+                    for target in &service.operations {
+                        if self.check_relationship("operations", target).is_err() {
+                            if broken.is_some() || service.operations.len() != 1 {
+                                return None;
+                            }
+                            broken = Some(id.as_str());
+                        }
+                    }
+                }
+                ResolvedShape::Operation(_)
+                    if self.check_relationship("operations", id).is_ok() =>
+                {
+                    if operation.is_some() {
+                        return None;
+                    }
+                    operation = Some(id.as_str());
+                }
+                _ => {}
+            }
+        }
+        broken.zip(operation)
+    }
+
     fn check_relationship(
         &self,
         property: &'static str,

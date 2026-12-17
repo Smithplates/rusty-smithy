@@ -1,7 +1,7 @@
 //! Service reachability, recursive data and effective trait validation.
 
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, Severity, assemble, assemble_with_diagnostics,
+    DiagnosticKind as Kind, ResolvedShape, Severity, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -65,6 +65,10 @@ fn rejected_rank() -> (Kind, &'static str) {
 }, "@recommended"); "incompatible member traits")]
 #[test_case("next: Node", "@required next: Node", (Kind::InvalidRecursion("example.graph#Node".into()), "Node"); "required self cycle")]
 #[test_case("[Read]", "[Read, Missing]", (Kind::UnknownTarget("example.graph#Missing".into()), "Missing"); "missing sibling operation")]
+#[test_case("[Read]", "[Missing]", (Kind::UnknownTarget("example.graph#Missing".into()), "Missing"); "missing sole operation")]
+#[test_case("[Read]", "[ReadOutput]", (Kind::InvalidRelationship {
+    property: "operations", target: "example.graph#ReadOutput".into(),
+}, "ReadOutput"); "wrong kind sole operation")]
 #[test_case("[Read]", "[Read, Node]", (Kind::InvalidRelationship {
     property: "operations", target: "example.graph#Node".into(),
 }, "Node"); "structure as operation")]
@@ -86,11 +90,12 @@ fn required_mutual_cycle_reports_only_participants() {
     );
 }
 
-#[test]
-fn broken_sibling_preserves_independent_selector_error() {
-    let source = SERVICE
-        .replace("[Read]", "[Read, Missing]")
-        .replace("label: String", "label: Integer");
+#[test_case("[Read, Missing]", "label: String", "label: Integer"; "broken sibling")]
+#[test_case("[Missing]", "label: String", "label: Integer"; "wrong member type")]
+#[test_case("[Missing]", "root: Node", "root: String"; "detached data")]
+#[test_case("[Missing]", "structure Node", "operation Other {}\nstructure Node"; "ambiguous operations")]
+fn preserves_independent_selector_error(operations: &str, before: &str, after: &str) {
+    let source = SERVICE.replace("[Read]", operations).replace(before, after);
     check_errors(
         &source,
         &[
@@ -101,4 +106,103 @@ fn broken_sibling_preserves_independent_selector_error() {
             rejected_rank(),
         ],
     );
+}
+
+#[test]
+fn rechecks_cached_root_and_only_recovers_matching_applications() {
+    const SELECTOR: &str = "member:in(:root(service ~> structure > member:test(> string)))";
+    let source = SERVICE
+        .replace("[Read]", "[Missing]")
+        .replace("service ~> structure > member:test(> string)", SELECTOR)
+        .replace("found: Boolean", "@rank(2) found: Boolean");
+    check_errors(
+        &source,
+        &[
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            (
+                Kind::InvalidTraitTarget {
+                    target: "example.graph#ReadOutput$found".into(),
+                    trait_id: RANK.into(),
+                    selector: SELECTOR.into(),
+                },
+                "@rank(2)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn valid_sibling_prevents_replacing_a_wrong_kind_edge() {
+    let selector = "service:not(-[operation]-> structure) ~> structure > member:test(> string)";
+    let source = SERVICE
+        .replace("[Read]", "[Read, Branch]")
+        .replace("service ~> structure > member:test(> string)", selector);
+    check_errors(
+        &source,
+        &[
+            (
+                Kind::InvalidRelationship {
+                    property: "operations",
+                    target: "example.graph#Branch".into(),
+                },
+                "Branch",
+            ),
+            (
+                Kind::InvalidTraitTarget {
+                    target: LABEL.into(),
+                    trait_id: RANK.into(),
+                    selector: selector.into(),
+                },
+                "@rank(5)",
+            ),
+        ],
+    );
+}
+
+#[test_case("service:not(-[operation]-> structure) ~> structure"; "forward")]
+#[test_case("service ~> structure:not(<-[operation]- service)"; "reverse")]
+fn replaces_wrong_kind_edge_instead_of_adding_a_binding(prefix: &str) {
+    let source = SERVICE
+        .replace("[Read]", "[Branch]")
+        .replace("service ~> structure", prefix);
+    check_errors(
+        &source,
+        &[(
+            Kind::InvalidRelationship {
+                property: "operations",
+                target: "example.graph#Branch".into(),
+            },
+            "Branch",
+        )],
+    );
+}
+
+#[test]
+fn multiple_broken_services_do_not_infer_bindings() {
+    let mut source = SERVICE.replace("[Read]", "[Missing]");
+    source.push_str("\nservice Other { version: \"1\" operations: [Absent] }");
+    check_errors(
+        &source,
+        &[
+            (Kind::UnknownTarget("example.graph#Absent".into()), "Absent"),
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            rejected_rank(),
+        ],
+    );
+}
+
+#[test]
+fn public_selector_validation_does_not_recover() {
+    let mut model = from_json_ast(JAVA).unwrap();
+    let ResolvedShape::Service(tree) = model.shapes.get_mut("example.graph#Tree").unwrap() else {
+        panic!()
+    };
+    tree.operations = ["example.graph#Missing".into()].into();
+    assert_eq!(model.validate_trait_selectors(), Err(rejected_rank().0));
 }
