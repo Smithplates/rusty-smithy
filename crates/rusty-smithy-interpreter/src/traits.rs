@@ -288,6 +288,12 @@ fn index_trait(index: &SpannedText) -> Option<Trait> {
     })
 }
 
+fn should_track_failure(id: &str, kind: &str, node: Option<&Node>) -> bool {
+    matches!(id, defaults::ID | ENUM_VALUE | IDX | MIXIN)
+        || (matches!(kind, "list" | "set")
+            && node.is_some_and(|node| matches!(node.kind, NodeKind::Array(_))))
+}
+
 // Numeric trait equality can discard the original spelling.
 fn check_before_merge(
     id: &str,
@@ -431,7 +437,9 @@ impl Applications {
                 continue;
             }
             let Some(value) = value else {
-                if id == MIXIN {
+                if matches!(kind, "list" | "set") {
+                    sources.incomplete_arrays.push((target, id));
+                } else if id == MIXIN {
                     let _ = self
                         .mixin_locations
                         .entry(target)
@@ -723,7 +731,7 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), kind, diagnostics);
-            if value.is_none() && !matches!(id.as_str(), defaults::ID | ENUM_VALUE | IDX | MIXIN) {
+            if value.is_none() && !should_track_failure(&id, kind, annotation.value.as_ref()) {
                 continue;
             }
             applications.push(Application {

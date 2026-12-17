@@ -84,6 +84,11 @@ WARNING TraitValue.UnknownMember.example.schema#note.extra example.schema#Warnin
 a missing required field and unknown fields. Rust reports the application
 span and a node path, including the contributing `apply` for merged elements.
 
+Rust assembly checks trait schemas before resource bindings. For a bound
+`id` member with `@resourceIdentifier(42)`, it reports the expected string
+at the annotation. Interchange checks bindings first: `from_json_ast`,
+`to_json_ast` and `to_idl` return `invalid resource field id` for that member.
+
 Additional probes against
 [NodeValidationVisitor](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/validation/NodeValidationVisitor.java)
 with `$version: "2.0"` and `namespace example.weather`:
