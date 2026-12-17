@@ -155,16 +155,7 @@ impl Model {
         if matches!(value, Some(Value::Null)) {
             return None;
         }
-        // The pinned public primitive aliases have only zero and false defaults.
-        let primitive = prelude::lookup(target)
-            .filter(|shape| shape.name.starts_with("Primitive"))
-            .map(|shape| {
-                if shape.kind == "boolean" {
-                    Value::Boolean(false)
-                } else {
-                    Value::Number("0".into())
-                }
-            });
+        let primitive = prelude::lookup(target).and_then(|shape| shape.primitive_default());
         if let Some(required) = self.default_value(target).or(primitive.as_ref())
             && !value.is_some_and(|v| metadata::are_equal(v, required))
         {
@@ -185,7 +176,7 @@ impl Model {
         let keyword = shape
             .map(ResolvedShape::keyword)
             .or_else(|| catalog.map(|shape| shape.kind))?;
-        if keyword == "operation" {
+        if matches!(keyword, "operation" | "service" | "resource") {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
         if let Some(kind) = check_number(id, value) {

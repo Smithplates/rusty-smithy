@@ -1,3 +1,4 @@
+mod entity;
 mod node;
 mod operation;
 mod tagged;
@@ -38,7 +39,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parse a single Smithy document containing optional controls and namespace
-/// statements, metadata, imports, scalar shapes, enums, named aggregates and operations.
+/// statements, metadata, imports, data shapes, services, resources and operations.
 /// Imports, annotations, apply statements and member targets remain unresolved.
 ///
 /// # Errors
@@ -342,7 +343,8 @@ impl<'a> Parser<'a> {
             "metadata" => return Err(self.error("expected metadata before namespace")),
             "use" if has_namespace => return Err(self.error("expected use before shapes")),
             "use" => return Err(self.error("expected namespace before use")),
-            "structure" | "list" | "map" | "union" | "enum" | "intEnum" | "operation" => None,
+            "structure" | "list" | "map" | "union" | "enum" | "intEnum" | "operation"
+            | "service" | "resource" => None,
             keyword => Some(
                 SimpleType::from_keyword(keyword)
                     .ok_or_else(|| self.error("expected supported shape type"))?,
@@ -363,6 +365,8 @@ impl<'a> Parser<'a> {
             (ShapeKind::Simple(scalar), header_end)
         } else if &self.source[keyword.clone()] == "operation" {
             self.parse_operation(&self.source[name_span.clone()], operation_suffixes, choices)?
+        } else if matches!(&self.source[keyword.clone()], "service" | "resource") {
+            self.parse_entity(&self.source[keyword] == "service", choices)?
         } else {
             let (kind, end) =
                 self.parse_member_shape(&self.source[keyword], self.documentation.len(), choices)?;

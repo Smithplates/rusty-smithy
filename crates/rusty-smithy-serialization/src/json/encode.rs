@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 
 use rusty_smithy_ast::SimpleType;
 use rusty_smithy_interpreter::{
-    MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation, Traits,
+    EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation, Traits,
 };
 use serde::{Serialize, Serializer, ser, ser::SerializeMap};
 use serde_json::value::RawValue;
 
 use super::{Object, VERSION};
+use crate::{Field, Fields};
 
 pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
     crate::validate_for_write(model)?;
@@ -39,7 +40,7 @@ fn is_empty<K, V>(object: &Object<K, V>) -> bool {
 struct JsonShape<'a> {
     kind: &'static str,
     members: Option<Members<'a>>,
-    operation: Option<&'a ResolvedOperation>,
+    fields: Fields<'a>,
     traits: Option<JsonTraits<'a>>,
 }
 
@@ -47,21 +48,23 @@ impl Serialize for JsonShape<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut shape = serializer.serialize_map(None)?;
         shape.serialize_entry("type", self.kind)?;
-        if let Some(operation) = self.operation {
+        for (name, field) in &self.fields {
             let reference = |target| JsonMember {
                 target,
                 traits: None,
             };
-            shape.serialize_entry("input", &reference(&operation.input))?;
-            shape.serialize_entry("output", &reference(&operation.output))?;
-            if !operation.errors.is_empty() {
-                let errors: Vec<_> = operation
-                    .errors
-                    .iter()
-                    .map(String::as_str)
-                    .map(reference)
-                    .collect();
-                shape.serialize_entry("errors", &errors)?;
+            match field {
+                Field::Version(value) => shape.serialize_entry(name, value)?,
+                Field::Rename(entries) => shape.serialize_entry(name, entries)?,
+                Field::Named(entries) => {
+                    let map = Object(entries.iter().map(|(k, v)| (k, reference(v))).collect());
+                    shape.serialize_entry(name, &map)?;
+                }
+                Field::Target(id) => shape.serialize_entry(name, &reference(id))?,
+                Field::Targets(ids) => shape.serialize_entry(
+                    name,
+                    &ids.iter().copied().map(reference).collect::<Vec<_>>(),
+                )?,
             }
         }
         if let Some(members) = &self.members {
@@ -140,7 +143,7 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
             JsonShape {
                 kind: kind.keyword(),
                 members: None,
-                operation: None,
+                fields: Vec::new(),
                 traits: self.traits.get(id).map(JsonTraits),
             },
         ));
@@ -157,7 +160,20 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
             JsonShape {
                 kind: "operation",
                 members: None,
-                operation: Some(operation),
+                fields: crate::operation_fields(operation),
+                traits: self.traits.get(id).map(JsonTraits),
+            },
+        ));
+        Ok(())
+    }
+
+    fn visit_entity(&mut self, id: &'a str, entity: EntityRef<'a>) -> Result<(), Self::Error> {
+        self.shapes.0.push((
+            id,
+            JsonShape {
+                kind: entity.keyword(),
+                members: None,
+                fields: crate::entity_fields(entity),
                 traits: self.traits.get(id).map(JsonTraits),
             },
         ));
@@ -175,7 +191,7 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
             JsonShape {
                 kind: keyword,
                 members: Some(Members(members)),
-                operation: None,
+                fields: Vec::new(),
                 traits: self.traits.get(id).map(JsonTraits),
             },
         ));

@@ -12,6 +12,7 @@ use rusty_smithy_ast::{
 mod aggregate;
 mod defaults;
 mod diagnostic;
+mod entity;
 mod enums;
 mod metadata;
 mod mixins;
@@ -23,6 +24,7 @@ mod traits;
 use shape_id::{Scope, is_member_id, resolve_relative_root, root_case_collision};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
+pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{CheckedEnums, ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
@@ -100,6 +102,19 @@ pub trait ModelVisitor<'model> {
     ) -> Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Visit a service or resource with resolved relationships.
+    /// The default implementation skips entities.
+    ///
+    /// # Errors
+    /// Returns the visitor's error when it cannot process the entity.
+    fn visit_entity(
+        &mut self,
+        _id: &'model str,
+        _entity: EntityRef<'model>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// Borrowed members paired with their effective applications, without cloning trait values.
@@ -146,8 +161,8 @@ impl Model {
         }
         self.shapes
             .get(id)
-            .filter(|shape| !matches!(shape, ResolvedShape::Operation(_)))
             .map(ResolvedShape::keyword)
+            .filter(|kind| traits::can_define_trait(kind))
     }
 
     /// Whether the effective traits mark this shape as a mixin.
@@ -173,6 +188,8 @@ impl Model {
                 visitor.visit_simple(id, *kind)?;
             } else if let ResolvedShape::Operation(operation) = shape {
                 visitor.visit_operation(id, operation)?;
+            } else if let Some(entity) = shape.entity() {
+                visitor.visit_entity(id, entity)?;
             } else {
                 visitor.visit_aggregate(
                     id,
@@ -200,6 +217,10 @@ impl Model {
 /// A shape with its member targets resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedShape {
+    /// Service roots and contextual names.
+    Service(ResolvedService),
+    /// Resource state and bindings.
+    Resource(ResolvedResource),
     /// An operation with resolved input, output and error targets.
     Operation(ResolvedOperation),
     /// A scalar declaration.
@@ -223,6 +244,8 @@ impl ResolvedShape {
         match self {
             Self::Simple(kind) => kind.keyword(),
             Self::Operation(_) => "operation",
+            Self::Service(_) => "service",
+            Self::Resource(_) => "resource",
             Self::Enum(kind, _) => kind.keyword(),
             Self::Structure(_) => "structure",
             Self::List(_) => "list",
@@ -231,11 +254,11 @@ impl ResolvedShape {
         }
     }
 
-    /// Members in declaration order, empty for simple shapes and operations.
+    /// Members in declaration order, empty for simple and service types.
     #[must_use]
     pub fn members(&self) -> &[ResolvedMember] {
         match self {
-            Self::Simple(_) | Self::Operation(_) => &[],
+            Self::Simple(_) | Self::Operation(_) | Self::Service(_) | Self::Resource(_) => &[],
             Self::Structure(fields)
             | Self::Enum(_, fields)
             | Self::List(fields)
@@ -297,7 +320,7 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 ///
 /// Findings follow declaration indexing and mixin cycle checks, then each
 /// file's imports and source-ordered syntax diagnostics. Mixin expansion
-/// precedes enum values, aggregate constraints, defaults and metadata.
+/// precedes enum values, aggregate constraints, defaults, entities and metadata.
 /// Default checks skip rejected member targets and
 /// suppress missing defaults when an explicit default failed to resolve.
 #[must_use]
@@ -353,13 +376,15 @@ struct ImportBinding<'a> {
 enum RootKind {
     Data,
     Trait,
-    Operation,
+    ServiceType,
 }
 
 impl RootKind {
     fn of_declaration(shape: &Shape) -> Self {
         match shape.kind {
-            ShapeKind::Operation { .. } => Self::Operation,
+            ShapeKind::Operation { .. } | ShapeKind::Service(_) | ShapeKind::Resource(_) => {
+                Self::ServiceType
+            }
             _ => Self::Data,
         }
     }
@@ -689,7 +714,7 @@ fn assemble_model<'d, E>(
     // Target conflicts can reject annotations in any file. Settle the slots
     // before merging those annotations with independent member applies.
     let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
-    let (mut model, mut ordered) = resolver.finish();
+    let (mut model, mut ordered, entities) = resolver.finish();
     model.traits.extend(traits);
     let mut expansion = mixins::expand(
         &mut model,
@@ -748,6 +773,7 @@ fn assemble_model<'d, E>(
         &mut enum_values,
         emit,
     )?;
+    entities.check(&model, &declarations, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }
@@ -942,7 +968,7 @@ impl<'d> FileResolver<'_, 'd> {
                 DiagnosticKind::MixinTarget(target)
             }
             Some(kind)
-                if matches!(kind, RootKind::Operation)
+                if matches!(kind, RootKind::ServiceType)
                     || operation::is_io(|id| self.has_trait(&target, id)) =>
             {
                 DiagnosticKind::InvalidMemberTarget(target)

@@ -3,10 +3,11 @@ use std::fmt::Write;
 
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation, Traits,
+    ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation,
+    Traits,
 };
 
-use crate::validate_for_write;
+use crate::{Field, Fields, validate_for_write};
 
 const HEADER: &str = "$version: \"2.0\"\n\n";
 const METADATA_FILE: &str = "metadata.smithy";
@@ -83,6 +84,46 @@ fn write_traits(
 }
 
 impl<'a> IdlWriter<'a> {
+    fn write_fields(
+        &mut self,
+        id: &'a str,
+        keyword: &str,
+        fields: Fields<'_>,
+    ) -> Result<(), String> {
+        let declaration = self.start_shape(id, keyword)?;
+        declaration.push_str(" {\n");
+        for (name, field) in fields {
+            write!(declaration, "    {name}: ").expect("writing to a String cannot fail");
+            match field {
+                Field::Version(value) => {
+                    declaration.push_str(&serde_json::to_string(value).map_err(|e| e.to_string())?);
+                }
+                Field::Rename(entries) => declaration
+                    .push_str(&serde_json::to_string(entries).map_err(|e| e.to_string())?),
+                Field::Named(entries) => {
+                    declaration.push_str("{\n");
+                    for (key, target) in entries {
+                        writeln!(declaration, "        {key}: {target}")
+                            .expect("writing to a String cannot fail");
+                    }
+                    declaration.push_str("    }");
+                }
+                Field::Target(target) => declaration.push_str(target),
+                Field::Targets(ids) => {
+                    declaration.push_str("[\n");
+                    for target in ids {
+                        writeln!(declaration, "        {target}")
+                            .expect("writing to a String cannot fail");
+                    }
+                    declaration.push_str("    ]");
+                }
+            }
+            declaration.push('\n');
+        }
+        declaration.push_str("}\n");
+        Ok(())
+    }
+
     fn start_shape(&mut self, id: &'a str, keyword: &str) -> Result<&mut String, String> {
         let (namespace, name) = id
             .split_once('#')
@@ -117,22 +158,11 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         id: &'a str,
         operation: &ResolvedOperation,
     ) -> Result<(), Self::Error> {
-        let declaration = self.start_shape(id, "operation")?;
-        writeln!(
-            declaration,
-            " {{\n    input: {}\n    output: {}",
-            operation.input, operation.output
-        )
-        .expect("writing to a String cannot fail");
-        if !operation.errors.is_empty() {
-            declaration.push_str("    errors: [\n");
-            for error in &operation.errors {
-                writeln!(declaration, "        {error}").expect("writing to a String cannot fail");
-            }
-            declaration.push_str("    ]\n");
-        }
-        declaration.push_str("}\n");
-        Ok(())
+        self.write_fields(id, "operation", crate::operation_fields(operation))
+    }
+
+    fn visit_entity(&mut self, id: &'a str, entity: EntityRef<'a>) -> Result<(), Self::Error> {
+        self.write_fields(id, entity.keyword(), crate::entity_fields(entity))
     }
 
     fn visit_aggregate(

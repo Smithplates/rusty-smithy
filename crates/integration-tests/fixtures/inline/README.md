@@ -9,6 +9,7 @@ java -cp "$cp" Projection.java data.smithy other.smithy types.smithy
 java -cp "$cp" Projection.java types.smithy other.smithy data.smithy
 java -cp "$cp" Projection.java operation.smithy
 java -cp "$cp" Projection.java mixins.smithy
+java -cp "$cp" Projection.java service.smithy operation.smithy
 java -cp "$cp" Projection.java depth.smithy
 java -cp "$cp" Projection.java key.smithy
 ```
@@ -35,6 +36,12 @@ defaults. Java and `mixed_io_matches_java` agree on effective order and defaults
 - `FetchOutput`: `names = null`, `key = "first"`, `count = 0`.
 
 The local `names` override keeps its slot and shares the list used by `groups`.
+
+`service.smithy` reaches `example.io#Key` through `Store`, `Entry`, `Browse`,
+its generated output and a synthetic map of lists. Java accepts the empty
+map default and contextual rename. Removing the `rename` line produces
+`Service` errors on both `Key` declarations. Rust reports one closure
+collision naming both IDs.
 
 Java reports `Model` at `depth.smithy:3:38` (fourth opener) and `Target`
 at `key.smithy:3:27` (map opener). Rust's preview parser rejects the fourth

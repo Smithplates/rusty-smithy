@@ -18,6 +18,7 @@ const TYPES: &str = include_str!("../../fixtures/inline/types.smithy");
 const KEY: &str = include_str!("../../fixtures/inline/key.smithy");
 const DEPTH: &str = include_str!("../../fixtures/inline/depth.smithy");
 const OPERATION: &str = include_str!("../../fixtures/inline/operation.smithy");
+const SERVICE: &str = include_str!("../../fixtures/inline/service.smithy");
 const MIXINS: &str = include_str!("../../fixtures/inline/mixins.smithy");
 
 #[test_case("FetchInput", &["names", "key", "groups", "limit"], &MetadataValue::Array(vec![]), "5"; "transitive input defaults")]
@@ -98,7 +99,10 @@ fn fixture(input: &str, targets: &[&str]) -> Document {
 
 fn restore_targets(kind: &mut ShapeKind, replacements: &[(usize, &str)]) {
     let members = match kind {
-        ShapeKind::Simple(_) | ShapeKind::Enum { .. } => return,
+        ShapeKind::Simple(_)
+        | ShapeKind::Enum { .. }
+        | ShapeKind::Service(_)
+        | ShapeKind::Resource(_) => return,
         ShapeKind::Operation { properties, .. } => {
             for property in properties {
                 if let OperationPropertyKind::Input(OperationIo::Inline(shape))
@@ -167,12 +171,48 @@ fn model_writers_round_trip_synthetic_collections() {
     assert_eq!(assemble(&[(name, &doc)]).unwrap(), model);
 }
 
+#[test_case(true; "contextual rename resolves conflict")]
+#[test_case(false; "conflict through map and list")]
+fn service_closure_follows_inline_targets(renamed: bool) {
+    let input = if renamed {
+        SERVICE.to_owned()
+    } else {
+        SERVICE
+            .lines()
+            .filter(|line| !line.contains("rename:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let service = fixture(&input, &["{String: [example.io#Key]}"]);
+    let io = fixture(OPERATION, &["[String]", "{Key: [String]}"]);
+    let report = assemble_with_diagnostics(&[("store", &service), ("io", &io)]);
+    if renamed {
+        let model = report.model.unwrap();
+        assert_eq!(
+            model.traits["example.store#BrowseOutput$groups"]["smithy.api#default"],
+            MetadataValue::Object(BTreeMap::new())
+        );
+        let json = to_json_ast(&model).unwrap();
+        assert_eq!(from_json_ast(&json).unwrap(), model);
+    } else {
+        assert!(report.model.is_none());
+        assert!(
+            matches!(&report.diagnostics[..], [finding] if matches!(finding.kind, DiagnosticKind::ClosureCollision(..)))
+        );
+    }
+}
+
+#[test_case("Store"; "service")]
+#[test_case("Entry"; "resource")]
 #[test_case("Read"; "operation")]
 #[test_case("ReadInput"; "input")]
 #[test_case("ReadOutput"; "output")]
 fn rejects_forbidden_inline_leaf(name: &str) {
     let target = format!("[{name}]");
-    let input = OPERATION.replacen("[String]", &target, 1);
+    let input = format!(
+        "{}\nservice Store {{}}\nresource Entry {{}}",
+        OPERATION.replacen("[String]", &target, 1)
+    );
     let doc = fixture(&input, &[&target, "{Key: [String]}"]);
     let report = assemble_with_diagnostics(&[("io", &doc)]);
     assert_eq!(

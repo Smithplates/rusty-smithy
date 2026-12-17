@@ -7,7 +7,7 @@ use rusty_smithy_ast::{EnumKind, is_valid_absolute_root_id};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Model, ResolvedMember, ResolvedShape, SourceRange, Traits, defaults, prelude,
+    Model, ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, defaults, prelude,
     traits::Relationships,
 };
 
@@ -678,6 +678,7 @@ impl Model {
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = Vec::new();
         let mut seen_errors = HashSet::new();
+        let mut service = ResolvedService::default();
         let mut slots = HashMap::<&str, (usize, usize)>::new();
         let is_private = |target: &str, namespace: &str| {
             self.is_target_private_from(target, namespace) || is_directly_private(target, namespace)
@@ -711,6 +712,8 @@ impl Model {
                     is_private,
                     |kind| report(position, kind),
                 )?;
+            } else if let ResolvedShape::Service(base) = base {
+                service.overlay(base);
             }
             for field in base.members() {
                 if inheritance.ambiguous.contains(&field.name) {
@@ -755,18 +758,8 @@ impl Model {
                 fields.push(field.clone());
             }
         }
-        if let Some(ResolvedShape::Operation(operation)) = self.shapes.get_mut(id) {
-            errors.append(&mut operation.errors);
-            operation.set_errors(errors);
-        } else if let Some(
-            ResolvedShape::Structure(members)
-            | ResolvedShape::Enum(_, members)
-            | ResolvedShape::List(members)
-            | ResolvedShape::Map(members)
-            | ResolvedShape::Union(members),
-        ) = self.shapes.get_mut(id)
-        {
-            *members = fields;
+        if let Some(shape) = self.shapes.get_mut(id) {
+            apply_inherited_fields(shape, service, errors, fields);
         }
         Ok(inheritance)
     }
@@ -813,6 +806,30 @@ impl Model {
         for (target, traits) in member_traits {
             self.traits.entry(target).or_default().extend(traits);
         }
+    }
+}
+
+fn apply_inherited_fields(
+    shape: &mut ResolvedShape,
+    mut service: ResolvedService,
+    mut errors: Vec<String>,
+    fields: Vec<ResolvedMember>,
+) {
+    match shape {
+        ResolvedShape::Service(local) => {
+            service.overlay(local);
+            *local = service;
+        }
+        ResolvedShape::Operation(operation) => {
+            errors.append(&mut operation.errors);
+            operation.set_errors(errors);
+        }
+        ResolvedShape::Structure(members)
+        | ResolvedShape::Enum(_, members)
+        | ResolvedShape::List(members)
+        | ResolvedShape::Map(members)
+        | ResolvedShape::Union(members) => *members = fields,
+        ResolvedShape::Resource(_) | ResolvedShape::Simple(_) => {}
     }
 }
 
@@ -889,6 +906,6 @@ fn merge_member_traits<'a>(
     }
 }
 
-fn namespace(id: &str) -> &str {
+pub(super) fn namespace(id: &str) -> &str {
     id.split_once('#').map_or("", |(namespace, _)| namespace)
 }

@@ -4,11 +4,12 @@
 mod idl;
 mod json;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_ast::is_valid_absolute_root_id;
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ENUM_VALUE, MetadataValue, Model, ResolvedShape, prelude,
+    DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue, Model, ResolvedOperation, ResolvedShape,
+    prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -23,6 +24,106 @@ fn compare_ids(left: &str, right: &str) -> std::cmp::Ordering {
         .then_with(|| left.cmp(right))
 }
 
+enum Field<'a> {
+    Version(&'a str),
+    Rename(&'a BTreeMap<String, String>),
+    Named(&'a BTreeMap<String, String>),
+    Target(&'a str),
+    Targets(Vec<&'a str>),
+}
+
+type Fields<'a> = Vec<(&'static str, Field<'a>)>;
+
+fn add_targets<'a>(fields: &mut Fields<'a>, name: &'static str, ids: &'a BTreeSet<String>) {
+    if !ids.is_empty() {
+        let mut sorted: Vec<_> = ids.iter().map(String::as_str).collect();
+        sorted.sort_unstable_by(|left, right| compare_ids(left, right));
+        fields.push((name, Field::Targets(sorted)));
+    }
+}
+
+fn operation_fields(operation: &ResolvedOperation) -> Fields<'_> {
+    let mut fields = vec![
+        ("input", Field::Target(&operation.input)),
+        ("output", Field::Target(&operation.output)),
+    ];
+    if !operation.errors.is_empty() {
+        fields.push((
+            "errors",
+            Field::Targets(operation.errors.iter().map(String::as_str).collect()),
+        ));
+    }
+    fields
+}
+
+fn entity_fields(entity: EntityRef<'_>) -> Fields<'_> {
+    let mut fields = Vec::new();
+    match entity {
+        EntityRef::Service(service) => {
+            if let Some(version) = &service.version {
+                fields.push(("version", Field::Version(version)));
+            }
+            add_targets(&mut fields, "operations", &service.operations);
+            add_targets(&mut fields, "resources", &service.resources);
+            add_targets(&mut fields, "errors", &service.errors);
+            if !service.rename.is_empty() {
+                fields.push(("rename", Field::Rename(&service.rename)));
+            }
+        }
+        EntityRef::Resource(resource) => {
+            for (key, map) in [
+                ("identifiers", &resource.identifiers),
+                ("properties", &resource.properties),
+            ] {
+                if !map.is_empty() {
+                    fields.push((key, Field::Named(map)));
+                }
+            }
+            fields.extend(
+                resource
+                    .lifecycle
+                    .iter()
+                    .map(|(role, id)| (role.keyword(), Field::Target(id))),
+            );
+            add_targets(&mut fields, "operations", &resource.operations);
+            add_targets(
+                &mut fields,
+                "collectionOperations",
+                &resource.collection_operations,
+            );
+            add_targets(&mut fields, "resources", &resource.resources);
+        }
+    }
+    fields
+}
+
+fn validate_names<'a>(id: &'a str, shape: &ResolvedShape) -> Result<&'a str, String> {
+    let Some((namespace, _)) = id.split_once('#') else {
+        return Err(format!("expected absolute shape ID: {id}"));
+    };
+    if !is_valid_absolute_root_id(id) || prelude::is_reserved_declaration(id) {
+        return Err(format!("invalid user shape ID: {id}"));
+    }
+    if let ResolvedShape::Service(service) = shape
+        && service
+            .rename
+            .values()
+            .any(|name| !is_valid_identifier(name))
+    {
+        return Err(format!("invalid contextual name in {id}"));
+    }
+    if let ResolvedShape::Resource(resource) = shape
+        && resource
+            .identifiers
+            .keys()
+            .chain(resource.properties.keys())
+            .any(|name| !is_valid_identifier(name))
+    {
+        return Err(format!("invalid resource field name in {id}"));
+    }
+    Ok(namespace)
+}
+
 fn validate_for_write(model: &Model) -> Result<(), String> {
     model
         .validate_mixin_traits()
@@ -34,14 +135,12 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
     model
         .validate_operation_targets()
         .map_err(|error| error.to_string())?;
+    model
+        .validate_entities()
+        .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
-        let Some((namespace, _)) = id.split_once('#') else {
-            return Err(format!("expected absolute shape ID: {id}"));
-        };
-        if !is_valid_absolute_root_id(id) || prelude::is_reserved_declaration(id) {
-            return Err(format!("invalid user shape ID: {id}"));
-        }
+        let namespace = validate_names(id, shape)?;
         for member in shape.members() {
             if !is_valid_identifier(&member.name)
                 || !member_ids.insert((id.as_str(), member.name.as_str()))
@@ -52,7 +151,12 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
                 // Aggregate validation requires enum members to target Unit.
                 continue;
             }
-            if model.is_operation_or_io(&member.target) {
+            if model.is_operation_or_io(&member.target)
+                || matches!(
+                    model.shapes.get(&member.target),
+                    Some(ResolvedShape::Service(_) | ResolvedShape::Resource(_))
+                )
+            {
                 return Err(format!(
                     "invalid member target {} for {id}${}",
                     member.target, member.name

@@ -222,6 +222,10 @@ pub struct Shape {
 /// Shape forms supported by the Smithy 2.0 subset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
+    /// Service relationships in source order.
+    Service(Vec<EntityProperty>),
+    /// Resource relationships in source order.
+    Resource(Vec<EntityProperty>),
     /// An operation before resolving relationships and applying defaults.
     Operation {
         /// Explicit properties in source order.
@@ -271,11 +275,11 @@ pub enum ShapeKind {
 }
 
 impl ShapeKind {
-    /// Explicit members in declaration order, empty for simple shapes and operations.
+    /// Explicit members in declaration order, empty for simple and service types.
     #[must_use]
     pub fn members(&self) -> &[Member] {
         match self {
-            Self::Simple(_) | Self::Operation { .. } => &[],
+            Self::Simple(_) | Self::Operation { .. } | Self::Service(_) | Self::Resource(_) => &[],
             Self::Structure { members, .. }
             | Self::Enum { members, .. }
             | Self::List { members, .. }
@@ -290,6 +294,8 @@ impl ShapeKind {
         match self {
             Self::Simple(kind) => kind.keyword(),
             Self::Operation { .. } => "operation",
+            Self::Service(_) => "service",
+            Self::Resource(_) => "resource",
             Self::Enum { kind, .. } => kind.keyword(),
             Self::Structure { .. } => "structure",
             Self::List { .. } => "list",
@@ -326,6 +332,85 @@ impl EnumKind {
             "intEnum" => Some(Self::Integer),
             _ => None,
         }
+    }
+}
+
+/// A service or resource property, including its keyword and value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityProperty {
+    /// Full property span.
+    pub span: Range<usize>,
+    /// Typed, unresolved property.
+    pub kind: EntityPropertyKind,
+}
+
+/// Values retain source order, including repeated references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntityPropertyKind {
+    /// Decoded service version.
+    Version(SpannedText),
+    /// Directly bound operations.
+    Operations(Vec<SpannedText>),
+    /// Contained resources.
+    Resources(Vec<SpannedText>),
+    /// Shared service errors.
+    Errors(Vec<SpannedText>),
+    /// Absolute shape IDs and contextual names.
+    Rename(Vec<(SpannedText, SpannedText)>),
+    /// Resource identifier names and targets.
+    Identifiers(Vec<(SpannedText, SpannedText)>),
+    /// Resource property names and targets.
+    Properties(Vec<(SpannedText, SpannedText)>),
+    /// Lifecycle role and operation.
+    Lifecycle(Lifecycle, SpannedText),
+    /// Collection operations.
+    CollectionOperations(Vec<SpannedText>),
+}
+
+/// Resource lifecycle roles in JSON AST emission order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lifecycle {
+    /// Client-supplied identifiers.
+    Put,
+    /// Service-supplied identifiers.
+    Create,
+    /// Retrieve an instance.
+    Read,
+    /// Modify an instance.
+    Update,
+    /// Remove an instance.
+    Delete,
+    /// Enumerate instances.
+    List,
+}
+
+impl Lifecycle {
+    /// Smithy property name.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Put => "put",
+            Self::Create => "create",
+            Self::Read => "read",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::List => "list",
+        }
+    }
+
+    /// Recognize a lifecycle property.
+    #[must_use]
+    pub fn from_keyword(name: &str) -> Option<Self> {
+        [
+            Self::Put,
+            Self::Create,
+            Self::Read,
+            Self::Update,
+            Self::Delete,
+            Self::List,
+        ]
+        .into_iter()
+        .find(|role| role.keyword() == name)
     }
 }
 

@@ -11,6 +11,11 @@ use crate::{
 };
 
 type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
+pub(super) type Resolution<'a> = (
+    Model,
+    Vec<(&'a str, Aggregate<'a>)>,
+    crate::entity::Locations,
+);
 
 pub(super) struct Resolver<'a, 'd> {
     declarations: &'d Declarations<'a>,
@@ -19,6 +24,7 @@ pub(super) struct Resolver<'a, 'd> {
     model: Model,
     ordered: Vec<(&'a str, Aggregate<'a>)>,
     pub(super) rejected_overrides: HashSet<String>,
+    entities: crate::entity::Locations,
 }
 
 impl<'a, 'd> Resolver<'a, 'd> {
@@ -37,11 +43,12 @@ impl<'a, 'd> Resolver<'a, 'd> {
             },
             ordered: Vec::new(),
             rejected_overrides: HashSet::new(),
+            entities: crate::entity::Locations::default(),
         }
     }
 
-    pub(super) fn finish(self) -> (Model, Vec<(&'a str, Aggregate<'a>)>) {
-        (self.model, self.ordered)
+    pub(super) fn finish(self) -> Resolution<'a> {
+        (self.model, self.ordered, self.entities)
     }
 
     pub(super) fn resolve_shape(
@@ -54,6 +61,19 @@ impl<'a, 'd> Resolver<'a, 'd> {
     ) {
         let (fields, aggregate) = self.resolve_members(file, &id, shape, diagnostics);
         let definition = match &shape.kind {
+            ShapeKind::Service(properties) | ShapeKind::Resource(properties) => {
+                self.entities.resolve(
+                    &id,
+                    file.source,
+                    crate::Scope::File {
+                        namespace: file.namespace,
+                        imports: file.imports,
+                    },
+                    self.declarations,
+                    properties,
+                    matches!(shape.kind, ShapeKind::Service(_)),
+                )
+            }
             ShapeKind::Operation { properties, .. } => {
                 ResolvedShape::Operation(operation::resolve(
                     &id,

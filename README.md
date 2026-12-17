@@ -3,7 +3,7 @@
 A Rust implementation of [Smithy IDL](https://smithy.io/2.0/spec/idl.html)
 in early development. `rusty_smithy_parser::parse_document` parses controls,
 `metadata`, `namespace`, `use`, all 13 simple shape types, `enum`, `intEnum`,
-operations, structures, lists, maps and unions with explicit
+services, resources, operations, structures, lists, maps and unions with explicit
 member targets into an owned, unresolved AST. See the [design](DESIGN.md),
 [2.1 delivery plan](PLAN.md)
 and [implementation backlog](https://github.com/Jacoby6000/rusty-smithy/issues).
@@ -22,9 +22,9 @@ Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
 See the [Java comparison](crates/integration-tests/fixtures/enums).
-`with` clauses preserve mixin order. Assembly expands inherited members and
-traits before aggregate and default validation. In 2.0, inline collections,
-resource bindings and member-qualified
+`with` clauses preserve mixin order. Assembly expands inherited members,
+traits and service relationships before validation. In 2.0, inline collections,
+structure `for` bindings and member-qualified
 aggregate targets are unsupported. Statements, imports and aggregate
 documentation remain in source order. Statements,
 values and errors use half-open UTF-8 byte spans. Use LF or CRLF between
@@ -112,6 +112,25 @@ Named references add no traits. Omitted I/O resolves to `smithy.api#Unit`.
 in first-seen order. Both writers reject repeated errors in constructed models.
 IDL output uses named structures and explicit I/O. See the
 [Java comparison](crates/integration-tests/fixtures/operations).
+
+### Services and resources
+
+`ShapeKind::Service` and `ShapeKind::Resource` retain ordered, typed
+properties and reference spans. Assembly resolves direct bindings, shared
+errors, resource fields and lifecycle operations. `ResolvedService::rename`
+maps absolute IDs to contextual names without changing targets. Shared errors
+stay on the service. `ModelVisitor::visit_entity` borrows either definition.
+
+Service mixins combine operation, resource and error sets. Later parents
+override earlier renames and defined versions, including `""`; local values
+take precedence.
+Resource mixins contribute traits only. Ordinary relationships cannot target
+mixins. IDL and JSON writers emit effective consumers.
+
+Assembly and interchange check relationship kinds, identifier and property
+bindings, lifecycle traits, containment cycles and case-insensitive collisions
+across the service closure. See the [Java comparison](crates/integration-tests/fixtures/entities)
+for coverage and limits.
 
 ### Collect diagnostics
 

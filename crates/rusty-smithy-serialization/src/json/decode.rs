@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use rusty_smithy_ast::{EnumKind, SimpleType, is_valid_absolute_root_id};
+use rusty_smithy_ast::{EnumKind, Lifecycle, SimpleType, is_valid_absolute_root_id};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
-    prelude,
+    DiagnosticKind, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedResource,
+    ResolvedService, ResolvedShape, Traits, prelude,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -87,6 +87,31 @@ fn read_shape(
     applications: &mut Vec<(String, Traits)>,
 ) -> Result<ResolvedShape, String> {
     let fields = match kind {
+        "service" => {
+            shape.check_fields(&[
+                "type",
+                "mixins",
+                "traits",
+                "version",
+                "operations",
+                "resources",
+                "errors",
+                "rename",
+            ])?;
+            return Ok(ResolvedShape::Service(ResolvedService {
+                version: shape.field("version")?,
+                operations: shape.references("operations")?,
+                resources: shape.references("resources")?,
+                errors: shape.references("errors")?,
+                rename: shape
+                    .object_or_empty("rename")?
+                    .0
+                    .into_iter()
+                    .map(|(key, value)| Ok((key, parse(value.get())?)))
+                    .collect::<Result<_, String>>()?,
+            }));
+        }
+        "resource" => return shape.resource().map(ResolvedShape::Resource),
         "operation" => {
             shape.check_fields(&["type", "input", "output", "errors", "traits", "mixins"])?;
             let mut operation = ResolvedOperation::default();
@@ -237,6 +262,50 @@ fn parse<'a, T: Deserialize<'a>>(json: &'a str) -> Result<T, String> {
 }
 
 impl<'a> InputObject<'a> {
+    fn resource(&self) -> Result<ResolvedResource, String> {
+        let mut lifecycle = BTreeMap::new();
+        for (key, raw) in &self.0 {
+            if let Some(role) = Lifecycle::from_keyword(key) {
+                drop(lifecycle.insert(role, parse::<Self>(raw.get())?.reference()?));
+            } else if !matches!(
+                key.as_str(),
+                "type"
+                    | "mixins"
+                    | "traits"
+                    | "identifiers"
+                    | "properties"
+                    | "operations"
+                    | "collectionOperations"
+                    | "resources"
+            ) {
+                return Err(format!("unknown field {key:?}"));
+            }
+        }
+        let named = |field| {
+            self.object_or_empty(field)?
+                .0
+                .into_iter()
+                .map(|(key, raw)| Ok((key, parse::<Self>(raw.get())?.reference()?)))
+                .collect::<Result<_, String>>()
+        };
+        Ok(ResolvedResource {
+            identifiers: named("identifiers")?,
+            properties: named("properties")?,
+            operations: self.references("operations")?,
+            collection_operations: self.references("collectionOperations")?,
+            resources: self.references("resources")?,
+            lifecycle,
+        })
+    }
+
+    fn references(&self, field: &str) -> Result<BTreeSet<String>, String> {
+        self.field::<Vec<Self>>(field)?
+            .unwrap_or_default()
+            .iter()
+            .map(Self::reference)
+            .collect()
+    }
+
     fn reference(&self) -> Result<String, String> {
         self.check_fields(&["target"])?;
         self.require("target")

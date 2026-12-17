@@ -27,6 +27,20 @@ impl EarlyTraits {
     }
 }
 
+pub(super) fn can_define_trait(kind: &str) -> bool {
+    !matches!(kind, "operation" | "service" | "resource")
+}
+
+fn forbidden_trait_definition_kind(
+    target: &str,
+    declarations: &Declarations<'_>,
+) -> Option<&'static str> {
+    declarations
+        .get(target)
+        .map(|decl| decl.shape.kind.keyword())
+        .filter(|kind| !can_define_trait(kind))
+}
+
 #[derive(Default)]
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>,
@@ -156,7 +170,7 @@ impl<'a> Relationships<'a> {
             return Some(operation::TraitValue::Object);
         }
         let candidates = self.candidates.get(target)?;
-        if id == TRAIT_ID && operation::is_operation(target, declarations) {
+        if id == TRAIT_ID && forbidden_trait_definition_kind(target, declarations).is_some() {
             return None;
         }
         if let Some(value) = candidates.effective.borrow().get(id) {
@@ -590,9 +604,19 @@ impl File<'_> {
                 });
                 continue;
             };
-            if id == TRAIT_ID && operation::is_operation(target, declarations) {
+            if id == TRAIT_ID
+                && let Some(shape_kind) = forbidden_trait_definition_kind(target, declarations)
+            {
+                let kind = if shape_kind == "operation" {
+                    Kind::InvalidOperationTraitDefinition(target.into())
+                } else {
+                    Kind::InvalidEntityTraitDefinition {
+                        shape_kind,
+                        id: target.into(),
+                    }
+                };
                 diagnostics.push(Diagnostic {
-                    kind: Kind::InvalidOperationTraitDefinition(target.into()),
+                    kind,
                     primary: SourceRange::new(source, &annotation.span),
                     related: None,
                 });

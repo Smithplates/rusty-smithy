@@ -82,7 +82,26 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
-    /// Member targeting an operation or dedicated input/output.
+    /// A service or resource directly targets a private shape in another namespace.
+    PrivateTarget(String),
+    /// Invalid service or resource relationship.
+    InvalidRelationship {
+        /// Property keyword.
+        property: &'static str,
+        /// Resolved target ID.
+        target: String,
+    },
+    /// A contextual name is invalid or the shape cannot be renamed.
+    InvalidRename(String),
+    /// Two distinct shapes share a contextual name.
+    ClosureCollision(String, String),
+    /// A resource transitively contains itself.
+    ResourceCycle(String),
+    /// An operation or resource is bound more than once in a closure.
+    MultipleBindings(String),
+    /// A resource identifier or property is inconsistent with its bindings.
+    InvalidResourceField(String),
+    /// Member targeting a service, resource, operation or dedicated input/output.
     InvalidMemberTarget(String),
     /// An operation property targets an ineligible shape.
     InvalidOperationTarget {
@@ -163,8 +182,10 @@ pub enum DiagnosticKind {
         /// Inaccessible error shape ID.
         target: String,
     },
-    /// A mixin cannot be an ordinary member target.
+    /// A mixin cannot be an ordinary relationship target.
     MixinTarget(String),
+    /// Resource mixins may only contribute traits.
+    MixinResource(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
     /// Unresolved syntactic shape ID in a trait argument.
@@ -177,6 +198,13 @@ pub enum DiagnosticKind {
     MixinTrait(String),
     /// An operation marked as a trait definition.
     InvalidOperationTraitDefinition(String),
+    /// A service or resource marked as a trait definition.
+    InvalidEntityTraitDefinition {
+        /// Smithy shape keyword.
+        shape_kind: &'static str,
+        /// Shape ID.
+        id: String,
+    },
     /// An operation's effective mixin trait is not an object.
     InvalidOperationMixin(String),
     /// Missing shape or member in an apply statement.
@@ -222,6 +250,10 @@ impl Diagnostic {
 }
 
 impl fmt::Display for DiagnosticKind {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Each diagnostic has one display arm."
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
@@ -238,9 +270,16 @@ impl fmt::Display for DiagnosticKind {
             Self::MemberImport(id) => write!(f, "cannot import member {id}"),
             Self::UnknownImport(id) => write!(f, "unknown import {id}"),
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
+            Self::InvalidRelationship { property, target } => write!(f, "invalid {property} target {target}"),
+            Self::InvalidRename(id) => write!(f, "invalid service rename for {id}"),
+            Self::ClosureCollision(a, b) => write!(f, "service closure collision between {a} and {b}"),
+            Self::ResourceCycle(id) => write!(f, "resource containment cycle through {id}"),
+            Self::MultipleBindings(id) => write!(f, "multiple bindings for {id}"),
+            Self::InvalidResourceField(name) => write!(f, "invalid resource field {name}"),
+            Self::PrivateTarget(id) => write!(f, "cannot target private shape {id} across namespaces"),
             Self::InvalidMemberTarget(id) => write!(
                 f,
-                "operation or dedicated input/output {id} cannot be a member target"
+                "service, resource, operation or dedicated input/output {id} cannot be a member target"
             ),
             Self::InvalidOperationTarget { property, target } => {
                 write!(f, "invalid operation {property} target {target}")
@@ -266,9 +305,7 @@ impl fmt::Display for DiagnosticKind {
             Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
             Self::InvalidEnumValueTarget(id) => write!(f, "{} cannot apply to {id}", crate::ENUM_VALUE),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
-            Self::UnitTarget(id) => {
-                write!(f, "only union members can target smithy.api#Unit: {id}")
-            }
+            Self::UnitTarget(id) => write!(f, "only union members can target smithy.api#Unit: {id}"),
             Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
             Self::MixinCycle(id) => write!(f, "cyclic mixin dependency on {id}"),
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
@@ -289,7 +326,8 @@ impl fmt::Display for DiagnosticKind {
             Self::PrivateInheritedOperationError { operation, target } => {
                 write!(f, "{operation} cannot inherit private error {target} outside its namespace")
             }
-            Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a member target"),
+            Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a relationship target"),
+            Self::MixinResource(id) => write!(f, "resource mixin {id} cannot define properties"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
             Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
             Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
@@ -297,6 +335,9 @@ impl fmt::Display for DiagnosticKind {
             Self::MixinTrait(id) => write!(f, "mixin {id} cannot be applied as a trait"),
             Self::InvalidOperationTraitDefinition(id) => {
                 write!(f, "{} cannot apply to operation {id}", crate::TRAIT_ID)
+            }
+            Self::InvalidEntityTraitDefinition { shape_kind, id } => {
+                write!(f, "{} cannot apply to {shape_kind} {id}", crate::TRAIT_ID)
             }
             Self::InvalidOperationMixin(id) => {
                 write!(f, "expected object for {} on operation {id}", crate::mixins::MIXIN)

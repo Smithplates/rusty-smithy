@@ -159,7 +159,7 @@ pub(super) fn is_io(has_trait: impl Fn(&str) -> bool) -> bool {
     has_trait(INPUT) || has_trait(OUTPUT)
 }
 
-fn validate_target(
+pub(super) fn validate_target(
     property: &'static str,
     target: &str,
     namespace: &str,
