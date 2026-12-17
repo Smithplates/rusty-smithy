@@ -237,8 +237,21 @@ pub(super) fn compare(
                 primary: SourceRange::new(source, &shape.name.span),
                 related: Some(first.name_range()),
             });
-        } else if let Some(local) = local {
-            // Preserve the last compatible declaration's explicit bindings.
+        } else if let Some(mut local) = local {
+            // Keep the last declaration's explicit bindings, but replay them
+            // in the first effective order when equivalent error sets differ.
+            if canonical != &definition
+                && let (ResolvedShape::Operation(first), ResolvedShape::Operation(last)) =
+                    (canonical, &mut local)
+            {
+                let explicit: HashSet<_> = std::mem::take(&mut last.errors).into_iter().collect();
+                last.errors = first
+                    .errors
+                    .iter()
+                    .filter(|id| explicit.contains(*id))
+                    .cloned()
+                    .collect();
+            }
             drop(model.introduced_bindings.insert(id.clone(), local));
         }
         let Ok(()) = locations.check(
