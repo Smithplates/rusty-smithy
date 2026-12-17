@@ -44,13 +44,15 @@ Java's rendering follows the backing number type and can retain scale or
 spell the exponent differently. Numeric ordering is exact; interchange
 retains the original number lexeme.
 
-An existence predicate can see a declared unresolved edge without selecting
-its target. For example, Rust rejects `resource:not(-[put]->)` with a
-declared missing `put`. Java `4a9450b` reports only reference diagnostics
-until the operation is defined; both reject the selector after resolution.
-An unavailable mixin does not guarantee any inherited edge.
+Declared edges participate in traversal before negation. Rust rejects
+`member:not(>)` on a structure member and `resource:not(-[put]-> operation)`
+on a resource declaring `put`, even if their targets are missing. Java
+`4a9450b` reports only reference diagnostics until resolution, then
+rejects both. A rejected member target still
+has an edge but supplies no usable ID. An unavailable mixin does not
+guarantee any inherited edge.
 
-Selector recovery restores unresolved edges, shares compatible named
+Selector recovery shares compatible named
 endpoints by shape ID, and adds anonymous edges after failed mixin expansion.
 Inherited members retain the consumer's namespace and shape name and the
 supplier's unresolved target ID. For both `$x` and `apply S$x`, Java
@@ -73,8 +75,17 @@ Inequality alternatives are disjunctive. `[trait|(length) != 1, 2]` holds
 for every count, while `!= 1, 1` can fail for an error with only `@error`.
 Java `4a9450b` agrees for resolved errors with one and two traits.
 `[trait|error != client, server]` likewise holds for any required error
-value. Java accepts it and rejects its negation for both resolved values.
-With `i`, `client` and `CLIENT` count as one alternative.
+value. Rust checks the entire comparison against both legal values.
+An attribute can read the same unresolved error through multiple captures.
+Those aliases share a value. Rust checks the first such endpoint as both
+`client` and `server`, retaining only the guaranteed length for other
+unresolved errors in the same attribute. This bounds evaluation to two
+passes. The required trait guarantees a first key, but other traits can
+sort before it and prevent a complete set comparison.
+Java accepts `= client, server`, `= CLIENT, SERVER i` and projected
+`[trait|(values)^=cl, se]` for both resolved errors. It rejects the
+negation of `!= other` for both. With `i`, `client` and `CLIENT` count
+as one alternative.
 
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use rusty_smithy_ast::lexical::is_valid_number;
@@ -34,9 +35,29 @@ pub(super) struct Comparison<'a> {
 }
 
 #[derive(Clone, Copy)]
+struct Scope<'a> {
+    context: Option<&'a Context<'a>>,
+    endpoint: &'a OnceCell<&'a Vertex<'a>>,
+    error: &'static str,
+}
+
+impl<'a> Scope<'a> {
+    fn error_value(self, vertex: &'a Vertex<'a>) -> Part<'a> {
+        // Only aliases of the same endpoint share a choice. Retain
+        // guaranteed lengths for other errors without branching again.
+        let endpoint = self.endpoint.get_or_init(|| vertex);
+        if std::ptr::eq(*endpoint, vertex) {
+            Part::Text(self.error)
+        } else {
+            Part::UnknownText(Some(self.error.len()))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Part<'a> {
-    Shape(&'a Vertex<'a>, Option<&'a Context<'a>>),
-    Variables(Option<&'a Context<'a>>),
+    Shape(&'a Vertex<'a>, Scope<'a>),
+    Variables(Scope<'a>),
     Service(&'a Vertex<'a>),
     Id(&'a str),
     PartialId(Option<&'a str>),
@@ -46,7 +67,7 @@ enum Part<'a> {
     Unavailable,
     PositiveLength,
     Traits(&'a Traits),
-    RequiredTrait(&'a str),
+    RequiredTrait(&'a str, &'a Vertex<'a>, Scope<'a>),
     Node(&'a Value),
     Length(usize),
 }
@@ -66,12 +87,10 @@ impl Part<'_> {
             (Self::Shape(_, bindings), Key("var")) if out.is_empty() => {
                 out.push(Self::Variables(bindings));
             }
-            (Self::Variables(Some(context)), Key(name)) => {
-                out.extend(
-                    context
-                        .shapes(name)
-                        .map(|node| Self::Shape(node, Some(context))),
-                );
+            (Self::Variables(scope), Key(name)) => {
+                if let Some(context) = scope.context {
+                    out.extend(context.shapes(name).map(|node| Self::Shape(node, scope)));
+                }
             }
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(match &vertex.id {
@@ -80,8 +99,8 @@ impl Part<'_> {
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex, _), Key("trait")) => out.push(match vertex.required_trait {
-                Some(id) => Self::RequiredTrait(id),
+            (Self::Shape(vertex, scope), Key("trait")) => out.push(match vertex.required_trait {
+                Some(id) => Self::RequiredTrait(id, vertex, scope),
                 None => vertex.traits.map_or(Self::Unavailable, Self::Traits),
             }),
             (Self::Unavailable, _) => out.push(Self::Unavailable),
@@ -92,16 +111,16 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::RequiredTrait(_), Segment::Length) => out.push(Self::PositiveLength),
+            (Self::RequiredTrait(..), Segment::Length) => out.push(Self::PositiveLength),
             (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
             (Self::PartialId(_) | Self::UnknownText(None), Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
-            (Self::RequiredTrait(id), Segment::Keys) => {
-                // Additional keys may be present and can sort before this ID.
-                out.extend([Self::Unavailable, Self::Id(id)]);
+            (Self::RequiredTrait(id, ..), Segment::Keys) => {
+                // A first key exists, but additional keys can sort before this ID.
+                out.extend([Self::PartialId(None), Self::Unavailable, Self::Id(id)]);
             }
-            (Self::RequiredTrait(id), Key(_) | Segment::Values) => {
+            (Self::RequiredTrait(id, vertex, scope), Key(_) | Segment::Values) => {
                 if matches!(segment, Segment::Values) {
                     out.push(Self::Unavailable);
                 } else if let Key(name) = segment
@@ -111,8 +130,7 @@ impl Part<'_> {
                     out.push(Self::Unavailable);
                     return;
                 }
-                // Both possible error values, client and server, have six characters.
-                out.push(Self::UnknownText(Some("client".len())));
+                out.push(scope.error_value(vertex));
             }
             (Self::PartialId(Some(_)), Key("member"))
             | (Self::PartialId(None), Key("namespace" | "name")) => {
@@ -175,7 +193,7 @@ impl Part<'_> {
             | Self::UnknownText(_)
             | Self::UnknownLength
             | Self::PositiveLength
-            | Self::RequiredTrait(_) => true,
+            | Self::RequiredTrait(..) => true,
             _ => false,
         }
     }
@@ -258,7 +276,7 @@ impl<'a> Resolved<'a> {
             projected |= matches!(
                 (parts.first(), segment),
                 (
-                    Some(Part::Traits(_) | Part::RequiredTrait(_) | Part::Node(Value::Object(_))),
+                    Some(Part::Traits(_) | Part::RequiredTrait(..) | Part::Node(Value::Object(_))),
                     Segment::Keys | Segment::Values
                 ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
                     | (Some(Part::Variables(_)), Key(_))
@@ -325,7 +343,22 @@ impl Attribute<'_> {
     }
 
     pub(super) fn matches(&self, vertex: &Vertex<'_>, context: Option<&Context<'_>>) -> bool {
-        let root = Part::Shape(vertex, context);
+        let endpoint = OnceCell::new();
+        let check = |error| {
+            self.matches_shape(
+                vertex,
+                Scope {
+                    context,
+                    endpoint: &endpoint,
+                    error,
+                },
+            )
+        };
+        check("client") && (endpoint.get().is_none() || check("server"))
+    }
+
+    fn matches_shape<'a>(&'a self, vertex: &'a Vertex<'a>, scope: Scope<'a>) -> bool {
+        let root = Part::Shape(vertex, scope);
         match self {
             Self::Plain(path, comparison) => {
                 if let [Key("trait"), Key(id)] = path.as_slice()
@@ -368,7 +401,7 @@ impl Operand<'_> {
 }
 
 impl Comparison<'_> {
-    fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
+    fn matches<'a>(&'a self, lhs: &Resolved<'a>, scope: Part<'a>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
         if self.operator == "!=" {
             let has_required_value = lhs.parts.iter().any(|part| {
@@ -487,7 +520,7 @@ fn is_positive_length_text(text: &str) -> bool {
     matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
 }
 
-fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+fn compare<'a>(a: &Part<'a>, b: &Part<'a>, operator: &str, insensitive: bool) -> bool {
     // Only the lower bound is known. Never substitute it for an exact count.
     if matches!(a, Part::PositiveLength) && matches!(operator, ">" | ">=") {
         return compare(&Part::Length(1), b, operator, insensitive);

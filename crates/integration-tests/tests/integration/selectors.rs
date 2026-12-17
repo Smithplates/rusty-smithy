@@ -148,8 +148,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 
 #[test_case("resource:test(-[put]->)", "@noReplace @mark resource S { put: Missing }", false; "custom and prelude share a missing put")]
 #[test_case("resource:not(-[put]->)", "@mark resource S { put: Missing }", true; "declared missing put defeats negation")]
+#[test_case("resource:not(-[put]-> operation)", "@mark resource S { put: Missing }", true; "declared put requires an operation")]
+#[test_case("resource:not(:root(resource -[put]->))", "@mark resource S { put: Missing }", true; "root traversal sees declared put")]
+#[test_case("resource:not(-[put]-> resource)", "@mark resource S { put: Missing }", false; "declared put cannot supply a resource")]
+#[test_case("operation:not(-[input]-> structure)", "@mark operation S { input: Missing }", true; "declared input requires a structure")]
+#[test_case("service:not(-[operation]-> operation)", "@mark service S with [Missing] {}", false; "unavailable mixin need not declare operations")]
+#[test_case("structure:not(> member > dataType)", "@mark structure S { x: Missing }", true; "declared member requires data")]
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
+#[test_case("resource:not(-[put]-> [trait|(length)=0])", "@mark resource S { put: Missing }", false; "missing put need not have zero traits")]
+#[test_case("resource:not(-[put]-> [trait|documentation ?= false])", "@mark resource S { put: Missing }", false; "missing put need not lack documentation")]
 #[test_case("resource:test(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", true; "missing put cannot supply a destination trait")]
 #[test_case("resource:is(:not(-[put]->), :test(-[read]->))", "@mark resource S { put: Missing, read: Get }\n@readonly operation Get {}", false; "resolved read provides a positive alternative to negated put")]
 #[test_case("service:not(-[operation]->)", "@mark service S with [Missing] {}", false; "unknown mixin need not supply an operation")]
@@ -167,6 +175,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(length) != 1, 1])", "@mark operation S { errors: [Missing] }", true; "repeated inequality can miss the trait count")]
 #[test_case("operation:test(-[error]-> :not([trait|(length) != 1, 2]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive trait count alternatives")]
 #[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [Missing] }", true; "missing error has no known server value")]
+#[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", false; "both legal error values match")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(first) = client, server])", "@mark operation S { errors: [Missing] }", true; "another trait value may precede error")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first) = smithy.api#error])", "@mark operation S { errors: [Missing] }", true; "another trait key may precede error")]
+#[test_case("operation:test(-[error]-> [trait|(keys)|(first)])", "@mark operation S { errors: [Missing] }", false; "error guarantees a first trait key")]
+#[test_case("operation:not(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", true; "cannot negate both legal error values")]
+#[test_case("operation:test(-[error]-> [trait|error=CLIENT, SERVER i])", "@mark operation S { errors: [Missing] }", false; "fold both error alternatives")]
+#[test_case("operation:test(-[error]-> [trait|(values)^=cl, se])", "@mark operation S { errors: [Missing] }", false; "projected error prefixes cover both values")]
+#[test_case("operation:test(-[error]-> [trait|(values)=client])", "@mark operation S { errors: [Missing] }", true; "projected error value remains uncertain")]
+#[test_case("operation:not(-[error]-> [trait|error!=other])", "@mark operation S { errors: [Missing] }", true; "both legal values differ from other")]
+#[test_case("operation:not(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", false; "client is not guaranteed under negation")]
 #[test_case("operation:test(-[error]-> [trait|error != client, server])", "@mark operation S { errors: [Missing] }", false; "distinct inequalities cover every error value")]
 #[test_case("operation:test(-[error]-> [@trait: @{error} != client, server])", "@mark operation S { errors: [Missing] }", false; "scoped alternatives cover every error value")]
 #[test_case("operation:test(-[error]-> [@trait: @{error} != client, CLIENT i])", "@mark operation S { errors: [Missing] }", true; "scoped folded alternatives can coincide")]
@@ -280,6 +298,15 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
 
 #[test_case("[var|e|trait|(length) != 0]", false; "projected count retains its lower bound")]
 #[test_case("[var|e|trait|error|(length) = 6]", false; "projected required error has known length")]
+#[test_case("[var|e|trait|error = client, server]", false; "capture covers both legal errors")]
+#[test_case("[var|e|trait|error = client]", true; "capture need not be client")]
+#[test_case(":not([var|e|trait|error = client, server])", true; "capture cannot negate exhaustive alternatives")]
+#[test_case("[@var|e: @{trait|error} ^= cl, se && @{trait|error} != other]", false; "scoped capture covers both error prefixes")]
+#[test_case("[@var|e: @{trait|error} ^= cl, se && @{trait|error} != server]", true; "scoped capture must also satisfy server assertion")]
+#[test_case("[@: @{var|e|trait|error} = CLIENT, SERVER i]", false; "scoped operand folds both captured error values")]
+#[test_case("[@: @{var|e|trait|(values)} {=} @{var|e|trait|error}]", true; "extra trait values prevent complete set equality")]
+#[test_case("[var|e|trait|(keys)|(first)]", false; "required trait supplies a first captured key")]
+#[test_case("[var|e|trait|(keys)|(first) = smithy.api#error]", true; "first captured key need not be error")]
 #[test_case("[var|e|trait|(values)|(length) = 6]", false; "projected trait values include the required error")]
 #[test_case("[var|e|trait|(values)|(first)|(length) = 6]", true; "an unknown trait may precede the error")]
 #[test_case("[var|e|trait|error != client, server]", false; "projected error differs from one alternative")]
@@ -297,6 +324,35 @@ fn projected_missing_error_count(assertion: &str, rejected: bool) {
         None,
         rejected,
     );
+}
+
+#[test_case("A", false; "aliases of a missing error share its value")]
+#[test_case("B", true; "distinct missing errors can differ")]
+fn captured_error_identity(other: &str, rejected: bool) {
+    let text = marked_selector_source(
+        &format!(
+            "operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name={other}]) [@: @{{var|a|trait|error}} = @{{var|b|trait|error}}]"
+        ),
+        "@mark operation S { errors: [A, B] }",
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    assert_eq!(
+        report.diagnostics.len(),
+        2 + usize::from(rejected),
+        "{report:?}"
+    );
+    assert!(
+        matches!(&report.diagnostics[0].kind, DiagnosticKind::UnknownTarget(id) if id == "example#A")
+    );
+    assert!(
+        matches!(&report.diagnostics[1].kind, DiagnosticKind::UnknownTarget(id) if id == "example#B")
+    );
+    if rejected {
+        assert!(
+            matches!(&report.diagnostics[2].kind, DiagnosticKind::InvalidTraitTarget { target, .. } if target == "example#S")
+        );
+    }
 }
 
 #[test_case("1", true; "lower bound cannot distinguish a possible count")]
@@ -613,6 +669,9 @@ fn cross_file_applications_share_a_selector() {
 #[test_case("member $m(*) :test(> string [var|m|id|member=x])", "", false; "typed recovery reads captured member")]
 #[test_case("member $m(*) :test(> string [var|m|id|member=y])", "", true; "typed recovery preserves captured name mismatch")]
 #[test_case("member $target(> operation) [var|target]", "", true; "typed recovery cannot capture an operation target")]
+#[test_case("member:not(>)", "", true; "declared member has an edge")]
+#[test_case("member:not(> dataType)", "", true; "declared member target is data")]
+#[test_case("member:not(> string)", "", false; "declared member target might not be string")]
 #[test_case("member:test(> string)", "@length(min: 2) ", false; "dependent prelude length selector is also deferred")]
 #[test_case("member[id|member=y]", "", true; "member name mismatch is independent")]
 #[test_case("member:test(> string)[id|member=y]", "", true; "missing target cannot change the member name")]
@@ -625,6 +684,7 @@ fn unresolved_member_preserves_independent_errors(
     check_unresolved_member(
         selector,
         &format!("structure S {{ {annotations}@mark x: Missing }}"),
+        DiagnosticKind::UnknownTarget,
         rejected,
     );
 }
@@ -637,17 +697,36 @@ fn inherited_missing_target(body: &str, name: &str, rejected: bool) {
     check_unresolved_member(
         &format!("member:test(> [id=example#{name}])"),
         &format!("@mixin structure Base {{ x: Missing }}\n{body}"),
+        DiagnosticKind::UnknownTarget,
         rejected,
     );
 }
 
-fn check_unresolved_member(selector: &str, body: &str, rejected: bool) {
+#[test_case("member:not(>)", true; "rejected spelling still declares a target")]
+#[test_case("member:test(> [id=example#Missing])", true; "rejected spelling does not supply an id")]
+#[test_case("member:not(> operation)", false; "rejected spelling does not supply an operation")]
+fn rejected_member_target(selector: &str, rejected: bool) {
+    check_unresolved_member(
+        selector,
+        "operation Missing {}\nstructure S { @mark x: Missing }",
+        DiagnosticKind::InvalidMemberTarget,
+        rejected,
+    );
+}
+
+fn check_unresolved_member(
+    selector: &str,
+    body: &str,
+    expected: fn(String) -> DiagnosticKind,
+    rejected: bool,
+) {
     let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
     let (missing, rest) = report.diagnostics.split_first().unwrap();
-    assert!(
-        matches!(&missing.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"),
+    assert_eq!(
+        missing.kind,
+        expected("example#Missing".into()),
         "{report:?}"
     );
     assert_eq!(&text[missing.primary.span.clone()], "Missing");
@@ -807,6 +886,11 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("string :\t test( : each( *) )", MARKED_STRING, None; "whitespace in nested selector functions")]
 #[test_case("[trait|example#info|'( length )'=yes]", "@trait document info\n@info({\"( length )\": \"yes\"}) @mark string S", None; "quoted key keeps internal spaces")]
 #[test_case("structure:test(> member >)", "@mark structure S {}", Some("example#S"); "missing member edge was never declared")]
+#[test_case("member:not(>)", "structure S { @mark x: String }", Some("example#S$x"); "resolved member has an edge")]
+#[test_case("member:not(>)", "enum S { @mark X }", None; "enum member has no edge")]
+#[test_case("resource:not(-[put]-> operation)", "@mark resource S { put: Put }\n@idempotent operation Put {}", Some("example#S"); "resolved put is operation")]
+#[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "resolved client matches alternatives")]
+#[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "resolved server matches alternatives")]
 #[test_case("resource:test(-[property]-> dataType)", "@mark resource S {}", Some("example#S"); "missing property edge was never declared")]
 #[test_case("service:test(-[operation]-> operation)", "@mark service S {}", Some("example#S"); "service has no operation or failed mixin")]
 #[test_case("service:test(-[operation]-> operation)", "@mixin service Base { operations: [Go] }\noperation Go {}\n@mark service S with [Base] {}", None; "valid service mixin supplies operation")]
