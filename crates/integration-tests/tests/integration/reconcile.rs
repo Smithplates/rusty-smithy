@@ -254,6 +254,88 @@ fn checks_defaults_only_at_their_application_origins(reverse: bool, annotations:
     assert_eq!(locals, expected);
 }
 
+#[test_case(false, false; "default-bearing declaration first")]
+#[test_case(true, false; "default-bearing declaration last")]
+#[test_case(false, true; "compatible default-bearing declaration first")]
+#[test_case(true, true; "compatible default-bearing declaration last")]
+fn contested_default_target_requires_a_local_application(reverse: bool, compatible: bool) {
+    let applied = parse_document(&format!(
+        "{HEADER}string Key\nstructure S {{@default(\"x\") k: Key}}"
+    ))
+    .unwrap();
+    let kind = if compatible {
+        "string Key"
+    } else {
+        "structure Key {}"
+    };
+    let plain = parse_document(&format!("{HEADER}{kind}\nstructure S {{k: Key}}")).unwrap();
+    let mut files = [("applied", &applied), ("plain", &plain)];
+    assert!(assemble(&files[..1]).is_ok());
+    assert!(assemble(&files[1..]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    if compatible {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+        let model = report.model.unwrap();
+        assert_eq!(
+            model.traits["example#S$k"]["smithy.api#default"],
+            MetadataValue::String("x".into())
+        );
+    } else {
+        let [conflict] = report.diagnostics.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(conflict.kind, Kind::IncompatibleShape("example#Key".into()));
+    }
+}
+
+#[test_case(false, "Missing"; "unresolved inherited override last")]
+#[test_case(true, "Missing"; "unresolved inherited override first")]
+#[test_case(false, "String"; "valid inherited restatement last")]
+#[test_case(true, "String"; "valid inherited restatement first")]
+fn local_mixin_origins_follow_resolved_overrides(reverse: bool, target: &str) {
+    let base = "@mixin structure Base {x: String}";
+    let original = parse_document(&format!(
+        "{HEADER}{base}\n@mixin structure M with [Base] {{}}\nstructure S with [M] {{}}"
+    ))
+    .unwrap();
+    let source = format!(
+        "{HEADER}{base}\n@mixin structure M with [Base] {{x: {target}}}\n\
+         structure S with [M] {{X: String}}"
+    );
+    let alternate = parse_document(&source).unwrap();
+    let mut files = [("original", &original), ("alternate", &alternate)];
+    assert!(assemble(&files[..1]).is_ok());
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let collision = Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into());
+    let finding = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == collision)
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(finding.primary.source, "alternate");
+    assert_eq!(&source[finding.primary.span.clone()], "X");
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(related.source, "alternate");
+    let expected = if target == "Missing" {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == Kind::UnknownTarget("example#Missing".into()))
+        );
+        source.find("Base {x:").unwrap() + "Base {".len()
+    } else {
+        source.find("[Base] {x:").unwrap() + "[Base] {".len()
+    };
+    assert_eq!(related.span, expected..expected + 1);
+}
+
 #[test_case(false, false; "structure companion first")]
 #[test_case(true, false; "union companion first")]
 #[test_case(false, true; "recursive alternative last")]
