@@ -299,6 +299,12 @@ never contain a member. The required `smithy.api#error` key also guarantees
 that `trait|(keys)` differs from the empty `trait|(keys)|member` projection,
 as on resolved errors in Java.
 
+The required key also differs from every decimal text in
+`trait|(values)|(length)`. Java `4a9450b` confirms `{!=}` and negated `{<}`
+on resolved errors with or without extra traits. Rust preserves this when
+the extra lengths are unknown; an optional length can still match a
+compatible decimal text.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
