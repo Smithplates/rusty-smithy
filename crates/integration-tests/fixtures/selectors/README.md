@@ -498,6 +498,12 @@ Moving the first store inside the negation has the same outcome:
 The failed predicate creates `x` for both resolutions, then clears it
 only for client.
 
+Java `4a9450b` accepts
+`:not($x(*) :is([var|a|trait|error=client] $x(integer) integer, [var|a|trait|error=server] $x(integer) integer, [var|x]))`
+for both resolutions. Each failed arm clears `x` before the final read
+in its own resolution. Removing either arm leaves a witness only for
+the omitted resolution.
+
 `:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
 server. A different output vertex cannot stop the membership check.
 

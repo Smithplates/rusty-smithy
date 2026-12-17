@@ -1013,31 +1013,22 @@ impl<'a> Context<'a> {
                 }
             }
             let (stream, tail) = selector.steps.split_at(end);
-            let mut possible = false;
             let matched = ctx.run(i, stream, &mut |j, _| {
                 if tail.is_empty() {
                     return !membership || i == j;
                 }
                 let starts = Rc::new(Matches::from([j]));
-                if goal.satisfied(&graph.evaluate_steps(tail, starts, goal, Some(selector))) {
-                    return true;
-                }
-                // A possible witness defeats negation but must not stop
-                // later paths from performing their writes.
-                if negated && !possible {
-                    possible = goal.satisfied(&graph.resolve_errors(
-                        [(j, None)].into(),
-                        tail,
-                        goal,
-                        Evidence::Possible,
-                        Some(&arg.possible_continuations),
-                    ));
-                }
-                false
+                goal.satisfied(&graph.evaluate_steps(tail, starts, goal, Some(selector)))
             });
-            let matched =
-                matched || possible || (negated && ctx.possible(i, &selector.steps, before));
-            if negated && !matched && !ctx.bindings.captures.is_empty() {
+            if !negated {
+                return matched;
+            }
+            // Ordinary paths establish visible names, but can read a stale
+            // capture when complementary guards both overwrite it.
+            if ctx.possible(i, &selector.steps, before) {
+                return true;
+            }
+            if !ctx.bindings.captures.is_empty() {
                 // Ordinary evaluation may create a name before a conditional
                 // overwrite. Only names exclusive to the probe stay private.
                 let mut probe = ctx.probe(before, None);
@@ -1048,7 +1039,7 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            matched
+            false
         })
     }
 
