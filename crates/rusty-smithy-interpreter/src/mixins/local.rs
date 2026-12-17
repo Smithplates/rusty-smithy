@@ -292,11 +292,7 @@ impl<'d> LocalMixins<'d> {
             let provider = &self.providers[id][file];
             let scope = provider.enum_inheritance.as_ref().expect("scheduled enum");
             // Reuse member-trait inheritance with only this occurrence's wire applications.
-            let mut model = Model {
-                shapes: BTreeMap::new(),
-                traits: BTreeMap::new(),
-                metadata: BTreeMap::new(),
-            };
+            let mut model = Model::default();
             let mut sources = ValidationSources::default();
             for parent in &scope.parents {
                 let base = &self.providers[&parent.0][&parent.1];
@@ -328,11 +324,12 @@ impl<'d> LocalMixins<'d> {
             }
             let inheritance = Inheritance {
                 parents: scope.parents.iter().map(|(id, _)| id.as_str()).collect(),
+                declarations: Vec::new(),
                 last_missing_parent: scope.last_missing_parent,
                 ambiguous: scope.ambiguous.clone(),
                 inaccessible: scope.inaccessible.clone(),
             };
-            model.inherit_member_traits(id, &inheritance, &mut sources);
+            model.inherit_member_traits(id, inheritance, &mut sources);
             drop(effective.insert(
                 occurrence,
                 effective_wires(id, &provider.definition, &model, &sources),
