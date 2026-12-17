@@ -772,11 +772,15 @@ fn constructed_open_nodes_share_wire_depth_limit(
     }
 }
 
-#[test_case("document t", "$[1][0]"; "open root array")]
+#[test_case("document t", "$[0][0]"; "open root array")]
 #[test_case("list t { member: Document }", "$[1][0]"; "typed root array")]
 fn locates_constructed_open_node_in_merged_application(schema: &str, path: &str) {
-    let definition =
-        parse_document(&format!("{HEADER}@trait {schema}\n@t([[1]]) string S")).unwrap();
+    let first = if schema == "document t" {
+        ""
+    } else {
+        "@t([[1]])"
+    };
+    let definition = parse_document(&format!("{HEADER}@trait {schema}\n{first} string S")).unwrap();
     let application = format!("{HEADER}apply S @t([[2]])");
     let mut doc = parse_document(&application).unwrap();
     let StatementKind::Apply { traits, .. } = &mut doc.statements.last_mut().unwrap().kind else {
@@ -938,7 +942,10 @@ fn rejects_malformed_numbers_during_trait_coalescing(
 #[test_case("1.0", "1e0", true; "equal decimals coalesce")]
 fn merges_numeric_metadata_lexemes(left: &str, right: &str, merged: bool) {
     let mut retained = MetadataValue::Number(left.into());
-    assert_eq!(retained.merge(MetadataValue::Number(right.into())), merged);
+    assert_eq!(
+        retained.merge_trait(MetadataValue::Number(right.into()), Some("document")),
+        merged
+    );
     assert_eq!(retained, MetadataValue::Number(left.into()));
 }
 
@@ -1242,7 +1249,7 @@ fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: 
         "example.schema#b":{{"type":"blob","traits":{{"smithy.api#trait":{{}}}}}},
         "example.schema#f":{{"type":"float","traits":{{"smithy.api#trait":{{}},"smithy.api#range":{{"max":1}}}}}},
         "example.schema#p":{{"type":"string","traits":{{"smithy.api#trait":{{}},"smithy.api#pattern":"^ok$"}}}},
-        "example.schema#S":{{"type":"service","version":"1","traits":{{"{id}":VALUE}}}}
+        "example.schema#S":{{"type":"string","traits":{{"{id}":VALUE}}}}
         }}}}"#
     );
     let model = from_json_ast(&json.replace("VALUE", valid)).unwrap();

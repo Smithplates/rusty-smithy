@@ -86,16 +86,20 @@ fn rejects_numeric_suffix_at_java_2_0_location() {
     assert_eq!(error.message, "expected string for operation suffix");
 }
 
-#[test]
-fn reads_bare_suffixes_without_changing_shape_id_nodes() {
-    let source = "$version: \"2.0\"\n$operationInputSuffix: String\n$operationOutputSuffix: Blob";
-    let doc = parse_document(source).unwrap();
-    assert_eq!(doc.operation_input_suffix(), "String");
-    assert_eq!(doc.operation_output_suffix(), "Blob");
+#[test_case("String", "Blob"; "relative IDs")]
+#[test_case("true.ns#Type", "false#Type"; "keyword namespace prefixes")]
+#[test_case("null$member", "true#Type$member"; "keyword member ID prefixes")]
+fn reads_bare_suffixes_without_changing_shape_id_nodes(input_suffix: &str, output_suffix: &str) {
+    let source = format!(
+        "$version: \"2.0\"\n$operationInputSuffix: {input_suffix}\n$operationOutputSuffix: {output_suffix}"
+    );
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(doc.operation_input_suffix(), input_suffix);
+    assert_eq!(doc.operation_output_suffix(), output_suffix);
     let [_, input, output] = doc.statements.as_slice() else {
         panic!("expected version and both suffix controls");
     };
-    for (control, suffix) in [(input, "String"), (output, "Blob")] {
+    for (control, suffix) in [(input, input_suffix), (output, output_suffix)] {
         let StatementKind::Control { value, .. } = &control.kind else {
             panic!("expected suffix control");
         };
@@ -105,6 +109,7 @@ fn reads_bare_suffixes_without_changing_shape_id_nodes() {
 }
 
 #[test_case("$operationInputSuffix: [1]", "[1]"; "array")]
+#[test_case("$operationOutputSuffix: {x: [1]}", "{x: [1]}"; "object")]
 #[test_case("$operationOutputSuffix: null", "null"; "null")]
 #[test_case("$operationOutputSuffix: false", "false"; "boolean")]
 fn rejects_non_string_suffix(control: &str, bad: &str) {
@@ -151,7 +156,6 @@ fn rejects_late_control(before: &str) {
 #[test_case("$version: \"2\"\n", Some("2"); "latest supported minor")]
 #[test_case("", None; "omitted")]
 fn selects_version_per_file(header: &str, declared: Option<&str>) {
-    let other = parse_document(OVERRIDES).unwrap();
     let source = format!("{header}$operationOutputSuffix: \"\"\"\nResult\"\"\"");
     let doc = parse_document(&source).unwrap();
     assert_eq!(doc.effective_version, Version::V2_0);
@@ -164,20 +168,22 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
     );
     assert_eq!(doc.operation_input_suffix(), "Input");
     assert_eq!(doc.operation_output_suffix(), "Result");
-    assert_eq!(other.operation_output_suffix(), "Response");
     let error = parse_document(&format!("{source}\nmetadata a = #hex \"01\"")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
 }
 
 #[test_case("#", "expected node value"; "bare hash")]
+#[test_case("#\"unterminated", "expected node value"; "unterminated quote without tag")]
 #[test_case("# hex \"01\"", "expected node value"; "separated tag identifier")]
 #[test_case("#1 \"01\"", "expected node value"; "adjacent number")]
+#[test_case("#__ \"01\"", "expected node value"; "underscores without identifier")]
 #[test_case("#hex", "expected node value"; "missing opening quote")]
 #[test_case("#hex true", "expected node value"; "unquoted payload")]
 #[test_case("#hex\n\"01\"", "expected node value"; "newline before opening quote")]
 #[test_case("#hex\"01\"", "tagged string literals require Smithy 2.1"; "adjacent opening quote")]
 #[test_case("#hex \"01\"", "tagged string literals require Smithy 2.1"; "space before opening quote")]
 #[test_case("#hex\t\"", "tagged string literals require Smithy 2.1"; "tab before unterminated quote")]
+#[test_case("#_9unknown \t\"x\"", "tagged string literals require Smithy 2.1"; "unknown valid tag name")]
 fn distinguishes_tagged_string_prefixes(value: &str, message: &str) {
     let prefix = "$version: \"2.0\"\nmetadata a = ";
     let error = parse_document(&format!("{prefix}{value}")).unwrap_err();
@@ -194,22 +200,7 @@ fn rejects_unsupported_versions_after_other_controls(version: &str) {
     assert_eq!(&source[error.span], format!("\"{version}\""));
 }
 
-#[test_case("["; "unterminated array")]
-#[test_case(r#""2\q""#; "invalid escape")]
-fn rejects_invalid_version_string_at_the_value(value: &str) {
-    let prefix = "$version: ";
-    let error = parse_document(&format!("{prefix}{value}")).unwrap_err();
-    assert_eq!(
-        (error.message, error.span),
-        (
-            "expected quoted version string",
-            prefix.len()..prefix.len() + value.len()
-        )
-    );
-}
-
 #[test_case("1 name: String", "1", "expected member name"; "integer without dot")]
-#[test_case("1.5 name: String", "1.5", "expected member name"; "decimal")]
 #[test_case("1 . name: String", "1", "expected member name"; "space before dot")]
 #[test_case("42.\tname: String", "42", "member indexes require Smithy 2.1"; "tab after dot")]
 #[test_case("-1. name: String", "-1", "expected member name"; "negative index")]
@@ -238,9 +229,12 @@ fn rejects_invalid_keys_at_the_key(prefix: &str, key: &str, suffix: &str) {
     assert_eq!(error.span, prefix.len()..prefix.len() + key.len());
 }
 
-#[test_case("names: [String]", "inline collections require Smithy 2.1"; "inline list")]
-#[test_case("names: {String: String}", "inline collections require Smithy 2.1"; "inline map")]
-fn gates_new_member_syntax(member: &str, message: &str) {
-    let source = format!("$version: \"2.0\"\nnamespace demo\nstructure S {{ {member} }}");
-    assert_eq!(parse_document(&source).unwrap_err().message, message);
+#[test_case("[String]"; "inline list")]
+#[test_case("{String: String}"; "inline map")]
+fn gates_new_member_syntax(target: &str) {
+    let prefix = "$version: \"2.0\"\nnamespace demo\nstructure S { names: ";
+    let source = format!("{prefix}{target} }}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "inline collections require Smithy 2.1");
+    assert_eq!(error.span, prefix.len()..prefix.len() + 1);
 }

@@ -28,6 +28,42 @@ as `"first\nsecond"`. Rust follows [immediate placement](https://smithy.io/2.0/s
 warn on `first`, attach `second`. For `string A /// inline\nstring B`,
 Java warns; Rust preserves the raw inline token without treating it as documentation.
 
+With `@trait document t` and `string A` declared, Java rejects
+`@t(x:Ab:false) string S` at the second colon and accepts `@t(x:A b:false) string S`.
+Rust follows the [TraitStructure ABNF](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-TraitStructure),
+which permits adjacent pairs. After keyword and exponent precedence, Rust splits
+an ID before an adjacent key only at a unique boundary in the final identifier.
+`Abc:` needs an explicit separator because both `A bc:` and `Ab c:` are valid.
+
+An empty string can also touch a quoted key. Rust prefers complete text
+blocks. If the enclosing statement fails, Rust retries ambiguous delimiters
+as empty strings, with a shared limit of 64 retries per statement. If
+later syntax fails, Rust can revisit up to 64 earlier choices because
+block contents may resemble complete statements.
+This also applies to tagged strings. Java requires separation in this example:
+
+```smithy
+apply S @example#data(value:#re"""
+next":"""
+foo
+""")
+```
+
+With a space after `#re""`, both read `{"value":"","\nnext":"foo\n"}`.
+
+`NodeArray` allows adjacent values. Rust reads `[#re"""next"]` as two
+strings, `""` and `"next"`. Pinned Java reports an unterminated block
+unless the strings are separated. Both reject `[#re"""foo"""]` because
+paired triple quotes require a newline after the opener. Rust also rejects
+`[#re"""status="200" done"""]` rather than silently producing five values.
+Separate adjacent values with whitespace to avoid delimiter ambiguity.
+
+`TraitStatements = *(Trait [WS])` permits adjacency at a token boundary.
+Rust and pinned Java consume the whole [trait ID](https://smithy.io/2.0/spec/model.html#shape-id-abnf):
+`@tstring S` and `structure S { @ta: String }` fail at `S` and `:`.
+Both accept the spaced forms and the delimited forms `@t()string S` and
+`structure S { @t()a: String }`.
+
 ## Trait values
 
 Run `java Schema.java schema.smithy errors.smithy` here with the
@@ -98,7 +134,8 @@ items. Both reject a leap second outside the final UTC minute in ordinary trait
 values. Java accepts `2020-01-01T23:59:60Z` in both ordinary trait values and
 defaults. Rust checks recorded UTC insertions for ordinary traits and tagged
 literals per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).
-Timestamp defaults retain the parent parser's acceptance of that spelling.
+Rust also rejects unrecorded leap seconds in defaults. Defaults require
+uppercase `Z` and at most nine fractional digits.
 
 Both reject negative lengths, reversed bounds, and fractional bounds on
 integer shapes. Rust also rejects bounds outside the numeric target's range,

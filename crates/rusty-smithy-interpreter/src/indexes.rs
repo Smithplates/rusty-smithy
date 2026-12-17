@@ -1,13 +1,10 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use rusty_smithy_ast::Target;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model,
-    ResolvedShape, SourceRange, Traits, aggregate::MemberCaseConflicts,
-    metadata::parse_exact_decimal_i32,
+    Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model, ResolvedShape,
+    SourceRange, Traits, aggregate::MemberCaseConflicts, metadata::parse_exact_decimal_i32,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -73,53 +70,28 @@ impl Model {
         self.visit_index_errors(
             true,
             &MemberCaseConflicts::new(),
-            &BTreeSet::new(),
+            &HashSet::new(),
             &mut |_, kind| Err(kind),
         )
     }
 
     pub(super) fn check_indexes<E>(
         &self,
-        declarations: &Declarations<'_>,
-        origins: &crate::mixins::TraitOrigins<'_>,
+        location: impl Fn(&str) -> SourceRange,
+        origins: &crate::traits::Origins,
         case_conflicts: &MemberCaseConflicts<'_>,
-        incomplete_mixins: &BTreeSet<&str>,
+        incomplete_mixins: &HashSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         self.visit_index_errors(false, case_conflicts, incomplete_mixins, &mut |id, kind| {
-            let origin = match kind {
-                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => origins.get(id, INDEXED),
+            let marker = match kind {
+                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => Some(INDEXED),
                 Kind::MissingIndex(_) => None,
-                _ => origins.get(id, IDX),
+                _ => Some(IDX),
             };
-            let primary = origin.map_or_else(
-                || {
-                    let (root, name) = id.split_once('$').unwrap_or((id, ""));
-                    let declaration = &declarations[root];
-                    let shape = declaration.shape;
-                    let inherited = declaration.inherited.get(name).copied();
-                    // The effective origin already accounts for failed overrides.
-                    let member = inherited
-                        .filter(|_| matches!(kind, Kind::MissingIndex(_)))
-                        .or_else(|| {
-                            declaration
-                                .local
-                                .get(name)
-                                .copied()
-                                .map(|m| (declaration.source, m))
-                        })
-                        .or(inherited);
-                    let Some((source, member)) = member else {
-                        return SourceRange::new(declaration.source, &shape.name.span);
-                    };
-                    let span = match &member.target {
-                        Target::Elided(span) => span,
-                        _ => &member.name.span,
-                    };
-                    SourceRange::new(source, span)
-                },
-                |origin| origin.first.clone(),
-            );
+            let primary = marker
+                .and_then(|marker| origins.get(id)?.get(marker))
+                .map_or_else(|| location(id), |origin| origin.first.clone());
             emit(Diagnostic {
                 kind,
                 primary,
@@ -132,7 +104,7 @@ impl Model {
         &self,
         constructed: bool,
         case_conflicts: &MemberCaseConflicts<'_>,
-        incomplete_mixins: &BTreeSet<&str>,
+        incomplete_mixins: &HashSet<String>,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
