@@ -436,7 +436,7 @@ impl ValidationSources {
             ))
         });
         let uncertain = self.uncertain_exports.entry(target.into()).or_default();
-        uncertain.extend(CONSTRAINTS.into_iter().filter(|id| {
+        uncertain.extend(inherited_constraints().filter(|id| {
             lists
                 .as_ref()
                 .is_none_or(|(first, second)| first.contains(*id) != second.contains(*id))
@@ -1003,10 +1003,15 @@ impl Inheritance<'_> {
 #[derive(Default)]
 struct ProvisionalConstraints(HashSet<&'static str>);
 
+// Defaults share constraint export precedence but do not constrain trait values.
+fn inherited_constraints() -> impl Iterator<Item = &'static str> {
+    CONSTRAINTS.into_iter().chain([defaults::ID])
+}
+
 impl ProvisionalConstraints {
     fn missing(&mut self, include: impl Fn(&str) -> bool) {
         self.0
-            .extend(CONSTRAINTS.into_iter().filter(|id| include(id)));
+            .extend(inherited_constraints().filter(|id| include(id)));
     }
 
     fn inherit(
@@ -1018,7 +1023,7 @@ impl ProvisionalConstraints {
     ) {
         let status = sources.constraint_status(parent);
         let provisional = sources.provisional_constraints.get(parent);
-        for id in CONSTRAINTS.into_iter().filter(|id| include(id)) {
+        for id in inherited_constraints().filter(|id| include(id)) {
             if provisional.is_some_and(|traits| traits.contains(id)) {
                 let _ = self.0.insert(id);
             } else if status.has_failed(id) || values.is_some_and(|values| values.contains_key(id))
