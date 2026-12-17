@@ -195,20 +195,14 @@ fn epoch_seconds(content: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{Kind, ParseError, Parser};
-    use crate::lexer::next_token;
     use crate::parse_document;
-    use rusty_smithy_ast::{Node, NodeKind, StatementKind, Version};
+    use rusty_smithy_ast::{Node, NodeKind, StatementKind};
     use test_case::test_case;
 
     fn preview(source: &str) -> Parser<'_> {
         Parser {
-            source,
-            current: next_token(source, 0, true),
-            effective_version: Version::V2_0,
-            documentation: Vec::new(),
-            dangling_documentation: Vec::new(),
-            adjacent_documentation: None,
             preview_2_1: true,
+            ..Parser::new(source)
         }
     }
 

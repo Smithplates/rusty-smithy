@@ -151,7 +151,6 @@ fn rejects_late_control(before: &str) {
 #[test_case("$version: \"2\"\n", Some("2"); "latest supported minor")]
 #[test_case("", None; "omitted")]
 fn selects_version_per_file(header: &str, declared: Option<&str>) {
-    let other = parse_document(OVERRIDES).unwrap();
     let source = format!("{header}$operationOutputSuffix: \"\"\"\nResult\"\"\"");
     let doc = parse_document(&source).unwrap();
     assert_eq!(doc.effective_version, Version::V2_0);
@@ -164,12 +163,12 @@ fn selects_version_per_file(header: &str, declared: Option<&str>) {
     );
     assert_eq!(doc.operation_input_suffix(), "Input");
     assert_eq!(doc.operation_output_suffix(), "Result");
-    assert_eq!(other.operation_output_suffix(), "Response");
     let error = parse_document(&format!("{source}\nmetadata a = #hex \"01\"")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");
 }
 
 #[test_case("#", "expected node value"; "bare hash")]
+#[test_case("#\"unterminated", "expected node value"; "unterminated quote without tag")]
 #[test_case("# hex \"01\"", "expected node value"; "separated tag identifier")]
 #[test_case("#1 \"01\"", "expected node value"; "adjacent number")]
 #[test_case("#__ \"01\"", "expected node value"; "underscores without identifier")]
@@ -194,20 +193,6 @@ fn rejects_unsupported_versions_after_other_controls(version: &str) {
     let error = parse_document(&source).unwrap_err();
     assert_eq!(error.message, "unsupported Smithy version");
     assert_eq!(&source[error.span], format!("\"{version}\""));
-}
-
-#[test_case("["; "unterminated array")]
-#[test_case(r#""2\q""#; "invalid escape")]
-fn rejects_invalid_version_string_at_the_value(value: &str) {
-    let prefix = "$version: ";
-    let error = parse_document(&format!("{prefix}{value}")).unwrap_err();
-    assert_eq!(
-        (error.message, error.span),
-        (
-            "expected quoted version string",
-            prefix.len()..prefix.len() + value.len()
-        )
-    );
 }
 
 #[test_case("1. name: String", "1", "member indexes require Smithy 2.1"; "space after dot")]

@@ -4,8 +4,8 @@ use std::convert::Infallible;
 use rusty_smithy_ast::{Document, ShapeKind, SpannedText, StatementKind, Trait};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, MetadataValue as Value, Scope, ShapeId,
-    SourceRange, Traits, metadata, namespace, prelude,
+    Declarations, Diagnostic, DiagnosticKind as Kind, MetadataValue as Value, Scope, SourceRange,
+    Traits, metadata, namespace, prelude, shape_id,
 };
 
 #[derive(Default)]
@@ -108,8 +108,11 @@ impl File<'_> {
             });
         }
         for annotation in traits {
-            let (id, binding) = ShapeId::split(&annotation.id.value).resolve(scope, declarations);
-            let related = binding.map(|import| SourceRange::new(source, &import.target.span));
+            let (id, exists, import) =
+                shape_id::resolve(&annotation.id.value, scope, declarations, |shape| {
+                    shape.is_public
+                });
+            let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_user_trait_reference) = if let Some((_, shape)) = declarations.get(&id) {
                 // `apply` can provide `@trait` in any file. Verify after all applications.
                 diagnostics.push(Diagnostic {
@@ -127,7 +130,7 @@ impl File<'_> {
             {
                 (shape.kind, false)
             } else {
-                let kind = if ShapeId::split(&id).exists(declarations, |shape| shape.is_public) {
+                let kind = if exists {
                     Kind::NotATrait(id)
                 } else {
                     Kind::UnknownTrait(id)
@@ -214,8 +217,9 @@ pub(super) fn collect(
                 }
             }
             StatementKind::Apply { target, traits, .. } => {
-                let (id, binding) = ShapeId::split(&target.value).resolve(scope, declarations);
-                let kind = if !ShapeId::split(&id).exists(declarations, |shape| shape.is_public) {
+                let (id, exists, import) =
+                    shape_id::resolve(&target.value, scope, declarations, |shape| shape.is_public);
+                let kind = if !exists {
                     Kind::UnknownApplyTarget(id)
                 } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                     Kind::ImmutablePrelude(id)
@@ -226,7 +230,7 @@ pub(super) fn collect(
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: SourceRange::new(source, &target.span),
-                    related: binding.map(|import| SourceRange::new(source, &import.target.span)),
+                    related: import.map(|target| SourceRange::new(source, &target.span)),
                 });
             }
             _ => {}
