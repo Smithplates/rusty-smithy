@@ -11,6 +11,7 @@ java ../assembly/Interchange.java "$work/expected" data.smithy
 diff -ru expected "$work/expected"
 java ../assembly/Diagnostics.java invalid.smithy | diff -u invalid.txt -
 java ../assembly/Diagnostics.java blob.smithy | diff -u blob.txt -
+java ../assembly/Diagnostics.java decimal-scale.smithy # ERROR DefaultTrait 8:5
 cargo test --locked -p integration-tests --test defaults
 ```
 
@@ -29,6 +30,55 @@ Differences observed with `$version: "2.0"`:
 - Java accepts `a: Long = 9223372036854775808`. Rust checks signed 64-bit bounds.
 - Java rejects `list L { member: String = "x"` followed by a newline and `}`
   during trait validation. Rust rejects `=` outside structures during parsing.
+- Both reject the misplaced leap second `"2000-01-01T12:15:60Z"` and
+  accept `"2016-12-31T23:59:60Z"`. Java accepts `"2000-01-01T23:59:60Z"`
+  even though no leap second occurred on that date.
+- Both accept up to nine fractional digits in a plain timestamp string and
+  reject ten, including trailing zeroes. Both require uppercase `Z` and accept
+  lowercase `t`. Java also accepts an empty fraction and `24:00:00`;
+  Rust requires RFC 3339 syntax.
+- Java accepts year `0000` and epochs outside the [Timestamp range],
+  including `253402300800`. Rust checks both spellings from
+  `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z`.
+- Rust accepts `1e-999999999999999999999999999999999999999` as a numeric
+  `Timestamp` default and preserves the literal through IDL and JSON round
+  trips. Pinned Java rejects the original IDL and both Rust outputs during
+  number parsing: the exponent exceeds Java's `BigDecimal` limits.
+- Java accepts numeric `1e40` for `Float` and `1e400` for `Double`.
+  Rust rejects numeric overflow and permits the explicit strings
+  `"Infinity"`, `"-Infinity"`, and `"NaN"`.
+- Java reads `01` as `1` in integer and `intEnum` defaults. Rust rejects
+  leading zeroes per the IDL number grammar, including numbers supplied
+  directly through the public AST in applications that would merge with `1`.
+- Rust compares inherited numeric defaults by exact value within the same
+  category: integer literals, or decimal literals (including exponent
+  notation). For a `bigDecimal` target, both implementations reject a
+  root default of `1` repeated as `1.0` on the member and accept `1.0`
+  repeated as `1.00`.
+- The pinned Java implementation retains scale when it parses a literal as
+  `BigDecimal`. Rust accepts the root `1.0000000000000000001` and member
+  `1.00000000000000000010` in `decimal-scale.smithy` as equal. Java reports
+  `DefaultTrait` for that source and for Rust's emitted IDL and JSON.
+  All three inputs pass Java validation when the member uses the root spelling.
+
+Both report one target error for `field: Op = null` when `Op` is an
+operation, and for `field: Count = false` when `Count` defines a trait.
+Both also report one target error when the member targets an operation's
+dedicated input marked by a later `apply Request @input`.
+Rust highlights the target reference. Rust reports `UnknownTarget` for
+cross-namespace references to private prelude shapes regardless of the
+default. Java reports `DefaultTrait` for `"HEADER"` and `PrivateAccess` for
+`"header"`, the wire value of `smithy.api#HttpApiKeyLocations$HEADER`.
+
+An unresolved default expression reports a reference error without a missing
+override error. Rust continues checking any resolved override; Java stops after
+`SyntacticShapeIdTarget`. Both suppress a default membership error when a
+compatible enum default could match a missing, unresolved, or invalid variant
+value. Rust still reports an incompatible default type. A malformed Base64
+override that differs from its target default produces both a warning and an
+inheritance error.
 
 Validation covers target types and root defaults. General constraint traits
 and format overrides are outside this increment.
+
+[Timestamp range]: https://smithy.io/2.0/spec/simple-types.html#timestamp

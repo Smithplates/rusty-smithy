@@ -10,6 +10,8 @@ const INVALID: &str = include_str!("../../fixtures/selectors/invalid.smithy");
 const BOUND: &str = include_str!("../../fixtures/selectors/bound.smithy");
 const RESTATED: &str = include_str!("../../fixtures/selectors/restated.smithy");
 const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S }";
+const NESTED_MEMBERSHIP: &str = "operation:in(:is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(< operation, operation))";
+const NESTED_SET: &str = "operation :is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(< operation, operation)";
 
 #[test_case(false; "elided then explicit")]
 #[test_case(true; "explicit then elided")]
@@ -89,6 +91,7 @@ fn inherited_member_has_its_own_selector_result() {
         matches!(&error.kind, DiagnosticKind::InvalidTraitTarget {target, ..} if target == "example#Derived$value")
     );
     assert_eq!(error.primary.source, "derived");
+    assert_eq!(error.related.as_ref().unwrap().source, "base");
     assert_eq!(&text[error.primary.span.clone()], "Derived");
 }
 
@@ -200,6 +203,12 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :is([trait|error=client] < operation, [trait|error=server] -[trait]->))", "@mark operation S { errors: [Missing] }", false; "existence permits different union witnesses")]
 #[test_case("operation:in(-[error]-> :is([trait|error=client], [trait|error=server] < operation) :is(< operation, operation))", "@mark operation S { errors: [Missing] }", false; "membership suffix converges on the operation")]
 #[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server] < operation) :is(< operation, operation)", "@mark operation S { errors: [Missing] }", false; "set suffix converges on the operation")]
+#[test_case(NESTED_MEMBERSHIP, "@mark operation S { errors: [Missing] }", false; "nested membership converges after outer union")]
+#[test_case(NESTED_SET, "@mark operation S { errors: [Missing] }", false; "nested set converges after outer union")]
+#[test_case("operation :is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(structure, operation)", "@mark operation S { errors: [Missing] }", true; "nested set needs a common result")]
+#[test_case("operation -[error]-> :is([trait|error=client] :root(operation), [trait|error=server] < operation)", "@mark operation S { errors: [Missing] }", false; "root and local choices converge")]
+#[test_case("operation -[error]-> :is([trait|error=client] :root(operation), [trait|error=server] :root(blob))", "@mark operation S { errors: [Missing] }", true; "disjoint roots do not converge")]
+#[test_case("operation:test(:is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(structure, operation))", "@mark operation S { errors: [Missing] }", false; "nested existence permits distinct witnesses")]
 #[test_case("operation:in(-[error]-> :is([trait|error=client], [trait|error=server] < operation) :is(structure, operation))", "@mark operation S { errors: [Missing] }", true; "membership suffix has distinct witnesses")]
 #[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server] < operation) :is([trait|error=server] < operation, operation)", "@mark operation S { errors: [Missing] }", true; "set suffix cannot switch error values")]
 #[test_case(&format!("operation -[error]-> {} < operation", ":is(*, < operation -[error]->) ".repeat(256)), "@mark operation S { errors: [Missing] }", false; "wide suffix shares repeated error traversals")]
@@ -283,6 +292,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("service:test(-[operation]-> resource)", "@mark service S with [Missing] {}", true; "failed service mixin cannot supply an incompatible operation")]
 #[test_case("service:test(-[operation]-> operation)[trait|sensitive]", "@mark service S with [Missing] {}", true; "failed service mixin cannot supply a known owner attribute")]
 #[test_case("operation:test(-[error]-> structure)", "@mark operation S with [Missing] {}", false; "failed operation mixin can supply an error")]
+#[test_case("operation:test(-[error]-> [id|name=Missing][trait|error])", "@mixin operation Base { errors: [Missing] }\n@mixin operation Mid with [Base] {}\n@mark operation S with [Mid] {}", false; "transitive operation mixin retains missing error")]
+#[test_case("operation:not(-[error]->)", "@mixin operation Base { errors: [Missing] }\n@mark operation S with [Base] {}", true; "inherited missing error defeats negation")]
 #[test_case("operation:test(-[error]-> operation)", "@mark operation S with [Missing] {}", true; "failed operation mixin cannot supply an incompatible error")]
 #[test_case("operation:test(-[input,output]->)", "@mark operation S with [Missing] {}", true; "failed operation mixin cannot supply io")]
 #[test_case("structure:test(> member >)", "@mark structure S with [Missing] {}", false; "failed aggregate mixin can supply a member target")]
@@ -461,6 +472,7 @@ fn rejects_prelude_target(body: &str) {
 }
 
 #[test_case("structure > member > string"; "yield target")]
+#[test_case("* * :in(* *) *"; "wildcard only sequences preserve input")]
 #[test_case("string:test(< member < structure)"; "reverse predicate")]
 #[test_case("string:in(:root(structure ~> string))"; "root membership")]
 #[test_case("[id|namespace=example][id|name^=s i]"; "id comparison")]
@@ -476,6 +488,7 @@ fn custom_selector_matches_root(selector: &str) {
 }
 
 #[test_case(""; "empty")]
+#[test_case(":in( )"; "empty membership argument")]
 #[test_case("unknown"; "unknown type")]
 #[test_case(":not(string, blob)"; "incorrect arity")]
 #[test_case("structure > member["; "truncated")]
@@ -830,6 +843,10 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[id=example#A] ~> [id=example#A]", SELF_CYCLE, Some("example#A"); "closure excludes its own start on a cycle")]
 #[test_case("structure ~> [id=example#A]", SELF_CYCLE, None; "closure includes a start reached from another start")]
 #[test_case("[id=example#S] ~> [id=example#mark]", MARKED_STRING, Some("example#S"); "closure skips trait edges")]
+#[test_case(NESTED_SET, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "nested set resolved client")]
+#[test_case(NESTED_SET, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "nested set resolved server")]
+#[test_case(NESTED_MEMBERSHIP, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "nested membership resolved client")]
+#[test_case(NESTED_MEMBERSHIP, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "nested membership resolved server")]
 fn selector_review_boundaries(selector: &str, body: &str, rejected: Option<&str>) {
     check_marked_selector(selector, body, rejected);
 }
@@ -898,6 +915,35 @@ fn cached_root_membership_across_many_applications(selector: &str) {
     check_marked_selector(selector, &body, None);
 }
 
+#[test_case(256, ":is(:root(operation), blob)"; "union 256")]
+#[test_case(512, ":is(:root(operation), blob)"; "union 512")]
+#[test_case(512, ":is(:root(operation), structure)"; "mixed root 512")]
+#[test_case(512, ":is(:root(operation), structure) operation"; "mixed root suffix 512")]
+#[test_case(256, ":root(operation)"; "direct 256")]
+#[test_case(512, ":root(operation)"; "direct 512")]
+fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
+    let mut body = String::new();
+    for index in 0..count {
+        writeln!(
+            body,
+            "@mark operation S{index} {{ errors: [Missing{index}] }}"
+        )
+        .unwrap();
+    }
+    let text = marked_selector_source(&format!("operation -[error]-> {suffix}"), &body);
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    assert_eq!(report.diagnostics.len(), count);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_)))
+    );
+}
+
+#[test_case(1024, "member:in(> < *)"; "wildcard 1024")]
+#[test_case(2048, "member:in(> < *)"; "wildcard 2048")]
 #[test_case(1024, "member:test(> <)"; "existence 1024")]
 #[test_case(4096, "member:test(> <)"; "existence 4096")]
 #[test_case(1024, "member:in(> <)"; "reverse membership 1024")]
