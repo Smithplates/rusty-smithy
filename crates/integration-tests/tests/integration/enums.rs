@@ -96,7 +96,15 @@ fn repeated_shape_merges_enum_values_before_comparison(rejected: &str) {
         panic!("{report:?}")
     };
     if second.contains("intEnum") {
-        assert_eq!(extra, []);
+        let [missing] = extra else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            missing.kind,
+            DiagnosticKind::InvalidEnumValue("ns#E$C".into(), "signed 32-bit integer")
+        );
+        assert_eq!(missing.primary.source, "second");
+        assert_eq!(&second[missing.primary.span.clone()], "C");
     } else {
         assert_eq!(extra.len(), 1);
         assert_eq!(
