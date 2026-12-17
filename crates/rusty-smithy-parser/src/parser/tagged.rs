@@ -21,8 +21,11 @@ impl Parser<'_> {
         position: NodeContext,
         choices: &mut BlockChoices,
     ) -> Result<NodeKind, ParseError> {
-        let _ = self.advance();
-        let name = self.expect(Kind::Identifier, "expected tag name after #")?;
+        let hash = self.advance();
+        if self.current.kind != Kind::Identifier {
+            return self.incomplete_tag(hash.start, "expected tag name after #");
+        }
+        let name = self.advance();
         self.skip_space();
         let start = self.current.span.start;
         // A tagged block opener requires a newline.
@@ -37,7 +40,7 @@ impl Parser<'_> {
             return Ok(NodeKind::String(String::new()));
         }
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
-            return Err(self.error("expected string after tag"));
+            return self.incomplete_tag(hash.start, "expected string after tag");
         }
         match self.decode_tag(name) {
             Ok(value) => Ok(value),
@@ -46,6 +49,20 @@ impl Parser<'_> {
                 Ok(NodeKind::String(String::new()))
             }
         }
+    }
+
+    fn incomplete_tag(
+        &mut self,
+        start: usize,
+        message: &'static str,
+    ) -> Result<NodeKind, ParseError> {
+        self.defer_control_error(self.error(message))?;
+        // The caller advances past the value. Leave the delimiter for its container.
+        self.current = super::Token {
+            kind: Kind::Hash,
+            span: start..self.current.span.start,
+        };
+        Ok(NodeKind::String(String::new()))
     }
 
     fn decode_tag(&self, name: std::ops::Range<usize>) -> Result<NodeKind, ParseError> {

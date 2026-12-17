@@ -704,12 +704,24 @@ impl<'a> Parser<'a> {
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
             let key = self.parse_unique_key(|key| keys.insert(key), "duplicate control key")?;
+            let is_version = key.value == "version";
+            if is_version {
+                // The decoded key identifies the declaration even if its delimiter is missing.
+                self.control_version = Some(ControlVersion {
+                    offset: start,
+                    version: None,
+                });
+            }
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
-            let kind = if key.value == "version" {
+            let kind = if is_version {
                 let initial = self.effective_version;
                 let version = self.parse_version()?;
+                self.control_version = Some(ControlVersion {
+                    offset: start,
+                    version: Some(self.effective_version),
+                });
                 if keys.len() > 1 && initial != self.effective_version {
                     return Err(ParseError {
                         span: version.span,
@@ -747,16 +759,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
-        // A malformed value still identifies the version declaration on retry.
-        let value = self.decode_current_string("expected quoted version string");
-        let decision = self.control_version.insert(ControlVersion {
-            offset: self.current.span.start,
-            version: None,
-        });
-        let value = value?;
-        let version = select_version(&value);
-        decision.version = version.ok();
-        self.effective_version = version.map_err(|message| self.error(message))?;
+        let value = self.decode_current_string("expected quoted version string")?;
+        self.effective_version = select_version(&value).map_err(|message| self.error(message))?;
         Ok(SpannedText {
             value,
             span: self.advance(),

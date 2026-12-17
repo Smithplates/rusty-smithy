@@ -99,6 +99,30 @@ fn earlier_tagged_controls_require_a_real_version(tail: &str) {
     assert_eq!(&source[error.span], "#");
 }
 
+#[test_case("$x: #hex \"61\"\n$version"; "plain key")]
+#[test_case("$x: #re \"x\"\n$\"vers\\u0069on\""; "escaped key")]
+#[test_case("$x:[#re\"\"\"\nabc\"]\n$version:\"2.2\"\n\"\"\"]\n$version"; "apparent declaration inside block")]
+fn late_version_requires_colon(prefix: &str) {
+    let source = format!("{prefix} \"2.1\"");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "expected colon after control key");
+    assert_eq!(error.span, prefix.len() + 1..source.len());
+}
+
+#[test_case("[0, #re]", "2.1"; "end of array")]
+#[test_case("{x: #re}", "2"; "end of object")]
+#[test_case("#re", "2.1"; "end of control")]
+#[test_case("[#]", "2"; "missing tag name")]
+fn incomplete_tag_reports_same_error_before_version(value: &str, version: &str) {
+    let control = format!("$x: {value}\n");
+    let declaration = format!("$version: \"{version}\"\n");
+    let early = parse_document(&format!("{declaration}{control}")).unwrap_err();
+    let late = parse_document(&format!("{control}{declaration}")).unwrap_err();
+    assert_eq!(late.message, early.message);
+    assert_eq!(late.span.start + declaration.len(), early.span.start);
+    assert_eq!(late.span.len(), early.span.len());
+}
+
 #[test_case("2.1"; "explicit minor")]
 #[test_case("2"; "bare major")]
 fn invalid_nested_tag_before_late_version(version: &str) {
