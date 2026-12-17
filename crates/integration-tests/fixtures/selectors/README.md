@@ -383,6 +383,16 @@ still find A server and B client. Java rejects the negated read only for
 that resolution, in either arm order. Rust propagates new conditions to
 descendants while ordinary traversal emits each vertex once.
 
+With `a` bound to the sole error, Java `4a9450b` accepts
+`:test(${a} [trait|error=client], ${a} [trait|error=server])` for both
+values. In `:test([var|a|trait|error=client], $x(*)) [var|x]`, only a
+server reaches the store. Likewise, clearing `x` on a client path leaves
+the previous value readable on a server path, in either union order.
+
+For a service and its operation sharing one error, Java accepts
+`service $e(:topdown(:test(service -[error]-> [trait|error=client])) operation) :not(${e} -[error]-> [trait|error=server])`
+for both values. The operation inherits the service's client condition.
+
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
 

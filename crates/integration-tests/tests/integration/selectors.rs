@@ -502,8 +502,35 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $e(-[error]-> [trait|error=client] < operation) :not(${e} -[error]-> [trait|error=client])", true; "operation can revisit originating client")]
 #[test_case("operation $e(-[error]-> [trait|error=client] < operation) $f(${e}) :not([var|f] -[error]-> [trait|error=server])", false; "copied operation projection retains client")]
 #[test_case("operation :not($e(-[error]-> [trait|error=client] < operation) $f(${e}) ${f} -[error]-> [trait|error=server])", false; "replayed nested capture retains client")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*)) [var|x]", true; "client skips fallback store")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*)) [var|x ?= false]", true; "server executes fallback store")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*)) :not([var|x] [var|a|trait|error=client])", false; "fallback store belongs only to server")]
+#[test_case("operation $a(-[error]->) :test(${a} [trait|error=client], ${a} [trait|error=server])", false; "complementary read arms cover both values")]
+#[test_case("operation $a(-[error]->) :test(${a} [trait|error=client], ${a} [trait|error=client])", true; "duplicate read arms miss server")]
+#[test_case("operation $a(-[error]->) :test(${a} [trait|error=server], ${a} [trait|error=client], $x(*)) [var|x ?= false]", false; "complementary reads stop before write")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client] $x(*), $x(*)) [var|x]", false; "both arms store the operation")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*) integer, [var|x]) :not([var|x] [var|a|trait|error=client])", false; "failed fallback writes only for remaining server")]
+#[test_case("operation $a(-[error]->) :test([var|a|trait|error=client], $x(*) integer, [var|x]) [var|x]", true; "failed fallback cannot write for client")]
+#[test_case("operation $x(*) $e(:is(-[error]-> [trait|error=client] $x(integer) integer, -[error]-> [trait|error=server] [var|x]) < operation) :not(${e})", true; "client clear preserves server witness")]
+#[test_case("operation $x(*) $e(:is(-[error]-> [trait|error=server] [var|x], -[error]-> [trait|error=client] $x(integer) integer) < operation) :not(${e})", true; "server witness precedes client clear")]
+#[test_case("operation $x(*) $e(:is(-[error]-> [trait|error=client] $x(integer) integer, -[error]-> [trait|error=client] [var|x]) < operation) :not(${e})", false; "client clear suppresses client witness")]
+#[test_case("operation $x(*) $e(-[error]-> [trait|error=client] $x(integer)) [var|x]", true; "conditional overwrite leaves no definite outer binding")]
 fn conditional_endpoint(selector: &str, rejected: bool) {
     check_incomplete_relationship(selector, MISSING_ERROR, None, rejected);
+}
+
+#[test_case("service $e(:topdown(:test(service -[error]-> [trait|error=client])) operation) :not(${e} -[error]-> [trait|error=server])", false; "child inherits client qualifier")]
+#[test_case("service $e(:topdown(:test(service -[error]-> [trait|error=client])) operation) :not(${e} -[error]-> [trait|error=client])", true; "child can use inherited client")]
+#[test_case("service $e(:topdown(:test(-[error]-> [trait|error=client], operation)) operation) :not(${e} -[error]-> [trait|error=server])", true; "child can qualify independently for server")]
+#[test_case("service $e(:topdown(service, :test(operation -[error]-> [trait|error=server])) operation) :not(${e} -[error]-> [trait|error=server])", false; "child exclusion removes server from inherited qualification")]
+fn conditional_topdown(selector: &str, rejected: bool) {
+    check_missing_references(
+        selector,
+        "@mark service S { operations: [Run], errors: [Missing] }\noperation Run { errors: [Missing] }",
+        2,
+        None,
+        rejected,
+    );
 }
 
 #[test_case(":not(${e})", true; "possible member defeats negation")]
@@ -890,21 +917,33 @@ fn check_incomplete_relationship(
     property: Option<&str>,
     rejected: bool,
 ) {
+    check_missing_references(selector, body, 1, property, rejected);
+}
+
+fn check_missing_references(
+    selector: &str,
+    body: &str,
+    count: usize,
+    property: Option<&str>,
+    rejected: bool,
+) {
     let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
-    let (target, rest) = report.diagnostics.split_first().unwrap();
-    assert!(
-        matches!(&target.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"),
-        "{report:?}"
-    );
-    assert_eq!(&text[target.primary.span.clone()], "Missing");
+    let (targets, rest) = report.diagnostics.split_at(count);
+    for target in targets {
+        assert!(
+            matches!(&target.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"),
+            "{report:?}"
+        );
+        assert_eq!(&text[target.primary.span.clone()], "Missing");
+    }
     let rest = if let Some(property) = property {
         let (field, rest) = rest.split_first().unwrap();
         assert!(
             matches!(&field.kind, DiagnosticKind::InvalidResourceField(name) if name == property)
         );
-        assert_eq!(field.primary, target.primary);
+        assert_eq!(field.primary, targets[0].primary);
         rest
     } else {
         rest

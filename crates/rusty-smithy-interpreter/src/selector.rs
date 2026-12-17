@@ -1646,14 +1646,18 @@ impl Graph<'_> {
         let share = current.len() > 1;
         for &start in current {
             let mut walk = Walk::new(start);
-            while let Some(i) = walk.top_down(
+            while let Some((i, ())) = walk.top_down(
                 self,
-                args,
-                |arg, i, exclude| match evidence {
-                    None | Some(Evidence::Ordinary) => arg.test(self, i, false),
-                    Some(mode) => arg
-                        .check(self, (i, None), Goal::Exists)
-                        .unwrap_or((mode == Evidence::Possible) != exclude),
+                |i, inherited| {
+                    let test = |arg: &Predicate<'_>, exclude| match evidence {
+                        None | Some(Evidence::Ordinary) => arg.test(self, i, false),
+                        Some(mode) => arg
+                            .check(self, (i, None), Goal::Exists)
+                            .unwrap_or((mode == Evidence::Possible) != exclude),
+                    };
+                    ((inherited.is_some() || test(&args[0], false))
+                        && !args.get(1).is_some_and(|arg| test(arg, true)))
+                    .then_some(())
                 },
                 |i, matched| {
                     !share || !self.independent_subtrees()[i] || expanded.insert((i, matched))
@@ -1666,12 +1670,12 @@ impl Graph<'_> {
     }
 
     fn walk_closure(&self, start: usize) -> impl Iterator<Item = usize> + '_ {
-        let mut walk = Walk::new(start);
+        let mut walk = Walk::<()>::new(start);
         std::iter::from_fn(move || {
             let (i, _) = walk.next()?;
             // Walker visits siblings before their descendants.
             walk.pending
-                .push_back((Box::new(self.nodes[i].neighbors(false, &[])), false));
+                .push_back((Box::new(self.nodes[i].neighbors(false, &[])), None));
             Some(i)
         })
         .skip(1)
@@ -1681,60 +1685,58 @@ impl Graph<'_> {
 type Shapes<'a> = Box<dyn Iterator<Item = usize> + 'a>;
 
 // Keep one cursor per open neighbor list, not one entry per edge.
-struct Walk<'a> {
-    pending: VecDeque<(Shapes<'a>, bool)>,
+struct Walk<'a, T> {
+    pending: VecDeque<(Shapes<'a>, Option<T>)>,
     visited: Matches,
 }
 
-impl<'g> Walk<'g> {
+impl<'g, T: Clone> Walk<'g, T> {
     fn new(start: usize) -> Self {
         let first: Shapes<'g> = Box::new(std::iter::once(start));
         Self {
-            pending: VecDeque::from([(first, false)]),
+            pending: VecDeque::from([(first, None)]),
             visited: Matches::new(),
         }
     }
 
-    fn descend(&mut self, children: impl Iterator<Item = usize> + 'g, matched: bool) {
+    fn descend(&mut self, children: impl Iterator<Item = usize> + 'g, matched: Option<T>) {
         self.pending.push_front((Box::new(children), matched));
     }
 
-    fn next(&mut self) -> Option<(usize, bool)> {
+    fn next(&mut self) -> Option<(usize, Option<T>)> {
         while let Some((children, matched)) = self.pending.front_mut() {
             if let Some(i) = children.find(|&i| self.visited.insert(i)) {
-                return Some((i, *matched));
+                return Some((i, matched.clone()));
             }
             drop(self.pending.pop_front());
         }
         None
     }
 
-    fn top_down<'a>(
+    fn top_down(
         &mut self,
         graph: &'g Graph<'_>,
-        args: &'a [Predicate<'a>],
-        mut test: impl FnMut(&'a Predicate<'a>, usize, bool) -> bool,
+        mut qualify: impl FnMut(usize, Option<T>) -> Option<T>,
         mut should_expand: impl FnMut(usize, bool) -> bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, T)> {
         while let Some((i, inherited)) = self.next() {
             let node = &graph.nodes[i];
             if !is_kind(node.kind, "serviceType") {
                 continue;
             }
-            let matched = (inherited || test(&args[0], i, false))
-                && !args.get(1).is_some_and(|arg| test(arg, i, true));
-            if !should_expand(i, matched) {
+            let matched = qualify(i, inherited);
+            if !should_expand(i, matched.is_some()) {
                 continue;
             }
             let resources = node.neighbors(false, &["resource"]);
             let operations = node.neighbors(false, &["operation"]);
             if node.kind == "resource" {
-                self.descend(resources.chain(operations), matched);
+                self.descend(resources.chain(operations), matched.clone());
             } else {
-                self.descend(operations.chain(resources), matched);
+                self.descend(operations.chain(resources), matched.clone());
             }
-            if matched {
-                return Some(i);
+            if let Some(qualification) = matched {
+                return Some((i, qualification));
             }
         }
         None
