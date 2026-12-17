@@ -9,7 +9,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
     Model, ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, ValidationSources,
     defaults,
-    indexes::{IDX, is_constructible_trait},
+    indexes::{IDX, INDEXED, is_constructible_trait},
     prelude,
     traits::{Origin, Origins, Relationships},
 };
@@ -695,7 +695,9 @@ pub(super) fn inherit_shape_traits(
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
                 inherited.extend(trait_candidates(values, parent, &sources.origins, |id| {
-                    include(id) && !local.contains(id)
+                    include(id)
+                        && !local.contains(id)
+                        && !(id == INDEXED && sources.conflicting_policies.contains_key(parent))
                 }));
                 if include(defaults::ID)
                     && sources.defaults.unresolved.contains(parent)
