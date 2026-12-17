@@ -218,6 +218,8 @@ const OVERLAPPING_MALFORMED_BLOCK: &str =
     "$x:[#re\"ok\" ! #re\"\"\"\nnext\" \"\"\"\n#re\"\"\"bad\":1\"\n]\n$version:\"2.1\"\n\"\"\"}";
 const HIDDEN_VERSION_IN_COMPLETE_TAG: &str =
     "$x:[#re\"ok\" ! #re\"\"\"\nabc\" !]\n$version:\"2.1\"\n\"\"\"]";
+const INVALID_TAG_WITH_HIDDEN_VERSION: &str =
+    "$x:[#re\"\"\"\nabc\"]\n$version:\"2.1\"\n\x01\"\"\"]";
 
 #[test_case(INVALID_ARRAY_STRING, "2.1", r#""\q""#, "invalid string literal"; "invalid array string with explicit minor")]
 #[test_case(INVALID_ARRAY_STRING, "2", r#""\q""#, "invalid string literal"; "invalid array string with bare major")]
@@ -231,6 +233,8 @@ const HIDDEN_VERSION_IN_COMPLETE_TAG: &str =
 #[test_case(SPLIT_MULTILINE_TAG, "2", "!", "expected node value"; "multiline split tag with bare major")]
 #[test_case("$x:[#re \t\"\"\"\r\nabc\" !]", "2.1", "!", "expected node value"; "multiline split tag with gap and CRLF")]
 #[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, "2", "!", "expected node value"; "real declaration after complete tagged block")]
+#[test_case(INVALID_TAG_WITH_HIDDEN_VERSION, "2.1", &INVALID_TAG_WITH_HIDDEN_VERSION[7..36], "expected string after tag"; "real minor after closed invalid tagged block")]
+#[test_case(INVALID_TAG_WITH_HIDDEN_VERSION, "2", &INVALID_TAG_WITH_HIDDEN_VERSION[7..36], "expected string after tag"; "real major after closed invalid tagged block")]
 #[test_case(SPLIT_TAG_AFTER_IDENTIFIER, "2.1", "!", "expected node value"; "multiline tag after identifier with explicit minor")]
 #[test_case(SPLIT_TAG_AFTER_IDENTIFIER, "2", "!", "expected node value"; "multiline tag after identifier with bare major")]
 #[test_case("$x:[true#re \"\"\"\nabc\" !]", "2.1", "!", "expected node value"; "multiline tag after keyword")]
@@ -260,6 +264,8 @@ fn ordinary_control_syntax_error_matches_early_version(
 #[test_case("$x:[#re\"ok\" !}", "$version:\"2.1\"\n"; "mismatched closer before version")]
 #[test_case("$x:[#re\"ok\" !] $other:1", "$version:\"2.1\"\n"; "same-line control after malformed array")]
 #[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, ""; "complete tagged block hides latest version")]
+#[test_case(INVALID_TAG_WITH_HIDDEN_VERSION, ""; "closed invalid tagged block hides latest version")]
+#[test_case(INVALID_TAG_WITH_HIDDEN_VERSION, "$version:\"2.0\"\n"; "closed invalid tagged block cannot override legacy version")]
 #[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, "$version:\"2.0\"\n"; "complete tagged block before real legacy version")]
 #[test_case("$x:[#re\"ok\" \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unterminated plain block does not split")]
 #[test_case("$x:#re\"ok\"\n$y:\"\"\"\na\x01b", "$version:\"2.1\"\n"; "unterminated raw control block hides version")]

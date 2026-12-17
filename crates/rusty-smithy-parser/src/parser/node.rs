@@ -432,10 +432,14 @@ impl Parser<'_> {
         context: NodeContext,
         choices: &mut BlockChoices,
     ) -> bool {
-        if !matches!(
-            context,
-            NodeContext::TraitShorthand | NodeContext::ArrayElement
-        ) {
+        // A raw control is illegal under either tokenization. Splitting a
+        // closed invalid block could expose apparent statements inside it.
+        if self.current.kind == Kind::Invalid
+            || !matches!(
+                context,
+                NodeContext::TraitShorthand | NodeContext::ArrayElement
+            )
+        {
             return false;
         }
         let end = self.current.span.start + 2;
