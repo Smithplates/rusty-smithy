@@ -128,12 +128,15 @@ impl Part<'_> {
 }
 
 impl Attribute<'_> {
-    fn positive_length_match(&self) -> Option<bool> {
-        let possible = |value: &&str| matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit));
-        // One is the minimum, not an estimate of the actual count.
+    fn length_bound_match(&self, minimum: &str) -> Option<bool> {
+        let possible = |value: &&str| {
+            *value == minimum
+                || matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+        };
+        // The minimum proves bounds; equality still compares the rendered integer.
         match self.operator {
-            ">" | ">=" => self.compare("1").then_some(true),
-            "<" | "<=" => (!self.compare("1")).then_some(false),
+            ">" | ">=" => self.compare(minimum).then_some(true),
+            "<" | "<=" => (!self.compare(minimum)).then_some(false),
             "=" => (!self.values.iter().any(possible)).then_some(false),
             "!=" => self
                 .values
@@ -236,8 +239,10 @@ impl Attribute<'_> {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
-        if let [Part::PositiveLength] = parts.as_slice() {
-            return self.positive_length_match();
+        match parts.as_slice() {
+            [Part::UnknownLength] => return self.length_bound_match("0"),
+            [Part::PositiveLength] => return self.length_bound_match("1"),
+            _ => {}
         }
         let matched = match self.operator {
             "" => !parts.is_empty(),
