@@ -7,6 +7,139 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("String", "Missing", "other", false; "missing alternative cannot reject primary")]
+#[test_case("Integer", "Missing", "other", true; "missing alternative cannot rescue primary")]
+#[test_case("Missing", "Integer", "first", false; "alternative mismatch cannot override primary recovery")]
+fn isolates_selector_recovery(primary: &str, alternative: &str, unknown: &str, rejected: bool) {
+    let source = format!(
+        "{HEADER}@trait(selector: \"member:test(> string)\") structure mark {{}}\nstructure I {{ @mark value: {primary} }}"
+    );
+    let first = parse_document(&source).unwrap();
+    let other = parse_document(&format!("{HEADER}structure I {{ value: {alternative} }}")).unwrap();
+    let report = assemble_with_diagnostics(&[("first", &first), ("other", &other)]);
+    let mut errors = report.diagnostics.iter();
+    let missing = errors.next().unwrap();
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(missing.primary.source, unknown);
+    assert_eq!(
+        errors.next().unwrap().kind,
+        Kind::IncompatibleShape("example#I".into())
+    );
+    if rejected {
+        let error = errors.next().unwrap();
+        assert!(
+            matches!(&error.kind, Kind::InvalidTraitTarget { target, .. } if target == "example#I$value")
+        );
+        assert_eq!(error.primary.source, "first");
+        assert_eq!(&source[error.primary.span.clone()], "@mark");
+    }
+    assert_eq!(errors.next(), None, "{report:?}");
+}
+
+#[test]
+fn checks_every_local_edge_past_the_graph_budget() {
+    let docs: Vec<_> = (0..16)
+        .map(|n| {
+            let name = format!("Missing{n}");
+            let doc =
+                parse_document(&format!("{HEADER}service S {{operations: [{name}]}}")).unwrap();
+            (name, doc)
+        })
+        .collect();
+    let files: Vec<_> = docs
+        .iter()
+        .map(|(name, doc)| (name.as_str(), doc))
+        .collect();
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(report.diagnostics.len(), 2 * files.len() - 1, "{report:?}");
+    for (name, _) in files {
+        assert!(report.diagnostics.iter().any(|d| d.primary.source == name
+            && d.kind == Kind::UnknownTarget(format!("example#{name}"))));
+    }
+}
+
+#[test_case(false, "@mixin structure A with [B] {}", "@mixin structure A {}\n@mixin structure B with [A] {}"; "removed mixin edge last")]
+#[test_case(true, "@mixin structure A with [B] {}", "@mixin structure A {}\n@mixin structure B with [A] {}"; "removed mixin edge first")]
+#[test_case(false, "resource A {resources: [B]}", "resource A {}\nresource B {resources: [A]}"; "removed resource edge last")]
+#[test_case(true, "resource A {resources: [B]}", "resource A {}\nresource B {resources: [A]}"; "removed resource edge first")]
+#[test_case(false, "@input structure I {}\noperation A {input: I}\noperation B {}", "operation A {}\noperation B {input: I}"; "input moves from A to B")]
+#[test_case(true, "@input structure I {}\noperation A {input: I}\noperation B {}", "operation A {}\noperation B {input: I}"; "input moves from B to A")]
+fn excludes_incompatible_edges(reverse: bool, first: &str, second: &str) {
+    let a = parse_document(&format!("{HEADER}{first}")).unwrap();
+    let b = parse_document(&format!("{HEADER}{second}")).unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|d| matches!(d.kind, Kind::IncompatibleShape(_))),
+        "{report:?}"
+    );
+}
+
+#[test_case(false; "blocked mixin path before real cycle")]
+#[test_case(true; "blocked mixin path after real cycle")]
+fn finds_independent_mixin_cycle(reverse: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let plain = doc("@mixin structure A {}\n@mixin structure B {}\n@mixin structure C {}");
+    let a = doc("@mixin structure A with [B, C] {}\n@mixin structure B {}");
+    let b = doc("@mixin structure B with [C] {}");
+    let c = doc("@mixin structure C with [A] {}");
+    let mut files = [("plain", &plain), ("a", &a), ("b", &b), ("c", &c)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let cycles: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, Kind::MixinCycle(_)))
+        .collect();
+    assert_eq!(cycles.len(), 1, "{report:?}");
+    assert_eq!(cycles[0].primary.source, "c");
+}
+
+#[test_case(false, false; "independent resource cycle last")]
+#[test_case(true, false; "independent resource cycle first")]
+#[test_case(false, true; "independent service bindings last")]
+#[test_case(true, true; "independent service bindings first")]
+fn combines_independent_resource_files(reverse: bool, service: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let plain = doc("resource A {}\nresource B {}");
+    let base = doc("operation O {}\nservice S {resources: [A B]}");
+    let (a, b, kind) = if service {
+        (
+            doc("resource A {operations: [O]}"),
+            doc("resource B {operations: [O]}"),
+            Kind::MultipleBindings("example#O".into()),
+        )
+    } else {
+        (
+            doc("resource A {resources: [B]}"),
+            doc("resource B {resources: [A]}"),
+            Kind::ResourceCycle("example#A".into()),
+        )
+    };
+    let mut files = vec![("plain", &plain), ("a", &a), ("b", &b)];
+    if service {
+        files.push(("base", &base));
+    }
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(
+        report.diagnostics.iter().filter(|d| d.kind == kind).count(),
+        1,
+        "{report:?}"
+    );
+}
+
 #[test_case("structure S with [data#Hidden] {}", &Kind::PrivateMixin("data#Hidden".into()), "data#Hidden"; "private parent")]
 #[test_case("structure S for data#R {$id}", &Kind::PrivateResource("data#R".into()), "data#R"; "private resource")]
 #[test_case("structure S with [data#Fields] {$id}", &Kind::PrivateTarget("data#Key".into()), "$id"; "private inherited target")]
@@ -956,14 +1089,15 @@ fn checks_compatible_mixin_documents(reverse: bool, independent: bool) {
 #[test_case("", true; "cycle on first")]
 #[test_case("resources: [C D]", false; "shared cycle across different edges")]
 fn locates_repeated_resource_cycles(first: &str, reverse: bool) {
-    let first =
-        format!("{HEADER}resource C {{resources: [R]}}\nresource D {{}}\nresource R {{{first}}}");
+    let base = format!("{HEADER}resource C {{resources: [R]}}\nresource D {{}}");
+    let common = parse_document(&base).unwrap();
+    let first = format!("{HEADER}resource R {{{first}}}");
     let bad = format!("{HEADER}resource R {{resources: [C]}}");
     let a = parse_document(&first).unwrap();
     let b = parse_document(&bad).unwrap();
-    let mut files = [("a", &a), ("b", &b)];
+    let mut files = [("a", &a), ("b", &b), ("base", &common)];
     if reverse {
-        files.reverse();
+        files.swap(0, 1);
     }
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
@@ -981,8 +1115,8 @@ fn locates_repeated_resource_cycles(first: &str, reverse: bool) {
     assert_eq!(error.primary.source, source);
     assert_eq!(&text[error.primary.span.clone()], "C");
     let related = error.related.as_ref().unwrap();
-    assert_eq!(related.source, "a");
-    assert_eq!(&first[related.span.clone()], "C");
+    assert_eq!(related.source, "base");
+    assert_eq!(&base[related.span.clone()], "C");
 }
 
 #[test_case("input", false; "repeat introduces a second input owner")]
@@ -1019,11 +1153,12 @@ fn counts_distinct_dedicated_io_owners(role: &str, reverse: bool) {
 #[test_case("Bridge", "@mixin structure Bridge with [M] {}", false; "indirect cycle on repeat")]
 #[test_case("Bridge", "@mixin structure Bridge with [M] {}", true; "indirect cycle first")]
 fn diagnoses_cycles_in_repeated_mixins(parent: &str, extra: &str, reverse: bool) {
-    let plain = format!("{HEADER}@mixin structure M {{}}\n{extra}");
+    let common = parse_document(&format!("{HEADER}{extra}")).unwrap();
+    let plain = format!("{HEADER}@mixin structure M {{}}");
     let cyclic = format!("{HEADER}@mixin structure M with [{parent}] {{}}");
     let a = parse_document(&plain).unwrap();
     let b = parse_document(&cyclic).unwrap();
-    let mut files = [("plain", &a), ("cyclic", &b)];
+    let mut files = [("plain", &a), ("cyclic", &b), ("base", &common)];
     if reverse {
         files.reverse();
     }

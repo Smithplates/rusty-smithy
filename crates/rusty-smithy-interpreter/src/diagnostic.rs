@@ -63,7 +63,7 @@ pub struct Diagnostic {
 }
 
 /// Details of an assembly finding, independent of its rendered message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
     /// Standalone documentation without an eligible declaration.

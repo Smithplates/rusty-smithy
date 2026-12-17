@@ -196,79 +196,29 @@ impl Locations {
 
     pub(super) fn check<E>(
         locations: &BTreeMap<String, Self>,
-        model: &mut Model,
+        model: &Model,
         declarations: &Declarations<'_>,
         phase: CheckPhase,
-        candidates: Vec<Vec<Candidate<'_>>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let mut reported = BTreeMap::<_, Vec<_>>::new();
-        let diagnostic = |id: &str, role, target: &str, kind, candidate: Option<&Candidate<'_>>| {
-            let (locations, source, shape) = if let Some(c) = candidate {
-                (&c.entity_locations, c.source, c.shape)
-            } else {
-                let declaration = &declarations[id];
-                (&locations[id], declaration.source, declaration.shape)
-            };
-            locations.diagnostic(
+        let mut report = |id: &str, role, target: &str, kind| {
+            let declaration = &declarations[id];
+            emit(locations[id].diagnostic(
                 role,
                 target,
                 kind,
-                || SourceRange::new(source, &shape.name.span),
+                || SourceRange::new(declaration.source, &declaration.shape.name.span),
                 declarations,
-            )
+            ))
         };
-        let mut report = |id: &str, role, target: &str, kind: DiagnosticKind| {
-            if !candidates.is_empty() {
-                reported
-                    .entry((id.to_owned(), role, target.to_owned()))
-                    .or_default()
-                    .push(kind.clone());
-            }
-            emit(diagnostic(id, role, target, kind, None))
-        };
+        if matches!(phase, CheckPhase::Graph) {
+            return model.check_entity_graph(&mut report);
+        }
         model.check_relationships(
             |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
             |role| is_resource_field(role) == matches!(phase, CheckPhase::ResourceFields),
             &mut report,
-        )?;
-        if matches!(phase, CheckPhase::ResourceFields) {
-            return Ok(());
-        }
-        model.check_entity_graph(&mut report)?;
-        for mut file in candidates {
-            let swap = |model: &mut Model, file: &mut [Candidate<'_>]| {
-                for candidate in file {
-                    std::mem::swap(
-                        model.shapes.get_mut(&candidate.id).unwrap(),
-                        &mut candidate.definition,
-                    );
-                }
-            };
-            swap(model, &mut file);
-            let replacements: BTreeMap<_, _> = file.iter().map(|c| (c.id.as_str(), c)).collect();
-            let mut report = |owner: &str, role, target: &str, kind: DiagnosticKind| {
-                let failures = reported
-                    .entry((owner.to_owned(), role, target.to_owned()))
-                    .or_default();
-                if !failures.contains(&kind) {
-                    failures.push(kind.clone());
-                    emit(diagnostic(
-                        owner,
-                        role,
-                        target,
-                        kind,
-                        replacements.get(owner).copied(),
-                    ))?;
-                }
-                Ok(())
-            };
-            // A changed binding can invalidate an unchanged parent or service.
-            let result = model.check_entity_graph(&mut report);
-            swap(model, &mut file);
-            result?;
-        }
-        Ok(())
+        )
     }
 
     pub(super) fn check_candidate<E>(
@@ -339,6 +289,7 @@ type Report<'a, E> = dyn FnMut(&str, &'static str, &str, DiagnosticKind) -> Resu
 pub(super) enum CheckPhase {
     ResourceFields,
     Remaining,
+    Graph,
 }
 
 fn is_resource_field(role: &str) -> bool {

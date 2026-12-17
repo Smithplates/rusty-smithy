@@ -44,6 +44,28 @@ other generated-name collisions and reserving the exact prelude namespace are
 local assembly policies. Public and private built-in IDs retain their duplicate
 diagnostics; rejected definitions cannot extend prelude visibility.
 
+## Graph diagnostics
+
+The Java pin can stop at a definition conflict. Rust checks every declaration's
+local references and compatibility, even beyond the graph budget. A conflict
+always rejects the model. Further graph errors are supplementary.
+
+- A document claims every conflicting ID it declares, including first and
+  identical declarations. An empty definition removes the previous edges.
+  Select all claims of a document together or none of them.
+- Retain stable context, such as a service above repeated operations, and
+  merge traits across files. For each kind with a conflict in a document,
+  take all its declarations of that kind together. This prevents a unique
+  resource or mixin from closing a cycle through an edge its file removed.
+- In input order, pack documents with disjoint claims into one pass. Prefer
+  uncovered documents next, then fill with compatible earlier files. Stop
+  when all documents have participated or after eight passes. Disjoint
+  changes share a pass instead of rescanning all services for each file.
+- Use the ordinary assembly checks for mixin cycles, dedicated I/O, entity
+  graphs and indexes on each selection. Never traverse a union of alternatives.
+  The budget and greedy ordering may omit downstream errors or change which
+  source is reported. These passes do not try every combination.
+
 ## Effective definitions
 
 The extended 2.0 fixture uses the [pinned protocol model](../protocol-index).
