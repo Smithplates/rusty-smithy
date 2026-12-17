@@ -581,12 +581,13 @@ fn assemble_model<'d, E>(
         }
     }
     effective.resolve_enums(&aggregates, &resolved, emit)?;
+    let (traits, defaults) = effective.into_traits();
     let mut model = Model {
         shapes: resolved,
         metadata: BTreeMap::new(),
-        traits: effective.into_traits(),
+        traits,
     };
-    model.check_aggregates(&aggregates, emit)?;
+    model.check_aggregates(&aggregates, &defaults, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }
