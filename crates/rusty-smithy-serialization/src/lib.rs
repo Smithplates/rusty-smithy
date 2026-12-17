@@ -53,7 +53,7 @@ fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String>
         }
     }
     model
-        .validate_aggregates()
+        .validate_aggregates_after_prelude_check()
         .map_err(|error| error.to_string())?;
     for (id, shape) in &model.shapes {
         if let ResolvedShape::Enum(kind, members) = shape {

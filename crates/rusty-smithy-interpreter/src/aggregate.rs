@@ -18,9 +18,23 @@ impl Model {
     /// Returns the first case-only ID collision, invalid member set, target type,
     /// default target or recursive definition.
     pub fn validate_aggregates(&self) -> Result<(), DiagnosticKind> {
+        self.validate_aggregate_constraints(true)
+    }
+
+    /// Check aggregate constraints after the caller has rejected reserved prelude
+    /// declarations with [`prelude::is_reserved_declaration`].
+    ///
+    /// # Errors
+    /// Returns the first case-only user ID collision, invalid member set, target
+    /// type, default target or recursive definition.
+    pub fn validate_aggregates_after_prelude_check(&self) -> Result<(), DiagnosticKind> {
+        self.validate_aggregate_constraints(false)
+    }
+
+    fn validate_aggregate_constraints(&self, check_prelude: bool) -> Result<(), DiagnosticKind> {
         let mut folded_ids = HashMap::new();
         for id in self.shapes.keys() {
-            if let Some(previous) = root_case_collision(id, &mut folded_ids) {
+            if let Some(previous) = root_case_collision(id, &mut folded_ids, check_prelude) {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
             if let Some((_, kind)) = self.aggregate_errors(id).into_iter().next() {

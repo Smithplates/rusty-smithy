@@ -325,7 +325,8 @@ fn index_declarations<'a, E>(
             let id = format!("{namespace}#{}", shape.name.value);
             let (kind, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !is_prelude_id(entry.key()) => {
-                    let Some(previous) = root_case_collision(entry.key(), &mut folded_ids) else {
+                    let Some(previous) = root_case_collision(entry.key(), &mut folded_ids, true)
+                    else {
                         let _ = entry.insert((file_index, shape));
                         continue;
                     };

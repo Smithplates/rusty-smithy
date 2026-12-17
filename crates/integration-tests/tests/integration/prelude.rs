@@ -85,11 +85,12 @@ fn rejects_case_insensitive_prelude_declaration(namespace: &str, name: &str, can
     );
 }
 
-#[test_case("smithy.api#Required"; "shape name case")]
-#[test_case("Smithy.API#required"; "namespace case")]
-#[test_case("Smithy.API#Required"; "namespace and shape name case")]
-#[test_case("smithy.api#traitdiffrule"; "private shape name case")]
-fn rejects_case_insensitive_prelude_declaration_in_serialization(id: &str) {
+#[test_case("smithy.api#Required", "smithy.api#required"; "shape name case")]
+#[test_case("Smithy.API#required", "smithy.api#required"; "namespace case")]
+#[test_case("Smithy.API#Required", "smithy.api#required"; "namespace and shape name case")]
+#[test_case("smithy.api#traitdiffrule", "smithy.api#TraitDiffRule"; "private shape name case")]
+#[test_case("smithy.api#TraitDiffRule", "smithy.api#TraitDiffRule"; "exact private ID")]
+fn rejects_reserved_prelude_declaration_in_serialization(id: &str, canonical: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{"{id}":{{"type":"string"}}}}}}"#);
     let expected = format!("invalid user shape ID: {id}");
     assert_eq!(from_json_ast(&json).unwrap_err(), expected);
@@ -99,6 +100,15 @@ fn rejects_case_insensitive_prelude_declaration_in_serialization(id: &str) {
         metadata: std::collections::BTreeMap::new(),
         traits: std::collections::BTreeMap::new(),
     };
+    let aggregate_result = if id == canonical {
+        Ok(())
+    } else {
+        Err(DiagnosticKind::ShapeCaseCollision(
+            id.into(),
+            canonical.into(),
+        ))
+    };
+    assert_eq!(model.validate_aggregates(), aggregate_result);
     assert_eq!(to_json_ast(&model).unwrap_err(), expected);
     assert_eq!(to_idl(&model).unwrap_err(), expected);
 }
