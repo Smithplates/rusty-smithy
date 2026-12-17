@@ -13,7 +13,7 @@ mod diagnostic;
 mod metadata;
 pub mod prelude;
 mod shape_id;
-use shape_id::resolve_relative_root;
+use shape_id::{is_member_id, resolve_relative_root};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -129,8 +129,8 @@ impl std::error::Error for AssemblyError {}
 ///
 /// # Errors
 ///
-/// Returns a located error for duplicate shape IDs, conflicting imports or
-/// declarations, unknown references, and conflicting metadata values.
+/// Returns a located error for duplicate shape IDs, member imports, conflicting
+/// imports or declarations, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
     assemble_model(files, &mut |diagnostic| Err(diagnostic.into()))
 }
@@ -278,7 +278,9 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                     ResolvedShape::Structure(fields)
                 }
             };
-            let _ = resolved.entry(id).or_insert(shape);
+            if !prelude::is_reserved_declaration(&id) {
+                let _ = resolved.entry(id).or_insert(shape);
+            }
         }
         warn_before(usize::MAX, emit)?;
     }
@@ -331,6 +333,14 @@ fn resolve_imports<'a, E>(
             continue;
         };
         let id = import.value.as_str();
+        if is_member_id(id) {
+            emit(Diagnostic {
+                kind: DiagnosticKind::MemberImport(id.to_owned()),
+                primary: SourceRange::new(source, &import.span),
+                related: None,
+            })?;
+            continue;
+        }
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         match imports.entry(name) {
             Entry::Occupied(entry) => {
@@ -384,7 +394,7 @@ fn resolve_target<E>(
             (text, id, classification, import)
         }
     };
-    let resolved = if id.contains('$') {
+    let resolved = if is_member_id(&id) {
         None
     } else {
         classification

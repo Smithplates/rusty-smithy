@@ -6,6 +6,10 @@ use rusty_smithy_ast::{ShapeKind, SpannedText};
 
 use crate::{Declarations, ImportBinding, RootKind, prelude};
 
+pub(super) fn is_member_id(id: &str) -> bool {
+    id.contains('$')
+}
+
 struct ShapeId<'a> {
     root: &'a str,
     member: Option<&'a str>,
@@ -20,19 +24,19 @@ impl<'a> ShapeId<'a> {
     }
 
     fn exists(&self, declarations: &Declarations<'_>) -> bool {
-        if let Some((_, shape)) = declarations.get(self.root) {
-            return self.member.is_none_or(|name| {
+        if let Some(shape) = prelude::lookup(self.root) {
+            return shape.is_public
+                && self
+                    .member
+                    .is_none_or(|name| shape.members.iter().any(|member| member.name == name));
+        }
+        declarations.get(self.root).is_some_and(|(_, shape)| {
+            self.member.is_none_or(|name| {
                 matches!(
                     &shape.kind, ShapeKind::Structure { members, .. }
                         if members.iter().any(|member| member.name.value == name)
                 )
-            });
-        }
-        prelude::lookup(self.root).is_some_and(|shape| {
-            shape.is_public
-                && self
-                    .member
-                    .is_none_or(|name| shape.members.iter().any(|member| member.name == name))
+            })
         })
     }
 }
