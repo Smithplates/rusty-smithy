@@ -394,7 +394,7 @@ impl<'a> Resolved<'a> {
             texts: HashSet::new(),
             has_null: false,
             has_unknown: false,
-            has_optional: self.optional.is_some(),
+            optional: self.optional,
         };
         for part in &self.parts {
             if let Some(text) = part.text(insensitive) {
@@ -413,22 +413,30 @@ struct ProjectionIndex<'a> {
     texts: HashSet<Cow<'a, str>>,
     has_null: bool,
     has_unknown: bool,
-    has_optional: bool,
+    optional: Option<Part<'a>>,
 }
 
 impl ProjectionIndex<'_> {
-    fn subset_of(&self, other: &Self) -> Option<bool> {
+    fn subset_of(&self, other: &Self, insensitive: bool) -> Option<bool> {
         // Any required value missing on the right disproves the subset.
         // Null never matches, including against another null.
         let known_subset = self.texts.is_subset(&other.texts);
+        let missing_text = || {
+            !known_subset
+                && other.optional.is_none_or(|part| {
+                    self.texts
+                        .difference(&other.texts)
+                        .any(|text| part.text_equals(text, insensitive) == Some(false))
+                })
+        };
         if self.has_null
             || !other.has_unknown
-                && !other.has_optional
-                && (!known_subset || self.has_unknown && other.texts.is_empty())
+                && (missing_text()
+                    || self.has_unknown && other.texts.is_empty() && other.optional.is_none())
         {
             return Some(false);
         }
-        (known_subset && !self.has_unknown && !self.has_optional).then_some(true)
+        (known_subset && !self.has_unknown && self.optional.is_none()).then_some(true)
     }
 }
 
@@ -488,10 +496,10 @@ impl Comparison<'_> {
                     return Some(unequal);
                 }
                 let b = rhs.index(self.insensitive);
-                let mut result = a.subset_of(&b);
+                let mut result = a.subset_of(&b, self.insensitive);
                 if result != Some(false) && self.operator != "{<}" {
                     let reverse = b
-                        .subset_of(&a)
+                        .subset_of(&a, self.insensitive)
                         .map(|matched| matched != (self.operator == "{<<}"));
                     result = super::local_result([result, reverse].into_iter(), false);
                 }
