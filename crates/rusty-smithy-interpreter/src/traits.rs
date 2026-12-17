@@ -103,9 +103,8 @@ pub(super) fn declaration_location(
     declarations: &Declarations<'_>,
     target: &str,
 ) -> Option<SourceRange> {
-    let root = target.split_once('$').map_or(target, |(root, _)| root);
     declarations
-        .get(root)
+        .get(ShapeId::split(target).root)
         .map(|d| SourceRange::new(d.source, &d.shape.name.span))
 }
 
