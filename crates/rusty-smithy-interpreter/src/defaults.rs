@@ -11,9 +11,9 @@ impl Model {
     /// # Errors
     /// Returns the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
-        let mut patterns = schema::Patterns::new();
+        let mut cache = schema::ValidationCache::default();
         for root in self.shapes.keys() {
-            self.visit_defaults(root, &mut patterns, |_, _, kind| match kind {
+            self.visit_defaults(root, &mut cache, |_, _, kind| match kind {
                 Kind::InvalidBlobEncoding(_) | Kind::ZeroDefaultOutOfRange(..) => Ok(()),
                 _ => Err(kind),
             })?;
@@ -28,12 +28,12 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let location = |id: &str| crate::traits::location(origins, id, ID);
-        let mut patterns = schema::Patterns::new();
+        let mut cache = schema::ValidationCache::default();
         for (root, source, origin) in ordered {
             let Origin::Named(shape) = origin else {
                 continue;
             };
-            self.visit_defaults(root, &mut patterns, |index, id, kind| {
+            self.visit_defaults(root, &mut cache, |index, id, kind| {
                 let primary = location(id).unwrap_or_else(|| {
                     let span = index
                         .and_then(|i| origin.local_member(&self.shapes[root], i))
@@ -58,12 +58,12 @@ impl Model {
     fn visit_defaults<'a, E>(
         &'a self,
         root: &str,
-        patterns: &mut schema::Patterns<'a>,
+        cache: &mut schema::ValidationCache<'a>,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
         if let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value, patterns)
+            && let Some(kind) = self.default_finding(root, root, value, cache)
         {
             report(None, root, kind)?;
         }
@@ -72,7 +72,7 @@ impl Model {
             let value = self.default_value(&id);
             let target = &member.target;
             let error = if matches!(shape, ResolvedShape::Structure(_)) {
-                self.member_default_error(&id, target, value, patterns)
+                self.member_default_error(&id, target, value, cache)
             } else {
                 value.map(|_| Kind::InvalidDefaultTarget(id.clone()))
             };
@@ -92,9 +92,9 @@ impl Model {
         id: &str,
         target: &str,
         value: Option<&Value>,
-        patterns: &mut schema::Patterns<'a>,
+        cache: &mut schema::ValidationCache<'a>,
     ) -> Option<Kind> {
-        let finding = value.and_then(|value| self.default_finding(id, target, value, patterns));
+        let finding = value.and_then(|value| self.default_finding(id, target, value, cache));
         if matches!(value, Some(Value::Null))
             || matches!(
                 finding,
@@ -120,7 +120,7 @@ impl Model {
         id: &str,
         target: &str,
         value: &Value,
-        patterns: &mut schema::Patterns<'a>,
+        cache: &mut schema::ValidationCache<'a>,
     ) -> Option<Kind> {
         let shape = self.shapes.get(target);
         let keyword = shape
@@ -145,7 +145,7 @@ impl Model {
         let member = (id != target).then(|| self.schema_traits(id));
         let reason = match schema::constraint_error(
             self,
-            patterns,
+            cache,
             keyword,
             value,
             self.schema_traits(target),

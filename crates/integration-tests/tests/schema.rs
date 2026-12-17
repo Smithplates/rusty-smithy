@@ -152,6 +152,7 @@ fn matches_java_severities_for_trait_fields_and_omitted_map() {
 #[test_case("@trait structure t { v: U }\nunion U { a: String }\n@t(v: {b:1})", "unknown union member"; "unknown alternative")]
 #[test_case("@trait structure t { v: E }\nintEnum E { A = 1\n}\n@t(v: 2)", "intEnum value"; "integer enum")]
 #[test_case("@trait list t { member: E }\nenum E { A = \"x\"\n}\n@t([\"A\"])", "enum value"; "string enum wire value")]
+#[test_case("@trait @enum([{value: \"ok\"}]) string t\n@t(\"bad\")", "smithy.api#enum"; "deprecated enum wire value")]
 #[test_case("@trait @range(max: 1.000000000000000001) bigDecimal t\n@t(1.000000000000000002)", "range max"; "decimal precision")]
 #[test_case("@trait @range(min: -1e100000000000000000000) bigDecimal t\n@t(-1e100000000000000000001)", "range min"; "huge negative magnitude")]
 #[test_case("@trait structure t { v: Num }\n@range(max:2) integer Num\n@t(v:3)", "range max"; "target range fallback")]

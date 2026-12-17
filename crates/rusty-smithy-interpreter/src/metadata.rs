@@ -168,28 +168,41 @@ pub(super) fn compare_values(left: &MetadataValue, right: &MetadataValue) -> Ord
 }
 
 #[derive(Debug)]
-struct NumberParts<'a> {
+pub(super) struct NumberParts<'a> {
     is_decimal: bool,
     is_negative: bool,
-    coefficient: String,
+    digits: String,
     exponent: &'a str,
+    exponent_sign: i8,
     power_offset: i128,
 }
 
 impl<'a> NumberParts<'a> {
-    fn split(number: &'a str) -> Self {
+    pub(super) fn split(number: &'a str) -> Self {
         let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, ""));
         let is_decimal = !exponent.is_empty() || mantissa.contains('.');
+        let exponent_digits = exponent
+            .strip_prefix(['+', '-'])
+            .unwrap_or(exponent)
+            .trim_start_matches('0');
         let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
         let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-        let coefficient = [whole, fraction].concat();
-        let without_trailing_zeros = coefficient.trim_end_matches('0');
-        let trailing_zeros = coefficient.len() - without_trailing_zeros.len();
+        let mut digits = [whole, fraction].concat();
+        let end = digits.trim_end_matches('0').len();
+        let trailing_zeros = digits.len() - end;
+        digits.truncate(end);
+        let leading_zeros = digits.len() - digits.trim_start_matches('0').len();
+        drop(digits.drain(..leading_zeros));
         Self {
             is_decimal,
             is_negative: mantissa.starts_with('-'),
-            coefficient,
-            exponent,
+            digits,
+            exponent: exponent_digits,
+            exponent_sign: if exponent.starts_with('-') && !exponent_digits.is_empty() {
+                -1
+            } else {
+                1
+            },
             power_offset: trailing_zeros as i128 - fraction.len() as i128,
         }
     }
@@ -211,9 +224,7 @@ pub(super) fn compare_numbers(left: &str, right: &str) -> Ordering {
 }
 
 impl NumberParts<'_> {
-    fn compare(&self, other: &Self) -> Ordering {
-        let left = self.coefficient.trim_matches('0');
-        let right = other.coefficient.trim_matches('0');
+    pub(super) fn compare(&self, other: &Self) -> Ordering {
         let sign = |negative, zero| {
             if zero {
                 0
@@ -223,48 +234,68 @@ impl NumberParts<'_> {
                 1
             }
         };
-        let a = sign(self.is_negative, left.is_empty());
-        let b = sign(other.is_negative, right.is_empty());
+        let a = sign(self.is_negative, self.digits.is_empty());
+        let b = sign(other.is_negative, other.digits.is_empty());
         if a != b || a == 0 {
             return a.cmp(&b);
         }
         // Compare decimal point positions, then significant digits.
-        let offset =
-            self.power_offset + left.len() as i128 - other.power_offset - right.len() as i128;
-        let magnitude =
-            compare_powers(self.exponent, other.exponent, offset).then_with(|| left.cmp(right));
+        let offset = self.power_offset + self.digits.len() as i128
+            - other.power_offset
+            - other.digits.len() as i128;
+        let magnitude = self
+            .compare_powers(other, offset)
+            .then_with(|| self.digits.cmp(&other.digits));
         if self.is_negative {
             magnitude.reverse()
         } else {
             magnitude
         }
     }
-}
 
-fn compare_powers(left: &str, right: &str, offset: i128) -> Ordering {
-    // Compare powers digit by digit, without parsing or expanding the exponents.
-    let width = left.len().max(right.len());
-    let mut carry = offset;
-    let mut nonzero = false;
-    for (left, right) in exponent_digits(left)
-        .zip(exponent_digits(right))
-        .take(width)
-    {
-        carry += left - right;
-        nonzero |= carry % 10 != 0;
-        carry = carry.div_euclid(10);
+    fn compare_powers(&self, other: &Self, offset: i128) -> Ordering {
+        let left_width = self.exponent.len();
+        let right_width = other.exponent.len();
+        let width = left_width.max(right_width);
+        if left_width.abs_diff(right_width) >= 2 {
+            let offset_width = offset
+                .unsigned_abs()
+                .checked_ilog10()
+                .map_or(0, |log| log as usize + 1);
+            // The shorter exponent and offset each have magnitude below 10^(width - 2).
+            // Their sum cannot cancel the wider exponent, at least 10^(width - 1).
+            if width >= offset_width + 2 {
+                return if left_width > right_width {
+                    self.exponent_sign.cmp(&0)
+                } else {
+                    0.cmp(&other.exponent_sign)
+                };
+            }
+        }
+
+        // Compare powers digit by digit, without parsing or expanding the exponents.
+        let mut carry = offset;
+        let mut nonzero = false;
+        for (left, right) in self
+            .exponent_digits()
+            .zip(other.exponent_digits())
+            .take(width)
+        {
+            carry += left - right;
+            nonzero |= carry % 10 != 0;
+            carry = carry.div_euclid(10);
+        }
+        carry.cmp(&0).then(nonzero.cmp(&false))
     }
-    carry.cmp(&0).then(nonzero.cmp(&false))
-}
 
-fn exponent_digits(exponent: &str) -> impl Iterator<Item = i128> {
-    let sign = if exponent.starts_with('-') { -1 } else { 1 };
-    exponent
-        .trim_start_matches(['+', '-'])
-        .bytes()
-        .rev()
-        .map(move |digit| sign * (i128::from(digit) - i128::from(b'0')))
-        .chain(std::iter::repeat(0))
+    fn exponent_digits(&self) -> impl Iterator<Item = i128> {
+        let sign = i128::from(self.exponent_sign);
+        self.exponent
+            .bytes()
+            .rev()
+            .map(move |digit| sign * (i128::from(digit) - i128::from(b'0')))
+            .chain(std::iter::repeat(0))
+    }
 }
 
 #[cfg(test)]
