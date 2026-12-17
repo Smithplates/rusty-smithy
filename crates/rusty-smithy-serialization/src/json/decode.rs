@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusty_smithy_ast::{EnumKind, Lifecycle, SimpleType};
 use rusty_smithy_interpreter::{
     MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedResource, ResolvedService,
-    ResolvedShape, Traits,
+    ResolvedShape, Traits, normalize_trait_value,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -256,6 +256,7 @@ impl<'a> InputObject<'a> {
         }
         let existing = traits.entry(target.to_owned()).or_default();
         for (id, value) in values {
+            let value = normalize_trait_value(&id, value);
             if existing.insert(id, value).is_some() {
                 return Err(format!("duplicate trait on {target}"));
             }

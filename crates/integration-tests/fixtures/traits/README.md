@@ -58,10 +58,27 @@ with `$version: "2.0"` and `namespace example.weather`:
 | `@trait structure t { v: U }` with `union U { a: String }` / `@t(v: {})` | Accept | Require exactly one alternative |
 | `@trait @length(max:1) string t` / `@t("🌷")` | Length 2 | Count one Unicode code point |
 | `@trait long t` / `@t(9223372036854775808)` | Accept | Reject signed 64-bit overflow |
+| `@range(min:1) integer N`, `@trait structure t { @range(min:0) v: N }` / `@t(v:0)` | Reject target range | Member range replaces target range |
+| `@trait bigInteger i` / `@i("9223372036854775808")`; `@trait bigDecimal d` / `@d("1.234567890123456789")` | Reject strings | Accept and compare exact numbers |
+| `@trait @length(max:1) blob t` / `@t("AA==")` | Length 4 | One decoded byte |
+| `@trait blob t` / `@t("not base64!")` | Accept | Reject invalid encoding |
+| `@trait @uniqueItems list t { member: Blob }` / `@t(["AA==", "AB"])` | Accept | Same decoded byte |
+| `@trait @uniqueItems list t { member: Timestamp }` / `@t([-0.5, "1969-12-31T23:59:59.500Z"])` | Accept | Same instant |
 
 Rust follows the [aggregate rules](https://smithy.io/2.0/spec/aggregate-types.html),
 [length units](https://smithy.io/2.0/spec/constraint-traits.html#length-trait)
-and [integer bounds](https://smithy.io/2.0/spec/simple-types.html#long).
+and [integer bounds](https://smithy.io/2.0/spec/simple-types.html#long), plus
+[member precedence](https://smithy.io/2.0/spec/model.html#scope-of-member-traits),
+[trait node mappings](https://smithy.io/2.0/spec/model.html#trait-node-values)
+and [value equality](https://smithy.io/2.0/spec/constraint-traits.html#value-equality).
+Blob defaults retain Java-compatible warning behavior.
+
+Both accept `@discriminated union U { a: V }` with `structure V {}` and
+resolve the omitted discriminator to `__type`; Java emits an unstable-trait
+warning. Both reject `@range(max:1)` on a float trait applied with `"Infinity"`
+or `"NaN"`, a pattern mismatch, and repeated identical `@uniqueItems` or `@auth`
+entries. Java applies both member and target patterns; Rust uses the member
+pattern when supplied. Rust evaluates ECMAScript patterns in Unicode mode.
 
 With the same probe header, `@mixin structure Fields { @required label: String }`,
 `@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`
