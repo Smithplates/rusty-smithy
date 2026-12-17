@@ -27,10 +27,10 @@ Rust 2.1 acceptance.
 | `Mixins` | [Parent spelling and effective diamond order][mixins] | [Empty list rejected at `]`][parser], [wrong kind, missing marker or cycle][mixins] |
 | `EnumShape`, `EnumTypeName`, `EnumShapeMembers`, `EnumShapeMember` | [String and integer value spelling and order][enums] | [Missing member and invalid assignments][enums] |
 | `ValueAssignment` | [Assignment vs omitted default][defaults] | [Missing value or invalid placement][defaults] |
-| `AggregateShape`, `AggregateTypeName`, `ShapeMembers`, `ShapeMember`, `ExplicitShapeMember`, `MemberTarget` | [Structure spans][shapes], [union reload][aggregates], [Rust-only value-first map order through IDL and JSON][aggregates] | [Malformed aggregate members][aggregates], [duplicate at end of wide structure][shapes] |
+| `AggregateShape`, `AggregateTypeName`, `ShapeMembers`, `ShapeMember`, `ExplicitShapeMember` | 2.0 `ShapeId` targets: [structure spans][shapes], [union reload][aggregates], [Rust-only value-first map order through IDL and JSON][aggregates] | [Malformed aggregate members][aggregates], [duplicate at end of wide structure][shapes] |
 | `ForResource`, `ElidedShapeMember` | [Named and inline bindings with `$id` ranges][bindings] | [Detached `$`, member-qualified resource or redundant target][bindings] |
-| **Preview:** `MemberIndex` | [Digits, traits and elision ranges][parser] | [Zero, exponent, missing space and misplaced trait][parser] |
-| **Preview:** `InlineListTarget`, `InlineMapTarget` | [Nested target spans][parser], [shared resolved edges from fixture ASTs][inline] | [Fourth level and invalid map syntax][parser] |
+| **Preview:** `MemberIndex` | [Digits, traits and elision ranges][parser] | [Zero, exponent, missing space and misplaced trait][parser], [public version gate][indexes] |
+| **Preview:** `MemberTarget`, `InlineListTarget`, `InlineMapTarget` | [Nested target spans][parser], [shared resolved edges from fixture ASTs][inline] | [Fourth level and invalid map syntax][parser], [public list and map gates][inline] |
 | `EntityShape`, `EntityTypeName` | [Resource key decoding, AST order and spans][entities]; [resolved service fields and model round trips][entities] | [Invalid entity properties and relationships][entities] |
 | `OperationShape`, `OperationBody`, `OperationProperty`, `OperationInput`, `OperationOutput`, `OperationErrors`, `InlineAggregateShape` | [Named output, inline input and ordered error references][operations] | [Split `:=`, duplicate property and member-qualified error][operations] |
 | `TraitStatements`, `Trait`, `TraitBody`, `TraitStructure`, `TraitNode` | [Documentation, omitted arguments, shorthand and full nodes][traits] | [Mixed arguments and missing close][traits] |
@@ -60,6 +60,7 @@ Rust 2.1 acceptance.
 [entities]: ../../tests/integration/entities.rs
 [enums]: ../../tests/integration/enums.rs
 [headers]: ../../tests/integration/headers.rs
+[indexes]: ../../tests/integration/indexes.rs
 [inline]: ../../tests/integration/inline.rs
 [java-aggregates]: ../aggregates/README.md
 [lexer]: ../../../rusty-smithy-parser/src/lexer.rs
