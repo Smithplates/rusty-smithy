@@ -1,9 +1,9 @@
 //! Guards on shared client/server choices for unresolved error endpoints.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::{ErrorEvidence as Evidence, ErrorState, ErrorValue};
+use super::{ErrorEvidence as Evidence, ErrorState, ErrorValue, Shared};
 
 type Pin = (usize, usize);
 type Pins = Rc<Vec<Pin>>;
@@ -84,16 +84,251 @@ impl Guard {
         }
     }
 
-    // Only project exclusions once all predicates on this path have met.
-    // Ordinary negation tolerates an uncertain exclusion on its own.
-    pub(super) fn coverage(&self) -> Witness {
-        let Some(exclusion) = &self.exclusion else {
-            return self.positive.clone();
+    fn requirements(&self) -> Option<[&[Pin]; 3]> {
+        let positive = self.positive.requirements()?;
+        self.exclusion
+            .as_ref()
+            .map_or(Some([positive, &[], &[]]), |exclusion| {
+                Some([
+                    positive,
+                    exclusion.possible.requirements()?,
+                    exclusion.definite.requirements()?,
+                ])
+            })
+    }
+}
+
+// Condition trees share guarded continuations. Joining a prefix to a
+// shared choice never distributes over all the suffix's alternatives.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Condition {
+    Leaf(Guard),
+    Any(Disjunction),
+    All(Disjunction),
+}
+
+type Disjunction = Shared<Vec<Condition>>;
+type Projections = BTreeMap<(*const Vec<Condition>, Evidence), (Disjunction, Witness)>;
+
+#[derive(Default)]
+pub(super) struct Coverage {
+    // Keep the disjunction alive as long as its address is a cache key.
+    projections: Projections,
+}
+
+impl Condition {
+    pub(super) fn positive(witness: Witness) -> Self {
+        Self::Leaf(Guard::positive(witness))
+    }
+
+    pub(super) fn unrestricted(&self) -> Option<&Witness> {
+        match self {
+            Self::Leaf(guard) => guard.unrestricted(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn and(&self, suffix: &Self, mode: Evidence) -> Self {
+        match (self.unrestricted(), suffix.unrestricted()) {
+            (Some(Witness::Fail), _) | (_, Some(Witness::Fail)) => Self::positive(Witness::Fail),
+            (Some(Witness::Pass), _) => suffix.clone(),
+            (_, Some(Witness::Pass)) => self.clone(),
+            _ => match (self, suffix) {
+                (Self::Leaf(left), Self::Leaf(right)) => Self::Leaf(left.and(right, mode)),
+                _ => Self::all(self.factors().iter().chain(suffix.factors()).cloned()),
+            },
+        }
+    }
+
+    fn factors(&self) -> &[Self] {
+        match self {
+            Self::All(factors) => factors,
+            _ => std::slice::from_ref(self),
+        }
+    }
+
+    fn all(factors: impl IntoIterator<Item = Self>) -> Self {
+        // An iteration may reapply an earlier guard in a different order.
+        // Compare the conjunction by its distinct factors, not by its path.
+        let mut factors: Vec<_> = factors.into_iter().collect();
+        factors.sort_unstable();
+        factors.dedup();
+        match factors.as_slice() {
+            [] => Self::positive(Witness::Pass),
+            [only] => only.clone(),
+            _ => Self::All(Shared(Rc::new(factors))),
+        }
+    }
+
+    pub(super) fn any(conditions: impl IntoIterator<Item = Self>) -> Self {
+        let mut conditions = conditions.into_iter().peekable();
+        let Some(first) = conditions.next() else {
+            return Self::positive(Witness::Fail);
         };
-        if self.positive == Witness::Pass && exclusion.possible != Witness::Fail {
-            Witness::Pass
+        if conditions.peek().is_none() {
+            return first;
+        }
+        let mut candidates = vec![first];
+        candidates.extend(conditions);
+        let mut seen = BTreeSet::new();
+        let mut arms = Vec::new();
+        while let Some(condition) = candidates.pop() {
+            match condition.unrestricted() {
+                Some(Witness::Pass) => return condition,
+                Some(Witness::Fail) => continue,
+                _ => {}
+            }
+            if let Self::Any(disjunction) = &condition {
+                // Flatten OR only, visiting a shared disjunction once.
+                if seen.insert(disjunction.clone()) {
+                    candidates.extend(disjunction.iter().cloned());
+                }
+            } else {
+                arms.push(condition);
+            }
+        }
+        let mut shared = BTreeMap::<Disjunction, Vec<Self>>::new();
+        let mut factored = Vec::new();
+        for condition in Self::absorb(arms) {
+            if let Self::All(factors) = &condition
+                && let Some((index, Self::Any(suffix))) = factors.iter().enumerate().next_back()
+            {
+                // (a AND suffix) OR (b AND suffix) needs one suffix.
+                shared
+                    .entry(suffix.clone())
+                    .or_default()
+                    .push(Self::all(factors[..index].iter().cloned()));
+            } else {
+                factored.push(condition);
+            }
+        }
+        for (suffix, prefixes) in shared {
+            factored.push(Self::any(prefixes).and(&Self::Any(suffix), Evidence::Ordinary));
+        }
+        let mut arms = Self::absorb(factored);
+        match arms.len() {
+            0 => Self::positive(Witness::Fail),
+            1 => arms.pop().unwrap_or_else(|| Self::positive(Witness::Fail)),
+            _ => Self::Any(Shared(Rc::new(arms))),
+        }
+    }
+
+    fn absorb(mut arms: Vec<Self>) -> Vec<Self> {
+        arms.sort_unstable();
+        arms.dedup();
+        if arms.len() < 2 {
+            return arms;
+        }
+        let mut redundant = BTreeSet::new();
+        let mut requirements = BTreeMap::<usize, Vec<(usize, [&[Pin]; 3])>>::new();
+        let mut conjunctions = BTreeMap::<usize, Vec<&[Self]>>::new();
+        let mut covered = BTreeMap::new();
+        for (index, arm) in arms.iter().enumerate() {
+            match arm {
+                Self::Leaf(guard) => {
+                    if let Some(required) = guard.requirements() {
+                        let count = required.iter().map(|pins| pins.len()).sum();
+                        requirements
+                            .entry(count)
+                            .or_default()
+                            .push((index, required));
+                    }
+                }
+                Self::All(factors) => {
+                    let absorbed = factors.iter().any(|factor| match factor {
+                        Self::Any(choices) => {
+                            *covered.entry(Rc::as_ptr(&choices.0)).or_insert_with(|| {
+                                choices
+                                    .iter()
+                                    .all(|choice| arms.binary_search(choice).is_ok())
+                            })
+                        }
+                        _ => arms.binary_search(factor).is_ok(),
+                    });
+                    if absorbed
+                        || conjunctions.range(..factors.len()).any(|(_, shorter)| {
+                            shorter.iter().any(|term| {
+                                term.iter()
+                                    .all(|factor| factors.binary_search(factor).is_ok())
+                            })
+                        })
+                    {
+                        let _ = redundant.insert(index);
+                    } else {
+                        conjunctions.entry(factors.len()).or_default().push(factors);
+                    }
+                }
+                Self::Any(_) => {}
+            }
+        }
+        for (&count, candidates) in &requirements {
+            for &(index, required) in candidates {
+                if requirements.range(..count).any(|(_, shorter)| {
+                    shorter.iter().any(|(_, shared)| {
+                        shared.iter().zip(required).all(|(pins, other)| {
+                            pins.iter().all(|pin| other.binary_search(pin).is_ok())
+                        })
+                    })
+                }) {
+                    let _ = redundant.insert(index);
+                }
+            }
+        }
+        arms.into_iter()
+            .enumerate()
+            .filter_map(|(index, arm)| (!redundant.contains(&index)).then_some(arm))
+            .collect()
+    }
+
+    pub(super) fn coverage(&self, cache: &mut Coverage) -> Witness {
+        // An ordinary exclusion is enough only on a path whose positive
+        // guards all pass. Otherwise contribute definite coverage.
+        if self.project(Evidence::Possible, cache) == Witness::Fail {
+            self.project(Evidence::Definite, cache)
         } else {
-            self.positive.and(&exclusion.definite, Evidence::Definite)
+            Witness::Pass
+        }
+    }
+
+    fn project(&self, mode: Evidence, cache: &mut Coverage) -> Witness {
+        match self {
+            Self::Leaf(guard) if mode == Evidence::Possible => {
+                if guard.positive == Witness::Pass {
+                    guard
+                        .exclusion
+                        .as_ref()
+                        .map_or(Witness::Pass, |e| e.possible.clone())
+                } else {
+                    Witness::Fail
+                }
+            }
+            Self::Leaf(guard) => guard.exclusion.as_ref().map_or_else(
+                || guard.positive.clone(),
+                |e| guard.positive.and(&e.definite, mode),
+            ),
+            Self::Any(arms) => {
+                let key = (Rc::as_ptr(&arms.0), mode);
+                if let Some((_, witness)) = cache.projections.get(&key) {
+                    return witness.clone();
+                }
+                let witness = Witness::union(arms.iter().map(|arm| arm.project(mode, cache)), mode);
+                drop(
+                    cache
+                        .projections
+                        .insert(key, (arms.clone(), witness.clone())),
+                );
+                witness
+            }
+            Self::All(factors) => {
+                let mut remaining = Witness::Pass;
+                for factor in factors.iter() {
+                    remaining = remaining.and(&factor.project(mode, cache), mode);
+                    if remaining == Witness::Fail {
+                        break;
+                    }
+                }
+                remaining
+            }
         }
     }
 }
@@ -106,6 +341,15 @@ impl Witness {
             Some(false)
         } else {
             None
+        }
+    }
+
+    fn requirements(&self) -> Option<&[Pin]> {
+        match self {
+            Self::Pass => Some(&[]),
+            Self::Pin(pin) => Some(std::slice::from_ref(pin)),
+            Self::All(pins) => Some(pins),
+            _ => None,
         }
     }
 
@@ -193,9 +437,19 @@ impl Witness {
         }
         if required(self) {
             let pins = self.terms().next().unwrap_or_default();
-            if other
-                .terms()
-                .any(|term| term.iter().all(|pin| pins.binary_search(pin).is_ok()))
+            let singles = other.singles();
+            let (needles, haystack) = if pins.len() <= singles.len() {
+                (pins, singles)
+            } else {
+                (singles, pins)
+            };
+            if needles
+                .iter()
+                .any(|pin| haystack.binary_search(pin).is_ok())
+                || other
+                    .conjunctions()
+                    .iter()
+                    .any(|term| term.iter().all(|pin| pins.binary_search(pin).is_ok()))
             {
                 return self.clone();
             }
@@ -451,7 +705,8 @@ impl Alternatives {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorValue, Evidence, MIXED_LIMIT, Witness};
+    use super::{Condition, Coverage, ErrorValue, Evidence, Guard, MIXED_LIMIT, Shared, Witness};
+    use std::rc::Rc;
 
     #[test]
     fn mixed_overflow_keeps_required_pins_without_proving_a_match() {
@@ -467,5 +722,59 @@ mod tests {
         let possible = required.and(&alternatives, Evidence::Possible);
         assert!(possible == required);
         assert!(possible.under((0, ErrorValue::Client), Evidence::Possible) == Witness::Fail);
+    }
+
+    #[test]
+    fn regrouped_disjunction_absorbs_repeated_guards() {
+        let exclude = |id| {
+            let allowed = Witness::Pin((id, 0));
+            Condition::Leaf(Guard::exclusion(allowed.clone(), allowed))
+        };
+        let (a, b, c) = (exclude(0), exclude(1), exclude(2));
+        let ab = Condition::any([a.clone(), b.clone()]);
+        let bc = Condition::any([b.clone(), c.clone()]);
+        let all = Condition::any([a.clone(), bc.clone()]);
+        let repeated_leaf = a.and(&b, Evidence::Ordinary);
+        let repeated_factor = ab.and(&bc, Evidence::Ordinary);
+        assert!(all == Condition::any([ab, c, repeated_leaf, repeated_factor]));
+    }
+
+    #[test]
+    fn flattening_visits_a_shared_disjunction_once() {
+        let a = Condition::positive(Witness::Pin((0, 0)));
+        let b = Condition::positive(Witness::Pin((1, 0)));
+        let expected = Condition::any([a.clone(), b.clone()]);
+        let mut shared = expected.clone();
+        for _ in 0..32 {
+            shared = Condition::Any(Shared(Rc::new(vec![shared.clone(), shared])));
+        }
+        assert!(Condition::any([shared, a]) == expected);
+    }
+
+    #[test]
+    fn shared_suffix_retains_one_leaf_per_input_and_exit() {
+        let exclude = |id, value| {
+            let allowed = Witness::Pin((id, value));
+            Condition::Leaf(Guard::exclusion(allowed.clone(), allowed))
+        };
+        for count in [256, 512, 1024] {
+            let suffix = Condition::any((0..count).map(|id| exclude(id, 0)));
+            let joined = Condition::any(
+                (0..count).map(|id| exclude(id, 1).and(&suffix, Evidence::Ordinary)),
+            );
+            let Condition::All(join) = &joined else {
+                panic!("expected one conjunction for the shared continuation");
+            };
+            let [Condition::Any(first), Condition::Any(second)] = join.as_slice() else {
+                panic!("expected separate alternatives for inputs and exits");
+            };
+            let Condition::Any(original) = suffix else {
+                panic!("expected guarded suffix alternatives");
+            };
+            assert!(Rc::ptr_eq(&first.0, &original.0) || Rc::ptr_eq(&second.0, &original.0));
+            assert_eq!(first.len(), count);
+            assert_eq!(second.len(), count);
+            assert!(joined.coverage(&mut Coverage::default()) == Witness::Pass);
+        }
     }
 }

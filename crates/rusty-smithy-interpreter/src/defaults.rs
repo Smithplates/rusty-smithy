@@ -361,7 +361,12 @@ impl Sources {
             || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
     }
 
-    fn is_effective_default_known(&self, root: &str, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
+    fn is_effective_default_known(
+        &self,
+        root: &str,
+        id: &str,
+        cache: &schema::ValidationCache<'_>,
+    ) -> bool {
         self.is_merged_default_known(root, id) && !cache.constraint_status(id).is_unavailable(ID)
     }
 
