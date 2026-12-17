@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -547,6 +547,7 @@ fn index_declarations<'a, E>(
 
 struct FileState<'d> {
     namespace: &'d str,
+    omitted: &'d BTreeSet<String>,
     imports: BTreeMap<&'d str, ImportBinding<'d>>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -554,6 +555,7 @@ struct FileState<'d> {
 fn collect_file_state<'d, E>(
     files: &[(&'d str, &'d Document)],
     declarations: &Declarations<'_>,
+    omitted: &'d BTreeSet<String>,
     mixins: &mut BTreeMap<String, Vec<String>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Vec<FileState<'d>>, E> {
@@ -568,9 +570,11 @@ fn collect_file_state<'d, E>(
                 emit(diagnostic)?;
             }
         }
-        let scope = Scope::File {
+        let state = FileState {
             namespace,
-            imports: &imports,
+            omitted,
+            imports,
+            diagnostics,
         };
         for (shape, _) in top_level_shapes(document).flat_map(operation::definitions) {
             if shape.mixins.is_empty() {
@@ -581,25 +585,18 @@ fn collect_file_state<'d, E>(
                 .get(&id)
                 .is_some_and(|d| d.is_first(file_index, shape))
             {
-                let parents = scope.parents(shape, declarations);
+                let parents = state.scope().parents(shape, declarations);
                 drop(mixins.insert(id, parents));
             }
         }
-        file_state.push(FileState {
-            namespace,
-            imports,
-            diagnostics,
-        });
+        file_state.push(state);
     }
     Ok(file_state)
 }
 
 impl FileState<'_> {
     fn scope(&self) -> Scope<'_> {
-        Scope::File {
-            namespace: self.namespace,
-            imports: &self.imports,
-        }
+        Scope::File(self)
     }
 
     fn resolver<'a, 'd>(
@@ -798,17 +795,18 @@ fn assemble_model<'d, E>(
     if index.0.values().any(|d| !d.repeats.is_empty()) {
         return reconcile::validate(files, index, emit);
     }
-    assemble_pass(files, index, None, emit)
+    assemble_pass(files, index, &BTreeSet::new(), None, emit)
 }
 
 fn assemble_pass<'d, E>(
     files: &[(&'d str, &'d Document)],
     (mut declarations, folded_ids): reconcile::Index<'d>,
+    omitted: &'d BTreeSet<String>,
     mut graph: Option<reconcile::EntityChecks<'_>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
     let mut raw_mixins = BTreeMap::new();
-    let file_state = collect_file_state(files, &declarations, &mut raw_mixins, emit)?;
+    let file_state = collect_file_state(files, &declarations, omitted, &mut raw_mixins, emit)?;
     let mut parents = mixins::unique_parents(&raw_mixins);
     let order = mixins::index(&mut parents, &mut declarations, emit)?;
     reconcile::propagate_omissions(&mut graph, &order, &parents);
@@ -1279,7 +1277,6 @@ impl<'d> FileResolver<'_, 'd> {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (String, bool) {
         let namespace = self.state.namespace;
-        let imports = &self.state.imports;
         let (target, root, import) = if is_absolute {
             (
                 text.value.clone(),
@@ -1288,13 +1285,12 @@ impl<'d> FileResolver<'_, 'd> {
             )
         } else if is_inline_leaf && let Some((name, member)) = text.value.split_once('$') {
             // Qualify the rejected ID and retain the import span without looking up the member.
-            let (mut id, _, import) =
-                resolve_relative_root(name, namespace, imports, self.declarations);
+            let (mut id, _, import) = resolve_relative_root(name, self.state, self.declarations);
             id.push('$');
             id.push_str(member);
             (id, None, import)
         } else {
-            resolve_relative_root(&text.value, namespace, imports, self.declarations)
+            resolve_relative_root(&text.value, self.state, self.declarations)
         };
         let kind = match root.filter(|_| !is_member_id(&target)) {
             Some(_)

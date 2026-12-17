@@ -81,7 +81,10 @@ always rejects the model. Further graph errors are supplementary.
   If the omitted declaration is an operation named `String`, a resource
   `read: String` must also defer unused-property checks rather than treat the
   binding as pointing to the prelude string. Java and Rust report only the
-  conflict on `P` in both orders.
+  conflict on `P` in both orders. This also holds for `string String` beside
+  `string P` / `integer P` when parent and child resource identifiers use
+  `String` and `example#String` in namespace `example`. Omitted local names
+  still shadow the prelude throughout the reduced graph.
 - In input order, pack documents with disjoint claims into one pass. Prefer
   uncovered documents next, then fill with compatible earlier files. Stop
   when all documents have participated or after eight passes. Disjoint
@@ -122,6 +125,8 @@ Further probes on the same Java pin:
 | 2.0 | `structure S {}` / `structure S with [M] {}` with unmarked `structure M { x: String }` | `Model` conflict in both orders | `NotAMixin` at the `with` target and `IncompatibleShape` in both orders |
 | 2.0 | Identical `structure S with [M] {}` with an unrelated mixin cycle | Cycle errors and an equivalent-duplicate note for `S` | `MixinCycle`; no `IncompatibleShape` for `S` |
 | 2.0 | Repeat `@mixin structure A with [B] {}` while `@mixin structure B with [A] { x: String }` closes a cycle | Cycle errors at all three declarations | `MixinCycle` at the back edge; no `IncompatibleShape` in either order |
+| 2.0 | Same cycle with `{$x}` in both declarations of `A` | Three cycle errors | `MixinCycle` and two `MissingElision` errors in either order |
+| 2.0 | Repeat `S with [M N] {}` with `M.x: String` and `N.x: Integer`, or override `M.x` with `Integer` / `smithy.api#Integer` | Two member conflicts, no definition conflict | One `MixinConflict` in either order; changing one override to `Boolean` adds a second member conflict and a definition conflict on both implementations |
 | 2.0 | `S with [M] { x: String }` / `S with [M] { x: Integer }`, with an unrelated mixin cycle | Cycle errors and a definition conflict for `S` | `MixinCycle` and `IncompatibleShape` in both orders |
 | 2.0 | `S with [M] {}` / `S { X: String }` when `M` has `x: String` | `Model` conflict in both orders | `ShapeIdConflict` links the explicit and inherited names, plus `IncompatibleShape` |
 | 2.0 | `S with [M] { x: Integer }` / `S with [N M] {}` where `M.x` is `String` and `N.x` is `Boolean` | Two member conflicts in both orders | Two `MixinConflict` diagnostics at the respective `with` targets, plus `IncompatibleShape` |
