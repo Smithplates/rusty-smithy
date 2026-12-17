@@ -565,7 +565,7 @@ fn check_mixin_markers(
                     && sources
                         .incomplete_traits
                         .get(target)
-                        .is_some_and(|traits| traits.contains_key(id)))
+                        .is_some_and(|ids| ids.contains(id)))
         },
         |id| operation::is_operation(id, declarations),
         |id, kind| {
@@ -592,8 +592,10 @@ fn check_mixin_markers(
 #[derive(Default)]
 struct ValidationSources {
     origins: traits::Origins,
-    incomplete_traits: traits::IncompleteTraits,
+    incomplete_traits: HashMap<String, HashSet<String>>,
+    evidence: Vec<(String, String, traits::TraitEvidence)>,
     provisional_constraints: HashMap<String, HashSet<&'static str>>,
+    uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     indexes: indexes::IndexLocations,
@@ -610,23 +612,18 @@ impl ValidationSources {
                 .incomplete_traits
                 .entry(target)
                 .or_default()
-                .entry(id.into())
-                .or_insert(None);
+                .insert(id.into());
         } else {
             self.dispute_index_trait(id, target);
         }
     }
 
     fn record_failure(&mut self, id: &str, target: String) {
-        let failed = match id {
-            defaults::ID => &mut self.defaults.unresolved,
-            ENUM_VALUE => &mut self.defaults.failed_enum_values,
-            _ => {
-                self.dispute_index_trait(id, target);
-                return;
-            }
-        };
-        let _ = failed.insert(target);
+        if id == defaults::ID {
+            let _ = self.defaults.unresolved.insert(target);
+        } else {
+            self.dispute_trait(id, target);
+        }
     }
 
     fn dispute_index_trait(&mut self, id: &str, target: String) {
@@ -889,8 +886,8 @@ fn validate_expansion<'a, E>(
         aggregate.align_members(&model.shapes);
     }
     let defaults = &sources.defaults;
-    model.infer_enum_values(&defaults.failed_enum_values, &defaults.incomplete_mixins);
-    let checked = model.check_enums(ordered, &sources.enum_values, defaults, emit)?;
+    model.infer_enum_values(sources);
+    let checked = model.check_enums(ordered, sources, emit)?;
     let case_conflicts = model.check_aggregates(ordered, defaults, emit)?;
     model.check_defaults(ordered, sources, &checked, emit)?;
     Ok(ExpansionChecks {
