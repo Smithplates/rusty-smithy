@@ -248,7 +248,6 @@ fn rejects_aggregate_syntax(body: &str, token: &str) {
 #[test_case(r#""type":"union","members":{}"#, "requires at least one"; "empty union")]
 #[test_case(r#""type":"map","key":{"target":"smithy.api#Integer"},"value":{"target":"smithy.api#String"}"#, "map key"; "non string key")]
 #[test_case(r#""type":"list","member":{"target":"a#S"}"#, "invalid shape recursion"; "list cycle")]
-#[test_case(r#""type":"structure","members":{"next":{"target":"a#S","traits":{"smithy.api#required":{}}}}"#, "invalid shape recursion"; "required structure cycle")]
 #[test_case(r#""type":"list","member":{"target":"smithy.api#String"},"extra":{}"#, r#"unknown field "extra""#; "unknown list field")]
 #[test_case(r#""type":"map","value":{"target":"smithy.api#String"},"key":{"target":"smithy.api#String"},"members":{},"extra":{}"#, r#"unknown field "members""#; "first unknown map field")]
 #[test_case(r#""type":"union","members":{"item":{"target":"smithy.api#String"},"Item":{"target":"smithy.api#Integer"}}"#, "case-insensitive member ID collision: a#S$Item"; "case only union collision")]

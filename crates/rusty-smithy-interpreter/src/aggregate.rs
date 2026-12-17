@@ -400,19 +400,29 @@ fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet
     let mut visited = HashSet::new();
     let mut finished = Vec::new();
     let mut stack = Vec::new();
+    let children = |id| {
+        edges
+            .get(id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .rev()
+            .copied()
+    };
     for &root in edges.keys() {
-        stack.push((root, false));
-        while let Some((id, leaving)) = stack.pop() {
-            if leaving {
-                finished.push(id);
-            } else if visited.insert(id) {
-                stack.push((id, true));
-                if let Some(children) = edges.get(id) {
-                    for &child in children {
-                        reverse.entry(child).or_default().push(id);
-                        stack.push((child, false));
-                    }
+        if !visited.insert(root) {
+            continue;
+        }
+        stack.push((root, children(root)));
+        // Suspend each vertex at its next edge until its descendants finish.
+        while let Some((id, next)) = stack.last_mut() {
+            if let Some(child) = next.next() {
+                reverse.entry(child).or_default().push(*id);
+                if visited.insert(child) {
+                    stack.push((child, children(child)));
                 }
+            } else {
+                finished.push(*id);
+                let _ = stack.pop();
             }
         }
     }
