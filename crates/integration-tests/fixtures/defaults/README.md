@@ -40,7 +40,11 @@ Differences observed with `$version: "2.0"`:
   `"Infinity"`, `"-Infinity"`, and `"NaN"`.
 
 Both report one target error for `field: Op = null` when `Op` is an
-operation. Rust highlights the target reference.
+operation, and for `field: Count = false` when `Count` defines a trait.
+Rust highlights the target reference. Rust reports `UnknownTarget` for
+cross-namespace references to private prelude shapes regardless of the
+default. Java reports `DefaultTrait` for `"HEADER"` and `PrivateAccess` for
+`"header"`, the wire value of `smithy.api#HttpApiKeyLocations$HEADER`.
 
 Validation covers target types and root defaults. General constraint traits
 and format overrides are outside this increment.

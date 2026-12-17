@@ -155,20 +155,59 @@ fn equivalent_to_annotation(target: &str, value: &str) {
     );
 }
 
-#[test_case("null"; "null override")]
-#[test_case("1"; "non-null default")]
-fn operation_member_target_reports_only_resolution(value: &str) {
-    let source = format!(
-        "$version: \"2.0\"\nnamespace a\noperation Op {{}}\nstructure S {{ field: Op = {value}\n}}"
-    );
+#[test_case("operation Op {}\nstructure S { field: Op = null\n}", "Op", &Kind::InvalidMemberTarget("a#Op".into()), None; "operation null override")]
+#[test_case("operation Op {}\nstructure S { field: Op = 1\n}", "Op", &Kind::InvalidMemberTarget("a#Op".into()), None; "operation non-null default")]
+#[test_case("@trait integer Count\nstructure S { field: Count = false\n}", "Count", &Kind::TraitTarget("a#Count".into()), None; "trait definition")]
+#[test_case("use b#Count\noperation Run { input := { field: Count\n} }", "Count", &Kind::TraitTarget("b#Count".into()), Some("b#Count"); "inline imported trait inheritance")]
+#[test_case("structure S { field: smithy.api#HttpApiKeyLocations = \"HEADER\"\n}", "smithy.api#HttpApiKeyLocations", &Kind::UnknownTarget("smithy.api#HttpApiKeyLocations".into()), None; "private catalog enum")]
+#[test_case("structure S { field: smithy.api#TraitDiffRule = null\n}", "smithy.api#TraitDiffRule", &Kind::UnknownTarget("smithy.api#TraitDiffRule".into()), None; "private catalog structure")]
+fn rejected_member_target_reports_only_resolution(
+    body: &str,
+    target: &str,
+    kind: &Kind,
+    import: Option<&str>,
+) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
-    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    let library =
+        parse_document("$version: \"2.0\"\nnamespace b\n@trait @default(3) integer Count").unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc), ("library", &library)]);
     assert!(report.model.is_none());
     let [error] = report.diagnostics.as_slice() else {
         panic!("expected one diagnostic: {:?}", report.diagnostics);
     };
-    assert_eq!(error.kind, Kind::InvalidMemberTarget("a#Op".into()));
-    assert_eq!(&source[error.primary.span.clone()], "Op");
+    assert_eq!(&error.kind, kind);
+    assert_eq!(error.primary.source, "invalid");
+    assert_eq!(&source[error.primary.span.clone()], target);
+    assert_eq!(
+        error.related.as_ref().map(|range| {
+            assert_eq!(range.source, "invalid");
+            &source[range.span.clone()]
+        }),
+        import
+    );
+}
+
+#[test]
+fn checks_eligible_defaults_after_target_diagnostics_in_source_order() {
+    let source = "$version: \"2.0\"\nnamespace a\n@trait integer Count\n\
+                  structure S {\n z: Integer = false\n rejected: Count = false\n a: Boolean = 1\n}";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none());
+    let findings: Vec<_> = report
+        .diagnostics
+        .into_iter()
+        .map(|error| (error.kind, &source[error.primary.span]))
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            (Kind::TraitTarget("a#Count".into()), "Count"),
+            (Kind::InvalidDefaultValue("a#S$z".into()), "false"),
+            (Kind::InvalidDefaultValue("a#S$a".into()), "1"),
+        ]
+    );
 }
 
 #[test_case("Timestamp", "\"2000-01-01T12:15:60Z\""; "misplaced leap second")]

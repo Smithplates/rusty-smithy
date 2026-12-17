@@ -5,8 +5,8 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, FileResolver, Model, ResolvedMember, ResolvedShape, ShapeId,
-    SourceRange, Traits, UNIT, prelude,
+    Diagnostic, DiagnosticKind, Emit, FileResolver, MemberResolution, Model, ResolvedShape,
+    ShapeId, SourceRange, Traits, UNIT, prelude,
 };
 
 const INPUT: &str = "smithy.api#input";
@@ -130,7 +130,7 @@ pub(super) fn resolve<'d, E>(
     properties: &'d [OperationProperty],
     file: &FileResolver<'_, '_>,
     used: &mut IoUses,
-    inline_shape: &mut impl FnMut(String, &'d Shape, Vec<ResolvedMember>),
+    inline_shape: &mut impl FnMut(String, &'d Shape, MemberResolution),
     emit: &mut Emit<'_, E>,
 ) -> Result<ResolvedOperation, E> {
     let mut operation = ResolvedOperation::default();

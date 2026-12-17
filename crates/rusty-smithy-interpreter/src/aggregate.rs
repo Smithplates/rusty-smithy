@@ -1,10 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
+use rusty_smithy_ast::{EnumKind, SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT, prelude,
+    Diagnostic, DiagnosticKind, Emit, IndexedShape, Model, ResolvedShape, SourceRange, Traits,
+    UNIT, prelude,
 };
 
 use crate::defaults::ID as DEFAULT;
@@ -21,7 +22,7 @@ impl Model {
             if let Some(previous) = root_case_collision(id, &mut folded_ids) {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
-            if let Some((_, kind)) = self.aggregate_errors(id).into_iter().next() {
+            if let Some((_, kind)) = self.aggregate_errors(id, &[]).into_iter().next() {
                 return Err(kind);
             }
         }
@@ -33,11 +34,17 @@ impl Model {
 
     pub(super) fn check_aggregates<E>(
         &self,
-        ordered: &[(&str, &str, &Shape)],
+        ordered: &[IndexedShape<'_>],
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recursive = self.invalid_recursions();
-        for &(id, source, shape) in ordered {
+        for &IndexedShape {
+            id,
+            source,
+            shape,
+            ref rejected_members,
+        } in ordered
+        {
             if matches!(
                 shape.kind,
                 rusty_smithy_ast::ShapeKind::Simple(_) | rusty_smithy_ast::ShapeKind::Operation(_)
@@ -45,7 +52,7 @@ impl Model {
                 continue;
             }
             let name = &shape.name.span;
-            for (index, kind) in self.aggregate_errors(id) {
+            for (index, kind) in self.aggregate_errors(id, rejected_members) {
                 let span = index
                     .and_then(|i| shape.kind.members().get(i))
                     .map_or(name, |member| match (&kind, &member.target) {
@@ -75,7 +82,11 @@ impl Model {
         Ok(())
     }
 
-    fn aggregate_errors(&self, id: &str) -> Vec<(Option<usize>, DiagnosticKind)> {
+    fn aggregate_errors(
+        &self,
+        id: &str,
+        rejected_members: &[usize],
+    ) -> Vec<(Option<usize>, DiagnosticKind)> {
         let shape = &self.shapes[id];
         let mut errors = Vec::new();
         if matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
@@ -119,7 +130,8 @@ impl Model {
                 DiagnosticKind::InvalidMapKey(target.clone())
             } else if traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(target))
+                    || rejected_members.binary_search(&i).is_err()
+                        && self.is_invalid_structure_default_target(target))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
             } else {

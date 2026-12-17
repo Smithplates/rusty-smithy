@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::{Shape, timestamp};
+use rusty_smithy_ast::timestamp;
 
 use crate::{
-    Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedShape, SourceRange, metadata, prelude,
+    Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, IndexedShape, MetadataValue as Value,
+    Model, ResolvedShape, SourceRange, metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -16,42 +16,56 @@ impl Model {
     /// Returns the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
         for root in self.shapes.keys() {
-            self.visit_defaults(root, |_, _, kind| match kind {
-                Kind::InvalidBlobEncoding(_) => Ok(()),
-                _ => Err(kind),
-            })?;
+            self.visit_defaults(
+                root,
+                |_, target| matches!(self.shapes.get(target), Some(ResolvedShape::Operation(_))),
+                |_, _, kind| match kind {
+                    Kind::InvalidBlobEncoding(_) => Ok(()),
+                    _ => Err(kind),
+                },
+            )?;
         }
         Ok(())
     }
 
     pub(super) fn check_defaults<E>(
         &self,
-        ordered: &[(&str, &str, &Shape)],
+        ordered: &[IndexedShape<'_>],
         locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for &(root, source, shape) in ordered {
-            self.visit_defaults(root, |index, id, kind| {
-                let primary = locations.get(id).cloned().unwrap_or_else(|| {
-                    let span =
-                        index.map_or(&shape.name.span, |i| &shape.kind.members()[i].name.span);
-                    SourceRange::new(source, span)
-                });
-                let related = if matches!(kind, Kind::DefaultMismatch(_)) {
-                    index.and_then(|i| {
-                        locations
-                            .get(&self.shapes[root].members()[i].target)
-                            .cloned()
+        for &IndexedShape {
+            id: root,
+            source,
+            shape,
+            ref rejected_members,
+        } in ordered
+        {
+            self.visit_defaults(
+                root,
+                |i, _| rejected_members.binary_search(&i).is_ok(),
+                |index, id, kind| {
+                    let primary = locations.get(id).cloned().unwrap_or_else(|| {
+                        let span =
+                            index.map_or(&shape.name.span, |i| &shape.kind.members()[i].name.span);
+                        SourceRange::new(source, span)
+                    });
+                    let related = if matches!(kind, Kind::DefaultMismatch(_)) {
+                        index.and_then(|i| {
+                            locations
+                                .get(&self.shapes[root].members()[i].target)
+                                .cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    emit(Diagnostic {
+                        kind,
+                        primary,
+                        related,
                     })
-                } else {
-                    None
-                };
-                emit(Diagnostic {
-                    kind,
-                    primary,
-                    related,
-                })
-            })?;
+                },
+            )?;
         }
         Ok(())
     }
@@ -59,6 +73,7 @@ impl Model {
     fn visit_defaults<E>(
         &self,
         root: &str,
+        is_rejected: impl Fn(usize, &str) -> bool,
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
@@ -73,11 +88,8 @@ impl Model {
             return Ok(());
         };
         for (i, member) in members.iter().enumerate() {
-            // Resolution owns operation member targets.
-            if matches!(
-                self.shapes.get(&member.target),
-                Some(ResolvedShape::Operation(_))
-            ) || self.is_invalid_structure_default_target(&member.target)
+            if is_rejected(i, &member.target)
+                || self.is_invalid_structure_default_target(&member.target)
             {
                 continue;
             }

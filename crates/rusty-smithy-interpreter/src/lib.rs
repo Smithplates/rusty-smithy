@@ -268,7 +268,9 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
 /// Findings follow declaration indexing, imports and traits, member targets,
-/// aggregate constraints, defaults, then metadata. Each pass follows input and syntax order.
+/// aggregate constraints, defaults, then metadata. Each pass follows input
+/// and syntax order. Default checks that require an eligible member target
+/// are skipped when resolution rejected that target.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -287,6 +289,19 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
 type Declarations<'a> = BTreeMap<String, (&'a str, &'a Shape)>;
+
+struct IndexedShape<'a> {
+    id: &'a str,
+    source: &'a str,
+    shape: &'a Shape,
+    // Member indices in syntax order, including inline operation I/O.
+    rejected_members: Vec<usize>,
+}
+
+struct MemberResolution {
+    fields: Vec<ResolvedMember>,
+    rejected: Vec<usize>,
+}
 
 struct ImportBinding<'a> {
     target: &'a SpannedText,
@@ -384,13 +399,18 @@ fn assemble_model<'d, E>(
     let traits = applications.finish(&mut defaults, emit)?;
     let mut resolved = BTreeMap::new();
     let mut ordered = Vec::new();
-    let mut insert = |id, source, shape: &'d Shape, definition| {
+    let mut insert = |id, source, shape: &'d Shape, definition, rejected_members| {
         // Only the indexed definition participates in validation.
         if let Some((declared_id, &(_, declared_shape))) = declarations.get_key_value(&id)
             && std::ptr::eq(declared_shape, shape)
             && let Entry::Vacant(entry) = resolved.entry(id)
         {
-            ordered.push((declared_id.as_str(), source, shape));
+            ordered.push(IndexedShape {
+                id: declared_id,
+                source,
+                shape,
+                rejected_members,
+            });
             let _ = entry.insert(definition);
         }
     };
@@ -407,14 +427,20 @@ fn assemble_model<'d, E>(
         for shape in top_level_shapes(document) {
             let id = format!("{namespace}#{}", shape.name.value);
             file.check_import_collision(shape, &id, emit)?;
-            let fields = file.resolve_members(shape, emit)?;
+            let MemberResolution { fields, rejected } = file.resolve_members(shape, emit)?;
             let definition = match &shape.kind {
                 ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
                     properties,
                     &file,
                     &mut io_uses,
-                    &mut |id, shape, fields| {
-                        insert(id, source, shape, ResolvedShape::Structure(fields));
+                    &mut |id, shape, members| {
+                        insert(
+                            id,
+                            source,
+                            shape,
+                            ResolvedShape::Structure(members.fields),
+                            members.rejected,
+                        );
                     },
                     emit,
                 )?),
@@ -425,7 +451,7 @@ fn assemble_model<'d, E>(
                 ShapeKind::Map { .. } => ResolvedShape::Map(fields),
                 ShapeKind::Union { .. } => ResolvedShape::Union(fields),
             };
-            insert(id, source, shape, definition);
+            insert(id, source, shape, definition, rejected);
         }
     }
     let mut model = Model {
@@ -475,10 +501,11 @@ impl FileResolver<'_, '_> {
         &self,
         shape: &Shape,
         emit: &mut Emit<'_, E>,
-    ) -> Result<Vec<ResolvedMember>, E> {
+    ) -> Result<MemberResolution, E> {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
-        for member in members {
+        let mut rejected = Vec::new();
+        for (index, member) in members.iter().enumerate() {
             let (Target::Absolute(text) | Target::Relative(text)) = &member.target else {
                 fields.push(ResolvedMember {
                     name: member.name.value.clone(),
@@ -512,6 +539,7 @@ impl FileResolver<'_, '_> {
                 None
             };
             if let Some(kind) = problem {
+                rejected.push(index);
                 emit(Diagnostic {
                     kind,
                     primary: SourceRange::new(self.source, &text.span),
@@ -524,7 +552,7 @@ impl FileResolver<'_, '_> {
                 target,
             });
         }
-        Ok(fields)
+        Ok(MemberResolution { fields, rejected })
     }
 }
 
