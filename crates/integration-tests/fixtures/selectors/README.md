@@ -236,10 +236,11 @@ Java accepts `>= '0.0'` as a numeric comparison but rejects `= '0.0'`
 as a text comparison on a length. A second `(length)` before `(first)`
 counts digits and raises the lower bound to one.
 
-After `trait|(keys)|(first)`, the ID's `name` and `namespace` have positive
-length when present. Rust retains this bound for unresolved errors because
-`@error` guarantees a key. An unresolved input may have no trait keys, so a
-positive length comparison is not guaranteed.
+Java `4a9450b` accepts `!= ''` on `trait|(keys)|(first)`, its `name` and
+its `namespace` on a client error. It also accepts `:not([trait|(keys)|(first)|name = ''])`.
+Rust retains these facts and the positive length bound for unresolved errors
+because `@error` guarantees a key. An unresolved input may have no keys:
+absence matches neither `= ''` nor `!= ''`.
 
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)

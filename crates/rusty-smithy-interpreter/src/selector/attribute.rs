@@ -250,12 +250,24 @@ impl Attribute<'_> {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
-        let length = match parts {
+        let scalar = match parts {
             [part] => Some(*part),
             [] => optional,
             _ => None,
         };
-        if let Some(part @ (Part::UnknownLength | Part::PositiveLength)) = length {
+        if matches!(
+            scalar,
+            Some(Part::PartialId(_) | Part::UnknownText { nonempty: true })
+        ) && self.values.contains(&"")
+        {
+            // Comparisons use any operand. An absent key matches none of them.
+            match self.operator {
+                "=" if self.values.iter().all(|value| value.is_empty()) => return Some(false),
+                "!=" | "^=" | "$=" | "*=" => return (!parts.is_empty()).then_some(true),
+                _ => {}
+            }
+        }
+        if let Some(part @ (Part::UnknownLength | Part::PositiveLength)) = scalar {
             let minimum = if matches!(part, Part::PositiveLength) {
                 "1"
             } else {
