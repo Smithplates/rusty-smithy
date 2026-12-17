@@ -533,13 +533,15 @@ fn resolves_imported_root_and_member_in_trait_arguments() {
     );
 }
 
-#[test]
-fn conflicting_documentation_reports_both_sources() {
-    let first = format!("{HEADER}/// café\nstring S");
+#[test_case("/// café"; "documentation comment")]
+#[test_case("@documentation(\"first\")"; "explicit documentation")]
+fn conflicting_documentation_reports_both_sources(annotation: &str) {
+    let first = format!("{HEADER}{annotation}\nstring S");
     let second = format!("{HEADER}apply S @documentation(\"other\")");
     let a = parse_document(&first).unwrap();
     let b = parse_document(&second).unwrap();
-    let report = assemble_with_diagnostics(&[("a", &a), ("b", &b)]);
+    let files = [("a", &a), ("b", &b)];
+    let report = assemble_with_diagnostics(&files);
     let [error] = report.diagnostics.as_slice() else {
         panic!("expected conflict")
     };
@@ -552,11 +554,21 @@ fn conflicting_documentation_reports_both_sources() {
     );
     let original = error.related.as_ref().unwrap();
     assert_eq!(original.source, "a");
-    assert_eq!(&first[original.span.clone()], "/// café");
+    assert_eq!(&first[original.span.clone()], annotation);
     assert_eq!(error.primary.source, "b");
     assert_eq!(
         &second[error.primary.span.clone()],
         "@documentation(\"other\")"
+    );
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.source, error.primary.source);
+    assert_eq!(strict.span, error.primary.span);
+    assert_eq!(
+        strict.message,
+        format!(
+            "conflicting trait smithy.api#documentation on example.traits#S; first defined in a at bytes {}..{}",
+            original.span.start, original.span.end
+        )
     );
 }
 
@@ -768,21 +780,24 @@ fn external_apply_cannot_find_a_member_of_a_rejected_declaration(accepted: &str)
 #[test_case("string Data", "Data", "example.traits#Data", ("caller", "Data"); "local non trait points to declaration")]
 #[test_case("", "defs#Data", "defs#Data", ("defs", "Data"); "absolute non trait points to cross-file declaration")]
 #[test_case("use defs#Data", "Data", "defs#Data", ("caller", "defs#Data"); "imported non trait points to import")]
+#[test_case("structure S { field: String }", "S$field", "example.traits#S$field", ("caller", "field"); "local member points to member name")]
+#[test_case("", "defs#S$m", "defs#S$m", ("defs", "m"); "absolute member points to cross-file member name")]
+#[test_case("use defs#S", "S$m", "defs#S$m", ("caller", "defs#S"); "imported member points to import")]
 fn incompatible_non_traits_report_each_use_without_conflicts(
     prefix: &str,
     reference: &str,
     id: &str,
     (related_source, related_text): (&str, &str),
 ) {
-    let source = format!("{HEADER}{prefix}\n@{reference}(1) @{reference}(2) string S");
-    let defs_source = "$version: \"2.0\"\nnamespace defs\nstring Data";
+    let source = format!("{HEADER}{prefix}\n@{reference}(1) @{reference}(2) string T");
+    let defs_source = "$version: \"2.0\"\nnamespace defs\nstring Data\nstructure S { m: String }";
     let caller = parse_document(&source).unwrap();
     let defs = parse_document(defs_source).unwrap();
     let files = [("caller", &caller), ("defs", &defs)];
     let related_start = if related_source == "caller" {
         source.find(related_text)
     } else {
-        defs_source.find(related_text)
+        defs_source.rfind(related_text)
     }
     .unwrap();
     let report = assemble_with_diagnostics(&files);
@@ -808,6 +823,44 @@ fn incompatible_non_traits_report_each_use_without_conflicts(
         .collect();
     assert_eq!(actual, expected);
     assert_eq!(assemble(&files).unwrap_err().span, expected[0]);
+}
+
+#[test_case("use smithy.api#trait\napply Data @trait"; "imported marker")]
+#[test_case("string trait\napply Data @smithy.api#trait"; "absolute marker bypasses local shadow")]
+fn later_marker_resolves_in_its_own_file(body: &str) {
+    let caller = parse_document(&format!("{HEADER}@Data string S\nstring Data")).unwrap();
+    let marker =
+        parse_document(&format!("namespace other\nuse example.traits#Data\n{body}")).unwrap();
+    let model = assemble(&[("caller", &caller), ("marker", &marker)]).unwrap();
+    assert!(model.is_trait("example.traits#Data"));
+}
+
+#[test_case("apply Data @trait(selector: Missing)", &DiagnosticKind::UnknownTraitValueTarget("other#Missing".into()); "unresolved marker argument")]
+#[test_case("string trait\napply Data @trait", &DiagnosticKind::NotATrait("other#trait".into()); "shadowed marker")]
+fn ineffective_later_marker_preserves_file_diagnostic_order(body: &str, last: &DiagnosticKind) {
+    let caller = parse_document(&format!(
+        "{HEADER}use missing#X\n@Data string S\nstring Data"
+    ))
+    .unwrap();
+    let marker =
+        parse_document(&format!("namespace other\nuse example.traits#Data\n{body}")).unwrap();
+    let files = [("caller", &caller), ("marker", &marker)];
+    let report = assemble_with_diagnostics(&files);
+    let [import, usage, marker_error] = report.diagnostics.as_slice() else {
+        panic!("unexpected diagnostics: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        import.kind,
+        DiagnosticKind::UnknownImport("missing#X".into())
+    );
+    assert_eq!(
+        usage.kind,
+        DiagnosticKind::NotATrait("example.traits#Data".into())
+    );
+    assert_eq!(&marker_error.kind, last);
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.source, "caller");
+    assert_eq!(strict.span, import.primary.span);
 }
 
 #[test_case("1.0", false; "later marker enables equal applications")]

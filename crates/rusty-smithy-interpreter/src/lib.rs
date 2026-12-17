@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -189,7 +189,7 @@ struct Declaration<'a> {
     file_index: usize,
     source: &'a str,
     shape: &'a Shape,
-    members: HashSet<&'a str>,
+    members: HashMap<&'a str, &'a Range<usize>>,
 }
 
 impl Declaration<'_> {
@@ -228,10 +228,10 @@ fn index_declarations<'a, E>(
             let (id, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
                     let members = match &shape.kind {
-                        ShapeKind::Simple(_) => HashSet::new(),
+                        ShapeKind::Simple(_) => HashMap::new(),
                         ShapeKind::Structure { members, .. } => members
                             .iter()
-                            .map(|member| member.name.value.as_str())
+                            .map(|member| (member.name.value.as_str(), &member.name.span))
                             .collect(),
                     };
                     let _ = entry.insert(Declaration {
@@ -259,12 +259,13 @@ fn index_declarations<'a, E>(
 fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
     let declarations = index_declarations(files, emit)?;
     let mut file_state = Vec::with_capacity(files.len());
+    // A later `apply` can mark a trait used in an earlier file.
+    let mut trait_definitions = HashSet::new();
     for (file_index, &(source, document)) in files.iter().enumerate() {
         let namespace = namespace(document);
         let mut diagnostics = Vec::new();
         let imports = resolve_imports(source, document, namespace, &declarations, &mut diagnostics);
-        let import_count = diagnostics.len();
-        let applications = traits::collect(
+        traits::discover_definitions(
             file_index,
             source,
             document,
@@ -273,32 +274,32 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                 imports: &imports,
             },
             &declarations,
-            &mut diagnostics,
+            &mut trait_definitions,
         );
-        file_state.push((imports, import_count, diagnostics, applications));
+        file_state.push((imports, diagnostics));
     }
-    // `apply` can mark a user trait in any file, after uses of that trait.
-    let trait_definitions: HashSet<_> = file_state
-        .iter()
-        .flat_map(|(_, _, _, applications)| applications)
-        .filter(|application| {
-            application.id == TRAIT_ID && declarations.contains_key(&application.target)
-        })
-        .map(|application| application.target.clone())
-        .collect();
     let mut effective = traits::Applications::default();
     let mut resolved = BTreeMap::new();
-    for (&(source, document), (imports, import_count, mut syntax, applications)) in
-        files.iter().zip(file_state)
+    for (file_index, (&(source, document), (imports, diagnostics))) in
+        files.iter().zip(file_state).enumerate()
     {
-        for diagnostic in syntax.drain(..import_count) {
+        for diagnostic in diagnostics {
             emit(diagnostic)?;
         }
-        // Discard provisional findings for shapes marked by `@trait` in any file.
-        syntax.retain(|diagnostic| {
-            !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if trait_definitions.contains(id))
-        });
-        effective.merge(applications, &trait_definitions, &mut syntax);
+        let mut syntax = Vec::new();
+        let applications = traits::collect(
+            file_index,
+            source,
+            document,
+            Scope::File {
+                namespace: namespace(document),
+                imports: &imports,
+            },
+            &declarations,
+            &trait_definitions,
+            &mut syntax,
+        );
+        effective.merge(applications, &mut syntax);
         resolve_shapes(
             source,
             document,
