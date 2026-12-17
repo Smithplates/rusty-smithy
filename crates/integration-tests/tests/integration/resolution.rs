@@ -1,8 +1,76 @@
 //! Verify shape resolution and diagnostics through the public assembly API.
 
-use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{ResolvedShape, assemble};
+use rusty_smithy_ast::{ShapeKind, SimpleType, StatementKind, Target};
+use rusty_smithy_interpreter::{
+    DiagnosticKind, ResolvedShape, assemble, assemble_with_diagnostics,
+};
 use rusty_smithy_parser::parse_document;
+use test_case::test_case;
+
+#[test]
+fn rejects_member_target_in_public_ast_with_root_import() {
+    let source = "$version: \"2.0\"\n// café\nnamespace demo\nuse smithy.api#String\n\
+                  structure S { value: String }";
+    let mut document = parse_document(source).unwrap();
+    let StatementKind::Shape(shape) = &mut document.statements.last_mut().unwrap().kind else {
+        panic!("expected shape");
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure");
+    };
+    let Target::Relative(text) = &mut members[0].target else {
+        panic!("expected relative target");
+    };
+    text.value.push_str("$member");
+
+    let report = assemble_with_diagnostics(&[("test.smithy", &document)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::UnknownTarget("demo#String$member".into())
+    );
+    let start = source.rfind("String").unwrap();
+    assert_eq!(error.primary.source, "test.smithy");
+    assert_eq!(error.primary.span, start..start + "String".len());
+    assert_eq!(error.related, None);
+    assert!(report.model.is_none());
+}
+
+#[test_case("demo#Record$absent"; "member belongs to another root")]
+#[test_case("demo#Text$field"; "scalar has no members")]
+#[test_case("demo#Missing$field"; "unknown root")]
+fn resolves_member_only_on_the_selected_root(id: &str) {
+    let source = format!("$version: \"2.0\"\nmetadata ref = {id}");
+    let references = parse_document(&source).unwrap();
+    let types = parse_document("$version: \"2.0\"\nnamespace demo\nstring Text\nstructure Record { field: Text }\nstructure Other { absent: Text }").unwrap();
+    let error = assemble(&[("refs", &references), ("types", &types)]).unwrap_err();
+    assert_eq!(error.source, "refs");
+    assert_eq!(&source[error.span], id);
+}
+
+#[test]
+fn rejected_declarations_cannot_expose_private_prelude_roots() {
+    let root = "TraitDiffRule";
+    let id = format!("smithy.api#{root}");
+    let source = format!(
+        "$version: \"2.0\"\nmetadata ref = {id}\nnamespace smithy.api\nstructure {root} {{}}"
+    );
+    let document = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("collision", &document)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [
+            DiagnosticKind::DuplicateShape(id.clone()),
+            DiagnosticKind::UnknownMetadataTarget(id),
+        ]
+    );
+}
 
 #[test]
 fn resolves_imports_before_namespace_and_prelude() {

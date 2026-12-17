@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::fs;
 
-use rusty_smithy_ast::{ShapeKind, StatementKind, Target};
+use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, Severity, SourceRange, assemble, assemble_with_diagnostics,
 };
@@ -121,6 +121,54 @@ fn links_name_collisions_to_the_first_binding(body: &str, original: &str, repeat
         collision.related.as_ref().unwrap().span,
         first..first + original.len()
     );
+}
+
+#[test]
+fn rejects_member_import_matching_a_malformed_public_ast_declaration() {
+    let prefix = "$version: \"2.0\"\n// café\nnamespace consumer\nuse ";
+    let mut consumer = parse_document(&format!("{prefix}provider#Data")).unwrap();
+    let mut provider =
+        parse_document("$version: \"2.0\"\nnamespace provider\nstring Data").unwrap();
+    let files = [
+        ("consumer.smithy", &consumer),
+        ("provider.smithy", &provider),
+    ];
+    assert!(assemble(&files).is_ok());
+
+    let StatementKind::Use(import) = &mut consumer.statements.last_mut().unwrap().kind else {
+        panic!("expected an import");
+    };
+    import.value.push_str("$member");
+    let StatementKind::Shape(shape) = &mut provider.statements.last_mut().unwrap().kind else {
+        panic!("expected a shape declaration");
+    };
+    shape.name.value.push_str("$member");
+
+    let files = [
+        ("consumer.smithy", &consumer),
+        ("provider.smithy", &provider),
+    ];
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.source, "consumer.smithy");
+    assert_eq!(
+        strict.span,
+        prefix.len()..prefix.len() + "provider#Data".len()
+    );
+    assert_eq!(strict.message, "cannot import member provider#Data$member");
+
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        Kind::MemberImport("provider#Data$member".into())
+    );
+    assert_eq!(error.severity(), Severity::Error);
+    assert_eq!(error.primary.source, strict.source);
+    assert_eq!(error.primary.span, strict.span);
+    assert!(error.related.is_none());
 }
 
 #[test]
@@ -253,6 +301,36 @@ fn rejected_prelude_shape_cannot_define_a_metadata_target() {
     assert_eq!(strict.source, duplicate.primary.source);
     assert_eq!(strict.span, duplicate.primary.span);
     assert_eq!(strict.message, "duplicate shape ID smithy.api#String");
+}
+
+#[test]
+fn preserves_malformed_metadata_target_spelling_in_public_ast() {
+    let prefix = "$version: \"2.0\"\n// café\nmetadata ref = ";
+    let mut document = parse_document(&format!("{prefix}String")).unwrap();
+    let StatementKind::Metadata { value, .. } = &mut document.statements.last_mut().unwrap().kind
+    else {
+        panic!("expected metadata");
+    };
+    let NodeKind::ShapeId(id) = &mut value.kind else {
+        panic!("expected shape ID");
+    };
+    id.push_str("$bad#member");
+
+    let report = assemble_with_diagnostics(&[("test.smithy", &document)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {report:?}");
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownMetadataTarget("String$bad#member".into())
+    );
+    assert_eq!(error.primary.source, "test.smithy");
+    assert_eq!(
+        error.primary.span,
+        prefix.len()..prefix.len() + "String".len()
+    );
+    assert!(error.related.is_none());
 }
 
 #[test]

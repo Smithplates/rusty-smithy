@@ -80,16 +80,3 @@ pub fn is_member_target_from(id: &str, namespace: &str) -> bool {
         Some(RootKind::Data)
     )
 }
-
-/// `None` for non-catalog roots; otherwise whether the public ID exists.
-pub(super) fn public_id_status(root: &str, member: Option<&str>) -> Option<bool> {
-    lookup(root).map(|shape| {
-        shape.is_public
-            && member.is_none_or(|member| {
-                shape
-                    .members
-                    .iter()
-                    .any(|candidate| candidate.name == member)
-            })
-    })
-}

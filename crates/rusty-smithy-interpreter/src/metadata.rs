@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
 
-use crate::{Diagnostic, DiagnosticKind, Emit, ResolvedShape, SourceRange, prelude};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, SourceRange, shape_id};
 
 /// A resolved metadata value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub enum MetadataValue {
 
 pub(super) fn assemble_metadata<E>(
     files: &[(&str, &Document)],
-    shapes: &BTreeMap<String, ResolvedShape>,
+    shapes: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<BTreeMap<String, MetadataValue>, E> {
     let mut metadata = BTreeMap::new();
@@ -73,7 +73,7 @@ pub(super) fn assemble_metadata<E>(
 fn resolve_node<E>(
     source: &str,
     node: &Node,
-    shapes: &BTreeMap<String, ResolvedShape>,
+    shapes: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<MetadataValue, E> {
     Ok(match &node.kind {
@@ -82,12 +82,8 @@ fn resolve_node<E>(
         NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
         NodeKind::Null => MetadataValue::Null,
         NodeKind::ShapeId(value) => {
-            let id = if value.contains('#') {
-                value.clone()
-            } else {
-                format!("smithy.api#{value}")
-            };
-            if !has_shape_id(shapes, &id) {
+            let (id, exists) = shape_id::resolve_metadata(value, shapes);
+            if !exists {
                 emit(Diagnostic {
                     kind: DiagnosticKind::UnknownMetadataTarget(id.clone()),
                     primary: SourceRange::new(source, &node.span),
@@ -114,23 +110,6 @@ fn resolve_node<E>(
                 .collect::<Result<_, E>>()?,
         ),
     })
-}
-
-fn has_shape_id(shapes: &BTreeMap<String, ResolvedShape>, id: &str) -> bool {
-    let (root, member) = id
-        .split_once('$')
-        .map_or((id, None), |(root, member)| (root, Some(member)));
-    if let Some(exists) = prelude::public_id_status(root, member) {
-        return exists;
-    }
-    if let Some(member) = member {
-        return matches!(
-            shapes.get(root),
-            Some(ResolvedShape::Structure(members))
-                if members.iter().any(|candidate| candidate.name == member)
-        );
-    }
-    shapes.contains_key(root)
 }
 
 fn are_equal(left: &MetadataValue, right: &MetadataValue) -> bool {

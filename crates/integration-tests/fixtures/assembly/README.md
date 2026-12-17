@@ -31,6 +31,13 @@ Pinned Java emits a 2.1 IDL header even for this 2.0 subset. Only the test
 reader substitutes 2.0 for that header; it never rewrites the body. JSON ASTs
 pass unchanged. Do not use this adaptation to infer general 2.1 support.
 
+## Shape IDs
+
+`weather.smithy` shadows `String` for `Forecast$label`, but bare `String`
+in metadata still names `smithy.api#String`. The same model includes an
+import, an absolute root and an absolute member ID. Rust checks member
+existence even when Java validates only the syntactic ID's root.
+
 ## Lexical cases
 
 `lexical.smithy` adapts the comma-only line from

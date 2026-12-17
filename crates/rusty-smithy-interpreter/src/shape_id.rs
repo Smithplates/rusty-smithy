@@ -1,0 +1,75 @@
+//! Resolve a parsed spelling before checking eligibility in its use site.
+
+use std::collections::BTreeMap;
+
+use rusty_smithy_ast::{ShapeKind, SpannedText};
+
+use crate::{Declarations, ImportBinding, RootKind, prelude};
+
+pub(super) fn is_member_id(id: &str) -> bool {
+    id.contains('$')
+}
+
+struct ShapeId<'a> {
+    root: &'a str,
+    member: Option<&'a str>,
+}
+
+impl<'a> ShapeId<'a> {
+    fn split(id: &'a str) -> Self {
+        let (root, member) = id
+            .split_once('$')
+            .map_or((id, None), |(root, name)| (root, Some(name)));
+        Self { root, member }
+    }
+
+    fn exists(&self, declarations: &Declarations<'_>) -> bool {
+        if let Some(shape) = prelude::lookup(self.root) {
+            return shape.is_public
+                && self
+                    .member
+                    .is_none_or(|name| shape.members.iter().any(|member| member.name == name));
+        }
+        declarations.get(self.root).is_some_and(|(_, shape)| {
+            self.member.is_none_or(|name| {
+                matches!(
+                    &shape.kind, ShapeKind::Structure { members, .. }
+                        if members.iter().any(|member| member.name.value == name)
+                )
+            })
+        })
+    }
+}
+
+pub(super) fn resolve_relative_root<'a>(
+    root: &str,
+    namespace: &str,
+    imports: &BTreeMap<&str, ImportBinding<'a>>,
+    declarations: &Declarations<'_>,
+) -> (String, Option<RootKind>, Option<&'a SpannedText>) {
+    if let Some(import) = imports.get(root) {
+        return (
+            import.target.value.clone(),
+            import.kind,
+            Some(import.target),
+        );
+    }
+    let local = format!("{namespace}#{root}");
+    if declarations.contains_key(&local) {
+        return (local, Some(RootKind::Data), None);
+    }
+    if let Some(kind) = prelude::by_name(root).and_then(|shape| shape.root_kind_from(namespace)) {
+        return (format!("smithy.api#{root}"), Some(kind), None);
+    }
+    (local, None, None)
+}
+
+pub(super) fn resolve_metadata(value: &str, declarations: &Declarations<'_>) -> (String, bool) {
+    let id = if value.contains('#') {
+        value.to_owned()
+    } else {
+        ["smithy.api#", value].concat()
+    };
+    let exists = ShapeId::split(&id).exists(declarations);
+    (id, exists)
+}

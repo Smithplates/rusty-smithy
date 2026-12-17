@@ -12,6 +12,8 @@ use rusty_smithy_ast::{
 mod diagnostic;
 mod metadata;
 pub mod prelude;
+mod shape_id;
+use shape_id::{is_member_id, resolve_relative_root};
 
 pub use diagnostic::{AssemblyReport, Diagnostic, DiagnosticKind, Severity, SourceRange};
 pub use metadata::MetadataValue;
@@ -127,8 +129,8 @@ impl std::error::Error for AssemblyError {}
 ///
 /// # Errors
 ///
-/// Returns a located error for duplicate shape IDs, conflicting imports or
-/// declarations, unknown references, and conflicting metadata values.
+/// Returns a located error for duplicate shape IDs, member imports, conflicting
+/// imports or declarations, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
     assemble_model(files, &mut |diagnostic| Err(diagnostic.into()))
 }
@@ -154,7 +156,7 @@ pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport 
 }
 
 type Emit<'a, E> = dyn FnMut(Diagnostic) -> Result<(), E> + 'a;
-type Declarations<'a> = BTreeMap<String, (&'a str, &'a Range<usize>)>;
+type Declarations<'a> = BTreeMap<String, (&'a str, &'a Shape)>;
 
 struct ImportBinding<'a> {
     target: &'a SpannedText,
@@ -182,12 +184,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             let id = format!("{namespace}#{}", shape.name.value);
             let (id, related) = match declarations.entry(id) {
                 Entry::Vacant(entry) if !prelude::is_reserved_declaration(entry.key()) => {
-                    let _ = entry.insert((source, &shape.name.span));
+                    let _ = entry.insert((source, shape));
                     continue;
                 }
                 Entry::Occupied(entry) => {
-                    let &(first, span) = entry.get();
-                    (entry.key().clone(), Some(SourceRange::new(first, span)))
+                    let &(first, original) = entry.get();
+                    (
+                        entry.key().clone(),
+                        Some(SourceRange::new(first, &original.name.span)),
+                    )
                 }
                 Entry::Vacant(entry) => (entry.into_key(), None),
             };
@@ -233,13 +238,12 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
                     ResolvedShape::Structure(fields)
                 }
             };
-            // Metadata can reference members of the first accepted definition.
             if !prelude::is_reserved_declaration(&id) {
                 let _ = resolved.entry(id).or_insert(shape);
             }
         }
     }
-    let metadata = metadata::assemble_metadata(files, &resolved, emit)?;
+    let metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(Model {
         shapes: resolved,
         metadata,
@@ -280,6 +284,14 @@ fn resolve_imports<'a, E>(
             continue;
         };
         let id = import.value.as_str();
+        if is_member_id(id) {
+            emit(Diagnostic {
+                kind: DiagnosticKind::MemberImport(id.to_owned()),
+                primary: SourceRange::new(source, &import.span),
+                related: None,
+            })?;
+            continue;
+        }
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         match imports.entry(name) {
             Entry::Occupied(entry) => {
@@ -320,36 +332,23 @@ fn resolve_target<E>(
     target: &Target,
     emit: &mut Emit<'_, E>,
 ) -> Result<String, E> {
-    let (text, import, id, resolved) = match target {
+    let (text, id, classification, import) = match target {
         Target::Absolute(text) => (
             text,
-            None,
             text.value.clone(),
             lookup_root(&text.value, namespace, declarations),
+            None,
         ),
         Target::Relative(text) => {
-            let name = text.value.as_str();
-            if let Some(binding) = imports.get(name) {
-                (
-                    text,
-                    Some(binding),
-                    binding.target.value.clone(),
-                    binding.kind,
-                )
-            } else {
-                let local = format!("{namespace}#{name}");
-                if declarations.contains_key(&local) {
-                    return Ok(local);
-                }
-                let kind = prelude::by_name(name).and_then(|shape| shape.root_kind_from(namespace));
-                let id = if kind.is_some() {
-                    format!("smithy.api#{name}")
-                } else {
-                    local
-                };
-                (text, None, id, kind)
-            }
+            let (id, classification, import) =
+                resolve_relative_root(&text.value, namespace, imports, declarations);
+            (text, id, classification, import)
         }
+    };
+    let resolved = if is_member_id(&id) {
+        None
+    } else {
+        classification
     };
     let kind = match resolved {
         Some(RootKind::Data) => return Ok(id),
@@ -359,7 +358,7 @@ fn resolve_target<E>(
     emit(Diagnostic {
         kind,
         primary: SourceRange::new(source, &text.span),
-        related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
+        related: import.map(|text| SourceRange::new(source, &text.span)),
     })?;
     Ok(id)
 }

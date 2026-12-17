@@ -179,7 +179,7 @@ fn rejects_private_import_outside_defining_namespace(body: &str) {
 
 #[test]
 fn rejects_imported_prelude_trait_as_data_at_use_site() {
-    let source = "$version: \"2.0\"\nnamespace example\nuse smithy.api#required\n\
+    let source = "$version: \"2.0\"\n// café\nnamespace example\nuse smithy.api#required\n\
                   structure Record { value: required }";
     let document = parse_document(source).unwrap();
     let report = assemble_with_diagnostics(&[("import.smithy", &document)]);
@@ -195,10 +195,10 @@ fn rejects_imported_prelude_trait_as_data_at_use_site() {
     );
     assert_eq!(target.primary.span.start, source.rfind("required").unwrap());
     assert_eq!(&source[target.primary.span.clone()], "required");
-    assert_eq!(
-        &source[target.related.as_ref().unwrap().span.clone()],
-        "smithy.api#required"
-    );
+    let related = target.related.as_ref().unwrap();
+    assert_eq!(related.source, "import.smithy");
+    assert_eq!(&source[related.span.clone()], "smithy.api#required");
+    assert!(report.model.is_none());
 }
 
 #[test]
