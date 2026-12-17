@@ -335,6 +335,10 @@ was rejected for kind or privacy. An unresolved ancestor reached through
 eligible mixins can still block inference. Java reports model errors for
 the rejected-kind and unresolved-ancestor examples. Both retain the conflict
 when the inaccessible ancestor has an unresolved `@mixin(localTraits: ...)`.
+Java also reports model errors when an enum mixes in prelude `String`. Rust
+keeps the invalid edge diagnostic and the settled conflict: a known prelude
+shape cannot supply an enum member. An unknown `smithy.api` ID still leaves
+the member uncertain, and a local enum mixin named `String` takes precedence.
 
 With `@custom @values(["valid"]) string S` and `apply S @values([Missing])`,
 Java reports the unresolved reference and a `TraitConflict` at `S`. Rust

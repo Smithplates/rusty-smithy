@@ -293,6 +293,7 @@ fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
 }
 
 #[test_case("structure M {}", &Kind::NotAMixin("ns#M".into()); "not a mixin")]
+#[test_case("@mixin structure M with [String] {}", &Kind::UnknownTarget("smithy.api#String".into()); "known prelude ancestor cannot supply an elision")]
 #[test_case("@mixin list M {member: String}", &Kind::MixinKind("ns#M".into()); "wrong kind")]
 fn invalid_mixin_keeps_its_diagnostic(parent: &str, kind: &Kind) {
     let doc = parse_document(&format!("{HEADER}{parent}\nstructure S with [M] {{$id}}")).unwrap();
