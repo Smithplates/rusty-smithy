@@ -158,6 +158,46 @@ fn rejects_malformed_index_before_merge(spelling: &str, apply_first: bool, annot
     );
 }
 
+#[test_case("structure Record { @idx(Missing) name: String, @idx(2) other: String }", None; "unresolved member index")]
+#[test_case("@mixin structure Fields { name: String }\nstructure Record with [Fields] { @idx(2) other: String }\napply Record$name @idx(Missing)", None; "unresolved apply on inherited member")]
+#[test_case("structure Record { 01. name: String, @idx(2) other: String }", Some("01"); "malformed shorthand")]
+#[test_case("structure Record { 2147483648. name: String, @idx(2) other: String }", Some("2147483648"); "overflowing shorthand")]
+fn failed_index_suppresses_only_dependent_continuity_errors(body: &str, digits: Option<&str>) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#idx\n\
+         structure Independent {{ name: String, @idx(2) other: String }}\n{body}"
+    );
+    let (doc, expected, token) = if let Some(digits) = digits {
+        (
+            indexed(&source, digits),
+            DiagnosticKind::InvalidMemberIndex,
+            digits,
+        )
+    } else {
+        (
+            parse_document(&source).unwrap(),
+            DiagnosticKind::UnknownTraitValueTarget("example#Missing".into()),
+            "Missing",
+        )
+    };
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let [failure, missing, gap] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(failure.kind, expected);
+    assert_eq!(failure.primary.source, "doc");
+    assert_eq!(&source[failure.primary.span.clone()], token);
+    assert_eq!(
+        missing.kind,
+        DiagnosticKind::MissingIndex("example#Independent$name".into())
+    );
+    assert_eq!(
+        gap.kind,
+        DiagnosticKind::IndexGap("example#Independent$other".into(), 1, 1)
+    );
+}
+
 #[test_case("2147483648"; "first out of range")]
 #[test_case("99999999999999999999999999999"; "unbounded digits")]
 #[test_case("+1"; "leading plus")]
