@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::{
     AttributeReads, ErrorValue, Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step,
     Walk,
-    attribute::{Scope, alternatives, choices},
+    attribute::{Attribute, Scope, alternatives, choices},
     graph::{Vertex, VertexId},
     is_kind,
 };
@@ -39,7 +39,9 @@ impl Step<'_> {
     }
 
     fn is_independent_filter(&self) -> bool {
-        self.is_simple_filter() && !self.uses_variables() && !self.reads_error_value()
+        self.is_simple_filter()
+            && !self.uses_variables()
+            && !self.reads_attribute(Attribute::reads_traits)
     }
 
     // Unlike a filter or store, a producer can emit different vertices
@@ -48,7 +50,7 @@ impl Step<'_> {
         matches!(
             self,
             Self::Get(_) | Self::Union(_) | Self::Recursive(..) | Self::Root(..) | Self::TopDown(_)
-        ) && (self.uses_variables() || self.reads_error_value())
+        ) && (self.uses_variables() || self.reads_attribute(Attribute::reads_traits))
     }
 
     pub(super) fn uses_variables(&self) -> bool {
@@ -1356,7 +1358,8 @@ impl<'a> Context<'a> {
             }
             return Capture::from_candidates(values);
         }
-        let possible = if self.needs_probe(arg) && (arg.stream_len != 0 || arg.reads_error_value())
+        let possible = if self.needs_probe(arg)
+            && (arg.stream_len != 0 || arg.reads_attribute(Attribute::reads_traits))
         {
             let mut probe = self.probe(&self.bindings, None);
             let mut values = Candidates::new();
@@ -1770,7 +1773,7 @@ impl<'a> Context<'a> {
                 if self.probe.is_none()
                     && matches!(node.id, VertexId::InheritedMember(_))
                     && !step.uses_variables()
-                    && !step.reads_error_value() =>
+                    && !step.reads_attribute(Attribute::reads_traits) =>
             {
                 // A replay can retain an inherited member whose unknown
                 // identity does not establish an ordinary match.
@@ -1826,7 +1829,7 @@ impl<'a> Context<'a> {
                     && graph.has_missing_errors
                     && !step.uses_variables()
                     && !step.is_local()
-                    && step.reads_error_value()
+                    && step.reads_attribute(Attribute::reads_traits)
                     && self
                         .probe(&self.bindings, None)
                         .witnesses(i, args, Check::Exists)
@@ -2086,7 +2089,8 @@ impl<'a> Context<'a> {
             Step::Union(args)
                 if self.probe.is_none()
                     && graph.has_missing_errors
-                    && (graph.nodes[i].required_trait.is_some() || step.reads_error_value())
+                    && (graph.nodes[i].required_trait.is_some()
+                        || step.reads_attribute(Attribute::reads_traits))
                     && !step.uses_variables()
                     && !step.is_local() =>
             {

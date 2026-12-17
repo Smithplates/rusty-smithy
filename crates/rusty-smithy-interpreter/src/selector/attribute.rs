@@ -367,6 +367,13 @@ impl Part<'_> {
                 }
             }
             (Self::Text(a), Self::Text(b)) if a == b => self,
+            (
+                Self::EnumFieldValue,
+                Self::EnumFieldValue | Self::UnknownIdentifier | Self::NonemptyText,
+            )
+            | (Self::UnknownIdentifier | Self::NonemptyText, Self::EnumFieldValue) => {
+                Self::EnumFieldValue
+            }
             (Self::UnknownNamespace, Self::UnknownNamespace | Self::UnknownIdentifier)
             | (Self::UnknownIdentifier, Self::UnknownNamespace) => Self::UnknownNamespace,
             (kind @ (Self::UnknownIdentifier | Self::UnknownNamespace), Self::Text(text))
@@ -811,9 +818,12 @@ impl<'a> Part<'a> {
         if let Some(text) = self.text(insensitive) {
             return Some(text == expected);
         }
-        if let Some(mut values) = self.finite_values() {
-            return (!values.any(|value| value.text_equals(expected, insensitive) != Some(false)))
-                .then_some(false);
+        if let Some(values) = self.finite_values() {
+            let mut comparisons = values.map(|value| value.text_equals(expected, insensitive));
+            let first = comparisons.next()??;
+            return comparisons
+                .all(|result| result == Some(first))
+                .then_some(first);
         }
         let possible = match self {
             // The comparison has already folded the expected text if needed.
@@ -878,7 +888,7 @@ impl<'a> Part<'a> {
             });
         }
         if expected.is_empty() {
-            return self.has_nonempty_unknown_text();
+            return !self.is_nullable();
         }
         match (self, operator) {
             (Self::PartialId(_), "*=") if expected == "#" => true,
@@ -1169,6 +1179,21 @@ impl Attribute<'_> {
         }
     }
 
+    pub(super) fn reads_error_class(&self) -> bool {
+        // Required client and server errors have identical presence and length.
+        match self {
+            Self::Plain(path, comparison) => {
+                comparison.as_ref().is_some_and(|c| c.operator != "?=")
+                    && match path.as_slice() {
+                        [Key("trait"), Key(name)] => trait_alias(name) == ERROR,
+                        [Key("trait"), Segment::Values] => true,
+                        _ => false,
+                    }
+            }
+            Self::Scoped(..) => self.reads_error_value(),
+        }
+    }
+
     pub(super) fn reads_traits(&self) -> bool {
         self.reads_trait_path(|_| true)
     }
@@ -1359,6 +1384,13 @@ impl Comparison<'_> {
         if self.values.iter().any(refers_to_source) && self.matches_self(lhs) {
             return Some(true);
         }
+        if matches!(self.operator, "=" | "!=")
+            && lhs.optional.is_empty()
+            && let [part] = lhs.parts.as_slice()
+            && let Some(text) = part.text(self.insensitive)
+        {
+            return self.compare_single_text(&text, scope);
+        }
         let values = self.values.iter().map(|value| value.resolve(scope));
         if self.matches(lhs, values.clone())
             || matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
@@ -1387,20 +1419,29 @@ impl Comparison<'_> {
     }
 
     fn matches_self(&self, lhs: &Resolved<'_>) -> bool {
-        if self.operator == "=" {
-            return lhs.parts.iter().any(|part| !part.is_nullable());
-        }
-        let [part] = lhs.parts.as_slice() else {
-            return false;
-        };
-        if lhs.projection != Projection::Absent || part.is_nullable() {
-            return false;
-        }
         match self.operator {
-            "<=" | ">=" => part.number_or_bound(true).is_some(),
-            "^=" | "$=" | "*=" => true,
+            "=" | "^=" | "$=" | "*=" => lhs.parts.iter().any(|part| !part.is_nullable()),
+            "<=" | ">=" => lhs
+                .parts
+                .iter()
+                .any(|part| part.number_or_bound(true).is_some()),
             _ => false,
         }
+    }
+
+    fn compare_single_text(&self, text: &str, scope: Part<'_>) -> Option<bool> {
+        super::local_result(
+            self.values.iter().map(|value| {
+                value.resolve(scope).any_part(|part| {
+                    if matches!(part, Part::Node(Value::Null)) {
+                        return Some(false);
+                    }
+                    part.text_equals(text, self.insensitive)
+                        .map(|equal| equal == (self.operator == "="))
+                })
+            }),
+            true,
+        )
     }
 
     fn covers_finite_domains<'a>(
@@ -1452,9 +1493,10 @@ impl Comparison<'_> {
             return self.matches_fragments(lhs, values);
         }
         if self.operator == "!=" {
-            let has_required_value = lhs.parts.iter().any(|part| {
-                matches!(part, Part::UnknownText(_)) || part.has_nonempty_unknown_text()
-            });
+            let has_required_value = lhs
+                .parts
+                .iter()
+                .any(|part| part.has_unknown_text() && !part.is_nullable());
             if lhs.projection != Projection::Absent || has_required_value {
                 return self.matches_inequality(lhs, values, has_required_value);
             }
@@ -1494,7 +1536,7 @@ impl Comparison<'_> {
             rhs.parts.iter().any(|part| {
                 let Some(text) = part.text(self.insensitive) else {
                     return part.has_unknown_text()
-                        && (count > 1 && part.has_nonempty_unknown_text()
+                        && (count > 1 && !part.is_nullable()
                             || single.is_some_and(|text| {
                                 part.text_equals(text, self.insensitive) == Some(false)
                             })
@@ -1859,6 +1901,9 @@ fn may_match_unknown_fragment(
         return false;
     }
     if let Some(text) = a.text(insensitive) {
+        if text.is_empty() && b.has_nonempty_unknown_text() {
+            return false;
+        }
         return match b {
             Part::UnknownLength(minimum) => has_length_fragment(&text, operator, *minimum),
             // A one-component namespace is also an identifier.

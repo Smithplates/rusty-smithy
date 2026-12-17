@@ -134,6 +134,7 @@ pub(super) struct Graph<'a> {
     independent: OnceCell<Vec<bool>>,
     pub root_count: usize,
     pub has_missing_errors: bool,
+    pub has_optional_errors: bool,
     pub string_targets: Vec<usize>,
     missing: Vec<MissingEdge<'a>>,
 }
@@ -387,6 +388,7 @@ impl<'a> Graph<'a> {
                 crate::aggregate::STRING_TARGET_KINDS[0]
             }
         };
+        self.has_optional_errors = true;
         self.push(id, kind, None);
         dest
     }
