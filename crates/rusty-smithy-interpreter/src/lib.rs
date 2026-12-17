@@ -587,12 +587,12 @@ fn prepare_mixin_roots(
     files: &[(&str, &Document)],
     file_state: &[FileState<'_>],
     declarations: &mut Declarations<'_>,
-    early: &HashSet<&str>,
+    early: &traits::EarlyRoots<'_>,
     relationships: &traits::Relationships<'_>,
     order: &[&str],
     parents: &mixins::Parents<'_>,
 ) -> PreparedRoots {
-    let mut round = 0;
+    let mut reconciliation = mixins::Reconciliation::new(declarations, early.len());
     let mut eligible = HashMap::new();
     loop {
         let mut roots = PreparedRoots {
@@ -615,7 +615,7 @@ fn prepare_mixin_roots(
                     file_index,
                     applications,
                     |id| {
-                        if let Some(&root) = early.get(id) {
+                        if let Some((&root, _)) = early.get_key_value(id) {
                             // Like inherited members, assume referenced roots are
                             // eligible until their effective markers are known.
                             *eligible.entry(root).or_insert(true)
@@ -653,12 +653,12 @@ fn prepare_mixin_roots(
             declarations,
             &roots.traits,
             &roots.exclusions,
-            round,
+            &reconciliation,
         );
         for (&id, allowed) in &mut eligible {
             let usable = has_trait_definition(&roots.traits, id)
                 && !has_trait(&roots.traits, id, mixins::MIXIN);
-            if *allowed != usable && (!usable || round < mixins::REMOVALS_ONLY) {
+            if *allowed != usable && (!usable || !reconciliation.only_remove) {
                 *allowed = usable;
                 changed = true;
             }
@@ -668,7 +668,7 @@ fn prepare_mixin_roots(
         }
         // Marker payloads and cached relationship values may name removed slots.
         relationships.invalidate();
-        round += 1;
+        reconciliation.record(order, declarations, &eligible);
     }
 }
 
@@ -683,12 +683,7 @@ fn assemble_model<'d, E>(
     let parents = mixins::unique_parents(&raw_mixins);
     let order = mixins::index(&parents, &mut declarations, emit)?;
     let relationships = traits::Relationships::index(files, &file_state, &declarations);
-    // Only mixed roots need their full traits before target resolution.
-    let early: HashSet<_> = parents
-        .keys()
-        .copied()
-        .chain(relationships.marked_roots(&declarations))
-        .collect();
+    let early = relationships.early_roots(&parents, &declarations);
     let PreparedRoots {
         traits,
         exclusions,
@@ -790,7 +785,9 @@ fn validate_expansion<E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     let (traits, _) = remaining.finish(defaults, enum_values);
-    model.traits.extend(traits);
+    for (target, values) in traits {
+        model.traits.entry(target).or_default().extend(values);
+    }
     defaults.incomplete_mixins = expansion.incomplete;
     for (id, inheritance) in expansion.members {
         model.inherit_member_traits(id, &inheritance, defaults);
@@ -866,7 +863,7 @@ impl<'d> FileResolver<'_, 'd> {
     fn merge_applications(
         &self,
         document: &Document,
-        early: &HashSet<&str>,
+        early: &traits::EarlyRoots<'_>,
         rejected: &HashSet<String>,
         remaining: &mut traits::Applications,
         defaults: &mut defaults::Sources,

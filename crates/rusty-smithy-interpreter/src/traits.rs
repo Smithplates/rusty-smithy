@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
 use rusty_smithy_ast::{
@@ -9,10 +9,26 @@ use rusty_smithy_ast::{
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, defaults, enums, metadata,
-    mixins::MIXIN, operation, prelude, shape_id,
+    mixins::{MIXIN, Parents},
+    operation, prelude, shape_id,
 };
 
 pub(super) type MixinLocations = BTreeMap<String, (usize, SourceRange)>;
+pub(super) type EarlyRoots<'a> = HashMap<&'a str, EarlyTraits>;
+
+pub(super) enum EarlyTraits {
+    All,
+    Marker(HashSet<String>),
+}
+
+impl EarlyTraits {
+    fn includes(&self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Marker(local) => matches!(id, MIXIN | TRAIT_ID) || local.contains(id),
+        }
+    }
+}
 
 pub(super) fn can_define_trait(kind: &str) -> bool {
     !matches!(kind, "operation" | "service" | "resource")
@@ -48,6 +64,7 @@ struct File<'a> {
     source: &'a str,
     scope: Scope<'a>,
     declarations: &'a Declarations<'a>,
+    selection: Option<(&'a EarlyTraits, bool)>,
 }
 
 #[derive(Default)]
@@ -121,14 +138,34 @@ impl<'a> Relationships<'a> {
         );
     }
 
-    pub(super) fn marked_roots(
-        &self,
+    pub(super) fn early_roots<'b>(
+        &'b self,
+        parents: &Parents<'b>,
         declarations: &Declarations<'_>,
-    ) -> impl Iterator<Item = &str> {
-        self.candidates
-            .iter()
-            .filter(|(_, traits)| traits.matching(MIXIN, declarations).next().is_some())
-            .map(|(id, _)| id.as_str())
+    ) -> EarlyRoots<'b> {
+        let mut roots: EarlyRoots<'_> = parents.keys().map(|&id| (id, EarlyTraits::All)).collect();
+        let referenced: HashSet<_> = parents.values().flatten().map(|edge| edge.id).collect();
+        for (id, traits) in &self.candidates {
+            if roots.contains_key(id.as_str()) {
+                continue;
+            }
+            let mut markers = traits.matching(MIXIN, declarations).peekable();
+            if markers.peek().is_none() {
+                continue;
+            }
+            let selection = if referenced.contains(id.as_str()) {
+                EarlyTraits::All
+            } else {
+                // Any application may supply the first resolvable marker.
+                let mut needed = HashSet::new();
+                for (marker, scope) in markers {
+                    collect_local_traits(marker, scope, declarations, &mut needed);
+                }
+                EarlyTraits::Marker(needed)
+            };
+            drop(roots.insert(id, selection));
+        }
+        roots
     }
 
     pub(super) fn invalidate(&self) {
@@ -169,6 +206,28 @@ impl<'a> Relationships<'a> {
     }
 }
 
+fn collect_local_traits(
+    marker: &Trait,
+    scope: Scope<'_>,
+    declarations: &Declarations<'_>,
+    needed: &mut HashSet<String>,
+) {
+    let Some(NodeKind::Object(entries)) = marker.value.as_ref().map(|node| &node.kind) else {
+        return;
+    };
+    for (key, value) in entries {
+        if key.value == "localTraits"
+            && let NodeKind::Array(ids) = &value.kind
+        {
+            needed.extend(ids.iter().filter_map(|node| match &node.kind {
+                NodeKind::ShapeId(id) => Some(shape_id::resolve(id, scope, declarations).0),
+                NodeKind::String(id) => Some(id.clone()),
+                _ => None,
+            }));
+        }
+    }
+}
+
 fn index_trait(index: &SpannedText) -> Trait {
     Trait {
         id: SpannedText {
@@ -187,13 +246,16 @@ impl Applications {
     pub(super) fn seed_io_markers(
         &mut self,
         declarations: &Declarations<'_>,
-        early: &HashSet<&str>,
+        early: &EarlyRoots<'_>,
         remaining: &mut Self,
     ) {
         // Seed before any explicit merge so marker conflicts point to the explicit application.
         for (id, declaration) in declarations {
             if let Some(marker) = declaration.io_marker {
-                let values = if early.contains(id.as_str()) {
+                let values = if early
+                    .get(id.as_str())
+                    .is_some_and(|traits| traits.includes(marker))
+                {
                     &mut self.values
                 } else {
                     &mut remaining.values
@@ -211,13 +273,14 @@ impl Applications {
         (source, document): (&str, &Document),
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
-        (early, preparing): (&HashSet<&str>, bool),
+        (early, preparing): (&EarlyRoots<'_>, bool),
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
         let file = File {
             source,
             scope,
             declarations,
+            selection: None,
         };
         let mut applications = Vec::new();
         visit_roots(
@@ -228,10 +291,16 @@ impl Applications {
             |_| true,
             |root| match root {
                 Ok(RootApplication { id, shape, traits }) => {
-                    let is_early = early.contains(id.as_str()) == preparing;
-                    if is_early {
+                    let selection = early.get(id.as_str());
+                    if selection.is_some() == preparing
+                        || matches!(selection, Some(EarlyTraits::Marker(_)))
+                    {
                         let start = applications.len();
-                        file.attach(
+                        File {
+                            selection: selection.map(|traits| (traits, preparing)),
+                            ..file
+                        }
+                        .attach(
                             &id,
                             shape.and_then(|s| s.annotations.documentation.as_ref()),
                             traits,
@@ -399,6 +468,11 @@ impl Applications {
 }
 
 impl File<'_> {
+    fn includes(&self, id: &str) -> bool {
+        self.selection
+            .is_none_or(|(traits, preparing)| traits.includes(id) == preparing)
+    }
+
     fn attach_members(
         &self,
         id: &str,
@@ -496,7 +570,9 @@ impl File<'_> {
             declarations,
             ..
         } = *self;
-        if let Some(doc) = documentation {
+        if let Some(doc) = documentation
+            && self.includes("smithy.api#documentation")
+        {
             applications.push(Application {
                 target: target.to_owned(),
                 id: "smithy.api#documentation".into(),
@@ -515,6 +591,9 @@ impl File<'_> {
             .map(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
+            if !self.includes(&id) {
+                continue;
+            }
             let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_user_trait_reference) = if let Some(declaration) = declarations.get(&id) {
                 // `apply` can provide `@trait` in any file. Verify after all applications.
