@@ -82,7 +82,8 @@ impl ResolvedShape {
                     || a.rename != b.rename
             }
             (Self::Resource(a), Self::Resource(b)) => a != b,
-            (Self::Service(_) | Self::Resource(_), _) => true,
+            (Self::Operation(a), Self::Operation(b)) => a != b,
+            (Self::Service(_) | Self::Resource(_) | Self::Operation(_), _) => true,
             _ => false,
         }
     }
@@ -198,12 +199,12 @@ impl Locations {
         model: &mut Model,
         declarations: &Declarations<'_>,
         phase: CheckPhase,
-        candidates: Vec<Candidate<'_>>,
+        candidates: Vec<Vec<Candidate<'_>>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut reported = BTreeMap::<_, Vec<_>>::new();
         let diagnostic = |id: &str, role, target: &str, kind, candidate: Option<&Candidate<'_>>| {
-            let (locations, source, shape) = if let Some(c) = candidate.filter(|c| c.id == id) {
+            let (locations, source, shape) = if let Some(c) = candidate {
                 (&c.entity_locations, c.source, c.shape)
             } else {
                 let declaration = &declarations[id];
@@ -235,39 +236,36 @@ impl Locations {
             return Ok(());
         }
         model.check_entity_graph(&mut report)?;
-        for mut candidate in candidates {
-            let id = &candidate.id;
-            // Substitute one effective definition and restore it even if emission stops early.
-            std::mem::swap(model.shapes.get_mut(id).unwrap(), &mut candidate.definition);
+        for mut file in candidates {
+            let swap = |model: &mut Model, file: &mut [Candidate<'_>]| {
+                for candidate in file {
+                    std::mem::swap(
+                        model.shapes.get_mut(&candidate.id).unwrap(),
+                        &mut candidate.definition,
+                    );
+                }
+            };
+            swap(model, &mut file);
+            let replacements: BTreeMap<_, _> = file.iter().map(|c| (c.id.as_str(), c)).collect();
             let mut report = |owner: &str, role, target: &str, kind: DiagnosticKind| {
                 let failures = reported
                     .entry((owner.to_owned(), role, target.to_owned()))
                     .or_default();
                 if !failures.contains(&kind) {
                     failures.push(kind.clone());
-                    emit(diagnostic(owner, role, target, kind, Some(&candidate)))?;
+                    emit(diagnostic(
+                        owner,
+                        role,
+                        target,
+                        kind,
+                        replacements.get(owner).copied(),
+                    ))?;
                 }
                 Ok(())
             };
-            let result = match &model.shapes[id] {
-                ResolvedShape::Service(service) => model.check_service(id, service, &mut report),
-                ResolvedShape::Resource(resource) => {
-                    model.check_containment(&mut report).and_then(|()| {
-                        if model.is_mixin(id) {
-                            report_mixin_resource(
-                                id,
-                                &EntityRef::Resource(resource).relationships(),
-                                |_| true,
-                                &mut report,
-                            )
-                        } else {
-                            model.check_resource(id, resource, &mut report)
-                        }
-                    })
-                }
-                _ => Ok(()),
-            };
-            std::mem::swap(model.shapes.get_mut(id).unwrap(), &mut candidate.definition);
+            // A changed binding can invalidate an unchanged parent or service.
+            let result = model.check_entity_graph(&mut report);
+            swap(model, &mut file);
             result?;
         }
         Ok(())
@@ -347,20 +345,6 @@ fn is_resource_field(role: &str) -> bool {
     matches!(role, "identifiers" | "properties")
 }
 
-fn report_mixin_resource<E>(
-    id: &str,
-    relationships: &[(&'static str, &str)],
-    should_check: impl Fn(&'static str) -> bool,
-    report: &mut Report<'_, E>,
-) -> Result<(), E> {
-    if let Some(&(role, target)) = relationships.first()
-        && should_check(role)
-    {
-        report(id, role, target, DiagnosticKind::MixinResource(id.into()))?;
-    }
-    Ok(())
-}
-
 impl Model {
     /// Validate service and resource targets, bindings, cycles and contextual names.
     ///
@@ -384,12 +368,10 @@ impl Model {
     ) -> Result<(), E> {
         for (id, shape) in &self.shapes {
             if let Some(entity) = shape.entity() {
-                let relationships = entity.relationships();
                 if matches!(entity, EntityRef::Resource(_)) && self.is_mixin(id) {
-                    report_mixin_resource(id, &relationships, &should_check, report)?;
                     continue;
                 }
-                for (role, target) in relationships {
+                for (role, target) in entity.relationships() {
                     if should_check(role)
                         && let Err(kind) =
                             self.check_relationship(id, role, target, keyword(target))
@@ -407,7 +389,14 @@ impl Model {
         for (id, shape) in &self.shapes {
             match shape {
                 ResolvedShape::Service(service) => self.check_service(id, service, report)?,
-                ResolvedShape::Resource(resource) if !self.is_mixin(id) => {
+                ResolvedShape::Resource(resource) if self.is_mixin(id) => {
+                    if let Some(&(role, target)) =
+                        EntityRef::Resource(resource).relationships().first()
+                    {
+                        report(id, role, target, DiagnosticKind::MixinResource(id.into()))?;
+                    }
+                }
+                ResolvedShape::Resource(resource) => {
                     self.check_resource(id, resource, report)?;
                 }
                 _ => {}

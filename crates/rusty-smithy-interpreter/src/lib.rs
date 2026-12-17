@@ -504,7 +504,7 @@ fn check_effective_shapes<E>(
     declarations: &Declarations<'_>,
     (entities, entity_graphs): (
         &BTreeMap<String, entity::Locations>,
-        Vec<reconcile::Candidate<'_>>,
+        Vec<Vec<reconcile::Candidate<'_>>>,
     ),
     blocking: &Cell<usize>,
     emit: &mut Emit<'_, E>,
