@@ -111,6 +111,10 @@ resolved values. Rust evaluates local prefixes with the same choice until
 traversal. For example, `[trait|error=client] < operation` and
 `[trait|error=server] < operation` together always reach the declaring
 operation. Coverage is checked separately for each missing error.
+For `:is([trait|error=client], [trait|error=server] < operation)`, the
+suffix `:is(< operation, operation)` reaches the operation for either value.
+Java `4a9450b` accepts both resolved values with and without `:in`. Replacing
+the suffix with `:is(structure, operation)` rejects the client in both forms.
 The required trait rules out counts `< 1`, `<= 0` and `= 0`
 without fixing the count. Java accepts all three negations on errors with
 one or two traits. `[trait|error|(length)|(length)=1]` matches both values:
