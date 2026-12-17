@@ -255,9 +255,7 @@ impl Model {
         }
         match self.shapes.get_mut(id) {
             Some(ResolvedShape::Service(local)) => {
-                let version = local.version.take();
                 service.overlay(local);
-                service.version = version.or(service.version);
                 *local = service;
             }
             Some(ResolvedShape::Operation(operation)) => operation.errors.append(&mut errors),

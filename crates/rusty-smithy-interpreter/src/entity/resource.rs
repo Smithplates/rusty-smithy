@@ -145,7 +145,9 @@ impl Model {
             if let Some(MetadataValue::String(name)) =
                 traits.and_then(|values| values.get("smithy.api#resourceIdentifier"))
             {
-                if explicit.insert(name.as_str(), (member, required)).is_some() {
+                if !resource.identifiers.contains_key(name)
+                    || explicit.insert(name.as_str(), (member, required)).is_some()
+                {
                     return Err(name.clone());
                 }
             } else {
@@ -193,19 +195,22 @@ impl Model {
             } else {
                 Some(&member.target)
             };
-            if self
+            let marked = self
                 .traits
                 .get(&format!("{io}${}", member.name))
-                .is_some_and(|t| t.contains_key("smithy.api#nestedProperties"))
-            {
-                if nested.is_some() {
-                    return Err(member.name.clone());
-                }
-                nested = Some(target.ok_or_else(|| member.name.clone())?);
+                .is_some_and(|t| t.contains_key("smithy.api#nestedProperties"));
+            if !marked {
+                continue;
+            }
+            if nested.replace(target).is_some() {
+                return Err(member.name.clone());
             }
         }
         if let Some(target) = nested {
-            return self.bind_fields(resource, target, unused, false);
+            // A collection marker without a list element suppresses inference.
+            return target.map_or(Ok(()), |target| {
+                self.bind_fields(resource, target, unused, false)
+            });
         }
         if !collection {
             return self.bind_fields(resource, io, unused, false);
@@ -233,33 +238,35 @@ impl Model {
         let mut bound = BTreeSet::new();
         for member in members {
             let traits = self.traits.get(&format!("{id}${}", member.name));
-            if traits.is_some_and(|values| {
-                values.keys().any(|key| {
-                    matches!(
-                        key.as_str(),
-                        "smithy.api#notProperty"
-                            | "smithy.api#idempotencyToken"
-                            | "smithy.api#nestedProperties"
-                    ) || self
-                        .traits
-                        .get(key)
-                        .is_some_and(|t| t.contains_key("smithy.api#notProperty"))
-                })
-            }) {
-                continue;
-            }
             let property = traits.and_then(|values| values.get("smithy.api#property"));
-            let name = match property {
-                Some(MetadataValue::Object(args))
-                    if let Some(MetadataValue::String(name)) = args.get("name") =>
-                {
-                    name
-                }
-                _ => &member.name,
+            let alias = match property {
+                Some(MetadataValue::Object(args)) => match args.get("name") {
+                    Some(MetadataValue::String(name)) => Some(name),
+                    None => None,
+                    _ => return Err(member.name.clone()),
+                },
+                None => None,
+                _ => return Err(member.name.clone()),
             };
-            if property.is_none() && identifiers.contains(member.name.as_str()) {
+            if alias.is_none()
+                && ((property.is_none() && identifiers.contains(member.name.as_str()))
+                    || traits.is_some_and(|values| {
+                        values.keys().any(|key| {
+                            matches!(
+                                key.as_str(),
+                                "smithy.api#notProperty"
+                                    | "smithy.api#idempotencyToken"
+                                    | "smithy.api#nestedProperties"
+                            ) || self
+                                .traits
+                                .get(key)
+                                .is_some_and(|t| t.contains_key("smithy.api#notProperty"))
+                        })
+                    }))
+            {
                 continue;
             }
+            let name = alias.unwrap_or(&member.name);
             match resource.properties.get(name) {
                 Some(target) => {
                     // An inferred occurrence counts even if its target conflicts.
