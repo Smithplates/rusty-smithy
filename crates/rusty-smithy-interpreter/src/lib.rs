@@ -867,7 +867,8 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         mut folded_ids: HashMap<String, String>,
         parents: &mut mixins::Parents<'a>,
     ) -> ResolvedTargets<'a> {
-        let mut retries = 0;
+        let mut markers = binding::MarkerRounds::default();
+        let mut unstable = None;
         loop {
             let mut roots = prepare_mixin_roots(
                 self.files,
@@ -915,39 +916,25 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 self.relationships,
                 &mut rejected,
             );
-            let changed = binding::update_markers(parents, &expansion, model);
-            if !changed.is_empty() {
-                let bound = self
-                    .order
-                    .iter()
-                    .filter(|&&id| {
-                        declarations[id]
-                            .shape
-                            .kind
-                            .members()
-                            .iter()
-                            .any(|m| matches!(m.target, rusty_smithy_ast::Target::Elided(_)))
-                    })
-                    .count();
-                if retries < bound {
-                    retries += 1;
-                    folded_ids = declarations
-                        .keys()
-                        .map(|id| (id.to_ascii_lowercase(), id.clone()))
-                        .collect();
-                    self.relationships.invalidate();
-                    continue;
-                }
-                let id =
-                    binding::unstable_root(parents, declarations, self.states, model, &changed);
-                expansion.diagnostics.insert(
-                    0,
-                    Diagnostic {
+            if let Some(diagnostic) = unstable {
+                expansion.diagnostics.insert(0, diagnostic);
+            } else if let step @ (binding::MarkerStep::Retry | binding::MarkerStep::Unstable) =
+                markers.advance(parents, &expansion, model)
+            {
+                if matches!(step, binding::MarkerStep::Unstable) {
+                    let id = markers.unstable_root(parents, declarations, self.states, model);
+                    unstable = Some(Diagnostic {
                         kind: DiagnosticKind::UnstableMixinTargets(id.into()),
                         primary: declarations[id].name_range(),
                         related: None,
-                    },
-                );
+                    });
+                }
+                folded_ids = declarations
+                    .keys()
+                    .map(|id| (id.to_ascii_lowercase(), id.clone()))
+                    .collect();
+                self.relationships.invalidate();
+                continue;
             }
             return ResolvedTargets {
                 resolution,

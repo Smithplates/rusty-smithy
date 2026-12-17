@@ -101,13 +101,16 @@ fn order<'a, E>(
                 reverse.entry(parent.id).or_default().push(child);
             }
         }
-        let mut cyclic = HashSet::new();
-        crate::graph::add_cyclic_nodes(
+        let mut cyclic = HashSet::<&str>::new();
+        crate::graph::walk_components(
             &ordered,
             &reverse,
             ordered.iter().copied().collect(),
-            &mut cyclic,
-            |_| true,
+            |component, is_cycle| {
+                if is_cycle {
+                    cyclic.extend(component.iter().copied());
+                }
+            },
         );
         // Skip cyclic parents, but keep independent parents of cyclic owners.
         for parent in parents.values_mut().flatten() {
@@ -271,6 +274,7 @@ pub(super) struct Expansion<'a> {
     pub(super) diagnostics: Vec<Diagnostic>,
     origins: MemberOrigins<'a>,
     pub(super) conflicts: HashSet<(&'a str, &'a str)>,
+    pub(super) conflicting_elisions: HashSet<(&'a str, &'a str)>,
 }
 
 type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
@@ -362,6 +366,7 @@ pub(super) fn expand<'a>(
     let mut diagnostics = Vec::new();
     let mut origins = MemberOrigins::new();
     let mut conflicts = HashSet::new();
+    let mut conflicting_elisions = HashSet::new();
     // Unmixed targets may still have unlowered annotations in later files.
     let is_directly_private = |target: &str, namespace: &str| {
         target
@@ -430,8 +435,9 @@ pub(super) fn expand<'a>(
                 }
                 // Every provider participates, including those that agreed before the conflict.
                 if inheritance.ambiguous.contains(&field.name) {
-                    if elisions.contains_key(field.name.as_str()) {
+                    if let Some((&name, _)) = elisions.get_key_value(field.name.as_str()) {
                         let _ = conflicts.insert((id, parent));
+                        let _ = conflicting_elisions.insert((id, name));
                     }
                 } else if let Some((name, origin)) =
                     member_origin(parent, &field.name, declarations, &origins, rejected)
@@ -451,6 +457,7 @@ pub(super) fn expand<'a>(
         diagnostics,
         origins,
         conflicts,
+        conflicting_elisions,
     }
 }
 
