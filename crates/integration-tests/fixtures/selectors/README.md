@@ -365,6 +365,20 @@ all three with `Missing` resolved as either client or server:
 The projection and read agree on membership. Returning to the operation
 preserves the choice for `Missing`; a different error could still be server.
 
+Pinned Java accepts both resolutions of `Missing` for
+`operation $e(-[error]-> [trait|error=client]) :not([var|e] :not(-[error]-> [trait|error=client]))`.
+The inner traversal sees the same error, including inside `:root`; the
+root cannot read the outer `e`. Complementary `:is` arms must reach the
+same shape before the next binding access. `:test` only needs a witness
+for each value.
+
+For `errors: [A, B]`, Java accepts all four resolutions when a capture
+of `S` requires A client or B server and a negation excludes A server
+with B client. Rust keeps up to eight alternatives per captured shape
+and eight pins per retained alternative. Overflow can establish a possible
+match but cannot prove coverage. Both projected trait counts are positive:
+`= 0` fails with the projection on either side.
+
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
 

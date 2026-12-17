@@ -498,6 +498,32 @@ impl<'a> Resolved<'a> {
         (!self.parts.is_empty() || self.optional.is_empty()).then_some(!self.parts.is_empty())
     }
 
+    // Exact pairs have already missed. Group unknown lengths by the weakest
+    // bound so projected equality still takes linear time.
+    fn may_match_unknown(&self, other: &Self, operator: &str, reversed: bool) -> bool {
+        let mut minimum = None;
+        for part in self.parts.iter().chain(&self.optional) {
+            if let Some(bound) = part.minimum_length() {
+                minimum = Some(minimum.map_or(bound, |n: usize| n.min(bound)));
+            } else if part.is_unknown() || !self.optional.is_empty() {
+                return other.has_parts() != Some(false);
+            }
+        }
+        minimum.is_some_and(|bound| {
+            other.parts.iter().chain(&other.optional).any(|part| {
+                part.is_unknown()
+                    || match (operator, reversed) {
+                        ("=", _) => part
+                            .text(false)
+                            .is_some_and(|text| is_possible_length(&text, bound)),
+                        ("<" | "<=", false) => compare(&Part::Length(bound), part, operator, false),
+                        (">" | ">=", true) => compare(part, &Part::Length(bound), operator, false),
+                        _ => part.number().is_some(),
+                    }
+            })
+        })
+    }
+
     fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
         self.projected.then(|| {
             ProjectionIndex(
@@ -643,28 +669,14 @@ impl Comparison<'_> {
         if self.matches(lhs, values) {
             return Some(true);
         }
-        if !lhs.optional.is_empty() {
-            return None;
-        }
-        if let [part] = lhs.parts.as_slice()
-            && let Some(minimum) = part.minimum_length()
-        {
-            let impossible = self.values.iter().all(|value| {
-                let Operand::Literal(text) = value else {
-                    return false;
-                };
-                match self.operator {
-                    "=" => !is_possible_length(text, minimum),
-                    "<" | "<=" => !compare(
-                        &Part::Length(minimum),
-                        &Part::Text(text),
-                        self.operator,
-                        self.insensitive,
-                    ),
-                    _ => false,
-                }
-            });
-            return impossible.then_some(false);
+        if matches!(self.operator, "=" | "<" | "<=" | ">" | ">=") {
+            let possible = (lhs.is_uncertain() || rhs_uncertain)
+                && self.values.iter().any(|value| {
+                    let rhs = value.resolve(scope);
+                    lhs.may_match_unknown(&rhs, self.operator, false)
+                        || rhs.may_match_unknown(lhs, self.operator, true)
+                });
+            return (!possible).then_some(false);
         }
         let rhs_matters = !lhs.parts.is_empty() || self.operator.starts_with('{');
         // Some comparisons can miss without consuming the right operands.
