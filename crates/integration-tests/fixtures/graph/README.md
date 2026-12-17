@@ -194,6 +194,13 @@ their back edges in every closure. Pinned Java reports `SingleOperationBinding`
 or `SingleResourceBinding` in the conflicting service after the unresolved
 operations are defined, without a `TraitTarget` on the valid witnesses.
 
+Traversal through a shared operation keeps the current service's exclusions,
+including on a return to the resource. Reverse resource edges can still
+reach every service that declares them. Reaching another service changes the
+scope for subsequent traversal. With `Missing` defined, pinned Java reports
+the duplicate binding without `TraitTarget` for the detour and for positive
+reverse traversal; Rust rejects the detour during recovery.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`

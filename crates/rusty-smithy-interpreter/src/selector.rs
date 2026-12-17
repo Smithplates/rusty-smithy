@@ -9,7 +9,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
     ValidationSources, defaults, indexes,
 };
-use graph::Graph;
+use graph::{Graph, VertexLayout};
 
 mod attribute;
 mod graph;
@@ -196,7 +196,7 @@ impl Output {
     // Factor out common roots before intersecting the remaining paths.
     // A local witness in one arm can also belong to a root in the other.
     fn common(mut self, mut other: Self, goal: Goal, cache: &mut ErrorCache) -> Self {
-        if matches!(goal, Goal::Exists) {
+        if matches!(goal, Goal::Exists | Goal::ContainsShape(..)) {
             return if goal.satisfied(&other) {
                 self
             } else {
@@ -326,7 +326,7 @@ enum Goal {
     Set,
     Exists,
     Contains(usize),
-    ContainsResource(usize, usize, usize),
+    ContainsShape(usize, usize, usize),
     // A recursive miss must still emit the next frontier.
     Reach(usize),
 }
@@ -337,7 +337,7 @@ impl Goal {
             Self::Set => false,
             Self::Exists => !set.is_empty(),
             Self::Contains(i) | Self::Reach(i) => set.contains(&i),
-            Self::ContainsResource(i, start, end) => {
+            Self::ContainsShape(i, start, end) => {
                 set.contains(&i) || set.range(start..end).next().is_some()
             }
         }
@@ -579,7 +579,7 @@ fn frontier_index(vertices: usize, (i, value): ErrorState) -> usize {
 enum Layer {
     Paths(Vec<(ErrorState, Vec<ErrorState>)>),
     Predicates(BTreeMap<ErrorState, Vec<(ErrorState, Witness)>>, Evidence),
-    Choices(States, Evidence, usize),
+    Choices(States, Evidence, VertexLayout),
     Union(Vec<Vec<Self>>),
     Root(Seed, States, States),
     Recursive(Rc<Recursion>, OnceCell<States>),
@@ -878,7 +878,7 @@ impl Layer {
                     }
                     combined
                 }
-                Self::Choices(states, evidence, vertices) => states
+                Self::Choices(states, evidence, layout) => states
                     .iter()
                     .map(|&state| {
                         if let Some(output) = outputs.get(&state) {
@@ -890,7 +890,7 @@ impl Layer {
                             // A local filter may split a fresh recursive exit.
                             // Release only this split so the suffix can test
                             // the endpoint under its enclosing assumption.
-                            let assumed = frontier_index(*vertices, choice);
+                            let assumed = frontier_index(layout.span(), choice);
                             if output.local.contains(&assumed) {
                                 let local = Rc::make_mut(&mut output.local);
                                 let _ = local.remove(&assumed);
@@ -900,8 +900,13 @@ impl Layer {
                         };
                         let client = branch("client");
                         let server = branch("server");
-                        let output =
-                            Output::choose(state.0, [client, server], goal, cache, *evidence);
+                        let output = Output::choose(
+                            layout.origin(state.0),
+                            [client, server],
+                            goal,
+                            cache,
+                            *evidence,
+                        );
                         (state, output)
                     })
                     .collect(),
@@ -1123,7 +1128,7 @@ impl<'a> Predicate<'a> {
                 Witness::from_output(&output, goal)
             })
             .clone()
-            .under(state)
+            .under((graph.origin(state.0), state.1))
     }
 
     fn check(
@@ -1186,10 +1191,13 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 
 impl Graph<'_> {
     fn membership_goal(&self, index: usize) -> Goal {
-        self.resource_views(index)
-            .map_or(Goal::Contains(index), |views| {
-                Goal::ContainsResource(self.resource_origin(index), views.start, views.end)
-            })
+        let origin = self.origin(index);
+        if self.has_scopes() && self.vertex(origin).kind != "service" {
+            let views = self.scope_views(origin);
+            Goal::ContainsShape(origin, views.start, views.end)
+        } else {
+            Goal::Contains(origin)
+        }
     }
     // Steps distribute over unions. Run the local part through every stage,
     // and finish each reached root's continuation once, even across arms.
@@ -1232,7 +1240,7 @@ impl Graph<'_> {
                 }
                 let errors: Matches = current
                     .range(self.root_count..)
-                    .filter(|&&i| self.nodes[i].required_trait.is_some())
+                    .filter(|&&i| self.vertex(i).required_trait.is_some())
                     .copied()
                     .collect();
                 if !errors.is_empty() {
@@ -1303,18 +1311,15 @@ impl Graph<'_> {
             let candidates = applications
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
-                .flat_map(|i| {
-                    std::iter::once(i).chain(self.resource_views(i).into_iter().flatten())
-                })
                 .collect();
             self.apply_steps(&selector.steps, Rc::new(candidates), Evidence::ORDINARY)
         } else {
             self.all(selector, Evidence::ORDINARY)
         };
-        if self.scoped_vertices().is_empty() {
-            targets
+        if self.has_scopes() {
+            Rc::new(targets.iter().map(|&i| self.origin(i)).collect())
         } else {
-            Rc::new(targets.iter().map(|&i| self.resource_origin(i)).collect())
+            targets
         }
     }
 
@@ -1362,7 +1367,7 @@ impl Graph<'_> {
             // generic data targets. Named compatible edges share a vertex.
             let mut graph = self.clone();
             for &i in &self.string_targets {
-                graph.nodes[i].kind = STRING_TARGET_KINDS[1];
+                graph.nodes_mut()[i].kind = STRING_TARGET_KINDS[1];
             }
             Rc::make_mut(&mut recovered).extend(
                 graph
@@ -1410,7 +1415,7 @@ impl Graph<'_> {
                 break;
             }
             for &i in &targets {
-                graph.nodes[i].kind = kind;
+                graph.nodes_mut()[i].kind = kind;
             }
             let Ok(steps) = parser::parse(selector) else {
                 break;
@@ -1562,7 +1567,7 @@ impl Graph<'_> {
     }
 
     fn is_fresh_error(&self, (i, value): ErrorState) -> bool {
-        value.is_none() && self.nodes[i].required_trait.is_some()
+        value.is_none() && self.vertex(i).required_trait.is_some()
     }
 
     fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {
@@ -1575,7 +1580,7 @@ impl Graph<'_> {
                     let _ = states.insert(state);
                 }
             }
-            layers.push(Layer::Choices(inputs, evidence, self.nodes.len()));
+            layers.push(Layer::Choices(inputs, evidence, self.vertex_layout()));
         }
     }
 
@@ -1804,7 +1809,7 @@ impl Graph<'_> {
     }
 
     fn frontier_state(&self, index: usize) -> ErrorState {
-        let count = self.nodes.len();
+        let count = self.vertex_layout().span();
         (
             index % count,
             [None, Some("client"), Some("server")][index / count],
@@ -1836,11 +1841,14 @@ impl Graph<'_> {
                 &mut Plans::new(),
             );
             Self::resolve_states(states, &layers, goal, &mut steps, |state| {
-                frontier_index(self.nodes.len(), state)
+                frontier_index(self.vertex_layout().span(), state)
             })
         };
         cache.layered[evidence.index()].search(
-            Rc::new(Matches::from([frontier_index(self.nodes.len(), start)])),
+            Rc::new(Matches::from([frontier_index(
+                self.vertex_layout().span(),
+                start,
+            )])),
             Goal::Set,
             self.nodes.len(),
             advance,
@@ -1848,7 +1856,7 @@ impl Graph<'_> {
     }
 
     fn error_filter(&self, state: ErrorState, step: &Step<'_>, evidence: Evidence) -> Option<bool> {
-        let node = &self.nodes[state.0];
+        let node = self.vertex(state.0);
         match step {
             Step::Type(name) => Some(is_kind(node.kind, name)),
             Step::Attribute(attr) => attr.matches(node, state.1),
@@ -1862,12 +1870,12 @@ impl Graph<'_> {
     }
 
     fn negated_evidence(&self, mut evidence: Evidence) -> Evidence {
-        evidence.include_excluded_edges ^= !self.uncertain_edges.is_empty();
+        evidence.include_excluded_edges ^= !self.uncertain_edges.is_empty() || self.has_scopes();
         evidence
     }
 
     fn matches_filter(&self, step: &Step<'_>, i: usize, evidence: Evidence) -> bool {
-        if self.nodes[i].required_trait.is_some() {
+        if self.vertex(i).required_trait.is_some() {
             let mut choices = ["client", "server"]
                 .into_iter()
                 .map(|value| self.error_filter((i, Some(value)), step, evidence));
@@ -1878,8 +1886,8 @@ impl Graph<'_> {
             };
         }
         match step {
-            Step::Type(name) => is_kind(self.nodes[i].kind, name),
-            Step::Attribute(attr) => attr.matches(&self.nodes[i], None) == Some(true),
+            Step::Type(name) => is_kind(self.vertex(i).kind, name),
+            Step::Attribute(attr) => attr.matches(self.vertex(i), None) == Some(true),
             Step::Test(arg) => arg.test(self, i, false, evidence),
             Step::Not(arg) => !arg.test(self, i, false, self.negated_evidence(evidence)),
             Step::In(arg) => arg.test(self, i, true, evidence),
@@ -1895,15 +1903,17 @@ impl Graph<'_> {
         target: usize,
         evidence: Evidence,
     ) -> bool {
-        // Stop estimating as soon as probing from the target is cheaper.
-        let mut budget = self.nodes[target].edges(!reverse).len();
-        for &i in starts {
-            let Some(left) = budget.checked_sub(self.nodes[i].edges(reverse).len() + 1) else {
-                return self
-                    .neighbors(target, !reverse, labels, evidence)
-                    .any(|i| starts.contains(&i));
-            };
-            budget = left;
+        // The opposite direction can select a different context at a service.
+        if !self.has_scopes() {
+            let mut budget = self.nodes[target].edges(!reverse).len();
+            for &i in starts {
+                let Some(left) = budget.checked_sub(self.nodes[i].edges(reverse).len() + 1) else {
+                    return self
+                        .neighbors(target, !reverse, labels, evidence)
+                        .any(|i| starts.contains(&i));
+                };
+                budget = left;
+            }
         }
         starts.iter().any(|&i| {
             self.neighbors(i, reverse, labels, evidence)
@@ -1921,7 +1931,7 @@ impl Graph<'_> {
         let mut fixed = Fixed::new();
         match step {
             Step::Type(name) => {
-                Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
+                Rc::make_mut(&mut current).retain(|&i| is_kind(self.vertex(i).kind, name));
             }
             Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
                 Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i, evidence));
@@ -1989,13 +1999,13 @@ impl Graph<'_> {
     fn all(&self, selector: &Selector<'_>, evidence: Evidence) -> Rc<Matches> {
         self.apply_steps(
             &selector.steps,
-            Rc::new((0..self.root_count).chain(self.scoped_vertices()).collect()),
+            Rc::new((0..self.root_count).collect()),
             evidence,
         )
     }
 
     fn closure(&self, starts: &Matches, evidence: Evidence) -> Matches {
-        let mut pending: Vec<_> = starts.iter().map(|&i| (i, i)).collect();
+        let mut pending: Vec<_> = starts.iter().map(|&i| (i, self.origin(i))).collect();
         let mut visited = BTreeMap::new();
         let mut result = Matches::new();
         while let Some((i, origin)) = pending.pop() {
@@ -2010,7 +2020,7 @@ impl Graph<'_> {
                 }
                 Entry::Occupied(_) => continue,
             }
-            if i != origin {
+            if self.origin(i) != origin {
                 let _ = result.insert(i);
             }
             pending.extend(
@@ -2057,7 +2067,7 @@ impl Graph<'_> {
         let mut visited = BTreeSet::new();
         let mut result = Vec::new();
         while let Some((i, inherited)) = pending.pop() {
-            let node = &self.nodes[i];
+            let node = self.vertex(i);
             if !is_kind(node.kind, "serviceType") || !visited.insert((i, inherited.clone())) {
                 continue;
             }
@@ -2364,7 +2374,7 @@ mod tests {
             metadata: BTreeMap::new(),
         };
         let graph = Graph::new(&model, None);
-        for node in &graph.nodes {
+        for node in graph.nodes.iter() {
             if let Some(selector) = node.traits.as_deref().and_then(constraint) {
                 let steps = parser::parse(selector)
                     .unwrap_or_else(|at| panic!("{:?}: {selector} at {at}", node.id));

@@ -1139,6 +1139,9 @@ const SHARED_RESOURCE_DOUBLE_NEGATION: &str = "-[resource]-> resource :is(:not(:
 #[test_case("A", ":test(-[operation]-> operation[id|name=Read]) -[resource]-> resource -[operation]-> operation[id|name=Read]", true, true; "earlier conflicting closure still rejects both owners")]
 #[test_case("Z", ":test(-[operation]-> operation[id|name=Read]) -[resource]-> resource -[operation]-> operation[id|name=Read]", true, true; "later conflicting closure still rejects both owners")]
 #[test_case("A", ":test(-[operation]-> operation[id|name=Read]) -[resource]-> resource:not(:not(-[operation]-> operation[id|name=Read])) :root(operation[id|name=Read])", true, true; "conflicting closure still rejects both owners under double negation")]
+#[test_case("A", "-[resource]-> resource -[operation]-> operation[id|name=Sibling] <-[operation]- resource -[operation]-> operation[id|name=Read]", true, true; "passing through a shared operation cannot restore a rejected binding")]
+#[test_case("A", "-[resource]-> resource -[operation]-> operation[id|name=Sibling] <-[operation]- resource :is(-[operation]-> operation[id|name=Read], :not(-[operation]-> operation[id|name=Read]) :root(operation[id|name=Read]))", true, true; "rejected binding remains visible under negation after a shared operation")]
+#[test_case("A", "-[resource]-> resource -[operation]-> operation[id|name=Sibling] <-[operation]- resource:not(:not(-[operation]-> operation[id|name=Read])) :root(operation[id|name=Read])", true, true; "double negation after a shared operation still requires an eligible binding")]
 fn declared_operation_evidence_scopes_shared_resources(
     conflicting: &str,
     suffix: &str,
@@ -1260,6 +1263,7 @@ operation Write {{}}
 #[test_case("A", "-[resource]-> resource[id|name=R]:not(-[resource]-> resource[id|name=Child]) :root(resource[id|name=Child])", true; "duplicate containment still defeats single negation")]
 #[test_case("A", "-[resource]-> resource[id|name=R]:not(:not(-[resource]-> resource[id|name=Child])) :root(resource[id|name=Child])", true; "double negation cannot supply a duplicate child")]
 #[test_case("A", "-[resource]-> resource[id|name=R] -[resource]-> resource[id|name=Leaf] <-[resource]- resource[id|name=R] -[resource]-> resource[id|name=Child]", true; "reverse traversal cannot escape the containment scope")]
+#[test_case("A", "-[resource]-> resource[id|name=R] -[operation]-> operation[id|name=Sibling] <-[operation]- resource[id|name=R] -[resource]-> resource[id|name=Child]", true; "an operation round trip cannot escape the containment scope")]
 fn declared_operation_evidence_scopes_duplicate_containment(
     service: &str,
     suffix: &str,
@@ -1276,9 +1280,10 @@ fn declared_operation_evidence_scopes_duplicate_containment(
 namespace example
 @trait(selector: "{selector}") structure mark {{}}
 service Other {{ operations: [Missing, Absent], resources: [R] }}
-resource R {{ resources: [Child, Leaf] }}
+resource R {{ resources: [Child, Leaf], operations: [Sibling] }}
 @mark resource Child {{}}
 resource Leaf {{}}
+operation Sibling {{}}
 service A {{ resources: [R, Child] }}
 "#,
     );
@@ -1291,6 +1296,47 @@ service A {{ resources: [R, Child] }}
         errors.push((
             Kind::InvalidTraitTarget {
                 target: "example#Child".into(),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("<-[resource]- service[id|name=A]", "A", false; "shared resource retains its reverse edge to the conflicting service")]
+#[test_case(":is(<-[resource]- service[id|name=A] -[resource]-> resource -[operation]-> operation[id|name=Read], :not(<-[resource]- service[id|name=A]) :root(operation[id|name=Read]))", "Read", true; "reverse edge to the conflicting service defeats single negation")]
+#[test_case(":not(:not(<-[resource]- service[id|name=A])) :root(service[id|name=A])", "A", false; "shared resource can reach the conflicting service under double negation")]
+#[test_case("<-[resource]- service[id|name=A] -[resource]-> resource -[operation]-> operation[id|name=Read]", "Read", true; "reverse traversal into a service establishes its scope")]
+#[test_case("<-[resource]- service[id|name=A] -[resource]-> resource <-[resource]- service[id|name=Other] -[resource]-> resource -[operation]-> operation[id|name=Read]", "Read", false; "reverse traversal back into the other service restores its valid path")]
+fn declared_operation_evidence_keeps_shared_reverse_paths(
+    suffix: &str,
+    target: &str,
+    rejected: bool,
+) {
+    let selector =
+        format!("service[id|name=Other]{MISSING_OPERATION_TEST} -[resource]-> resource {suffix}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service Other {{ operations: [Missing], resources: [R] }}
+service A {{ operations: [Read], resources: [R] }}
+resource R {{ operations: [Read, Sibling] }}
+operation Read {{}}
+operation Sibling {{}}
+apply {target} @mark
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: format!("example#{target}"),
                 trait_id: "example#mark".into(),
                 selector,
             },
