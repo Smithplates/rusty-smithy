@@ -42,7 +42,13 @@ Like Java `4a9450b`, the selector graph derives `smithy.synthetic#enum`
 from effective string enum members and exposes `smithy.api#enum` as a lookup
 alias. `@mark enum E { X }` matches `[trait|enum]` and `[trait|(length)=2]`.
 The synthetic entry is absent from stored traits and interchange. Integer
-enums do not receive it. Both implementations accept repeated `(length)`
+enums do not receive it. For a map key `enum Key { X }`, Java accepts
+`[trait|enum ?= true]`, `[trait|(keys)=smithy.synthetic#enum]` and
+`[trait|(length) >= 1]`. A plain `string Key` fails all three. Rust
+preserves these guarantees when probing a missing key as an enum, without
+assuming a member name or wire value.
+
+Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
 matches a service: the scalar version has no `missing` property. ID
 components and length results follow the same rule. An unknown property
@@ -158,6 +164,13 @@ Wrapping the client exclusion in `:test` or `:in`, even nested across an
 An alternative `operation` arm admits client; `service` does not. Traversing
 to the error before the client exclusion admits client under `:test`, but
 `:in` rejects both because the traversal does not return the operation.
+For errors `A` and `B`, Java rejects all four client/server assignments
+for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
+:not(-[error]-> [id|name=B][trait|error=server])`. The inner `operation`
+filter does not change the exclusion on `B`. On a structure member target,
+`:not([trait|error])` accepts a plain structure and rejects a client error.
+Rust cannot prove this negation on an undeclared data target.
+
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the
 negated variadic test. It accepts `operation:in(:is(:recursive(-[error]->
