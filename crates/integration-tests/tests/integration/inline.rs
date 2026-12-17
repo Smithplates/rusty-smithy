@@ -863,6 +863,44 @@ fn reconciles_nested_collections_after_resolution(reverse: bool) {
     assert_eq!(model.shapes[list].members()[0].target, "b#T");
 }
 
+#[test_case(false, "[example#X]", false; "qualified last")]
+#[test_case(true, "[example#X]", false; "qualified first")]
+#[test_case(false, "[Y]", true; "different leaf last")]
+#[test_case(true, "[Y]", true; "different leaf first")]
+#[test_case(false, "[[X]]", true; "extra list last")]
+#[test_case(true, "[[X]]", true; "extra list first")]
+fn compares_rejected_inline_targets(reverse: bool, other: &str, conflict: bool) {
+    let file = |target: &str| {
+        fixture(
+            &format!("$version: \"2.1\"\nnamespace example\nstructure S {{ x: {target} }}"),
+            &[target],
+        )
+    };
+    let a = file("[X]");
+    let b = file(other);
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(
+        report.diagnostics.len(),
+        2 + usize::from(conflict),
+        "{report:?}"
+    );
+    assert!(
+        report.diagnostics[..2]
+            .iter()
+            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_)))
+    );
+    if conflict {
+        assert_eq!(
+            report.diagnostics[2].kind,
+            DiagnosticKind::IncompatibleShape("example#S".into())
+        );
+    }
+}
+
 #[test_case("[T]"; "list")]
 #[test_case("{String: [T]}"; "nested map")]
 fn rejects_distinct_synthetic_targets(target: &str) {
