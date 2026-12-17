@@ -23,11 +23,12 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText(Option<usize>),
+    UnknownText,
+    ErrorValue,
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
-    RequiredTrait(&'a str),
+    PartialTraits(Option<&'a str>),
     Node(&'a Value),
     Length(usize),
 }
@@ -48,14 +49,14 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::RequiredTrait(_), Length) => out.push(Self::PositiveLength),
-            (Self::UnknownText(Some(length)), Length) => out.push(Self::Length(length)),
-            (Self::PartialId(_) | Self::UnknownText(None), Length) => {
+            (Self::PartialTraits(Some(_)), Length) => out.push(Self::PositiveLength),
+            (Self::ErrorValue, Length) => out.push(Self::Length("client".len())),
+            (Self::PartialTraits(None) | Self::PartialId(_) | Self::UnknownText, Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::PartialId(Some(_)), Name("member"))
             | (Self::PartialId(None), Name("namespace" | "name")) => {
-                out.push(Self::UnknownText(None));
+                out.push(Self::UnknownText);
             }
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
                 Self::Id(owner).descend(key, out);
@@ -75,13 +76,12 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::RequiredTrait(id), Keys) => out.push(Self::Id(id)),
-            (Self::RequiredTrait(id), key)
+            (Self::PartialTraits(Some(id)), Keys) => out.push(Self::Id(id)),
+            (Self::PartialTraits(Some(id)), key)
                 if matches!(key, Values)
                     || matches!(key, Name(name) if id == *name || id.strip_prefix("smithy.api#") == Some(*name)) =>
             {
-                // The required @error value is either `client` or `server`.
-                out.push(Self::UnknownText(Some("client".len())));
+                out.push(Self::ErrorValue);
             }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -122,18 +122,18 @@ impl Attribute<'_> {
             VertexId::Anonymous => Part::PartialId(None),
         };
         if let [Name("trait"), Name(id)] = self.path.as_slice()
-            && vertex.required_trait.is_none()
+            && let Some(traits) = vertex.traits
             && self.operator.is_empty()
         {
-            return trait_value(vertex.traits, id).is_some();
+            return trait_value(traits, id).is_some();
         }
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
-            [Name("trait"), rest @ ..] if vertex.required_trait.is_some() => {
-                (vertex.required_trait.map(Part::RequiredTrait), rest)
-            }
-            [Name("trait"), rest @ ..] if matches!(id, Part::Id(_)) => {
-                (Some(Part::Traits(vertex.traits)), rest)
+            [Name("trait"), rest @ ..] => {
+                let traits = vertex
+                    .traits
+                    .map_or(Part::PartialTraits(vertex.required_trait), Part::Traits);
+                (Some(traits), rest)
             }
             [Name("service"), Name("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
             [Name("service"), Name("id"), rest @ ..] | [Name("service"), rest @ ..] => {
@@ -152,11 +152,31 @@ impl Attribute<'_> {
                 continue;
             }
             projected |= matches!(key, Segment::Keys | Segment::Values);
+            // A required trait need not come first. Its map has a first key
+            // of unknown identity, but the first value could be null.
+            if projected
+                && matches!(parts.as_slice(), [Part::PartialTraits(Some(_))])
+                && path.contains(&Segment::First)
+            {
+                parts.clear();
+                if matches!(key, Segment::Keys) {
+                    parts.push(Part::PartialId(None));
+                }
+                continue;
+            }
             let mut next = Vec::new();
             for value in parts {
                 value.descend(key, &mut next);
             }
             parts = next;
+        }
+        // Incomplete trait maps cannot establish absence of an optional trait.
+        if vertex.traits.is_none()
+            && matches!(self.path.as_slice(), [Name("trait"), ..])
+            && parts.is_empty()
+            && self.operator == "?="
+        {
+            return self.values.contains(&"true") && self.values.contains(&"false");
         }
         match self.operator {
             "" => !parts.is_empty(),
@@ -174,7 +194,8 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) => false,
-                Part::PartialId(_) | Part::UnknownText(_) | Part::UnknownLength | Part::PositiveLength => match self.operator {
+                Part::ErrorValue => self.compare("client") && self.compare("server"),
+                Part::PartialId(_) | Part::UnknownText | Part::UnknownLength | Part::PositiveLength => match self.operator {
                     ">" | ">=" if matches!(part, Part::PositiveLength) => self.compare("1"),
                     // All alternatives can fail only if they equal the same possible value.
                     "!=" => self.values.first().is_some_and(|first| {
