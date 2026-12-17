@@ -45,10 +45,12 @@ fn parses_simple_shape_keywords(keyword: &str, expected: SimpleType) {
     let json = to_json_ast(&model).unwrap();
     assert_eq!(from_json_ast(&json).unwrap(), model, "{keyword}");
     let invalid = source.replace(keyword, &keyword.to_uppercase());
+    let error = parse_document(&invalid).unwrap_err();
     assert_eq!(
-        parse_document(&invalid).unwrap_err().span,
+        error.span,
         statement.span.start..statement.span.start + keyword.len()
     );
+    assert_eq!(error.message, "expected supported shape type");
 }
 
 #[test]

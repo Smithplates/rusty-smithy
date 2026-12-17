@@ -13,6 +13,8 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
+const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
 const REVERSE_ROOT: &str = ":root([id=smithy.api#error] <-[trait]- :is([trait|error=client], [trait|error=server] < operation))";
 const RETURN_CHOICE: &str =
@@ -197,6 +199,10 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not(< operation :in(-[error]-> [trait|documentation] < operation)))", MISSING_ERROR, true; "nested membership has possible documentation")]
 #[test_case("operation:test(-[error]-> :not(< operation :test(-[error]-> service)))", MISSING_ERROR, false; "nested test has impossible type")]
 #[test_case(RECURSIVE_WITNESS, MISSING_ERROR, false; "recursive existence permits different witnesses")]
+#[test_case(FRONTIER_TEST, MISSING_ERROR, false; "recursive frontier has different witnesses")]
+#[test_case(FRONTIER_IN, MISSING_ERROR, false; "recursive frontier converges after membership suffix")]
+#[test_case("operation:in(:recursive(:is(-[error]->, [trait|error=client] <)) :is(operation, [trait|error=server] < operation))", MISSING_ERROR, false; "recursive frontier can stop at different depths")]
+#[test_case("operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) operation)", MISSING_ERROR, true; "recursive frontier misses server membership")]
 #[test_case("operation:test(-[error]-> :test(:recursive([trait|error=client])))", MISSING_ERROR, true; "recursive existence needs both choices")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", false; "error union covers both values")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server], >))", "@mark operation S { errors: [Missing] }", false; "mixed union covers both errors")]
@@ -581,6 +587,7 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[trait|'example#info$foo$bar']"; "multiple quoted member suffixes")]
 #[test_case("[trait|example#info$foo]"; "unquoted member suffix")]
 #[test_case("[id|name|( length name )=1]"; "attribute function expects one identifier")]
+#[test_case("[service|version|(missing) ?= false]"; "unknown version function")]
 #[test_case("[trait|1]"; "numeric trait key")]
 #[test_case("$x(*)"; "unsupported variable")]
 #[test_case("[@: @{id} = 'a#B']"; "unsupported scoped assertion")]
@@ -828,6 +835,15 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[service|id|namespace|(length) = 7]", "@mark service Api {}", None; "service namespace length")]
 #[test_case("[service|version = '']", "@mark service Api {}", None; "omitted service version is empty")]
 #[test_case("[service|version ?= false]", "@mark string S", None; "nonservice has no version")]
+#[test_case("[service|version|missing ?= false]", "@mark service S { version: \"v1\" }", None; "missing version property is absent")]
+#[test_case("[id|name|missing ?= false]", MARKED_STRING, None; "missing name property is absent")]
+#[test_case("[id|(length)|missing ?= false]", MARKED_STRING, None; "missing length property is absent")]
+#[test_case("[service|id|namespace|(keys) ?= false]", "@mark service S {}", None; "namespace has no keys")]
+#[test_case("[service|version|missing]", "@mark service S {}", Some("example#S"); "missing version property does not exist")]
+#[test_case(FRONTIER_TEST, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "recursive frontier client witness")]
+#[test_case(FRONTIER_TEST, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "recursive frontier server witness")]
+#[test_case(FRONTIER_IN, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "recursive frontier client membership")]
+#[test_case(FRONTIER_IN, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "recursive frontier server membership")]
 #[test_case("[trait|example#info|x ?= false]", "@trait structure info { x: Document }\n@info(x: null) @mark string S", None; "null field is absent")]
 #[test_case("[trait|example#info|x = '']", "@trait structure info { x: Document }\n@info(x: null) @mark string S", Some("example#S"); "null field is not empty text")]
 #[test_case("[trait|example#info|x|(values)]", "@trait structure info { x: Document }\n@info(x: [null]) @mark string S", None; "null element keeps projection present")]
@@ -992,6 +1008,7 @@ fn membership_with_missing_error(count: usize, selector: &str) {
 #[test_case(512, ":is(:root(operation), structure) operation"; "mixed root suffix 512")]
 #[test_case(256, ":root(operation)"; "direct 256")]
 #[test_case(512, ":root(operation)"; "direct 512")]
+#[test_case(512, ":recursive(:is(-[trait]->, <-[trait]-)) < operation"; "recursive trait hub 512")]
 fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
     check_distinct_errors(count, &format!("operation -[error]-> {suffix}"));
 }
@@ -1001,6 +1018,7 @@ fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
 #[test_case(":test(:recursive(:root(operation)))"; "nested recursive root")]
 #[test_case(":test(:recursive(:root(operation)) [id|name=S0])"; "nested recursive root continuation")]
 #[test_case(":test(:root(operation) [id|name=S0])"; "nested root continuation")]
+#[test_case(":root(operation -[error]-> :recursive(:is(-[trait]->, <-[trait]-)) < operation)"; "root shares recursive trait hub")]
 fn missing_error_predicates_share_root(predicate: &str) {
     check_distinct_errors(1024, &format!("operation:test(-[error]-> {predicate})"));
 }
