@@ -14,6 +14,7 @@ impl Parser<'_> {
         name: &str,
         (input_suffix, output_suffix): (&str, &str),
     ) -> Result<(ShapeKind, usize), ParseError> {
+        let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBrace, "expected opening brace for operation")?;
         let mut properties = Vec::new();
@@ -21,7 +22,14 @@ impl Parser<'_> {
         loop {
             self.skip_whitespace();
             if self.current.kind == Kind::RightBrace {
-                return Ok((ShapeKind::Operation(properties), self.advance().end));
+                let documentation = self.documentation.split_off(documentation_start);
+                return Ok((
+                    ShapeKind::Operation {
+                        properties,
+                        documentation,
+                    },
+                    self.advance().end,
+                ));
             }
             let key = self.expect(Kind::Identifier, "expected operation property or }")?;
             let keyword = &self.source[key.clone()];
@@ -70,10 +78,11 @@ impl Parser<'_> {
                 message: "invalid generated operation shape name",
             });
         }
+        let documentation_start = self.documentation.len();
         self.skip_whitespace();
         let annotations = self.parse_annotations()?;
         let (mixins, _) = self.parse_mixins(key.end)?;
-        let (kind, _) = self.parse_member_shape("structure")?;
+        let (kind, _) = self.parse_member_shape("structure", documentation_start)?;
         Ok(OperationIo::Inline(Box::new(Shape {
             mixins,
             name: SpannedText { value, span: key },
@@ -115,7 +124,7 @@ mod tests {
     #[test_case("output", "{Key: [String]}", "{}"; "map output")]
     fn preview_preserves_inline_collection_and_default(role: &str, target: &str, default: &str) {
         let source = format!("{{ {role} := {{ names: {target} = {default}\n}} }}");
-        let (ShapeKind::Operation(properties), _) = preview(&source)
+        let (ShapeKind::Operation { properties, .. }, _) = preview(&source)
             .parse_operation("Read", ("Input", "Output"))
             .unwrap()
         else {
@@ -141,7 +150,7 @@ mod tests {
             r#"{{ {role} := {{ @pattern(#re "^\d+$") 1. code: String = #re "123"
         }} }}"#
         );
-        let (ShapeKind::Operation(properties), _) = preview(&source)
+        let (ShapeKind::Operation { properties, .. }, _) = preview(&source)
             .parse_operation("Read", ("Input", "Output"))
             .unwrap()
         else {

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::EnumKind;
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
@@ -11,6 +12,20 @@ use crate::{
 pub const ENUM_VALUE: &str = "smithy.api#enumValue";
 /// Implicit target of enum members.
 pub const UNIT: &str = "smithy.api#Unit";
+
+pub(super) fn integer_value(
+    id: &str,
+    value: Option<&MetadataValue>,
+) -> Result<i32, DiagnosticKind> {
+    let invalid = || DiagnosticKind::InvalidEnumValue(id.into(), "signed 32-bit integer");
+    let Some(MetadataValue::Number(text)) = value else {
+        return Err(invalid());
+    };
+    if !is_valid_number(text) {
+        return Err(invalid());
+    }
+    text.parse().map_err(|_| invalid())
+}
 
 impl Model {
     pub(super) fn infer_enum_values(&mut self, failed_values: &HashSet<String>) {
@@ -112,18 +127,9 @@ impl<T> EnumValues<T> {
                     None,
                 ));
             }
-            (EnumKind::Integer, value) => {
-                let invalid = || {
-                    (
-                        DiagnosticKind::InvalidEnumValue(id.into(), "signed 32-bit integer"),
-                        None,
-                    )
-                };
-                let Some(MetadataValue::Number(text)) = value else {
-                    return Err(invalid());
-                };
-                text.parse::<i32>().map_err(|_| invalid())?.to_string()
-            }
+            (EnumKind::Integer, value) => integer_value(id, value)
+                .map_err(|kind| (kind, None))?
+                .to_string(),
         };
         match self.seen.entry(key) {
             Entry::Vacant(entry) => {

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
 
-use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, ShapeId, SourceRange};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, SourceRange, shape_id};
 
 /// A resolved node in metadata or a trait application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub(super) fn assemble_metadata<E>(
                 }
                 Entry::Occupied(mut entry) => {
                     let (previous, first_source, first_span) = entry.get_mut();
-                    if !previous.merge(resolved) {
+                    if !previous.merge(resolved, true) {
                         emit(Diagnostic {
                             kind: DiagnosticKind::MetadataConflict(key.value.clone()),
                             primary: SourceRange::new(source, &value.span),
@@ -60,18 +60,17 @@ pub(super) fn assemble_metadata<E>(
 }
 
 impl MetadataValue {
-    /// Concatenate arrays or retain equal values. Leave conflicts unchanged.
-    pub fn merge(&mut self, other: Self) -> bool {
-        self.merge_value(other, true)
-    }
-
-    /// Merge repeated applications of a trait. Only list and set traits
-    /// concatenate arrays. Leave conflicting values unchanged.
+    /// Merge applications of the same trait using its Smithy type keyword.
+    ///
+    /// Concatenate list and set arrays. For other values, retain the original
+    /// if both are equal. Return `false` on conflict without changing it.
+    #[must_use]
     pub fn merge_trait(&mut self, other: Self, kind: Option<&str>) -> bool {
-        self.merge_value(other, matches!(kind, Some("list" | "set")))
+        self.merge(other, matches!(kind, Some("list" | "set")))
     }
 
-    fn merge_value(&mut self, other: Self, concatenate_arrays: bool) -> bool {
+    /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.
+    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> bool {
         match (self, other) {
             (Self::Array(previous), Self::Array(values)) if concatenate_arrays => {
                 previous.extend(values);
@@ -91,11 +90,8 @@ pub(super) fn resolve_node<E>(
 ) -> Result<Option<MetadataValue>, E> {
     let mut valid = true;
     let value = lower_node(node, &mut |value, span| {
-        let (id, import) = ShapeId::split(value).resolve(scope, shapes);
-        if !ShapeId::split(&id).exists(shapes, |shape| match scope {
-            Scope::Metadata => shape.is_public,
-            Scope::File { namespace, .. } => shape.is_visible_from(namespace),
-        }) {
+        let (id, exists, import) = shape_id::resolve(value, scope, shapes);
+        if !exists {
             valid = false;
             let kind = match scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
@@ -104,7 +100,7 @@ pub(super) fn resolve_node<E>(
             emit(Diagnostic {
                 kind,
                 primary: SourceRange::new(source, span),
-                related: import.map(|binding| SourceRange::new(source, &binding.target.span)),
+                related: import.map(|target| SourceRange::new(source, &target.span)),
             })?;
         }
         Ok::<_, E>(id)

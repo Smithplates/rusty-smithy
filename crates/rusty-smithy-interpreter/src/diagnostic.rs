@@ -105,6 +105,12 @@ pub enum DiagnosticKind {
     EmptyEnum(String),
     /// An enum or intEnum member targets a shape other than `smithy.api#Unit`.
     InvalidEnumTarget(String),
+    /// Repeated operation property in an IDL document.
+    DuplicateOperationProperty(&'static str),
+    /// A non-enum member uses enum value syntax in the IDL AST.
+    UnexpectedEnumValue(String),
+    /// An enum member uses index shorthand in the IDL AST.
+    UnexpectedEnumIndex(String),
     /// The default trait cannot apply to this shape or member.
     InvalidDefaultTarget(String),
     /// Map key targeting a non-string shape.
@@ -235,6 +241,11 @@ impl fmt::Display for DiagnosticKind {
             Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
             Self::EmptyEnum(id) => write!(f, "expected enum member in {id}"),
             Self::InvalidEnumTarget(id) => write!(f, "expected {} target for {id}", crate::UNIT),
+            Self::DuplicateOperationProperty(property) => {
+                write!(f, "duplicate operation property {property}")
+            }
+            Self::UnexpectedEnumValue(id) => write!(f, "enum value syntax cannot apply to {id}"),
+            Self::UnexpectedEnumIndex(id) => write!(f, "member index shorthand cannot apply to {id}"),
             Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
             Self::UnitTarget(id) => {

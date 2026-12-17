@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use rusty_smithy_ast::is_valid_absolute_root_id;
 use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape,
-    is_prelude_id, prelude,
+    prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -46,7 +46,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
         let Some((namespace, _)) = id.split_once('#') else {
             return Err(format!("expected absolute shape ID: {id}"));
         };
-        if !is_valid_absolute_root_id(id) || is_prelude_id(id) {
+        if !is_valid_absolute_root_id(id) || prelude::is_reserved_declaration(id) {
             return Err(format!("invalid user shape ID: {id}"));
         }
         for member in shape.members() {

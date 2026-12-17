@@ -1,6 +1,6 @@
 //! Smithy 2.0 defaults through the public parser, assembler and interchange APIs.
 
-use rusty_smithy_ast::{NodeKind, StatementKind};
+use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, MetadataValue, Model, Severity, assemble, assemble_with_diagnostics,
 };
@@ -272,6 +272,7 @@ fn equivalent_to_annotation(target: &str, value: &str) {
 
 #[test_case("operation Op {}\nstructure S { field: Op = null\n}", "Op", &Kind::InvalidMemberTarget("a#Op".into()), None; "operation null override")]
 #[test_case("operation Op {}\nstructure S { field: Op = 1\n}", "Op", &Kind::InvalidMemberTarget("a#Op".into()), None; "operation non-null default")]
+#[test_case("structure Request {}\noperation Run { input: Request }\nstructure S { field: Request = null\n}\napply Request @input", "Request", &Kind::InvalidMemberTarget("a#Request".into()), None; "applied dedicated input")]
 #[test_case("@trait integer Count\nstructure S { field: Count = false\n}", "Count", &Kind::TraitTarget("a#Count".into()), None; "trait definition")]
 #[test_case("use b#Count\noperation Run { input := { field: Count\n} }", "Count", &Kind::TraitTarget("b#Count".into()), Some("b#Count"); "inline imported trait inheritance")]
 #[test_case("structure S { field: smithy.api#HttpApiKeyLocations = \"HEADER\"\n}", "smithy.api#HttpApiKeyLocations", &Kind::UnknownTarget("smithy.api#HttpApiKeyLocations".into()), None; "private catalog enum")]
@@ -357,6 +358,39 @@ fn rejects_out_of_range_scalar_defaults(target: &str, value: &str) {
         &format!("\"smithy.api#default\":{value}"),
     );
     assert!(from_json_ast(&invalid).unwrap_err().contains("a#S$field"));
+}
+
+#[test_case("Integer", "+1"; "integer leading plus")]
+#[test_case("Integer", "01"; "integer leading zero")]
+#[test_case("Timestamp", "oops"; "nonnumeric timestamp")]
+#[test_case("BigDecimal", "oops"; "nonnumeric big decimal")]
+#[test_case("Code", "01"; "intEnum leading zero matches variant")]
+fn rejects_malformed_public_ast_default_numbers(target: &str, spelling: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nintEnum Code {{ ONE = 1\n}}\n\
+         structure S {{ field: {target} = 1\n}}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected S");
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure S");
+    };
+    let default = members[0].default.as_mut().unwrap();
+    let span = default.span.clone();
+    default.kind = NodeKind::Number(spelling.into());
+
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none(), "accepted {spelling:?}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(error.primary.source, "invalid");
+    assert_eq!(error.primary.span, span);
+    assert!(error.related.is_none());
+    assert_eq!(assemble(&[("invalid", &doc)]).unwrap_err().span, span);
 }
 
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]

@@ -32,5 +32,7 @@ targets. Both accept `Severity` as a map key and structure member default
 target within `smithy.api`, and report only `Union` when an acyclic
 structure requires an empty union. If another union targets that structure,
 Java also reports `ShapeRecursion` for the dependent union; Rust suppresses it.
+For `union Wrapper { only: Loop }` and `union Loop { next: Loop }`, Java reports
+both unions; Rust reports only `Loop`.
 Java reports unknown list and map fields as warnings; Rust rejects them.
 Rust marks the later case collision; Java reports both IDs.

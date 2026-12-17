@@ -10,10 +10,10 @@ use crate::{
 };
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
-type Parents<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
+pub(super) type Parents<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
 
 pub(super) struct Parent<'a> {
-    id: &'a str,
+    pub(super) id: &'a str,
     position: usize,
 }
 

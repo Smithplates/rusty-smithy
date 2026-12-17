@@ -146,12 +146,26 @@ fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
     &["Loop"]; "acyclic required wrapper"
 )]
 #[test_case(
+    "union Wrapper { only: Loop }\nunion Loop { next: Loop }",
+    &["Loop"]; "acyclic union wrapper"
+)]
+#[test_case(
     "union First { again: First onward: Bridge }\nstructure Bridge { @required next: Last }\nunion Last { again: Last }",
     &["First", "Last"]; "acyclic bridge between cycles"
 )]
+#[test_case(
+    "union U { @documentation(\"recursive\") next: S }\nstructure S { next: U }\napply S$next @required",
+    &["U"]; "applied required closes cycle through traited union alternative"
+)]
 fn reports_only_recursive_shapes(body: &str, expected: &[&str]) {
-    let source = format!("namespace a\n{body}");
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
     let doc = parse_document(&source).unwrap();
+    let first = assemble(&[("a", &doc)]).unwrap_err();
+    assert_eq!(
+        first.message,
+        format!("invalid shape recursion in a#{}", expected[0])
+    );
+    assert_eq!(&source[first.span], expected[0]);
     let report = assemble_with_diagnostics(&[("a", &doc)]);
     assert!(report.model.is_none());
     assert_eq!(report.diagnostics.len(), expected.len());
@@ -190,6 +204,7 @@ fn recursion_ignores_rejected_member_targets(body: &str, expected: &[DiagnosticK
 
 #[test_case("a", "union U { next: S }\nstructure S { next: U }"; "optional structure exit")]
 #[test_case("a", "union U { next: S stop: Unit }\nstructure S { @required left: U @required right: U }"; "union exit satisfies both required members")]
+#[test_case("a", "union U { @documentation(\"recursive\") next: S stop: Unit }\nstructure S { next: U }\napply S$next @required"; "unit alternative breaks applied required cycle")]
 #[test_case("a", "union U { next: S }\nstructure S { @required next: L }\nlist L { member: U }"; "empty collection exit")]
 #[test_case("a", "structure S { child: S }"; "optional self edge")]
 #[test_case("a", "structure S { @required items: L }\nlist L { member: S }"; "required list exits through empty list")]
@@ -231,6 +246,44 @@ fn checks_default_target_visibility_before_type(namespace: &str, expected: &Diag
     assert_eq!(&report.diagnostics[0].kind, expected);
 }
 
+#[test_case(
+    "@trait union U { next: S }\nstructure S { @required next: U }",
+    &[(DiagnosticKind::TraitTarget("a#U".into()), "U")]; "required union structure cycle"
+)]
+#[test_case(
+    "list L { member: M }\nmap M { key: String value: L }\napply L @trait",
+    &[(DiagnosticKind::TraitTarget("a#L".into()), "L")]; "collection cycle through applied trait"
+)]
+#[test_case(
+    "@trait structure T {}\nstructure S { @default(null) field: T }",
+    &[(DiagnosticKind::TraitTarget("a#T".into()), "T")]; "structure member default"
+)]
+#[test_case(
+    "@trait union U { next: S }\nstructure S { @required next: U }\nunion Loop { next: Loop }",
+    &[
+        (DiagnosticKind::TraitTarget("a#U".into()), "U"),
+        (DiagnosticKind::InvalidRecursion("a#Loop".into()), "Loop"),
+    ]; "independent cycle still reported"
+)]
+fn avoids_cascading_trait_target_diagnostics(body: &str, expected: &[(DiagnosticKind, &str)]) {
+    let source = format!("namespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("a", &doc)]);
+    assert!(report.model.is_none());
+    let actual: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (&diagnostic.kind, &source[diagnostic.primary.span.clone()]))
+        .collect();
+    assert_eq!(
+        actual,
+        expected
+            .iter()
+            .map(|(kind, token)| (kind, *token))
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test_case("list L { member: String member: String }", "member"; "repeated member")]
 #[test_case("map M { key: String key: String }", "key"; "repeated key")]
 #[test_case("union U { alt: String alt: Integer }", "alt"; "repeated alternative")]
@@ -267,7 +320,7 @@ fn rejects_invalid_json(fields: &str, reason: &str) {
 )]
 #[test_case(
     r#""Smithy.Api#string":{"type":"string"}"#,
-    "case-insensitive shape ID collision: Smithy.Api#string and smithy.api#String"; "prelude root alias"
+    "invalid user shape ID: Smithy.Api#string"; "prelude root alias"
 )]
 #[test_case(
     r#""a#A":{"type":"structure","members":{"item":{"target":"a#Empty","traits":{"smithy.api#required":{}}}}},
@@ -279,6 +332,11 @@ fn rejects_invalid_json(fields: &str, reason: &str) {
        "a#Loop":{"type":"structure","members":{"item":{"target":"a#Loop","traits":{"smithy.api#required":{}}}}}"#,
     "invalid shape recursion in a#Loop"; "acyclic required wrapper"
 )]
+#[test_case(
+    r#""a#AWrapper":{"type":"union","members":{"only":{"target":"a#Loop"}}},
+       "a#Loop":{"type":"union","members":{"next":{"target":"a#Loop"}}}"#,
+    "invalid shape recursion in a#Loop"; "acyclic union wrapper"
+)]
 fn rejects_invalid_json_shape_sets(shapes: &str, reason: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{{shapes}}}}}"#);
     let error = from_json_ast(&json).unwrap_err();
@@ -287,28 +345,45 @@ fn rejects_invalid_json_shape_sets(shapes: &str, reason: &str) {
 
 #[test]
 fn rejects_case_only_roots_across_files() {
-    let upper = parse_document("namespace Example\nlist Rows { member: String }").unwrap();
-    let lower_source = "namespace example\nunion Rows { alt: String }";
+    let upper_source = "namespace Example\nlist Rows { member: String }";
+    let upper = parse_document(upper_source).unwrap();
+    let lower_source =
+        "namespace example\nunion Rows { alt: String }\nlist UsesRows { member: Rows }";
     let lower = parse_document(lower_source).unwrap();
     let report = assemble_with_diagnostics(&[("upper", &upper), ("lower", &lower)]);
     let [diagnostic] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics)
     };
+    assert_eq!(
+        diagnostic.kind,
+        DiagnosticKind::ShapeCaseCollision("example#Rows".into(), "Example#Rows".into())
+    );
     assert_eq!(diagnostic.primary.source, "lower");
     assert_eq!(&lower_source[diagnostic.primary.span.clone()], "Rows");
-    assert_eq!(diagnostic.related.as_ref().unwrap().source, "upper");
+    let original = diagnostic.related.as_ref().unwrap();
+    assert_eq!(original.source, "upper");
+    assert_eq!(&upper_source[original.span.clone()], "Rows");
     assert!(report.model.is_none());
 }
 
 #[test]
 fn rejects_case_only_prelude_root_in_idl() {
-    let doc = parse_document("namespace Smithy.Api\nstring string").unwrap();
-    let error = assemble(&[("alias", &doc)]).unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("Smithy.Api#string and smithy.api#String")
+    let source = "namespace Smithy.Api\nstring string\nlist Text { member: string }";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("alias", &doc)]);
+    let [collision, unknown] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(
+        collision.kind,
+        DiagnosticKind::ShapeCaseCollision("Smithy.Api#string".into(), "smithy.api#String".into())
     );
+    assert!(collision.related.is_none());
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTarget("Smithy.Api#string".into())
+    );
+    assert!(report.model.is_none());
 }
 
 #[test]

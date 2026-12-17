@@ -33,7 +33,10 @@ separate lines, then the indicated body:
 | `operation O {input := {} }` then `structure OInput {}` | Equivalent duplicate accepted | Strict duplicate policy until model reconciliation |
 | `operation O {input: String}` | Expected whitespace before `}` | [OperationBody](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-OperationBody) permits optional whitespace; assembly rejects the scalar |
 | `operation Read { input: smithy.api#TraitDiffRule }` | `PrivateAccess` outside `smithy.api`; valid in `smithy.api` | Unknown target outside `smithy.api`; valid in `smithy.api` |
+| Input, output, or error targeting a user shape marked `@private` by annotation or `apply` | `PrivateAccess` across namespaces in IDL and JSON; valid within the namespace | Same visibility, reported as unknown target |
 | `operation Read { input := { bad: MissingMember } output: MissingOutput }` | Both targets unresolved | Both unresolved in source order; strict assembly returns `MissingMember` |
+| `operation O { input := @Missing @input("bad") {} }` | Unresolved trait, invalid annotation value, and conflict at the synthetic marker's unknown location | Unresolved trait first; conflict at the explicit annotation, related to `input` |
+| `operation O { input := {} }` and `apply OInput @input("bad")` in separate files | Conflict at the explicit `apply` annotation in both file orders | Same primary location, with the generated `input` keyword as the related span; likewise for `output` |
 
 Rust checks dedicated I/O reuse and direction, but does not emit Java's
 advisory operation naming warnings.

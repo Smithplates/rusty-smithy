@@ -34,3 +34,9 @@ Rust follows the [TraitStructure ABNF](https://smithy.io/2.0/spec/idl.html#gramm
 which permits adjacent pairs. After keyword and exponent precedence, Rust splits
 an ID before an adjacent key only at a unique boundary in the final identifier.
 `Abc:` needs an explicit separator because both `A bc:` and `Ab c:` are valid.
+
+`TraitStatements = *(Trait [WS])` permits adjacency at a token boundary.
+Rust and pinned Java consume the whole [trait ID](https://smithy.io/2.0/spec/model.html#shape-id-abnf):
+`@tstring S` and `structure S { @ta: String }` fail at `S` and `:`.
+Both accept the spaced forms and the delimited forms `@t()string S` and
+`structure S { @t()a: String }`.

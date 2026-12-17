@@ -100,7 +100,7 @@ fn fixture(input: &str, targets: &[&str]) -> Document {
 fn restore_targets(kind: &mut ShapeKind, replacements: &[(usize, &str)]) {
     let members = match kind {
         ShapeKind::Simple(_) | ShapeKind::Enum { .. } => return,
-        ShapeKind::Operation(properties) => {
+        ShapeKind::Operation { properties, .. } => {
             for property in properties {
                 if let OperationPropertyKind::Input(OperationIo::Inline(shape))
                 | OperationPropertyKind::Output(OperationIo::Inline(shape)) = &mut property.kind
@@ -443,15 +443,15 @@ fn unresolved_value_keeps_map_key_validation(text: &str, key: &str) {
 #[test_case("map M { key: O, value: String }", &[]; "named map")]
 #[test_case("structure S { field: {O: String} }", &["{O: String}"]; "inline map")]
 #[test_case("structure S { field: {O: String} }\nstring _Syntheticmap_texample_hO_tsmithy_dapi_hString", &["{O: String}"]; "rejected map does not reserve an ID")]
-fn rejected_operation_key_keeps_map_key_validation(body: &str, targets: &[&str]) {
+fn rejected_operation_key_suppresses_map_key_validation(body: &str, targets: &[&str]) {
     let input = format!("// café\n$version: \"2.1\"\nnamespace example\noperation O {{}}\n{body}");
     let doc = fixture(&input, targets);
     let files = [("input", &doc)];
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
-    let [resolution, invalid] = report.diagnostics.as_slice() else {
+    let [resolution] = report.diagnostics.as_slice() else {
         panic!(
-            "expected resolution and map key errors: {:?}",
+            "expected only the resolution error: {:?}",
             report.diagnostics
         );
     };
@@ -459,12 +459,7 @@ fn rejected_operation_key_keeps_map_key_validation(body: &str, targets: &[&str])
         resolution.kind,
         DiagnosticKind::InvalidMemberTarget("example#O".into())
     );
-    assert_eq!(
-        invalid.kind,
-        DiagnosticKind::InvalidMapKey("example#O".into())
-    );
     assert_eq!(&input[resolution.primary.span.clone()], "O");
-    assert_eq!(resolution.primary, invalid.primary);
     let strict = assemble(&files).unwrap_err();
     assert_eq!(strict.message, resolution.kind.to_string());
     assert_eq!(strict.span, resolution.primary.span);
