@@ -9,7 +9,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
     ValidationSources, defaults, indexes,
 };
-use graph::{Graph, VertexLayout};
+use graph::{Graph, ReverseFrontier, VertexLayout};
 
 mod attribute;
 mod graph;
@@ -283,12 +283,13 @@ impl FrontierCache {
         starts: Rc<Matches>,
         goal: Goal,
         vertices: usize,
+        scope: Option<&Graph<'_>>,
         advance: impl Fn(Rc<Matches>, Goal) -> Output,
     ) -> Output {
         if let Some(output) = self.local.borrow().completed.get(&starts) {
             return output.clone();
         }
-        let output = Graph::frontier(&advance, Rc::clone(&starts), Some(&self.fixed), goal);
+        let output = Graph::frontier(&advance, Rc::clone(&starts), Some(&self.fixed), goal, scope);
         // Successful predicate searches can stop before the full closure.
         if !goal.satisfied(&output) {
             self.local.borrow_mut().remember(starts, &output, vertices);
@@ -1478,6 +1479,7 @@ impl Graph<'_> {
         mut current: Rc<Matches>,
         cache: Option<&Cache>,
         goal: Goal,
+        scope: Option<&Self>,
     ) -> Output {
         let mut fixed = Fixed::new();
         let goal = match goal {
@@ -1486,6 +1488,12 @@ impl Graph<'_> {
         };
         let mut visited = Matches::new();
         let starts = Rc::clone(&current);
+        let mut expanded = ReverseFrontier::default();
+        if let Some(graph) = scope {
+            for &i in &*starts {
+                let _ = graph.admit_reverse_expansion(i, &mut expanded);
+            }
+        }
         while !current.is_empty() {
             let output = advance(current, goal);
             if goal.satisfied(&output) {
@@ -1498,7 +1506,7 @@ impl Graph<'_> {
                         let mut closures = cache.borrow_mut();
                         let closure = closures.entry(root).or_insert_with(|| {
                             let reached =
-                                Self::frontier(advance, Rc::clone(&seed), None, Goal::Set);
+                                Self::frontier(advance, Rc::clone(&seed), None, Goal::Set, scope);
                             union_outputs([seed, reached.local].into_iter())
                         });
                         let _ = entry.insert(Rc::clone(closure));
@@ -1521,6 +1529,7 @@ impl Graph<'_> {
                     // A cycle can emit a start, but its edges were already expanded.
                     && visited.insert(i)
                     && !starts.contains(&i)
+                    && scope.is_none_or(|graph| graph.admit_reverse_expansion(i, &mut expanded))
             });
         }
         Output {
@@ -1897,6 +1906,7 @@ impl Graph<'_> {
             Rc::new(Matches::from([frontier_index(start)])),
             Goal::Set,
             self.nodes.len(),
+            None,
             advance,
         )
     }
@@ -2038,6 +2048,8 @@ impl Graph<'_> {
                     current,
                     goal,
                     self.nodes.len(),
+                    (!evidence.include_excluded_edges && self.uses_resource_histories())
+                        .then_some(self),
                     |starts, goal| self.evaluate(arg, starts, goal, evidence),
                 );
             }

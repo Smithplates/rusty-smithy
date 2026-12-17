@@ -181,6 +181,12 @@ struct ReverseContexts {
     values: Vec<Traversal>,
 }
 
+type ReversePosition = (usize, usize, Option<usize>, bool);
+type ResourceExclusions = Option<Rc<BTreeSet<usize>>>;
+
+#[derive(Default)]
+pub(super) struct ReverseFrontier(BTreeMap<ReversePosition, Vec<ResourceExclusions>>);
+
 struct ContainmentOrder {
     resources: Vec<usize>,
     duplicates: BTreeSet<usize>,
@@ -413,6 +419,43 @@ impl<'a> Graph<'a> {
             *self.reverse_contexts.get_mut() = ReverseContexts::default();
         }
         retry
+    }
+
+    pub(super) fn uses_resource_histories(&self) -> bool {
+        !self.resource_checks.active.is_empty() && !self.has_missing_errors
+    }
+
+    pub(super) fn admit_reverse_expansion(
+        &self,
+        index: usize,
+        frontier: &mut ReverseFrontier,
+    ) -> bool {
+        let (origin, context) = self.vertex_layout().position(index);
+        let path = self.traversal(context);
+        let exclusions = frontier
+            .0
+            .entry((
+                origin,
+                path.scope,
+                path.destination,
+                path.has_unchecked_resources,
+            ))
+            .or_default();
+        let subset = |a: &ResourceExclusions, b: &ResourceExclusions| {
+            a.as_ref()
+                .is_none_or(|set| b.as_ref().is_some_and(|other| set.is_subset(other)))
+        };
+        if exclusions
+            .iter()
+            .any(|previous| subset(previous, &path.blocked_resources))
+        {
+            return false;
+        }
+        // At the same position, a path with fewer exclusions can continue
+        // anywhere the more restricted path could. Keep incomparable witnesses.
+        exclusions.retain(|previous| !subset(&path.blocked_resources, previous));
+        exclusions.push(path.blocked_resources);
+        true
     }
 
     fn containment_evidence(
@@ -1079,5 +1122,35 @@ mod tests {
         assert_eq!(*graph.evaluate_targets(&selector, &[]), BTreeSet::from([0]));
         assert!(!graph.activate_reverse_checks());
         assert_eq!(graph.reverse_contexts.borrow().values.len(), 1);
+    }
+
+    #[test]
+    fn recursive_reverse_traversal_does_not_expand_stricter_fork_histories() {
+        let size = 64;
+        let mut graph = Graph::default();
+        graph.push(VertexId::Known("example#Child".into()), "resource", None);
+        let mut scopes: BindingScopes = BTreeMap::new();
+        for _ in 0..size {
+            let parent = graph.nodes.len();
+            graph.push(VertexId::Known("example#Parent".into()), "resource", None);
+            let resource = graph.nodes.len();
+            graph.push(VertexId::Known("example#R".into()), "resource", None);
+            graph.link(parent, "resource", 0);
+            graph.link(parent, "resource", resource);
+            graph.link(resource, "resource", 0);
+            drop(scopes.insert(parent, Rc::new(BTreeSet::from([(resource, "resource", 0)]))));
+        }
+        graph.root_count = graph.nodes.len();
+        graph.install_scopes(scopes);
+        let source = "resource[id|name=Child] :recursive(<-[resource]- resource[id|name=R] \
+                      :is(-[resource]-> resource[id|name=Child], <-[resource]- resource))";
+        let parse = || {
+            parser::parse(source).unwrap_or_else(|offset| panic!("invalid selector at {offset}"))
+        };
+        assert_eq!(graph.evaluate_targets(&parse(), &[]).len(), size + 1);
+        assert!(graph.activate_reverse_checks());
+        assert_eq!(graph.resource_checks.active.len(), size);
+        assert_eq!(*graph.evaluate_targets(&parse(), &[]), BTreeSet::from([0]));
+        assert_eq!(graph.reverse_contexts.borrow().values.len(), size);
     }
 }

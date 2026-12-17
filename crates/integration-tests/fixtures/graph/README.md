@@ -213,9 +213,10 @@ A reverse walk introduces concrete service destination scopes only after it
 reaches them. A recursive walk confined to operations and resources has no service
 destination lanes. A resource fork also checks reverse paths against its
 rejected child bindings. Successive forks check the same path, and another
-root can still reach the shared child. Pinned Java reports `ResourceCycle` for
-the fork once `Missing` is defined; Rust reports `MultipleBindings` and
-rejects the dependent trait target during recovery.
+root can still reach the shared child. At a converged recursive position,
+a path with more exclusions need not be expanded again. Pinned Java reports
+`ResourceCycle` for the fork once `Missing` is defined; Rust reports
+`MultipleBindings` and rejects the dependent trait target during recovery.
 
 An owner reached only through a wrong-kind relationship cannot claim an
 operation for selector evidence. Changing the name of that owner does not
