@@ -310,6 +310,7 @@ mod tests {
     }
 
     #[test_case(r#"#re"""a""""b""#, &["", "a", "", "b"]; "empty strings between values")]
+    #[test_case(r#"#re"""status=" "200" " done""""#, &["", "status=", "200", " done", ""]; "separated values before final empty string")]
     #[test_case("#re\"\"\"\na\"b\n\"\"\"\n\"\"\"x\"", &["a\"b", "", "x"]; "complete block before adjacent strings")]
     #[test_case("#re\"\"\"\na\"b\n\"\"\"\n#re\"\"\"\nnext\" \"\"\"\nx: \"y\n\"\"\"", &["a\"b", "", "\nnext", "x: \"y\n"]; "complete block then split tag")]
     #[test_case("#re\"\"\"\nnext\" \"\"\"\nx: \"y\n\"\"\" #re\"\"\"\na\"b\n\"\"\"\n\"\"\"x\"", &["", "\nnext", "x: \"y\n", "a\"b", "", "x"]; "split tag then complete block")]
@@ -539,6 +540,8 @@ mod tests {
     #[test_case("# re \"x\"", " ", "expected tag name after #"; "space before name")]
     #[test_case("#re\n\"x\"", "\n", "expected string after tag"; "newline before quote")]
     #[test_case("[#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed regex block in array")]
+    #[test_case(r#"[#re"""status="200" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with quoted number")]
+    #[test_case(r#"[#b"""status="ok" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed binary block with quoted identifier")]
     #[test_case("[String#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed block adjacent to shape ID")]
     #[test_case("[#re \t\"\"\" \rfoo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "bare carriage return after block opener")]
     #[test_case("#re \"x\ry\"", "\"x\ry\"", "invalid raw string literal"; "bare carriage return")]
