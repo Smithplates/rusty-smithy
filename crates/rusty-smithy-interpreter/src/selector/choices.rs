@@ -91,7 +91,16 @@ impl Guard {
 pub(super) enum Condition {
     Leaf(Guard),
     Any(Rc<Vec<Self>>),
-    All(Rc<[Self; 2]>),
+    All(Rc<Vec<Self>>),
+}
+
+type Disjunction = Rc<Vec<Condition>>;
+type Projections = BTreeMap<(*const Vec<Condition>, Evidence), (Disjunction, Witness)>;
+
+#[derive(Default)]
+pub(super) struct Coverage {
+    // Keep the disjunction alive as long as its address is a cache key.
+    projections: Projections,
 }
 
 impl Condition {
@@ -113,16 +122,28 @@ impl Condition {
             (_, Some(Witness::Pass)) => self.clone(),
             _ => match (self, suffix) {
                 (Self::Leaf(left), Self::Leaf(right)) => Self::Leaf(left.and(right, mode)),
-                _ => Self::All(Rc::new([self.clone(), suffix.clone()])),
+                _ => Self::all(self.factors().iter().chain(suffix.factors()).cloned()),
             },
         }
     }
 
-    fn shared_id(&self) -> Option<*const ()> {
+    fn factors(&self) -> &[Self] {
         match self {
-            Self::Any(arms) => Some(Rc::as_ptr(arms).cast()),
-            Self::All(factors) => Some(Rc::as_ptr(factors).cast()),
-            Self::Leaf(_) => None,
+            Self::All(factors) => factors,
+            _ => std::slice::from_ref(self),
+        }
+    }
+
+    fn all(factors: impl IntoIterator<Item = Self>) -> Self {
+        // An iteration may reapply an earlier guard in a different order.
+        // Compare the conjunction by its distinct factors, not by its path.
+        let mut factors: Vec<_> = factors.into_iter().collect();
+        factors.sort_unstable();
+        factors.dedup();
+        match factors.as_slice() {
+            [] => Self::positive(Witness::Pass),
+            [only] => only.clone(),
+            _ => Self::All(Rc::new(factors)),
         }
     }
 
@@ -136,13 +157,13 @@ impl Condition {
                 _ => {}
             }
             if let Self::All(factors) = &condition
-                && let Some(id) = factors[1].shared_id()
+                && let Some((index, Self::Any(suffix))) = factors.iter().enumerate().next_back()
             {
                 // (a AND suffix) OR (b AND suffix) needs one suffix.
                 let (_, prefixes) = shared
-                    .entry(id)
-                    .or_insert_with(|| (factors[1].clone(), Vec::new()));
-                prefixes.push(factors[0].clone());
+                    .entry(Rc::as_ptr(suffix))
+                    .or_insert_with(|| (factors[index].clone(), Vec::new()));
+                prefixes.push(Self::all(factors[..index].iter().cloned()));
             } else {
                 arms.push(condition);
             }
@@ -159,17 +180,17 @@ impl Condition {
         }
     }
 
-    pub(super) fn coverage(&self) -> Witness {
+    pub(super) fn coverage(&self, cache: &mut Coverage) -> Witness {
         // An ordinary exclusion is enough only on a path whose positive
         // guards all pass. Otherwise contribute definite coverage.
-        if self.project(Evidence::Possible) == Witness::Fail {
-            self.project(Evidence::Definite)
+        if self.project(Evidence::Possible, cache) == Witness::Fail {
+            self.project(Evidence::Definite, cache)
         } else {
             Witness::Pass
         }
     }
 
-    fn project(&self, mode: Evidence) -> Witness {
+    fn project(&self, mode: Evidence, cache: &mut Coverage) -> Witness {
         match self {
             Self::Leaf(guard) if mode == Evidence::Possible => {
                 if guard.positive == Witness::Pass {
@@ -185,14 +206,28 @@ impl Condition {
                 || guard.positive.clone(),
                 |e| guard.positive.and(&e.definite, mode),
             ),
-            Self::Any(arms) => Witness::union(arms.iter().map(|arm| arm.project(mode)), mode),
-            Self::All(factors) => {
-                let left = factors[0].project(mode);
-                if left == Witness::Fail {
-                    left
-                } else {
-                    left.and(&factors[1].project(mode), mode)
+            Self::Any(arms) => {
+                let key = (Rc::as_ptr(arms), mode);
+                if let Some((_, witness)) = cache.projections.get(&key) {
+                    return witness.clone();
                 }
+                let witness = Witness::union(arms.iter().map(|arm| arm.project(mode, cache)), mode);
+                drop(
+                    cache
+                        .projections
+                        .insert(key, (Rc::clone(arms), witness.clone())),
+                );
+                witness
+            }
+            Self::All(factors) => {
+                let mut remaining = Witness::Pass;
+                for factor in factors.iter() {
+                    remaining = remaining.and(&factor.project(mode, cache), mode);
+                    if remaining == Witness::Fail {
+                        break;
+                    }
+                }
+                remaining
             }
         }
     }
@@ -280,9 +315,19 @@ impl Witness {
         }
         if required(self) {
             let pins = self.terms().next().unwrap_or_default();
-            if other
-                .terms()
-                .any(|term| term.iter().all(|pin| pins.binary_search(pin).is_ok()))
+            let singles = other.singles();
+            let (needles, haystack) = if pins.len() <= singles.len() {
+                (pins, singles)
+            } else {
+                (singles, pins)
+            };
+            if needles
+                .iter()
+                .any(|pin| haystack.binary_search(pin).is_ok())
+                || other
+                    .conjunctions()
+                    .iter()
+                    .any(|term| term.iter().all(|pin| pins.binary_search(pin).is_ok()))
             {
                 return self.clone();
             }
@@ -538,7 +583,7 @@ impl Alternatives {
 
 #[cfg(test)]
 mod tests {
-    use super::{Condition, Evidence, Guard, MIXED_LIMIT, Witness};
+    use super::{Condition, Coverage, Evidence, Guard, MIXED_LIMIT, Witness};
     use std::rc::Rc;
 
     #[test]
@@ -571,16 +616,16 @@ mod tests {
             let Condition::All(join) = &joined else {
                 panic!("expected one conjunction for the shared continuation");
             };
-            let [Condition::Any(inputs), Condition::Any(exits)] = &**join else {
+            let [Condition::Any(first), Condition::Any(second)] = join.as_slice() else {
                 panic!("expected separate alternatives for inputs and exits");
             };
             let Condition::Any(original) = suffix else {
                 panic!("expected guarded suffix alternatives");
             };
-            assert!(Rc::ptr_eq(exits, &original));
-            assert_eq!(inputs.len(), count);
-            assert_eq!(exits.len(), count);
-            assert!(joined.coverage() == Witness::Pass);
+            assert!(Rc::ptr_eq(first, &original) || Rc::ptr_eq(second, &original));
+            assert_eq!(first.len(), count);
+            assert_eq!(second.len(), count);
+            assert!(joined.coverage(&mut Coverage::default()) == Witness::Pass);
         }
     }
 }

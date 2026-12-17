@@ -37,6 +37,10 @@ impl Effect {
 }
 
 impl Step<'_> {
+    pub(super) fn preserves_input(&self) -> bool {
+        self.effect() != Effect::Traversal
+    }
+
     fn has_positive_error_gate(&self) -> bool {
         match self {
             Self::Attribute(attr) => attr.reads_error_value(),
