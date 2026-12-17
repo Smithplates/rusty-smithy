@@ -70,7 +70,11 @@ impl Model {
     /// # Errors
     /// Returns the first invalid application or non-contiguous member set.
     pub fn validate_indexes(&self) -> Result<(), Kind> {
-        self.visit_index_errors(&MemberCaseConflicts::new(), &mut |_, kind| Err(kind))
+        self.visit_index_errors(
+            &MemberCaseConflicts::new(),
+            &BTreeSet::new(),
+            &mut |_, kind| Err(kind),
+        )
     }
 
     pub(super) fn check_indexes<E>(
@@ -78,9 +82,10 @@ impl Model {
         declarations: &Declarations<'_>,
         index_locations: &IndexLocations,
         case_conflicts: &MemberCaseConflicts<'_>,
+        incomplete_mixins: &BTreeSet<&str>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_index_errors(case_conflicts, &mut |id, kind| {
+        self.visit_index_errors(case_conflicts, incomplete_mixins, &mut |id, kind| {
             let locations = match kind {
                 Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => {
                     index_locations.get(INDEXED)
@@ -112,6 +117,7 @@ impl Model {
     fn visit_index_errors<E>(
         &self,
         case_conflicts: &MemberCaseConflicts<'_>,
+        incomplete_mixins: &BTreeSet<&str>,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
@@ -142,8 +148,9 @@ impl Model {
             let is_structure = matches!(shape, Some(ResolvedShape::Structure(_)));
             let eligible = (is_structure || matches!(shape, Some(ResolvedShape::Union(_))))
                 && !self.is_mixin(id);
-            // An ambiguous member set cannot establish continuity.
-            let check_continuity = eligible && !case_conflicts.contains_key(id);
+            let has_complete_members = !incomplete_mixins.contains(id);
+            let check_continuity =
+                eligible && has_complete_members && !case_conflicts.contains_key(id);
             if !check_continuity && applications.is_empty() {
                 continue;
             }
@@ -155,7 +162,7 @@ impl Model {
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
-                    if check_continuity && !self.index_exempt(is_structure, traits, &member.target)
+                    if check_continuity && self.requires_index(is_structure, traits, &member.target)
                     {
                         missing.push(key);
                     }
@@ -168,10 +175,12 @@ impl Model {
                     invalid |= eligible;
                 }
             }
-            // Only applications matched to effective members can require continuity.
-            invalid |= !applications.is_empty();
-            for key in applications {
-                emit(key, Kind::IndexTarget(key.into()))?;
+            if has_complete_members {
+                // Only applications matched to effective members can require continuity.
+                invalid |= !applications.is_empty();
+                for key in applications {
+                    emit(key, Kind::IndexTarget(key.into()))?;
+                }
             }
             if invalid || !check_continuity {
                 continue;
@@ -194,36 +203,37 @@ impl Model {
         Ok(())
     }
 
-    fn index_exempt(&self, is_structure: bool, traits: Option<&Traits>, target: &str) -> bool {
-        let is_annotation = |values: &Traits, id| values.get(id).is_some_and(is_object_value);
+    fn requires_index(&self, is_structure: bool, traits: Option<&Traits>, target: &str) -> bool {
         let shape = self.shapes.get(target);
+        let kind = shape
+            .map(ResolvedShape::keyword)
+            .or_else(|| prelude::lookup(target).map(|shape| shape.kind));
+        let Some(kind) = kind else {
+            // Resolution has already diagnosed this target.
+            return false;
+        };
+        let is_annotation = |values: &Traits, id| values.get(id).is_some_and(is_object_value);
         let is_event_exempt = is_structure
             && traits.is_some_and(|values| {
                 let header = is_annotation(values, "smithy.api#eventHeader");
                 let payload = is_annotation(values, "smithy.api#eventPayload");
-                if !header && !payload {
-                    return false;
-                }
-                let kind = shape
-                    .map(ResolvedShape::keyword)
-                    .or_else(|| prelude::lookup(target).map(|shape| shape.kind));
                 // The prelude selectors match enum as string and intEnum as integer.
                 match kind {
-                    Some("blob" | "string" | "enum") => header || payload,
-                    Some(
-                        "boolean" | "byte" | "short" | "integer" | "intEnum" | "long" | "timestamp",
-                    ) => header,
-                    Some("structure" | "union") => payload,
+                    "blob" | "string" | "enum" => header || payload,
+                    "boolean" | "byte" | "short" | "integer" | "intEnum" | "long" | "timestamp" => {
+                        header
+                    }
+                    "structure" | "union" => payload,
                     _ => false,
                 }
             });
-        is_event_exempt
+        !(is_event_exempt
             || (matches!(
                 shape,
                 Some(ResolvedShape::Simple(SimpleType::Blob) | ResolvedShape::Union(_))
             ) && self
                 .traits
                 .get(target)
-                .is_some_and(|values| is_annotation(values, "smithy.api#streaming")))
+                .is_some_and(|values| is_annotation(values, "smithy.api#streaming"))))
     }
 }

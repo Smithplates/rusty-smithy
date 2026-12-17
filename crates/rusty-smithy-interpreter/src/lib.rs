@@ -481,7 +481,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut entities = entity::Locations::default();
     let mut ordered = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
     let mut model = resolver.model;
-    mixins::expand(
+    let incomplete_mixins = mixins::expand(
         &mut model,
         &order,
         &mixins,
@@ -501,7 +501,13 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         |report| model.check_entity_graph(report),
         emit,
     )?;
-    model.check_indexes(&declarations, &index_locations, &case_conflicts, emit)?;
+    model.check_indexes(
+        &declarations,
+        &index_locations,
+        &case_conflicts,
+        &incomplete_mixins,
+        emit,
+    )?;
     model.check_trait_values(&origins, &invalid_mixins, emit)?;
     entities.check(
         &declarations,

@@ -735,6 +735,87 @@ fn member_case_collisions_precede_index_validation(
     assert_eq!(&source[first.span], first_span);
 }
 
+#[test_case(
+    "Integer", "structure Request with [A, B] { @idx(2) x: String }\napply Request$value @idx(1)",
+    &[DiagnosticKind::MixinConflict("example#Request$value".into())];
+    "failed expansion defers orphan check"
+)]
+#[test_case(
+    "Integer",
+    "@mixin structure Fields with [A, B] {}\n\
+     structure Request with [Fields] { @idx(0) x: String }\napply Request$value @idx(1)",
+    &[
+        DiagnosticKind::MixinConflict("example#Fields$value".into()),
+        DiagnosticKind::IndexRange("example#Request$x".into()),
+    ];
+    "failed ancestor defers orphans but known members still check range"
+)]
+#[test_case(
+    "String", "structure Request with [A, B] { @idx(2) x: String }\napply Request$value @idx(1)",
+    &[]; "successful expansion supplies the applied index"
+)]
+#[test_case(
+    "String",
+    "@mixin structure Loop with [Loop] {}\nstructure Request with [Loop] { @idx(2) x: String }",
+    &[DiagnosticKind::MixinCycle("example#Loop".into())];
+    "cycle blocked expansion defers continuity"
+)]
+fn indexes_use_complete_mixin_members(
+    other_target: &str,
+    request: &str,
+    expected: &[DiagnosticKind],
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#idx\n\
+         @mixin structure A {{ value: String }}\n\
+         @mixin structure B {{ value: {other_target} }}\n\
+         {request}\n\
+         structure Standalone {{ @idx(2) y: String }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let (unrelated, request) = report.diagnostics.split_last().unwrap();
+    assert_eq!(
+        unrelated.kind,
+        DiagnosticKind::IndexGap("example#Standalone$y".into(), 1, 1)
+    );
+    assert!(request.iter().map(|d| &d.kind).eq(expected), "{request:?}");
+}
+
+#[test_case("@eventHeader field: Speling", "string", &[DiagnosticKind::UnknownTarget("example#Speling".into())]; "unresolved header target")]
+#[test_case("@eventHeader field: Spelling", "string", &[]; "resolved header target is exempt")]
+#[test_case("@eventHeader field: Spelling", "float", &[DiagnosticKind::MissingIndex("example#Request$field".into())]; "resolved ineligible header requires index")]
+#[test_case("@idx(0) field: Speling", "string", &[
+    DiagnosticKind::UnknownTarget("example#Speling".into()),
+    DiagnosticKind::IndexRange("example#Request$field".into()),
+]; "unresolved target still checks explicit index range")]
+#[test_case("field: Speling, other: String", "string", &[
+    DiagnosticKind::UnknownTarget("example#Speling".into()),
+    DiagnosticKind::MissingIndex("example#Request$other".into()),
+]; "unresolved target does not suppress resolved sibling")]
+fn indexed_service_defers_missing_index_for_unresolved_target(
+    members: &str,
+    target_type: &str,
+    expected: &[DiagnosticKind],
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
+         @indexed service Api {{ operations: [Read] }}\n\
+         operation Read {{ input: Request }}\n\
+         structure Request {{ {members} }}\n{target_type} Spelling"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    assert_eq!(report.model.is_some(), expected.is_empty());
+    assert!(
+        report.diagnostics.iter().map(|d| &d.kind).eq(expected),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
 #[test_case("", None; "reachable enum needs no indexes")]
 #[test_case("@idx(1)", Some(DiagnosticKind::IndexTarget("example#Option$A".into())); "reachable enum still rejects explicit index")]
 fn indexed_service_enum_members(annotation: &str, expected: Option<DiagnosticKind>) {
