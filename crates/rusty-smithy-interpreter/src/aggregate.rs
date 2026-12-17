@@ -99,21 +99,26 @@ impl Model {
         };
         let is_enum = matches!(shape, ResolvedShape::Enum(..));
         let mut names = HashSet::new();
+        let mut reported_enum_defaults = HashSet::new();
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
-            let invalid_enum_target = is_enum && target != UNIT;
-            if invalid_enum_target {
+            if is_enum && target != UNIT {
                 errors.push((
                     Some(i),
                     DiagnosticKind::InvalidEnumTarget(format!("{id}${name}")),
                 ));
             }
-            let kind = if !names.insert(name.to_ascii_lowercase()) {
-                DiagnosticKind::MemberCaseCollision(format!("{id}${name}"))
-            } else if invalid_enum_target {
-                continue;
-            } else if !required.is_empty() && !required.contains(&name) {
+            if !names.insert(name.to_ascii_lowercase()) {
+                errors.push((
+                    Some(i),
+                    DiagnosticKind::MemberCaseCollision(format!("{id}${name}")),
+                ));
+                if !is_enum {
+                    continue;
+                }
+            }
+            let kind = if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if target == UNIT && !is_enum && !matches!(shape, ResolvedShape::Union(_)) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
@@ -125,6 +130,7 @@ impl Model {
             } else if traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
                     || self.is_invalid_structure_default_target(namespace, target))
+                && (!is_enum || reported_enum_defaults.insert(name))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
             } else {
