@@ -299,16 +299,30 @@ fn reports_inherited_indexed_on_non_service_at_its_origin() {
 #[test_case("range(min:2,max:1)", "integer", "1", "min 2 exceeds max 1"; "reversed range")]
 #[test_case("range(min:128)", "byte", "1", "128 does not fit byte"; "out of type range")]
 #[test_case("range(min:2,max:128)", "byte", "1", "128 does not fit byte"; "invalid peer suppresses usable minimum")]
-fn invalid_bounds_report_only_the_definition(bounds: &str, kind: &str, wire: &str, reason: &str) {
+#[test_case("enum([{value:1}])", "string", "\"1\"", "expected string"; "malformed legacy enum wire")]
+#[test_case("enum([])", "string", "\"missing\"", "length min 1"; "empty legacy enum")]
+#[test_case("enum([{name:\"X\"}])", "string", "\"missing\"", "missing required member value"; "absent legacy enum wire")]
+#[test_case("idRef(failWhenMissing:1)", "string", "\"invalid\"", "expected boolean"; "malformed reference constraint")]
+fn invalid_constraints_report_only_the_definition(
+    annotation: &str,
+    kind: &str,
+    wire: &str,
+    reason: &str,
+) {
     let source =
-        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} {kind} t\n@t({wire}) string Z");
+        format!("{HEADER}@t({wire}) string A\n@trait @{annotation} {kind} t\n@t({wire}) string Z");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("bounds", &doc)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
-    assert_eq!(&source[finding.primary.span.clone()], format!("@{bounds}"));
-    let constraint = bounds.split_once('(').map_or(bounds, |(name, _)| name);
+    assert_eq!(
+        &source[finding.primary.span.clone()],
+        format!("@{annotation}")
+    );
+    let constraint = annotation
+        .split_once('(')
+        .map_or(annotation, |(name, _)| name);
     assert!(
         matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { trait_id, reason: actual, .. }
             if trait_id == &format!("smithy.api#{constraint}") && actual.contains(reason)),
@@ -316,11 +330,13 @@ fn invalid_bounds_report_only_the_definition(bounds: &str, kind: &str, wire: &st
     );
 }
 
-#[test_case("range(min:2)", "1", "range min 2"; "valid bound checks both applications")]
-#[test_case("range(min:128)", "false", "expected byte"; "invalid bound preserves node type checks")]
-fn independent_application_errors_survive(bounds: &str, wire: &str, reason: &str) {
+#[test_case("range(min:2) byte", "1", "range min 2"; "valid bound checks both applications")]
+#[test_case("range(min:128) byte", "false", "expected byte"; "invalid bound preserves node type checks")]
+#[test_case("enum([]) string", "false", "expected string"; "invalid enum preserves node type checks")]
+#[test_case("enum([{value:\"v\"}]) string", "\"x\"", "not a member"; "valid enum checks both applications")]
+fn independent_application_errors_survive(definition: &str, wire: &str, reason: &str) {
     let source =
-        format!("{HEADER}@t({wire}) string A\n@trait @{bounds} byte t\n@t({wire}) string Z");
+        format!("{HEADER}@t({wire}) string A\n@trait @{definition} t\n@t({wire}) string Z");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("bounds", &doc)]);
     assert_eq!(
