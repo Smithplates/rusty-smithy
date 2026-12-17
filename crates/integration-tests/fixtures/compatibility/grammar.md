@@ -25,7 +25,7 @@ Rust 2.1 acceptance.
 | `ShapeStatements`, `ShapeOrApplyStatement`, `ShapeStatement`, `Shape` | [Declaration, singular apply and block apply order][traits] | [Annotated apply or late import][traits] |
 | `SimpleShape`, `SimpleTypeName` | [Each keyword through JSON reload][shapes] | [Case-changed keyword span][shapes] |
 | `Mixins` | [Parent spelling and effective diamond order][mixins] | [Empty list rejected at `]`][parser], [wrong kind, missing marker or cycle][mixins] |
-| `EnumShape`, `EnumTypeName`, `EnumShapeMembers`, `EnumShapeMember` | [String and integer value spelling and order][enums] | [Missing member and invalid assignments][enums] |
+| `EnumShape`, `EnumTypeName`, `EnumShapeMembers`, `EnumShapeMember` | [String and integer value spelling and order][enums]; [empty local body with inherited members][mixins] | [Empty body without mixins rejected at `}`; invalid assignments][enums] |
 | `ValueAssignment` | [Assignment vs omitted default][defaults] | [Missing value or invalid placement][defaults] |
 | `AggregateShape`, `AggregateTypeName`, `ShapeMembers`, `ShapeMember`, `ExplicitShapeMember` | 2.0 `ShapeId` targets: [structure spans][shapes], [union reload][aggregates], [Rust-only value-first map order through IDL and JSON][aggregates] | [Malformed aggregate members][aggregates], [duplicate at end of wide structure][shapes] |
 | `ForResource`, `ElidedShapeMember` | [Named and inline bindings with `$id` ranges][bindings] | [Detached `$`, member-qualified resource or redundant target][bindings] |
@@ -42,6 +42,8 @@ Rust 2.1 acceptance.
   by resolved edges, not Java suffixes. Public Rust still rejects `2.1`.
 - [Named-aggregate parity][java-aggregates]: Java normalizes maps to `key`
   first, so the shared fixture declares `key` first.
+- `EnumShapeMembers` uses `1*` in the ABNF. Rust 2.0 accepts empty local enum
+  bodies when mixins supply members.
 - [Lexical provenance and locations](../assembly/README.md): Java reports
   `1.` at the number; Rust reports the dot. Rust spans are half-open UTF-8
   byte ranges. The parser accepts EOF after the last statement or comment
