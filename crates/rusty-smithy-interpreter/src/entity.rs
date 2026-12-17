@@ -79,7 +79,7 @@ pub(super) struct Relationship<'a> {
     pub(super) role: &'static str,
     pub(super) target: &'a str,
     // Resource fields can share a target. Locate them by name instead.
-    key: &'a str,
+    pub(super) key: &'a str,
 }
 
 impl<'a> Relationship<'a> {
@@ -270,21 +270,24 @@ impl Locations {
 
 type Report<'a, E> = dyn FnMut(&str, Relationship<'_>, DiagnosticKind) -> Result<(), E> + 'a;
 
-pub(super) enum ResourceBindingReport<'a, 'report, E> {
+pub(super) enum ResourceBindingReport<'a, 'report, 'model, E> {
     Diagnostics(&'a mut Report<'report, E>),
-    Evidence(&'a mut dyn FnMut(&str, Relationship<'_>)),
+    Evidence {
+        exclude: &'a mut dyn FnMut(&'model str, Relationship<'model>),
+        invalid_identifiers: BTreeSet<&'model str>,
+    },
 }
 
-impl<E> ResourceBindingReport<'_, '_, E> {
+impl<'model, E> ResourceBindingReport<'_, '_, 'model, E> {
     fn reject(
         &mut self,
-        owner: &str,
-        edge: Relationship<'_>,
+        owner: &'model str,
+        edge: Relationship<'model>,
         diagnostic: impl FnOnce() -> DiagnosticKind,
     ) -> Result<(), E> {
         match self {
             Self::Diagnostics(report) => report(owner, edge, diagnostic()),
-            Self::Evidence(exclude) => {
+            Self::Evidence { exclude, .. } => {
                 exclude(owner, edge);
                 Ok(())
             }
@@ -293,13 +296,32 @@ impl<E> ResourceBindingReport<'_, '_, E> {
 
     fn reject_fields(
         &mut self,
-        owner: &str,
-        edge: Relationship<'_>,
+        owner: &'model str,
+        edge: Relationship<'model>,
         errors: &mut Vec<String>,
     ) -> Result<(), E> {
         errors.drain(..).try_for_each(|name| {
             self.reject(owner, edge, || DiagnosticKind::InvalidResourceField(name))
         })
+    }
+
+    fn exclude_invalid_identifiers(
+        &mut self,
+        owner: &'model str,
+        edges: &[Relationship<'model>],
+        invalid_input: bool,
+        mut carriers: impl Iterator<Item = &'model str>,
+    ) {
+        if let Self::Evidence {
+            exclude,
+            invalid_identifiers,
+        } = self
+            && (invalid_input || carriers.any(|io| invalid_identifiers.contains(io)))
+        {
+            for &edge in edges {
+                exclude(owner, edge);
+            }
+        }
     }
 }
 
@@ -434,13 +456,28 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn check_resource_bindings<E>(
-        &self,
+    pub(super) fn check_resource_bindings<'model, E>(
+        &'model self,
         incomplete: Option<&BTreeSet<String>>,
-        mut report: ResourceBindingReport<'_, '_, E>,
+        mut report: ResourceBindingReport<'_, '_, 'model, E>,
     ) -> Result<(), E> {
-        if let ResourceBindingReport::Diagnostics(report) = &mut report {
-            self.check_explicit_identifiers(report)?;
+        let explicit_errors = self.explicit_identifier_errors();
+        match &mut report {
+            ResourceBindingReport::Diagnostics(report) => {
+                for (structure, member, invalid) in explicit_errors {
+                    report(
+                        structure,
+                        Relationship::new(resource::RESOURCE_IDENTIFIER, member),
+                        DiagnosticKind::InvalidResourceField(invalid.into()),
+                    )?;
+                }
+            }
+            ResourceBindingReport::Evidence {
+                invalid_identifiers,
+                ..
+            } => {
+                invalid_identifiers.extend(explicit_errors.map(|(structure, _, _)| structure));
+            }
         }
         let inherited = self.parent_identifiers();
         for (id, shape) in &self.shapes {

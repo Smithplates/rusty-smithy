@@ -266,16 +266,7 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let Ok(()) = model.check_resource_bindings::<Infallible>(
-            None,
-            ResourceBindingReport::Evidence(&mut |id, edge| {
-                mark_uncertain(
-                    self.ids[id],
-                    relationship_label(edge.role),
-                    self.ids.get(edge.target).copied(),
-                );
-            }),
-        );
+        self.mark_invalid_resource_bindings(model, mark_uncertain);
         if !self.rejected_member_edges.is_empty() {
             valid
                 .get_or_insert_with(|| self.clone())
@@ -294,6 +285,49 @@ impl<'a> Graph<'a> {
                 .map(|&(owner, dest)| (owner, "operation", dest)),
         );
         Some([valid, independent])
+    }
+
+    fn mark_invalid_resource_bindings(
+        &self,
+        model: &Model,
+        mut mark_uncertain: impl FnMut(usize, &'static str, Option<usize>),
+    ) {
+        let mut rejected_fields = BTreeMap::<_, BTreeSet<_>>::new();
+        let Ok(()) = model.check_resource_bindings::<Infallible>(
+            None,
+            ResourceBindingReport::Evidence {
+                exclude: &mut |id, edge| {
+                    if edge.role == "properties" {
+                        let _ = rejected_fields.entry(id).or_default().insert(edge.key);
+                    } else {
+                        mark_uncertain(
+                            self.ids[id],
+                            relationship_label(edge.role),
+                            self.ids.get(edge.target).copied(),
+                        );
+                    }
+                },
+                invalid_identifiers: BTreeSet::new(),
+            },
+        );
+        for (id, rejected) in rejected_fields {
+            let ResolvedShape::Resource(resource) = &model.shapes[id] else {
+                continue;
+            };
+            // A selector edge can stand for several fields with the same target.
+            let supported: BTreeSet<_> = resource
+                .properties
+                .iter()
+                .filter(|(key, _)| !rejected.contains(key.as_str()))
+                .map(|(_, target)| target)
+                .collect();
+            for key in rejected {
+                let target = &resource.properties[key];
+                if !supported.contains(target) {
+                    mark_uncertain(self.ids[id], "property", self.ids.get(target).copied());
+                }
+            }
+        }
     }
 
     pub(super) fn neighbors<'b>(
