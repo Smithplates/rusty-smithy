@@ -57,10 +57,16 @@ impl Part<'_> {
                 out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Length) => out.push(Self::Length(n.to_string().len())),
-            (Self::PartialTraits(Some(_)) | Self::UnknownLength | Self::PositiveLength, Length) => {
+            (
+                Self::PartialTraits(Some(_))
+                | Self::PartialId(_)
+                | Self::UnknownLength
+                | Self::PositiveLength,
+                Length,
+            ) => {
                 out.push(Self::PositiveLength);
             }
-            (Self::PartialTraits(None) | Self::PartialId(_) | Self::UnknownText, Length) => {
+            (Self::PartialTraits(None) | Self::UnknownText, Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::PartialId(Some(_)), Name("member"))
@@ -234,15 +240,30 @@ impl Attribute<'_> {
             }
             parts = next;
         }
+        self.matches_parts(&parts, optional)
+    }
+
+    fn matches_parts(&self, parts: &[Part<'_>], optional: Option<Part<'_>>) -> Option<bool> {
         // Incomplete trait maps cannot establish absence of an optional trait.
         if optional.is_some() && parts.is_empty() && self.operator == "?=" {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
-        match parts.as_slice() {
-            [Part::UnknownLength] => return self.length_bound_match("0"),
-            [Part::PositiveLength] => return self.length_bound_match("1"),
-            _ => {}
+        let length = match parts {
+            [part] => Some(*part),
+            [] => optional,
+            _ => None,
+        };
+        if let Some(part @ (Part::UnknownLength | Part::PositiveLength)) = length {
+            let minimum = if matches!(part, Part::PositiveLength) {
+                "1"
+            } else {
+                "0"
+            };
+            // Absence also misses, so only a negative result survives an optional path.
+            return self
+                .length_bound_match(minimum)
+                .filter(|matched| !matched || !parts.is_empty());
         }
         let matched = match self.operator {
             "" => !parts.is_empty(),
