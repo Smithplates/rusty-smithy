@@ -746,11 +746,13 @@ fn malformed_blob_with_length_warns_and_round_trips() {
     );
 }
 
-#[test]
-fn reports_blob_warning_before_inherited_mismatch() {
-    let source = "$version: \"2.0\"\nnamespace demo\n@default(\"AA==\") blob B\n\
-                  structure S { a: B = \"!\"\n}";
-    let doc = parse_document(source).unwrap();
+#[test_case("a: B = \"!\"\n}", "\"!\""; "member assignment")]
+#[test_case("a: B }\napply S$a @default(\"!\")", "@default(\"!\")"; "external apply")]
+fn reports_blob_warning_before_inherited_mismatch(body: &str, primary: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace demo\n@default(\"AA==\") blob B\nstructure S {{ {body}"
+    );
+    let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("blob", &doc)]);
     assert!(report.model.is_none());
     let [warning, mismatch] = report.diagnostics.as_slice() else {
@@ -764,7 +766,7 @@ fn reports_blob_warning_before_inherited_mismatch() {
     assert_eq!(mismatch.kind, Kind::DefaultMismatch("demo#S$a".into()));
     assert_eq!(mismatch.severity(), Severity::Error);
     assert_eq!(warning.primary, mismatch.primary);
-    assert_eq!(&source[warning.primary.span.clone()], "\"!\"");
+    assert_eq!(&source[warning.primary.span.clone()], primary);
     assert!(warning.related.is_none());
     assert_eq!(
         &source[mismatch.related.as_ref().unwrap().span.clone()],
