@@ -18,7 +18,6 @@ use crate::{
     metadata::{self, GapStep, NodeStep, NumberParts},
     prelude,
     shape_id::ShapeId,
-    traits::TraitEvidence,
 };
 
 const ENUM: &str = "smithy.api#enum";
@@ -30,12 +29,21 @@ const REQUIRED: &str = "smithy.api#required";
 const SPARSE: &str = "smithy.api#sparse";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
-pub(super) const CONSTRAINTS: [&str; 7] =
-    [ENUM, ID_REF, LENGTH, PATTERN, RANGE, SPARSE, UNIQUE_ITEMS];
+pub(super) const CONSTRAINTS: [&str; 9] = [
+    ENUM,
+    ENUM_VALUE,
+    ID_REF,
+    LENGTH,
+    PATTERN,
+    RANGE,
+    REQUIRED,
+    SPARSE,
+    UNIQUE_ITEMS,
+];
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ConstraintStatus<'a> {
-    failed: Option<&'a HashMap<String, Option<TraitEvidence>>>,
+    failed: Option<&'a HashSet<String>>,
     provisional: Option<&'a HashSet<&'static str>>,
 }
 
@@ -45,7 +53,7 @@ impl ConstraintStatus<'_> {
     }
 
     pub(super) fn has_failed(self, id: &str) -> bool {
-        self.failed.is_some_and(|traits| traits.contains_key(id))
+        self.failed.is_some_and(|traits| traits.contains(id))
     }
 }
 
@@ -189,7 +197,9 @@ impl<'a> ValidationCache<'a> {
             let name = member.name.as_str();
             let id = format!("{}${name}", shape.id);
             let traits = model.schema_traits(&id);
+            let constraints = self.constraint_status(&id);
             let required = shape.kind == "structure"
+                && !constraints.is_unavailable(REQUIRED)
                 && traits
                     .get(REQUIRED)
                     .is_some_and(|node| self.is_valid_prelude_trait(REQUIRED, node));
@@ -198,7 +208,7 @@ impl<'a> ValidationCache<'a> {
                 traits,
                 position,
                 required,
-                constraints: self.constraint_status(&id),
+                constraints,
             };
             if required {
                 index.required.push(entry);
@@ -462,13 +472,10 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
-        let evidence =
-            |target: &str, id: &str| sources.incomplete_traits.get(target)?.get(id)?.as_ref();
         for (target, traits) in &sources.origins {
             for (id, origin) in traits {
                 // Resolution and mixin expansion report their own findings.
-                if evidence(target, id).is_none()
-                    && self.is_trait(id)
+                if self.is_trait(id)
                     && !self.is_mixin(id)
                     && let Some(value) = self.schema_traits(target).get(id)
                 {
@@ -476,20 +483,15 @@ impl Model {
                 }
             }
         }
-        for (target, incomplete) in &sources.incomplete_traits {
-            for (id, evidence) in incomplete {
-                if let Some(evidence) = evidence
-                    && self.is_trait(id)
-                    && !self.is_mixin(id)
-                {
-                    ordered.push((
-                        target,
-                        id,
-                        &evidence.origin,
-                        &evidence.node.value,
-                        evidence.node.gaps.as_slice(),
-                    ));
-                }
+        for (target, id, evidence) in &sources.evidence {
+            if self.is_trait(id) && !self.is_mixin(id) {
+                ordered.push((
+                    target,
+                    id,
+                    &evidence.origin,
+                    &evidence.node.value,
+                    evidence.node.gaps.as_slice(),
+                ));
             }
         }
         ordered.sort_unstable_by_key(|(_, _, origin, _, _)| origin.order);

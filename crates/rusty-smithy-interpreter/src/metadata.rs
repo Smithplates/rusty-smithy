@@ -67,7 +67,7 @@ pub(super) fn assemble_metadata<E>(
                 }
                 Entry::Occupied(mut entry) => {
                     let (previous, first_source, first_span) = entry.get_mut();
-                    if !previous.merge(resolved, true) {
+                    if previous.merge(resolved, true).is_err() {
                         emit(Diagnostic {
                             kind: DiagnosticKind::MetadataConflict(key.value.clone()),
                             primary: SourceRange::new(source, &value.span),
@@ -144,16 +144,18 @@ impl MetadataValue {
     #[must_use]
     pub fn merge_trait(&mut self, other: Self, kind: Option<&str>) -> bool {
         self.merge(other, matches!(kind, Some("list" | "set")))
+            .is_ok()
     }
 
     /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.
-    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> bool {
+    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> Result<(), Self> {
         match (self, other) {
             (Self::Array(previous), Self::Array(values)) if concatenate_arrays => {
                 previous.extend(values);
-                true
+                Ok(())
             }
-            (previous, value) => are_equal(previous, &value),
+            (previous, value) if are_equal(previous, &value) => Ok(()),
+            (_, value) => Err(value),
         }
     }
 }
