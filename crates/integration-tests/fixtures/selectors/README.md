@@ -699,6 +699,14 @@ values. In `:test([var|a|trait|error=client], $x(*)) [var|x]`, only a
 server reaches the store. Likewise, clearing `x` on a client path leaves
 the previous value readable on a server path, in either union order.
 
+Java `4a9450b` accepts
+`:test(:not([var|a|trait|error=client] $x(*)) $x(*) integer, [var|x])`
+for both resolutions. The negated arm writes `x` for client and its suffix
+writes `x` for server. The sibling reads both writes. Without the suffix,
+`:test(:not([var|a|trait|error=client] $x(*)), [var|x])` still succeeds.
+Appending `[var|x ?= false]` then fails only for a resolved client. For a
+missing error, Rust keeps that speculative-only name inside `:test`.
+
 For a service and its operation sharing one error, Java accepts
 `service $e(:topdown(:test(service -[error]-> [trait|error=client])) operation) :not(${e} -[error]-> [trait|error=server])`
 for both values. The operation inherits the service's client condition.
@@ -753,6 +761,12 @@ over three runs were:
 With both changes, three repetitions took 1,241–1,917 ms. Pinned Java
 with the unrelated error resolved also kept both captures nonempty and
 `s` outside `y`.
+
+With `[id|member!=m000]` after each read, the first member fails the
+filter. Finding the first member that passes the entire independent prefix
+reduced three repetitions from an 8 s timeout to 40–79 ms (three debug
+runs). Excluding `m046` took 47–90 ms. Java also kept both captures
+nonempty and `s` outside `y` when excluding `m000`.
 
 For `service :topdown(resource) operation`, binding `Get` directly to
 `Api` and through resource `R` leaves `Get` unqualified on its first visit.

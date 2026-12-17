@@ -14,6 +14,10 @@ use super::{
 };
 
 impl Step<'_> {
+    fn is_independent_filter(&self) -> bool {
+        self.is_simple_filter() && !self.uses_variables() && !self.reads_error_value()
+    }
+
     // Unlike a filter or store, a producer can emit different vertices
     // under different bindings and resume after downstream writes.
     pub(super) fn is_conditional_producer(&self) -> bool {
@@ -279,6 +283,8 @@ struct Capture {
     // Paths reaching a store on each input, including empty assignments.
     // None means the store is definite.
     introduced_under: Option<Rc<Candidates>>,
+    // Only a negation has written this new name in the current predicate.
+    speculative: bool,
 }
 
 impl Capture {
@@ -320,6 +326,7 @@ impl Capture {
             possible: (values.len() != definite.len()).then(|| Rc::new(values)),
             definite: Rc::new(definite),
             introduced_under: None,
+            speculative: false,
         }
     }
 
@@ -444,6 +451,7 @@ impl<'a> Effects<'a> {
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
     probe: Option<Evidence>,
+    witness: Option<Check>,
     anchor: Option<(OnceCell<*const ()>, &'static str)>,
     bindings: Rc<Bindings<'a>>,
     writes: usize,
@@ -786,6 +794,7 @@ impl<'a> Context<'a> {
         Self {
             graph,
             probe,
+            witness: None,
             anchor: None,
             bindings: Rc::default(),
             writes: 0,
@@ -811,6 +820,7 @@ impl<'a> Context<'a> {
         Self {
             graph: self.graph,
             probe: Some(Evidence::Possible),
+            witness: None,
             anchor: value.map(|error| (OnceCell::new(), error)),
             bindings: Rc::clone(before),
             writes: 0,
@@ -946,6 +956,9 @@ impl<'a> Context<'a> {
         } else {
             None
         };
+        values.speculative = values.introduced_under.is_some()
+            && matches!(self.witness, Some(Check::Negated))
+            && previous.is_none_or(|old| old.speculative);
         if previous != Some(&values) {
             drop(
                 Rc::make_mut(&mut self.bindings)
@@ -994,6 +1007,7 @@ impl<'a> Context<'a> {
             definite,
             possible,
             introduced_under: None,
+            speculative: false,
         }
     }
 
@@ -1169,6 +1183,10 @@ impl<'a> Context<'a> {
     }
 
     fn witnesses(&mut self, i: usize, args: &'a [Predicate<'a>], check: Check) -> Conditions {
+        let parent = self.witness;
+        if !matches!(parent, Some(Check::Negated)) {
+            self.witness = Some(check);
+        }
         let initial = Rc::clone(&self.bindings.choices);
         let mut result = Conditions(Vec::new());
         for arg in args {
@@ -1191,6 +1209,10 @@ impl<'a> Context<'a> {
             }
         }
         self.set_choices(initial);
+        self.witness = parent;
+        if parent.is_none() && !matches!(check, Check::Negated) {
+            self.discard_speculative_names();
+        }
         result
     }
 
@@ -1203,19 +1225,19 @@ impl<'a> Context<'a> {
         true
     }
 
-    // Existing names can be overwritten conditionally. A new name must
-    // have been established on every path that survives the negation.
-    fn discard_speculative_names(&mut self, before: &Bindings<'a>) {
-        let count = self.bindings.captures.len();
-        if count > before.captures.len() {
-            let bindings = Rc::make_mut(&mut self.bindings);
-            bindings.captures.retain(|name, capture| {
-                before.captures.contains_key(name) || capture.is_established(&bindings.choices)
-            });
-            if bindings.captures.len() != count {
-                self.writes += 1;
-            }
+    // Sibling alternatives resume with the original choices. Keep guarded
+    // writes until the enclosing predicate has finished all its arms.
+    fn discard_speculative_names(&mut self) {
+        if !self.bindings.captures.values().any(|c| c.speculative) {
+            return;
         }
+        let bindings = Rc::make_mut(&mut self.bindings);
+        bindings.captures.retain(|_, capture| {
+            let keep = !capture.speculative || capture.is_established(&bindings.choices);
+            capture.speculative = false;
+            keep
+        });
+        self.writes += 1;
     }
 
     fn qualify(
@@ -1298,14 +1320,16 @@ impl<'a> Context<'a> {
                     _ => unreachable!("local probes handled above"),
                 };
                 // The first arm identifies the entire ordered predicate.
-                self.cached_predicate(i, &args[0], |ctx, before| {
+                self.cached_predicate(i, &args[0], |ctx, _| {
                     if ctx.probe.is_none() {
                         return ctx.guaranteed_witness(i, args, check);
                     }
                     let conditions = ctx.witnesses(i, args, check);
                     if matches!(check, Check::Negated) {
                         let accepted = ctx.exclude(&conditions);
-                        ctx.discard_speculative_names(before);
+                        if ctx.witness.is_none() {
+                            ctx.discard_speculative_names();
+                        }
                         accepted
                     } else {
                         ctx.accepts(&conditions)
@@ -1344,24 +1368,43 @@ impl<'a> Context<'a> {
         }
     }
 
-    // The first emission must execute each overwrite unconditionally.
+    // Skip definite misses only. An uncertain earlier emission could read
+    // an old value before a later member reaches the overwrite.
+    fn first_store_input(&self, source: &Matches, filters: &[Step<'_>]) -> Option<usize> {
+        'candidate: for &i in source {
+            for step in filters {
+                if !alternatives(None, |scope| step.local_match(&self.graph.nodes[i], scope))? {
+                    continue 'candidate;
+                }
+            }
+            return Some(i);
+        }
+        None
+    }
+
+    // The first surviving emission must execute each overwrite unconditionally.
     // Only the key drops old values; replay restores the complete result.
     fn read_key(&self, name: &'a str, tail: &'a [Step<'a>]) -> Rc<Bindings<'a>> {
         let mut key = Rc::clone(&self.bindings);
         let Some(source) = key.captures.get(name) else {
             return key;
         };
-        let Some(&first) = source.definite.first() else {
-            return key;
-        };
         if !key.choices.unconditional() || (self.probe.is_some() && source.possible.is_some()) {
             return key;
         }
+        let prefix = tail
+            .iter()
+            .take_while(|s| s.is_independent_filter())
+            .count();
+        if !matches!(tail.get(prefix), Some(Step::Store(..))) {
+            return key;
+        }
+        let Some(first) = self.first_store_input(&source.definite, &tail[..prefix]) else {
+            return key;
+        };
         let mut reads = BTreeSet::from([name]);
-        for step in tail {
-            if step.is_simple_filter()
-                && !step.uses_variables()
-                && !step.reads_error_value()
+        for step in &tail[prefix..] {
+            if step.is_independent_filter()
                 && alternatives(None, |scope| {
                     step.local_match(&self.graph.nodes[first], scope)
                 }) == Some(true)
