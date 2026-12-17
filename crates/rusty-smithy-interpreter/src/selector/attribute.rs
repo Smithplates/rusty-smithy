@@ -24,7 +24,7 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText,
+    UnknownText(usize),
     UnknownLength(usize),
     Traits(&'a Vertex<'a>, &'a Traits),
     // The key is present even if a later mixin replaces its value.
@@ -32,6 +32,7 @@ enum Part<'a> {
     PartialTraits(Option<Required<'a>>),
     PartialObject,
     EnumList,
+    EnumEntry,
     Node(&'a Value),
     Length(usize),
 }
@@ -100,12 +101,22 @@ impl<'a> Part<'a> {
                 out.push(Self::UnknownLength(usize::from(required.is_some())));
             }
             (Self::EnumList, Length) => out.push(Self::UnknownLength(1)),
-            (Self::PartialObject | Self::PartialId(_) | Self::UnknownText, Length) => {
+            (Self::PartialObject, Length) => {
                 out.push(Self::UnknownLength(0));
             }
+            (Self::EnumList, Values) => out.push(Self::EnumEntry),
+            // Every synthetic entry has both fields. Their text is unknown
+            // but neither an enum member name nor its wire value can be empty.
+            (Self::EnumEntry, Length) => out.push(Self::UnknownLength(2)),
+            (Self::EnumEntry, Keys) => out.extend([Self::Text("name"), Self::Text("value")]),
+            (Self::EnumEntry, Values | Name("name" | "value")) => {
+                out.push(Self::UnknownText(1));
+            }
+            (Self::UnknownText(minimum), Length) => out.push(Self::UnknownLength(minimum)),
+            (Self::PartialId(_), Length) => out.push(Self::UnknownLength(0)),
             (Self::PartialId(Some(_)), Name("member"))
             | (Self::PartialId(None), Name("namespace" | "name")) => {
-                out.push(Self::UnknownText);
+                out.push(Self::UnknownText(0));
             }
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
                 Self::Id(owner).descend(key, out);
@@ -377,8 +388,11 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) | Part::Provisional(_) | Part::EnumList => false,
-                Part::PartialId(_) | Part::UnknownText => {
+                Part::Node(Value::Null)
+                | Part::Provisional(_)
+                | Part::EnumList
+                | Part::EnumEntry => false,
+                Part::PartialId(_) | Part::UnknownText(_) => {
                     self.operator == "!="
                         && self.values.first().is_some_and(|first| self.compare(first))
                 }
