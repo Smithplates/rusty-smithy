@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use super::{
-    Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
+    Evidence, Fixed, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
     attribute::{Arm, Coverage, alternatives},
     graph::Vertex,
     is_kind,
@@ -150,7 +150,13 @@ impl<'a> ErrorUnion<'a> {
             let i = self.input;
             let choices = [(i, Some("client")), (i, Some("server"))];
             let sections = std::iter::once(arg.steps.as_slice()).chain(self.suffix.iter().copied());
-            let mut results = graph.error_results(choices.into(), sections, Goal::Set, None);
+            let mut results = graph.error_results(
+                choices.into(),
+                sections,
+                Goal::Set,
+                Evidence::Definite,
+                &mut Fixed::new(),
+            );
             let [client, server] =
                 choices.map(|state| results.remove(&state).unwrap_or_default().collect());
             let [left, right] = &mut self.covered;
@@ -357,7 +363,7 @@ impl<'a> Context<'a> {
                 .is_some_and(|values| goal.accepts(values));
         }
         let generation = self.writes;
-        arg.cached(i, generation, || {
+        arg.cached_binding(i, generation, || {
             let key = std::ptr::from_ref(arg);
             if let Some(effects) = self.predicates.get_mut(&key)
                 && let Some(index) = effects.iter().rposition(|effect| {
