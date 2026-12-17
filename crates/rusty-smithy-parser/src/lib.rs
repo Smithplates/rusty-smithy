@@ -5,33 +5,65 @@ mod literal;
 mod parser;
 
 pub use parser::{ParseError, parse_document};
+pub use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier};
+
+// UTC insertion dates from IERS Bulletin C 72:
+// https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat
+const POSITIVE_LEAP_SECONDS: [(i32, u32, u32); 27] = [
+    (1972, 6, 30),
+    (1972, 12, 31),
+    (1973, 12, 31),
+    (1974, 12, 31),
+    (1975, 12, 31),
+    (1976, 12, 31),
+    (1977, 12, 31),
+    (1978, 12, 31),
+    (1979, 12, 31),
+    (1981, 6, 30),
+    (1982, 6, 30),
+    (1983, 6, 30),
+    (1985, 6, 30),
+    (1987, 12, 31),
+    (1989, 12, 31),
+    (1990, 12, 31),
+    (1992, 6, 30),
+    (1993, 6, 30),
+    (1994, 6, 30),
+    (1995, 12, 31),
+    (1997, 6, 30),
+    (1998, 12, 31),
+    (2005, 12, 31),
+    (2008, 12, 31),
+    (2012, 6, 30),
+    (2015, 6, 30),
+    (2016, 12, 31),
+];
+
+/// Parse an RFC 3339 timestamp, accepting leap seconds only at recorded UTC insertions.
+#[must_use]
+pub fn parse_rfc3339_timestamp(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    use chrono::Datelike as _;
+
+    if !value.is_ascii() || !matches!(value.as_bytes().get(10), Some(b'T' | b't')) {
+        return None;
+    }
+    let instant = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+    if instant.timestamp_subsec_millis() >= 1000 {
+        let utc = instant.to_utc();
+        if utc.timestamp().rem_euclid(86400) != 86399
+            || !POSITIVE_LEAP_SECONDS.contains(&(utc.year(), utc.month(), utc.day()))
+        {
+            return None;
+        }
+    }
+    Some(instant)
+}
 
 /// Returns whether the complete input is one Smithy number without whitespace.
 #[must_use]
 pub fn is_valid_number(value: &str) -> bool {
-    let token = lexer::next_token(value, 0);
+    let token = lexer::next_token(value, 0, false);
     token.kind == lexer::Kind::Number && token.span.end == value.len()
-}
-
-/// Returns whether `value` matches the Smithy identifier grammar.
-///
-/// Identifiers start with an ASCII letter or one or more underscores followed
-/// by an ASCII letter or digit. Remaining characters may also be underscores.
-#[must_use]
-pub fn is_valid_identifier(value: &str) -> bool {
-    !value.starts_with(|ch: char| ch.is_ascii_digit())
-        && !value.trim_start_matches('_').is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-/// Returns whether `value` is an absolute root shape ID.
-#[must_use]
-pub fn is_valid_absolute_root_id(value: &str) -> bool {
-    value.split_once('#').is_some_and(|(namespace, name)| {
-        namespace.split('.').all(is_valid_identifier) && is_valid_identifier(name)
-    })
 }
 
 #[cfg(test)]

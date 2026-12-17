@@ -24,11 +24,21 @@ native JSON AST for `elided.smithy` plus `indexed.smithy`. Pass
 `--regenerate` to refresh both.
 
 - Duplicate indexes break ties by member name. Gaps point at the next index.
+- The Java pin accepts explicit IDL `@idx(01)`. Rust follows the
+  [IDL number grammar](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-Number)
+  and rejects leading zeros in parsed and constructed index numbers.
 - An inherited missing index names the consumer but points at the mixin
   declaration. An index on the mixin itself fails `TraitTarget`.
 - `events.smithy` omits indexes on streaming blob and union references,
   an event header and an event payload. The streaming union's variant
   still has an index.
+- Java rejects `@eventHeader` and `@eventPayload` on the same member with
+  `TraitConflict`. Two payload members or two members targeting streaming
+  shapes fail `ExclusiveStructureMemberTrait`, even if one member has an
+  index. These errors also occur without `@indexed`. Running the pinned
+  `IndexedTraitValidator` alone on these models emits no events. The Rust
+  index pass preserves the exemptions; general trait conflict and
+  exclusivity validation is outside #37.
 - `service.smithy` reaches an unindexed union through a list. Java calls
   it "Structure" in the diagnostic and ignores `Unreachable`.
 - `elided.smithy` indexes a resource identifier shared with a mixin and
@@ -40,3 +50,11 @@ native JSON AST for `elided.smithy` plus `indexed.smithy`. Pass
   `elided-invalid.smithy` covers duplicate, missing and skipped indexes.
   Rust orders errors by shape ID, highlights missing indexes at `$name`
   and omits Java's `MemberShouldReferenceResource` advisories.
+- Java rejects numeric `eventHeader`, `eventPayload`, and `streaming`
+  annotations during loading. Rust reports the missing index and, in
+  diagnostic collection, the malformed annotation.
+- Both reject invalid service and resource edges without requiring indexes
+  on the rejected targets.
+- Rust skips missing-index checks on rejected member edges, including
+  structure members targeting `Unit` or dedicated operation input/output.
+  Java reports those target errors separately and can also report missing indexes.

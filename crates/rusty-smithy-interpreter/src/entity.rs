@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle, SpannedText};
+use rusty_smithy_ast::{
+    EntityProperty, EntityPropertyKind as Property, Lifecycle, ShapeKind, SpannedText,
+};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
@@ -112,6 +114,32 @@ impl<'a> EntityRef<'a> {
 pub(super) struct Locations(BTreeMap<String, BTreeMap<(&'static str, String), SourceRange>>);
 
 impl Locations {
+    // Resolve forward bindings with the resource file's own imports.
+    pub(super) fn collect_resources(
+        &mut self,
+        document: &rusty_smithy_ast::Document,
+        source: &str,
+        imports: &BTreeMap<&str, crate::ImportBinding<'_>>,
+        declarations: &Declarations<'_>,
+        resources: &mut BTreeMap<String, ResolvedShape>,
+    ) {
+        let namespace = crate::namespace(document);
+        let scope = Scope::File { namespace, imports };
+        for shape in crate::shapes(document) {
+            if let ShapeKind::Resource(properties) = &shape.kind {
+                let id = format!("{namespace}#{}", shape.name.value);
+                if declarations
+                    .get(&id)
+                    .is_some_and(|d| std::ptr::eq(d.shape, shape))
+                {
+                    let resource =
+                        self.resolve(&id, source, scope, declarations, properties, false);
+                    drop(resources.insert(id, resource));
+                }
+            }
+        }
+    }
+
     pub(super) fn resolve(
         &mut self,
         id: &str,
@@ -180,30 +208,11 @@ impl Locations {
 
     pub(super) fn check<E>(
         &self,
-        model: &Model,
         declarations: &Declarations<'_>,
-        phase: CheckPhase,
+        validate: impl FnOnce(&mut Report<'_, E>) -> Result<(), E>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let mut report = self.reporter(declarations, emit);
-        model.check_relationships(
-            // IDL relationships can name declarations, but not generated inline collections.
-            |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
-            |role| is_resource_field(role) == matches!(phase, CheckPhase::ResourceFields),
-            &mut report,
-        )?;
-        if matches!(phase, CheckPhase::Remaining) {
-            model.check_entity_graph(&mut report)?;
-        }
-        Ok(())
-    }
-
-    fn reporter<'a, E>(
-        &'a self,
-        declarations: &'a Declarations<'_>,
-        emit: &'a mut Emit<'_, E>,
-    ) -> impl FnMut(&str, &'static str, &str, DiagnosticKind) -> Result<(), E> + 'a {
-        move |id, role, target, kind| {
+        validate(&mut |id, role, target, kind| {
             let declaration = &declarations[id];
             let primary = self.0[id]
                 .get(&(role, target.to_owned()))
@@ -219,21 +228,11 @@ impl Locations {
                 primary,
                 related,
             })
-        }
+        })
     }
 }
 
 type Report<'a, E> = dyn FnMut(&str, &'static str, &str, DiagnosticKind) -> Result<(), E> + 'a;
-
-#[derive(Clone, Copy)]
-pub(super) enum CheckPhase {
-    ResourceFields,
-    Remaining,
-}
-
-fn is_resource_field(role: &str) -> bool {
-    matches!(role, "identifiers" | "properties")
-}
 
 impl Model {
     /// Validate service and resource targets, bindings, cycles and contextual names.
@@ -241,19 +240,17 @@ impl Model {
     /// # Errors
     /// Returns the first invalid relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        let mut report = |_: &str, _, _: &str, kind| Err(kind);
-        self.check_relationships(
-            |id| self.shapes.get(id).map(ResolvedShape::keyword),
-            |_| true,
-            &mut report,
+        let report: &mut Report<'_, _> = &mut |_, _, _, kind| Err(kind);
+        self.check_entity_graph(
+            |target| self.shapes.get(target).map(ResolvedShape::keyword),
+            report,
         )?;
-        self.check_entity_graph(&mut report)
+        self.check_resource_bindings(report)
     }
 
-    fn check_relationships<E>(
+    pub(super) fn check_entity_graph<E>(
         &self,
         keyword: impl Fn(&str) -> Option<&'static str>,
-        should_check: impl Fn(&'static str) -> bool,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         for (id, shape) in &self.shapes {
@@ -263,33 +260,31 @@ impl Model {
                     && self.is_mixin(id)
                     && let Some(&(role, target)) = relationships.first()
                 {
-                    if should_check(role) {
-                        report(id, role, target, DiagnosticKind::MixinResource(id.clone()))?;
-                    }
+                    report(id, role, target, DiagnosticKind::MixinResource(id.clone()))?;
                     continue;
                 }
                 for (role, target) in relationships {
-                    if should_check(role)
-                        && let Err(kind) =
-                            self.check_relationship(id, role, target, keyword(target))
-                    {
+                    if let Err(kind) = self.check_relationship(id, role, target, keyword(target)) {
                         report(id, role, target, kind)?;
                     }
                 }
             }
         }
+        self.check_containment(report)?;
+        for (id, shape) in &self.shapes {
+            if let ResolvedShape::Service(service) = shape {
+                self.check_service(id, service, report)?;
+            }
+        }
         Ok(())
     }
 
-    fn check_entity_graph<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
-        self.check_containment(report)?;
+    pub(super) fn check_resource_bindings<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         for (id, shape) in &self.shapes {
-            match shape {
-                ResolvedShape::Service(service) => self.check_service(id, service, report)?,
-                ResolvedShape::Resource(resource) if !self.is_mixin(id) => {
-                    self.check_resource(id, resource, report)?;
-                }
-                _ => {}
+            if let ResolvedShape::Resource(resource) = shape
+                && !self.is_mixin(id)
+            {
+                self.check_resource(id, resource, report)?;
             }
         }
         Ok(())

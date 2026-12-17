@@ -2,23 +2,22 @@
 
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::SpannedText;
-use rusty_smithy_parser::{is_valid_absolute_root_id, is_valid_identifier};
+use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier};
 
-use crate::{Declarations, Model, prelude};
+use crate::{Declarations, ImportBinding, prelude};
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
     Metadata,
     File {
         namespace: &'a str,
-        imports: &'a BTreeMap<&'a str, &'a SpannedText>,
+        imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
     },
 }
 
 pub(super) struct ShapeId<'a> {
     pub(super) root: &'a str,
-    pub member: Option<&'a str>,
+    pub(super) member: Option<&'a str>,
 }
 
 impl<'a> ShapeId<'a> {
@@ -33,7 +32,7 @@ impl<'a> ShapeId<'a> {
         &self,
         scope: Scope<'s>,
         declarations: &Declarations<'_>,
-    ) -> (String, Option<&'s SpannedText>) {
+    ) -> (String, Option<&'s ImportBinding<'s>>) {
         let (mut id, binding) = self.resolve_root(scope, declarations);
         if let Some(member) = self.member {
             id.push('$');
@@ -46,13 +45,13 @@ impl<'a> ShapeId<'a> {
         &self,
         scope: Scope<'s>,
         declarations: &Declarations<'_>,
-    ) -> (String, Option<&'s SpannedText>) {
+    ) -> (String, Option<&'s ImportBinding<'s>>) {
         if self.root.contains('#') {
             return (self.root.to_owned(), None);
         }
         if let Scope::File { namespace, imports } = scope {
-            if let Some(&import) = imports.get(self.root) {
-                return (import.value.clone(), Some(import));
+            if let Some(import) = imports.get(self.root) {
+                return (import.target.value.clone(), Some(import));
             }
             let local = format!("{namespace}#{}", self.root);
             if declarations.contains_key(&local)
@@ -67,13 +66,7 @@ impl<'a> ShapeId<'a> {
     pub(super) fn exists(&self, declarations: &Declarations<'_>) -> bool {
         if let Some(declaration) = declarations.get(self.root) {
             return self.member.is_none_or(|name| {
-                declaration.inherited.contains_key(name)
-                    || declaration
-                        .shape
-                        .kind
-                        .members()
-                        .iter()
-                        .any(|member| member.name.value == name)
+                declaration.inherited.contains_key(name) || declaration.local.contains_key(name)
             });
         }
         self.prelude_root().is_some_and(|shape| shape.is_public)
@@ -81,15 +74,6 @@ impl<'a> ShapeId<'a> {
 
     pub(super) fn is_absolute(&self) -> bool {
         is_valid_absolute_root_id(self.root) && self.member.is_none_or(is_valid_identifier)
-    }
-
-    pub(super) fn exists_in_model(&self, model: &Model) -> bool {
-        if let Some(shape) = model.shapes.get(self.root) {
-            return self
-                .member
-                .is_none_or(|name| shape.members().iter().any(|member| member.name == name));
-        }
-        self.prelude_root().is_some()
     }
 
     fn prelude_root(&self) -> Option<&'static prelude::Shape> {

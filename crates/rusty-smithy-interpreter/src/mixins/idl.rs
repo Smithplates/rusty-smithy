@@ -9,16 +9,16 @@ use super::{ParentError, Parents, SelectedParents, TraitOrigins, select_shape};
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedMember, ResolvedShape,
     Scope, ShapeId, SourceRange, Traits,
-    aggregate::dependency_components,
+    graph::visit_components,
     namespace, shapes,
     target::{Resolver, private_target_diagnostic},
 };
 
-type Imports<'a> = BTreeMap<&'a str, &'a SpannedText>;
+type Imports<'a> = BTreeMap<&'a str, crate::ImportBinding<'a>>;
 
 #[derive(Default)]
 pub(crate) struct IdlSelection<'a> {
-    selected: Vec<SelectedParents<'a>>,
+    pub(crate) selected: Vec<SelectedParents<'a>>,
     diagnostics: Vec<Diagnostic>,
     // An unknown ancestor can contain the name a local elision is looking for.
     pub unknown_ancestors: HashSet<&'a str>,
@@ -33,6 +33,7 @@ struct Input<'a, 's> {
 
 struct Preview<'a, 'd, 's, 'o> {
     resolver: Resolver<'d, 's>,
+    order: &'s super::DependencyOrder<'a>,
     direct: &'s BTreeMap<String, Traits>,
     origins: &'s mut TraitOrigins<'o>,
     inputs: HashMap<&'a str, Input<'d, 's>>,
@@ -42,13 +43,14 @@ struct Preview<'a, 'd, 's, 'o> {
 
 pub(crate) fn select_idl_parents<'a, 'd, E>(
     resolver: &mut Resolver<'d, '_>,
-    ordered: &[&'a str],
+    order: &super::DependencyOrder<'a>,
     parents: &'a Parents,
     files: &[(&'d str, &'d Document)],
     bindings: &[Imports<'d>],
     origins: &mut TraitOrigins<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<IdlSelection<'a>, E> {
+    let ordered = &order.ordered;
     if ordered.is_empty() {
         return Ok(IdlSelection::default());
     }
@@ -65,7 +67,7 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
                         parents
                             .iter()
                             .map(String::as_str)
-                            .filter(|p| inputs.contains_key(p)),
+                            .filter(|p| !order.cyclic.contains(p) && inputs.contains_key(p)),
                     );
                 }
                 dependencies.extend(input.marker_targets(resolver).iter().filter_map(|target| {
@@ -85,6 +87,7 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
                 traits: resolver.model.traits.clone(),
             },
         ),
+        order,
         direct: &resolver.model.traits,
         inputs,
         origins,
@@ -154,7 +157,7 @@ fn check_effective_target_visibility<E>(
     for selection in selected {
         let id = selection.id;
         let declaration = &declarations[id];
-        let local = declaration.shape.kind.members();
+        let local = &declaration.local;
         for field in model.shapes[id].members() {
             if declaration
                 .failed_member_targets
@@ -168,7 +171,7 @@ fn check_effective_target_visibility<E>(
             let Some(&(source, member)) = declaration.inherited.get(field.name.as_str()) else {
                 continue;
             };
-            let local = local.iter().find(|local| local.name.value == field.name);
+            let local = local.get(field.name.as_str());
             let (source, span) = if let Some(local) = local {
                 (
                     declaration.source,
@@ -241,10 +244,13 @@ impl<'a> Preview<'a, '_, '_, '_> {
         parents: &'a Parents,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for mut component in dependency_components(dependencies) {
+        let mut components = Vec::new();
+        visit_components(dependencies, |component, cyclic| {
+            components.push((component.to_vec(), cyclic));
+        });
+        for (mut component, cyclic) in components.into_iter().rev() {
             // Always evaluate `with` parents first, even inside a marker cycle.
             component.sort_unstable_by_key(|id| (positions.get(id), *id));
-            let cyclic = component.len() > 1 || dependencies[component[0]].contains(&component[0]);
             let mut stabilized = false;
             // Only marker presence is read out of `with` order. Valid bindings
             // accept every parent and stabilize once all root traits are inherited.
@@ -282,7 +288,7 @@ impl<'a> Preview<'a, '_, '_, '_> {
 
     fn resolve(&mut self, id: &'a str, parents: Option<&'a [String]>) -> bool {
         let input = &self.inputs[id];
-        let Ok(local) = self.resolver.resolve_members(
+        let Ok((local, _)) = self.resolver.resolve_members(
             input.source,
             input.namespace,
             input.imports,
@@ -299,7 +305,7 @@ impl<'a> Preview<'a, '_, '_, '_> {
             id,
             parents,
             (input.shape.kind.keyword(), &local),
-            str::is_empty,
+            (self.order, str::is_empty),
             |parent| {
                 let input = self.inputs.get(parent)?;
                 let fields = &self.effective[parent];
