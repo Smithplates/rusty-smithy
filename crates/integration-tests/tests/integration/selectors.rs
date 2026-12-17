@@ -940,6 +940,34 @@ fn guarded_root_exclusions(selector: &str, rejected: Option<&str>) {
     check_guarded_selection(selector, SHARED_ERROR, 2, rejected);
 }
 
+#[test_case("", "", "", Some("example#S"); "ungrouped direct exclusion rejects an unresolved error")]
+#[test_case("", "[trait|(length)>=0]", "", Some("example#S"); "grouped direct exclusion rejects an unresolved error")]
+#[test_case(" :root(string)", "", "", Some("example#Z"); "ungrouped shared root exclusion rejects an unresolved error")]
+#[test_case(" :root(string)", "[trait|(length)>=0]", "", Some("example#Z"); "grouped shared root exclusion rejects an unresolved error")]
+#[test_case("", "[trait|(length)>=0]", "client", None; "grouped direct exclusion accepts a resolved client error")]
+#[test_case("", "[trait|(length)>=0]", "server", Some("example#S"); "grouped direct exclusion rejects a resolved server error")]
+#[test_case(" :root(string)", "[trait|(length)>=0]", "client", None; "grouped shared root exclusion accepts a resolved client error")]
+#[test_case(" :root(string)", "[trait|(length)>=0]", "server", Some("example#Z"); "grouped shared root exclusion rejects a resolved server error")]
+fn grouped_nested_exclusion(suffix: &str, filter: &str, error: &str, rejected: Option<&str>) {
+    let mut body = if suffix.is_empty() {
+        "@mark operation S { errors: [E] }".to_owned()
+    } else {
+        "operation S { errors: [E] }\n@mark string Z".to_owned()
+    };
+    if !error.is_empty() {
+        use std::fmt::Write as _;
+        write!(body, "\n@error(\"{error}\") structure E {{}}").unwrap();
+    }
+    check_guarded_selection(
+        &format!(
+            "operation:not([trait|error ?= false]{filter}:not(-[error]-> [trait|error=client])){suffix}"
+        ),
+        &body,
+        usize::from(error.is_empty()),
+        rejected,
+    );
+}
+
 #[test_case("", None; "ordinary exclusion after an optional split can reach the root")]
 #[test_case(":test(-[error]-> [trait|error=client])", Some("example#Z"); "optional split keeps the exclusion for an earlier positive guard")]
 fn optional_choice_preserves_exclusions(prefix: &str, rejected: Option<&str>) {

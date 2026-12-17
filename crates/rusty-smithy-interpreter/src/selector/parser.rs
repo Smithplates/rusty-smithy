@@ -135,6 +135,7 @@ impl Step<'_> {
     fn effect(&self) -> Effect {
         match self {
             Self::Not(arg) if arg.steps.needs_error_choices(false) => Effect::Exclusion,
+            Self::Local(steps) => Effect::of(steps),
             Self::Union(arms) => {
                 let mut steps = arms.iter().flat_map(|arm| &arm.steps);
                 let effect = Effect::of(steps.clone());
@@ -311,6 +312,11 @@ impl<'a> Parser<'a> {
         for step in steps {
             match (step.effect(), step) {
                 (Effect::Exclusion, Step::Not(arg)) => excluded.push(arg.steps),
+                // A local group is a conjunction. Its positive gates stay
+                // separate from the paths that witness a failed exclusion.
+                (Effect::Exclusion, Step::Local(steps)) => {
+                    excluded.extend(Self::excluded_paths(steps, gates));
+                }
                 // A local union fails only when every arm misses.
                 (Effect::Exclusion, Step::Union(arms)) => {
                     let position = arms[0].error_continuations.borrow().position;
