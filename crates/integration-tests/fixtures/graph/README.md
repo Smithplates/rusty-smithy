@@ -46,15 +46,16 @@ events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
 `InvalidRelationship`. Both edits previously caused a second Rust error on
 `@rank(5)` because the service could no longer reach `Branch`.
 
-Assembly retries failed selector groups only if exactly one direct service
-operation reference is invalid across the model, that service has no other
-direct operation, and exactly one operation is an eligible target. Assembly
-copies the model, replaces the invalid edge and builds the retry graph only
-if the corrected model passes service, resource and operation relationship
-validation, including service closure checks. It reparses each retried selector
-to reset predicate and `:root` caches. Only applications selected on the retry
-lose the secondary error. The original relationship error still prevents
-publication. Public `validate_trait_selectors` uses the original bindings.
+Assembly retries failed selector groups only when the broken direct service
+operation is the sole `Error` or `Danger` reported before selector validation.
+That service must have no other direct operation, and exactly one operation
+must be an eligible target. Assembly copies the model, replaces the invalid
+edge and builds the retry graph only if the corrected model passes service,
+resource and operation relationship validation, including service closure
+checks. It reparses each retried selector to reset predicate and `:root` caches.
+Only applications selected on the retry lose the secondary error. The original
+relationship error still prevents publication. Public `validate_trait_selectors`
+uses the original bindings.
 
 [Java stops after correctness errors](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelValidator.java#L294-L302).
 Rust continues. With `[Read, Missing]` **and** `label: Integer`, Java reports
@@ -71,6 +72,14 @@ input. Likewise, a string in `Api.resources` cannot justify `@mark` through
 `service:test(-[operation]-> operation) -[resource]-> string`. Pinned Java
 reports `Target` for the wrong-kind edge along with the unresolved-operation
 events in both cases. Rust also reports `InvalidTraitTarget` on `@mark`.
+
+An integer map key cannot justify a match through `map > member[id|member = key]
+> integer`. An invalid or unresolved member target also cannot justify a match
+through `structure:test(> member:not(> *))` merely because the member has no
+resolved edge. With the broken operation binding and either member error, Rust
+keeps `InvalidTraitTarget` alongside both underlying errors. Pinned Java
+reports only relationship events for those broken models and reports
+`TraitTarget` once the operation and member references are fixed.
 
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector

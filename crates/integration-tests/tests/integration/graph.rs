@@ -111,6 +111,29 @@ fn preserves_independent_selector_error(operations: &str, before: &str, after: &
 }
 
 #[test_case(
+    "structure Cycle { @required next: Cycle }", Kind::InvalidRecursion("example.graph#Cycle".into());
+    "required recursion"
+)]
+#[test_case(
+    "@mixin structure Cycle with [Cycle] {}", Kind::MixinCycle("example.graph#Cycle".into());
+    "mixin cycle"
+)]
+fn selector_retry_requires_valid_assembly(extra: &str, kind: Kind) {
+    let source = SERVICE.replace("[Read]", "[Missing]");
+    check_errors(
+        &format!("{source}\n{extra}"),
+        &[
+            (kind, "Cycle"),
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            rejected_rank(),
+        ],
+    );
+}
+
+#[test_case(
     "", "input: Text", "service -[operation]-> operation -[input]-> string",
     [(Kind::InvalidOperationTarget { property: "input", target: "example#Text".into() }, "Text"), missing_operation()];
     "invalid operation input"
@@ -157,6 +180,63 @@ string Text
             ),
         ],
     );
+}
+
+#[test_case(
+    "structure Request { table: Table }\nmap Table { key: Number, value: String }\n@mark integer Number",
+    "key: Number", "key: String",
+    " > member > map > member[id|member = key] > integer", "example#Number",
+    (Kind::InvalidMapKey("example#Number".into()), "Number");
+    "wrong kind map key"
+)]
+#[test_case(
+    "@mark structure Request { broken: Read }",
+    "broken: Read", "broken: String",
+    ":test(> member:not(> *))", "example#Request",
+    (Kind::InvalidMemberTarget("example#Read".into()), "Read");
+    "negative traversal over invalid member"
+)]
+#[test_case(
+    "@mark structure Request { broken: Absent }",
+    "broken: Absent", "broken: String",
+    ":test(> member:not(> *))", "example#Request",
+    (Kind::UnknownTarget("example#Absent".into()), "Absent");
+    "negative traversal over unresolved member"
+)]
+fn selector_retry_cannot_rely_on_broken_members(
+    shapes: &str,
+    invalid: &str,
+    valid: &str,
+    traversal: &str,
+    target: &str,
+    member_error: (Kind, &str),
+) {
+    let selector = format!("service -[operation]-> operation -[input]-> structure{traversal}");
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}")
+structure mark {{}}
+service Api {{ operations: [Missing] }}
+operation Read {{ input: Request }}
+{shapes}
+"#
+    );
+    let rejected = (
+        Kind::InvalidTraitTarget {
+            target: target.into(),
+            trait_id: "example#mark".into(),
+            selector,
+        },
+        "@mark",
+    );
+    check_errors(
+        &source
+            .replace("[Missing]", "[Read]")
+            .replace(invalid, valid),
+        std::slice::from_ref(&rejected),
+    );
+    check_errors(&source, &[member_error, missing_operation(), rejected]);
 }
 
 fn missing_operation() -> (Kind, &'static str) {

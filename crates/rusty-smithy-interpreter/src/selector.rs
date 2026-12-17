@@ -258,9 +258,10 @@ impl Model {
         declarations: &Declarations<'_>,
         invalid_io: &BTreeSet<String>,
         rejected: &Rejected,
+        recover_service: bool,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_selectors(true, |target, id, kind| {
+        self.visit_selectors(recover_service, |target, id, kind| {
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(

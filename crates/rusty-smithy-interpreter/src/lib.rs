@@ -1,5 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
@@ -258,7 +259,9 @@ impl std::error::Error for AssemblyError {}
 /// Returns a located error for identity collisions, incompatible definitions,
 /// conflicting imports, unknown references, and conflicting metadata values.
 pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
-    assemble_model(files, &mut |diagnostic| Err(diagnostic.into()))
+    assemble_model(files, &Cell::default(), &mut |diagnostic| {
+        Err(diagnostic.into())
+    })
 }
 
 /// Validate all files, retaining a model only for success or warnings alone.
@@ -269,15 +272,16 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
-    let Ok(model) = assemble_model(files, &mut |diagnostic| {
+    let blocking = Cell::new(0);
+    let Ok(model) = assemble_model(files, &blocking, &mut |diagnostic| {
+        if diagnostic.severity() >= Severity::Danger {
+            blocking.set(blocking.get() + 1);
+        }
         diagnostics.push(diagnostic);
         Ok::<_, Infallible>(())
     });
-    let publish = diagnostics
-        .iter()
-        .all(|d| d.severity() == Severity::Warning);
     AssemblyReport {
-        model: publish.then_some(model),
+        model: (blocking.get() == 0).then_some(model),
         diagnostics,
     }
 }
@@ -291,7 +295,11 @@ struct Declaration<'a> {
     inherited: mixins::MemberOrigins<'a>,
 }
 
-fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Result<Model, E> {
+fn assemble_model<E>(
+    files: &[(&str, &Document)],
+    blocking: &Cell<usize>,
+    emit: &mut Emit<'_, E>,
+) -> Result<Model, E> {
     let reconcile::Index {
         mut declarations,
         candidates,
@@ -377,21 +385,42 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     reconcile::check_generated(roots, &ordered, emit)?;
     mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
     reconcile::check_definitions(repeated, &model, &mixins, &declarations, emit)?;
-    model.check_enums(&ordered, &origins, emit)?;
+    let rejected = check_shape_semantics(&model, &ordered, &origins, &declarations, emit)?;
+    let before_entities = blocking.get();
+    entities.check(&model, &declarations, emit)?;
+    // A broken service operation must be the sole blocking finding before selectors.
+    let only_entity_error = before_entities == 0 && blocking.get() == 1;
+    model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
+    model.check_selectors(
+        &origins,
+        &declarations,
+        &invalid_io,
+        &rejected,
+        only_entity_error && blocking.get() == 1,
+        emit,
+    )?;
+    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
+    Ok(model)
+}
+
+fn check_shape_semantics<E>(
+    model: &Model,
+    ordered: &[(String, &str, aggregate::Origin<'_>)],
+    origins: &traits::Origins,
+    declarations: &Declarations<'_>,
+    emit: &mut Emit<'_, E>,
+) -> Result<selector::Rejected, E> {
+    model.check_enums(ordered, origins, emit)?;
     let mut rejected = selector::Rejected::default();
     let mut record = |diagnostic: Diagnostic| {
         rejected.record(&diagnostic.kind);
         emit(diagnostic)
     };
-    model.check_indexes(&declarations, &origins, &mut record)?;
-    model.check_aggregates(&ordered, &mut record)?;
-    model.check_defaults(&ordered, &origins, &mut record)?;
-    model.check_trait_values(&origins, &mut record)?;
-    entities.check(&model, &declarations, emit)?;
-    model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
-    model.check_selectors(&origins, &declarations, &invalid_io, &rejected, emit)?;
-    model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
-    Ok(model)
+    model.check_indexes(declarations, origins, &mut record)?;
+    model.check_aggregates(ordered, &mut record)?;
+    model.check_defaults(ordered, origins, &mut record)?;
+    model.check_trait_values(origins, &mut record)?;
+    Ok(rejected)
 }
 
 fn resolve_shapes<'a, E>(
