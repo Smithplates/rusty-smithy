@@ -46,7 +46,7 @@ impl<'a> Parser<'a> {
         let mut steps = Vec::new();
         self.skip_space();
         while !self.0.is_empty() && !self.0.starts_with([',', ')']) {
-            steps.push(if self.take("*") {
+            let step = if self.take("*") {
                 Step::Type("*")
             } else if self.take(":") {
                 self.function(depth + 1)?
@@ -88,7 +88,16 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 Step::Type(name)
-            });
+            };
+            // After a root, steps depend only on its result until another root
+            // is reached. Keep each suffix with the root that caches it.
+            if !matches!(step, Step::Root { .. })
+                && let Some(Step::Root { suffix, .. }) = steps.last_mut()
+            {
+                suffix.push(step);
+            } else {
+                steps.push(step);
+            }
             self.skip_space();
         }
         (!steps.is_empty()).then_some(steps)
@@ -116,7 +125,11 @@ impl<'a> Parser<'a> {
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?)),
-            "root" => Some(Step::Root(arguments.pop()?, std::cell::OnceCell::new())),
+            "root" => Some(Step::Root {
+                argument: arguments.pop()?,
+                suffix: Vec::new(),
+                results: std::cell::OnceCell::new(),
+            }),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }
@@ -222,7 +235,7 @@ impl<'a> Parser<'a> {
             self.take("}").then_some(())?;
             if prefix.is_empty() {
                 validate_root(&path)?;
-            } else if !matches!(prefix, [Key("trait"), ..]) {
+            } else if !matches!(prefix, [Key("trait"), _, ..]) {
                 validate_root(&[prefix, &path].concat())?;
             }
             Operand::Path(path)
@@ -267,6 +280,11 @@ impl<'a> Parser<'a> {
             let value = text.get(..text.len() - self.0.len())?;
             return is_valid_number(value).then_some(value);
         }
+        self.shape_id()
+    }
+
+    fn shape_id(&mut self) -> Option<&'a str> {
+        let text = self.0;
         let _ = self.identifier()?;
         let qualified = self.0.starts_with('.');
         while self.take(".") {
@@ -291,6 +309,15 @@ fn validate_root(path: &[Segment<'_>]) -> Option<()> {
         .then_some(())
     };
     match path {
+        [Key("trait"), Segment::First, ..] => None,
+        [Key("trait"), Key(name), ..] => {
+            let mut parser = Parser(name);
+            let root = parser.shape_id()?;
+            if root.contains('#') && parser.take("$") {
+                let _ = parser.identifier()?;
+            }
+            parser.0.is_empty().then_some(())
+        }
         [Key("service")] | [Key("trait"), ..] => Some(()),
         [Key("service"), Key("version"), tail @ ..] => scalar(tail),
         [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {

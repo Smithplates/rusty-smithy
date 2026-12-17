@@ -124,7 +124,56 @@ fn preserves_first_member_order(left: &str, right: &str) {
     assert_ne!(forward.shapes, reverse.shapes);
 }
 
+#[test_case(false; "valid map first")]
+#[test_case(true; "duplicate key first")]
+fn compares_map_member_multiplicity(reverse: bool) {
+    let valid = parse_document(&format!("{HEADER}map S {{key: String value: String}}")).unwrap();
+    let mut malformed = valid.clone();
+    let members = malformed
+        .statements
+        .iter_mut()
+        .find_map(|statement| {
+            if let rusty_smithy_ast::StatementKind::Shape(shape) = &mut statement.kind
+                && let rusty_smithy_ast::ShapeKind::Map { members, .. } = &mut shape.kind
+            {
+                return Some(members);
+            }
+            None
+        })
+        .unwrap();
+    members[1].name.value = "key".into();
+    let mut files = [("valid", &valid), ("malformed", &malformed)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let error = &report.diagnostics[0];
+    assert_eq!(error.kind, Kind::IncompatibleShape("example#S".into()));
+    assert_eq!(error.primary.source, files[1].0);
+    assert_eq!(error.related.as_ref().unwrap().source, files[0].0);
+}
+
+#[test_case("", ""; "empty version omitted")]
+#[test_case("1", r#","version":"1""#; "nonempty version preserved")]
+fn normalizes_service_versions_across_formats(version: &str, expected_field: &str) {
+    let doc = parse_document(&format!("{HEADER}service S {{version: \"{version}\"}}")).unwrap();
+    let decoded = from_json_ast(&format!(
+        r#"{{"smithy":"2.0","shapes":{{"example#S":{{"type":"service","version":"{version}"}}}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(decoded, assemble(&[("idl", &doc)]).unwrap());
+    assert_eq!(
+        to_json_ast(&decoded).unwrap(),
+        format!(
+            r#"{{"smithy":"2.0","shapes":{{"example#S":{{"type":"service"{expected_field}}}}}}}"#
+        )
+    );
+}
+
 #[test_case("operation O {}\noperation P {}\nservice S {operations: [O P]}", "service S {operations: [example#P O]}"; "service operation set")]
+#[test_case("operation O {}\nservice S {operations: [O]}", "service S {version: \"\" operations: [O]}"; "empty and omitted service versions")]
+#[test_case("operation O {}\n@mixin service Base {version: \"1\" operations: [O]}\nservice S with [Base] {}", "service S with [Base] {version: \"\" operations: [O]}"; "empty version keeps inherited service version")]
 #[test_case("operation O {}\noperation P {}\nresource S {operations: [O P]}", "resource S {operations: [P example#O]}"; "resource operation set")]
 #[test_case("@mixin structure M { x: String }\nstructure S with [M] {}", "structure S with [M example#M] {}"; "repeated parent")]
 #[test_case("structure S { x: Integer = 1\n}", "structure S { x: Integer }"; "assignment merges like a trait")]
@@ -157,8 +206,10 @@ fn keeps_effective_definition_in_both_orders(original: &str, equivalent: &str) {
 #[test_case("operation S {}", "operation S { input: I }\nstructure I {}"; "operation input")]
 #[test_case("operation S {}", "operation S { errors: [E] }\n@error(\"client\") structure E {}"; "operation errors")]
 #[test_case("service S {version: \"1\"}", "service S {version: \"2\"}"; "service version")]
+#[test_case("service S {version: \"\"}", "service S {version: \"2\"}"; "empty version differs from nonempty")]
 #[test_case("use a#O\nservice S {operations: [O]}", "use b#O\nservice S {operations: [O]}"; "service target imports")]
 #[test_case("service S {resources: [R]}\nresource R {}", "service S {}"; "service resources")]
+#[test_case("service S {version: \"\" operations: [a#O]}", "service S {}"; "empty version does not hide changed edges")]
 #[test_case("use a#T\nresource S {identifiers: {id: T}}", "use b#T\nresource S {identifiers: {id: T}}"; "resource identifier imports")]
 #[test_case("resource S {read: a#O}", "resource S {list: a#O}"; "resource lifecycle roles")]
 #[test_case("use a#M\nstructure S with [M] {}", "use b#M\nstructure S with [M] {}"; "different parents identical members")]
@@ -208,6 +259,51 @@ fn counts_dedicated_io_once_and_resolves_operation_defaults() {
         assemble(&[("a", &a), ("b", &b)]).unwrap(),
         assemble(&[("a", &a)]).unwrap()
     );
+}
+
+#[test_case(false; "documented input first")]
+#[test_case(true; "required member first")]
+fn reconciles_repeated_inline_io(reverse: bool) {
+    let documented = parse_document(&format!(
+        "{HEADER}operation O {{ input := @documentation(\"request\") {{x: String}} output := {{}} }}"
+    ))
+    .unwrap();
+    let required = parse_document(&format!(
+        "{HEADER}operation O {{ input := {{@required x: smithy.api#String}} output := {{}} }}"
+    ))
+    .unwrap();
+    let mut files = [("documented", &documented), ("required", &required)];
+    if reverse {
+        files.reverse();
+    }
+    let model = assemble(&files).unwrap();
+    assert_eq!(
+        model,
+        from_json_ast(
+            r#"{"smithy":"2.0","shapes":{
+                "example#O":{"type":"operation","input":{"target":"example#OInput"},"output":{"target":"example#OOutput"}},
+                "example#OInput":{"type":"structure","traits":{"smithy.api#documentation":"request","smithy.api#input":{}},
+                    "members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}}},
+                "example#OOutput":{"type":"structure","traits":{"smithy.api#output":{}},"members":{}}
+            }}"#
+        )
+        .unwrap()
+    );
+}
+
+#[test_case("String", "Integer"; "string input first")]
+#[test_case("Integer", "String"; "integer input first")]
+fn rejects_incompatible_repeated_inline_io(first: &str, second: &str) {
+    let input = |target| {
+        parse_document(&format!("{HEADER}operation O {{input := {{x: {target}}}}}")).unwrap()
+    };
+    let report = assemble_with_diagnostics(&[("first", &input(first)), ("second", &input(second))]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(error.kind, Kind::IncompatibleShape("example#OInput".into()));
+    assert_eq!(error.primary.source, "second");
+    assert_eq!(error.related.as_ref().unwrap().source, "first");
 }
 
 #[test]
@@ -331,6 +427,119 @@ fn locates_case_collision_in_repeats_own_transitive_parent() {
     assert_eq!(&parent[related.span.clone()], "x");
 }
 
+#[test_case("@mixin ", false; "valid mixin on repeat")]
+#[test_case("@mixin ", true; "valid mixin first")]
+#[test_case("", false; "unmarked parent on repeat")]
+#[test_case("", true; "unmarked parent first")]
+fn diagnoses_repeats_with_distinct_parents(marker: &str, reverse: bool) {
+    let empty = format!("{HEADER}{marker}structure M {{x: String}}\nstructure S {{}}");
+    let with_parent = format!("{HEADER}structure S with [M] {{$x}}");
+    let a = parse_document(&empty).unwrap();
+    let b = parse_document(&with_parent).unwrap();
+    let mut files = [("empty", &a), ("with_parent", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let expected = Kind::IncompatibleShape("example#S".into());
+    let first = if marker.is_empty() {
+        let [invalid, incompatible] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(incompatible.kind, expected);
+        assert_eq!(invalid.kind, Kind::NotAMixin("example#M".into()));
+        assert_eq!(invalid.primary.source, "with_parent");
+        assert_eq!(&with_parent[invalid.primary.span.clone()], "M");
+        let parent = invalid.related.as_ref().unwrap();
+        assert_eq!(parent.source, "empty");
+        assert_eq!(&empty[parent.span.clone()], "M");
+        invalid
+    } else {
+        let [incompatible] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(incompatible.kind, expected);
+        incompatible
+    };
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.source, first.primary.source);
+    assert_eq!(error.span, first.primary.span);
+    assert_eq!(error.message, first.kind.to_string());
+}
+
+#[test_case("M", "", false; "self cycle on repeat")]
+#[test_case("M", "", true; "self cycle first")]
+#[test_case("Bridge", "@mixin structure Bridge with [M] {}", false; "indirect cycle on repeat")]
+#[test_case("Bridge", "@mixin structure Bridge with [M] {}", true; "indirect cycle first")]
+fn diagnoses_cycles_in_repeated_mixins(parent: &str, extra: &str, reverse: bool) {
+    let plain = format!("{HEADER}@mixin structure M {{}}\n{extra}");
+    let cyclic = format!("{HEADER}@mixin structure M with [{parent}] {{}}");
+    let a = parse_document(&plain).unwrap();
+    let b = parse_document(&cyclic).unwrap();
+    let mut files = [("plain", &a), ("cyclic", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [cycle, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(cycle.kind, Kind::MixinCycle(format!("example#{parent}")));
+    assert_eq!(cycle.primary.source, "cyclic");
+    assert_eq!(&cyclic[cycle.primary.span.clone()], parent);
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#M".into())
+    );
+}
+
+#[test_case(false; "valid elision first")]
+#[test_case(true; "conflicting elision first")]
+fn diagnoses_conflicting_resource_elision_in_repeats(reverse: bool) {
+    let base = parse_document(&format!(
+        "{HEADER}resource R {{identifiers: {{x: String}}}}\n@mixin structure M {{x: Integer}}"
+    ))
+    .unwrap();
+    let valid = parse_document(&format!("{HEADER}structure S with [M] {{$x}}")).unwrap();
+    let source = format!("{HEADER}structure S for R with [M] {{$x}}");
+    let conflict = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("conflict", &conflict), ("base", &base)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error, ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(report.model.is_none());
+    assert_eq!(
+        error.kind,
+        Kind::ConflictingElision {
+            member: "x".into(),
+            first: "smithy.api#Integer".into(),
+            second: "smithy.api#String".into(),
+        }
+    );
+    assert_eq!(error.primary.source, "conflict");
+    assert_eq!(&source[error.primary.span.clone()], "$x");
+    assert_eq!(error.related.as_ref().unwrap().source, "base");
+}
+
+#[test]
+fn rejects_elision_without_the_repeats_own_parent() {
+    let first = parse_document(&format!(
+        "{HEADER}@mixin structure M {{x: String}}\nstructure S with [M] {{$x}}"
+    ))
+    .unwrap();
+    let source = format!("{HEADER}structure S {{$x}}");
+    let repeated = parse_document(&source).unwrap();
+    let error = assemble(&[("first", &first), ("repeat", &repeated)]).unwrap_err();
+    assert_eq!(error.message, Kind::MissingElision("x".into()).to_string());
+    assert_eq!(error.source, "repeat");
+    assert_eq!(&source[error.span], "$x");
+}
+
 #[test_case(1; "single consumer")]
 #[test_case(50; "fifty equivalent consumers")]
 fn retains_inherited_member_documentation_with_repeats(count: usize) {
@@ -426,4 +635,32 @@ fn rejects_even_equivalent_generated_name_collisions(reverse: bool) {
     assert_eq!(error.kind, Kind::DuplicateShape("example#OInput".into()));
     assert_eq!(error.primary.source, files[1].0);
     assert_eq!(error.related.as_ref().unwrap().source, files[0].0);
+}
+
+#[test_case("$operationOutputSuffix: \"Input\"", "operation O {output := {}}"; "different roles")]
+#[test_case("$operationInputSuffix: \"nput\"", "operation OI {input := {}}"; "different operations")]
+fn rejects_colliding_inline_io(control: &str, body: &str) {
+    let a = parse_document(&format!("{HEADER}operation O {{input := {{}}}}")).unwrap();
+    let b = parse_document(&format!("{control}\n{HEADER}{body}")).unwrap();
+    let error = assemble(&[("first", &a), ("second", &b)]).unwrap_err();
+    assert_eq!(
+        error.message,
+        Kind::DuplicateShape("example#OInput".into()).to_string()
+    );
+    assert_eq!(error.source, "second");
+}
+
+#[test]
+fn rejects_same_file_repeated_inline_operation() {
+    let doc = parse_document(&format!(
+        "{HEADER}operation O {{input := {{}}}}\noperation O {{input := {{}}}}"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("file", &doc)]);
+    assert!(report.model.is_none());
+    let [operation, input] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(operation.kind, Kind::DuplicateShape("example#O".into()));
+    assert_eq!(input.kind, Kind::DuplicateShape("example#OInput".into()));
 }

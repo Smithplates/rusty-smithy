@@ -4,7 +4,8 @@ use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember,
-    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, operation, prelude,
+    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, mixins::MemberOrigins,
+    operation, prelude,
 };
 
 pub(super) struct Resolver<'a, 'd> {
@@ -59,7 +60,7 @@ impl<'a> Resolver<'a, '_> {
         namespace: &str,
         imports: &BTreeMap<&str, &SpannedText>,
         shape: &'a Shape,
-        id: &str,
+        inherited: &MemberOrigins<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<Vec<ResolvedMember>, E> {
         let scope = Scope::File { namespace, imports };
@@ -76,10 +77,7 @@ impl<'a> Resolver<'a, '_> {
         for member in members {
             let target = if let Target::Elided(span) = &member.target {
                 let name = &member.name.value;
-                let inherited = self
-                    .declarations
-                    .get(id)
-                    .is_some_and(|d| d.inherited.contains_key(name.as_str()));
+                let inherited = inherited.contains_key(name.as_str());
                 if let Some(value) =
                     binding.target(&self.model, name, inherited, source, span, emit)?
                 {

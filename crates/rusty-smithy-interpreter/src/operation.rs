@@ -33,18 +33,29 @@ impl Default for ResolvedOperation {
     }
 }
 
-pub(super) fn definitions(shape: &Shape) -> impl Iterator<Item = (&Shape, Option<&'static str>)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct InlineIo<'a> {
+    pub operation: &'a str,
+    pub marker: &'static str,
+}
+
+pub(super) fn definitions(shape: &Shape) -> impl Iterator<Item = (&Shape, Option<InlineIo<'_>>)> {
     let properties = match &shape.kind {
         ShapeKind::Operation(properties) => properties.as_slice(),
         _ => &[],
     };
-    let inline = properties
-        .iter()
-        .filter_map(|property| match &property.kind {
-            Property::Input(OperationIo::Inline(shape)) => Some((shape.as_ref(), Some(INPUT))),
-            Property::Output(OperationIo::Inline(shape)) => Some((shape.as_ref(), Some(OUTPUT))),
-            _ => None,
-        });
+    let inline = properties.iter().filter_map(move |property| {
+        let (inline, marker) = match &property.kind {
+            Property::Input(OperationIo::Inline(inline)) => (inline, INPUT),
+            Property::Output(OperationIo::Inline(inline)) => (inline, OUTPUT),
+            _ => return None,
+        };
+        let origin = InlineIo {
+            operation: &shape.name.value,
+            marker,
+        };
+        Some((inline.as_ref(), Some(origin)))
+    });
     std::iter::once((shape, None)).chain(inline)
 }
 
