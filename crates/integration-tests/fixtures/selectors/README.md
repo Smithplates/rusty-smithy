@@ -63,7 +63,8 @@ endpoints by shape ID, and adds anonymous edges after failed mixin expansion.
 Inherited members retain the consumer's namespace and shape name. A recovery
 match must survive a concrete data kind where the graph has unknown data
 targets. Applications on unresolved members can also match through these
-concrete kinds directly. Recovery tries one kind at a time across unknown
-data targets; it does not search every model repair, infer missing attribute
+concrete kinds directly. Recovery tries one kind at a time across generic
+data targets. Map keys and resource identifiers probe only strings and string
+enums. Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
 mismatches, such as a wrong member name on an unresolved member.
