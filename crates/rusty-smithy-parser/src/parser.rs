@@ -10,7 +10,6 @@ use rusty_smithy_ast::{
 };
 
 use crate::lexer::{Kind, Token, next_token};
-use crate::literal::decode_string;
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,7 +32,7 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Parse a single Smithy document containing optional version and namespace
+/// Parse a single Smithy document containing optional controls and namespace
 /// statements, metadata, imports, scalar shapes, and structures with explicit targets.
 /// Imports and member targets remain unresolved.
 ///
@@ -45,18 +44,11 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let mut parser = Parser {
         source,
         current: next_token(source, 0),
+        effective_version: Version::V2_0,
     };
     let mut statements = Vec::new();
     parser.skip_whitespace(|comment| statements.push(documentation_statement(comment)));
-    if parser.current.kind == Kind::Dollar {
-        let start = parser.current.span.start;
-        let version = parser.parse_version()?;
-        statements.push(Statement {
-            span: start..version.span.end,
-            kind: StatementKind::Version(version),
-        });
-        parser.finish_statement(&mut statements)?;
-    }
+    parser.parse_controls(&mut statements)?;
     while parser.text() == "metadata" {
         statements.push(parser.parse_metadata()?);
         parser.finish_statement(&mut statements)?;
@@ -76,6 +68,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             let _ = parser.expect(Kind::Space, "expected space after use")?;
             let first = parser.expect(Kind::Identifier, "expected namespace identifier")?;
             let id = parser.parse_absolute_root_id(first, "expected imported shape name")?;
+            let _ = parser.advance();
             statements.push(Statement {
                 span: start..id.end,
                 kind: StatementKind::Use(parser.name(id)),
@@ -88,7 +81,7 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         parser.finish_statement(&mut statements)?;
     }
     Ok(Document {
-        effective_version: Version::V2_0,
+        effective_version: parser.effective_version,
         statements,
     })
 }
@@ -103,9 +96,16 @@ fn documentation_statement(comment: SpannedText) -> Statement {
 struct Parser<'a> {
     source: &'a str,
     current: Token,
+    effective_version: Version,
 }
 
 impl Parser<'_> {
+    fn supports_2_1_syntax(&self) -> bool {
+        match self.effective_version {
+            Version::V2_0 => false,
+        }
+    }
+
     fn text(&self) -> &str {
         &self.source[self.current.span.clone()]
     }
@@ -129,10 +129,15 @@ impl Parser<'_> {
         std::mem::replace(&mut self.current, next).span
     }
 
-    fn expect(&mut self, kind: Kind, message: &'static str) -> Result<Range<usize>, ParseError> {
+    fn require(&self, kind: Kind, message: &'static str) -> Result<(), ParseError> {
         if self.current.kind != kind {
             return Err(self.error(message));
         }
+        Ok(())
+    }
+
+    fn expect(&mut self, kind: Kind, message: &'static str) -> Result<Range<usize>, ParseError> {
+        self.require(kind, message)?;
         Ok(self.advance())
     }
 
@@ -184,6 +189,7 @@ impl Parser<'_> {
         Ok(span)
     }
 
+    // Leaves the shape name current so a node can validate before advancing.
     fn parse_absolute_root_id(
         &mut self,
         first: Range<usize>,
@@ -191,13 +197,13 @@ impl Parser<'_> {
     ) -> Result<Range<usize>, ParseError> {
         let namespace = self.parse_namespace_tail(first)?;
         let _ = self.expect(Kind::Hash, "expected # in absolute shape ID")?;
-        let shape = self.expect(Kind::Identifier, missing_name)?;
-        Ok(namespace.start..shape.end)
+        self.require(Kind::Identifier, missing_name)?;
+        Ok(namespace.start..self.current.span.end)
     }
 
     fn parse_shape(&mut self, has_namespace: bool) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
-            "$" => return Err(self.error("expected a single $version before the namespace")),
+            "$" => return Err(self.error("controls must precede metadata and namespace")),
             "namespace" => return Err(self.error("duplicate namespace")),
             "metadata" => return Err(self.error("expected metadata before namespace")),
             "use" if has_namespace => return Err(self.error("expected use before shapes")),
@@ -240,6 +246,9 @@ impl Parser<'_> {
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
+            if !self.supports_2_1_syntax() && self.is_member_index_prefix() {
+                return Err(self.error("member indexes require Smithy 2.1"));
+            }
             let name = self.expect(Kind::Identifier, "expected member name")?;
             if !member_names.insert(&self.source[name.clone()]) {
                 return Err(ParseError {
@@ -261,13 +270,28 @@ impl Parser<'_> {
         ))
     }
 
+    fn is_member_index_prefix(&self) -> bool {
+        self.current.kind == Kind::Number
+            && self.text().starts_with(|ch| matches!(ch, '1'..='9'))
+            && self.text().bytes().all(|byte| byte.is_ascii_digit())
+            && self.source[self.current.span.end..]
+                .strip_prefix('.')
+                .is_some_and(|tail| tail.starts_with([' ', '\t']))
+    }
+
     fn parse_member(&mut self, name: Range<usize>) -> Result<Member, ParseError> {
         self.skip_space();
         let _ = self.expect(Kind::Colon, "expected colon after member name")?;
         self.skip_space();
+        if matches!(self.current.kind, Kind::LeftBracket | Kind::LeftBrace)
+            && !self.supports_2_1_syntax()
+        {
+            return Err(self.error("inline collections require Smithy 2.1"));
+        }
         let first = self.expect(Kind::Identifier, "expected member target")?;
         let (target, end) = if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
             let id = self.parse_absolute_root_id(first, "expected target shape name")?;
+            let _ = self.advance();
             let end = id.end;
             (Target::Absolute(self.name(id)), end)
         } else {
@@ -281,44 +305,54 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
-        let _ = self.advance();
-        if self.text() != "version" && self.quoted_text().as_deref() != Some("version") {
-            return Err(self.error("expected version control key"));
-        }
-        let _ = self.advance();
-        self.skip_space();
-        let _ = self.expect(Kind::Colon, "expected colon after version")?;
-        self.skip_space();
-        // A control value is a node; only the key excludes text blocks.
-        let value = match self.current.kind {
-            Kind::Quoted | Kind::TextBlock => decode_string(self.text()),
-            _ => None,
-        }
-        .ok_or_else(|| self.error("expected quoted version string"))?;
-        if !matches!(value.as_str(), "2" | "2.0") {
-            let mut parts = value.split('.');
-            let is_number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-            let is_version = parts.next().is_some_and(is_number)
-                && parts.next().is_none_or(is_number)
-                && parts.next().is_none();
-            return Err(self.error(if is_version {
-                "unsupported Smithy version"
+    fn parse_controls(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
+        let mut keys = HashSet::new();
+        while self.current.kind == Kind::Dollar {
+            let start = self.advance().start;
+            let key = self.parse_unique_key(&mut keys, "duplicate control key")?;
+            self.skip_space();
+            let _ = self.expect(Kind::Colon, "expected colon after control key")?;
+            self.skip_space();
+            let kind = if key.value == "version" {
+                StatementKind::Version(self.parse_version()?)
             } else {
-                "malformed Smithy version"
-            }));
+                let requires_string = matches!(
+                    key.value.as_str(),
+                    "operationInputSuffix" | "operationOutputSuffix"
+                );
+                let value = self.parse_node(0, requires_string)?;
+                StatementKind::Control { key, value }
+            };
+            let span = start..self.current.span.start;
+            statements.push(Statement { span, kind });
+            self.finish_statement(statements)?;
         }
+        Ok(())
+    }
+
+    fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
+        let value = self.decode_current_string("expected quoted version string")?;
+        self.effective_version = select_version(&value).map_err(|message| self.error(message))?;
         Ok(SpannedText {
             value,
             span: self.advance(),
         })
     }
+}
 
-    fn quoted_text(&self) -> Option<String> {
-        if self.current.kind != Kind::Quoted {
-            return None;
-        }
-        decode_string(self.text())
+fn select_version(value: &str) -> Result<Version, &'static str> {
+    if matches!(value, "2" | "2.0") {
+        return Ok(Version::V2_0);
+    }
+    let mut parts = value.split('.');
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    if parts.next().is_some_and(is_number)
+        && parts.next().is_none_or(is_number)
+        && parts.next().is_none()
+    {
+        Err("unsupported Smithy version")
+    } else {
+        Err("malformed Smithy version")
     }
 }
 
@@ -326,7 +360,7 @@ impl Parser<'_> {
 mod tests {
     use test_case::test_case;
 
-    use super::{StatementKind, Version, parse_document};
+    use super::{Parser, StatementKind, Version, next_token, parse_document};
 
     #[test_case("", None; "empty document")]
     #[test_case("\t, // café", None; "trivia only")]
@@ -350,6 +384,8 @@ mod tests {
 
     #[test_case("2", "expected quoted version string"; "unquoted value")]
     #[test_case("\"2", "expected quoted version string"; "unterminated string")]
+    #[test_case("[", "expected quoted version string"; "unterminated array")]
+    #[test_case(r#""2\q""#, "expected quoted version string"; "invalid escape")]
     #[test_case("\"2.\"", "malformed Smithy version"; "missing minor")]
     #[test_case("\"\"", "malformed Smithy version"; "empty string")]
     #[test_case("\"1.0\"", "unsupported Smithy version"; "unsupported major")]
@@ -357,14 +393,43 @@ mod tests {
     #[test_case("\"\"\"\n2.1\"\"\"", "unsupported Smithy version"; "unsupported text block version")]
     #[test_case("\"\"\"\n2.0\n\"\"\"", "malformed Smithy version"; "trailing newline in text block")]
     fn rejects_invalid_versions_at_the_value(value: &str, message: &str) {
-        let input = format!("$version: {value}");
+        let prefix = "$version: ";
+        let input = format!("{prefix}{value}");
         let error = parse_document(&input).unwrap_err();
         assert_eq!(error.message, message, "{input}");
-        assert_eq!(&input[error.span], value);
+        assert_eq!(error.span, prefix.len()..input.len(), "{input}");
+    }
+
+    #[test_case("$version: ", "\"3\"", "unsupported Smithy version"; "unsupported version")]
+    #[test_case("$x: true\n$", "x", "duplicate control key"; "duplicate control key")]
+    #[test_case("$x: { x: true ", r#""\u0078""#, "duplicate object key"; "duplicate object key")]
+    #[test_case("$operationOutputSuffix: ", "2", "expected string for operation suffix"; "numeric suffix")]
+    #[test_case("$operationInputSuffix: ", "true", "expected string for operation suffix"; "true suffix")]
+    #[test_case("$operationOutputSuffix: ", "false", "expected string for operation suffix"; "false suffix")]
+    #[test_case("$operationInputSuffix: ", "null", "expected string for operation suffix"; "null suffix")]
+    #[test_case("$operationInputSuffix: ", "[1]", "expected string for operation suffix"; "array suffix")]
+    #[test_case("$operationOutputSuffix: ", "{x: [1]}", "expected string for operation suffix"; "object suffix")]
+    #[test_case("$operationInputSuffix: [{x: ", "}", "expected node value"; "nested suffix syntax error")]
+    #[test_case("$operationOutputSuffix: [{x: 1 ", r#""\u0078""#, "duplicate object key"; "nested suffix duplicate key")]
+    fn rejects_current_token_without_lexing_the_next_token(
+        prefix: &str,
+        token: &str,
+        message: &str,
+    ) {
+        let source = format!("{prefix}{token}\"unterminated");
+        let mut parser = Parser {
+            source: &source,
+            current: next_token(&source, 0),
+            effective_version: Version::V2_0,
+        };
+        let error = parser.parse_controls(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.message, message);
+        assert_eq!(error.span, prefix.len()..prefix.len() + token.len());
+        assert_eq!(parser.current.span.end, error.span.end);
     }
 
     #[test_case("$\"\"\"\nversion\"\"\": \"2.0\"", "\"\"\"\nversion\"\"\""; "text block key")]
-    #[test_case("$version:\"2\"\n$version:\"2\"", "$"; "duplicate version")]
+    #[test_case("$version:\"2\"\n$version:\"2\"", "version"; "duplicate version")]
     #[test_case("namespace a\n$version:\"2\"", "$"; "version after namespace")]
     #[test_case("namespace a\nnamespace b", "namespace"; "duplicate namespace")]
     #[test_case("namespace a use b#C", "use"; "use on namespace line")]

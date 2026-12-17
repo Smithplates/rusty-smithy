@@ -2,37 +2,70 @@ use std::collections::HashSet;
 
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
-use super::{Kind, ParseError, Parser, decode_string};
+use super::{Kind, ParseError, Parser, next_token};
+use crate::literal::decode_string;
 
 impl Parser<'_> {
     pub(super) fn parse_metadata(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after metadata")?;
-        let key = self.parse_key()?;
+        let key = self.decode_current_key()?;
+        let _ = self.advance();
         self.skip_space();
         let _ = self.expect(Kind::Equals, "expected = after metadata key")?;
         self.skip_space();
-        let value = self.parse_node(0)?;
+        let value = self.parse_node(0, false)?;
         Ok(Statement {
             span: start..value.span.end,
             kind: StatementKind::Metadata { key, value },
         })
     }
 
-    fn parse_key(&mut self) -> Result<SpannedText, ParseError> {
-        let value = if self.current.kind == Kind::Identifier {
-            self.text().to_owned()
-        } else {
-            self.quoted_text()
-                .ok_or_else(|| self.error("expected identifier or quoted key"))?
-        };
-        Ok(SpannedText {
-            value,
-            span: self.advance(),
-        })
+    fn decode_current_key(&self) -> Result<SpannedText, ParseError> {
+        const EXPECTED_KEY: &str = "expected identifier or quoted key";
+        let span = self.current.span.clone();
+        match self.current.kind {
+            Kind::Identifier => Ok(self.name(span)),
+            Kind::Quoted => Ok(SpannedText {
+                value: self.decode_current_string(EXPECTED_KEY)?,
+                span,
+            }),
+            _ => Err(self.error(EXPECTED_KEY)),
+        }
     }
 
-    fn parse_node(&mut self, depth: usize) -> Result<Node, ParseError> {
+    pub(super) fn parse_unique_key(
+        &mut self,
+        keys: &mut HashSet<String>,
+        duplicate_message: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        let key = self.decode_current_key()?;
+        if !keys.insert(key.value.clone()) {
+            return Err(ParseError {
+                span: key.span,
+                message: duplicate_message,
+            });
+        }
+        let _ = self.advance();
+        Ok(key)
+    }
+
+    pub(super) fn decode_current_string(
+        &self,
+        message: &'static str,
+    ) -> Result<String, ParseError> {
+        if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
+            return Err(self.error(message));
+        }
+        decode_string(self.text()).ok_or_else(|| self.error(message))
+    }
+
+    pub(super) fn parse_node(
+        &mut self,
+        depth: usize,
+        requires_string: bool,
+    ) -> Result<Node, ParseError> {
+        const EXPECTED_SUFFIX: &str = "expected string for operation suffix";
         let start = self.current.span.start;
         let kind = match self.current.kind {
             Kind::LeftBrace | Kind::LeftBracket if depth >= rusty_smithy_ast::MAX_NODE_DEPTH => {
@@ -43,31 +76,50 @@ impl Parser<'_> {
                 let mut values = Vec::new();
                 self.skip_whitespace(|_| {});
                 while self.current.kind != Kind::RightBracket {
-                    values.push(self.parse_node(depth + 1)?);
+                    values.push(self.parse_node(depth + 1, false)?);
                     self.skip_whitespace(|_| {});
                 }
-                let _ = self.advance();
                 NodeKind::Array(values)
             }
             Kind::LeftBrace => self.parse_object(depth + 1)?,
             Kind::Quoted | Kind::TextBlock => {
-                let value = decode_string(self.text())
-                    .ok_or_else(|| self.error("invalid string literal"))?;
-                let _ = self.advance();
-                NodeKind::String(value)
+                NodeKind::String(self.decode_current_string("invalid string literal")?)
             }
-            Kind::Number => {
-                let value = self.text().to_owned();
-                let _ = self.advance();
-                NodeKind::Number(value)
-            }
+            Kind::Number if requires_string => return Err(self.error(EXPECTED_SUFFIX)),
+            Kind::Number => NodeKind::Number(self.text().to_owned()),
             Kind::Identifier => self.parse_node_identifier()?,
+            Kind::Hash if !self.supports_2_1_syntax() && self.is_tagged_string_prefix() => {
+                return Err(self.error("tagged string literals require Smithy 2.1"));
+            }
             _ => return Err(self.error("expected node value")),
         };
-        Ok(Node {
-            span: start..self.current.span.start,
+        let node = Node {
+            span: start..self.current.span.end,
             kind,
-        })
+        };
+        if requires_string && node.string_value().is_none() {
+            return Err(ParseError {
+                span: node.span,
+                message: EXPECTED_SUFFIX,
+            });
+        }
+        let _ = self.advance();
+        Ok(node)
+    }
+
+    fn is_tagged_string_prefix(&self) -> bool {
+        let offset = self.current.span.end;
+        if !matches!(
+            self.source.as_bytes().get(offset),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
+        ) {
+            return false;
+        }
+        let tag = next_token(self.source, offset);
+        tag.kind == Kind::Identifier
+            && self.source[tag.span.end..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with('"')
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<NodeKind, ParseError> {
@@ -76,17 +128,11 @@ impl Parser<'_> {
         let mut keys = HashSet::new();
         self.skip_whitespace(|_| {});
         while self.current.kind != Kind::RightBrace {
-            let key = self.parse_key()?;
-            if !keys.insert(key.value.clone()) {
-                return Err(ParseError {
-                    span: key.span,
-                    message: "duplicate object key",
-                });
-            }
+            let key = self.parse_unique_key(&mut keys, "duplicate object key")?;
             self.skip_whitespace(|_| {});
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace(|_| {});
-            let value = self.parse_node(depth)?;
+            let value = self.parse_node(depth, false)?;
             let end = value.span.end;
             entries.push((key, value));
             self.skip_whitespace(|_| {});
@@ -94,21 +140,21 @@ impl Parser<'_> {
                 return Err(self.error("expected whitespace or } after object value"));
             }
         }
-        let _ = self.advance();
         Ok(NodeKind::Object(entries))
     }
 
     fn parse_node_identifier(&mut self) -> Result<NodeKind, ParseError> {
-        let first = self.advance();
-        let start = first.start;
-        if matches!(self.current.kind, Kind::Dot | Kind::Hash) {
+        let start = self.current.span.start;
+        if self.source[self.current.span.end..].starts_with(['.', '#']) {
+            let first = self.advance();
             let _ = self.parse_absolute_root_id(first, "expected shape name")?;
         }
-        if self.current.kind == Kind::Dollar {
+        if self.source[self.current.span.end..].starts_with('$') {
             let _ = self.advance();
-            let _ = self.expect(Kind::Identifier, "expected member name after $")?;
+            let _ = self.advance();
+            self.require(Kind::Identifier, "expected member name after $")?;
         }
-        Ok(match &self.source[start..self.current.span.start] {
+        Ok(match &self.source[start..self.current.span.end] {
             "true" => NodeKind::Boolean(true),
             "false" => NodeKind::Boolean(false),
             "null" => NodeKind::Null,

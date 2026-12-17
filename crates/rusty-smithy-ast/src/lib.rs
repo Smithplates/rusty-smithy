@@ -14,6 +14,39 @@ pub struct Document {
     pub statements: Vec<Statement>,
 }
 
+impl Document {
+    /// Suffix for inline operation inputs in this file, defaulting to `Input`.
+    #[must_use]
+    pub fn operation_input_suffix(&self) -> &str {
+        self.control_string("operationInputSuffix")
+            .unwrap_or("Input")
+    }
+
+    /// Suffix for inline operation outputs in this file, defaulting to `Output`.
+    #[must_use]
+    pub fn operation_output_suffix(&self) -> &str {
+        self.control_string("operationOutputSuffix")
+            .unwrap_or("Output")
+    }
+
+    fn control_string(&self, name: &str) -> Option<&str> {
+        for statement in &self.statements {
+            match &statement.kind {
+                StatementKind::Control { key, value } => {
+                    if key.value == name
+                        && let Some(text) = value.string_value()
+                    {
+                        return Some(text);
+                    }
+                }
+                StatementKind::Documentation(_) | StatementKind::Version(_) => {}
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
 /// Smithy language versions supported by the parser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Version {
@@ -35,6 +68,13 @@ pub struct Statement {
 pub enum StatementKind {
     /// Explicit version requirement, preserving `2` versus `2.0`.
     Version(SpannedText),
+    /// File-local directive other than `$version`. Unknown keys have no effect.
+    Control {
+        /// Literal key, decoded if quoted, excluding `$`.
+        key: SpannedText,
+        /// Unresolved node, never included in model metadata.
+        value: Node,
+    },
     /// A model-wide metadata assignment before merging or name resolution.
     Metadata {
         /// Literal key, decoded if quoted.
@@ -68,6 +108,17 @@ pub struct Node {
     pub span: Range<usize>,
     /// Unresolved value.
     pub kind: NodeKind,
+}
+
+impl Node {
+    /// Returns decoded string text or the original spelling of a shape ID.
+    #[must_use]
+    pub fn string_value(&self) -> Option<&str> {
+        match &self.kind {
+            NodeKind::String(text) | NodeKind::ShapeId(text) => Some(text),
+            _ => None,
+        }
+    }
 }
 
 /// Node syntax, distinguishing quoted strings from syntactic shape IDs.
