@@ -783,27 +783,47 @@ fn indexes_use_complete_mixin_members(
     assert!(request.iter().map(|d| &d.kind).eq(expected), "{request:?}");
 }
 
-#[test_case("@eventHeader field: Speling", "string", &[DiagnosticKind::UnknownTarget("example#Speling".into())]; "unresolved header target")]
-#[test_case("@eventHeader field: Spelling", "string", &[]; "resolved header target is exempt")]
-#[test_case("@eventHeader field: Spelling", "float", &[DiagnosticKind::MissingIndex("example#Request$field".into())]; "resolved ineligible header requires index")]
-#[test_case("@idx(0) field: Speling", "string", &[
+#[test_case("@eventHeader field: Speling", "string Spelling", &[DiagnosticKind::UnknownTarget("example#Speling".into())]; "unresolved header target")]
+#[test_case("@eventHeader field: Spelling", "string Spelling", &[]; "resolved header target is exempt")]
+#[test_case("@eventHeader field: Spelling", "float Spelling", &[DiagnosticKind::MissingIndex("example#Request$field".into())]; "resolved ineligible header requires index")]
+#[test_case("@eventPayload field: Payload", "operation Payload {}", &[DiagnosticKind::InvalidMemberTarget("example#Payload".into())]; "operation is rejected as payload")]
+#[test_case("@eventPayload field: Payload", "string Payload", &[]; "accepted payload is exempt")]
+#[test_case("field: Payload", "string Payload", &[DiagnosticKind::MissingIndex("example#Request$field".into())]; "accepted target without payload still requires index")]
+#[test_case("field: Target", "service Target {}", &[DiagnosticKind::InvalidMemberTarget("example#Target".into())]; "rejected service target")]
+#[test_case("field: Target", "resource Target {}", &[DiagnosticKind::InvalidMemberTarget("example#Target".into())]; "rejected resource target")]
+#[test_case("field: Target", "@input structure Target { nested: String }", &[DiagnosticKind::InvalidMemberTarget("example#Target".into())]; "rejected dedicated input is not traversed")]
+#[test_case("field: Target", "@output structure Target { nested: String }", &[DiagnosticKind::InvalidMemberTarget("example#Target".into())]; "rejected dedicated output is not traversed")]
+#[test_case("field: Target", "@trait structure Target { nested: String }", &[DiagnosticKind::TraitTarget("example#Target".into())]; "rejected local trait target")]
+#[test_case("field: smithy.api#required", "", &[DiagnosticKind::TraitTarget("smithy.api#required".into())]; "rejected prelude trait target")]
+#[test_case("field: smithy.api#NonEmptyString", "", &[DiagnosticKind::UnknownTarget("smithy.api#NonEmptyString".into())]; "rejected private prelude target")]
+#[test_case("field: Target", "@mixin structure Target { nested: String }", &[DiagnosticKind::MixinTarget("example#Target".into())]; "rejected mixin target")]
+#[test_case("field: Unit", "", &[DiagnosticKind::UnitTarget("example#Request$field".into())]; "rejected structure Unit target")]
+#[test_case("@idx(0) field: Target", "operation Target {}", &[
+    DiagnosticKind::InvalidMemberTarget("example#Target".into()),
+    DiagnosticKind::IndexRange("example#Request$field".into()),
+]; "rejected operation target still checks explicit index range")]
+#[test_case("field: Target, other: String", "operation Target {}", &[
+    DiagnosticKind::InvalidMemberTarget("example#Target".into()),
+    DiagnosticKind::MissingIndex("example#Request$other".into()),
+]; "rejected operation target does not suppress valid sibling")]
+#[test_case("@idx(0) field: Speling", "string Spelling", &[
     DiagnosticKind::UnknownTarget("example#Speling".into()),
     DiagnosticKind::IndexRange("example#Request$field".into()),
 ]; "unresolved target still checks explicit index range")]
-#[test_case("field: Speling, other: String", "string", &[
+#[test_case("field: Speling, other: String", "string Spelling", &[
     DiagnosticKind::UnknownTarget("example#Speling".into()),
     DiagnosticKind::MissingIndex("example#Request$other".into()),
 ]; "unresolved target does not suppress resolved sibling")]
-fn indexed_service_defers_missing_index_for_unresolved_target(
+fn indexed_service_checks_only_eligible_members(
     members: &str,
-    target_type: &str,
+    definition: &str,
     expected: &[DiagnosticKind],
 ) {
     let source = format!(
         "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
          @indexed service Api {{ operations: [Read] }}\n\
          operation Read {{ input: Request }}\n\
-         structure Request {{ {members} }}\n{target_type} Spelling"
+         structure Request {{ {members} }}\n{definition}"
     );
     let doc = parse_document(&source).unwrap();
     let protocol = parse_document(PROTOCOL).unwrap();

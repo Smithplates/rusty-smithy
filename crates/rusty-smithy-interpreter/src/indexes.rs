@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model,
-    ResolvedShape, SimpleType, SourceRange, Traits, aggregate::MemberCaseConflicts,
-    metadata::parse_exact_decimal_i32, prelude,
+    ResolvedShape, SourceRange, Traits, aggregate::MemberCaseConflicts,
+    metadata::parse_exact_decimal_i32,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -162,7 +162,10 @@ impl Model {
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
-                    if check_continuity && self.requires_index(is_structure, traits, &member.target)
+                    if check_continuity
+                        && let Some(shape) = shape
+                        && let Some(kind) = self.eligible_member_target_kind(id, shape, member)
+                        && self.requires_index(is_structure, traits, &member.target, kind)
                     {
                         missing.push(key);
                     }
@@ -203,15 +206,13 @@ impl Model {
         Ok(())
     }
 
-    fn requires_index(&self, is_structure: bool, traits: Option<&Traits>, target: &str) -> bool {
-        let shape = self.shapes.get(target);
-        let kind = shape
-            .map(ResolvedShape::keyword)
-            .or_else(|| prelude::lookup(target).map(|shape| shape.kind));
-        let Some(kind) = kind else {
-            // Resolution has already diagnosed this target.
-            return false;
-        };
+    fn requires_index(
+        &self,
+        is_structure: bool,
+        traits: Option<&Traits>,
+        target: &str,
+        kind: &str,
+    ) -> bool {
         let is_annotation = |values: &Traits, id| values.get(id).is_some_and(is_object_value);
         let is_event_exempt = is_structure
             && traits.is_some_and(|values| {
@@ -228,12 +229,11 @@ impl Model {
                 }
             });
         !(is_event_exempt
-            || (matches!(
-                shape,
-                Some(ResolvedShape::Simple(SimpleType::Blob) | ResolvedShape::Union(_))
-            ) && self
-                .traits
-                .get(target)
-                .is_some_and(|values| is_annotation(values, "smithy.api#streaming"))))
+            || (matches!(kind, "blob" | "union")
+                && self.shapes.contains_key(target)
+                && self
+                    .traits
+                    .get(target)
+                    .is_some_and(|values| is_annotation(values, "smithy.api#streaming"))))
     }
 }

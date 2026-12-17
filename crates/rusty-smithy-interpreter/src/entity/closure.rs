@@ -4,8 +4,8 @@ use rusty_smithy_ast::SimpleType;
 
 use super::{Report, ResolvedService};
 use crate::{
-    DiagnosticKind, Model, ResolvedMember, ResolvedShape, UNIT, aggregate::MemberCaseConflicts,
-    metadata, prelude, schema,
+    DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, metadata, prelude,
+    schema,
 };
 
 impl Model {
@@ -122,37 +122,15 @@ impl Model {
                         .filter(|(index, member)| {
                             !check_targets
                                 || (rejected.is_none_or(|positions| !positions.contains(index))
-                                    && self.is_closure_member(id, shape, member))
+                                    // Prelude leaves cannot contribute candidates.
+                                    && self.shapes.contains_key(&member.target)
+                                    && self.eligible_member_target_kind(id, shape, member).is_some())
                         })
                         .map(|(_, member)| member.target.as_str()),
                 );
             }
         }
         seen
-    }
-
-    fn is_closure_member(
-        &self,
-        id: &str,
-        container: &ResolvedShape,
-        member: &ResolvedMember,
-    ) -> bool {
-        if container.is_unexpected_collection_member(&member.name) {
-            return false;
-        }
-        let target = &member.target;
-        let Some(shape) = self.shapes.get(target) else {
-            // Prelude leaves cannot contribute candidates.
-            return false;
-        };
-        // Dedicated I/O misuse is diagnosed separately from target resolution in Java.
-        !(shape.entity().is_some()
-            || matches!(shape, ResolvedShape::Operation(_))
-            || self.is_trait(target)
-            || self.is_mixin(target)
-            || (matches!(container, ResolvedShape::Map(_))
-                && member.name == "key"
-                && self.is_non_string_target(id, target)))
     }
 
     pub(super) fn check_service<E>(

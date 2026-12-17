@@ -45,3 +45,6 @@ refresh it.
   diagnostic collection, the malformed annotation.
 - Both reject invalid service and resource edges without requiring indexes
   on the rejected targets.
+- Rust skips missing-index checks on rejected member edges, including
+  structure members targeting `Unit` or dedicated operation input/output.
+  Java reports those target errors separately and can also report missing indexes.
