@@ -919,7 +919,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 markers.advance(parents, &expansion, model)
             {
                 if matches!(step, binding::MarkerStep::Unstable) {
-                    let id = markers.unstable_root(parents, declarations, self.states, model);
+                    let id = markers.unstable_root(&expansion, declarations, self.states, model);
                     unstable = Some(Diagnostic {
                         kind: DiagnosticKind::UnstableMixinTargets(id.into()),
                         primary: declarations[id].name_range(),

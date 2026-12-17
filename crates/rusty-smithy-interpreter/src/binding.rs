@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 use rusty_smithy_ast::Shape;
@@ -98,18 +98,13 @@ impl<'a> MarkerRounds<'a> {
     // whether a resource field can supply an elided target.
     pub(super) fn unstable_root(
         &self,
-        parents: &mixins::Parents<'a>,
+        expansion: &mixins::Expansion<'a>,
         declarations: &crate::Declarations<'_>,
         states: &[crate::FileState<'_>],
         model: &Model,
     ) -> &'a str {
         let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
-        let mut consumers = HashMap::<_, Vec<_>>::new();
-        for (&id, bases) in parents {
-            for base in bases {
-                consumers.entry(base.id).or_default().push(id);
-            }
-        }
+        let mut consumers = expansion.inheritance_consumers();
         for &(id, name) in &self.varying_elisions {
             let declaration = &declarations[id];
             let Some(binding) = &declaration.shape.resource else {
@@ -126,8 +121,8 @@ impl<'a> MarkerRounds<'a> {
                 .into_iter()
                 .chain(resource.properties.get(name))
             {
-                if let Some((&target, _)) = parents.get_key_value(target.as_str()) {
-                    consumers.entry(target).or_default().push(id);
+                if let Some(dependents) = consumers.get_mut(target.as_str()) {
+                    dependents.push(id);
                 }
             }
         }

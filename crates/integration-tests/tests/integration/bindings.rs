@@ -790,6 +790,43 @@ fn unstable_marker_origin_ignores_consumers(
     assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
 }
 
+#[test_case("A", "namespace ns\nstructure A for R with [Fields] {$id}", Some(Kind::NotAMixin("ns#A".into())); "non mixin")]
+#[test_case("A", "namespace ns\n@mixin structure A for R with [Fields A] {$id}", Some(Kind::MixinCycle("ns#A".into())); "cyclic mixin")]
+#[test_case("data#A", "namespace data\n@private @mixin structure A for ns#R with [ns#Fields] {$id}", Some(Kind::PrivateMixin("data#A".into())); "private mixin")]
+#[test_case("Bridge", "namespace ns\n@mixin structure A for R with [Fields] {$id}\n@mixin union Bridge with [A] {x: String}", Some(Kind::MixinKind("ns#Bridge".into())); "wrong kind bridge")]
+#[test_case("A", "namespace ns\n@mixin structure A for R with [Fields] {$id}", None; "accepted mixin closes cycle")]
+fn marker_cycles_follow_accepted_parents(parent: &str, consumer: &str, rejected: Option<Kind>) {
+    let source = format!(
+        "{HEADER}@mixin @input structure Fields {{id: Integer}}\n\
+         resource R {{identifiers: {{id: String}} properties: {{id: S}}}}\n\
+         structure S for R with [Fields {parent}] {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let other = parse_document(consumer).unwrap();
+    let files = [("api", &doc), ("consumer", &other)];
+    let report = assemble_with_diagnostics(&files);
+    let (expected, name, text) = if let Some(kind) = rejected {
+        assert!(
+            report.diagnostics.iter().any(|d| d.kind == kind),
+            "{report:?}"
+        );
+        ("ns#S", "S", source.as_str())
+    } else {
+        ("ns#A", "A", consumer)
+    };
+    let mut origins = report.diagnostics.iter().filter_map(|d| match &d.kind {
+        Kind::UnstableMixinTargets(id) => Some((id.as_str(), &d.primary)),
+        _ => None,
+    });
+    let (id, location) = origins.next().unwrap();
+    assert_eq!(id, expected);
+    assert_eq!(&text[location.span.clone()], name);
+    assert!(origins.next().is_none());
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, report.diagnostics[0].primary.span);
+    assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
+}
+
 #[test_case("private"; "shadowed private")]
 #[test_case("input"; "shadowed input")]
 #[test_case("mixin"; "shadowed mixin")]
