@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use rusty_smithy_parser::is_valid_number;
+
 use crate::{
     Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model, ResolvedShape,
     SourceRange, Traits, aggregate::MemberCaseConflicts, metadata::parse_exact_decimal_i32,
@@ -26,14 +28,13 @@ fn parse_idx(value: &MetadataValue) -> Option<(i32, bool)> {
     let MetadataValue::Number(number) = value else {
         return None;
     };
+    if !is_valid_number(number) {
+        return None;
+    }
     let is_decimal = number.contains(['.', 'e', 'E']);
     let index = if is_decimal {
         parse_exact_decimal_i32(number)?
     } else {
-        let digits = number.strip_prefix('-').unwrap_or(number);
-        if !matches!(digits.as_bytes(), [b'0'] | [b'1'..=b'9', ..]) {
-            return None;
-        }
         number.parse().ok()?
     };
     Some((index, is_decimal))

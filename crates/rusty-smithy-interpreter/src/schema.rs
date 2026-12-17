@@ -32,7 +32,8 @@ type CompiledPattern = Result<regress::Regex, regress::Error>;
 type BoundsKey = (&'static str, Option<&'static str>, *const Value);
 
 #[derive(Default)]
-struct ValidationCache<'a> {
+pub(super) struct ValidationCache<'a> {
+    prelude_definitions: HashMap<(&'static str, *const Value), bool>,
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     enums: HashMap<&'a str, EnumValues<()>>,
     // Effective trait nodes are immutable during a pass.
@@ -200,6 +201,24 @@ impl<'a> ValidationCache<'a> {
             .as_ref()
     }
 
+    fn is_valid_prelude_trait(&mut self, id: &'static str, value: &'a Value) -> bool {
+        // Leave malformed definitions and unknown field warnings to trait validation.
+        static PRELUDE: Model = Model {
+            shapes: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            traits: BTreeMap::new(),
+        };
+        let key = (id, std::ptr::from_ref(value));
+        if let Some(&valid) = self.prelude_definitions.get(&key) {
+            return valid;
+        }
+        let valid = PRELUDE
+            .visit_trait_value(id, id, value, self, reject_invalid_trait)
+            .is_ok();
+        let _ = self.prelude_definitions.insert(key, valid);
+        valid
+    }
+
     fn id_ref_error(
         &mut self,
         model: &'a Model,
@@ -341,10 +360,7 @@ impl Model {
         let mut cache = ValidationCache::default();
         for (target, traits) in &self.traits {
             for (id, value) in traits {
-                self.visit_trait_value(target, id, value, &mut cache, |_, kind| match kind {
-                    Kind::UnknownTraitField(..) => Ok(()),
-                    _ => Err(kind),
-                })?;
+                self.visit_trait_value(target, id, value, &mut cache, reject_invalid_trait)?;
             }
         }
         Ok(())
@@ -695,6 +711,13 @@ impl<'model, E> Visitor<'model, '_, E> {
     }
 }
 
+fn reject_invalid_trait(_: Option<usize>, kind: Kind) -> Result<(), Kind> {
+    match kind {
+        Kind::UnknownTraitField(..) => Ok(()),
+        _ => Err(kind),
+    }
+}
+
 fn node_path(path: &str, steps: &[NodeStep<'_>]) -> String {
     let mut path = path.to_owned();
     for step in steps {
@@ -756,7 +779,8 @@ fn constraint_error<'a>(
             None => return Some("invalid Base64 blob".into()),
         },
         ("string" | "enum", Value::String(text)) => {
-            if let Some(Value::Object(config)) = effective(ID_REF)
+            if let Some(definition @ Value::Object(config)) = effective(ID_REF)
+                && cache.is_valid_prelude_trait(ID_REF, definition)
                 && let Some(reason) = cache.id_ref_error(model, text, config)
             {
                 return Some(reason);
@@ -765,6 +789,7 @@ fn constraint_error<'a>(
                 && let Some(definition) = effective(ENUM)
                 && let Some(index) = cache.legacy_enum(definition)
                 && !index.wires.contains(text.as_str())
+                && cache.is_valid_prelude_trait(ENUM, definition)
             {
                 return Some(format!("{text:?} is not a member of {ENUM}"));
             }
