@@ -151,7 +151,7 @@ impl Step<'_> {
     fn local_match(&self, node: &Vertex<'_>, error: &str) -> Option<bool> {
         match self {
             Self::Type(name) => Some(is_kind(node.kind, name)),
-            Self::Attribute(attr) => attr.error_match(node, error),
+            Self::Attribute(attr) => attr.matches(node, Some(error)),
             Self::Union(args) => {
                 local_result(args.iter().map(|arg| arg.local_match(node, error)), true)
             }
@@ -159,9 +159,14 @@ impl Step<'_> {
                 args.iter().map(|arg| arg.steps.local_match(node, error)),
                 true,
             ),
-            Self::Not(arg) => arg.steps.local_match(node, error).map(|value| !value),
+            // No local output does not rule out a traversal match.
+            Self::Not(arg) if arg.steps.is_local() => {
+                arg.steps.local_match(node, error).map(|value| !value)
+            }
+            Self::Not(_) => None,
             Self::In(arg) => arg.steps.local_match(node, error),
-            _ => None,
+            // Traversals contribute only to graph evaluation.
+            _ => Some(false),
         }
     }
 
@@ -460,21 +465,26 @@ impl Graph<'_> {
         ) && current
             .range(self.root_count..)
             .any(|&i| self.nodes[i].required_trait.is_some())
-            && step.is_local()
         {
+            let local = step.is_local();
             let mut retained = Matches::new();
             Rc::make_mut(&mut current).retain(|&i| {
                 let node = &self.nodes[i];
                 if node.required_trait.is_none() {
                     return true;
                 }
-                if ["client", "server"]
-                    .iter()
-                    .all(|value| step.local_match(node, value) == Some(true))
+                let mut errors = ["client", "server"].into_iter();
+                // Negation needs both a definite local miss and a graph miss.
+                if let Step::Not(arg) = step
+                    && !local
                 {
+                    return errors.all(|value| arg.steps.local_match(node, value) == Some(false));
+                }
+                if errors.all(|value| step.local_match(node, value) == Some(true)) {
                     let _ = retained.insert(i);
                 }
-                false
+                // Mixed unions can also emit vertices reached by traversal.
+                !local
             });
             let mut output = self.advance_graph(step, current, goal);
             Rc::make_mut(&mut output.local).extend(retained);
@@ -490,7 +500,8 @@ impl Graph<'_> {
                 Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
             }
             Step::Attribute(attr) => {
-                Rc::make_mut(&mut current).retain(|&i| attr.matches(&self.nodes[i], None));
+                Rc::make_mut(&mut current)
+                    .retain(|&i| attr.matches(&self.nodes[i], None) == Some(true));
             }
             Step::Neighbor(reverse, labels) => {
                 current = Rc::new(
