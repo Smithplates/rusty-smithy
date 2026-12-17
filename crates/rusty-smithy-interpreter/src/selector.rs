@@ -4,6 +4,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::rc::Rc;
 
+use crate::aggregate::STRING_TARGET_KINDS;
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
     indexes, traits,
@@ -30,6 +31,13 @@ struct Selector<'a> {
     steps: Vec<Step<'a>>,
     cached_suffix: Option<(usize, OnceCell<Rc<Matches>>)>,
     mixed_step: Option<(usize, OnceCell<Rc<Matches>>)>,
+    predicate_step: Option<(usize, OnceCell<Rc<Matches>>)>,
+    predicate_output: OnceCell<Rc<Matches>>,
+}
+
+struct Suffix<'a, 's> {
+    steps: &'s [Step<'a>],
+    next: Option<&'s Self>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,19 +53,23 @@ impl<'a> Selector<'a> {
             .iter()
             .position(|step| step.output_dependence() == OutputDependence::Fixed)
             .map(|start| (start, OnceCell::new()));
-        let mixed_step = steps
+        let prefix = &steps[..cached_suffix
+            .as_ref()
+            .map_or(steps.len(), |(start, _)| *start)];
+        let mixed_step = prefix
             .iter()
-            .take(
-                cached_suffix
-                    .as_ref()
-                    .map_or(steps.len(), |(start, _)| *start),
-            )
             .position(|step| step.output_dependence() == OutputDependence::Mixed)
+            .map(|start| (start, OnceCell::new()));
+        let predicate_step = prefix
+            .iter()
+            .position(Step::has_cached_predicate_output)
             .map(|start| (start, OnceCell::new()));
         Self {
             steps,
             cached_suffix,
             mixed_step,
+            predicate_step,
+            predicate_output: OnceCell::new(),
         }
     }
 
@@ -104,6 +116,18 @@ enum Step<'a> {
 }
 
 impl Step<'_> {
+    fn has_cached_predicate_output(&self) -> bool {
+        match self {
+            Self::Union(args) => args
+                .iter()
+                .any(|arg| arg.cached_suffix.is_some() || arg.predicate_step.is_some()),
+            Self::Recursive(arg, _) => {
+                arg.cached_suffix.is_some() || arg.leading_mixed_output().is_some()
+            }
+            _ => false,
+        }
+    }
+
     // Fixed output is guaranteed only when reached with nonempty input.
     fn output_dependence(&self) -> OutputDependence {
         use OutputDependence::{Fixed, Mixed, Varying};
@@ -136,7 +160,7 @@ impl<'a> Predicate<'a> {
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
         *self.results.borrow_mut().entry(i).or_insert_with(|| {
-            graph.test(&self.steps, Rc::new(Matches::from([i])), &|output| {
+            graph.test(&self.steps, Rc::new(Matches::from([i])), None, &|output| {
                 if membership {
                     output.contains(&i)
                 } else {
@@ -169,7 +193,7 @@ fn is_kind(kind: &str, selector: &str) -> bool {
                 | "bigInteger"
                 | "bigDecimal"
         ),
-        "string" => matches!(kind, "string" | "enum"),
+        "string" => STRING_TARGET_KINDS.contains(&kind),
         "integer" => matches!(kind, "integer" | "intEnum"),
         _ => kind == selector,
     }
@@ -180,23 +204,29 @@ impl Graph<'_> {
         &self,
         selector: &Selector<'_>,
         current: Rc<Matches>,
+        suffix: Option<&Suffix<'_, '_>>,
         accepts: &dyn Fn(&Matches) -> bool,
     ) -> bool {
         if let Some((start, cache)) = &selector.cached_suffix {
-            let (prefix, suffix) = selector.steps.split_at(*start);
+            let (prefix, fixed) = selector.steps.split_at(*start);
             // A fixed suffix needs only a nonempty prefix. Membership still
             // refers to the original predicate input, captured by `accepts`.
             return self.test_steps(
                 prefix,
-                selector.mixed_step.as_ref(),
+                selector.predicate_step.as_ref(),
                 Rc::clone(&current),
+                None,
                 &|set| !set.is_empty(),
-            ) && accepts(cache.get_or_init(|| self.apply_steps(suffix, current)));
+            ) && accepts(selector.predicate_output.get_or_init(|| {
+                let output = cache.get_or_init(|| self.apply_steps(fixed, current));
+                self.apply_suffix(suffix, Rc::clone(output))
+            }));
         }
         self.test_steps(
             &selector.steps,
-            selector.mixed_step.as_ref(),
+            selector.predicate_step.as_ref(),
             current,
+            suffix,
             accepts,
         )
     }
@@ -204,39 +234,65 @@ impl Graph<'_> {
     fn test_steps(
         &self,
         steps: &[Step<'_>],
-        mixed: Option<&(usize, OnceCell<Rc<Matches>>)>,
+        cached_step: Option<&(usize, OnceCell<Rc<Matches>>)>,
         current: Rc<Matches>,
+        suffix: Option<&Suffix<'_, '_>>,
         accepts: &dyn Fn(&Matches) -> bool,
     ) -> bool {
         if current.is_empty() {
             return false;
         }
-        if let Some((index, cache)) = mixed
-            && *index + 1 < steps.len()
-        {
-            let (prefix, tail) = steps.split_at(*index);
-            let current = self.apply_steps(prefix, current);
-            return !current.is_empty()
-                && (accepts(&self.fixed_tail(tail, cache, &current))
-                    || accepts(&self.varying_tail(tail, current)));
-        }
-        match steps.split_last() {
-            Some((Step::Union(args), prefix)) => {
-                let current = self.apply_steps(prefix, current);
+        let index = cached_step.map_or(steps.len().saturating_sub(1), |(index, _)| *index);
+        let Some(step) = steps.get(index) else {
+            return accepts(&self.apply_suffix(suffix, current));
+        };
+        // Every predicate continuation is fixed by the arm's position in the
+        // selector. Share its suffix and cache its effect on fixed outputs.
+        let tail = Suffix {
+            steps: &steps[index + 1..],
+            next: suffix,
+        };
+        let rest = if tail.steps.is_empty() {
+            suffix
+        } else {
+            Some(&tail)
+        };
+        match step {
+            Step::Union(args) => {
+                let current = self.apply_steps(&steps[..index], current);
                 args.iter()
-                    .any(|arg| self.test(arg, Rc::clone(&current), accepts))
+                    .any(|arg| self.test(arg, Rc::clone(&current), rest, accepts))
             }
-            Some((Step::Recursive(arg, cache), prefix)) => {
-                let current = self.apply_steps(prefix, current);
+            Step::Recursive(arg, cache) => {
+                let current = self.apply_steps(&steps[..index], current);
                 if current.is_empty() || arg.cached_suffix.is_some() {
-                    return self.test(arg, current, accepts);
+                    return self.test(arg, current, rest, accepts);
                 }
                 let baseline = self.recursive_baseline(arg, cache, &current);
-                accepts(&baseline)
-                    || accepts(&self.recursive_frontier(arg, current, &baseline, accepts))
+                if let Some((_, output)) = cached_step
+                    && accepts(output.get_or_init(|| self.apply_suffix(rest, Rc::clone(&baseline))))
+                {
+                    return true;
+                }
+                let reached = self.recursive_frontier(arg, current, &baseline, |output| {
+                    rest.is_none() && accepts(output)
+                });
+                accepts(&self.apply_suffix(rest, Rc::new(reached)))
             }
-            _ => accepts(&self.apply_steps(steps, current)),
+            _ => accepts(&self.apply_suffix(suffix, self.apply_steps(steps, current))),
         }
+    }
+
+    fn apply_suffix(
+        &self,
+        mut suffix: Option<&Suffix<'_, '_>>,
+        mut current: Rc<Matches>,
+    ) -> Rc<Matches> {
+        while let Some(tail) = suffix {
+            current = self.apply_steps(tail.steps, current);
+            suffix = tail.next;
+        }
+        current
     }
 
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
@@ -259,6 +315,25 @@ impl Graph<'_> {
     }
 
     fn recover_targets(
+        &self,
+        selector: &str,
+        applications: &[(&str, &str)],
+        matched: &Matches,
+    ) -> Matches {
+        let mut recovered = self.recover_data_targets(selector, applications, matched);
+        if !self.string_targets.is_empty() {
+            // Probe the other legal string-target kind independently of
+            // generic data targets. Named compatible edges share a vertex.
+            let mut graph = self.clone();
+            for &i in &self.string_targets {
+                graph.nodes[i].kind = STRING_TARGET_KINDS[1];
+            }
+            recovered.extend(graph.recover_data_targets(selector, applications, matched));
+        }
+        recovered
+    }
+
+    fn recover_data_targets(
         &self,
         selector: &str,
         applications: &[(&str, &str)],

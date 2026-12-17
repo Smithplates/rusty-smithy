@@ -8,15 +8,29 @@ fn has_member_targets(kind: &str) -> bool {
     !matches!(kind, "enum" | "intEnum")
 }
 
-fn target_kind(label: &str) -> &'static str {
-    match label {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TargetKind {
+    Shape(&'static str),
+    StringFamily,
+}
+
+fn target_kind(label: &str) -> TargetKind {
+    TargetKind::Shape(match label {
         "input" | "output" | "error" => "structure",
         "member" => "member",
         "resource" => "resource",
-        "identifier" => "string",
+        "identifier" => return TargetKind::StringFamily,
         "" | "property" => "dataType",
         _ => "operation",
-    }
+    })
+}
+
+#[derive(Clone, Copy)]
+struct MissingEdge<'a> {
+    owner: usize,
+    label: &'static str,
+    target: &'a str,
+    kind: TargetKind,
 }
 
 #[derive(Clone, Debug)]
@@ -67,7 +81,8 @@ pub(super) struct Graph<'a> {
     pub nodes: Vec<Vertex<'a>>,
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
-    missing: Vec<(usize, &'static str, &'a str)>,
+    pub string_targets: Vec<usize>,
+    missing: Vec<MissingEdge<'a>>,
 }
 
 impl<'a> Graph<'a> {
@@ -141,9 +156,20 @@ impl<'a> Graph<'a> {
         self.nodes[dest].reverse.push((label, source));
     }
 
-    fn relationship(&mut self, source: usize, label: &'static str, target: &'a str) {
-        if !self.edge(source, label, target) {
-            self.missing.push((source, label, target));
+    fn relationship(
+        &mut self,
+        owner: usize,
+        label: &'static str,
+        target: &'a str,
+        kind: TargetKind,
+    ) {
+        if !self.edge(owner, label, target) {
+            self.missing.push(MissingEdge {
+                owner,
+                label,
+                target,
+                kind,
+            });
         }
     }
 
@@ -158,10 +184,27 @@ impl<'a> Graph<'a> {
         let mut graph = self.clone();
         // Only a traversal of an incomplete relationship can reach a placeholder.
         // Starting shapes, lookup by ID, and the resolved model stay unchanged.
+        let edges: Vec<_> = self
+            .missing
+            .iter()
+            .copied()
+            .map(|mut edge| {
+                if edge.target.is_empty()
+                    && let VertexId::Known(member) = &self.nodes[edge.owner].id
+                    && let Some(target) = missing_members.get(member)
+                {
+                    edge.target = target;
+                }
+                edge
+            })
+            .collect();
         let mut data_requirements = BTreeMap::new();
-        for &(_, label, target) in &self.missing {
-            let kind = target_kind(label);
-            if kind != "dataType" && is_kind(kind, "dataType") {
+        for &MissingEdge { target, kind, .. } in &edges {
+            let is_restricted_data = match kind {
+                TargetKind::Shape(kind) => kind != "dataType" && is_kind(kind, "dataType"),
+                TargetKind::StringFamily => true,
+            };
+            if !target.is_empty() && is_restricted_data {
                 let requirement = data_requirements.entry(target).or_insert(Some(kind));
                 if *requirement != Some(kind) {
                     *requirement = None;
@@ -169,32 +212,28 @@ impl<'a> Graph<'a> {
             }
         }
         let mut missing_targets = BTreeMap::new();
-        for &(owner, label, target) in &self.missing {
-            let target = if target.is_empty() {
-                let VertexId::Known(member) = &self.nodes[owner].id else {
-                    unreachable!("only resolved members have empty targets");
-                };
-                let Some(target) = missing_members.get(member) else {
-                    let _ = graph.anonymous_edge(owner, label, VertexId::Anonymous);
-                    continue;
-                };
-                target
-            } else {
-                target
-            };
-            let mut kind = target_kind(label);
-            // Share a generic data reference with a unique concrete data
+        for MissingEdge {
+            owner,
+            label,
+            target,
+            mut kind,
+        } in edges
+        {
+            if target.is_empty() {
+                let dest = graph.placeholder(VertexId::Anonymous, kind);
+                graph.link(owner, label, dest);
+                continue;
+            }
+            // Share a generic data reference with a unique restricted data
             // requirement. Conflicting roles cannot connect through it.
-            if kind == "dataType"
+            if kind == TargetKind::Shape("dataType")
                 && let Some(Some(required)) = data_requirements.get(target)
             {
-                kind = required;
+                kind = *required;
             }
-            let dest = *missing_targets.entry((target, kind)).or_insert_with(|| {
-                let dest = graph.nodes.len();
-                graph.push(VertexId::Known(target.into()), kind, None);
-                dest
-            });
+            let dest = *missing_targets
+                .entry((target, kind))
+                .or_insert_with(|| graph.placeholder(VertexId::Known(target.into()), kind));
             graph.link(owner, label, dest);
         }
         for id in unavailable {
@@ -214,27 +253,41 @@ impl<'a> Graph<'a> {
                 } else {
                     VertexId::Anonymous
                 };
-                let dest = graph.anonymous_edge(owner, label, identity);
+                let dest = graph.placeholder(identity, target_kind(label));
+                graph.link(owner, label, dest);
                 if label == "member" && has_member_targets(kind) {
-                    let _ = graph.anonymous_edge(dest, "", VertexId::Anonymous);
+                    let target = graph.placeholder(VertexId::Anonymous, target_kind(""));
+                    graph.link(dest, "", target);
                 }
             }
         }
         (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
-    fn anonymous_edge(&mut self, source: usize, label: &'static str, id: VertexId) -> usize {
+    fn placeholder(&mut self, id: VertexId, kind: TargetKind) -> usize {
         let dest = self.nodes.len();
-        self.push(id, target_kind(label), None);
-        self.link(source, label, dest);
+        let kind = match kind {
+            TargetKind::Shape(kind) => kind,
+            TargetKind::StringFamily => {
+                self.string_targets.push(dest);
+                crate::aggregate::STRING_TARGET_KINDS[0]
+            }
+        };
+        self.push(id, kind, None);
         dest
     }
 
     fn member(&mut self, root: &str, name: &str, target: Option<&'a str>) {
         let index = self.ids[&format!("{root}${name}")];
-        self.link(self.ids[root], "member", index);
+        let owner = self.ids[root];
+        self.link(owner, "member", index);
         if let Some(target) = target {
-            self.relationship(index, "", target);
+            let kind = if self.nodes[owner].kind == "map" && name == "key" {
+                TargetKind::StringFamily
+            } else {
+                target_kind("")
+            };
+            self.relationship(index, "", target, kind);
             self.nodes[index].unresolved_member = self.nodes[index].forward.is_empty();
         }
     }
@@ -255,14 +308,14 @@ impl<'a> Graph<'a> {
                     "collectionOperations" => "collectionOperation",
                     lifecycle => lifecycle,
                 };
-                self.relationship(source, label, target);
+                self.relationship(source, label, target, target_kind(label));
             }
             return;
         }
         match shape {
             ResolvedShape::Operation(op) => {
                 for (label, target) in op.effective_relationships() {
-                    self.relationship(source, label, target);
+                    self.relationship(source, label, target, target_kind(label));
                 }
             }
             _ => {
