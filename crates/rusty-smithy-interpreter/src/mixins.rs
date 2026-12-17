@@ -293,7 +293,7 @@ pub(super) struct Expansion<'a> {
     pub(super) diagnostics: Vec<Diagnostic>,
     origins: MemberOrigins<'a>,
     pub(super) conflicts: HashSet<(&'a str, &'a str)>,
-    pub(super) conflicting_elisions: HashSet<(&'a str, &'a str)>,
+    conflicting_elisions: Vec<(&'a str, &'a str, &'a str)>,
 }
 
 type MemberOrigin<'a> = (&'a str, &'a Range<usize>);
@@ -321,25 +321,24 @@ impl<'a> Expansion<'a> {
         &self,
         model: &Model,
         declarations: &Declarations<'a>,
-        parents: &Parents<'a>,
-        contributions: &mut HashMap<(&'a str, &'a str), HashSet<&'a str>>,
-        candidates: &mut crate::binding::Candidates<'a>,
+        contributions: &mut crate::binding::Contributions<'a>,
     ) {
+        use crate::binding::Contribution;
+        contributions.extend(
+            self.conflicting_elisions
+                .iter()
+                .map(|&(owner, name, parent)| Contribution::Conflict(owner, name, parent)),
+        );
         for &(id, ref inheritance) in &self.members {
             let names = &declarations[id].inherited;
             for (parent, field) in inheritance.supplied_targets(model) {
                 if let Some(&name) = names.get(field.name.as_str()) {
-                    let _ = contributions.entry((id, name)).or_default().insert(parent);
-                    if namespace(id) != namespace(&field.target)
-                        && let Some((&target, _)) = parents.get_key_value(field.target.as_str())
-                    {
-                        let _ = candidates.insert((
-                            id.into(),
-                            name,
-                            target,
-                            crate::binding::Decision::Visibility,
-                        ));
-                    }
+                    let _ = contributions.insert(Contribution::Inherited {
+                        owner: id,
+                        name,
+                        parent,
+                        target: field.target.clone(),
+                    });
                 }
             }
         }
@@ -420,7 +419,7 @@ pub(super) fn expand<'a>(
     let mut diagnostics = Vec::new();
     let mut origins = MemberOrigins::new();
     let mut conflicts = HashSet::new();
-    let mut conflicting_elisions = HashSet::new();
+    let mut conflicting_elisions = Vec::new();
     // Unmixed targets may still have unlowered annotations in later files.
     let is_directly_private = |target: &str, namespace: &str| {
         target
@@ -490,7 +489,7 @@ pub(super) fn expand<'a>(
             if inheritance.ambiguous.contains(&field.name) {
                 if let Some((&name, _)) = elisions.get_key_value(field.name.as_str()) {
                     let _ = conflicts.insert((id, parent));
-                    let _ = conflicting_elisions.insert((id, name));
+                    conflicting_elisions.push((id, name, parent));
                 }
             } else if let Some((name, origin)) =
                 member_origin(parent, &field.name, declarations, &origins, rejected)
