@@ -36,8 +36,10 @@ enum Part<'a> {
     Length(usize),
 }
 
-fn trait_id<'a>(map: &Traits, name: &'a str) -> Cow<'a, str> {
-    if matches!(name, "enum" | "smithy.api#enum") && map.contains_key(SYNTHETIC_ENUM) {
+fn trait_id<'a>(map: Option<&Traits>, name: &'a str) -> Cow<'a, str> {
+    if matches!(name, "enum" | "smithy.api#enum")
+        && map.is_some_and(|map| map.contains_key(SYNTHETIC_ENUM))
+    {
         return Cow::Borrowed(SYNTHETIC_ENUM);
     }
     if name.contains('#') {
@@ -133,7 +135,7 @@ impl<'a> Part<'a> {
             }
             (Self::Node(Value::Array(items)), Length) => out.push(Self::Length(items.len())),
             (Self::Traits(vertex, map), Name(name)) => {
-                let id = trait_id(map, name);
+                let id = trait_id(Some(map), name);
                 if let Some((id, value)) = map
                     .get_key_value(id.as_ref())
                     .filter(|(_, value)| !matches!(value, Value::Null))
@@ -232,31 +234,29 @@ impl Attribute<'_> {
         {
             return false;
         }
-        match (vertex.traits.as_deref(), path) {
-            (None, _) => true,
-            (Some(map), [Name(name), ..]) => {
-                vertex.has_open_traits() && vertex.may_inherit(&trait_id(map, name))
-            }
+        if !vertex.has_open_traits() {
+            return vertex.traits.is_none();
+        }
+        let map = vertex.traits.as_deref();
+        match path {
+            [Name(name), ..] => graph.may_inherit_trait(index, &trait_id(map, name)),
             // A projected key must be available through the same optional
             // trait edge. A provisional value cannot change an existing key.
-            (Some(map), [Keys, rest @ ..]) => {
-                vertex.has_open_traits()
-                    && graph.possible_traits(index).any(|i| {
-                        let VertexId::Known(id) = &graph.nodes[i].id else {
-                            return false;
-                        };
-                        if map.contains_key(id) {
-                            return false;
-                        }
-                        let parts = Part::Id(id).project(rest);
-                        if matches!(self.operator, "" | "?=") {
-                            !parts.is_empty()
-                        } else {
-                            self.matches_parts(&parts)
-                        }
-                    })
-            }
-            _ => vertex.has_open_traits(),
+            [Keys, rest @ ..] => graph.possible_traits(index, false).any(|i| {
+                let VertexId::Known(id) = &graph.nodes[i].id else {
+                    return false;
+                };
+                if vertex.requires_trait(id) || map.is_some_and(|map| map.contains_key(id)) {
+                    return false;
+                }
+                let parts = Part::Id(id).project(rest);
+                if matches!(self.operator, "" | "?=") {
+                    !parts.is_empty()
+                } else {
+                    self.matches_parts(&parts)
+                }
+            }),
+            _ => true,
         }
     }
 
@@ -278,10 +278,10 @@ impl Attribute<'_> {
             && let Some(traits) = vertex.traits.as_deref()
             && self.operator.is_empty()
         {
-            let id = trait_id(traits, id);
+            let id = trait_id(Some(traits), id);
             return match traits.get(id.as_ref()) {
                 Some(_) => Some(true),
-                None if vertex.may_inherit(&id) => None,
+                None if graph.may_inherit_trait(index, &id) => None,
                 None => Some(false),
             };
         }

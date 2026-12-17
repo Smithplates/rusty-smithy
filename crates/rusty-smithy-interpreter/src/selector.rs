@@ -397,7 +397,7 @@ impl Selector<'_> {
 
     fn reads_traits(&self) -> bool {
         self.any_step(|step| match step {
-            Step::Neighbor(false, labels) => labels.contains(&"trait"),
+            Step::Neighbor(_, labels) => labels.contains(&"trait"),
             Step::Attribute(attr) => attr.reads_traits(),
             _ => false,
         })
@@ -816,7 +816,8 @@ impl<'a> Predicate<'a> {
     }
 
     fn test(&self, graph: &Graph<'_>, i: usize, goal: Goal, probe_mixins: bool) -> bool {
-        let probe = probe_mixins && graph.has_incomplete_mixins && self.steps.reads_traits();
+        let probe =
+            probe_mixins && !graph.open_trait_sources.is_empty() && self.steps.reads_traits();
         *self
             .ordinary
             .borrow_mut()
@@ -1380,11 +1381,10 @@ impl Graph<'_> {
                 };
                 // Optional inherited traits contribute only possible edges.
                 if matches!(evidence, Evidence::Possible | Evidence::MixinPossible)
-                    && self.nodes[state.0].has_open_traits()
-                    && let Step::Neighbor(false, labels) = step
+                    && let Step::Neighbor(reverse, labels) = step
                     && labels.contains(&"trait")
                 {
-                    Rc::make_mut(&mut output.local).extend(self.possible_traits(state.0));
+                    Rc::make_mut(&mut output.local).extend(self.possible_traits(state.0, *reverse));
                 }
                 for (root, seed) in output.fixed {
                     let (sources, _) = roots.entry(root).or_insert_with(|| (States::new(), seed));
