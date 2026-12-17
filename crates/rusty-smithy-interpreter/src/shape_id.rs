@@ -2,9 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::{ShapeKind, SpannedText};
+use rusty_smithy_ast::SpannedText;
 
 use crate::{Declarations, ImportBinding, RootKind, prelude};
+
+pub(super) fn is_member_id(id: &str) -> bool {
+    id.contains('$')
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
@@ -29,23 +33,19 @@ impl<'a> ShapeId<'a> {
     }
 
     fn exists(&self, declarations: &Declarations<'_>, scope: Scope<'_>) -> bool {
-        if let Some((_, shape)) = declarations.get(self.root) {
-            return self.member.is_none_or(|name| {
-                matches!(
-                    &shape.kind, ShapeKind::Structure { members, .. }
-                        if members.iter().any(|member| member.name.value == name)
-                )
-            });
-        }
-        prelude::lookup(self.root).is_some_and(|shape| {
+        if let Some(shape) = prelude::lookup(self.root) {
             let is_visible = match scope {
                 Scope::Metadata => shape.is_public,
                 Scope::File { namespace, .. } => shape.root_kind_from(namespace).is_some(),
             };
-            is_visible
+            return is_visible
                 && self
                     .member
-                    .is_none_or(|name| shape.members.iter().any(|member| member.name == name))
+                    .is_none_or(|name| shape.members.iter().any(|member| member.name == name));
+        }
+        declarations.get(self.root).is_some_and(|declaration| {
+            self.member
+                .is_none_or(|name| declaration.members.contains(name))
         })
     }
 }
@@ -91,12 +91,14 @@ pub(super) fn resolve<'a>(
     if id.root.contains('#') {
         return (value.to_owned(), id.exists(declarations, scope), None);
     }
-    let (mut root, _, import) = resolve_relative_root(id.root, namespace, imports, declarations);
-    let exists = ShapeId {
-        root: &root,
-        member: id.member,
-    }
-    .exists(declarations, scope);
+    let (mut root, kind, import) = resolve_relative_root(id.root, namespace, imports, declarations);
+    let exists = kind.is_some()
+        && (id.member.is_none()
+            || ShapeId {
+                root: &root,
+                member: id.member,
+            }
+            .exists(declarations, scope));
     if let Some(member) = id.member {
         root.push('$');
         root.push_str(member);

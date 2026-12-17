@@ -154,14 +154,14 @@ impl File<'_> {
         for annotation in traits.iter().chain(&shorthand) {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
             let related = import.map(|target| SourceRange::new(source, &target.span));
-            let (kind, is_user_trait_reference) = if let Some((_, shape)) = declarations.get(&id) {
+            let (kind, is_user_trait_reference) = if let Some(declaration) = declarations.get(&id) {
                 // `apply` can provide `@trait` in any file. Verify after all applications.
                 diagnostics.push(Diagnostic {
                     kind: Kind::NotATrait(id.clone()),
                     primary: SourceRange::new(source, &annotation.id.span),
-                    related,
+                    related: related.or_else(|| Some(declaration.name_range())),
                 });
-                let kind = match &shape.kind {
+                let kind = match &declaration.shape.kind {
                     ShapeKind::Structure { .. } => "structure",
                     ShapeKind::Simple(kind) => kind.keyword(),
                 };
@@ -224,8 +224,8 @@ pub(super) fn collect(
         match &statement.kind {
             StatementKind::Shape(shape) => {
                 let id = format!("{namespace}#{}", shape.name.value);
-                if !declarations.get(&id).is_some_and(|&(index, accepted)| {
-                    index == file_index && std::ptr::eq(accepted, shape)
+                if !declarations.get(&id).is_some_and(|declaration| {
+                    declaration.file_index == file_index && std::ptr::eq(declaration.shape, shape)
                 }) {
                     continue;
                 }
