@@ -7,8 +7,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues, IndexedShape,
-    MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, defaults, enums, metadata,
-    namespace, prelude, shape_id,
+    MetadataValue as Value, ResolvedShape, Scope, SourceRange, TRAIT_ID, Traits, UNIT, defaults,
+    enums, metadata, namespace, prelude, shape_id,
 };
 
 #[derive(Default)]
@@ -209,6 +209,7 @@ impl Applications {
     pub(super) fn resolve_enums<E>(
         &mut self,
         ordered: &[IndexedShape<'_>],
+        resolved: &BTreeMap<String, ResolvedShape>,
         emit: &mut Emit<'_, E>,
     ) -> Result<HashSet<String>, E> {
         // Infer only after collecting `apply` statements from every file.
@@ -227,9 +228,13 @@ impl Applications {
             let mut values = EnumValues::new(*kind);
             let mut has_unusable_value = false;
             let mut names = HashSet::new();
-            for member in members {
+            for (member, resolved) in members.iter().zip(resolved[root].members()) {
                 let name = &member.name;
                 if !names.insert(name.value.as_str()) {
+                    continue;
+                }
+                if resolved.target != UNIT {
+                    has_unusable_value = true;
                     continue;
                 }
                 let id = format!("{root}${}", name.value);

@@ -540,6 +540,7 @@ fn assemble_model<'d, E>(
             let definition = match &shape.kind {
                 ShapeKind::Operation { properties, .. } => {
                     ResolvedShape::Operation(operation::resolve(
+                        &id,
                         properties,
                         &file,
                         &mut io_uses,
@@ -567,7 +568,7 @@ fn assemble_model<'d, E>(
         }
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
-    let incomplete_enums = effective.resolve_enums(&ordered, emit)?;
+    let incomplete_enums = effective.resolve_enums(&ordered, &resolved, emit)?;
     let (traits, defaults) = effective.into_traits(incomplete_enums);
     let mut model = Model {
         shapes: resolved,
