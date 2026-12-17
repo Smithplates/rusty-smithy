@@ -397,6 +397,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         mut declarations,
         candidates,
         roots,
+        member_cases,
     } = reconcile::index(files, emit)?;
     let Dependencies {
         bindings,
@@ -451,8 +452,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         .map(String::as_str)
         .filter(|id| !expansion.available.contains(id))
         .collect();
-    let entity_graphs =
-        reconcile::check_definitions(repeated, &model, &mixins, expansion, &declarations, emit)?;
+    let entity_graphs = reconcile::check_definitions(
+        repeated,
+        &model,
+        &mixins,
+        expansion,
+        &declarations,
+        member_cases,
+        emit,
+    )?;
     model.check_enums(&ordered, &origins, emit)?;
     entity::Locations::check(
         &entities,
@@ -463,7 +471,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         emit,
     )?;
     let mut rejected = selector::Rejected::default();
-    model.check_indexes(&declarations, &origins, &mut rejected, emit)?;
+    model.check_indexes(&declarations, &origins, &entity_graphs, &mut rejected, emit)?;
     let mut record = |diagnostic: Diagnostic| {
         rejected.record(&diagnostic.kind);
         emit(diagnostic)
@@ -502,11 +510,12 @@ fn resolve_shapes<'a, E>(
     resolver: &mut target::Resolver<'a, '_>,
     entities: &mut BTreeMap<String, entity::Locations>,
     emit: &mut Emit<'_, E>,
-) -> Result<(Vec<reconcile::Candidate<'a>>, operation::IoUses), E> {
+) -> Result<(Vec<Vec<reconcile::Candidate<'a>>>, operation::IoUses), E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
     let mut repeated = Vec::new();
     for ((&(source, document), imports), shapes) in files.iter().zip(bindings).zip(candidates) {
+        let mut replacements = Vec::new();
         let namespace = namespace(document);
         let scope = Scope::File {
             namespace,
@@ -585,7 +594,7 @@ fn resolve_shapes<'a, E>(
                     ));
                     let _ = entry.insert(definition);
                 }
-                Entry::Occupied(entry) => repeated.push(reconcile::Candidate {
+                Entry::Occupied(entry) => replacements.push(reconcile::Candidate {
                     id: entry.key().clone(),
                     source,
                     shape,
@@ -596,6 +605,9 @@ fn resolve_shapes<'a, E>(
                     failed,
                 }),
             }
+        }
+        if !replacements.is_empty() {
+            repeated.push(replacements);
         }
     }
     Ok((repeated, io_uses))

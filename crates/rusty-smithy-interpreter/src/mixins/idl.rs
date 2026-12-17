@@ -147,6 +147,7 @@ struct Failure {
 #[derive(Default)]
 pub(crate) struct Expansion<'a> {
     pub available: HashSet<&'a str>,
+    pub conflicts: HashSet<&'a str>,
     failures: HashMap<String, Vec<FailureKey>>,
 }
 
@@ -215,12 +216,14 @@ impl<'a> IdlSelection<'a> {
             expansion.report(diagnostic, emit)?;
         }
         for selection in &self.selected {
-            if !expansion.failures.contains_key(selection.id)
-                && selection.parents.iter().all(|parent| {
-                    declarations[*parent].shape.mixins.is_empty()
-                        || expansion.available.contains(parent)
-                })
-            {
+            if let Some(errors) = expansion.failures.get(selection.id) {
+                if errors.iter().any(|e| e.conflict.is_some()) {
+                    let _ = expansion.conflicts.insert(selection.id);
+                }
+            } else if selection.parents.iter().all(|parent| {
+                declarations[*parent].shape.mixins.is_empty()
+                    || expansion.available.contains(parent)
+            }) {
                 let _ = expansion.available.insert(selection.id);
             }
         }
