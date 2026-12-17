@@ -146,7 +146,14 @@ impl Applications {
                 continue;
             }
             let Some(value) = value else {
-                defaults.record_failure(&id, target);
+                if id == MIXIN {
+                    let _ = self
+                        .mixin_locations
+                        .entry(target)
+                        .or_insert((file_index, location));
+                } else {
+                    defaults.record_failure(&id, target);
+                }
                 continue;
             };
             // Numeric trait equality can discard the original spelling.
@@ -393,7 +400,7 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), kind, diagnostics);
-            if value.is_none() && id != defaults::ID && id != ENUM_VALUE {
+            if value.is_none() && !matches!(id.as_str(), defaults::ID | ENUM_VALUE | MIXIN) {
                 continue;
             }
             applications.push(Application {

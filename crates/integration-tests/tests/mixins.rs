@@ -13,6 +13,94 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("structure S with [M] { @required next: T }", &[]; "local edge")]
+#[test_case("@mixin structure N { next: T }\nstructure S with [M, N] { @required next: T }", &[]; "ambiguous parents with local edge")]
+#[test_case("@mixin structure N { @required next: T }\nstructure S with [N, M] {}", &[]; "ambiguous parents without local edge")]
+#[test_case("@mixin structure Mid with [M] { @required next: T }\nstructure S with [Mid] {}", &[]; "transitive local edge")]
+#[test_case("structure S with [M] { next: Integer = \"bad\"\n }", &[]; "rejected local default")]
+#[test_case("structure S with [M] { next: Integer = 1\n }\napply S$next @default(2)", &[Kind::InvalidDefaultValue("example#S$next".into())]; "independent apply checks inherited type")]
+#[test_case("structure S with [M] { @required next: T, @required other: S }", &[Kind::InvalidRecursion("example#S".into())]; "independent local cycle")]
+#[test_case("@mixin structure N { other: S }\nstructure S with [M, N] { @required next: T, @required other: S }", &[Kind::InvalidRecursion("example#S".into())]; "same target override remains required")]
+#[test_case("@mixin structure N { next: T, @required other: S }\nstructure S with [M, N] {}", &[Kind::InvalidRecursion("example#S".into())]; "independent inherited cycle after parent conflict")]
+#[test_case("structure S with [M] { @required next: T }\nstructure Other { @required x: Other }", &[Kind::InvalidRecursion("example#Other".into())]; "independent shape cycle")]
+fn conflicting_member_recovery(body: &str, expected: &[Kind]) {
+    let source = format!(
+        "{HEADER}@mixin structure M {{ next: String }}\n{body}\nstructure T {{ @required next: S }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let (conflict, rest) = report.diagnostics.split_first().unwrap();
+    let owner = if body.contains("Mid") { "Mid" } else { "S" };
+    assert_eq!(
+        conflict.kind,
+        Kind::MixinConflict(format!("example#{owner}$next"))
+    );
+    assert_eq!(
+        rest.iter().map(|d| d.kind.clone()).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test_case("@mixin list M { member: String }\nlist S with [M] { member: S }", "member"; "list cycle")]
+#[test_case("@mixin map M { key: String, value: String }\nmap S with [M] { key: Integer }", "key"; "map key type")]
+#[test_case("@mixin structure M { next: S }\nstructure S with [M] { @required next: String }", "next"; "local annotation cannot require recovered edge")]
+fn conflicting_member_has_no_secondary_error(body: &str, member: &str) {
+    let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(
+        error.kind,
+        Kind::MixinConflict(format!("example#S${member}"))
+    );
+}
+
+#[test_case("@mixin(localTraits: [Missing]) structure M { @required next: S }", ""; "annotation")]
+#[test_case("structure M { @required next: S }", "apply M @mixin(localTraits: [Missing])"; "external apply")]
+fn unresolved_marker_recovery(body: &str, apply: &str) {
+    let source = format!(
+        "{HEADER}{body}\nstructure S with [M] {{}}\nstructure Unmarked {{}}\nstructure Other with [Unmarked] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let external = format!("{HEADER}{apply}");
+    let application = parse_document(&external).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc), ("external", &application)]);
+    let [unknown, unmarked] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    let text = if unknown.primary.source == "external" {
+        &external
+    } else {
+        &source
+    };
+    assert_eq!(&text[unknown.primary.span.clone()], "Missing");
+    assert_eq!(unmarked.kind, Kind::NotAMixin("example#Unmarked".into()));
+}
+
+#[test_case("@mixin(localTraits: [Missing])", "@mixin"; "valid apply after failed annotation")]
+#[test_case("@mixin", "@mixin(localTraits: [Missing])"; "failed apply after valid annotation")]
+fn resolved_marker_still_supplies_members(annotation: &str, apply: &str) {
+    let source = format!(
+        "{HEADER}{annotation} structure M {{ @required next: S }}\n\
+         structure S with [M] {{}}\napply M {apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    let [unknown, cycle] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        unknown.kind,
+        Kind::UnknownTraitValueTarget("example#Missing".into())
+    );
+    assert_eq!(cycle.kind, Kind::InvalidRecursion("example#S".into()));
+}
+
 #[test_case("string N with [A, B]", false; "failed later parent")]
 #[test_case("@mixin string Mid with [A, B]\nstring N with [A, Mid]", false; "failed transitive parent")]
 #[test_case("@default(Missing) string N with [A]", false; "failed local annotation")]

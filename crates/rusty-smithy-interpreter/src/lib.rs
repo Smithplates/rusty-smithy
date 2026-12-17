@@ -548,8 +548,8 @@ fn check_mixin_markers(
     defaults: &defaults::Sources,
     mut locations: traits::MixinLocations,
     files: &mut [FileState<'_>],
-) -> HashMap<String, HashSet<String>> {
-    let Ok(exclusions) = mixins::mixin_exclusions(traits, &defaults.unresolved, |id, kind| {
+) -> mixins::Exclusions {
+    let Ok(mut exclusions) = mixins::mixin_exclusions(traits, &defaults.unresolved, |id, kind| {
         let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
         files[file_index].diagnostics.push(Diagnostic {
             kind,
@@ -558,6 +558,9 @@ fn check_mixin_markers(
         });
         Ok::<_, Infallible>(())
     });
+    for target in locations.into_keys() {
+        let _ = exclusions.entry(target).or_insert(None);
+    }
     exclusions
 }
 
@@ -593,52 +596,63 @@ fn assemble_model<'d, E>(
     );
     let mut resolver = target::Resolver::new(&declarations, folded_ids);
     let mut io_uses = operation::IoUses::default();
-    let mut members = traits::Applications::default();
-    for (file_index, (&(source, document), state)) in files.iter().zip(file_state).enumerate() {
-        let FileState {
-            imports,
-            import_count,
-            diagnostics: mut syntax,
-            member_applications,
-        } = state;
-        for diagnostic in syntax.drain(..import_count) {
-            emit(diagnostic)?;
-        }
+    for (file_index, (&(source, document), state)) in files.iter().zip(&mut file_state).enumerate()
+    {
         let file = FileResolver {
             file_index,
             source,
             namespace: namespace(document),
-            imports: &imports,
+            imports: &state.imports,
             declarations: &declarations,
             traits: &traits,
         };
-        file.resolve_shapes(document, &mut resolver, &mut io_uses, &mut syntax);
-        members.merge(
-            file_index,
-            member_applications
-                .into_iter()
-                .filter(|app| app.is_apply || !resolver.rejected_overrides.contains(&app.target)),
-            |id| has_trait_definition(&traits, id),
-            &declarations,
-            &mut defaults,
-            &mut syntax,
+        file.resolve_shapes(
+            document,
+            &mut resolver,
+            &mut io_uses,
+            &mut state.diagnostics,
         );
-        file.check_trait_definitions(&mut syntax);
-        emit_file_diagnostics(source, document, syntax, emit)?;
+        file.check_trait_definitions(&mut state.diagnostics);
     }
+    // Target conflicts can reject annotations in any file. Settle the slots
+    // before merging those annotations with independent member applies.
+    let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
     let (mut model, mut ordered) = resolver.finish();
     model.traits.extend(traits);
-    let (member_traits, _) = members.finish(&mut defaults, &mut enum_values);
-    model.traits.extend(member_traits);
-    defaults.incomplete_mixins = mixins::expand(
+    let expansion = mixins::expand(
         &mut model,
         &order,
         &parents,
         &exclusions,
         &declarations,
-        &mut defaults,
-        emit,
-    )?;
+        &mut rejected,
+    );
+    let mut members = traits::Applications::default();
+    for (file_index, (&(source, document), state)) in files.iter().zip(file_state).enumerate() {
+        let mut syntax = state.diagnostics;
+        for diagnostic in syntax.drain(..state.import_count) {
+            emit(diagnostic)?;
+        }
+        members.merge(
+            file_index,
+            state
+                .member_applications
+                .into_iter()
+                .filter(|app| app.is_apply || !rejected.contains(&app.target)),
+            |id| has_trait_definition(&model.traits, id) && !model.is_mixin(id),
+            &declarations,
+            &mut defaults,
+            &mut syntax,
+        );
+        emit_file_diagnostics(source, document, syntax, emit)?;
+    }
+    expansion.diagnostics.into_iter().try_for_each(&mut *emit)?;
+    let (member_traits, _) = members.finish(&mut defaults, &mut enum_values);
+    model.traits.extend(member_traits);
+    defaults.incomplete_mixins = expansion.incomplete;
+    for (id, inheritance) in expansion.members {
+        model.inherit_member_traits(id, &inheritance, &mut defaults);
+    }
     for (_, aggregate) in &mut ordered {
         aggregate.align_members(&model.shapes);
     }
