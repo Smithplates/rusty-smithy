@@ -238,6 +238,13 @@ Both retain known conflicts when a syntactic ID in `conflicts` is missing
 and report the missing reference. Rust omits pairs involving an application
 rejected because the trait definition is a mixin; Java also reports the conflict.
 
+With mixins `A { x: String }` and `B { x: Integer }`, `structure Child with
+[A B] {}` followed by `apply Child$x { @required @recommended }` produces
+only `Model` in pinned Java and only `MixinConflict` in Rust. With
+`structure Child with [A] { x: Integer }`, Java still reports only `Model`;
+Rust also checks the applied traits on the retained `String` member. Both
+report the trait conflict with `structure Child with [A] {}`.
+
 For an inline operation shape that inherits its own IO marker from a mixin,
 Java reports only `Model` if the inherited marker is a string. Rust also
 reports an invalid operation target if the opposite marker is present.
