@@ -28,11 +28,7 @@ impl<'a> ShapeId<'a> {
         Self { root, member }
     }
 
-    fn exists(
-        &self,
-        declarations: &Declarations<'_>,
-        is_visible: impl FnOnce(&prelude::Shape) -> bool,
-    ) -> bool {
+    fn exists(&self, declarations: &Declarations<'_>, scope: Scope<'_>) -> bool {
         if let Some((_, shape)) = declarations.get(self.root) {
             return self.member.is_none_or(|name| {
                 matches!(
@@ -42,7 +38,11 @@ impl<'a> ShapeId<'a> {
             });
         }
         prelude::lookup(self.root).is_some_and(|shape| {
-            is_visible(shape)
+            let is_visible = match scope {
+                Scope::Metadata => shape.is_public,
+                Scope::File { namespace, .. } => shape.root_kind_from(namespace).is_some(),
+            };
+            is_visible
                 && self
                     .member
                     .is_none_or(|name| shape.members.iter().any(|member| member.name == name))
@@ -77,28 +77,26 @@ pub(super) fn resolve<'a>(
     value: &str,
     scope: Scope<'a>,
     declarations: &Declarations<'_>,
-    is_visible: impl FnOnce(&prelude::Shape) -> bool,
 ) -> (String, bool, Option<&'a SpannedText>) {
     let Scope::File { namespace, imports } = scope else {
-        let first_separator = value.bytes().find(|byte| matches!(byte, b'#' | b'$'));
-        let id = if first_separator == Some(b'#') {
+        let id = if value.contains('#') {
             value.to_owned()
         } else {
             ["smithy.api#", value].concat()
         };
-        let exists = ShapeId::split(&id).exists(declarations, is_visible);
+        let exists = ShapeId::split(&id).exists(declarations, scope);
         return (id, exists, None);
     };
     let id = ShapeId::split(value);
     if id.root.contains('#') {
-        return (value.to_owned(), id.exists(declarations, is_visible), None);
+        return (value.to_owned(), id.exists(declarations, scope), None);
     }
     let (mut root, _, import) = resolve_relative_root(id.root, namespace, imports, declarations);
     let exists = ShapeId {
         root: &root,
         member: id.member,
     }
-    .exists(declarations, is_visible);
+    .exists(declarations, scope);
     if let Some(member) = id.member {
         root.push('$');
         root.push_str(member);

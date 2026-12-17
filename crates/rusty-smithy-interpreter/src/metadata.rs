@@ -90,10 +90,7 @@ pub(super) fn resolve_node<E>(
 ) -> Result<Option<MetadataValue>, E> {
     let mut valid = true;
     let value = lower_node(node, &mut |value, span| {
-        let (id, exists, import) = shape_id::resolve(value, scope, shapes, |shape| match scope {
-            Scope::Metadata => shape.is_public,
-            Scope::File { namespace, .. } => shape.root_kind_from(namespace).is_some(),
-        });
+        let (id, exists, import) = shape_id::resolve(value, scope, shapes);
         if !exists {
             valid = false;
             let kind = match scope {
