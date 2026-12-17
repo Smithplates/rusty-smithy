@@ -109,6 +109,27 @@ fn later_version_does_not_allow_legacy_tokenization(version: &str) {
 }
 
 #[test]
+fn retries_controls_when_block_hides_an_earlier_minor() {
+    let source = "$x:[#re\"\"\"\n\" \"\"\"\n]\n$version:\"2.0\"\n\"\"\"]\n$version:\"2\"";
+    let document = parse_document(source).unwrap();
+    assert_eq!(document.effective_version, Version::V2_1);
+    assert_eq!(document.statements.len(), 2);
+    let StatementKind::Version(version) = &document.statements[1].kind else {
+        panic!("missing version");
+    };
+    assert_eq!(&source[version.span.clone()], "\"2\"");
+}
+
+#[test_case("\n$version:\"2.0\""; "explicit original minor")]
+#[test_case(""; "omitted version")]
+fn hidden_version_cannot_enable_tags(tail: &str) {
+    let source = format!("$x:[#re\"\"\"\n\" \"\"\"\n]\n$version:\"2\"\n\"\"\"]{tail}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "tagged string literals require Smithy 2.1");
+    assert_eq!(error.span, 4..5);
+}
+
+#[test]
 fn ignores_unresolved_ids_in_unknown_controls() {
     let doc = parse_document("$version: \"2.0\"\n$unknown: [Missing]").unwrap();
     let model = assemble(&[("unknown.smithy", &doc)]).unwrap();

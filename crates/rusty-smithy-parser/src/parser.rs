@@ -49,17 +49,35 @@ impl std::error::Error for ParseError {}
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let mut parser = Parser::new(source);
     parser.skip_whitespace();
-    if parser.current.kind == Kind::Dollar
-        && !source[parser.current.span.start..].starts_with("$version:")
-    {
-        // A later version applies to earlier controls too. Probe only the
-        // control section, never dollar signs in strings or comments.
-        parser.effective_version = parser.control_version();
+    let late_version = parser.current.kind == Kind::Dollar
+        && !source[parser.current.span.start..].starts_with("$version:");
+    let (first, needs_latest) = parse_with_retries(parser);
+    if first.is_ok() || !late_version {
+        return first;
     }
+    // A block retry can hide or expose a version declaration. Start with
+    // independent block choices and never mix grammars within a document.
+    let latest = Parser {
+        effective_version: Version::V2_1,
+        ..Parser::new(source)
+    };
+    let (second, _) = parse_with_retries(latest);
+    if needs_latest || second.is_ok() {
+        second
+    } else {
+        first
+    }
+}
+
+fn parse_with_retries(mut parser: Parser<'_>) -> (Result<Document, ParseError>, bool) {
+    let source = parser.source;
     let initial = parser.effective_version;
     let first = parse_statements(&mut parser);
+    // Prefer the 2.1 diagnostic if the legacy grammar reached a 2.1
+    // declaration, even if a malformed tag prevents 2.1 from reaching it.
+    let mut needs_latest = parser.supports_2_1_syntax();
     if first.is_ok() {
-        return first;
+        return (first, needs_latest);
     }
     // A block can contain an entire apparent statement, including its line
     // break. Reconsider completed statements only if the document fails.
@@ -73,10 +91,11 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             ..Parser::new(source)
         };
         if let Ok(doc) = parse_statements(&mut parser) {
-            return Ok(doc);
+            return (Ok(doc), needs_latest);
         }
+        needs_latest |= parser.supports_2_1_syntax();
     }
-    first
+    (first, needs_latest)
 }
 
 fn parse_statements(parser: &mut Parser<'_>) -> Result<Document, ParseError> {
@@ -650,28 +669,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn control_version(&self) -> Version {
-        for version in [Version::V2_1, Version::V2_0] {
-            let mut probe = Self {
-                current: next_token(self.source, self.current.span.start, false),
-                effective_version: version,
-                ..Self::new(self.source)
-            };
-            let mut controls = Vec::new();
-            let result = probe.parse_controls(&mut controls);
-            if controls
-                .iter()
-                .any(|s| matches!(s.kind, StatementKind::Version(_)))
-            {
-                return probe.effective_version;
-            }
-            if result.is_ok() {
-                break;
-            }
-        }
-        Version::V2_0
-    }
-
     fn parse_controls(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
@@ -681,7 +678,15 @@ impl<'a> Parser<'a> {
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
             let kind = if key.value == "version" {
-                StatementKind::Version(self.parse_version()?)
+                let initial = self.effective_version;
+                let version = self.parse_version()?;
+                if keys.len() > 1 && initial != self.effective_version {
+                    return Err(ParseError {
+                        span: version.span,
+                        message: "earlier controls require a different Smithy version",
+                    });
+                }
+                StatementKind::Version(version)
             } else {
                 let context = if matches!(
                     key.value.as_str(),
@@ -697,6 +702,9 @@ impl<'a> Parser<'a> {
             let span = start..self.current.span.start;
             statements.push(Statement { span, kind });
             self.finish_statement(statements)?;
+        }
+        if self.supports_2_1_syntax() && !keys.contains("version") {
+            return Err(self.error("expected a Smithy 2.1 version declaration"));
         }
         Ok(())
     }
