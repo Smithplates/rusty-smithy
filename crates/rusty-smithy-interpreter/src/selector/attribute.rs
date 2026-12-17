@@ -44,6 +44,7 @@ enum Part<'a> {
     UnknownText,
     UnknownLength,
     Unavailable,
+    PositiveLength,
     Traits(&'a Traits),
     RequiredTrait(&'a str),
     Node(&'a Value),
@@ -91,7 +92,8 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::PartialId(_) | Self::UnknownText | Self::RequiredTrait(_), Segment::Length) => {
+            (Self::RequiredTrait(_), Segment::Length) => out.push(Self::PositiveLength),
+            (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::RequiredTrait(id), Segment::Keys) => out.push(Self::Id(id)),
@@ -161,6 +163,7 @@ impl Part<'_> {
             Self::PartialId(_)
             | Self::UnknownText
             | Self::UnknownLength
+            | Self::PositiveLength
             | Self::RequiredTrait(_) => true,
             _ => false,
         }
@@ -205,7 +208,8 @@ impl Part<'_> {
             | Self::Unavailable
             | Self::PartialId(_)
             | Self::UnknownText
-            | Self::UnknownLength => return None,
+            | Self::UnknownLength
+            | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             _ => "",
         };
@@ -417,6 +421,20 @@ impl Comparison<'_> {
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
+    // Only the lower bound is known. Never substitute it for an exact count.
+    if matches!(a, Part::PositiveLength) && matches!(operator, ">" | ">=") {
+        return compare(&Part::Length(1), b, operator, insensitive);
+    }
+    if matches!(b, Part::PositiveLength) && matches!(operator, "<" | "<=") {
+        return compare(a, &Part::Length(1), operator, insensitive);
+    }
+    if operator == "!="
+        && let (Part::PositiveLength, other) | (other, Part::PositiveLength) = (a, b)
+    {
+        return other.text(insensitive).is_some_and(|text| {
+            !matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+        });
+    }
     if matches!(operator, "<" | "<=" | ">" | ">=") {
         let (Some(left), Some(right)) = (a.number(), b.number()) else {
             return false;
