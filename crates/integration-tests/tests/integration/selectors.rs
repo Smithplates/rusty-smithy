@@ -20,6 +20,11 @@ const NO_PARENT_DOC_EDGE: &str =
 const NO_INPUT_ANCESTOR_DOC: &str =
     "operation:not(-[input]-> -[mixin]-> -[mixin]-> -[trait]-> [id=smithy.api#documentation])";
 const INPUT_CHAIN: &str = "@mixin structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }";
+const NO_INPUT_DOC: &str = "operation:not(-[input]-> [trait|documentation])";
+const NO_INPUT_DOC_EDGE: &str =
+    "operation:not(-[input]-> -[trait]-> [id=smithy.api#documentation])";
+const NO_NEW_PARENT_DOC: &str = "operation:not(-[input]-> -[mixin]-> [trait|documentation=new])";
+const OPEN_INPUT: &str = "structure Input with [Missing] {}\n@mark operation S { input: Input }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
@@ -358,6 +363,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(-[mixin]-> [trait|(length)=1])", MID, true; "local traits do not establish exact count")]
 #[test_case("operation:not(-[input]-> -[mixin]-> [trait|documentation])", "structure Input with [Missing] {}\n@mark operation S { input: Input }", true; "traversed input direct missing parent")]
 #[test_case(NO_INPUT_ANCESTOR_DOC, INPUT_CHAIN, true; "traversed input transitive missing parent")]
+#[test_case(NO_INPUT_DOC, OPEN_INPUT, true; "ordinary input can inherit documentation")]
+#[test_case(NO_INPUT_DOC_EDGE, OPEN_INPUT, true; "ordinary input can inherit documentation edge")]
+#[test_case(NO_INPUT_DOC, INPUT_CHAIN, true; "ordinary input can inherit transitive documentation")]
+#[test_case(NO_INPUT_DOC_EDGE, INPUT_CHAIN, true; "ordinary input can inherit transitive trait edge")]
+#[test_case(NO_INPUT_DOC, "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }", false; "local only documentation cannot reach ordinary input")]
+#[test_case(NO_INPUT_DOC_EDGE, "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }", false; "local only documentation edge cannot reach ordinary input")]
+#[test_case("operation:not(-[input]-> [trait|mixin])", OPEN_INPUT, false; "ordinary input never inherits marker")]
+#[test_case("operation:not(-[input]-> -[trait]-> [id=smithy.api#mixin])", OPEN_INPUT, false; "ordinary input never inherits marker edge")]
+#[test_case("operation:not(-[input]-> [trait|documentation=new])", "@documentation(\"old\") structure Input with [Missing] {}\n@mark operation S { input: Input }", false; "ordinary input local documentation wins")]
 #[test_case("operation:not(-[input]-> -[mixin]-> [trait|documentation])", INPUT_CHAIN, true; "traversed input resolved incomplete parent")]
 #[test_case("operation:not(-[input]-> -[mixin]-> [trait|documentation])", "structure Other with [Missing] {}\n@mixin structure Base {}\nstructure Input with [Base] {}\n@mark operation S { input: Input }", false; "unrelated missing parent cannot affect plain input")]
 #[test_case("structure:not(-[mixin]-> -[trait]-> [id=smithy.api#String])", "@mark structure S with [Missing] {}", false; "consumer can negate impossible trait edge")]
@@ -1131,18 +1145,38 @@ fn check_distinct_errors(count: usize, selector: &str) {
     check_unknown_targets(selector, &body, count);
 }
 
-#[test_case(NO_PARENT_DOC, "", false; "plain parent attribute")]
-#[test_case(NO_PARENT_DOC, "@documentation(\"doc\")", true; "documented parent attribute")]
-#[test_case(NO_PARENT_DOC_EDGE, "", false; "plain parent edge")]
-#[test_case(NO_PARENT_DOC_EDGE, "@documentation(\"doc\")", true; "documented parent edge")]
-#[test_case(NO_INPUT_ANCESTOR_DOC, "", false; "plain input ancestor")]
-#[test_case(NO_INPUT_ANCESTOR_DOC, "@documentation(\"doc\")", true; "documented input ancestor")]
-fn resolved_ancestor_documentation(selector: &str, annotation: &str, rejected: bool) {
-    let consumer = if selector == NO_INPUT_ANCESTOR_DOC {
-        INPUT_CHAIN
-    } else {
-        MID
-    };
+#[test_case(NO_NEW_PARENT_DOC, "Earlier, Missing", "", true; "later missing mixin may override earlier value")]
+#[test_case(NO_NEW_PARENT_DOC, "Missing, Earlier", "", false; "later known mixin settles earlier uncertainty")]
+#[test_case(NO_NEW_PARENT_DOC, "Earlier, Missing", "@documentation(\"local\")", false; "local value settles later uncertainty")]
+#[test_case("operation:test(-[input]-> -[mixin]-> [trait|documentation=old])", "Earlier, Missing", "", true; "provisional value cannot prove equality")]
+#[test_case("operation:test(-[input]-> -[mixin]-> [trait|documentation])", "Earlier, Missing", "", false; "provisional value still proves presence")]
+#[test_case("operation:test(-[input]-> -[mixin]-> [trait|(values)=old])", "Earlier, Missing", "", true; "projection cannot prove provisional value")]
+#[test_case("operation:test(-[input]-> -[mixin]-> [trait|(values)=old])", "Missing, Earlier", "", false; "projection retains settled value")]
+#[test_case("operation:not(-[input]-> [trait|documentation=new])", "Earlier, Missing", "", true; "ordinary consumer inherits provisional value")]
+#[test_case("operation:not(-[input]-> [trait|documentation=new])", "Missing, Earlier", "", false; "ordinary consumer inherits settled value")]
+fn provisional_documentation(selector: &str, parents: &str, local: &str, rejected: bool) {
+    let body = format!(
+        "@mixin @documentation(\"old\") structure Earlier {{}}\n{local} @mixin structure Mid with [{parents}] {{}}\nstructure Input with [Mid] {{}}\n@mark operation S {{ input: Input }}"
+    );
+    check_incomplete_relationship(selector, &body, None, rejected);
+}
+
+#[test_case(NO_INPUT_DOC, OPEN_INPUT, "", false; "plain ordinary input attribute")]
+#[test_case(NO_INPUT_DOC, OPEN_INPUT, "@documentation(\"doc\")", true; "documented ordinary input attribute")]
+#[test_case(NO_INPUT_DOC_EDGE, OPEN_INPUT, "", false; "plain ordinary input edge")]
+#[test_case(NO_INPUT_DOC_EDGE, OPEN_INPUT, "@documentation(\"doc\")", true; "documented ordinary input edge")]
+#[test_case(NO_PARENT_DOC, MID, "", false; "plain parent attribute")]
+#[test_case(NO_PARENT_DOC, MID, "@documentation(\"doc\")", true; "documented parent attribute")]
+#[test_case(NO_PARENT_DOC_EDGE, MID, "", false; "plain parent edge")]
+#[test_case(NO_PARENT_DOC_EDGE, MID, "@documentation(\"doc\")", true; "documented parent edge")]
+#[test_case(NO_INPUT_ANCESTOR_DOC, INPUT_CHAIN, "", false; "plain input ancestor")]
+#[test_case(NO_INPUT_ANCESTOR_DOC, INPUT_CHAIN, "@documentation(\"doc\")", true; "documented input ancestor")]
+fn resolved_ancestor_documentation(
+    selector: &str,
+    consumer: &str,
+    annotation: &str,
+    rejected: bool,
+) {
     check_marked_selector(
         selector,
         &format!("{annotation} @mixin structure Missing {{}}\n{consumer}"),

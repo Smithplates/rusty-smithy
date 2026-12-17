@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
     ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits, prelude,
@@ -102,6 +102,7 @@ pub(super) struct Vertex<'a> {
     pub id: VertexId,
     pub kind: &'static str,
     pub traits: Option<Cow<'a, Traits>>,
+    settled_traits: Option<&'a HashSet<String>>,
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
@@ -110,6 +111,15 @@ pub(super) struct Vertex<'a> {
 }
 
 impl Vertex<'_> {
+    pub(super) fn has_open_traits(&self) -> bool {
+        self.settled_traits.is_some() || self.requires_trait(crate::mixins::MIXIN)
+    }
+
+    pub(super) fn may_inherit(&self, id: &str) -> bool {
+        self.settled_traits
+            .is_some_and(|settled| !settled.contains(id))
+    }
+
     pub(super) fn requires_trait(&self, id: &str) -> bool {
         self.required_trait == Some(id)
     }
@@ -212,13 +222,9 @@ impl<'a> Graph<'a> {
             }
         }
         if let Some(recovery) = recovery {
-            for id in recovery.unavailable_mixins {
-                if let Some(&i) = graph.ids.get(*id)
-                    && model.schema_traits(id).contains_key(crate::mixins::MIXIN)
-                {
-                    // The local marker and its edge already exist. Inheritance
-                    // can add traits without replacing local applications.
-                    graph.nodes[i].required_trait = Some(crate::mixins::MIXIN);
+            for (id, settled) in recovery.settled_traits {
+                if let Some(&i) = graph.ids.get(id) {
+                    graph.nodes[i].settled_traits = Some(settled);
                     graph.has_incomplete_mixins = true;
                 }
             }
@@ -239,19 +245,27 @@ impl<'a> Graph<'a> {
         graph
     }
 
-    pub(super) fn trait_definitions(&self) -> &[usize] {
-        self.trait_definitions.get_or_init(|| {
-            self.nodes[..self.root_count]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, node)| {
-                    node.traits
-                        .as_ref()?
-                        .contains_key(super::TRAIT)
-                        .then_some(i)
-                })
-                .collect()
-        })
+    pub(super) fn possible_traits(&self, source: usize) -> impl Iterator<Item = usize> + '_ {
+        let node = &self.nodes[source];
+        self.trait_definitions
+            .get_or_init(|| {
+                self.nodes[..self.root_count]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, node)| {
+                        node.traits
+                            .as_ref()?
+                            .contains_key(super::TRAIT)
+                            .then_some(i)
+                    })
+                    .collect()
+            })
+            .iter()
+            .copied()
+            .filter(|&i| {
+                node.traits.is_none()
+                    || matches!(&self.nodes[i].id, VertexId::Known(id) if node.may_inherit(id))
+            })
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
@@ -268,6 +282,7 @@ impl<'a> Graph<'a> {
             id,
             kind,
             traits: traits.map(Cow::Borrowed),
+            settled_traits: None,
             required_trait: None,
             version: None,
             unresolved_member: false,

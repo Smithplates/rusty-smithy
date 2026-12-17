@@ -889,7 +889,7 @@ pub(super) fn inherit_shape_traits(
             continue;
         };
         let mut inherited = InheritedTraits::new();
-        let mut constraints = ProvisionalConstraints::default();
+        let mut provisional = ProvisionalTraits::default();
         for &Parent {
             id: parent,
             blocks_markers,
@@ -897,26 +897,27 @@ pub(super) fn inherit_shape_traits(
         } in parents[id].iter().filter(|edge| !edge.cyclic)
         {
             let Some(parent_kind) = keyword(parent) else {
-                constraints.missing(&include);
+                provisional.missing_parent(&include);
                 continue;
             };
             let marker = exclusions.get(parent);
             if matches!(marker, Some(MixinMarker::Unresolved)) && parent_kind == local_kind {
-                constraints.missing(&include);
+                provisional.missing_parent(&include);
             }
             if let Some(MixinMarker::Valid(local)) = marker
                 && let Ok(values) =
                     check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
             {
-                let exports = |id: &str| {
-                    include(id)
-                        && !local.contains(id)
+                let exported = |id: &str| {
+                    !local.contains(id)
                         && (!blocks_markers || !operation::is_relationship_trait(id))
                 };
+                let exports = |id: &str| include(id) && exported(id);
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
-                constraints.inherit(parent, Some(values), sources, exports);
+                provisional.inherit(parent, Some(values), sources, exports);
+                provisional.inherit_exports(parent, values, sources, local, exported);
                 if let Some(uncertain) = sources.uncertain_exports.get(parent) {
-                    constraints.missing(|id| {
+                    provisional.missing(|id| {
                         include(id)
                             && uncertain.contains(id)
                             && (values.contains_key(id)
@@ -932,7 +933,7 @@ pub(super) fn inherit_shape_traits(
             }
         }
         let inherited = resolve_inherited_traits(id, inherited, traits.get(id), sources);
-        constraints.finish(id, traits.get(id), sources);
+        provisional.finish(id, traits.get(id), sources);
         inherited.apply(id, traits, sources);
     }
 }
@@ -1592,7 +1593,7 @@ impl Inheritance<'_> {
             })
             .collect();
         for member in shape.members() {
-            let mut constraints = ProvisionalConstraints::default();
+            let mut constraints = ProvisionalTraits::default();
             for (position, (parent, fields)) in parents.iter().enumerate() {
                 if self.last_missing_parent == Some(position) {
                     constraints.missing(|_| true);
@@ -1619,11 +1620,49 @@ impl Inheritance<'_> {
 }
 
 #[derive(Default)]
-struct ProvisionalConstraints(HashSet<&'static str>);
+struct ProvisionalTraits {
+    constraints: HashSet<&'static str>,
+    settled: Option<HashSet<String>>,
+}
 
-impl ProvisionalConstraints {
+impl ProvisionalTraits {
+    fn missing_parent(&mut self, include: impl Fn(&str) -> bool) {
+        self.missing(include);
+        self.settled = Some(HashSet::new());
+    }
+
+    // A later open parent can replace any earlier value except a settled
+    // absence or a non-exported trait. Known exports settle their own keys.
+    fn inherit_exports(
+        &mut self,
+        parent: &str,
+        values: &Traits,
+        sources: &ValidationSources,
+        local: &HashSet<String>,
+        exported: impl Fn(&str) -> bool,
+    ) {
+        let parent_settled = sources.settled_traits.get(parent);
+        if let Some(known) = parent_settled {
+            if let Some(settled) = &mut self.settled {
+                settled.retain(|id| !exported(id) || known.contains(id));
+            } else {
+                self.settled = Some(known.union(local).cloned().collect());
+            }
+        }
+        if let Some(settled) = &mut self.settled {
+            settled.extend(
+                values
+                    .keys()
+                    .filter(|id| {
+                        exported(id) && parent_settled.is_none_or(|known| known.contains(*id))
+                    })
+                    .cloned(),
+            );
+        }
+    }
+
     fn missing(&mut self, include: impl Fn(&str) -> bool) {
-        self.0
+        self.constraints
             .extend(CONSTRAINTS.into_iter().filter(|id| include(id)));
     }
 
@@ -1638,24 +1677,37 @@ impl ProvisionalConstraints {
         let provisional = sources.provisional_constraints.get(parent);
         for id in CONSTRAINTS.into_iter().filter(|id| include(id)) {
             if provisional.is_some_and(|traits| traits.contains(id)) {
-                let _ = self.0.insert(id);
+                let _ = self.constraints.insert(id);
             } else if status.has_failed(id) || values.is_some_and(|values| values.contains_key(id))
             {
-                let _ = self.0.remove(id);
+                let _ = self.constraints.remove(id);
             }
         }
     }
 
     fn finish(mut self, target: &str, local: Option<&Traits>, sources: &mut ValidationSources) {
+        if let Some(mut settled) = self.settled {
+            // Relationship traits inherited in the first pass are not local.
+            let inherited = sources.inherited.get(target);
+            settled.extend(
+                local
+                    .into_iter()
+                    .flat_map(Traits::keys)
+                    .filter(|id| inherited.is_none_or(|ids| !ids.contains(*id)))
+                    .cloned(),
+            );
+            let _ = settled.insert(MIXIN.into());
+            drop(sources.settled_traits.insert(target.into(), settled));
+        }
         let status = sources.constraint_status(target);
-        self.0.retain(|id| {
+        self.constraints.retain(|id| {
             !status.has_failed(id) && !local.is_some_and(|local| local.contains_key(*id))
         });
-        if !self.0.is_empty() {
+        if !self.constraints.is_empty() {
             drop(
                 sources
                     .provisional_constraints
-                    .insert(target.into(), self.0),
+                    .insert(target.into(), self.constraints),
             );
         }
     }

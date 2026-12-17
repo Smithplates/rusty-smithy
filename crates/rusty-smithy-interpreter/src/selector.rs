@@ -1,7 +1,7 @@
 //! Trait targets are the *outputs* of selectors over the complete model.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry};
 use std::rc::Rc;
 
 use crate::aggregate::STRING_TARGET_KINDS;
@@ -1263,15 +1263,13 @@ impl Graph<'_> {
                 } else {
                     self.advance_graph(step, Rc::new(Matches::from([state.0])), Goal::Set)
                 };
-                // The marker is guaranteed, but a missing mixin may carry
-                // other traits. Probe them only when testing possible paths.
+                // Optional inherited traits contribute only possible edges.
                 if matches!(evidence, Evidence::Possible | Evidence::MixinPossible)
-                    && self.nodes[state.0].requires_trait(MIXIN)
+                    && self.nodes[state.0].has_open_traits()
                     && let Step::Neighbor(false, labels) = step
                     && labels.contains(&"trait")
                 {
-                    Rc::make_mut(&mut output.local)
-                        .extend(self.trait_definitions().iter().copied());
+                    Rc::make_mut(&mut output.local).extend(self.possible_traits(state.0));
                 }
                 for (root, seed) in output.fixed {
                     let (sources, _) = roots.entry(root).or_insert_with(|| (States::new(), seed));
@@ -1377,7 +1375,7 @@ impl Graph<'_> {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
             Step::Attribute(attr) => attr
                 .matches(&self.nodes[i], None)
-                .unwrap_or(probe_mixins && self.nodes[i].requires_trait(MIXIN)),
+                .unwrap_or(probe_mixins && self.nodes[i].has_open_traits()),
             Step::Test(args) => args
                 .iter()
                 .any(|arg| arg.test(self, i, Goal::Exists, probe_mixins)),
@@ -1568,6 +1566,7 @@ fn constraint(traits: &Traits) -> Option<&str> {
 }
 
 pub(super) struct Recovery<'a> {
+    pub settled_traits: &'a HashMap<String, HashSet<String>>,
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
     pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
     pub missing_members: &'a BTreeMap<String, String>,
@@ -1614,6 +1613,7 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let recovery = Recovery {
+            settled_traits: &sources.settled_traits,
             missing_errors: &sources.io_uses.missing_errors,
             missing_members: &sources.missing_members,
             unavailable_mixins: &sources
