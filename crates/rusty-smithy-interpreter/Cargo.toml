@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 rusty-smithy-ast = { path = "../rusty-smithy-ast" }
+rusty-smithy-parser = { path = "../rusty-smithy-parser" }
 
 [lints]
 workspace = true

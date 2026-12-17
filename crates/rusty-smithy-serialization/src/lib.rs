@@ -7,8 +7,7 @@ mod json;
 use std::collections::HashSet;
 
 use rusty_smithy_interpreter::{
-    ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape, is_prelude_id,
-    prelude,
+    ENUM_VALUE, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -29,7 +28,7 @@ fn sorted_errors(operation: &ResolvedOperation) -> Vec<&str> {
     errors
 }
 
-fn validate_model(model: &Model) -> Result<(), String> {
+fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String> {
     model
         .validate_operation_targets()
         .map_err(|error| error.to_string())?;
@@ -40,7 +39,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
         };
         if !namespace.split('.').all(is_valid_identifier)
             || !is_valid_identifier(name)
-            || is_prelude_id(id)
+            || prelude::is_reserved_declaration(id)
         {
             return Err(format!("invalid user shape ID: {id}"));
         }
@@ -102,7 +101,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
         if !exists {
             return Err(format!("unknown trait target {target}"));
         }
-        if traits.is_empty() {
+        if traits.is_empty() && !allow_empty_traits {
             return Err(format!("empty trait set for {target}"));
         }
         for (id, value) in traits {

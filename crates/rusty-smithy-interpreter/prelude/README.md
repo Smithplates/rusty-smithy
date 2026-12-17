@@ -16,19 +16,26 @@ path of a checkout of `smithy-lang/smithy` at
 `4a9450b5a32d46e16cec876c0c1c0ec0948d593a`:
 
 ```bash
-set -eo pipefail
-work=$(mktemp -d)
-find "$smithy"/smithy-{model,utils,jmespath}/src/main/java -name '*.java' \
-  ! -name module-info.java > "$work/sources.txt"
-javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
-export CLASSPATH="$work/classes:$smithy/smithy-model/src/main/resources"
-catalog=crates/rusty-smithy-interpreter/prelude
-fixture=crates/integration-tests/fixtures/prelude
-java "$catalog/Catalog.java" > "$work/catalog.in"
-(cd "$fixture" && java CheckPrelude.java) > "$work/expected.txt"
-diff -u "$catalog/catalog.in" "$work/catalog.in"
-diff -u "$fixture/expected.txt" "$work/expected.txt"
-cargo test --locked -p integration-tests prelude::
+(
+  set -eo pipefail
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  work=$(cd "$scratch" >/dev/null && pwd -P)
+  (
+    cd "$smithy"
+    find smithy-{model,utils,jmespath}/src/main/java -name '*.java' \
+      ! -name module-info.java > "$work/sources.txt"
+    javac -encoding UTF-8 -d "$work/classes" @"$work/sources.txt"
+  )
+  export CLASSPATH="$work/classes:$smithy/smithy-model/src/main/resources"
+  catalog=crates/rusty-smithy-interpreter/prelude
+  fixture=crates/integration-tests/fixtures/prelude
+  java "$catalog/Catalog.java" > "$work/catalog.in"
+  (cd "./$fixture" && java CheckPrelude.java) > "$work/expected.txt"
+  diff -u "$catalog/catalog.in" "$work/catalog.in"
+  diff -u "$fixture/expected.txt" "$work/expected.txt"
+  cargo test --locked -p integration-tests prelude::
+)
 ```
 
 To regenerate, replace the two `diff` commands with `cp "$work/catalog.in" "$catalog/"`
@@ -41,6 +48,18 @@ update the resource SHA-256 and provenance in `Catalog.java` and this file.
 It checks same-namespace private targets and Java's `PrivateAccess` and
 `Target` errors. Rust excludes private shapes from implicit prelude lookup
 outside `smithy.api`; Java resolves them before checking access.
+
+For an unused `use smithy.api#TraitDiffRule` outside `smithy.api`,
+pinned Java 1.75.1 accepts the model without events. Rust emits
+`WARNING UnknownImport`: `assemble` stops, while `assemble_with_diagnostics`
+retains the model. If a member uses the import, Rust also emits `UnknownTarget`
+and drops the model; Java emits `PrivateAccess`.
+
+Within `smithy.api`, Rust resolves `TraitDiffRule` and its `$change` member but
+rejects `apply` with `ImmutablePrelude`. Pinned Java 1.75.1 reports both
+targets as unknown. Java accepts `@TraitDiffRule` on a shape in that namespace;
+Rust reports `NotATrait` because the prelude shape lacks `@trait`.
+
 Java accepts `metadata ref = TraitDiffRule` and `metadata ref = http$missing`;
 Rust requires public prelude roots and checks that referenced members exist.
 For `metadata ref = Missing`, both report `DANGER`: Rust emits

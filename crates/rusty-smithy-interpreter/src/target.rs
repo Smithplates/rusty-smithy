@@ -7,7 +7,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
     ResolvedShape, SourceRange, UNIT,
     aggregate::{Aggregate, Origin},
-    operation, root_case_collision,
+    is_indexed_declaration, operation, root_case_collision,
 };
 
 type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
@@ -52,24 +52,26 @@ impl<'a, 'd> Resolver<'a, 'd> {
     ) {
         let (fields, aggregate, rejected) = self.resolve_members(file, shape, diagnostics);
         let definition = match &shape.kind {
-            ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
-                properties,
-                file,
-                io_uses,
-                &mut |id, shape, diagnostics| {
-                    let (fields, aggregate, rejected) =
-                        self.resolve_members(file, shape, diagnostics);
-                    self.insert_shape(
-                        file.source,
-                        id,
-                        shape,
-                        ResolvedShape::Structure(fields),
-                        aggregate,
-                        rejected,
-                    );
-                },
-                diagnostics,
-            )),
+            ShapeKind::Operation { properties, .. } => {
+                ResolvedShape::Operation(operation::resolve(
+                    properties,
+                    file,
+                    io_uses,
+                    &mut |id, shape, diagnostics| {
+                        let (fields, aggregate, rejected) =
+                            self.resolve_members(file, shape, diagnostics);
+                        self.insert_shape(
+                            file,
+                            id,
+                            shape,
+                            ResolvedShape::Structure(fields),
+                            aggregate,
+                            rejected,
+                        );
+                    },
+                    diagnostics,
+                ))
+            }
             ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
             ShapeKind::Enum { kind, .. } => ResolvedShape::Enum(*kind, fields),
             ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
@@ -77,12 +79,12 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ShapeKind::Map { .. } => ResolvedShape::Map(fields),
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
-        self.insert_shape(file.source, id, shape, definition, aggregate, rejected);
+        self.insert_shape(file, id, shape, definition, aggregate, rejected);
     }
 
     fn insert_shape(
         &mut self,
-        source: &'a str,
+        file: &FileResolver<'_, 'a>,
         id: String,
         shape: &'a Shape,
         definition: ResolvedShape,
@@ -91,14 +93,13 @@ impl<'a, 'd> Resolver<'a, 'd> {
     ) {
         // Only the indexed named definition is checked. Keep inline descendants
         // of duplicates for diagnostics.
-        if let Some(&(_, declared_shape)) = self.declarations.get(&id)
-            && std::ptr::eq(declared_shape, shape)
+        if is_indexed_declaration(self.declarations.get(&id), file.file_index, shape)
             && let Entry::Vacant(entry) = self.model.shapes.entry(id)
         {
             aggregate.definition = Some((entry.key().clone(), Origin::Named(shape, rejected)));
             let _ = entry.insert(definition);
         }
-        self.ordered.push((source, aggregate));
+        self.ordered.push((file.source, aggregate));
     }
 
     fn resolve_members(
@@ -112,7 +113,14 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let mut aggregate = Aggregate::default();
         let mut rejected = Vec::new();
         for (index, member) in members.iter().enumerate() {
-            let (target, is_rejected, inline) = self.resolve(file, &member.target, 0, diagnostics);
+            let (target, is_rejected, inline) = if matches!(member.target, Target::EnumValue(_))
+                && !matches!(shape.kind, ShapeKind::Enum { .. })
+            {
+                // Preserve a malformed member without inventing a Unit edge.
+                (String::new(), true, Aggregate::default())
+            } else {
+                self.resolve(file, &member.target, 0, diagnostics)
+            };
             aggregate.add_inline(index, inline);
             if is_rejected {
                 rejected.push(index);
@@ -125,7 +133,12 @@ impl<'a, 'd> Resolver<'a, 'd> {
         (fields, aggregate, rejected)
     }
 
-    fn reserve(&mut self, id: &str, source: &'a str, span: &'a Range<usize>) -> Option<Diagnostic> {
+    fn reserve(
+        &mut self,
+        id: &str,
+        file: &FileResolver<'_, 'a>,
+        span: &'a Range<usize>,
+    ) -> Option<Diagnostic> {
         // An exact generated ID is already interned. Named IDs always take precedence.
         if self.origins.contains_key(id) {
             return None;
@@ -135,17 +148,17 @@ impl<'a, 'd> Resolver<'a, 'd> {
         } else if let Some(previous) = root_case_collision(id, &mut self.folded_ids) {
             previous
         } else {
-            let _ = self.origins.insert(id.to_owned(), (source, span));
+            let _ = self.origins.insert(id.to_owned(), (file.source, span));
             return None;
         };
         let related = self
             .declarations
             .get(&previous)
-            .map(|&(file, shape)| (file, &shape.name.span))
+            .map(|&(index, shape)| (file.files[index].0, &shape.name.span))
             .or_else(|| self.origins.get(&previous).copied());
         Some(Diagnostic {
             kind: DiagnosticKind::DuplicateShape(id.to_owned()),
-            primary: SourceRange::new(source, span),
+            primary: SourceRange::new(file.source, span),
             related: related.map(|(file, original)| SourceRange::new(file, original)),
         })
     }
@@ -161,7 +174,12 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let (first, second, span) = match target {
             Target::EnumValue(_) => return (UNIT.into(), false, aggregate),
             Target::Absolute(text) | Target::Relative(text) => {
-                let (id, rejected) = file.resolve_member_target(text, diagnostics);
+                let (id, rejected) = file.resolve_member_target(
+                    text,
+                    matches!(target, Target::Absolute(_)),
+                    depth != 0,
+                    diagnostics,
+                );
                 return (id, rejected, aggregate);
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
@@ -192,7 +210,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             ResolvedShape::List(members)
         };
         let id = synthetic_id(file.namespace, &shape);
-        if complete && let Some(diagnostic) = self.reserve(&id, file.source, span) {
+        if complete && let Some(diagnostic) = self.reserve(&id, file, span) {
             diagnostics.push(diagnostic);
             complete = false;
         }

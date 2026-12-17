@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::{EnumKind, Shape, SimpleType, Target};
+use rusty_smithy_ast::{Shape, SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
 use crate::{
@@ -8,6 +8,7 @@ use crate::{
 };
 
 use crate::defaults::ID as DEFAULT;
+const REQUIRED: &str = "smithy.api#required";
 
 pub(super) enum Origin<'a> {
     // Rejected member indices in syntax order, including inline operation I/O.
@@ -250,21 +251,28 @@ impl Model {
         errors
     }
 
+    fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
+        self.shapes.get(target).filter(|_| !self.is_trait(target))
+    }
+
     // Leave unresolved and forbidden targets to the resolution diagnostic.
+    fn member_target_kind(&self, namespace: &str, target: &str) -> Option<&'static str> {
+        self.user_data_target(target)
+            .filter(|_| !self.is_operation_or_io(target))
+            .map(ResolvedShape::keyword)
+            .or_else(|| prelude::member_target_from(target, namespace).map(|shape| shape.kind))
+    }
+
     pub(super) fn is_invalid_structure_default_target(
         &self,
         namespace: &str,
         target: &str,
     ) -> bool {
-        self.shapes.get(target).map_or_else(
-            || {
-                prelude::member_target_from(target, namespace).is_some_and(|shape| {
-                    !matches!(shape.kind, "list" | "map" | "enum" | "intEnum")
-                        && SimpleType::from_keyword(shape.kind).is_none()
-                })
-            },
-            |shape| matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_)),
-        )
+        self.member_target_kind(namespace, target)
+            .is_some_and(|kind| {
+                !matches!(kind, "list" | "map" | "enum" | "intEnum")
+                    && SimpleType::from_keyword(kind).is_none()
+            })
     }
 
     fn non_string_target<'target>(
@@ -281,19 +289,9 @@ impl Model {
                 _ => None,
             };
         }
-        let is_non_string = match self.shapes.get(target) {
-            Some(shape) => {
-                !self.is_trait(target)
-                    && !matches!(
-                        shape,
-                        ResolvedShape::Simple(SimpleType::String)
-                            | ResolvedShape::Enum(EnumKind::String, _)
-                    )
-            }
-            None => prelude::member_target_from(target, namespace)
-                .is_some_and(|shape| !matches!(shape.kind, "string" | "enum")),
-        };
-        is_non_string.then_some(target)
+        self.member_target_kind(namespace, target)
+            .filter(|kind| !matches!(*kind, "string" | "enum"))
+            .map(|_| target)
     }
 
     fn invalid_recursions(&self, rejected_members: &HashMap<&str, &[usize]>) -> BTreeSet<&str> {
@@ -317,7 +315,7 @@ impl Model {
                         fields.iter().enumerate().find(|(_, m)| m.name == name)
                         && !is_rejected(index)
                         && matches!(
-                            self.shapes.get(&field.target),
+                            self.user_data_target(&field.target),
                             Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
                         )
                     {
@@ -331,7 +329,7 @@ impl Model {
                         if is_rejected(index) || !is_required(traits) {
                             continue;
                         }
-                        match self.shapes.get(&field.target) {
+                        match self.user_data_target(&field.target) {
                             Some(ResolvedShape::Structure(_)) => {
                                 edges.entry(id).or_default().push(&field.target);
                             }
@@ -355,7 +353,7 @@ impl Model {
                     for (index, field) in fields.iter().enumerate() {
                         if is_rejected(index)
                             || !matches!(
-                                self.shapes.get(&field.target),
+                                self.user_data_target(&field.target),
                                 Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
                             )
                         {
@@ -451,5 +449,5 @@ fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet
 }
 
 fn is_required(traits: Option<&Traits>) -> bool {
-    traits.is_some_and(|traits| traits.contains_key("smithy.api#required"))
+    traits.is_some_and(|traits| traits.contains_key(REQUIRED))
 }

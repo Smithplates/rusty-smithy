@@ -51,16 +51,15 @@ fn invalid_data(message: String) -> io::Error {
 /// Read a Smithy 2.0 JSON AST into the resolved model.
 ///
 /// Accepts versions `"2"` and `"2.0"` and preserves member order, array
-/// order and node number spellings. Empty trait sets are omitted.
+/// order and node number spellings. External applications merge after inline
+/// traits. Empty trait sets are omitted.
 ///
 /// # Errors
 ///
 /// Returns an error for invalid JSON, duplicate keys, unsupported model
 /// syntax, invalid shape IDs or targets, or the raw JSON codec's reserved key.
 pub fn from_json_ast(json: &str) -> Result<Model, String> {
-    let model = decode::read(json)?;
-    crate::validate_model(&model)?;
-    Ok(model)
+    decode::read(json)
 }
 
 /// Read a complete UTF-8 JSON AST into memory and decode it with [`from_json_ast`].

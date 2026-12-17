@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use rusty_smithy_ast::{OperationIo, OperationPropertyKind as Property, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, ResolvedOperation, ResolvedShape, assemble, assemble_with_diagnostics,
+    DiagnosticKind, MetadataValue, ResolvedOperation, ResolvedShape, assemble,
+    assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -17,7 +20,7 @@ fn preserves_order_spans_and_inline_syntax() {
     let StatementKind::Shape(shape) = &document.statements.last().unwrap().kind else {
         panic!()
     };
-    let ShapeKind::Operation(properties) = &shape.kind else {
+    let ShapeKind::Operation { properties, .. } = &shape.kind else {
         panic!()
     };
     let [errors, output, input] = properties.as_slice() else {
@@ -83,6 +86,10 @@ fn rejects_property(body: &str, token: &str, message: &str) {
 #[test_case("output: I", "structure I {}\napply I @input", "output", "I"; "late input marker")]
 #[test_case("input := @output {}", "", "input", "input"; "opposite inline marker")]
 #[test_case("input: T", "@trait structure T {}", "input", "T"; "trait definition")]
+#[test_case("input: T", "@mixin structure T {}", "input", "T"; "named mixin input")]
+#[test_case("output: T", "structure T {}\napply T @mixin", "output", "T"; "applied mixin output")]
+#[test_case("errors: [T]", "@mixin @error(\"client\") structure T {}", "errors", "T"; "mixin error")]
+#[test_case("input := @mixin {}", "", "input", "input"; "inline mixin input")]
 fn invalid_relationship(body: &str, extra: &str, role: &str, token: &str) {
     let source = format!("{HEADER}operation O {{ {body} }}\n{extra}");
     let document = parse_document(&source).unwrap();
@@ -251,6 +258,321 @@ fn operation_private_prelude_visibility(namespace: &str, visible: bool) {
     }
 }
 
+#[test_case("input: T", "@private\nstructure T {}", true; "annotated private input")]
+#[test_case("output: T", "structure T {}\napply T @private", true; "applied private output")]
+#[test_case("errors: [T]", "@error(\"client\") structure T {}\napply T @private", true; "applied private error")]
+#[test_case("input: T", "@private\nstructure T {}", false; "local private input")]
+#[test_case("output: T", "structure T {}\napply T @private", false; "local private output")]
+#[test_case("errors: [T]", "@private @error(\"client\") structure T {}", false; "local private error")]
+fn operation_private_user_visibility(body: &str, definition: &str, external: bool) {
+    let types = parse_document(&format!("namespace types\n{definition}")).unwrap();
+    let source = format!("namespace types\noperation O {{ {body} }}");
+    let local = parse_document(&source).unwrap();
+    let local_model = assemble(&[("api", &local), ("types", &types)]).unwrap();
+    let json = to_json_ast(&local_model).unwrap();
+    if !external {
+        assert_eq!(from_json_ast(&json).unwrap(), local_model);
+        return;
+    }
+
+    let source = format!("{HEADER}use types#T\noperation O {{ {body} }}");
+    let api = parse_document(&source).unwrap();
+    let kind = DiagnosticKind::UnknownTarget("types#T".into());
+    let report = assemble_with_diagnostics(&[("api", &api), ("types", &types)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.kind, kind);
+    assert_eq!(&source[finding.primary.span.clone()], "T");
+    assert!(report.model.is_none());
+    assert_eq!(
+        from_json_ast(&json.replace("types#O", "ns#O")).unwrap_err(),
+        kind.to_string()
+    );
+}
+
+#[test_case("input", "@input"; "duplicate does not claim input")]
+#[test_case("output", "@output"; "duplicate does not claim output")]
+fn discarded_operation_does_not_claim_dedicated_io(role: &str, marker: &str) {
+    let first = parse_document(&format!("{HEADER}operation O {{}}")).unwrap();
+    let second = parse_document(&format!(
+        "{HEADER}operation O {{ {role}: T }}\noperation P {{ {role}: T }}\n{marker} structure T {{}}"
+    ))
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("first", &first), ("second", &second)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.kind, DiagnosticKind::DuplicateShape("ns#O".into()));
+}
+
+#[test_case(
+    &format!("{HEADER}operation O {{}}\noperation O {{ input := {{}} }}\nstructure OInput {{}}"),
+    &DiagnosticKind::DuplicateShape("ns#O".into());
+    "duplicate user operation"
+)]
+#[test_case(
+    "$version: \"2\"\nnamespace smithy.api\noperation unit { input := {} }\nstructure unitInput {}",
+    &DiagnosticKind::ShapeCaseCollision("smithy.api#unit".into(), "smithy.api#Unit".into());
+    "reserved prelude case variant"
+)]
+fn discarded_operation_does_not_declare_inline_io(source: &str, expected: &DiagnosticKind) {
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(&finding.kind, expected);
+}
+
+#[test_case("input", "ReadInput"; "colliding inline input")]
+#[test_case("output", "ReadOutput"; "colliding inline output")]
+fn discarded_inline_io_does_not_resolve_members_or_claim_target(role: &str, name: &str) {
+    let types_source = format!("{HEADER}@{role} structure {name} {{}}");
+    let api_source = format!(
+        "{HEADER}operation Read {{ {role} := {{ bad: Missing }} }}\noperation Real {{ {role}: {name} }}"
+    );
+    let types = parse_document(&types_source).unwrap();
+    let api = parse_document(&api_source).unwrap();
+    let report = assemble_with_diagnostics(&[("types", &types), ("api", &api)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::DuplicateShape(format!("ns#{name}"))
+    );
+    assert_eq!(finding.primary.source, "api");
+    assert_eq!(&api_source[finding.primary.span.clone()], role);
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(related.source, "types");
+    assert_eq!(&types_source[related.span.clone()], name);
+}
+
+#[test_case("input", "Unit", "output: T"; "duplicate named input")]
+#[test_case("output", "Unit", "input := { bad: Missing }"; "duplicate inline output")]
+#[test_case("errors", "[]", "input: Missing"; "duplicate errors list")]
+fn public_ast_rejects_duplicate_operation_properties(
+    role: &'static str,
+    first: &str,
+    second: &str,
+) {
+    let source = format!(
+        "{HEADER}operation O {{\n    {role}: {first}\n    {second}\n}}\nstructure T {{}}\nstructure OInput {{}}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements[2].kind else {
+        panic!()
+    };
+    let ShapeKind::Operation { properties, .. } = &mut shape.kind else {
+        panic!()
+    };
+    let value = match &properties[1].kind {
+        Property::Input(io) | Property::Output(io) => io.clone(),
+        Property::Errors(_) => panic!(),
+    };
+    properties[1].kind = match properties[0].kind {
+        Property::Input(_) => Property::Input(value),
+        Property::Output(_) => Property::Output(value),
+        Property::Errors(_) => {
+            let OperationIo::Named(target) = value else {
+                panic!()
+            };
+            Property::Errors(vec![target])
+        }
+    };
+    let duplicate = properties[1].span.clone();
+    let original = properties[0].span.clone();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::DuplicateOperationProperty(role)
+    );
+    assert_eq!(finding.primary.span, duplicate);
+    assert_eq!(finding.related.as_ref().unwrap().span, original);
+    assert_eq!(assemble(&files).unwrap_err().span, duplicate);
+}
+
+#[test]
+fn keeps_operation_body_documentation_and_dangling_warnings() {
+    let source = format!(
+        "{HEADER}operation O {{\n    /// Property note\n    input: Unit\n    /// Trailing note\n}}\n\
+         /// Next shape\nstructure Next {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let [_, _, operation, next_comment, next_shape] = doc.statements.as_slice() else {
+        panic!("{:?}", doc.statements)
+    };
+    let StatementKind::Shape(shape) = &operation.kind else {
+        panic!()
+    };
+    let ShapeKind::Operation { documentation, .. } = &shape.kind else {
+        panic!()
+    };
+    assert_eq!(
+        documentation
+            .iter()
+            .map(|line| line.value.as_str())
+            .collect::<Vec<_>>(),
+        ["/// Property note", "/// Trailing note"]
+    );
+    assert!(
+        matches!(&next_comment.kind, StatementKind::Documentation(line) if line == "/// Next shape")
+    );
+    assert!(matches!(&next_shape.kind, StatementKind::Shape(shape)
+            if shape.annotations.documentation.as_ref().unwrap().value == "Next shape"));
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_some());
+    let [property, trailing] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(property.kind, DiagnosticKind::DanglingDocumentation);
+    assert_eq!(trailing.kind, DiagnosticKind::DanglingDocumentation);
+    assert_eq!(documentation[0].span, property.primary.span);
+    assert_eq!(documentation[1].span, trailing.primary.span);
+    assert_eq!(&source[property.primary.span.clone()], "/// Property note");
+    assert_eq!(&source[trailing.primary.span.clone()], "/// Trailing note");
+}
+
+#[test_case("input"; "request documentation")]
+#[test_case("output"; "response documentation")]
+fn keeps_inline_documentation_inside_operation(role: &str) {
+    let source = format!(
+        "{HEADER}operation O {{ {role} :=\n    /// First\n    /// Second\n    @sensitive {{}}\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let [_, _, statement] = doc.statements.as_slice() else {
+        panic!("{:?}", doc.statements)
+    };
+    let StatementKind::Shape(shape) = &statement.kind else {
+        panic!()
+    };
+    let ShapeKind::Operation {
+        properties,
+        documentation,
+    } = &shape.kind
+    else {
+        panic!()
+    };
+    assert_eq!(documentation.as_slice(), []);
+    let (Property::Input(OperationIo::Inline(shape))
+    | Property::Output(OperationIo::Inline(shape))) = &properties[0].kind
+    else {
+        panic!()
+    };
+    let ShapeKind::Structure { documentation, .. } = &shape.kind else {
+        panic!()
+    };
+    assert_eq!(
+        documentation
+            .iter()
+            .map(|doc| doc.value.as_str())
+            .collect::<Vec<_>>(),
+        ["/// First", "/// Second"]
+    );
+    let model = assemble(&[("api", &doc)]).unwrap();
+    assert_eq!(
+        model.traits[&format!("ns#{}", shape.name.value)]["smithy.api#documentation"],
+        MetadataValue::String("First\nSecond".into())
+    );
+}
+
+#[test]
+fn explicit_inline_marker_conflict_follows_unknown_trait() {
+    let source = format!(r#"{HEADER}operation O {{ input := @Missing @input("bad") {{}} }}"#);
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(&source[first.span], "Missing");
+    let report = assemble_with_diagnostics(&files);
+    let [unknown, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTrait("ns#Missing".into())
+    );
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: "ns#OInput".into(),
+            trait_id: "smithy.api#input".into(),
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], r#"@input("bad")"#);
+    assert_eq!(
+        &source[conflict.related.as_ref().unwrap().span.clone()],
+        "input"
+    );
+}
+
+#[test_case("input", "OInput", true; "input apply first")]
+#[test_case("input", "OInput", false; "input declaration first")]
+#[test_case("output", "OOutput", true; "output apply first")]
+#[test_case("output", "OOutput", false; "output declaration first")]
+fn cross_file_inline_marker_conflict_points_to_apply(
+    role: &str,
+    target: &str,
+    is_apply_first: bool,
+) {
+    let annotation = format!(r#"@{role}("bad")"#);
+    let apply = format!("{HEADER}apply {target} {annotation}");
+    let operation = format!("{HEADER}operation O {{ {role} := {{}} }}");
+    let apply_doc = parse_document(&apply).unwrap();
+    let operation_doc = parse_document(&operation).unwrap();
+    let mut files = [("apply", &apply_doc), ("operation", &operation_doc)];
+    if !is_apply_first {
+        files.reverse();
+    }
+
+    let report = assemble_with_diagnostics(&files);
+    let [conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict {
+            target: format!("ns#{target}"),
+            trait_id: format!("smithy.api#{role}"),
+        }
+    );
+    assert_eq!(conflict.primary.source, "apply");
+    assert_eq!(&apply[conflict.primary.span.clone()], annotation);
+    let related = conflict.related.as_ref().unwrap();
+    assert_eq!(related.source, "operation");
+    assert_eq!(&operation[related.span.clone()], role);
+
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.source, conflict.primary.source);
+    assert_eq!(first.span, conflict.primary.span);
+}
+
+#[test_case(true, ["apply", "inline"]; "apply first")]
+#[test_case(false, ["inline", "apply"]; "declaration first")]
+fn other_inline_traits_merge_in_file_order(is_apply_first: bool, expected: [&str; 2]) {
+    let apply = parse_document(&format!(
+        r#"{HEADER}apply OInput {{ @input @tags(["apply"]) }}"#
+    ))
+    .unwrap();
+    let operation = parse_document(&format!(
+        r#"{HEADER}operation O {{ input := @tags(["inline"]) {{}} }}"#
+    ))
+    .unwrap();
+    let mut files = [("apply", &apply), ("operation", &operation)];
+    if !is_apply_first {
+        files.reverse();
+    }
+    let model = assemble(&files).unwrap();
+    assert_eq!(
+        model.traits["ns#OInput"]["smithy.api#tags"],
+        MetadataValue::Array(expected.map(|tag| MetadataValue::String(tag.into())).into())
+    );
+}
+
 #[test_case("input := { bad: First } output: Second"; "inline before named")]
 #[test_case("errors: [First] output := { bad: Second }"; "error before inline")]
 #[test_case("output := { bad: First } input := { bad: Second }"; "reversed inline roles")]
@@ -352,6 +674,44 @@ fn rejects_json_relationship(field: &str, reason: &str) {
     let json = format!(r#"{{"smithy":"2.0","shapes":{{"ns#O":{{"type":"operation",{field}}}}}}}"#);
     let error = from_json_ast(&json).unwrap_err();
     assert!(error.contains(reason), "{error}");
+}
+
+#[test_case("input", r#""input":{"target":"ns#T"}"#, ""; "mixin input")]
+#[test_case("output", r#""output":{"target":"ns#T"}"#, ""; "mixin output")]
+#[test_case("errors", r#""errors":[{"target":"ns#T"}]"#, r#""smithy.api#error":"client""#; "mixin error")]
+fn json_reader_and_both_writers_reject_mixin_targets(role: &str, field: &str, marker: &str) {
+    let json = |traits: &str| {
+        format!(
+            r#"{{"smithy":"2.0","shapes":{{"ns#O":{{"type":"operation",{field}}},"ns#T":{{"type":"structure","members":{{}},"traits":{{{traits}}}}}}}}}"#
+        )
+    };
+    let mut model = from_json_ast(&json(marker)).unwrap();
+    let trait_id = "smithy.api#mixin".into();
+    let value = MetadataValue::Object(BTreeMap::new());
+    assert!(
+        model
+            .traits
+            .entry("ns#T".into())
+            .or_default()
+            .insert(trait_id, value)
+            .is_none()
+    );
+    let separator = if marker.is_empty() { "" } else { "," };
+    let mixed = json(&format!(r#"{marker}{separator}"smithy.api#mixin":{{}}"#));
+    assert_eq!(
+        from_json_ast(&mixed).unwrap_err(),
+        format!("invalid operation {role} target ns#T")
+    );
+    assert!(
+        to_json_ast(&model)
+            .unwrap_err()
+            .contains(&format!("invalid operation {role} target ns#T"))
+    );
+    assert!(
+        to_idl(&model)
+            .unwrap_err()
+            .contains(&format!("invalid operation {role} target ns#T"))
+    );
 }
 
 #[test]

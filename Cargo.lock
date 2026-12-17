@@ -211,6 +211,7 @@ name = "rusty-smithy-interpreter"
 version = "0.1.0"
 dependencies = [
  "rusty-smithy-ast",
+ "rusty-smithy-parser",
 ]
 
 [[package]]

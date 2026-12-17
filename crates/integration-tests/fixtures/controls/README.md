@@ -28,6 +28,9 @@ Deliberate differences:
 - Java warns on unknown controls and reports `DANGER` for `Missing` in
   `$unknown: [Missing]`. Rust follows the [control rule](https://smithy.io/2.0/spec/idl.html#control-section):
   parse the node but ignore its contents during assembly.
+- With `"2.0"` and `$operationInputSuffix: Missing` on line 2, Java reports
+  `DANGER SyntacticShapeIdTarget` at 2:24. Rust uses the source spelling
+  `Missing` as the suffix and assembles successfully.
 - Java rejects `metadata a = #hex "01"` under `"2.0"` but produces `"AQ=="`
   under `"2"` and `"2.1"`. Rust selects 2.0 for `"2"` and omitted versions,
   rejects tagged literals in both, and rejects explicit `"2.1"` at the version.

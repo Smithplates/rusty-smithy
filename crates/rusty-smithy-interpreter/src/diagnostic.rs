@@ -82,6 +82,8 @@ pub enum DiagnosticKind {
     UnknownTarget(String),
     /// Member targeting an operation or dedicated input/output.
     InvalidMemberTarget(String),
+    /// Repeated operation property in an IDL document.
+    DuplicateOperationProperty(&'static str),
     /// An operation property targets an ineligible shape.
     InvalidOperationTarget {
         /// Property keyword.
@@ -105,6 +107,10 @@ pub enum DiagnosticKind {
     EmptyEnum(String),
     /// An enum or intEnum member targets a shape other than `smithy.api#Unit`.
     InvalidEnumTarget(String),
+    /// A non-enum member uses enum value syntax in the IDL AST.
+    UnexpectedEnumValue(String),
+    /// An enum member uses index shorthand in the IDL AST.
+    UnexpectedEnumIndex(String),
     /// A member ID differs from another only in ASCII case.
     MemberCaseCollision(String),
     /// The default trait cannot apply to this shape or member.
@@ -185,6 +191,9 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "operation or dedicated input/output {id} cannot be a member target"
             ),
+            Self::DuplicateOperationProperty(property) => {
+                write!(f, "duplicate operation property {property}")
+            }
             Self::InvalidOperationTarget { property, target } => {
                 write!(f, "invalid operation {property} target {target}")
             }
@@ -198,6 +207,8 @@ impl fmt::Display for DiagnosticKind {
             Self::EmptyUnion(id) => write!(f, "union {id} requires at least one member"),
             Self::EmptyEnum(id) => write!(f, "expected enum member in {id}"),
             Self::InvalidEnumTarget(id) => write!(f, "expected {} target for {id}", crate::UNIT),
+            Self::UnexpectedEnumValue(id) => write!(f, "enum value syntax cannot apply to {id}"),
+            Self::UnexpectedEnumIndex(id) => write!(f, "member index shorthand cannot apply to {id}"),
             Self::MemberCaseCollision(id) => write!(f, "case-insensitive member ID collision: {id}"),
             Self::InvalidDefaultTarget(id) => write!(f, "smithy.api#default cannot apply to {id}"),
             Self::InvalidMapKey(id) => write!(f, "map key must target a string, found {id}"),
