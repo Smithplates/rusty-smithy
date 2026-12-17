@@ -352,6 +352,14 @@ pub(super) fn validate<'a, E>(
 
 const MAX_WITNESSES: usize = 8;
 
+fn selection_layer(shape: &Shape) -> &'static str {
+    match shape.kind {
+        // List members and map values participate in the same recursion graph.
+        ShapeKind::List { .. } | ShapeKind::Map { .. } => "collection",
+        _ => shape.kind.keyword(),
+    }
+}
+
 // Each document claims every contested ID it declares, even if its
 // declaration was first, identical to the first, or has no outgoing edges.
 fn witnesses(
@@ -368,7 +376,7 @@ fn witnesses(
                 .flat_map(operation::definitions)
                 .filter_map(|(shape, _)| {
                     let &id = conflicts.get(format!("{ns}#{}", shape.name.value).as_str())?;
-                    let _ = kinds.entry(id).or_default().insert(shape.kind.keyword());
+                    let _ = kinds.entry(id).or_default().insert(selection_layer(shape));
                     Some(id)
                 })
                 .collect()
@@ -403,7 +411,7 @@ fn witnesses(
         // available. Within a contested layer take the whole file, including
         // unique owners that could otherwise supply a phantom back edge.
         let include = |file: usize, shape: &Shape| {
-            selected[file] || !layers[file].contains(shape.kind.keyword())
+            selected[file] || !layers[file].contains(selection_layer(shape))
         };
         let mut folded = HashMap::new();
         let Ok(mut declarations) =
@@ -534,7 +542,7 @@ pub(super) fn compare(
                 declarations,
                 &expansion.origins,
                 rejected,
-                |parent| composition.local_mixins.definition(parent, file_index),
+                (composition.local_mixins, file_index),
             );
         }
         model.check_candidate_aggregate(
@@ -554,9 +562,7 @@ pub(super) fn compare(
             || !canonical.is_equivalent(&definition, (rejections, &candidate_rejections))
         {
             let names = cases.entry(id.clone()).or_insert_with(|| {
-                canonical_spellings(canonical, |name| {
-                    expansion.target_range(&format!("{id}${name}"), declarations, rejected)
-                })
+                canonical_spellings(&id, canonical, expansion, declarations, rejected)
             });
             check_cases(
                 &id,
@@ -601,22 +607,36 @@ fn check_candidate_entities(
     );
 }
 
+type Spellings = HashMap<String, (String, SourceRange, bool)>;
+
 fn canonical_spellings(
+    id: &str,
     shape: &ResolvedShape,
-    location: impl Fn(&str) -> SourceRange,
-) -> HashMap<String, (String, SourceRange)> {
+    expansion: &mixins::Expansion<'_>,
+    declarations: &Declarations<'_>,
+    rejected: &HashSet<String>,
+) -> Spellings {
     let mut names = HashMap::new();
     for field in shape.members() {
         let name = &field.name;
-        let _ =
-            crate::aggregate::earlier_spelling(&mut names, name, || (name.clone(), location(name)));
+        let _ = crate::aggregate::earlier_spelling(&mut names, name, || {
+            let member = format!("{id}${name}");
+            let site = expansion.target_range(&member, declarations, rejected);
+            let inherited = expansion
+                .origins
+                .get(id)
+                .is_some_and(|sites| sites.contains_key(name.as_str()))
+                && (!declarations[id].members.contains_key(name.as_str())
+                    || rejected.contains(&member));
+            (name.clone(), site, inherited)
+        });
     }
     names
 }
 
 fn check_cases(
     id: &str,
-    names: &mut HashMap<String, (String, SourceRange)>,
+    names: &mut Spellings,
     definition: &ResolvedShape,
     (source, shape): (&str, &Shape),
     origins: &HashMap<&str, (&str, &std::ops::Range<usize>)>,
@@ -631,23 +651,32 @@ fn check_cases(
     let location = |name: &str| {
         locals
             .get(name)
-            .map(|span| SourceRange::new(source, span))
+            .map(|span| (SourceRange::new(source, span), false))
             .or_else(|| {
                 origins
                     .get(name)
-                    .map(|&(file, span)| SourceRange::new(file, span))
+                    .map(|&(file, span)| (SourceRange::new(file, span), true))
             })
     };
     for field in definition.members() {
         let name = &field.name;
-        let here = || location(name).unwrap_or_else(|| SourceRange::new(source, &shape.name.span));
-        if let Some((previous, prior)) =
-            crate::aggregate::earlier_spelling(names, name, || (name.clone(), here()))
+        let here = || {
+            location(name).unwrap_or_else(|| (SourceRange::new(source, &shape.name.span), false))
+        };
+        if let Some((previous, prior, inherited)) =
+            crate::aggregate::earlier_spelling(names, name, || {
+                let (site, inherited) = here();
+                (name.clone(), site, inherited)
+            })
             && previous != name
         {
-            let mut later = (name, here());
-            let mut earlier = (previous, prior.clone());
-            if origins.contains_key(name.as_str()) && !origins.contains_key(previous.as_str()) {
+            let (site, is_inherited) = here();
+            let mut later = (name, site, is_inherited);
+            // A local override should point to the member it actually inherited.
+            let (site, is_inherited) =
+                location(previous).unwrap_or_else(|| (prior.clone(), *inherited));
+            let mut earlier = (previous, site, is_inherited);
+            if later.2 && !earlier.2 {
                 std::mem::swap(&mut earlier, &mut later);
             }
             findings.push(Diagnostic {
