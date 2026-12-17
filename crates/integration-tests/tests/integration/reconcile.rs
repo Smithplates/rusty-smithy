@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rusty_smithy_interpreter::{
     Diagnostic, DiagnosticKind as Kind, MetadataValue, ResolvedShape, SourceRange, assemble,
     assemble_with_diagnostics,
@@ -7,6 +9,138 @@ use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
+
+#[test_case([0, 1, 2, 3]; "ABCD")]
+#[test_case([0, 1, 3, 2]; "ABDC")]
+#[test_case([0, 2, 1, 3]; "ACBD")]
+#[test_case([0, 2, 3, 1]; "ACDB")]
+#[test_case([0, 3, 1, 2]; "ADBC")]
+#[test_case([0, 3, 2, 1]; "ADCB")]
+#[test_case([1, 0, 2, 3]; "BACD")]
+#[test_case([1, 0, 3, 2]; "BADC")]
+#[test_case([1, 2, 0, 3]; "BCAD")]
+#[test_case([1, 2, 3, 0]; "BCDA")]
+#[test_case([1, 3, 0, 2]; "BDAC")]
+#[test_case([1, 3, 2, 0]; "BDCA")]
+#[test_case([2, 0, 1, 3]; "CABD")]
+#[test_case([2, 0, 3, 1]; "CADB")]
+#[test_case([2, 1, 0, 3]; "CBAD")]
+#[test_case([2, 1, 3, 0]; "CBDA")]
+#[test_case([2, 3, 0, 1]; "CDAB")]
+#[test_case([2, 3, 1, 0]; "CDBA")]
+#[test_case([3, 0, 1, 2]; "DABC")]
+#[test_case([3, 0, 2, 1]; "DACB")]
+#[test_case([3, 1, 0, 2]; "DBAC")]
+#[test_case([3, 1, 2, 0]; "DBCA")]
+#[test_case([3, 2, 0, 1]; "DCAB")]
+#[test_case([3, 2, 1, 0]; "DCBA")]
+fn ambiguous_application_only_affects_eligible_member_groups(order: [usize; 4]) {
+    let integer_text = format!("{HEADER}@default(1) integer K\nstructure S {{x: K}}");
+    let integer = parse_document(&integer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}string K\nstructure S {{x: K}}")).unwrap();
+    let larger = parse_document(&format!(
+        "{HEADER}string K\nstructure S {{x: K, y: String}}"
+    ))
+    .unwrap();
+    let applied = parse_document(&format!("{HEADER}string K\napply S$x @default(\"s\")")).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("larger", &larger),
+        ("applied", &applied),
+    ];
+    let isolated = assemble_with_diagnostics(&files[..1]);
+    let [required] = isolated.diagnostics.as_slice() else {
+        panic!("{isolated:?}");
+    };
+    assert_eq!(required.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer_text[required.primary.span.clone()], "x");
+    assert_eq!(
+        &integer_text[required.related.as_ref().unwrap().span.clone()],
+        "@default(1)"
+    );
+    assert!(assemble(&[files[1], files[3]]).is_ok());
+    assert!(assemble(&[files[2], files[3]]).is_ok());
+
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let mut conflicts = HashMap::new();
+    let mut defaults = Vec::new();
+    for diagnostic in report.diagnostics {
+        if let Kind::IncompatibleShape(id) = diagnostic.kind {
+            *conflicts.entry(id).or_insert(0) += 1;
+        } else {
+            defaults.push(diagnostic);
+        }
+    }
+    assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+    assert_eq!(conflicts["example#K"], if order[0] == 0 { 3 } else { 1 });
+    assert_eq!(
+        conflicts["example#S"],
+        if order.into_iter().find(|&i| i != 3) == Some(2) {
+            2
+        } else {
+            1
+        }
+    );
+    assert_eq!(defaults, isolated.diagnostics);
+}
+
+#[test_case([0, 1, 2], "1"; "equal default ABC")]
+#[test_case([0, 2, 1], "1"; "equal default ACB")]
+#[test_case([1, 0, 2], "1"; "equal default BAC")]
+#[test_case([1, 2, 0], "1"; "equal default BCA")]
+#[test_case([2, 0, 1], "1"; "equal default CAB")]
+#[test_case([2, 1, 0], "1"; "equal default CBA")]
+#[test_case([0, 1, 2], "2"; "different default ABC")]
+#[test_case([0, 2, 1], "2"; "different default ACB")]
+#[test_case([1, 0, 2], "2"; "different default BAC")]
+#[test_case([1, 2, 0], "2"; "different default BCA")]
+#[test_case([2, 0, 1], "2"; "different default CAB")]
+#[test_case([2, 1, 0], "2"; "different default CBA")]
+#[test_case([0, 1, 2], "null"; "null default ABC")]
+#[test_case([2, 1, 0], "null"; "null default CBA")]
+fn ambiguous_root_application_only_masks_inheritance_it_can_change(order: [usize; 3], value: &str) {
+    let integer_text = format!(
+        "{HEADER}@mixin @default(1) integer Base\ninteger K with [Base]\nstructure S {{x: K}}"
+    );
+    let integer = parse_document(&integer_text).unwrap();
+    let string = parse_document(&format!("{HEADER}string K")).unwrap();
+    let apply_text = format!("{HEADER}apply K @default({value})");
+    let applied = parse_document(&apply_text).unwrap();
+    let files = [
+        ("integer", &integer),
+        ("string", &string),
+        ("applied", &applied),
+    ];
+    let isolated = assemble_with_diagnostics(&files[..1]);
+    let [required] = isolated.diagnostics.as_slice() else {
+        panic!("{isolated:?}");
+    };
+    assert_eq!(required.kind, Kind::DefaultMismatch("example#S$x".into()));
+    assert_eq!(&integer_text[required.primary.span.clone()], "x");
+    let invalid_control = assemble_with_diagnostics(&files[1..]);
+    let [invalid] = invalid_control.diagnostics.as_slice() else {
+        panic!("{invalid_control:?}");
+    };
+    assert_eq!(invalid.kind, Kind::InvalidDefaultValue("example#K".into()));
+    assert_eq!(
+        &apply_text[invalid.primary.span.clone()],
+        format!("@default({value})")
+    );
+
+    let report = assemble_with_diagnostics(&order.map(|i| files[i]));
+    let (conflicts, defaults): (Vec<_>, Vec<_>) = report
+        .diagnostics
+        .into_iter()
+        .partition(|diagnostic| diagnostic.kind == Kind::IncompatibleShape("example#K".into()));
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let expected = if value == "1" {
+        isolated.diagnostics
+    } else {
+        Vec::new()
+    };
+    assert_eq!(defaults, expected);
+}
 
 #[test_case([0, 1, 2]; "integer string application")]
 #[test_case([0, 2, 1]; "integer application string")]

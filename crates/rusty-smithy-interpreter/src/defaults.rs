@@ -52,6 +52,7 @@ struct LocalApplications {
     by_owner: HashMap<usize, Vec<usize>>,
     shared: HashMap<DefaultGroup, Option<(usize, usize)>>,
     ambiguous: HashSet<usize>,
+    ambiguous_groups: HashMap<DefaultGroup, Vec<usize>>,
 }
 
 enum GroupApplication<'a> {
@@ -100,6 +101,12 @@ impl Sources {
                     }
                     DefaultSelection::Ambiguous => {
                         let _ = applications.ambiguous.insert(file);
+                        for group in self.occurrences.possible_default_groups(id, file) {
+                            let files = applications.ambiguous_groups.entry(group).or_default();
+                            if files.last() != Some(&file) {
+                                files.push(file);
+                            }
+                        }
                     }
                     DefaultSelection::Missing => {}
                 }
@@ -166,13 +173,25 @@ impl Sources {
         self.local.as_ref()?.get(id)
     }
 
-    fn has_ambiguous_application(&self, id: &str) -> bool {
-        self.locals(id)
-            .is_some_and(|applications| !applications.ambiguous.is_empty())
+    fn ambiguous_applications(
+        &self,
+        id: &str,
+        owner: usize,
+    ) -> Option<impl Iterator<Item = &LocalDefault>> {
+        let applications = self.locals(id)?;
+        let group = self.occurrences.default_group(id, owner, None)?;
+        let files = applications.ambiguous_groups.get(&group)?;
+        Some(files.iter().flat_map(|file| &applications.files[file]))
     }
 
     fn inherited_at(&self, id: &str, file: usize) -> Option<&InheritedDefault> {
-        self.inherited.get(id)?.get(&file)
+        self.inherited
+            .get(id)
+            .and_then(|owners| owners.get(&file))
+            .or_else(|| {
+                self.ambiguous_applications(id, file)
+                    .map(|_| &InheritedDefault::Unavailable)
+            })
     }
 
     pub(super) fn inherit_occurrence_default(
@@ -184,8 +203,7 @@ impl Sources {
         if self.local.is_none() {
             return;
         }
-        let inherited = if incomplete
-            || self.has_ambiguous_application(id)
+        let mut inherited = if incomplete
             || matches!(
                 self.group_application(id, owner),
                 GroupApplication::Unavailable
@@ -210,9 +228,6 @@ impl Sources {
                         GroupApplication::Unavailable => {
                             return Some(InheritedDefault::Unavailable);
                         }
-                        GroupApplication::Absent if self.has_ambiguous_application(parent) => {
-                            return Some(InheritedDefault::Unavailable);
-                        }
                         GroupApplication::Absent => {}
                     }
                     match self.inherited_at(parent, file) {
@@ -222,6 +237,15 @@ impl Sources {
                 })
                 .unwrap_or(InheritedDefault::Absent)
         };
+        // An unresolved application only matters to its eligible groups. An
+        // inherited value still holds if every possible application repeats it.
+        if let Some(mut applications) = self.ambiguous_applications(id, owner)
+            && !matches!(&inherited, InheritedDefault::Known(value) if applications.all(|local| {
+                local.complete && local.value.as_ref().is_some_and(|other| metadata::are_equal(value, other))
+            }))
+        {
+            inherited = InheritedDefault::Unavailable;
+        }
         drop(
             self.inherited
                 .entry(id.into())
@@ -268,11 +292,16 @@ impl Sources {
             && self.incomplete_mixins.contains(id)
     }
 
-    fn is_default_known(&self, root: &str, id: &str) -> bool {
+    fn is_merged_default_known(&self, root: &str, id: &str) -> bool {
+        self.locals(id)
+            .is_none_or(|applications| applications.ambiguous.is_empty())
+            && self.is_inheritance_known(root, id)
+    }
+
+    fn is_inheritance_known(&self, root: &str, id: &str) -> bool {
         // A successful local application takes precedence over provisional inheritance.
-        !self.has_ambiguous_application(id)
-            && (self.locations.contains_key(id)
-                || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id)))
+        self.locations.contains_key(id)
+            || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
     }
 }
 
@@ -404,7 +433,7 @@ impl Model {
         let namespace = mixins::namespace(root);
         if !self.forbids_aggregate_default(shape, namespace, None)
             && let Some(value) = self.default_value(root)
-            && sources.is_default_known(root, root)
+            && sources.is_merged_default_known(root, root)
             && !sources.checked_defaults.borrow().contains(root)
             && let Some(kind) = self.default_finding(
                 root,
@@ -428,7 +457,7 @@ impl Model {
             }
             let id = format!("{root}${}", member.name);
             if sources.checked_defaults.borrow().contains(&id)
-                || !sources.is_default_known(root, &id)
+                || !sources.is_merged_default_known(root, &id)
             {
                 continue;
             }
@@ -450,7 +479,7 @@ impl Model {
                     continue;
                 }
             }
-            if sources.is_default_known(&member.target, &member.target)
+            if sources.is_merged_default_known(&member.target, &member.target)
                 && let Some(kind) =
                     member_default_mismatch(&id, self.default_value(&member.target), value)
             {
@@ -557,7 +586,7 @@ pub(super) fn check_occurrence<E>(
             is_resolved,
             (
                 index.is_some(),
-                complete && checks.0.is_default_known(root, id),
+                complete && checks.0.is_inheritance_known(root, id),
             ),
             || origin.default_range(source, definition, index),
             emit,
@@ -635,7 +664,7 @@ impl Occurrence<'_, '_, '_> {
             }
         }
         defaults
-            .is_default_known(target, target)
+            .is_merged_default_known(target, target)
             .then(|| self.inherited_default(target).map(|value| (value, None)))
             .flatten()
     }

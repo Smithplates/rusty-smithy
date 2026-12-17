@@ -167,23 +167,14 @@ impl Occurrences {
         let Some(members) = self.members.get(id) else {
             return self.select_root(id, [file], Some(canonical));
         };
-        let mut eligible = members.iter().filter(|(_, site)| !site.rejected).peekable();
-        if eligible.peek().is_none() {
+        let (anchored, mut matching) = self.matching_default_owners(id, file);
+        let Some((&owner, site)) = matching.next() else {
             return if members.contains_key(&canonical) {
                 DefaultSelection::Unique(canonical)
             } else {
                 DefaultSelection::Missing
             };
-        }
-        let matches_anchor = |site: &MemberSite| {
-            self.application_target_group(site, file)
-                .is_some_and(|group| {
-                    site.target_group == group || site.target_group == TargetGroup::Ambiguous
-                })
         };
-        let anchored = eligible.clone().any(|(_, site)| matches_anchor(site));
-        let mut matching = eligible.filter(|(_, site)| !anchored || matches_anchor(site));
-        let (&owner, site) = matching.next().expect("eligible default owner");
         let key = |site: &MemberSite| {
             let natural = site.target_group;
             let target = if anchored {
@@ -202,6 +193,43 @@ impl Occurrences {
         } else {
             DefaultSelection::Unique(owner)
         }
+    }
+
+    fn matching_default_owners(
+        &self,
+        id: &str,
+        file: usize,
+    ) -> (bool, impl Iterator<Item = (&usize, &MemberSite)>) {
+        let eligible = self
+            .members
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, site)| !site.rejected);
+        let matches_anchor = move |site: &MemberSite| {
+            self.application_target_group(site, file)
+                .is_some_and(|group| {
+                    site.target_group == group || site.target_group == TargetGroup::Ambiguous
+                })
+        };
+        let anchored = eligible.clone().any(|(_, site)| matches_anchor(site));
+        (
+            anchored,
+            eligible.filter(move |(_, site)| !anchored || matches_anchor(site)),
+        )
+    }
+
+    pub(crate) fn possible_default_groups(
+        &self,
+        id: &str,
+        file: usize,
+    ) -> impl Iterator<Item = DefaultGroup> {
+        let (_, members) = self.matching_default_owners(id, file);
+        let roots = self.roots.get(id).into_iter().flat_map(HashMap::keys);
+        members
+            .map(|(owner, _)| owner)
+            .chain(roots)
+            .filter_map(move |&owner| self.default_group(id, owner, Some(file)))
     }
 }
 
