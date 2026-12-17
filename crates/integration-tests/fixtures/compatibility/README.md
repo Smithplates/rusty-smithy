@@ -78,9 +78,10 @@ differences below.
 
 The broader loader corpus is not a 2.1 conformance suite. In particular:
 
-- The implicit 1.0 negatives for inline I/O, mixins and resource properties
-  pass under Rust's omitted-version policy (2.0). Explicit 1.0 and legacy
-  `set` declarations are outside the supported IDL versions.
+- Java defaults to 1.0 and rejects the unversioned inline input, `@mixin`
+  declaration and resource properties fixtures. Three tests compare each
+  original file with explicit 2.0 in Rust and reload both output formats.
+  Explicit 1.0 and legacy `set` declarations are outside the supported IDL versions.
 - `valid/2/member-indexes.smithy` and `valid/2.1/member-indexes.smithy`
   declare a minimal `idx` trait. Rust also enforces protocol continuity
   and range, rejecting the gap and oversized index respectively.

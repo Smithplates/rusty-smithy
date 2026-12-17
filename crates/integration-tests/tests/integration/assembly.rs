@@ -489,6 +489,22 @@ fn upstream_model(name: &str) {
     check_model_roundtrip(&files, &from_json_ast(&json).unwrap());
 }
 
+#[test_case("inline-io/inline-io-in-implicit-1-0"; "inline operation input")]
+#[test_case("mixins/mixins-trait-in-implicit-1-0"; "mixin declaration")]
+#[test_case("version/properties-v2-only"; "resource properties")]
+#[ignore = "requires pinned Java loader resources; see fixtures/compatibility"]
+fn upstream_omitted_version(name: &str) {
+    let source = fs::read_to_string(
+        loader_fixture("invalid")
+            .join(name)
+            .with_extension("smithy"),
+    )
+    .unwrap();
+    let explicit = [("input.smithy".into(), format!("{RUST_HEADER}{source}"))];
+    let expected = load_idl(&explicit, Origin::Input);
+    check_model_roundtrip(&[("input.smithy".into(), source)], &expected);
+}
+
 #[test_case("list"; "list element")]
 #[test_case("map-key"; "map key")]
 #[test_case("map-value"; "map value")]
