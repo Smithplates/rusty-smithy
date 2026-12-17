@@ -81,9 +81,369 @@ fn detects_incompatibility_after_inheritance() {
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("mixed", &doc)]);
-    assert!(
-        matches!(report.diagnostics.as_slice(), [finding] if matches!(&finding.kind, DiagnosticKind::ConflictingTraits {target, ..} if target == "example.traits#Update"))
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        &finding.kind,
+        DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Update"
+    ));
+    assert_eq!(&source[finding.primary.span.clone()], "@idempotent");
+    assert_eq!(
+        &source[finding.related.as_ref().unwrap().span.clone()],
+        "@readonly"
     );
+}
+
+#[test_case("Earlier Later", "", "@required()"; "later parent wins")]
+#[test_case("Later Earlier", "", "@required"; "reversed parents")]
+#[test_case("Earlier Later", "apply Child$x @required( )", "@required( )"; "local apply wins")]
+fn member_conflicts_use_winning_origins(parents: &str, local: &str, required: &str) {
+    let base = format!(
+        "{HEADER}@mixin structure Earlier {{ @required x: String }}\n\
+         @mixin structure Later {{ @required() x: String }}\n\
+         @mixin structure Other {{ @recommended x: String }}"
+    );
+    let child = format!("{HEADER}structure Child with [{parents} Other] {{}}\n{local}");
+    let base_doc = parse_document(&base).unwrap();
+    let child_doc = parse_document(&child).unwrap();
+    let report = assemble_with_diagnostics(&[("base", &base_doc), ("child", &child_doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        &finding.kind,
+        DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Child$x"
+    ));
+    let related = finding.related.as_ref().unwrap();
+    if local.is_empty() {
+        assert_eq!(finding.primary.source, "base");
+        assert_eq!(&base[finding.primary.span.clone()], "@recommended");
+        assert_eq!(&base[related.span.clone()], required);
+    } else {
+        assert_eq!(finding.primary.source, "child");
+        assert_eq!(&child[finding.primary.span.clone()], required);
+        assert_eq!(&base[related.span.clone()], "@recommended");
+    }
+    assert_eq!(related.source, "base");
+}
+
+#[test]
+fn shape_conflict_skips_local_only_traits_in_a_transitive_mixin() {
+    let source = format!(
+        "{HEADER}@mixin @readonly operation Earlier {{}}\n\
+         @mixin(localTraits: [readonly]) @readonly operation Later {{}}\n\
+         @mixin operation Middle with [Earlier Later] {{}}\n\
+         @idempotent operation Child with [Middle] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        &finding.kind,
+        DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Child"
+    ));
+    assert_eq!(
+        finding.related.as_ref().unwrap().span.start,
+        source.find("@readonly").unwrap()
+    );
+}
+
+#[test_case("errors: [Both]"; "error relationship")]
+#[test_case("input: Both"; "named input relationship")]
+fn named_operation_errors_preserve_marker_conflicts(relationship: &str) {
+    let source =
+        format!("{HEADER}@input @output structure Both {{}}\noperation Op {{ {relationship} }}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [relationship, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        &relationship.kind,
+        DiagnosticKind::InvalidOperationTarget { target, .. } if target == "example.traits#Both"
+    ));
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Both".into(),
+            pairs: vec![
+                ("smithy.api#input".into(), "smithy.api#output".into()),
+                ("smithy.api#output".into(), "smithy.api#input".into()),
+            ],
+        }
+    );
+}
+
+#[test_case("input"; "synthesized input")]
+#[test_case("output"; "synthesized output")]
+fn invalid_inline_io_suppresses_only_its_synthesized_marker_pairs(role: &str) {
+    let opposite = if role == "input" { "output" } else { "input" };
+    let source =
+        format!("{HEADER}operation Op {{ {role} := @{opposite} @error(\"client\") {{}} }}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [relationship, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    let DiagnosticKind::InvalidOperationTarget { property, target } = &relationship.kind else {
+        panic!("{relationship:?}");
+    };
+    assert_eq!(*property, role);
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: target.clone(),
+            pairs: vec![(format!("smithy.api#{opposite}"), "smithy.api#error".into())],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@error(\"client\")");
+    assert_eq!(
+        &source[conflict.related.as_ref().unwrap().span.clone()],
+        format!("@{opposite}")
+    );
+}
+
+#[test_case("input", "Input", "output", true, false; "input annotation")]
+#[test_case("output", "Output", "input", true, false; "output annotation")]
+#[test_case("input", "Input", "output", false, false; "input apply after operation")]
+#[test_case("output", "Output", "input", false, true; "output apply before operation")]
+fn explicit_inline_io_preserves_marker_conflicts(
+    role: &str,
+    suffix: &str,
+    opposite: &str,
+    local: bool,
+    apply_first: bool,
+) {
+    let marker = format!("@{role}");
+    let explicit = if local { marker.as_str() } else { "" };
+    let source = format!("{HEADER}operation Op {{ {role} := @{opposite} {explicit} {{}} }}");
+    let application = format!("{HEADER}apply Op{suffix} {marker}");
+    let doc = parse_document(&source).unwrap();
+    let applied = parse_document(&application).unwrap();
+    let mut files = vec![("api", &doc)];
+    if !local {
+        files.insert(usize::from(!apply_first), ("apply", &applied));
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [relationship, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    let target = format!("example.traits#Op{suffix}");
+    assert_eq!(
+        relationship.kind,
+        DiagnosticKind::InvalidOperationTarget {
+            property: if role == "input" { "input" } else { "output" },
+            target: target.clone(),
+        }
+    );
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target,
+            pairs: vec![
+                ("smithy.api#input".into(), "smithy.api#output".into()),
+                ("smithy.api#output".into(), "smithy.api#input".into()),
+            ],
+        }
+    );
+    let related = conflict.related.as_ref().unwrap();
+    let (explicit, other) = if apply_first {
+        (related, &conflict.primary)
+    } else {
+        (&conflict.primary, related)
+    };
+    assert_eq!(other.source, "api");
+    assert_eq!(&source[other.span.clone()], format!("@{opposite}"));
+    assert_eq!(explicit.source, if local { "api" } else { "apply" });
+    let annotated = if local { &source } else { &application };
+    assert_eq!(&annotated[explicit.span.clone()], marker);
+}
+
+#[test_case("union", "other: String", false; "rejected inherited member")]
+#[test_case("structure", "", true; "resolved inherited member")]
+#[test_case("union", "x: String", true; "local member despite rejected edge")]
+fn conflicts_require_resolved_members(kind: &str, members: &str, exists: bool) {
+    let source = format!(
+        "{HEADER}@mixin structure Base {{ x: String }}\n\
+         {kind} Child with [Base] {{ {members} }}\n\
+         apply Child$x {{ @required @recommended }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let mut findings = report.diagnostics.iter();
+    if kind == "union" {
+        assert_eq!(
+            findings.next().unwrap().kind,
+            DiagnosticKind::MixinKind("example.traits#Base".into())
+        );
+    }
+    if exists {
+        assert_eq!(
+            findings.next().unwrap().kind,
+            DiagnosticKind::ConflictingTraits {
+                target: "example.traits#Child$x".into(),
+                pairs: vec![(
+                    "smithy.api#recommended".into(),
+                    "smithy.api#required".into()
+                )],
+            }
+        );
+    }
+    assert_eq!(findings.next(), None);
+}
+
+#[test_case("@mixin operation Bad {}", "Bad Good"; "wrong kind before valid parent")]
+#[test_case("structure Bad { @required() x: String }", "Good Bad"; "unmarked parent after valid parent")]
+#[test_case("", "Bad Good"; "missing parent before valid parent")]
+fn rejected_mixin_edges_preserve_member_inheritance(bad: &str, parents: &str) {
+    let source = format!(
+        "{HEADER}{bad}\n\
+         @mixin structure Good {{ @required x: String }}\n\
+         structure Child with [{parents}] {{ @recommended x: String }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let [edge, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    let bad_id = "example.traits#Bad".into();
+    let expected = if bad.is_empty() {
+        DiagnosticKind::UnknownTarget(bad_id)
+    } else if bad.starts_with("@mixin") {
+        DiagnosticKind::MixinKind(bad_id)
+    } else {
+        DiagnosticKind::NotAMixin(bad_id)
+    };
+    assert_eq!(edge.kind, expected);
+    assert_eq!(&source[edge.primary.span.clone()], "Bad");
+    assert!(matches!(
+        &conflict.kind,
+        DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Child$x"
+    ));
+    assert_eq!(&source[conflict.primary.span.clone()], "@recommended");
+    assert_eq!(
+        &source[conflict.related.as_ref().unwrap().span.clone()],
+        "@required"
+    );
+}
+
+#[test_case("", "Early Bad Good", "", "Child"; "sibling collision")]
+#[test_case("", "Bad Good", "clash: String", "Child"; "local collision")]
+#[test_case(
+    "@mixin structure Middle with [Early Bad Good] {}",
+    "Middle", "", "Middle"; "transitive collision"
+)]
+fn rejected_mixin_collisions_keep_only_eligible_traits(
+    middle: &str,
+    parents: &str,
+    local: &str,
+    owner: &str,
+) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [b]) structure a {{}}\n\
+         @trait structure b {{}}\n\
+         @mixin structure Early {{ clash: String }}\n\
+         @mixin @a @output structure Bad {{ @required leaked: String, clash: Integer }}\n\
+         @mixin structure Good {{ @required kept: String }}\n\
+         {middle}\n\
+         @b structure Child with [{parents}] {{ @recommended kept: String, {local} }}\n\
+         apply Child$leaked @recommended\n\
+         operation Op {{ input: Child }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let [edge, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        edge.kind,
+        DiagnosticKind::MixinConflict(format!("example.traits#{owner}$clash"))
+    );
+    assert_eq!(&source[edge.primary.span.clone()], "Bad");
+    assert!(matches!(
+        &conflict.kind,
+        DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Child$kept"
+    ));
+    assert_eq!(&source[conflict.primary.span.clone()], "@recommended");
+    assert_eq!(
+        conflict.related.as_ref().unwrap().span.start,
+        source.find("@required kept").unwrap()
+    );
+}
+
+#[test_case("String"; "eligible edge carries privacy")]
+#[test_case("Integer"; "colliding edge carries no privacy")]
+fn only_eligible_edges_carry_privacy_to_downstream_mixins(target: &str) {
+    let mixins = format!(
+        "$version: \"2.0\"\nnamespace shared\n\
+         @private @mixin structure Base {{ x: {target} }}\n\
+         @mixin structure Middle with [Base] {{ @required x: String }}"
+    );
+    let child =
+        format!("{HEADER}structure Child with [shared#Middle] {{ @recommended x: String }}");
+    let bases = parse_document(&mixins).unwrap();
+    let consumer = parse_document(&child).unwrap();
+    let report = assemble_with_diagnostics(&[("mixins", &bases), ("child", &consumer)]);
+    if target == "String" {
+        let [edge] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(
+            edge.kind,
+            DiagnosticKind::PrivateMixin("shared#Middle".into())
+        );
+    } else {
+        let [edge, conflict] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(
+            edge.kind,
+            DiagnosticKind::MixinConflict("shared#Middle$x".into())
+        );
+        assert!(matches!(
+            &conflict.kind,
+            DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Child$x"
+        ));
+        assert_eq!(&child[conflict.primary.span.clone()], "@recommended");
+        assert_eq!(
+            &mixins[conflict.related.as_ref().unwrap().span.clone()],
+            "@required"
+        );
+    }
+}
+
+#[test_case("", ""; "rejected parent contributes no conflict")]
+#[test_case(" @a", ""; "local conflict survives rejected parent")]
+#[test_case("", " Good"; "eligible parent survives rejected parent")]
+fn conflicts_ignore_rejected_mixin_edges(local: &str, eligible: &str) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [b]) structure a {{}}\n\
+         @trait structure b {{}}\n\
+         @mixin @a operation Bad {{}}\n\
+         @mixin @a string Good\n\
+         @b{local} string Child with [Bad{eligible}]"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let (mixin, rest) = report.diagnostics.split_first().unwrap();
+    assert_eq!(
+        mixin.kind,
+        DiagnosticKind::MixinKind("example.traits#Bad".into())
+    );
+    if local.is_empty() && eligible.is_empty() {
+        assert_eq!(rest, []);
+    } else {
+        let [conflict] = rest else {
+            panic!("{report:?}")
+        };
+        assert!(matches!(
+            &conflict.kind,
+            DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#Child"
+        ));
+    }
 }
 
 #[test]
@@ -93,6 +453,89 @@ fn rejects_conflicting_json_traits() {
     assert!(
         error.contains("conflicting traits on example#Invalid"),
         "{error}"
+    );
+}
+
+#[test]
+fn rejects_inherited_conflicts_in_json() {
+    let json = r#"{"smithy":"2","shapes":{
+        "example#Base":{"type":"operation","traits":{"smithy.api#mixin":{},"smithy.api#readonly":{}}},
+        "example#Update":{"type":"operation","mixins":[{"target":"example#Base"}],"traits":{"smithy.api#idempotent":{}}}
+    }}"#;
+    let error = rusty_smithy_serialization::from_json_ast(json).unwrap_err();
+    assert!(
+        error.contains("conflicting traits on example#Update"),
+        "{error}"
+    );
+}
+
+#[test]
+fn json_mixin_expansion_fails_before_inherited_member_conflicts() {
+    let json = r#"{"smithy":"2","shapes":{
+        "example#Bad":{"type":"operation","traits":{"smithy.api#mixin":{}}},
+        "example#Good":{"type":"structure","traits":{"smithy.api#mixin":{}},"members":{
+            "x":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}
+        }},
+        "example#Child":{"type":"structure","mixins":[{"target":"example#Bad"},{"target":"example#Good"}],
+            "members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#recommended":{}}}}}
+    }}"#;
+    let error = rusty_smithy_serialization::from_json_ast(json).unwrap_err();
+    assert_eq!(
+        error,
+        DiagnosticKind::MixinKind("example#Bad".into()).to_string()
+    );
+}
+
+#[test]
+fn json_mixin_collision_fails_before_trait_conflicts() {
+    let json = r#"{"smithy":"2","shapes":{
+        "example#Bad":{"type":"structure","traits":{"smithy.api#mixin":{},"smithy.api#output":{}},
+            "members":{"x":{"target":"smithy.api#Integer"}}},
+        "example#Child":{"type":"structure","mixins":[{"target":"example#Bad"}],
+            "traits":{"smithy.api#input":{}},"members":{"x":{"target":"smithy.api#String"}}}
+    }}"#;
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(json).unwrap_err(),
+        DiagnosticKind::MixinConflict("example#Child$x".into()).to_string()
+    );
+}
+
+#[test]
+fn checks_wide_annotated_members_in_absolute_id_order() {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}structure Wide {{");
+    for i in (0..2_000).rev() {
+        writeln!(source, "@documentation(\"test\") field{i:04}: String").unwrap();
+    }
+    source.push('}');
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("wide", &doc)]).unwrap();
+    assert_eq!(model.validate_trait_conflicts(), Ok(()));
+
+    for name in ["field1999", "field0001", "absent"] {
+        model
+            .traits
+            .entry(format!("example.traits#Wide${name}"))
+            .or_default()
+            .extend([
+                ("smithy.api#required".into(), Value::Object(BTreeMap::new())),
+                (
+                    "smithy.api#recommended".into(),
+                    Value::Object(BTreeMap::new()),
+                ),
+            ]);
+    }
+    assert_eq!(
+        model.validate_trait_conflicts(),
+        Err(DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Wide$field0001".into(),
+            pairs: vec![(
+                "smithy.api#recommended".into(),
+                "smithy.api#required".into()
+            )],
+        })
     );
 }
 

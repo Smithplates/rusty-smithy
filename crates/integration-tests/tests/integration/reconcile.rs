@@ -7,6 +7,30 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("structure S with [data#Hidden] {}", &Kind::PrivateMixin("data#Hidden".into()), "data#Hidden"; "private parent")]
+#[test_case("structure S for data#R {$id}", &Kind::PrivateResource("data#R".into()), "data#R"; "private resource")]
+#[test_case("structure S with [data#Fields] {$id}", &Kind::PrivateTarget("data#Key".into()), "$id"; "private inherited target")]
+#[test_case("structure S {id: data#Key}", &Kind::PrivateTarget("data#Key".into()), "data#Key"; "private explicit target")]
+fn checks_visibility_on_repeated_bindings(body: &str, expected: &Kind, token: &str) {
+    let data = parse_document("namespace data\n@private string Key\n@mixin structure Fields {id: Key}\n@private @mixin structure Hidden {}\n@private resource R {identifiers: {id: Key}}").unwrap();
+    let first = parse_document(&format!("{HEADER}structure S {{}}")).unwrap();
+    let source = format!("{HEADER}{body}");
+    let repeat = parse_document(&source).unwrap();
+    let files = [("first", &first), ("repeat", &repeat), ("data", &data)];
+    let report = assemble_with_diagnostics(&files);
+    let [privacy, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(&privacy.kind, expected);
+    assert_eq!(privacy.primary.source, "repeat");
+    assert_eq!(&source[privacy.primary.span.clone()], token);
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+    assert_eq!(assemble(&files).unwrap_err(), privacy.clone().into());
+}
+
 #[test_case(false; "elided schema first")]
 #[test_case(true; "explicit schema first")]
 fn validates_merged_schema_once(reverse: bool) {
@@ -178,7 +202,7 @@ fn compares_map_member_multiplicity(reverse: bool, mixin: &str) {
     assert_eq!(&text[related.span.clone()], "key");
 }
 
-#[test_case("", ""; "empty version omitted")]
+#[test_case("", r#","version":"""#; "empty version preserved")]
 #[test_case("1", r#","version":"1""#; "nonempty version preserved")]
 fn normalizes_service_versions_across_formats(version: &str, expected_field: &str) {
     let doc = parse_document(&format!("{HEADER}service S {{version: \"{version}\"}}")).unwrap();
@@ -195,7 +219,7 @@ fn normalizes_service_versions_across_formats(version: &str, expected_field: &st
     );
 }
 
-#[test_case("", ""; "empty public version")]
+#[test_case("", r#","version":"""#; "empty public version")]
 #[test_case("1", r#","version":"1""#; "nonempty public version")]
 fn normalizes_service_versions_in_both_writers(version: &str, expected_field: &str) {
     let json = r#"{"smithy":"2.0","shapes":{"example#S":{"type":"service"}}}"#;
@@ -213,14 +237,24 @@ fn normalizes_service_versions_in_both_writers(version: &str, expected_field: &s
     assert_eq!(to_json_ast(&canonical).unwrap(), written);
     let files = to_idl(&model).unwrap();
     let source = &files["example.smithy"];
-    assert_eq!(source.contains("\n    version:"), !version.is_empty());
+    assert!(source.contains("\n    version:"));
     let doc = parse_document(source).unwrap();
     assert_eq!(assemble(&[("idl", &doc)]).unwrap(), canonical);
 }
 
+#[test_case(false; "empty version first")]
+#[test_case(true; "omitted version first")]
+fn reconciles_empty_and_omitted_versions(reverse: bool) {
+    let empty = parse_document(&format!("{HEADER}service S {{version: \"\"}}")).unwrap();
+    let omitted = parse_document(&format!("{HEADER}service S {{}}")).unwrap();
+    let mut files = [("empty", &empty), ("omitted", &omitted)];
+    if reverse {
+        files.reverse();
+    }
+    assert_eq!(assemble(&files).unwrap(), assemble(&files[..1]).unwrap());
+}
+
 #[test_case("operation O {}\noperation P {}\nservice S {operations: [O P]}", "service S {operations: [example#P O]}"; "service operation set")]
-#[test_case("operation O {}\nservice S {operations: [O]}", "service S {version: \"\" operations: [O]}"; "empty and omitted service versions")]
-#[test_case("operation O {}\n@mixin service Base {version: \"1\" operations: [O]}\nservice S with [Base] {}", "service S with [Base] {version: \"\" operations: [O]}"; "empty version keeps inherited service version")]
 #[test_case("operation O {}\noperation P {}\nresource S {operations: [O P]}", "resource S {operations: [P example#O]}"; "resource operation set")]
 #[test_case("@mixin structure M { x: String }\nstructure S with [M] {}", "structure S with [M example#M] {}"; "repeated parent")]
 #[test_case("structure S { x: Integer = 1\n}", "structure S { x: Integer }"; "assignment merges like a trait")]
@@ -253,6 +287,7 @@ fn keeps_effective_definition_in_both_orders(original: &str, equivalent: &str) {
 #[test_case("operation S {}", "operation S { input: I }\nstructure I {}"; "operation input")]
 #[test_case("operation S {}", "operation S { errors: [E] }\n@error(\"client\") structure E {}"; "operation errors")]
 #[test_case("service S {version: \"1\"}", "service S {version: \"2\"}"; "service version")]
+#[test_case("operation O {}\n@mixin service Base {version: \"1\" operations: [O]}\nservice S with [Base] {}", "service S with [Base] {version: \"\" operations: [O]}"; "empty version overrides inherited service version")]
 #[test_case("service S {version: \"\"}", "service S {version: \"2\"}"; "empty version differs from nonempty")]
 #[test_case("use a#O\nservice S {operations: [O]}", "use b#O\nservice S {operations: [O]}"; "service target imports")]
 #[test_case("service S {resources: [R]}\nresource R {}", "service S {}"; "service resources")]
@@ -394,7 +429,7 @@ fn rejects_case_collisions_after_inheritance(body: &str) {
         panic!("{report:?}")
     };
     assert!(
-        matches!(&error.kind, Kind::ShapeIdConflict(a,b) if a.eq_ignore_ascii_case("example#S$x") && a.eq_ignore_ascii_case(b))
+        matches!(&error.kind, Kind::MemberCaseConflict(a,b) if a.eq_ignore_ascii_case("example#S$x") && a.eq_ignore_ascii_case(b))
     );
     assert_ne!(error.primary.source, error.related.as_ref().unwrap().source);
 }
@@ -428,7 +463,7 @@ fn diagnoses_case_collisions_on_composed_repeats(marker: &str, reverse: bool) {
     } else {
         assert_eq!(
             error.kind,
-            Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into())
+            Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into())
         );
         assert_eq!(error.primary.source, "explicit");
         assert_eq!(&collision[error.primary.span.clone()], "X");
@@ -463,7 +498,7 @@ fn locates_case_collision_in_repeats_own_transitive_parent() {
     );
     assert_eq!(
         error.kind,
-        Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into())
+        Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into())
     );
     assert_eq!(error.primary.source, "repeat");
     assert_eq!(&collision[error.primary.span.clone()], "X");
@@ -673,7 +708,7 @@ fn locates_case_collision_across_composed_definitions(reverse: bool) {
     };
     assert_eq!(
         case.kind,
-        Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into())
+        Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into())
     );
     assert_eq!(case.primary.source, "local");
     assert_eq!(&explicit[case.primary.span.clone()], "X");
@@ -976,7 +1011,7 @@ fn locates_case_colliding_members(body: &str) {
     };
     assert_eq!(
         error.kind,
-        Kind::ShapeIdConflict("example#S$A".into(), "example#S$a".into())
+        Kind::MemberCaseConflict("example#S$A".into(), "example#S$a".into())
     );
     assert_eq!(&source[error.primary.span.clone()], "A");
     assert_eq!(&source[error.related.as_ref().unwrap().span.clone()], "a");
@@ -1001,7 +1036,7 @@ fn rejects_reserved_id(namespace: &str, name: &str, expected: &Kind) {
     &Kind::ShapeIdConflict("example#s".into(), "Example#S".into()); "case colliding namespaces")]
 #[test_case("example\nstructure S { x: String }", "example\nstructure S { x: String X: String }",
     r#""example#S":{"type":"structure","members":{"x":{"target":"smithy.api#String"},"X":{"target":"smithy.api#String"}}}"#,
-    &Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into()); "case colliding members")]
+    &Kind::MemberCaseConflict("example#S$X".into(), "example#S$x".into()); "case colliding members")]
 #[test_case("example", "smithy.api\nstring New", r#""smithy.api#New":{"type":"string"}"#,
     &Kind::ReservedNamespace("smithy.api#New".into()); "reserved namespace")]
 #[test_case("example", "Smithy.Api\nstring string", r#""Smithy.Api#string":{"type":"string"}"#,

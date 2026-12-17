@@ -21,8 +21,8 @@ documentation groups produce warnings.
 Assembly and interchange check merged trait values against user definitions
 and the generated prelude, including required fields, enum values, unions,
 sparse collections, length and range. Unknown structure fields warn;
-unknown union members fail. Declared trait conflicts are checked on the merged
-target. General selectors and specialized validators are separate work.
+unknown union members fail. Declared trait conflicts are checked after mixin
+expansion. Selectors and specialized validators are separate work.
 See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values).
 Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
@@ -142,8 +142,8 @@ maps absolute IDs to contextual names without changing targets. Shared errors
 stay on the service. `ModelVisitor::visit_entity` borrows either definition.
 
 Service mixins combine operation, resource and error sets. Later parents
-override earlier renames and nonempty versions; local values take precedence.
-An empty IDL service version is equivalent to omission.
+override earlier renames and defined versions, including `""`; local values
+take precedence.
 Resource mixins contribute traits only. Ordinary relationships cannot target
 mixins. IDL and JSON writers emit effective consumers.
 
