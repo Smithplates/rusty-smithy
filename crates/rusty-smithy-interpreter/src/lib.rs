@@ -778,14 +778,13 @@ fn assemble_model<'d, E>(
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id| !operation::is_relationship_trait(id),
     );
-    let case_conflicts =
-        validate_expansion(&mut model, &mut ordered, &mut expansion, &mut sources, emit)?;
+    let checks = validate_expansion(&mut model, &mut ordered, &mut expansion, &mut sources, emit)?;
     validate_relationships(
         &model,
         &declarations,
         &entities,
         &sources,
-        &case_conflicts,
+        checks,
         (&expansion, &rejected),
         emit,
     )?;
@@ -793,12 +792,17 @@ fn assemble_model<'d, E>(
     Ok(model)
 }
 
+struct ExpansionChecks<'a> {
+    case_conflicts: aggregate::MemberCaseConflicts<'a>,
+    enums: BTreeMap<&'a str, EnumValues<usize>>,
+}
+
 fn validate_relationships<'a, E>(
     model: &Model,
     declarations: &Declarations<'a>,
     entities: &entity::Locations,
     sources: &ValidationSources,
-    case_conflicts: &aggregate::MemberCaseConflicts<'_>,
+    checks: ExpansionChecks<'_>,
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
@@ -810,11 +814,11 @@ fn validate_relationships<'a, E>(
     model.check_indexes(
         |id| expansion.target_range(id, declarations, rejected),
         &sources.origins,
-        case_conflicts,
+        &checks.case_conflicts,
         &sources.defaults.incomplete_mixins,
         emit,
     )?;
-    model.check_trait_values(&sources.origins, emit)?;
+    model.check_trait_values(&sources.origins, checks.enums, emit)?;
     entities.check(
         declarations,
         |report| model.check_resource_bindings(report),
@@ -829,7 +833,7 @@ fn validate_expansion<'a, E>(
     expansion: &mut mixins::Expansion<'_>,
     sources: &mut ValidationSources,
     emit: &mut Emit<'_, E>,
-) -> Result<aggregate::MemberCaseConflicts<'a>, E> {
+) -> Result<ExpansionChecks<'a>, E> {
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
     for (id, inheritance) in expansion.members.drain(..) {
         model.inherit_member_traits(id, &inheritance, sources);
@@ -842,7 +846,10 @@ fn validate_expansion<'a, E>(
     let checked = model.check_enums(ordered, &sources.enum_values, defaults, emit)?;
     let case_conflicts = model.check_aggregates(ordered, defaults, emit)?;
     model.check_defaults(ordered, defaults, &checked, emit)?;
-    Ok(case_conflicts)
+    Ok(ExpansionChecks {
+        case_conflicts,
+        enums: checked,
+    })
 }
 
 fn emit_file_diagnostics<E>(
