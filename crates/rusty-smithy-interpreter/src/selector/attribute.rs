@@ -82,7 +82,17 @@ impl Attribute<'_> {
             _ => return false,
         };
         let mut parts: Vec<_> = first.into_iter().collect();
-        for key in path {
+        // A projection stays projected through property lookups, even when
+        // only one value survives. Selecting its first value consumes it.
+        let mut projected = false;
+        for &key in path {
+            if projected && key == "(first)" {
+                parts.truncate(1);
+                parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
+                projected = false;
+                continue;
+            }
+            projected |= matches!(key, "(keys)" | "(values)");
             let mut next = Vec::new();
             for value in parts {
                 value.descend(key, &mut next);

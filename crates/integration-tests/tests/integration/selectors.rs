@@ -338,6 +338,24 @@ fn check_marked_selector(selector: &str, body: &str, accepted: bool) {
     }
 }
 
+#[test_case(r#"["z","a"]"#, "(values)|(first) = z", true; "array order")]
+#[test_case(r#"["z","a"]"#, "(values)|(first) = a", false; "not any element")]
+#[test_case("[]", "(values)|(first) ?= false", true; "empty projection")]
+#[test_case(r#"[null,"z"]"#, "(values)|(first) ?= false", true; "leading null is absent")]
+#[test_case(r#"[[],["z","a"]]"#, "(values)|(values)|(first) = z", true; "flatten nested projections")]
+#[test_case(r#"[{}, {name:"z"}]"#, "(values)|name|(first) = z", true; "drop missing fields before selecting")]
+#[test_case(r#"[{}, {name:"z"}]"#, "(values)|(first)|name = z", false; "select before field lookup")]
+#[test_case(r#"["z"]"#, "(values)|(first)|(first) ?= false", true; "selection consumes projection")]
+#[test_case(r#"["z"]"#, "(first) ?= false", true; "array is not a projection")]
+#[test_case("{k: 1}", "(keys)|(first) = k", true; "object keys")]
+fn selects_first_projected_value(value: &str, path: &str, accepted: bool) {
+    check_marked_selector(
+        &format!("[trait|example#info|x|{path}]"),
+        &format!("@trait structure info {{ x: Document }}\n@info(x: {value}) @mark string S"),
+        accepted,
+    );
+}
+
 #[test]
 fn cached_root_membership_across_many_applications() {
     let mut text = "$version: \"2.0\"\nnamespace example\n@trait(selector: \"string:in(:root(string))\") structure mark {}\n".to_owned();

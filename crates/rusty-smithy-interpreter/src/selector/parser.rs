@@ -160,6 +160,7 @@ impl<'a> Parser<'a> {
                 let property = self.identifier()?;
                 self.take(")").then_some(())?;
                 match property {
+                    "first" => "(first)",
                     "length" => "(length)",
                     "values" => "(values)",
                     "keys" => "(keys)",

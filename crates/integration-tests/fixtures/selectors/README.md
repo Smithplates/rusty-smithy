@@ -27,7 +27,7 @@ as an `apply` on `Request$id`. Rust compares the expanded models.
 The [selector subset](https://smithy.io/2.0/spec/selectors.html) covers the
 generated prelude constraints, shape categories, all selector functions,
 forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
-paths including `(keys)`, `(values)` and `(length)`. Unknown functions
+paths including `(keys)`, `(values)`, `(first)` and `(length)`. Unknown functions
 yield no shapes as specified. Variables, scoped assertions, other attribute
 functions and unsupported relationship labels are errors. Java accepts
 unknown labels with a warning. The resolved model expands mixins without
@@ -36,3 +36,15 @@ Nesting is capped at 64 levels including
 the outer expression (Java: 100). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
 traits, so they are unavailable on prelude shapes.
+
+## First projected value
+
+For `@info(x: ["z","a"]) @mark string S`, pinned Java accepts `@mark`
+with selector `[trait|example#info|x|(values)|(first) = z]` and reports
+`TraitTarget` at `@mark` for `= a`. Both implementations flatten nested
+projections before selecting. An empty projection or a leading null gives
+an absent value. Applying `(first)` directly to an array also yields absence.
+
+Object order differs: for `{z: 0, a: 1}`, Java selects `z` from `(keys)`;
+Rust selects `a` because resolved object keys are sorted. Use arrays when
+selection depends on authored order.
