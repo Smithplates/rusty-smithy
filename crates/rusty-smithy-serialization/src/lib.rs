@@ -29,7 +29,7 @@ fn sorted_errors(operation: &ResolvedOperation) -> Vec<&str> {
     errors
 }
 
-fn validate_model(model: &Model) -> Result<(), String> {
+fn validate_model(model: &Model, allow_empty_traits: bool) -> Result<(), String> {
     model
         .validate_operation_targets()
         .map_err(|error| error.to_string())?;
@@ -102,7 +102,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
         if !exists {
             return Err(format!("unknown trait target {target}"));
         }
-        if traits.is_empty() {
+        if traits.is_empty() && !allow_empty_traits {
             return Err(format!("empty trait set for {target}"));
         }
         for (id, value) in traits {

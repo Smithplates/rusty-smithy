@@ -154,7 +154,9 @@ pub(super) fn resolve<'d>(
                 related: import
                     .map(|binding| SourceRange::new(file.source, &binding.target.span))
                     .or_else(|| {
-                        definition.map(|(file, shape)| SourceRange::new(file, &shape.name.span))
+                        definition.map(|&(index, shape)| {
+                            SourceRange::new(file.files[index].0, &shape.name.span)
+                        })
                     }),
             });
         } else if is_io(has_trait) {
