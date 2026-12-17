@@ -7,7 +7,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
-    MetadataValue as Value, Scope, SourceRange, Traits, metadata, namespace, prelude, shape_id,
+    MetadataValue as Value, Scope, SourceRange, Traits, enums, metadata, namespace, prelude,
+    shape_id,
 };
 
 #[derive(Default)]
@@ -148,6 +149,7 @@ impl Applications {
         &mut self,
         applications: Vec<Application>,
         trait_definitions: &HashSet<String>,
+        declarations: &Declarations<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for Application {
@@ -160,6 +162,27 @@ impl Applications {
         } in applications
         {
             if is_user_trait_reference && !trait_definitions.contains(&id) {
+                continue;
+            }
+            // Numeric trait equality can discard the original spelling.
+            if id == ENUM_VALUE
+                && let Some((root, _)) = target.split_once('$')
+                && let Some((_, shape)) = declarations.get(root)
+                && matches!(
+                    shape.kind,
+                    ShapeKind::Enum {
+                        kind: EnumKind::Integer,
+                        ..
+                    }
+                )
+                && let Err(kind) = enums::integer_value(&target, Some(&value))
+            {
+                diagnostics.push(Diagnostic {
+                    kind,
+                    primary: location,
+                    related: None,
+                });
+                let _ = self.failed_enum_values.insert(target);
                 continue;
             }
             match self.values.entry(target.clone()).or_default().entry(id) {

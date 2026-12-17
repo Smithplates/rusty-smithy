@@ -401,7 +401,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         syntax.retain(|diagnostic| {
             !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if trait_definitions.contains(id))
         });
-        effective.merge(applications, &trait_definitions, &mut syntax);
+        effective.merge(applications, &trait_definitions, &declarations, &mut syntax);
         resolve_shapes(
             file,
             &imports,
