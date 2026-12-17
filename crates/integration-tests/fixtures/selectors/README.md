@@ -58,10 +58,12 @@ Java dispatches them as functions even when quoted and rejects whitespace
 inside attribute-function parentheses or after `:` before a selector-function
 name. The grammar permits whitespace between those tokens.
 
-During error recovery, Rust defers a trait-target error if the selector
-matches after restoring an unresolved relationship with its known target
-category, or adding anonymous inherited relationships for a failed mixin
-expansion. For an application on a member with an unresolved target, Rust
-also checks possible data target kinds. It still reports independent
-mismatches such as a wrong member name; pinned Java skips those checks.
-Recovery does not supply missing attributes or start selectors at placeholders.
+Selector recovery restores unresolved edges, shares compatible named
+endpoints by shape ID, and adds anonymous edges after failed mixin expansion.
+Inherited members retain the consumer's namespace and shape name. A recovery
+match must survive a concrete data kind where the graph has unknown data
+targets. Applications on unresolved members can also match through these
+concrete kinds directly. Recovery tries one kind at a time across unknown
+data targets; it does not search every model repair, infer missing attribute
+values, or start selectors at placeholders. Pinned Java skips some independent
+mismatches, such as a wrong member name on an unresolved member.
