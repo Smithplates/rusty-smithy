@@ -13,6 +13,7 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const MISSING_INPUT: &str = "@mark operation S { input: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
@@ -288,6 +289,15 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|documentation|foo ?= false])", "@mark operation S { errors: [Missing] }", true; "unknown trait field is not known absent")]
 #[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [Missing] }", false; "both legal error values match")]
 #[test_case("operation:test(-[error]-> [trait|(values)|(first) = client, server])", "@mark operation S { errors: [Missing] }", true; "another trait value may precede error")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first)])", MISSING_ERROR, false; "first projected length exists for error")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(length)|(first) = 6])", MISSING_ERROR, true; "first projected length need not belong to error")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(first)|(length)])", MISSING_ERROR, true; "first value need not have a length")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(first)|(first) ?= false])", MISSING_ERROR, false; "first consumes the value projection")]
+#[test_case("operation:test(-[error]-> [trait|(values)|(first)|(values)|(first) ?= false])", MISSING_ERROR, true; "first value may supply another projection")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|name|missing ?= false])", MISSING_INPUT, false; "optional projected key name has no fields")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name|missing ?= false])", MISSING_INPUT, false; "optional first key name has no fields")]
+#[test_case("operation:test(-[input]-> [trait|(keys)|(first)|name ?= false])", MISSING_INPUT, true; "optional first key may have a name")]
+#[test_case("operation:test(-[input]-> [trait|(values)|(length)|(first)])", MISSING_INPUT, true; "optional projected lengths may be empty")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first) = smithy.api#error])", "@mark operation S { errors: [Missing] }", true; "another trait key may precede error")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)])", "@mark operation S { errors: [Missing] }", false; "error guarantees a first trait key")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|(first)|name|missing ?= false])", MISSING_ERROR, false; "first trait key name has no fields")]

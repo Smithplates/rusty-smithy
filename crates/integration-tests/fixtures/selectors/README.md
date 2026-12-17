@@ -196,6 +196,14 @@ for `= a` (Java: `TraitTarget`). Both implementations flatten nested
 projections before selecting. An empty projection or a leading null gives
 an absent value. Applying `(first)` directly to an array also yields absence.
 
+Java `4a9450b` accepts `[trait|(values)|(length)|(first)]` and
+`[trait|(values)|(first)|(first) ?= false]` on resolved client and server
+errors. Rust preserves both facts during recovery: `@error` supplies a
+length, but another length can come first. The first `(first)` consumes
+the projection. On inputs with or without traits, both implementations
+match `[trait|(keys)|name|missing ?= false]` with or without `(first)`
+after `(keys)`: a key name cannot have fields.
+
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
 is text, not a projection. Both implementations match `[id|name|(first) ?= false]`

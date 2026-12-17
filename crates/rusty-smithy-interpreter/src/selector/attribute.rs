@@ -19,6 +19,7 @@ pub(super) enum Segment<'a> {
     Values,
 }
 
+#[derive(Clone, Copy)]
 enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
@@ -28,6 +29,8 @@ enum Part<'a> {
     PositiveLength,
     Traits(&'a Traits),
     PartialTraits(Option<(&'a str, &'a str)>),
+    OptionalTraits,
+    UnknownNode,
     Node(&'a Value),
     Length(usize),
 }
@@ -82,6 +85,12 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
+            (Self::OptionalTraits, Keys) => out.push(Self::PartialId(None)),
+            (Self::UnknownNode, Keys) => out.push(Self::UnknownText),
+            (Self::OptionalTraits | Self::UnknownNode, Values | Name(_)) => {
+                out.push(Self::UnknownNode);
+            }
+            (Self::OptionalTraits | Self::UnknownNode, Length) => out.push(Self::UnknownLength),
             (Self::PartialTraits(Some((id, _))), Keys) => out.push(Self::Id(id)),
             (Self::PartialTraits(Some((id, value))), key)
                 if matches!(key, Values)
@@ -187,6 +196,11 @@ impl Attribute<'_> {
             }
             _ => return Some(false),
         };
+        // Follow possible additional traits through the same typed lookups.
+        // An empty optional path cannot supply a missing result.
+        let mut optional = matches!(first, Some(Part::PartialTraits(_)))
+            .then_some(Part::OptionalTraits)
+            .filter(|_| !(vertex.required_trait.is_some() && self.selects_error()));
         let mut parts: Vec<_> = first.into_iter().collect();
         // Property lookups preserve a projection until (first) consumes it.
         let mut projected = false;
@@ -194,44 +208,31 @@ impl Attribute<'_> {
             if projected && matches!(key, Segment::First) {
                 parts.truncate(1);
                 parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
+                // A required entry guarantees a result, not its identity.
+                // Only an unfiltered node can be a leading null.
+                if let Some(other) = optional {
+                    if matches!(other, Part::UnknownNode) {
+                        parts.clear();
+                    } else {
+                        parts.fill(other);
+                    }
+                }
                 projected = false;
                 continue;
             }
             projected |= matches!(key, Segment::Keys | Segment::Values);
-            // A required trait need not come first. Its map has a first key
-            // of unknown identity, but the first value could be null.
-            if projected
-                && matches!(parts.as_slice(), [Part::PartialTraits(Some(_))])
-                && path.contains(&Segment::First)
-            {
-                parts.clear();
-                if matches!(key, Segment::Keys) {
-                    parts.push(Part::PartialId(None));
-                }
-                continue;
-            }
             let mut next = Vec::new();
+            if let Some(other) = optional {
+                other.descend(key, &mut next);
+                optional = next.pop();
+            }
             for value in parts {
                 value.descend(key, &mut next);
             }
             parts = next;
         }
-        // Additional traits can change lengths and key names, but cannot
-        // give those scalars fields or collection projections.
-        let incomplete = vertex.traits.is_none()
-            && matches!(self.path.as_slice(), [Name("trait"), ..])
-            && !(vertex.required_trait.is_some()
-                && matches!(path, [Segment::Keys, ..])
-                && parts.is_empty())
-            && !path
-                .windows(2)
-                .any(|pair| pair[0] == Segment::Length && pair[1] != Segment::Length);
         // Incomplete trait maps cannot establish absence of an optional trait.
-        if incomplete
-            && !(vertex.required_trait.is_some() && self.selects_error())
-            && parts.is_empty()
-            && self.operator == "?="
-        {
+        if optional.is_some() && parts.is_empty() && self.operator == "?=" {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
@@ -263,7 +264,7 @@ impl Attribute<'_> {
             }),
         };
         // Other traits can supply additional keys, values and fields.
-        if !matched && incomplete && !self.selects_error() {
+        if !matched && optional.is_some() && !self.selects_error() {
             return None;
         }
         Some(matched)
