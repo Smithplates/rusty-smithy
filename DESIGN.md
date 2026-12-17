@@ -70,8 +70,9 @@ finding, including warnings, and preserves `AssemblyError` formatting.
 mixin dependencies, traits, member targets, mixin expansion, enum values,
 aggregate constraints, defaults, the entity graph, protocol indexes, trait
 values, resource bindings and metadata. Mixin expansion follows dependency
-order. Trait value findings follow application order and depth-first node
-traversal. First declarations and imports remain bound on collisions.
+order. Merged trait values are checked in first-application order. Array
+element findings point to the contributing application. First declarations
+and imports remain bound on collisions.
 Invalid metadata values do not participate in merges. Related ranges identify
 the original binding or value.
 

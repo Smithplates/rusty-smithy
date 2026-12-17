@@ -629,7 +629,6 @@ impl<'model, E> Visitor<'model, '_, E> {
                 unknown.push((name, value));
             }
         }
-        let recognized = known.len();
         known.extend(index.required.iter().filter_map(|&member| {
             (!entries.contains_key(&member.definition.name)).then_some((member, None))
         }));
@@ -651,9 +650,6 @@ impl<'model, E> Visitor<'model, '_, E> {
                     depth,
                 )?,
             }
-        }
-        if recognized == entries.len() {
-            return Ok(());
         }
         for (name, value) in unknown {
             let path = node_path(path, &[NodeStep::Field(name)]);

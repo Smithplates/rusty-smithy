@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use rusty_smithy_ast::{MAX_NODE_DEPTH, Node, NodeKind, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, Severity, assemble, assemble_with_diagnostics,
+    DiagnosticKind, MetadataValue, ResolvedShape, Severity, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -662,6 +662,40 @@ fn rejects_malformed_constructed_trait_numbers(
     assert_eq!(to_json_ast(&model).unwrap_err(), wire_error);
 }
 
+#[test]
+fn rejects_malformed_unknown_field_with_duplicate_schema_members() {
+    let source =
+        format!("{HEADER}@trait structure t {{ x: String }}\n@t(x: \"ok\", extra: [1]) string S");
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble_with_diagnostics(&[("input", &doc)]).model.unwrap();
+    let ResolvedShape::Structure(members) = model.shapes.get_mut("example.schema#t").unwrap()
+    else {
+        panic!("expected structure trait");
+    };
+    members.push(members[0].clone());
+    model.validate_trait_values().unwrap();
+
+    let value = model
+        .traits
+        .get_mut("example.schema#S")
+        .unwrap()
+        .get_mut("example.schema#t")
+        .unwrap();
+    let MetadataValue::Object(fields) = value else {
+        panic!("expected structure value");
+    };
+    *fields.get_mut("extra").unwrap() =
+        MetadataValue::Array(vec![MetadataValue::Number("1e+".into())]);
+    assert_eq!(
+        model.validate_trait_values(),
+        Err(DiagnosticKind::InvalidTraitValue {
+            target: "example.schema#S".into(),
+            trait_id: "example.schema#t".into(),
+            reason: r#"$.extra[0]: invalid number "1e+""#.into(),
+        })
+    );
+}
+
 #[test_case("", MAX_NODE_DEPTH, MetadataValue::Null, true; "64 arrays with a scalar leaf")]
 #[test_case("", MAX_NODE_DEPTH, MetadataValue::Object(BTreeMap::new()), false; "65 containers with an empty object leaf")]
 #[test_case("doc", MAX_NODE_DEPTH - 1, MetadataValue::Null, true; "64 containers across a typed parent")]
@@ -1055,6 +1089,24 @@ fn reports_duplicate_at_the_contributing_apply() {
         "@t([\"two\", \"one\"])"
     );
     assert!(finding.kind.to_string().contains("$[2]: duplicate item"));
+}
+
+#[test]
+fn orders_merged_trait_findings_by_first_application() {
+    let source = format!(
+        "{HEADER}@trait list zList {{ member: String }}\n@trait boolean aFlag\n\
+         @zList([\"ok\"]) @aFlag(1) string S\napply S @zList([2])"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let [list, flag] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&source[list.primary.span.clone()], "@zList([2])");
+    assert_eq!(&source[flag.primary.span.clone()], "@aFlag(1)");
+    assert!(list.kind.to_string().contains("$[1]: expected string"));
+    assert!(flag.kind.to_string().contains("$: expected boolean"));
 }
 
 #[test]
