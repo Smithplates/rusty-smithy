@@ -10,7 +10,7 @@ use crate::{
 };
 
 mod idl;
-pub(super) use idl::{IdlElisions, check_inherited_target_visibility, select_idl_parents};
+pub(super) use idl::select_idl_parents;
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
 type Parents = BTreeMap<String, Vec<String>>;

@@ -407,19 +407,17 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         )?;
     }
     let mut origins = traits::Origins::default();
-    let mut resolver = target::Resolver {
-        declarations: &declarations,
-        mixin_elisions: None,
-        model: Model {
+    let mut resolver = target::Resolver::new(
+        &declarations,
+        Model {
             shapes: resources,
             metadata: BTreeMap::new(),
             traits: applications.take_values(&mut origins),
         },
-        ordered: Vec::new(),
-    };
+    );
     // Keep direct origins for schema validation, which reports each application once.
     let mut effective_origins = mixins::TraitOrigins::new(&origins);
-    let (selected, mixin_diagnostics, elisions) = mixins::select_idl_parents(
+    let selection = mixins::select_idl_parents(
         &mut resolver,
         &order,
         &mixins,
@@ -428,18 +426,19 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         &mut effective_origins,
         emit,
     )?;
-    resolver.mixin_elisions = Some(&elisions);
+    resolver.unknown_mixin_ancestors = Some(&selection.unknown_ancestors);
     applications.check_definitions(&resolver.model, emit)?;
     let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
-    let target::Resolver {
-        mut model, ordered, ..
-    } = resolver;
-    for diagnostic in mixin_diagnostics {
-        emit(diagnostic)?;
-    }
-    model.inherit_members(&selected, &mut effective_origins);
-    mixins::index_selected_members(&selected, &mut declarations);
-    mixins::check_inherited_target_visibility(&model, &declarations, &selected, emit)?;
+    let mut model = resolver.model;
+    let ordered = resolver.ordered;
+    let private_resource_elisions = resolver.private_resource_elisions;
+    selection.apply(
+        &mut model,
+        &mut declarations,
+        &mut effective_origins,
+        &private_resource_elisions,
+        emit,
+    )?;
     model.check_enums(&ordered, &origins, emit)?;
     entities.check(
         &model,

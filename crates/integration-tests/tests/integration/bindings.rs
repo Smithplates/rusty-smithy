@@ -448,10 +448,13 @@ fn checks_elided_target_visibility(namespace: &str, body: &str, role: &str, defi
 
 #[test_case("structure S with [data#Fields] {$id}", "api", "$id"; "local elision from resource mixin")]
 #[test_case("structure S with [data#Explicit] {$id}", "api", "$id"; "local elision from explicit parent target")]
+#[test_case("structure S with [data#Explicit] {id: data#Key}", "api", "data#Key"; "explicit override of private target")]
+#[test_case("use data#Key\noperation O {input := with [data#Nested] {id: Key}}", "api", "Key"; "imported explicit override in inline input")]
 #[test_case("structure S with [data#Fields] {}", "data", "$id"; "inherited only from resource mixin")]
 #[test_case("structure S with [data#Explicit] {}", "data", "id"; "inherited only from explicit parent target")]
 #[test_case("operation O {input := with [data#Nested] {$id}}", "api", "$id"; "nested mixin in inline input")]
 #[test_case("structure S for data#R with [data#Fields] {$id}", "api", "$id"; "same private resource and mixin target")]
+#[test_case("resource Empty {}\nstructure S for Empty with [data#Explicit] {$id}", "api", "$id"; "private mixin target with no resource field")]
 fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str) {
     let api = format!("namespace api\n{body}");
     let data = "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
@@ -471,6 +474,30 @@ fn checks_effective_mixin_target_visibility(body: &str, file: &str, token: &str)
     let error = assemble(&files).unwrap_err();
     assert_eq!(error.source, file);
     assert_eq!(error.span, finding.primary.span);
+}
+
+#[test_case("identifiers: {id: Unknown}", &Kind::UnknownTarget("ns#Unknown".into()), "Unknown"; "unknown resource field")]
+#[test_case("identifiers: {id: Integer}", &Kind::InvalidRelationship { property: "identifiers", target: "smithy.api#Integer".into() }, "Integer"; "wrong resource field kind")]
+fn checks_recovered_mixin_target_visibility(field: &str, resource_error: &Kind, token: &str) {
+    let api = format!("{HEADER}resource R {{{field}}}\nstructure S for R with [data#Keys] {{$id}}");
+    let data = "namespace data\n@private string Key\n@mixin structure Keys {id: Key}";
+    let api_doc = parse_document(&api).unwrap();
+    let data_doc = parse_document(data).unwrap();
+    let files = [("api", &api_doc), ("data", &data_doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [privacy, resource] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(privacy.kind, Kind::PrivateTarget("data#Key".into()));
+    assert_eq!(privacy.primary.source, "api");
+    assert_eq!(&api[privacy.primary.span.clone()], "$id");
+    let binding = privacy.related.as_ref().unwrap();
+    assert_eq!(binding.source, "api");
+    assert_eq!(&api[binding.span.clone()], "R");
+    assert_eq!(&resource.kind, resource_error);
+    assert_eq!(resource.primary.source, "api");
+    assert_eq!(&api[resource.primary.span.clone()], token);
+    assert_eq!(assemble(&files).unwrap_err().span, privacy.primary.span);
 }
 
 #[test_case("structure S with [A B]", "B"; "two inherited targets")]

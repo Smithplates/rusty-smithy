@@ -13,16 +13,13 @@ use crate::{
 };
 
 type Imports<'a> = BTreeMap<&'a str, &'a SpannedText>;
-type Selection<'a> = (
-    Vec<SelectedParents<'a>>,
-    Vec<Diagnostic>,
-    HashMap<&'a str, IdlElisions>,
-);
 
-pub(crate) struct IdlElisions {
-    pub targets: HashMap<String, String>,
+#[derive(Default)]
+pub(crate) struct IdlSelection<'a> {
+    selected: Vec<SelectedParents<'a>>,
+    diagnostics: Vec<Diagnostic>,
     // An unknown ancestor can contain the name a local elision is looking for.
-    pub has_unknown_parent: bool,
+    pub unknown_ancestors: HashSet<&'a str>,
 }
 
 struct Input<'a, 's> {
@@ -49,9 +46,9 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
     bindings: &[Imports<'d>],
     origins: &mut TraitOrigins<'_>,
     emit: &mut Emit<'_, E>,
-) -> Result<Selection<'a>, E> {
+) -> Result<IdlSelection<'a>, E> {
     if ordered.is_empty() {
-        return Ok((Vec::new(), Vec::new(), HashMap::new()));
+        return Ok(IdlSelection::default());
     }
 
     let positions: HashMap<_, _> = ordered.iter().enumerate().map(|(i, &id)| (id, i)).collect();
@@ -78,16 +75,14 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
 
     // Keep previews, including generated shapes, separate from final resolution.
     let mut preview = Preview {
-        resolver: Resolver {
-            declarations: resolver.declarations,
-            mixin_elisions: None,
-            model: Model {
+        resolver: Resolver::new(
+            resolver.declarations,
+            Model {
                 shapes: resolver.model.shapes.clone(),
                 metadata: BTreeMap::new(),
                 traits: resolver.model.traits.clone(),
             },
-            ordered: Vec::new(),
-        },
+        ),
         direct: &resolver.model.traits,
         inputs,
         origins,
@@ -98,7 +93,6 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
 
     let Preview {
         mut results,
-        mut effective,
         resolver:
             Resolver {
                 model:
@@ -110,71 +104,96 @@ pub(crate) fn select_idl_parents<'a, 'd, E>(
             },
         ..
     } = preview;
-    let mut selected = Vec::with_capacity(ordered.len());
-    let mut diagnostics = Vec::new();
-    let mut elisions = HashMap::<_, IdlElisions>::new();
+    let mut result = IdlSelection::default();
     for &id in ordered {
         if let Some((selection, findings)) = results.remove(id) {
-            let has_unknown_parent = findings
+            if findings
                 .iter()
                 .any(|d| matches!(d.kind, Kind::UnknownTarget(_)))
-                || selection.parents.iter().any(|parent| {
-                    elisions
-                        .get(parent)
-                        .is_some_and(|info| info.has_unknown_parent)
-                });
-            let targets = effective
-                .remove(id)
-                .into_iter()
-                .flatten()
-                .map(|field| (field.name, field.target))
-                .collect();
-            drop(elisions.insert(
-                id,
-                IdlElisions {
-                    targets,
-                    has_unknown_parent,
-                },
-            ));
-            selected.push(selection);
-            diagnostics.extend(findings);
+                || selection
+                    .parents
+                    .iter()
+                    .any(|parent| result.unknown_ancestors.contains(parent))
+            {
+                let _ = result.unknown_ancestors.insert(id);
+            }
+            result.selected.push(selection);
+            result.diagnostics.extend(findings);
             if let Some(values) = effective_traits.remove(id) {
                 drop(resolver.model.traits.insert(id.into(), values));
             }
         }
     }
-    Ok((selected, diagnostics, elisions))
+    Ok(result)
 }
 
-pub(crate) fn check_inherited_target_visibility<E>(
+impl IdlSelection<'_> {
+    pub(crate) fn apply<E>(
+        self,
+        model: &mut Model,
+        declarations: &mut Declarations<'_>,
+        origins: &mut TraitOrigins<'_>,
+        private_resource_elisions: &HashMap<String, HashMap<String, String>>,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        for diagnostic in self.diagnostics {
+            emit(diagnostic)?;
+        }
+        model.inherit_members(&self.selected, origins);
+        super::index_selected_members(&self.selected, declarations);
+        check_effective_target_visibility(
+            model,
+            declarations,
+            &self.selected,
+            private_resource_elisions,
+            emit,
+        )
+    }
+}
+
+fn check_effective_target_visibility<E>(
     model: &Model,
     declarations: &Declarations<'_>,
     selected: &[SelectedParents<'_>],
+    private_resource_elisions: &HashMap<String, HashMap<String, String>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for selection in selected {
         let id = selection.id;
         let declaration = &declarations[id];
         let local = declaration.shape.kind.members();
+        let rejected = private_resource_elisions.get(id);
         for field in model.shapes[id].members() {
-            if !model.is_private_target(&field.target, id)
-                || local.iter().any(|member| member.name.value == field.name)
+            if rejected.and_then(|fields| fields.get(&field.name)) == Some(&field.target)
+                || !model.is_private_target(&field.target, id)
             {
                 continue;
             }
-            if let Some(&(source, member)) = declaration.inherited.get(field.name.as_str()) {
-                emit(Diagnostic {
-                    kind: Kind::PrivateTarget(field.target.clone()),
-                    primary: SourceRange::new(
-                        source,
-                        match &member.target {
-                            Target::Elided(span) => span,
-                            _ => &member.name.span,
-                        },
-                    ),
-                    related: None,
-                })?;
-            }
+            let Some(&(source, member)) = declaration.inherited.get(field.name.as_str()) else {
+                continue;
+            };
+            let local = local.iter().find(|local| local.name.value == field.name);
+            let (source, span) = if let Some(local) = local {
+                (
+                    declaration.source,
+                    local.target.span().unwrap_or(&local.name.span),
+                )
+            } else {
+                let span = match &member.target {
+                    Target::Elided(span) => span,
+                    _ => &member.name.span,
+                };
+                (source, span)
+            };
+            let related = local
+                .filter(|member| matches!(member.target, Target::Elided(_)))
+                .and(declaration.shape.resource.as_ref())
+                .map(|binding| SourceRange::new(source, &binding.target.span));
+            emit(Diagnostic {
+                kind: Kind::PrivateTarget(field.target.clone()),
+                primary: SourceRange::new(source, span),
+                related,
+            })?;
         }
     }
     Ok(())

@@ -1,21 +1,31 @@
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
 use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedMember,
-    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, mixins::IdlElisions,
-    operation, prelude,
+    ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, operation, prelude,
 };
 
 pub(super) struct Resolver<'a, 'd> {
     pub declarations: &'d Declarations<'a>,
-    pub mixin_elisions: Option<&'d HashMap<&'d str, IdlElisions>>,
+    pub unknown_mixin_ancestors: Option<&'d HashSet<&'d str>>,
+    pub private_resource_elisions: HashMap<String, HashMap<String, String>>,
     pub model: Model,
     pub ordered: Vec<(String, &'a str, Origin<'a>)>,
 }
 
-impl<'a> Resolver<'a, '_> {
+impl<'a, 'd> Resolver<'a, 'd> {
+    pub(super) fn new(declarations: &'d Declarations<'a>, model: Model) -> Self {
+        Self {
+            declarations,
+            model,
+            unknown_mixin_ancestors: None,
+            private_resource_elisions: HashMap::new(),
+            ordered: Vec::new(),
+        }
+    }
+
     fn resolve_leaf<E>(
         &self,
         source: &str,
@@ -75,7 +85,9 @@ impl<'a> Resolver<'a, '_> {
             emit,
         )?;
         let members = shape.kind.members();
-        let mixins = self.mixin_elisions.and_then(|elisions| elisions.get(id));
+        let has_unknown_mixin = self
+            .unknown_mixin_ancestors
+            .is_some_and(|ancestors| ancestors.contains(id));
         let mut fields = Vec::with_capacity(members.len());
         for member in members {
             let target = if let Target::Elided(span) = &member.target {
@@ -84,17 +96,11 @@ impl<'a> Resolver<'a, '_> {
                     .declarations
                     .get(id)
                     .is_some_and(|d| d.inherited.contains_key(name.as_str()));
-                let fallback = mixins
-                    .filter(|_| inherited)
-                    .and_then(|mixins| mixins.targets.get(name))
-                    .map(String::as_str);
-                let skip_missing =
-                    inherited || mixins.is_some_and(|mixins| mixins.has_unknown_parent);
                 let target = binding.target(
                     self,
                     id,
                     name,
-                    (skip_missing, fallback),
+                    inherited || has_unknown_mixin,
                     (source, span),
                     emit,
                 )?;

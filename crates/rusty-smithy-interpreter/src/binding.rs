@@ -56,10 +56,10 @@ impl<'a> Binding<'a> {
 
     pub(super) fn target<E>(
         &self,
-        resolver: &Resolver<'_, '_>,
+        resolver: &mut Resolver<'_, '_>,
         owner: &str,
         name: &str,
-        (skip_missing, inherited): (bool, Option<&str>),
+        skip_missing: bool,
         location: (&str, &Range<usize>),
         emit: &mut Emit<'_, E>,
     ) -> Result<Option<String>, E> {
@@ -100,20 +100,23 @@ impl<'a> Binding<'a> {
                 if !resolver.model.is_private_target(target, owner) {
                     return Ok(Some(target.clone()));
                 }
+                // Keep inaccessible resource candidates out of mixin selection.
+                if resolver.unknown_mixin_ancestors.is_some() {
+                    drop(
+                        resolver
+                            .private_resource_elisions
+                            .entry(owner.into())
+                            .or_default()
+                            .insert(name.into(), target.clone()),
+                    );
+                }
                 Kind::PrivateTarget(target.clone())
             }
             // Entity validation reports invalid fields at the resource declaration.
             (None, None) if identifier.is_some() || property.is_some() => {
                 return Ok(None);
             }
-            (None, None) if skip_missing => {
-                let Some(target) =
-                    inherited.filter(|target| resolver.model.is_private_target(target, owner))
-                else {
-                    return Ok(None);
-                };
-                Kind::PrivateTarget(target.into())
-            }
+            (None, None) if skip_missing => return Ok(None),
             (None, None) => Kind::MissingElision(name.into()),
         };
         let (source, span) = location;
