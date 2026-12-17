@@ -398,6 +398,82 @@ fn inherited_inline_marker_with_unknown_field_preserves_conflict_origins() {
     assert_eq!(&source[related.span.clone()], "@input(extra: true)");
 }
 
+#[test_case("input", "Input", "output"; "invalid inherited input")]
+#[test_case("output", "Output", "input"; "invalid inherited output")]
+fn invalid_inherited_inline_marker_keeps_synthetic_origin(
+    role: &str,
+    suffix: &str,
+    opposite: &str,
+) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [{role}]) structure custom {{}}\n\
+         @mixin @{role}(\"bad\") structure Marker {{}}\n\
+         operation Op {{ {role} := @{opposite} @custom with [Marker] {{}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [relationship, invalid, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    let target = format!("example.traits#Op{suffix}");
+    assert!(matches!(
+        &relationship.kind,
+        DiagnosticKind::InvalidOperationTarget { property, target: id }
+            if *property == role && id == &target
+    ));
+    assert!(matches!(
+        &invalid.kind,
+        DiagnosticKind::InvalidTraitValue { target, trait_id, .. }
+            if target == "example.traits#Marker" && trait_id == &format!("smithy.api#{role}")
+    ));
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target,
+            pairs: vec![("example.traits#custom".into(), format!("smithy.api#{role}"))],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@custom");
+    let related = conflict.related.as_ref().unwrap();
+    assert_eq!(&source[related.span.clone()], role);
+    assert_eq!(
+        related.span.start,
+        source.find(&format!("{role} :=")).unwrap()
+    );
+}
+
+#[test]
+fn inherited_synthetic_inline_marker_keeps_local_synthetic_origin() {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [input]) structure custom {{}}\n\
+         operation Base {{ input := @mixin {{}} }}\n\
+         operation Op {{ input := @output @custom with [BaseInput] {{}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [base, child, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    for (finding, shape) in [(base, "BaseInput"), (child, "OpInput")] {
+        assert_eq!(
+            finding.kind,
+            DiagnosticKind::InvalidOperationTarget {
+                property: "input",
+                target: format!("example.traits#{shape}"),
+            }
+        );
+    }
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#OpInput".into(),
+            pairs: vec![("example.traits#custom".into(), "smithy.api#input".into())],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@custom");
+    assert_eq!(conflict.related.as_ref().unwrap().span, child.primary.span);
+}
+
 #[test_case("union", "other: String", false; "rejected inherited member")]
 #[test_case("structure", "", true; "resolved inherited member")]
 #[test_case("union", "x: String", true; "local member despite rejected edge")]
