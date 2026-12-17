@@ -194,6 +194,11 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not([trait|error=other, server]))", "@mark structure S { x: Missing }", true; "optional error preserves legal alternatives")]
 #[test_case("structure:test(> member > :not([trait|error=client][trait|error=server]))", MISSING_DATA, false; "local error choice cannot be both classes")]
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client, server]))", MISSING_DATA, false; "local error choice covers absence and both classes")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error], < service))", MISSING_DATA, false; "mixed union covers optional error choices despite an unreachable arm")]
+#[test_case("structure:test(> member > :recursive(:is([trait|error ?= false], [trait|error], < service)))", MISSING_DATA, false; "recursive mixed union covers optional error choices despite an unreachable arm")]
+#[test_case("structure:test(> member > :in(:is([trait|error ?= false], [trait|error], < service)))", MISSING_DATA, false; "mixed union retains the same endpoint for every error choice")]
+#[test_case("structure:test(> member > :recursive(:is([trait|error ?= false], [trait|error], < service)) < member)", MISSING_DATA, false; "recursive mixed union covers optional choices before a suffix")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error], < service) [trait|error])", MISSING_DATA, true; "mixed union suffix still depends on the optional error choice")]
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client]))", MISSING_DATA, true; "local error choice still permits server")]
 #[test_case("structure:test(> member > :not(:test([trait|error=client]) :in([trait|smithy.api#error=SERVER i])))", MISSING_DATA, false; "local error choice survives nested test and membership")]
 #[test_case("structure:test(> member > :test(:not([trait|error]), [trait|error=client], [trait|error=server]))", MISSING_DATA, false; "local error choice exhaustive test alternatives")]
@@ -835,6 +840,8 @@ fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
 }
 
 #[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
+#[test_case(&format!("[trait|error ?= false]{SPLIT_TEST}[trait|error ?= false]{SPLIT_ROOT}"), SHARED_ERROR, None; "grouped test guards converge at a shared root")]
+#[test_case(&format!("[trait|error ?= false]operation:not(-[error]-> [trait|error=client])[trait|error ?= false]{SPLIT_ROOT}"), SHARED_ERROR, Some("example#Z"); "grouped exclusion still needs a definite miss")]
 #[test_case(&format!("{SPLIT_IN}{SPLIT_ROOT}"), SHARED_ERROR, None; "membership guards converge at a shared root")]
 #[test_case(&format!(":is({SPLIT_TEST}, blob){SPLIT_ROOT}"), SHARED_ERROR, None; "union arm retains test guards through its suffix")]
 #[test_case(&format!("string:not(:root({SPLIT_TEST}{SPLIT_ROOT}))"), SHARED_ERROR, Some("example#Z"); "negation sees the guaranteed shared root")]

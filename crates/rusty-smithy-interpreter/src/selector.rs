@@ -295,6 +295,77 @@ impl Output {
         .complete(goal, cache)
     }
 
+    fn optional_choice(
+        branches: [Self; 3],
+        goal: Goal,
+        cache: &mut ErrorCache,
+        evidence: Evidence,
+    ) -> Self {
+        if evidence == Evidence::Possible {
+            return Self::union(branches.into_iter()).complete(goal, cache);
+        }
+        let coverage = |goal| {
+            branches.iter().fold(Witness::Pass, |shared, output| {
+                shared.and(&output.witness(goal, evidence), evidence)
+            })
+        };
+        if matches!(goal, Goal::Exists) {
+            let guard = coverage(goal);
+            if guard == Witness::Fail {
+                return Self::default();
+            }
+            return branches
+                .iter()
+                .flat_map(|output| {
+                    std::iter::once(output).chain(output.pending.iter().flat_map(|p| p.values()))
+                })
+                .find(|output| goal.satisfied(output))
+                .map_or_else(Self::default, |output| output.gated(&guard, evidence));
+        }
+        let [absent, client, server] = branches.each_ref().map(|branch| Self {
+            pending: None,
+            ..branch.clone()
+        });
+        let shared = absent.common(client, cache).common(server, cache);
+        if branches.iter().all(|branch| branch.pending.is_none()) {
+            return shared;
+        }
+        // An output that cannot appear in one arm cannot be guaranteed.
+        let candidates = branches.each_ref().map(|branch| {
+            union_outputs(
+                std::iter::once(branch.clone().collect()).chain(
+                    branch
+                        .pending
+                        .iter()
+                        .flat_map(|p| p.values())
+                        .cloned()
+                        .map(Self::collect),
+                ),
+            )
+        });
+        let mut by_guard = BTreeMap::<Witness, Matches>::new();
+        if let Some(smallest) = candidates.iter().min_by_key(|set| set.len()) {
+            for &i in smallest.iter() {
+                let goal = Goal::Contains(i);
+                if !goal.satisfied(&shared) && candidates.iter().all(|set| set.contains(&i)) {
+                    let guard = coverage(goal);
+                    if guard != Witness::Fail {
+                        let _ = by_guard.entry(guard).or_default().insert(i);
+                    }
+                }
+            }
+        }
+        Self::union(
+            std::iter::once(shared).chain(by_guard.into_iter().map(|(guard, set)| {
+                Self {
+                    local: Rc::new(set),
+                    ..Self::default()
+                }
+                .gated(&guard, evidence)
+            })),
+        )
+    }
+
     // Factor out common roots before intersecting the remaining paths.
     // A local witness in one arm can also belong to a root in the other.
     fn common(mut self, mut other: Self, cache: &mut ErrorCache) -> Self {
@@ -500,6 +571,7 @@ impl Step<'_> {
             Self::Root(_, arg, _) => arg.error_flow().needs_layers(),
             Self::Recursive(arg, _) => arg.needs_error_choices(false),
             Self::Test(arg) | Self::In(arg) => arg.steps.needs_error_choices(false),
+            Self::Local(_) => self.has_guarded_filter(),
             Self::TopDown(_) => self.reads_error_value(),
             _ => false,
         }
@@ -1053,8 +1125,16 @@ impl Layer {
                         };
                         let client = branch(ErrorValue::Client);
                         let server = branch(ErrorValue::Server);
-                        let output =
-                            Output::choose(state.0, [client, server], goal, cache, *evidence);
+                        let output = if outputs.contains_key(&(state.0, ErrorValue::Absent)) {
+                            Output::optional_choice(
+                                [branch(ErrorValue::Absent), client, server],
+                                goal,
+                                cache,
+                                *evidence,
+                            )
+                        } else {
+                            Output::choose(state.0, [client, server], goal, cache, *evidence)
+                        };
                         (state, output)
                     })
                     .collect(),
@@ -1221,30 +1301,32 @@ impl Graph<'_> {
             }
             // Value-independent recursion distributes over all starts.
             // Expand a converged frontier once, then split at its suffix.
-            let layered = self.has_missing_errors && step.needs_error_layers();
-            if layered || (self.has_missing_errors && matches!(step, Step::Union(_))) {
-                let recover =
-                    |starts: &Matches| self.error_suffix(starts, &steps[index..], goal, selector);
-                if layered {
-                    let output = recover(&current);
-                    current = output.local;
-                    fixed.extend(output.fixed);
-                    break;
+            let suffix = &steps[index..];
+            if self.has_missing_errors && step.needs_error_layers() {
+                let output = self.error_suffix(&current, suffix, goal, selector);
+                current = output.local;
+                fixed.extend(output.fixed);
+                break;
+            }
+            let union = matches!(step, Step::Union(_));
+            let optional = OnceCell::new();
+            let choices: Matches = current
+                .range(self.root_count..)
+                .filter(|&&i| {
+                    union && self.nodes[i].required_trait.is_some()
+                        || self.has_unassigned_optional_error((i, ErrorValue::Unassigned))
+                            && *optional.get_or_init(|| Step::shares_input_choice(suffix))
+                })
+                .copied()
+                .collect();
+            if !choices.is_empty() {
+                for i in &choices {
+                    let _ = Rc::make_mut(&mut current).remove(i);
                 }
-                let errors: Matches = current
-                    .range(self.root_count..)
-                    .filter(|&&i| self.nodes[i].required_trait.is_some())
-                    .copied()
-                    .collect();
-                if !errors.is_empty() {
-                    for i in &errors {
-                        let _ = Rc::make_mut(&mut current).remove(i);
-                    }
-                    let output = recover(&errors);
-                    recovered = Output::union([recovered, output].into_iter());
-                    if goal.satisfied(&recovered) || current.is_empty() {
-                        break;
-                    }
+                let output = self.error_suffix(&choices, suffix, goal, selector);
+                recovered = Output::union([recovered, output].into_iter());
+                if goal.satisfied(&recovered) || current.is_empty() {
+                    break;
                 }
             }
             let tail = &steps[index + 1..];
@@ -1524,12 +1606,28 @@ impl Graph<'_> {
         value == ErrorValue::Unassigned && self.nodes[i].required_trait.is_some()
     }
 
-    fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {
-        if states.iter().any(|&s| self.is_fresh_error(s)) {
+    fn split_errors(
+        &self,
+        states: &mut States,
+        evidence: Evidence,
+        layers: &mut Vec<Layer>,
+        suffix: &[Step<'_>],
+    ) {
+        let optional = OnceCell::new();
+        let splits_optional = |state| {
+            self.has_unassigned_optional_error(state)
+                && *optional.get_or_init(|| Step::shares_input_choice(suffix))
+        };
+        if states
+            .iter()
+            .any(|&s| self.is_fresh_error(s) || splits_optional(s))
+        {
             let inputs = std::mem::take(states);
             for &state in &inputs {
                 if self.is_fresh_error(state) {
                     states.extend(ErrorValue::PRESENT.map(|value| (state.0, value)));
+                } else if splits_optional(state) {
+                    states.extend(ErrorValue::OPTIONAL.map(|value| (state.0, value)));
                 } else {
                     let _ = states.insert(state);
                 }
@@ -1566,7 +1664,7 @@ impl Graph<'_> {
                 plans,
             );
             // Stopping here and continuing must use the same choice.
-            self.split_errors(&mut pending, evidence, &mut round);
+            self.split_errors(&mut pending, evidence, &mut round, &[]);
             rounds.push(round);
             pending.retain(|state| ends.insert(*state) && !inputs.contains(state));
         }
@@ -1624,7 +1722,7 @@ impl Graph<'_> {
                 }
                 continue;
             }
-            self.split_errors(states, evidence, &mut layers);
+            self.split_errors(states, evidence, &mut layers, &steps[index..]);
             let inputs = std::mem::take(states);
             // Possible paths need the same pinned transitions and suffix
             // as definite ones. A vertex-only frontier loses their guards.
@@ -1726,7 +1824,9 @@ impl Graph<'_> {
         state: ErrorState,
         evidence: Evidence,
     ) -> Vec<(ErrorState, Witness)> {
-        let mode = if evidence == Evidence::Ordinary && state.1 != ErrorValue::Unassigned {
+        let mode = if evidence == Evidence::Ordinary
+            && (state.1 != ErrorValue::Unassigned || matches!(step, Step::Local(_)))
+        {
             Evidence::Definite
         } else {
             evidence
