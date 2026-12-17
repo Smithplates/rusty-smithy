@@ -34,7 +34,7 @@ fn dedup_substring_operands(values: &mut Vec<Operand<'_>>) {
 enum Effect {
     Filter,
     Exclusion,
-    Traversal,
+    Boundary,
 }
 
 impl Effect {
@@ -42,7 +42,7 @@ impl Effect {
         let mut effect = Self::Filter;
         for step in steps {
             match step.effect() {
-                Self::Traversal => return Self::Traversal,
+                Self::Boundary => return Self::Boundary,
                 Self::Exclusion => effect = Self::Exclusion,
                 Self::Filter => {}
             }
@@ -54,12 +54,11 @@ impl Effect {
 impl Step<'_> {
     fn effect(&self) -> Effect {
         match self {
-            // Even an input-preserving step can read or write a capture.
-            step if step.uses_variables() => Effect::Traversal,
+            _ if self.uses_variables() => Effect::Boundary,
             Self::Not(arg) if arg.selector.needs_error_choices(false) => Effect::Exclusion,
             Self::Union(arms) => Effect::of(arms.iter().flat_map(|arm| &arm.steps)),
             _ if self.is_filter() => Effect::Filter,
-            _ => Effect::Traversal,
+            _ => Effect::Boundary,
         }
     }
 }
@@ -67,7 +66,10 @@ impl Step<'_> {
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
     let mut parser = Parser(text);
     match parser.sequence(0) {
-        Some(steps) if parser.0.is_empty() => Ok(steps),
+        Some(mut selector) if parser.0.is_empty() => {
+            Parser::normalize(&mut selector, false);
+            Ok(selector)
+        }
         _ => Err(text.len() - parser.0.len()),
     }
 }
@@ -150,7 +152,7 @@ impl<'a> Parser<'a> {
                 }
                 Step::Type(name)
             };
-            Self::push_step(&mut steps, step);
+            steps.push(step);
             self.skip_space();
         }
         if steps.len() > 1 {
@@ -177,49 +179,61 @@ impl<'a> Parser<'a> {
                 position,
             ))]);
         }
-        (!steps.is_empty()).then(|| Self::selector(Self::combine_exclusions(steps), position))
+        (!steps.is_empty()).then(|| Self::selector(steps, position))
     }
 
-    fn push_step(steps: &mut Vec<Step<'a>>, step: Step<'a>) {
-        match step {
-            // Expose the conjunction when either predicate can only emit its input.
-            Step::Test(mut args) if matches!(args.as_slice(), [arg] if Effect::of(&arg.selector.steps) == Effect::Exclusion) =>
-            {
-                Self::lift_filters(steps, args.pop().expect("one predicate").selector);
-            }
-            Step::In(arg) if Effect::of(&arg.selector.steps) == Effect::Exclusion => {
-                Self::lift_filters(steps, arg.selector);
-            }
-            // Preserve the closure's deduplication when lifting its filters.
-            Step::Recursive(arg, _) if Effect::of(&arg.steps) == Effect::Exclusion => {
-                Self::lift_filters(steps, arg);
-            }
-            // Restricting a capture-free transitive relation with filters preserves it.
-            Step::Recursive(arg, _) if arg.stream_len == 0 && is_filtered_closure(&arg.steps) => {
-                steps.extend(arg.steps);
-            }
-            _ => steps.push(step),
-        }
-    }
-
-    fn lift_filters(steps: &mut Vec<Step<'a>>, selector: Selector<'a>) {
-        let position = selector.error_continuations[0].borrow().position;
-        steps.extend(selector.steps.into_iter().map(|step| {
-            let effect = step.effect();
-            match step {
-                // A lifted union must still emit its input at most once.
-                Step::Union(arms) if effect == Effect::Exclusion => {
-                    Step::Not(Box::new(Predicate::new(Self::union_misses(arms))))
+    // Only the complete selector tells us whether a caller can observe
+    // duplicate emissions. Predicates, stores and roots consume their inputs
+    // internally; a union passes each emission to the calling sequence.
+    fn normalize(selector: &mut Selector<'a>, observed: bool) {
+        let last_access = selector.steps.iter().rposition(Step::uses_variables);
+        let mut result = Vec::with_capacity(selector.steps.len());
+        for (i, mut step) in selector.steps.drain(..).enumerate() {
+            let preserve = observed || last_access.is_some_and(|last| i < last);
+            match &mut step {
+                Step::Union(arms) => {
+                    for arm in arms {
+                        Self::normalize(arm, preserve);
+                    }
                 }
-                Step::Union(arms) => Step::Test(vec![Self::alternatives(position, arms)]),
-                other => other,
+                Step::Recursive(arg, _) => Self::normalize(arg, preserve),
+                Step::Store(_, arg) | Step::Root(_, arg, _) => Self::normalize(arg, false),
+                Step::Test(args) | Step::TopDown(args) => {
+                    for arg in args {
+                        Self::normalize(&mut arg.selector, false);
+                    }
+                }
+                Step::In(arg) | Step::Not(arg) => Self::normalize(&mut arg.selector, false),
+                _ => {}
             }
-        }));
+            let can_lift = |arg: &Selector<'_>| {
+                (!preserve || arg.steps.iter().all(Step::is_single_filter))
+                    && Effect::of(&arg.steps) == Effect::Exclusion
+            };
+            match step {
+                Step::Test(mut args) if args.len() == 1 && can_lift(&args[0].selector) => {
+                    result.extend(args.remove(0).selector.steps);
+                }
+                Step::In(arg) if can_lift(&arg.selector) => result.extend(arg.selector.steps),
+                Step::Recursive(arg, _)
+                    if arg.stream_len == 0
+                        && (is_filtered_closure(&arg.steps)
+                            || arg.steps.iter().all(Step::is_single_filter)
+                            || !preserve && Effect::of(&arg.steps) != Effect::Boundary) =>
+                {
+                    result.extend(arg.steps);
+                }
+                _ => result.push(step),
+            }
+        }
+        let position = selector.error_continuations[0].get_mut().position;
+        *selector = Self::selector(Self::combine_exclusions(result, observed), position);
     }
 
-    // Same-input exclusions can share a witness test. Traversals and steps
-    // that read or write captures end the group.
-    fn combine_exclusions(steps: Vec<Step<'a>>) -> Vec<Step<'a>> {
+    // Filters keep the same input. Evaluate their exclusions as one negated
+    // union so complementary witnesses meet before either becomes a bool.
+    // Traversals and binding accesses end a group before the next step.
+    fn combine_exclusions(steps: Vec<Step<'a>>, observed: bool) -> Vec<Step<'a>> {
         if steps
             .iter()
             .filter(|s| s.effect() == Effect::Exclusion)
@@ -230,15 +244,31 @@ impl<'a> Parser<'a> {
         }
         let mut result = Vec::with_capacity(steps.len());
         let mut exclusions = Vec::new();
-        let mut steps = steps.into_iter().peekable();
-        while let Some(step) = steps.next() {
-            if step.effect() == Effect::Exclusion {
+        let last_access = steps.iter().rposition(Step::uses_variables);
+        let mut steps = steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, step)| {
+                let effect = if matches!(step, Step::Union(_))
+                    && (observed || last_access.is_some_and(|last| i < last))
+                {
+                    Effect::Boundary
+                } else {
+                    step.effect()
+                };
+                (step, effect)
+            })
+            .peekable();
+        while let Some((step, effect)) = steps.next() {
+            if effect == Effect::Exclusion {
                 exclusions.push(step);
             } else {
                 result.push(step);
             }
             if !exclusions.is_empty()
-                && steps.peek().is_none_or(|s| s.effect() == Effect::Traversal)
+                && steps
+                    .peek()
+                    .is_none_or(|(_, effect)| *effect == Effect::Boundary)
             {
                 if exclusions.len() == 1 {
                     result.append(&mut exclusions);
@@ -426,6 +456,13 @@ impl<'a> Parser<'a> {
             let Some(next) = kind.descend(segment, &mut projected) else {
                 self.0 = start;
                 return None;
+            };
+            // Validate the original key before canonicalizing trait aliases.
+            let segment = match (kind, segment) {
+                (PathKind::Traits, Key(name)) => {
+                    Key(name.strip_prefix("smithy.api#").unwrap_or(name))
+                }
+                _ => segment,
             };
             kind = next;
             path.push(segment);
