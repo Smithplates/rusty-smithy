@@ -180,6 +180,7 @@ impl<'a> Part<'a> {
             (Self::UnknownTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
             (Self::UnknownNode, Segment::Keys) => *optional = Some(Self::UnknownText),
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength(0)),
+            (Self::RequiredTrait(..) | Self::UnknownTraits, Key(id)) if id.contains('$') => {}
             (Self::RequiredTrait(..), Key(_))
             | (Self::UnknownTraits | Self::UnknownNode, Segment::Values | Key(_)) => {
                 *optional = Some(Self::UnknownNode);
