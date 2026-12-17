@@ -771,6 +771,48 @@ impl<'a> Resolved<'a> {
     }
 }
 
+#[derive(Default)]
+struct CommonText<'a> {
+    candidates: Vec<String>,
+    preceding: Vec<Part<'a>>,
+}
+
+impl<'a> CommonText<'a> {
+    // Start with a literal or a finite domain, then rule out its candidates.
+    // Earlier unbounded alternatives are checked once, when that domain arrives.
+    fn excludes_common_text(
+        &mut self,
+        part: Part<'a>,
+        text: Option<&str>,
+        insensitive: bool,
+    ) -> bool {
+        if self.candidates.is_empty() {
+            if let Some(text) = text {
+                self.candidates.push(text.to_owned());
+            } else if let Some(values) = part.finite_values() {
+                self.candidates.extend(
+                    values.filter_map(|value| value.text(insensitive).map(Cow::into_owned)),
+                );
+            } else {
+                self.preceding.push(part);
+                return false;
+            }
+            return self.preceding.drain(..).any(|previous| {
+                self.candidates
+                    .retain(|text| previous.text_equals(text, insensitive) != Some(false));
+                self.candidates.is_empty()
+            });
+        }
+        self.candidates.retain(|candidate| {
+            text.map_or_else(
+                || part.text_equals(candidate, insensitive) != Some(false),
+                |text| candidate == text,
+            )
+        });
+        self.candidates.is_empty()
+    }
+}
+
 struct ProjectionIndex<'a> {
     texts: HashSet<Cow<'a, str>>,
     has_null: bool,
@@ -1167,15 +1209,14 @@ impl Comparison<'_> {
             return false;
         }
         let only_text = left.texts.iter().next();
-        let mut first = None;
+        let mut right = CommonText::default();
         values.flat_map(|rhs| rhs.parts).any(|part| {
             if let Some(text) = part.text(self.insensitive) {
                 if count > 1 || only_text.is_some_and(|left| left != &text) {
                     return true;
                 }
-                // A required value cannot equal two distinct right-hand texts.
                 return has_unknown
-                    && (first.get_or_insert_with(|| text.to_string()).as_str() != text.as_ref()
+                    && (right.excludes_common_text(part, Some(&text), self.insensitive)
                         || unknown
                             .clone()
                             .any(|left| left.text_equals(&text, self.insensitive) == Some(false)));
@@ -1188,7 +1229,8 @@ impl Comparison<'_> {
                     })
                     || unknown
                         .clone()
-                        .any(|left| compare(left, &part, "!=", self.insensitive)))
+                        .any(|left| compare(left, &part, "!=", self.insensitive))
+                    || has_unknown && right.excludes_common_text(part, None, self.insensitive))
         })
     }
 
