@@ -194,11 +194,17 @@ impl Attribute<'_> {
             }
             parts = next;
         }
-        // Additional traits can change lengths and key names, but cannot
-        // give those scalars fields or collection projections.
+        // Trait keys are root IDs even when no trait is required. Only
+        // their name, namespace and scalar lengths can be projected.
+        let missing_key_field = match path {
+            [Segment::Keys, Name("name" | "namespace"), rest @ ..] | [Segment::Keys, rest @ ..] => {
+                rest.iter().any(|key| *key != Segment::Length)
+            }
+            _ => false,
+        };
         let incomplete = vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
-            && !matches!(path, [Segment::Keys, Name("name" | "namespace"), next, ..] if *next != Segment::Length)
+            && !missing_key_field
             && !path
                 .windows(2)
                 .any(|pair| pair[0] == Segment::Length && pair[1] != Segment::Length);

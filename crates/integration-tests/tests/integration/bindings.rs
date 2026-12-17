@@ -753,15 +753,23 @@ fn inconsistent_marker_cycle_terminates(prefix: &str, first_span: &str) {
     );
 }
 
-#[test_case("", "next: A"; "explicit recursion")]
-#[test_case("", "$other"; "downstream marker cycle")]
-#[test_case("$unrelated", ""; "nonconflicting elision back to consumer")]
-#[test_case("", ""; "plain consumer")]
-fn unstable_marker_origin_ignores_consumers(source_extra: &str, consumer_extra: &str) {
+#[test_case("", "", "next: A"; "explicit recursion")]
+#[test_case("", "", "$other"; "downstream marker cycle")]
+#[test_case("", "$unrelated", ""; "nonconflicting elision back to consumer")]
+#[test_case("B C", "$fixed", ""; "persistent mixin conflict back to consumer")]
+#[test_case("B C", "", ""; "persistent mixin conflict without elision")]
+#[test_case("", "", ""; "plain consumer")]
+fn unstable_marker_origin_ignores_consumers(
+    mixins: &str,
+    source_extra: &str,
+    consumer_extra: &str,
+) {
     let source = format!(
         "{HEADER}@mixin @input structure Fields {{id: Integer other: Integer}}\n\
-         resource R {{identifiers: {{id: String other: String}} properties: {{id: S other: A unrelated: A}}}}\n\
-         structure S for R with [Fields] {{$id {source_extra}}}\n\
+         @mixin structure B {{fixed: String}}\n\
+         @mixin structure C {{fixed: Integer}}\n\
+         resource R {{identifiers: {{id: String other: String}} properties: {{id: S other: A unrelated: A fixed: A}}}}\n\
+         structure S for R with [Fields {mixins}] {{$id {source_extra}}}\n\
          structure A for R with [Fields] {{$id {consumer_extra}}}"
     );
     let doc = parse_document(&source).unwrap();
@@ -776,10 +784,10 @@ fn unstable_marker_origin_ignores_consumers(source_extra: &str, consumer_extra: 
         })
         .collect();
     assert_eq!(origins, ["ns#S"]);
-    assert_eq!(
-        assemble(&files).unwrap_err().span.start,
-        source.find("$id").unwrap()
-    );
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span.start, source.find("$id").unwrap());
+    assert_eq!(strict.span, report.diagnostics[0].primary.span);
+    assert_eq!(strict.message, report.diagnostics[0].kind.to_string());
 }
 
 #[test_case("private"; "shadowed private")]
