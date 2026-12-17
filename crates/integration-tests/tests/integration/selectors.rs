@@ -271,6 +271,14 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:test(-[put]-> :not([trait|error=client] :topdown([trait|error=client])))", MISSING_PUT, true; "topdown admits a compatible initial error choice")]
 #[test_case("resource:test(-[put]-> :not([trait|error=client] :topdown(*, [trait|error=client])))", MISSING_PUT, false; "topdown exclusion observes the initial error choice")]
 #[test_case("resource:test(-[put]-> :not(:topdown([trait|error=client]) [trait|error=server]))", MISSING_PUT, false; "topdown keeps the choice on an unchanged output")]
+#[test_case("service:test(-[operation]-> :not(< service :topdown([trait|error=client]) [trait|error=server]))", "@mark service S { operations: [Missing] }", false; "topdown child choice survives to an incompatible suffix")]
+#[test_case("service:test(-[operation]-> :not(< service :topdown([trait|error=client]) [trait|error=client]))", "@mark service S { operations: [Missing] }", true; "topdown child can match a compatible suffix")]
+#[test_case("service:test(:topdown([trait|error=client]) operation [trait|error=client])", "@mark service S { operations: [Missing] }", true; "topdown child match in one class is not definite")]
+#[test_case("service:test(:topdown(operation:is([trait|error ?= false], [trait|error])) operation)", "@mark service S { operations: [Missing] }", false; "topdown can cover all child choices without inheriting admission")]
+#[test_case("resource:test(-[put]-> :topdown(*, [trait|error=client]))", MISSING_PUT, true; "topdown single exclusion needs definite evidence on a placeholder")]
+#[test_case("resource:test(-[put]-> :topdown(*, [trait|error=other]))", MISSING_PUT, false; "topdown can definitely exclude an impossible class")]
+#[test_case("resource:topdown(*, -[put]-> [trait|error=client])", MISSING_PUT, false; "topdown retains ordinary exclusion on a resolved input")]
+#[test_case("resource:topdown(*, :is([trait|error=client], -[put]-> [trait|error=client])) [trait|error ?= false]", MISSING_PUT, false; "layered topdown retains ordinary exclusion on a resolved input")]
 #[test_case("resource:is(:not(-[put]->), :test(-[read]->))", "@mark resource S { put: Missing, read: Get }\n@readonly operation Get {}", false; "resolved read provides a positive alternative to negated put")]
 #[test_case("service:not(-[operation]->)", "@mark service S with [Missing] {}", false; "unknown mixin need not supply an operation")]
 #[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
@@ -891,6 +899,20 @@ fn resolved_negation_in_guarded_filter_arms(selector: &str, value: &str, rejecte
 #[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent topdown starts can both miss the shared output")]
 fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
     check_guarded_selection(&format!("{SPLIT_TOPDOWN}{suffix}"), body, 2, rejected);
+}
+
+#[test_case("B", Some("example#S"); "sibling can have an independent error choice")]
+#[test_case("Unreachable", None; "unreachable sibling supplies no choice")]
+fn topdown_sibling_choices(name: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "service:test(-[operation]-> [id|name=A] :not([trait|error=client] \
+             :test(< service :topdown([id|name={name}][trait|error=server]) [trait|error=server])))"
+        ),
+        "@mark service S { operations: [A, B] }",
+        2,
+        rejected,
+    );
 }
 
 #[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
