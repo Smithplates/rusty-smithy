@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
 use rusty_smithy_ast::{
-    Document, EnumKind, Member, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind,
-    Target, Trait,
+    Document, EnumKind, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
 };
 
 use crate::{
@@ -82,16 +81,40 @@ impl Applications {
                         &mut applications,
                         diagnostics,
                     );
+                    let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
                     for member in shape.kind.members() {
-                        if member.annotations.first_span().is_some()
-                            || member.index.is_some()
-                            || matches!(member.target, Target::EnumValue(Some(_)))
-                        {
+                        let mut index = member.index.as_ref();
+                        let member_id = || format!("{id}${}", member.name.value);
+                        if is_enum {
+                            if let Some(digits) = index.take() {
+                                diagnostics.push(Diagnostic {
+                                    kind: Kind::UnexpectedEnumIndex(member_id()),
+                                    primary: SourceRange::new(source, &digits.span),
+                                    related: None,
+                                });
+                            }
+                        } else if let Target::EnumValue(value) = &member.target {
+                            let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
+                            diagnostics.push(Diagnostic {
+                                kind: Kind::UnexpectedEnumValue(member_id()),
+                                primary: SourceRange::new(source, span),
+                                related: None,
+                            });
+                        }
+                        if member.annotations.first_span().is_some() || index.is_some() {
                             file.attach(
-                                &format!("{id}${}", member.name.value),
+                                &member_id(),
                                 member.annotations.documentation.as_ref(),
                                 &member.annotations.traits,
-                                Some(member),
+                                index,
+                                &mut applications,
+                                diagnostics,
+                            );
+                        }
+                        if is_enum && let Target::EnumValue(Some(node)) = &member.target {
+                            file.attach_enum_value(
+                                &member_id(),
+                                node,
                                 &mut applications,
                                 diagnostics,
                             );
@@ -244,7 +267,7 @@ impl File<'_> {
         target: &str,
         documentation: Option<&SpannedText>,
         traits: &[Trait],
-        member: Option<&Member>,
+        index: Option<&SpannedText>,
         applications: &mut Vec<Application>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
@@ -264,7 +287,6 @@ impl File<'_> {
                 is_user_trait_reference: false,
             });
         }
-        let index = member.and_then(|member| member.index.as_ref());
         let shorthand = index
             .filter(|index| {
                 matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
@@ -321,20 +343,27 @@ impl File<'_> {
                 related: None,
             });
         }
-        if let Some(Target::EnumValue(Some(node))) = member.map(|member| &member.target) {
-            let kind = "document";
-            if let Some(value) = self.trait_value(Some(node), kind, diagnostics) {
-                applications.push(Application {
-                    target: target.to_owned(),
-                    id: ENUM_VALUE.into(),
-                    value,
-                    location: SourceRange::new(source, &node.span),
-                    kind,
-                    is_user_trait_reference: false,
-                });
-            } else {
-                let _ = self.failed_enum_values.insert(target.to_owned());
-            }
+    }
+
+    fn attach_enum_value(
+        &mut self,
+        target: &str,
+        node: &Node,
+        applications: &mut Vec<Application>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let kind = "document";
+        if let Some(value) = self.trait_value(Some(node), kind, diagnostics) {
+            applications.push(Application {
+                target: target.to_owned(),
+                id: ENUM_VALUE.into(),
+                value,
+                location: SourceRange::new(self.source, &node.span),
+                kind,
+                is_user_trait_reference: false,
+            });
+        } else {
+            let _ = self.failed_enum_values.insert(target.to_owned());
         }
     }
 }
