@@ -11,7 +11,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
     enums,
-    indexes::{IDX, is_valid_index},
+    indexes::{IDX, INDEXED, classify_application},
     metadata::{self, IdContext},
     mixins::{MIXIN, Parents},
     operation, prelude, shape_id,
@@ -506,14 +506,11 @@ impl Applications {
                 }
                 Entry::Occupied(mut entry) => {
                     // The index pass only sees the retained value.
-                    let invalid_index = entry.key() == IDX && !is_valid_index(&value);
+                    let (constructible, error) = classify_application(entry.key(), &target, &value);
                     let (previous, origin) = entry.get_mut();
                     if origin.is_synthetic && *previous == value {
                         *origin = Origin::new(location, file_index, false);
                     } else if let Err(location) = origin.merge(previous, value, location, kind) {
-                        if entry.key() == IDX {
-                            let _ = sources.conflicting_indexes.insert(target.clone());
-                        }
                         diagnostics.push(Diagnostic {
                             kind: Kind::TraitConflict {
                                 target: target.clone(),
@@ -522,9 +519,18 @@ impl Applications {
                             primary: location.clone(),
                             related: Some(entry.get().1.first.clone()),
                         });
-                        if invalid_index {
+                        let conflicts = match entry.key().as_str() {
+                            IDX => &mut sources.conflicting_indexes,
+                            INDEXED => &mut sources.conflicting_policies,
+                            _ => continue,
+                        };
+                        let ranges = conflicts.entry(target).or_default();
+                        if constructible {
+                            ranges.push(location.clone());
+                        }
+                        if let Some(kind) = error {
                             diagnostics.push(Diagnostic {
-                                kind: Kind::IndexRange(target),
+                                kind,
                                 primary: location,
                                 related: None,
                             });
