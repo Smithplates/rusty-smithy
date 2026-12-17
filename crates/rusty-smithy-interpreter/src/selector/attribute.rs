@@ -56,6 +56,7 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 impl Part<'_> {
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) {
         match (self, segment) {
+            (Self::Shape(vertex, _), _) if vertex.id.is_empty() => {}
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(Self::Id(&vertex.id));
             }
@@ -124,6 +125,16 @@ impl Part<'_> {
     }
 
     fn text(&self, insensitive: bool) -> Option<Cow<'_, str>> {
+        if let Self::Node(Value::Number(number)) = self
+            && is_valid_number(number)
+        {
+            let text = crate::metadata::number_text(number);
+            return Some(if insensitive {
+                Cow::Owned(text.to_lowercase())
+            } else {
+                text
+            });
+        }
         let text: &str = match self {
             Self::Shape(vertex, _) | Self::Service(vertex) => &vertex.id,
             Self::Id(s) | Self::Text(s) => s,
@@ -207,7 +218,24 @@ impl ProjectionIndex<'_> {
 }
 
 impl Attribute<'_> {
+    pub(super) fn uses_variables(&self) -> bool {
+        let reads = |operand: &Operand<'_>| matches!(operand, Operand::Path(path) if matches!(path.first(), Some(Key("var"))));
+        match self {
+            Self::Plain(path, _) => matches!(path.first(), Some(Key("var"))),
+            Self::Scoped(path, assertions) => {
+                matches!(path.first(), Some(Key("var")))
+                    || (path.is_empty()
+                        && assertions.iter().any(|(lhs, comparison)| {
+                            reads(lhs) || comparison.values.iter().any(reads)
+                        }))
+            }
+        }
+    }
+
     pub(super) fn matches(&self, vertex: &Vertex<'_>, context: Option<&Context<'_>>) -> bool {
+        if vertex.id.is_empty() {
+            return false;
+        }
         let root = Part::Shape(vertex, context);
         match self {
             Self::Plain(path, comparison) => {

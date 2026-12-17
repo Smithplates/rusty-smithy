@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind, Target};
 use rusty_smithy_interpreter::{
     DiagnosticKind, ENUM_VALUE, MetadataValue, assemble, assemble_with_diagnostics,
@@ -80,20 +82,19 @@ fn applies_value_across_files(first: bool) {
     );
 }
 
-#[test_case("enum E { A A }", "duplicate member name"; "string name")]
-#[test_case("intEnum E { A = 1\nA = 2\n}", "duplicate member name"; "integer name")]
-#[test_case("enum E {}", "expected enum member"; "empty enum")]
-#[test_case("enum E { A = #hex \"aa\"\n}", "tagged string literals require Smithy 2.1"; "assignment respects tag gate")]
-#[test_case("intEnum E {}", "expected enum member"; "empty int enum")]
-#[test_case("enum E { A = \"x\" }", "expected a line break"; "assignment before brace")]
-#[test_case("intEnum E { A = 1, B = 2\n}", "expected a line break"; "comma without break")]
-fn rejects_syntax(body: &str, message: &str) {
-    assert_eq!(
-        parse_document(&format!("{HEADER}{body}"))
-            .unwrap_err()
-            .message,
-        message
-    );
+#[test_case("enum E { A A }", "duplicate member name", None; "string name")]
+#[test_case("intEnum E { A = 1\nA = 2\n}", "duplicate member name", None; "integer name")]
+#[test_case("enum E {}", "expected enum member", Some(37..38); "empty enum")]
+#[test_case("enum E { A = #hex \"aa\"\n}", "tagged string literals require Smithy 2.1", None; "assignment respects tag gate")]
+#[test_case("intEnum E {}", "expected enum member", Some(40..41); "empty int enum")]
+#[test_case("enum E { A = \"x\" }", "expected a line break", None; "assignment before brace")]
+#[test_case("intEnum E { A = 1, B = 2\n}", "expected a line break", None; "comma without break")]
+fn rejects_syntax(body: &str, message: &str, expected_span: Option<Range<usize>>) {
+    let error = parse_document(&format!("{HEADER}{body}")).unwrap_err();
+    assert_eq!(error.message, message);
+    if let Some(span) = expected_span {
+        assert_eq!(error.span, span);
+    }
 }
 
 #[test_case("enum E { A = 0\n}", "nonempty string"; "integer in string enum")]

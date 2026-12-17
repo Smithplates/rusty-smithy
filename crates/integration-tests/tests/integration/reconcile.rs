@@ -1,8 +1,8 @@
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue, assemble, assemble_with_diagnostics,
+    DiagnosticKind as Kind, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
-use rusty_smithy_serialization::{from_json_ast, to_json_ast};
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
@@ -171,6 +171,29 @@ fn normalizes_service_versions_across_formats(version: &str, expected_field: &st
     );
 }
 
+#[test_case("", ""; "empty public version")]
+#[test_case("1", r#","version":"1""#; "nonempty public version")]
+fn normalizes_service_versions_in_both_writers(version: &str, expected_field: &str) {
+    let json = r#"{"smithy":"2.0","shapes":{"example#S":{"type":"service"}}}"#;
+    let mut model = from_json_ast(json).unwrap();
+    let ResolvedShape::Service(service) = model.shapes.get_mut("example#S").unwrap() else {
+        panic!("expected service");
+    };
+    service.version = Some(version.into());
+    let written = to_json_ast(&model).unwrap();
+    assert_eq!(
+        written,
+        json.replace(r#""service""#, &format!(r#""service"{expected_field}"#))
+    );
+    let canonical = from_json_ast(&written).unwrap();
+    assert_eq!(to_json_ast(&canonical).unwrap(), written);
+    let files = to_idl(&model).unwrap();
+    let source = &files["example.smithy"];
+    assert_eq!(source.contains("\n    version:"), !version.is_empty());
+    let doc = parse_document(source).unwrap();
+    assert_eq!(assemble(&[("idl", &doc)]).unwrap(), canonical);
+}
+
 #[test_case("operation O {}\noperation P {}\nservice S {operations: [O P]}", "service S {operations: [example#P O]}"; "service operation set")]
 #[test_case("operation O {}\nservice S {operations: [O]}", "service S {version: \"\" operations: [O]}"; "empty and omitted service versions")]
 #[test_case("operation O {}\n@mixin service Base {version: \"1\" operations: [O]}\nservice S with [Base] {}", "service S with [Base] {version: \"\" operations: [O]}"; "empty version keeps inherited service version")]
@@ -216,12 +239,10 @@ fn keeps_effective_definition_in_both_orders(original: &str, equivalent: &str) {
 #[test_case("structure S with [a#M] {}", "structure S { x: String }"; "missing parent")]
 #[test_case("structure S { x: String }", "structure S with [a#M] {}"; "added parent")]
 #[test_case("structure S with [a#M b#M] {}", "structure S with [b#M a#M] {}"; "parent precedence")]
-#[test_case("structure S with [a#M] {}", "structure S with [a#M] { x: Integer }"; "incompatible inherited override")]
 #[test_case("use a#R\nstructure S for R {$id}", "use b#R\nstructure S for R {$id}"; "different resources from file imports")]
 #[test_case("use b#R\nstructure S for R {$id}", "use a#R\nstructure S for R {$id}"; "different resources reversed")]
 #[test_case("structure S for a#R {$id}", "structure S {id: b#T}"; "wrong explicit target")]
 #[test_case("structure S {id: b#T}", "structure S for a#R {$id}"; "wrong elided target")]
-#[test_case("structure S with [a#M] {$x}", "structure S with [a#M] {x: Integer}"; "wrong restated mixin target")]
 fn reports_both_incompatible_names(left: &str, right: &str) {
     let first = format!("{HEADER}{left}");
     let second = format!("{HEADER}{right}");
@@ -468,6 +489,226 @@ fn diagnoses_repeats_with_distinct_parents(marker: &str, reverse: bool) {
     assert_eq!(error.message, first.kind.to_string());
 }
 
+#[test_case("structure S {}", "structure S with [M N] {}", "N", false; "conflicting parents on repeat")]
+#[test_case("structure S {}", "structure S with [M N] {}", "N", true; "conflicting parents first")]
+#[test_case("structure S with [M N] {}", "structure S with [M N] {}", "N", true; "same conflict reported once")]
+#[test_case("structure S with [M] {}", "structure S with [M] {x: Integer}", "M", false; "incompatible inherited override")]
+#[test_case("structure S with [M] {$x}", "structure S with [M] {x: Integer}", "M", false; "wrong restated mixin target")]
+fn locates_mixin_conflicts_in_repeated_definitions(
+    other: &str,
+    bad: &str,
+    parent: &str,
+    conflict_first: bool,
+) {
+    let base =
+        format!("{HEADER}@mixin structure M {{x: String}}\n@mixin structure N {{x: Integer}}");
+    let source = format!("{HEADER}{bad}");
+    let parents = parse_document(&base).unwrap();
+    let conflict = parse_document(&source).unwrap();
+    let other = parse_document(&format!("{HEADER}{other}")).unwrap();
+    let mut files = [
+        ("other", &other),
+        ("conflict", &conflict),
+        ("base", &parents),
+    ];
+    if conflict_first {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [error, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(error.kind, Kind::MixinConflict("example#S$x".into()));
+    assert_eq!(error.primary.source, "conflict");
+    assert_eq!(&source[error.primary.span.clone()], parent);
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "base");
+    assert_eq!(&base[related.span.clone()], parent);
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.source, error.primary.source);
+    assert_eq!(first.span, error.primary.span);
+    assert_eq!(first.message, error.kind.to_string());
+}
+
+#[test_case("with [M] {x: Integer}", "with [N M] {}"; "local conflict before inherited conflict")]
+#[test_case("with [N M] {}", "with [M] {x: Integer}"; "inherited conflict before local conflict")]
+#[test_case("with [M] {x: Integer}", "with [M] {x: Boolean}"; "same participants with different targets")]
+#[test_case("with [N M] {}", "with [P M] {}"; "different mixins with the same targets")]
+fn preserves_distinct_repeated_mixin_conflicts(first: &str, second: &str) {
+    let base = parse_document(&format!(
+        "{HEADER}@mixin structure M {{x: String}}\n@mixin structure N {{x: Boolean}}\n@mixin structure P {{x: Boolean}}"
+    ))
+    .unwrap();
+    let first = format!("{HEADER}structure S {first}");
+    let second = format!("{HEADER}structure S {second}");
+    let a = parse_document(&first).unwrap();
+    let b = parse_document(&second).unwrap();
+    let files = [("a", &a), ("b", &b), ("base", &base)];
+    let report = assemble_with_diagnostics(&files);
+    let [first_error, second_error, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    for (index, (error, source)) in [(first_error, first), (second_error, second)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(error.kind, Kind::MixinConflict("example#S$x".into()));
+        assert_eq!(error.primary.source, files[index].0);
+        assert_eq!(&source[error.primary.span.clone()], "M");
+        assert_eq!(error.related.as_ref().unwrap().source, "base");
+    }
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+}
+
+#[test]
+fn reports_identical_conflicts_once_when_only_repeats_fail() {
+    let base = parse_document(&format!(
+        "{HEADER}@mixin structure M {{x: String}}\n@mixin structure N {{x: Boolean}}\nstructure S {{}}"
+    ))
+    .unwrap();
+    let repeat = parse_document(&format!("{HEADER}structure S with [N M] {{}}")).unwrap();
+    let report =
+        assemble_with_diagnostics(&[("base", &base), ("first", &repeat), ("second", &repeat)]);
+    let [conflict, first, second] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::MixinConflict("example#S$x".into()));
+    assert_eq!(conflict.primary.source, "first");
+    for error in [first, second] {
+        assert_eq!(error.kind, Kind::IncompatibleShape("example#S".into()));
+    }
+}
+
+#[test_case("String", false; "equivalent forward")]
+#[test_case("String", true; "equivalent reversed")]
+#[test_case("Integer", false; "incompatible forward")]
+#[test_case("Integer", true; "incompatible reversed")]
+fn compares_composed_definitions_after_unrelated_cycle(target: &str, reverse: bool) {
+    let a = parse_document(&format!(
+        "{HEADER}@mixin structure Base {{z: String}}\n@mixin structure M with [Base] {{}}\nstructure S with [M] {{x: String}}"
+    ))
+    .unwrap();
+    let b = parse_document(&format!(
+        "{HEADER}structure S with [M] {{z: String, x: {target}}}"
+    ))
+    .unwrap();
+    let cycle = parse_document(&format!(
+        "{HEADER}@mixin structure Loop with [Bridge] {{}}\n@mixin structure Bridge with [Loop] {{}}"
+    ))
+    .unwrap();
+    let mut files = [("a", &a), ("b", &b), ("cycle", &cycle)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let (error, remaining) = report.diagnostics.split_first().unwrap();
+    assert_eq!(error.kind, Kind::MixinCycle("example#Bridge".into()));
+    assert_eq!(error.primary.source, "cycle");
+    if target == "String" {
+        assert!(assemble(&files[..2]).is_ok());
+        assert!(remaining.is_empty(), "{report:?}");
+    } else {
+        let [incompatible] = remaining else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            incompatible.kind,
+            Kind::IncompatibleShape("example#S".into())
+        );
+        assert_eq!(incompatible.primary.source, files[1].0);
+        assert_eq!(incompatible.related.as_ref().unwrap().source, files[0].0);
+    }
+}
+
+#[test_case(false; "inherited first")]
+#[test_case(true; "explicit first")]
+fn locates_case_collision_across_composed_definitions(reverse: bool) {
+    let base = format!("{HEADER}@mixin structure M {{x: String}}");
+    let parent = parse_document(&base).unwrap();
+    let inherited = parse_document(&format!("{HEADER}structure S with [M] {{}}")).unwrap();
+    let explicit = format!("{HEADER}structure S {{X: String}}");
+    let local = parse_document(&explicit).unwrap();
+    let mut files = [
+        ("inherited", &inherited),
+        ("local", &local),
+        ("base", &parent),
+    ];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [case, incompatible] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        case.kind,
+        Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into())
+    );
+    assert_eq!(case.primary.source, "local");
+    assert_eq!(&explicit[case.primary.span.clone()], "X");
+    let related = case.related.as_ref().unwrap();
+    assert_eq!(related.source, "base");
+    assert_eq!(&base[related.span.clone()], "x");
+    assert_eq!(
+        incompatible.kind,
+        Kind::IncompatibleShape("example#S".into())
+    );
+}
+
+#[test_case("service S", "operations: [Missing]", "S", false, false; "service edge on repeat")]
+#[test_case("service S", "operations: [Missing]", "S", true, false; "service edge on first")]
+#[test_case("resource R", "read: Missing", "R", false, false; "resource edge on repeat")]
+#[test_case("resource R", "read: Missing", "R", true, false; "resource edge on first")]
+#[test_case("service S", "operations: [Missing]", "S", true, true; "shared invalid edge")]
+fn locates_invalid_repeated_entity_edges(
+    declaration: &str,
+    edge: &str,
+    name: &str,
+    reverse: bool,
+    shared: bool,
+) {
+    let first = format!(
+        "{HEADER}{declaration} {{{}}}",
+        if shared { edge } else { "" }
+    );
+    let bad = format!("{HEADER}{declaration} {{{edge}}}");
+    let a = parse_document(&first).unwrap();
+    let b = parse_document(&bad).unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(
+        report.diagnostics.len(),
+        if shared { 1 } else { 2 },
+        "{report:?}"
+    );
+    let error = report
+        .diagnostics
+        .iter()
+        .find(|error| error.kind == Kind::UnknownTarget("example#Missing".into()))
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(error.primary.source, "b");
+    assert_eq!(&bad[error.primary.span.clone()], "Missing");
+    assert!(error.related.is_none());
+    if !shared {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|error| { error.kind == Kind::IncompatibleShape(format!("example#{name}")) })
+        );
+    }
+}
+
 #[test_case("M", "", false; "self cycle on repeat")]
 #[test_case("M", "", true; "self cycle first")]
 #[test_case("Bridge", "@mixin structure Bridge with [M] {}", false; "indirect cycle on repeat")]
@@ -607,6 +848,57 @@ fn rejects_reserved_id(namespace: &str, name: &str, expected: &Kind) {
     let report = assemble_with_diagnostics(&[("file", &doc)]);
     assert!(report.model.is_none());
     assert_eq!(&report.diagnostics[0].kind, expected);
+}
+
+#[test_case("example\nstring S", "example\nstring s",
+    r#""example#S":{"type":"string"},"example#s":{"type":"string"}"#,
+    &Kind::ShapeIdConflict("example#s".into(), "example#S".into()); "case colliding roots")]
+#[test_case("Example\nstring S", "example\nstring s",
+    r#""Example#S":{"type":"string"},"example#s":{"type":"string"}"#,
+    &Kind::ShapeIdConflict("example#s".into(), "Example#S".into()); "case colliding namespaces")]
+#[test_case("example\nstructure S { x: String }", "example\nstructure S { x: String X: String }",
+    r#""example#S":{"type":"structure","members":{"x":{"target":"smithy.api#String"},"X":{"target":"smithy.api#String"}}}"#,
+    &Kind::ShapeIdConflict("example#S$X".into(), "example#S$x".into()); "case colliding members")]
+#[test_case("example", "smithy.api\nstring New", r#""smithy.api#New":{"type":"string"}"#,
+    &Kind::ReservedNamespace("smithy.api#New".into()); "reserved namespace")]
+#[test_case("example", "Smithy.Api\nstring string", r#""Smithy.Api#string":{"type":"string"}"#,
+    &Kind::ShapeIdConflict("Smithy.Api#string".into(), "smithy.api#String".into()); "case colliding prelude")]
+fn interchange_rejects_invalid_declaration_identities(
+    first: &str,
+    second: &str,
+    shapes: &str,
+    expected: &Kind,
+) {
+    let parse = |body| parse_document(&format!("$version: \"2.0\"\nnamespace {body}")).unwrap();
+    let a = parse(first);
+    let b = parse(second);
+    let message = expected.to_string();
+    assert_eq!(
+        assemble(&[("first", &a), ("second", &b)])
+            .unwrap_err()
+            .message,
+        message
+    );
+    assert_eq!(
+        from_json_ast(&format!(r#"{{"smithy":"2.0","shapes":{{{shapes}}}}}"#)).unwrap_err(),
+        message
+    );
+}
+
+#[test]
+fn writers_reject_reserved_namespace_in_public_model() {
+    let doc = parse_document(&format!("{HEADER}string New")).unwrap();
+    let mut model = assemble(&[("idl", &doc)]).unwrap();
+    let shape = model.shapes.remove("example#New").unwrap();
+    assert!(
+        model
+            .shapes
+            .insert("smithy.api#New".into(), shape)
+            .is_none()
+    );
+    let message = Kind::ReservedNamespace("smithy.api#New".into()).to_string();
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
 }
 
 #[test_case("smithy.protocols"; "protocol model")]

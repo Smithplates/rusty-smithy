@@ -1,7 +1,6 @@
 //! Captures belong to one starting shape. Finish each path before visiting
 //! its siblings: merging intermediate vertices would lose their bindings.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
@@ -11,14 +10,14 @@ impl Step<'_> {
     pub(super) fn uses_variables(&self) -> bool {
         match self {
             Self::Store(..) | Self::Get(_) => true,
-            Self::Union(args) => args.iter().flatten().any(Self::uses_variables),
-            Self::Not(arg) | Self::In(arg) => arg.steps.iter().any(Self::uses_variables),
-            Self::Test(args) | Self::TopDown(args) => args
-                .iter()
-                .any(|arg| arg.steps.iter().any(Self::uses_variables)),
-            Self::Recursive(arg) => arg.iter().any(Self::uses_variables),
-            // Roots evaluate in isolation. Attribute reads without a store
-            // always see an empty variable map.
+            Self::Attribute(attr) => attr.uses_variables(),
+            Self::Union(args) => args.iter().any(|arg| arg.uses_variables),
+            Self::Not(arg) | Self::In(arg) => arg.selector.uses_variables,
+            Self::Test(args) | Self::TopDown(args) => {
+                args.iter().any(|arg| arg.selector.uses_variables)
+            }
+            Self::Recursive(arg) => arg.uses_variables,
+            // Root arguments run in isolation.
             _ => false,
         }
     }
@@ -26,7 +25,7 @@ impl Step<'_> {
 
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
-    bindings: BTreeMap<&'a str, Rc<Cow<'a, Matches>>>,
+    bindings: BTreeMap<&'a str, Rc<Matches>>,
     writes: usize,
 }
 
@@ -92,7 +91,7 @@ impl<'a> Frame<'a> {
                 Some((
                     *i,
                     Path {
-                        steps: args.next()?,
+                        steps: &args.next()?.steps,
                         receiver,
                     },
                 ))
@@ -149,13 +148,17 @@ impl<'a> Context<'a> {
             .flat_map(|values| values.iter().map(|&i| &self.graph.nodes[i]))
     }
 
-    fn capture(&mut self, i: usize, steps: &'a [Step<'a>]) -> Cow<'a, Matches> {
-        if let [Step::Root(root)] = steps {
-            return Cow::Borrowed(root.matches(self.graph));
+    fn capture(&mut self, i: usize, selector: &'a Selector<'a>) -> Rc<Matches> {
+        if !selector.uses_variables {
+            return self.graph.select(selector, Rc::new(Matches::from([i])));
         }
         let mut output = Matches::new();
-        self.collect(i, steps, &mut output);
-        Cow::Owned(output)
+        self.collect(i, selector.prefix(), &mut output);
+        output
+            .first()
+            .and_then(|&j| selector.fixed_output(self.graph, j))
+            .cloned()
+            .unwrap_or_else(|| Rc::new(output))
     }
 
     fn collect(&mut self, i: usize, steps: &'a [Step<'a>], output: &mut Matches) {
@@ -166,23 +169,27 @@ impl<'a> Context<'a> {
     }
 
     fn test(&mut self, i: usize, arg: &'a Predicate<'a>, membership: bool) -> bool {
-        let values: &Matches = match arg.steps.as_slice() {
-            [Step::Get(name)] => {
-                let Some(values) = self.bindings.get(name) else {
-                    return false;
-                };
-                values
-            }
-            [Step::Root(root)] => root.matches(self.graph),
-            _ => {
-                let generation = self.writes;
-                return arg.cached(i, generation, || {
-                    let matched = self.run(i, &arg.steps, &mut |j| !membership || i == j);
-                    (matched, self.writes == generation)
-                });
-            }
-        };
-        Predicate::accepts(values, i, membership)
+        if !arg.selector.uses_variables {
+            return arg.test(self.graph, i, membership);
+        }
+        if let [Step::Get(name)] = arg.selector.steps.as_slice() {
+            return self
+                .bindings
+                .get(name)
+                .is_some_and(|values| Predicate::accepts(values, i, membership));
+        }
+        let generation = self.writes;
+        arg.cached(i, generation, || {
+            let graph = self.graph;
+            let matched = self.run(i, arg.selector.prefix(), &mut |j| {
+                if let Some(output) = arg.selector.fixed_output(graph, j) {
+                    Predicate::accepts(output, i, membership)
+                } else {
+                    !membership || i == j
+                }
+            });
+            (matched, self.writes == generation)
+        })
     }
 
     // Only syntactically nested evaluations recurse. A long sequence or
@@ -223,7 +230,7 @@ impl<'a> Context<'a> {
                 let keep = match step {
                     Step::Store(name, arg) => {
                         let values = self.capture(i, arg);
-                        drop(self.bindings.insert(name, Rc::new(values)));
+                        drop(self.bindings.insert(name, values));
                         self.writes += 1;
                         true
                     }
@@ -235,7 +242,7 @@ impl<'a> Context<'a> {
                     _ => {
                         let owner = &mut pending[path.receiver.unwrap_or(0)];
                         if owner.should_expand(self.writes, step, tail.len(), i)
-                            && let Some(source) = self.source(i, step)
+                            && let Some(source) = self.source(i, step, &mut path)
                         {
                             pending.push(Frame::new(source, path));
                         }
@@ -250,7 +257,7 @@ impl<'a> Context<'a> {
         false
     }
 
-    fn source(&self, i: usize, step: &'a Step<'a>) -> Option<Source<'a>> {
+    fn source(&self, i: usize, step: &'a Step<'a>, path: &mut Path<'a>) -> Option<Source<'a>> {
         let graph = self.graph;
         Some(match step {
             Step::Get(name) => {
@@ -264,14 +271,33 @@ impl<'a> Context<'a> {
                 })))
             }
             Step::Union(args) => Source::Union(i, args.iter()),
-            Step::Recursive(arg) => Source::Recursive(arg, VecDeque::from([i]), Matches::new()),
+            Step::Recursive(arg) => {
+                Source::Recursive(&arg.steps, VecDeque::from([i]), Matches::new())
+            }
             Step::TopDown(args) => Source::TopDown(args, Walk::new(i)),
             Step::Neighbor(reverse, labels) => {
                 Source::Shapes(Box::new(graph.nodes[i].neighbors(*reverse, labels)))
             }
             Step::Closure => Source::Shapes(Box::new(graph.walk_closure(i))),
-            Step::Root(root) => {
-                let values = root.matches(graph);
+            Step::Root(arg, results) => {
+                // Preserve order and repeated emissions before a write.
+                let count = path
+                    .steps
+                    .iter()
+                    .take_while(|step| {
+                        matches!(
+                            step,
+                            Step::Type(_)
+                                | Step::Attribute(_)
+                                | Step::Test(_)
+                                | Step::Not(_)
+                                | Step::In(_)
+                        ) && !step.uses_variables()
+                    })
+                    .count();
+                let (filters, tail) = path.steps.split_at(count);
+                path.steps = tail;
+                let values = results.get_or_init(|| graph.apply_steps(filters, graph.all(arg)));
                 Source::Shapes(Box::new(values.iter().copied()))
             }
             _ => unreachable!("filter evaluated inline"),
