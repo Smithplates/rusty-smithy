@@ -307,6 +307,20 @@ mod tests {
         assert_eq!(&source[next.span.clone()], quoted);
     }
 
+    #[test]
+    fn multiline_array_string_before_block() {
+        let source = "metadata x=[#re\"\"\"\nnext\" \"\"\"\n!\n\"\"\"]";
+        let NodeKind::Array(values) = preview_metadata(source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let [empty, next, block] = values.as_slice() else {
+            panic!("expected three values")
+        };
+        assert_eq!(empty.kind, NodeKind::String(String::new()));
+        assert_eq!(next.kind, NodeKind::String("\nnext".into()));
+        assert_eq!(block.kind, NodeKind::String("!\n".into()));
+    }
+
     #[test_case(r#"#re"""next""#, "\"\"\"", "raw text block must start with a newline"; "no colon after adjacent string")]
     #[test_case(r#"#re"""next" other:0"#, "\"\"\"", "raw text block must start with a newline"; "colon beyond next token")]
     #[test_case("#re\"\"\"\"\"\nnext\":0", "\"\"\"", "raw text block must start with a newline"; "text block cannot be a key")]

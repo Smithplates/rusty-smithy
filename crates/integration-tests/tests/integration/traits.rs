@@ -280,6 +280,26 @@ fn parses_adjacent_empty_string_and_multiline_key(line_break: &str, space: &str)
 }
 
 #[test]
+fn complete_shorthand_blocks_with_key_like_content() {
+    let source = format!("{HEADER}@t(x:\"\"\"\ny\":\n\"\"\"\nz:\"\"\"\nfoo: !\n\"\"\") string S");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &doc.statements[2].kind else {
+        panic!("expected S")
+    };
+    let NodeKind::Object(entries) = &shape.annotations.traits[0].value.as_ref().unwrap().kind
+    else {
+        panic!("expected shorthand")
+    };
+    let [(first, a), (second, b)] = entries.as_slice() else {
+        panic!("expected two pairs")
+    };
+    assert_eq!(first.value, "x");
+    assert_eq!(a.kind, NodeKind::String("y\":\n".into()));
+    assert_eq!(second.value, "z");
+    assert_eq!(b.kind, NodeKind::String("foo: !\n".into()));
+}
+
+#[test]
 fn prefers_complete_shorthand_text_block() {
     let block = "\"\"\"\ny\":false\n\"\"\"";
     let source = format!("{HEADER}@t(x:{block}) string S");

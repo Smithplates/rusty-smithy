@@ -213,10 +213,11 @@ impl Parser<'_> {
         if context == NodeContext::ArrayElement {
             // Preserve complete blocks and the error for paired malformed
             // triple delimiters. A colon cannot follow an array element.
-            if self.current.kind == Kind::TextBlock
-                || !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
+            if !matches!(next.kind, Kind::Quoted | Kind::TextBlock)
                 || self.source[next.span.end..].starts_with("\"\"")
                 || self.is_followed_by_colon(next.span.end)
+                || (self.current.kind == Kind::TextBlock
+                    && !self.starts_later_block(Kind::RightBracket))
             {
                 return false;
             }
@@ -229,22 +230,33 @@ impl Parser<'_> {
     }
 
     fn adjacent_key(&self, end: usize) -> bool {
-        let Some(rest) = after_trivia(&self.source[end..]).strip_prefix(':') else {
+        if !self.is_followed_by_colon(end) {
             return false;
-        };
-        if self.current.kind != Kind::TextBlock {
-            return true;
         }
-        // A later block's opener can look like the first block's closing
-        // delimiter. Inspect that token before interpreting its body as keys.
-        let value = self.source.len() - after_trivia(rest).len();
-        if value + 3 == self.current.span.end {
-            let block = next_token(self.source, value, self.supports_2_1_syntax());
-            if block.kind == Kind::TextBlock && self.shorthand_boundary(block.span.end) {
-                return true;
+        self.current.kind != Kind::TextBlock
+            || !self.shorthand_boundary(self.current.span.end)
+            || self.starts_later_block(Kind::RightParen)
+    }
+
+    // The apparent closing delimiter may open the next value. Prefer the
+    // original block if its continuation closes the container or consumes
+    // the next delimiter as part of another token. Never reparse a subtree.
+    fn starts_later_block(&self, closing: Kind) -> bool {
+        let mut offset = self.current.span.end;
+        let token = |start| next_token(self.source, start, self.supports_2_1_syntax());
+        let block = token(offset - 3);
+        if block.kind != Kind::TextBlock {
+            return false;
+        }
+        let delimiter = block.span.end - 3;
+        while offset < delimiter {
+            let next = token(offset);
+            if next.kind == closing || next.span.end > delimiter {
+                return false;
             }
+            offset = next.span.end;
         }
-        !self.shorthand_boundary(self.current.span.end)
+        token(delimiter).kind != Kind::TextBlock
     }
 
     fn shorthand_boundary(&self, end: usize) -> bool {
