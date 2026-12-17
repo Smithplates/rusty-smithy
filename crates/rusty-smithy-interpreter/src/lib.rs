@@ -694,6 +694,7 @@ struct ValidationSources {
     incomplete_traits: HashMap<String, HashSet<String>>,
     evidence: Vec<(String, String, traits::TraitEvidence)>,
     provisional_constraints: HashMap<String, HashSet<&'static str>>,
+    uncertain_member_suppliers: HashSet<String>,
     uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
@@ -1039,7 +1040,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             if let Some(diagnostic) = unstable {
                 expansion.diagnostics.insert(0, diagnostic);
             } else if let step @ (binding::MarkerStep::Retry | binding::MarkerStep::Unstable) =
-                markers.advance(parents, &expansion, model, participating)
+                markers.advance(parents, &expansion, model, declarations, participating)
             {
                 if matches!(step, binding::MarkerStep::Unstable) {
                     let id = markers.unstable_root(&expansion);

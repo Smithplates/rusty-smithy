@@ -2263,6 +2263,36 @@ fn rejects_elision_without_the_repeats_own_parent() {
     assert_eq!(&source[error.span], "$x");
 }
 
+#[test_case(false; "elision in repeated declaration")]
+#[test_case(true; "elision in first declaration")]
+fn unresolved_private_mixin_cannot_supply_repeated_elision(reverse: bool) {
+    let shared = parse_document(
+        "namespace shared\n@private @mixin(localTraits: [Missing]) structure Hidden { id: String }",
+    )
+    .unwrap();
+    let plain = parse_document(&format!("{HEADER}structure S with [shared#Hidden] {{}}")).unwrap();
+    let source = format!("{HEADER}structure S with [shared#Hidden] {{$id}}");
+    let elided = parse_document(&source).unwrap();
+    let mut files = [("shared", &shared), ("plain", &plain), ("elided", &elided)];
+    if reverse {
+        files.swap(1, 2);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [marker, missing, private, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        marker.kind,
+        Kind::UnknownTraitValueTarget("shared#Missing".into())
+    );
+    assert_eq!(missing.kind, Kind::MissingElision("id".into()));
+    assert_eq!(missing.primary.source, "elided");
+    assert_eq!(&source[missing.primary.span.clone()], "$id");
+    assert_eq!(private.kind, Kind::PrivateMixin("shared#Hidden".into()));
+    assert_eq!(private.primary.source, files[1].0);
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
+}
+
 #[test_case(1; "single consumer")]
 #[test_case(50; "fifty equivalent consumers")]
 fn retains_inherited_member_documentation_with_repeats(count: usize) {

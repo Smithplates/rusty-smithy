@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use rusty_smithy_ast::{Shape, ShapeKind};
@@ -32,6 +32,7 @@ pub(super) struct MarkerRounds<'a> {
     varying_elisions: HashSet<(&'a str, &'a str)>,
     checkpoint_candidates: Candidates<'a>,
     varying_candidates: Candidates<'a>,
+    contributions: HashMap<(&'a str, &'a str), HashSet<&'a str>>,
 }
 
 pub(super) enum MarkerStep {
@@ -48,6 +49,7 @@ impl<'a> MarkerRounds<'a> {
         parents: &mut mixins::Parents<'a>,
         expansion: &mixins::Expansion<'a>,
         model: &Model,
+        declarations: &crate::Declarations<'a>,
         candidates: Candidates<'a>,
     ) -> MarkerStep {
         let mut changed = false;
@@ -88,6 +90,7 @@ impl<'a> MarkerRounds<'a> {
             self.varying_elisions.clear();
             self.checkpoint_candidates = candidates;
             self.varying_candidates.clear();
+            self.contributions.clear();
         } else {
             self.varying_candidates.extend(
                 self.checkpoint_candidates
@@ -95,6 +98,9 @@ impl<'a> MarkerRounds<'a> {
                     .cloned(),
             );
         }
+        // An eligible provider can be absent in the repeating phase. Keep
+        // only edges that actually supplied this member during the window.
+        expansion.record_contributions(model, declarations, &mut self.contributions);
         if unstable {
             // Suppress every oscillating contribution for the diagnostic pass,
             // regardless of which phase repeated.
@@ -108,18 +114,30 @@ impl<'a> MarkerRounds<'a> {
         MarkerStep::Retry
     }
 
+    fn elision_providers(&self) -> HashSet<(&'a str, &'a str)> {
+        let mut providers = self.varying_elisions.clone();
+        let mut pending: Vec<_> = providers.iter().copied().collect();
+        while let Some((id, name)) = pending.pop() {
+            for &parent in self.contributions.get(&(id, name)).into_iter().flatten() {
+                if providers.insert((parent, name)) {
+                    pending.push((parent, name));
+                }
+            }
+        }
+        providers
+    }
+
     // Follow providers to consumers. Ordinary member references do not decide
     // whether a resource field can supply an elided target.
-    pub(super) fn unstable_root(&self, expansion: &mixins::Expansion<'a>) -> &'a str {
+    pub(super) fn unstable_root(&self, expansion: &mixins::Expansion<'a>) -> &str {
         let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
         let mut consumers = expansion.inheritance_consumers();
-        let providers = expansion.elision_providers(&self.varying_elisions);
+        let providers = self.elision_providers();
         for (id, name, target) in &self.varying_candidates {
-            if let Some((&owner, names)) = providers.get_key_value(id.as_str())
-                && names.contains(name)
+            if providers.contains(&(id.as_str(), name))
                 && let Some(dependents) = consumers.get_mut(target)
             {
-                dependents.push(owner);
+                dependents.push(id);
             }
         }
         let mut downstream = HashSet::new();

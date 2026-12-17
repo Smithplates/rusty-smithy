@@ -511,7 +511,7 @@ pub(super) fn compare(
                 &mut definition,
             );
             let start = findings.len();
-            let (inheritance, _) = composition.compose(
+            let inheritance = composition.compose(
                 model,
                 &id,
                 &edges,
