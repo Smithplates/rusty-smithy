@@ -16,6 +16,8 @@ const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
 const MISSING_ERROR_WITH_EXTRA: &str =
     "@trait structure extra {}\n@mark operation S { errors: [Missing] }";
 const MISSING_INPUT: &str = "@mark operation S { input: Missing }";
+const MISSING_DATA: &str = "@mark structure S { x: Missing }";
+const GATED_EXCLUSION: &str = "operation:test(operation :not(-[error]-> [trait|error=client]), service) :not(-[error]-> [id|name=B][trait|error=server])";
 const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
@@ -170,11 +172,9 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:not(-[input]-> structure)", "@mark operation S { input: Missing }", true; "declared input requires a structure")]
 #[test_case("service:not(-[operation]-> operation)", "@mark service S with [Missing] {}", false; "unavailable mixin need not declare operations")]
 #[test_case("structure:not(> member > dataType)", "@mark structure S { x: Missing }", true; "declared member requires data")]
-#[test_case("structure:test(> member > :not([trait|error]))", "@mark structure S { x: Missing }", true; "missing data target may carry error")]
 #[test_case("structure:test(> member > :not([trait|error ?= true]))", "@mark structure S { x: Missing }", true; "missing data target may have explicit error presence")]
 #[test_case("structure:test(> member > [trait|error])", "@mark structure S { x: Missing }", true; "missing data target need not carry error")]
 #[test_case("structure:test(> member > [trait|error ?= false])", "@mark structure S { x: Missing }", true; "missing data target cannot prove error absence")]
-#[test_case("structure:test(> member > :not([trait|smithy.api#error=client]))", "@mark structure S { x: Missing }", true; "missing data target may carry client error")]
 #[test_case("structure:test(> member > :not([trait|error=other]))", "@mark structure S { x: Missing }", false; "optional error cannot have an unknown class")]
 #[test_case("structure:test(> member > :not([trait|error|(length) != 6]))", "@mark structure S { x: Missing }", false; "optional error classes both have six characters")]
 #[test_case("structure:test(> member > :not([trait|error|(length) = 6]))", "@mark structure S { x: Missing }", true; "optional error may have six characters")]
@@ -184,6 +184,17 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not([@trait: @{error|(length)} = 6]))", "@mark structure S { x: Missing }", true; "scoped optional error can have legal length")]
 #[test_case("structure:test(> member > :not([@trait: client = @{smithy.api#error}]))", "@mark structure S { x: Missing }", true; "scoped optional error on right can be client")]
 #[test_case("structure:test(> member > :not([@trait: @{error} = client && @{smithy.api#error} = server]))", "@mark structure S { x: Missing }", false; "scoped optional error aliases share one class")]
+#[test_case("structure:test(> member > :not([trait|error=client][trait|error=server]))", MISSING_DATA, false; "local error choice cannot be both classes")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client, server]))", MISSING_DATA, false; "local error choice covers absence and both classes")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client]))", MISSING_DATA, true; "local error choice still permits server")]
+#[test_case("structure:test(> member > :not(:test([trait|error=client]) :in([trait|smithy.api#error=SERVER i])))", MISSING_DATA, false; "local error choice survives nested test and membership")]
+#[test_case("structure:test(> member > :test(:not([trait|error]), [trait|error=client], [trait|error=server]))", MISSING_DATA, false; "local error choice exhaustive test alternatives")]
+#[test_case("structure:test(> member > :not([trait|error ?= false][trait|error|(length) = 6]))", MISSING_DATA, false; "local error choice absence has no length")]
+#[test_case("structure:test(> member > :not([trait|error=client][trait|error=CLIENT i]))", MISSING_DATA, true; "local error choice can satisfy compatible filters")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error][trait|documentation]))", MISSING_DATA, true; "local error choice does not establish unrelated presence")]
+#[test_case("structure:test(> member > :not([trait|error=client] < member [trait|error=server]))", MISSING_DATA, false; "local error choice stops at known member")]
+#[test_case("structure:test(> member > :is([trait|error ?= false], [trait|(keys)=smithy.api#error]))", MISSING_DATA, false; "local error choice present key is projected")]
+#[test_case("structure:test(> member > :not([trait|error=client][trait|error=server] < member))", MISSING_DATA, false; "local error choice contradiction blocks traversal")]
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
 #[test_case("resource:not(-[put]-> [trait|(length)=0])", "@mark resource S { put: Missing }", false; "missing put need not have zero traits")]
@@ -624,6 +635,10 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not(simpleType))", "@mark structure S { x: Missing }", false; "missing target could be aggregate data")]
 #[test_case("map:test(> [id|member=key] > string)", "@mark map S { key: Missing, value: String }", false; "missing map key is string like")]
 #[test_case("map:test(> [id|member=key] > enum)", "@mark map S { key: Missing, value: String }", false; "missing map key could be an enum")]
+#[test_case("structure:test(> member > :not([trait|error]))", "@mark structure S { x: Missing }", true; "optional error marker cannot prove absence")]
+#[test_case("structure:test(> member > :not([trait|smithy.api#error=client]))", "@mark structure S { x: Missing }", true; "optional error value cannot prove absence")]
+#[test_case("structure:test(> member > :not([trait|documentation]))", "@mark structure S { x: Missing }", true; "optional documentation cannot prove absence")]
+#[test_case("structure:test(> member > :not([trait|(keys)|member]))", "@mark structure S { x: Missing }", false; "known absent key member still negates")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|name|missing ?= false])", MISSING_ERROR, false; "trait key name has no fields")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|member ?= false])", MISSING_ERROR, false; "trait keys have no member")]
 #[test_case("operation:test(-[error]-> [trait|(keys)|member ?= true])", MISSING_ERROR, true; "trait keys cannot supply a member")]
@@ -817,6 +832,61 @@ fn scoped_incomplete_traits(edge: &str, body: &str, filter: &str, rejected: bool
     );
 }
 
+#[test_case("enum [trait|enum ?= true]", false; "enum probe guarantees synthetic presence")]
+#[test_case("enum [trait|smithy.api#enum]", false; "enum probe supports qualified alias")]
+#[test_case("enum [trait|smithy.synthetic#enum]", false; "enum probe supports synthetic lookup")]
+#[test_case("enum [trait|(keys)=smithy.synthetic#enum]", false; "enum probe guarantees synthetic key")]
+#[test_case("enum [trait|(keys)=smithy.api#enum]", true; "enum probe does not add an alias key")]
+#[test_case("enum [trait|(length) >= 1]", false; "enum probe guarantees minimum trait count")]
+#[test_case("enum [trait|(length) = 1]", true; "enum probe permits additional traits")]
+#[test_case("enum [trait|(values) ?= true]", false; "enum probe supplies a projected value")]
+#[test_case("enum :not([trait|enum])", true; "enum probe cannot lack synthetic trait")]
+#[test_case("enum [trait|enum|(length) >= 1]", false; "enum probe has at least one entry")]
+#[test_case("enum [trait|enum|(values) ?= true]", false; "enum entry is present")]
+#[test_case("enum [trait|enum|(values)|name ?= true]", false; "enum entry requires a name")]
+#[test_case("enum [trait|enum|(values)|value ?= true]", false; "enum entry requires a wire value")]
+#[test_case("enum :not([trait|enum|(values)|value ?= false])", false; "enum entry wire value cannot be absent")]
+#[test_case("enum [trait|enum|(values)|(length) >= 2]", false; "enum entry requires two fields")]
+#[test_case("enum [trait|enum|(values)|(length) = 2]", true; "enum entry may have extra fields")]
+#[test_case("enum [trait|enum|(values)|(keys)=name][trait|enum|(values)|(keys)=value]", false; "enum entry projects both keys")]
+#[test_case("enum [trait|enum|(values)|(values) ?= true]", false; "enum entry projects field values")]
+#[test_case("enum [trait|smithy.api#enum|(values)|name|(length) >= 1]", false; "enum entry name is nonempty")]
+#[test_case("enum [trait|smithy.synthetic#enum|(values)|value|(length) >= 1]", false; "enum entry wire value is nonempty")]
+#[test_case("enum [trait|enum|(values)|value|(length) = 1]", true; "enum entry wire length is unknown")]
+#[test_case("enum :not([trait|enum|(values)|name|(length) = 0])", false; "enum entry name cannot have zero length")]
+#[test_case("enum [trait|enum|(values)|value|(length)|(length) >= 1]", false; "enum entry wire length has a digit")]
+#[test_case("enum [trait|(values)|(values)|name ?= true]", false; "enum entry survives trait value projection")]
+#[test_case("enum [trait|enum|(values)|(values)=X]", true; "enum entry projection invents no field text")]
+#[test_case("enum [trait|enum|(values)|name=X]", true; "enum entry name is unknown")]
+#[test_case("enum :not([trait|enum|(values)|value=wire])", true; "enum entry cannot exclude a wire value")]
+#[test_case("enum [trait|enum|(values)|documentation ?= true]", true; "enum entry documentation is optional")]
+#[test_case("enum :not([trait|enum|(values)|tags])", true; "enum entry cannot exclude tags")]
+#[test_case("string :not(enum) [trait|enum|(values)|name]", true; "plain string has no required enum entry")]
+#[test_case("enum [trait|enum|(values)|value=X]", true; "enum probe invents no wire value")]
+#[test_case("enum :not([trait|enum|(values)|name=X])", true; "enum probe cannot exclude a member name")]
+#[test_case("enum [trait|enum='']", true; "enum probe invents no empty text")]
+#[test_case("enum [trait|error]", true; "enum probe supplies no error marker")]
+#[test_case("enum :is([trait|error ?= false], [trait|(keys)=smithy.api#error][trait|(keys)=smithy.synthetic#enum])", false; "enum probe projects both guaranteed keys when error is present")]
+#[test_case("enum :is([trait|error ?= false], [trait|(length) >= 2])", false; "enum probe counts independent error and enum entries")]
+#[test_case("enum :is([trait|error ?= false], [trait|(values)=client,server])", false; "enum probe projects the chosen error value")]
+#[test_case("enum :is([trait|error ?= false], [trait|(length) >= 3])", true; "enum probe does not count synthetic aliases twice")]
+#[test_case("enum :is([@trait: @{error} ?= false && @{smithy.api#enum} ?= true], :test([@: @{trait|smithy.synthetic#enum} ?= true && @{trait|smithy.api#error} = client,server]))", false; "scoped enum aliases cover every optional error choice")]
+#[test_case("enum :is([@trait: @{enum} ?= true && @{error} ?= false], :in([@trait: client = @{smithy.api#error} && @{smithy.synthetic#enum} ?= true]))", true; "scoped enum aliases with error only on the right still leave server uncovered")]
+#[test_case("enum :not([@trait: @{smithy.api#enum} ?= true && client = @{error}] :in([@: server = @{trait|smithy.api#error} && @{trait|smithy.synthetic#enum} ?= true]))", false; "scoped enum presence cannot reconcile conflicting error aliases")]
+#[test_case("enum :is([@trait: @{error} ?= false], [@trait: @{(length)} >= 2 && @{(keys)} = smithy.synthetic#enum && @{enum|(values)|name} ?= true])", false; "scoped enum projections survive addition of an optional error")]
+#[test_case("enum :is([@trait: @{error} ?= false], [@trait: @{(length)} >= 3 && @{enum} ?= true && @{smithy.api#enum} ?= true && @{smithy.synthetic#enum} ?= true])", true; "scoped enum aliases contribute just one trait")]
+#[test_case("string :not(enum) [trait|enum ?= true]", true; "plain string probe has no guaranteed enum trait")]
+#[test_case("string :not(enum) [trait|(length) >= 1]", true; "plain string probe permits zero traits")]
+#[test_case("string :not(enum)", false; "plain string probe remains available")]
+fn missing_map_key_probe(filter: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("map:test(> [id|member=key] > {filter})"),
+        "@mark map S { key: Missing, value: String }",
+        None,
+        rejected,
+    );
+}
+
 #[test_case("-[error]->", "server", false; "unfiltered recursive error")]
 #[test_case("-[error]-> structure", "server", false; "structure keeps recursive error pin")]
 #[test_case("-[error]-> [trait|error]", "server", false; "required trait keeps recursive error pin")]
@@ -833,6 +903,17 @@ fn recursive_error_suffix(body: &str, value: &str, rejected: bool) {
 #[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [id|name=B][trait|error=server])"; "one overlapping endpoint defeats exclusions")]
 #[test_case("operation:in(:not(-[error]-> [trait|error=client])) :test(:not(-[error]-> [id|name=B][trait|error=server]))"; "wrapped exclusions overlap on one endpoint")]
 #[test_case("operation:test(:not(-[error]-> [trait|error=client]), service) :not(-[error]-> [id|name=B][trait|error=server])"; "local alternative preserves each excluded endpoint")]
+#[test_case(GATED_EXCLUSION; "gated alternative preserves each excluded endpoint")]
+#[test_case("operation:not(:not(:not(-[error]-> [trait|error=client]))) :not(-[error]-> [id|name=B][trait|error=server])"; "triple negation retains both endpoint pins")]
+#[test_case("operation:not(-[error]-> [id|name=A][trait|error=client]) :not(:not(:not(-[error]-> [trait|error=server])))"; "reversed triple negation retains first pin")]
+#[test_case("operation:not(:not(operation :not(-[error]-> [trait|error=client]))) :not(-[error]-> [id|name=B][trait|error=server])"; "gated triple negation retains endpoint pins")]
+#[test_case("operation:not(:test(:not(:in(:not(-[error]-> [trait|error=client]))))) :not(-[error]-> [id|name=B][trait|error=server])"; "wrapped triple negation retains endpoint pins")]
+#[test_case(&format!("operation{}-[error]-> [trait|error=client]{} :not(-[error]-> [id|name=B][trait|error=server])", ":not(".repeat(61), ")".repeat(61)); "deep odd negation retains endpoint pins")]
+#[test_case("operation:in(:is(service, :not(-[error]-> [trait|error=client]) [id|name=S])) :not(-[error]-> [id|name=A][trait|error=server])"; "trailing gate preserves excluded endpoints")]
+#[test_case("operation:test(:test(operation) :not(-[error]-> [trait|error=server]) :in(operation), blob) :not(-[error]-> [id|name=B][trait|error=client])"; "predicate gates preserve excluded endpoints")]
+#[test_case("operation:each(:is(operation, service) :not(-[error]-> [trait|error=client]), service) :not(-[error]-> [id|name=B][trait|error=server])"; "union gate preserves excluded endpoints")]
+#[test_case("operation:test(operation :is(:not(-[error]-> [trait|error=client]), service), service) :not(-[error]-> [id|name=B][trait|error=server])"; "nested gated alternatives preserve excluded endpoints")]
+#[test_case("operation:test(service :not(-[error]-> [trait|error=client]), blob) :not(-[error]-> [id|name=B][trait|error=client])"; "failed gate still defeats the arm")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
@@ -863,12 +944,38 @@ fn separate_errors_cannot_complete_each_others_union(selector: &str) {
     assert_eq!(&text[error.primary.span.clone()], "@mark");
 }
 
+#[test_case("operation:test(operation :not(-[error]-> [trait|error=client]), operation) :not(-[error]-> [id|name=B][trait|error=server])"; "alternative bypasses gated exclusion")]
+#[test_case("operation:test(operation :not(-[error]-> [id|name=A][trait|error=client]), service) :not(-[error]-> [id|name=B][trait|error=server])"; "gated exclusions on distinct errors remain possible")]
+#[test_case("operation:test(operation :not(-[error]-> [trait|error=client]), service) :not(-[error]-> [id|name=B][trait|error=client])"; "repeated gated exclusion permits both servers")]
+#[test_case("operation:not(:not(:not(-[error]-> [trait|error=client]))) :not(-[error]-> [id|name=B][trait|error=client])"; "triple negation admits repeated exclusion")]
+#[test_case("operation:not(:not(:not(-[error]-> [id|name=A][trait|error=client]))) :not(-[error]-> [id|name=B][trait|error=server])"; "triple negation preserves independent endpoints")]
+#[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [id|name=B][trait|error=server])"; "even negation retains both pins in a positive union")]
+#[test_case("operation:not(:not(-[error]-> :not(-[error]-> [trait|error=client]))) :not(-[error]-> [id|name=B][trait|error=server])"; "nested negation keeps traversal boundary")]
+fn possible_gated_exclusions(selector: &str) {
+    check_unknown_targets(selector, "@mark operation S { errors: [A, B] }", 2);
+}
+
+#[test_case("client", "client"; "both clients")]
+#[test_case("client", "server"; "client then server")]
+#[test_case("server", "client"; "server then client")]
+#[test_case("server", "server"; "both servers")]
+fn resolved_gated_exclusion(a: &str, b: &str) {
+    check_marked_selector(
+        GATED_EXCLUSION,
+        &format!(
+            "@mark operation S {{ errors: [A, B] }}\n@error(\"{a}\") structure A {{}}\n@error(\"{b}\") structure B {{}}"
+        ),
+        Some("example#S"),
+    );
+}
+
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
 #[test_case("operation -[error]-> [trait|error] < member", "operation Go { errors: [Missing] }", false; "compatible member shares the required error vertex")]
 #[test_case(":root(member > :is([trait|error=client], [trait|error=server] < member)) :is(< member, member)", "operation Go { errors: [Missing] }", false; "shared member root converges")]
 #[test_case(":root(member > :is([trait|error=client], [trait|error=server] < member)) member", "operation Go { errors: [Missing] }", true; "shared member root misses client")]
 #[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server]) < member", "operation Go { errors: [Missing] }", false; "error union retains shared endpoint for reverse traversal")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
+#[test_case("member:test(> :not([trait|error=client] :root(member > [id|name=Other][trait|error=server])))", "structure Second { y: Other }", true; "local error choice does not constrain another endpoint")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]
 #[test_case("service -[operation]-> operation < member", "service Api { operations: [Missing] }", true; "incompatible roles cannot share a missing vertex")]
 fn shared_missing_target(selector: &str, relationship: &str, rejected: bool) {
@@ -1157,6 +1264,9 @@ fn cross_file_applications_share_a_selector() {
 }
 
 #[test_case("member:test(> string)", "", false; "missing target could be a string")]
+#[test_case("member:test(> enum [trait|enum])", "", false; "generic member enum probe supplies synthetic trait")]
+#[test_case("member:test(> intEnum [trait|enum])", "", true; "integer enum probe has no synthetic trait")]
+#[test_case("member:test(> :not([trait|error]))", "", true; "generic member cannot assume optional error absence")]
 #[test_case("member:not(>)", "", true; "declared member has an edge")]
 #[test_case("member:not(> dataType)", "", true; "declared member target is data")]
 #[test_case("member:not(> string)", "", false; "declared member target might not be string")]
@@ -1456,6 +1566,8 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 
 #[test_case("enum > member :not(>)", "enum E { @mark X }", None; "enum member has no outgoing target")]
 #[test_case("[trait|enum]", "@mark enum E { X }", None; "enum exposes synthetic trait")]
+#[test_case("[trait|enum|(values)|name=X][trait|enum|(values)|value=X][trait|enum|(values)|(length)=2]", "@mark enum E { X }", None; "implicit enum entry has two required fields")]
+#[test_case("[trait|enum|(values)|name=LONG][trait|enum|(values)|value=wire][trait|enum|(values)|(length)>2]", "@mark enum E { @deprecated LONG = \"wire\"\n}", None; "explicit enum entry has distinct wire and optional field")]
 #[test_case("[trait|smithy.api#enum|(values)|value=x]", "@mark enum E { X = \"x\"\n}", None; "qualified enum projects explicit value")]
 #[test_case("[trait|(length)=1]", "@mark enum E { X }", Some("example#E"); "synthetic trait contributes to count")]
 #[test_case("[trait|(keys)=smithy.synthetic#enum][trait|(length)=2]", "@mark enum E { X }", None; "synthetic key counted once")]
@@ -1985,25 +2097,57 @@ fn shared_projected_witnesses(count: usize, gate: &str) {
     );
 }
 
-#[test_case(2, false; "independent endpoints admit opposite exclusions")]
-#[test_case(128, false; "many independent exclusions avoid assignment enumeration")]
-#[test_case(2, true; "independent wrapped endpoints admit opposite exclusions")]
-#[test_case(128, true; "many wrapped exclusions avoid assignment enumeration")]
-fn independent_error_exclusions(count: usize, wrapped: bool) {
+#[test_case(2, "", ""; "independent endpoints admit opposite exclusions")]
+#[test_case(128, "", ""; "many independent exclusions avoid assignment enumeration")]
+#[test_case(2, ":test(operation :in(", ")) [id|name=S]"; "independent wrapped endpoints admit opposite exclusions")]
+#[test_case(128, ":test(operation :in(", ")) [id|name=S]"; "many wrapped exclusions avoid assignment enumeration")]
+#[test_case(128, ":test(operation ", ", service)"; "many gated alternatives avoid assignment enumeration")]
+#[test_case(128, ":not(:not(", "))"; "many nested exclusions avoid assignment enumeration")]
+fn independent_error_exclusions(count: usize, prefix: &str, suffix: &str) {
     let mut selector = String::from("operation");
-    let mut body = String::from("@mark operation S { errors: [");
-    for i in 0..count {
+    for i in 1..=count {
         let value = if i % 2 == 0 { "client" } else { "server" };
-        let exclusion = format!(":not(-[error]-> [id|name=E{i}][trait|error={value}])");
-        if wrapped {
-            write!(selector, ":test(operation :in({exclusion})) [id|name=S]").unwrap();
-        } else {
-            selector.push_str(&exclusion);
-        }
+        write!(
+            selector,
+            "{prefix}:not(-[error]-> [id|name=E{i}][trait|error={value}]){suffix}"
+        )
+        .unwrap();
+    }
+    check_error_pins(&selector, count);
+}
+
+#[test_case(128, 60; "deep even negation preserves last of 128 pins")]
+#[test_case(512, 4; "even negation preserves last of 512 pins")]
+fn nested_error_pins(count: usize, depth: usize) {
+    let selector = format!(
+        "operation:test({}-[error]-> [trait|error=client]{}, -[error]-> [id|name=E{count}][trait|error=server])",
+        ":not(".repeat(depth),
+        ")".repeat(depth),
+    );
+    check_error_pins(&selector, count);
+}
+
+fn check_error_pins(selector: &str, count: usize) {
+    let mut body = String::from("@mark operation S { errors: [");
+    for i in 1..=count {
         write!(body, " E{i}").unwrap();
     }
     body.push_str("] }");
-    check_unknown_targets(&selector, &body, count);
+    check_unknown_targets(selector, &body, count);
+}
+
+#[test_case(256; "synthetic enum keys 256")]
+#[test_case(1024; "synthetic enum keys 1024")]
+fn missing_enum_key_probes(count: usize) {
+    let mut body = String::new();
+    for i in 0..count {
+        writeln!(body, "@mark map S{i} {{ key: Missing{i}, value: String }}").unwrap();
+    }
+    check_unknown_targets(
+        "map:test(> [id|member=key] > enum [trait|enum ?= true][trait|(keys)=smithy.synthetic#enum][trait|(length) >= 1][trait|enum|(values)|name ?= true][trait|enum|(values)|value|(length) >= 1])",
+        &body,
+        count,
+    );
 }
 
 fn check_distinct_errors(count: usize, selector: &str) {

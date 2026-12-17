@@ -10,7 +10,7 @@ use rusty_smithy_ast::{
 };
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
-use crate::operation::{ERROR, ERROR_CLASSES};
+use crate::operation::ERROR;
 use crate::{MetadataValue as Value, Traits, metadata};
 use Segment::Key;
 
@@ -55,12 +55,17 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText,
+    NonemptyText,
     UnknownIdentifier,
     UnknownNamespace,
     UnknownLength(usize),
     Traits(&'a Traits),
-    RequiredTrait(&'a str, &'a str),
-    UnknownTraits,
+    PartialTraits {
+        error: Option<&'a str>,
+        synthetic_enum: bool,
+    },
+    EnumList,
+    EnumEntry,
     UnknownNode,
     Node(&'a Value),
     Length(usize),
@@ -79,21 +84,65 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
     }
 }
 
+fn project_partial_traits<'a>(
+    error: Option<&'a str>,
+    synthetic_enum: bool,
+    segment: Segment<'_>,
+    out: &mut Vec<Part<'a>>,
+    optional: &mut Option<Part<'a>>,
+) {
+    let mut entries = [
+        error.map(|value| (ERROR, Part::Text(value))),
+        synthetic_enum.then_some((SYNTHETIC_ENUM, Part::EnumList)),
+    ]
+    .into_iter()
+    .flatten();
+    match segment {
+        Segment::Keys => {
+            out.extend(entries.map(|(id, _)| Part::Id(id)));
+            *optional = Some(Part::PartialId(None));
+        }
+        Segment::Values => {
+            out.extend(entries.map(|(_, value)| value));
+            *optional = Some(Part::UnknownNode);
+        }
+        Segment::Length => out.push(Part::UnknownLength(entries.count())),
+        Key(name) if !name.contains('$') => {
+            let id = match name {
+                "error" => ERROR,
+                "enum" => SYNTHETIC_ENUM,
+                _ => name,
+            };
+            if let Some(value) = entries.find_map(|(key, value)| (key == id).then_some(value)) {
+                out.push(value);
+            } else if id != ERROR {
+                *optional = Some(Part::UnknownNode);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl<'a> Part<'a> {
-    fn is_nullable(&self) -> bool {
-        matches!(self, Self::Node(Value::Null) | Self::UnknownNode)
+    fn may_lack_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Node(Value::Null) | Self::UnknownNode | Self::EnumList | Self::EnumEntry
+        )
     }
 
     fn projection(self, segment: Segment<'_>) -> Projection {
         match (self, segment) {
             (
                 Self::Traits(_)
-                | Self::RequiredTrait(..)
-                | Self::UnknownTraits
+                | Self::PartialTraits { .. }
+                | Self::EnumEntry
                 | Self::Node(Value::Object(_)),
                 Segment::Keys | Segment::Values,
             )
-            | (Self::Node(Value::Array(_)), Segment::Values) => Projection::Present,
+            | (Self::EnumList | Self::Node(Value::Array(_)), Segment::Values) => {
+                Projection::Present
+            }
             (Self::UnknownNode, Segment::Keys | Segment::Values) => Projection::Possible,
             _ => Projection::Absent,
         }
@@ -107,6 +156,34 @@ impl<'a> Part<'a> {
             "name" => Some(Self::Text(member.map_or(name, |(root, _)| root))),
             "member" => member.map(|(_, field)| Self::Text(field)),
             _ => None,
+        }
+    }
+
+    fn trait_map(vertex: &'a Vertex<'a>, error: Option<&'a str>) -> Option<Self> {
+        if let Some(map) = vertex.traits.as_deref() {
+            return Some(Self::Traits(map));
+        }
+        (vertex.required_trait.is_none() || error.is_some()).then_some(Self::PartialTraits {
+            error,
+            synthetic_enum: vertex.kind == "enum",
+        })
+    }
+
+    fn project_enum_entry(segment: Segment<'_>, out: &mut Vec<Self>, optional: &mut Option<Self>) {
+        match segment {
+            Segment::Length => out.push(Self::UnknownLength(2)),
+            Segment::Keys => {
+                out.extend([Self::Text("name"), Self::Text("value")]);
+                *optional = Some(Self::UnknownText);
+            }
+            Segment::Values => {
+                out.extend([Self::UnknownIdentifier, Self::NonemptyText]);
+                *optional = Some(Self::UnknownNode);
+            }
+            Key("name") => out.push(Self::UnknownIdentifier),
+            Key("value") => out.push(Self::NonemptyText),
+            Key(_) => *optional = Some(Self::UnknownNode),
+            Segment::First => {}
         }
     }
 
@@ -124,14 +201,9 @@ impl<'a> Part<'a> {
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex, value), Key("trait")) => match vertex.required_trait {
-                Some(id) => out.push(Self::RequiredTrait(id, value?)),
-                None => match vertex.traits.as_deref() {
-                    Some(map) => out.push(Self::Traits(map)),
-                    None => out
-                        .push(value.map_or(Self::UnknownTraits, |v| Self::RequiredTrait(ERROR, v))),
-                },
-            },
+            (Self::Shape(vertex, error), Key("trait")) => {
+                out.push(Self::trait_map(vertex, error)?);
+            }
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
@@ -148,24 +220,25 @@ impl<'a> Part<'a> {
                 out.push(Self::UnknownLength(minimum.to_string().len()));
             }
             (
-                Self::RequiredTrait(..) | Self::UnknownIdentifier | Self::UnknownNamespace,
+                Self::EnumList
+                | Self::NonemptyText
+                | Self::UnknownIdentifier
+                | Self::UnknownNamespace,
                 Segment::Length,
             ) => out.push(Self::UnknownLength(1)),
-            (Self::UnknownText | Self::UnknownTraits, Segment::Length) => {
-                out.push(Self::UnknownLength(0));
+            (Self::EnumList, Segment::Values) => out.push(Self::EnumEntry),
+            (Self::EnumEntry, segment) => {
+                Self::project_enum_entry(segment, out, optional);
             }
-            (Self::RequiredTrait(id, _), Segment::Keys) => {
-                out.push(Self::Id(id));
-                *optional = Some(Self::PartialId(None));
-            }
-            (Self::RequiredTrait(_, value), Segment::Values) => {
-                out.push(Self::Text(value));
-                *optional = Some(Self::UnknownNode);
-            }
-            (Self::RequiredTrait(id, value), Key(name))
-                if id == name || id.strip_prefix("smithy.api#") == Some(name) =>
-            {
-                out.push(Self::Text(value));
+            (Self::UnknownText, Segment::Length) => out.push(Self::UnknownLength(0)),
+            (
+                Self::PartialTraits {
+                    error,
+                    synthetic_enum,
+                },
+                segment,
+            ) => {
+                project_partial_traits(error, synthetic_enum, segment, out, optional);
             }
             (Self::PartialId(Some(_)), Key("member")) | (Self::PartialId(None), Key("name")) => {
                 out.push(Self::UnknownIdentifier);
@@ -179,14 +252,9 @@ impl<'a> Part<'a> {
             (Self::PartialId(Some(id)), Key(property @ ("namespace" | "name")))
             | (Self::Id(id), Key(property)) => out.extend(Self::id_component(id, property)),
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::UnknownTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
             (Self::UnknownNode, Segment::Keys) => *optional = Some(Self::UnknownText),
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength(0)),
-            // Direct error lookups evaluate absence and legal classes separately.
-            (Self::UnknownTraits, Key("error")) => {}
-            (Self::RequiredTrait(..) | Self::UnknownTraits, Key(id)) if id.contains('$') => {}
-            (Self::RequiredTrait(..), Key(_))
-            | (Self::UnknownTraits | Self::UnknownNode, Segment::Values | Key(_)) => {
+            (Self::UnknownNode, Segment::Values | Key(_)) => {
                 *optional = Some(Self::UnknownNode);
             }
             (Self::Node(Value::Object(map)), Segment::Keys) => {
@@ -234,6 +302,7 @@ impl<'a> Part<'a> {
             }
             Self::PartialId(_)
             | Self::UnknownText
+            | Self::NonemptyText
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
             | Self::UnknownLength(_)
@@ -245,7 +314,10 @@ impl<'a> Part<'a> {
     fn has_nonempty_unknown_text(self) -> bool {
         matches!(
             self,
-            Self::PartialId(_) | Self::UnknownIdentifier | Self::UnknownNamespace
+            Self::PartialId(_)
+                | Self::NonemptyText
+                | Self::UnknownIdentifier
+                | Self::UnknownNamespace
         ) || self.minimum_length().is_some()
     }
 
@@ -273,7 +345,7 @@ impl<'a> Part<'a> {
     fn may_have_unknown_number(&self) -> bool {
         matches!(
             self,
-            Self::UnknownText | Self::UnknownNode | Self::UnknownLength(_)
+            Self::UnknownText | Self::NonemptyText | Self::UnknownNode | Self::UnknownLength(_)
         )
     }
 
@@ -303,16 +375,18 @@ impl<'a> Part<'a> {
                 }
             }
             Self::Node(Value::Null)
+            | Self::EnumList
+            | Self::EnumEntry
             | Self::PartialId(_)
             | Self::UnknownText
+            | Self::NonemptyText
             | Self::UnknownIdentifier
             | Self::UnknownNamespace
             | Self::UnknownLength(_)
             | Self::UnknownNode => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             Self::Traits(_)
-            | Self::RequiredTrait(..)
-            | Self::UnknownTraits
+            | Self::PartialTraits { .. }
             | Self::Node(Value::Array(_) | Value::Object(_)) => "",
         };
         Some(if insensitive {
@@ -335,6 +409,7 @@ impl<'a> Part<'a> {
                 })
             }
             Self::UnknownIdentifier => is_valid_identifier(expected),
+            Self::NonemptyText => !expected.is_empty(),
             Self::UnknownNamespace => is_valid_namespace(expected),
             _ => self.minimum_length().map_or_else(
                 || self.has_unknown_text(),
@@ -532,20 +607,16 @@ impl ProjectionIndex<'_> {
 }
 
 impl Attribute<'_> {
-    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
-        let result = self.matches_root(vertex, error)?;
-        if vertex.traits.is_none()
-            && vertex.required_trait.is_none()
-            && self.reads_trait_path(|path| matches!(path, [Key("error"), ..]))
-        {
-            // Negation can use a definite result only if absence and both
-            // legal classes agree. Each assertion sees the same class.
-            return ERROR_CLASSES
-                .into_iter()
-                .all(|value| self.matches_root(vertex, Some(value)) == Some(result))
-                .then_some(result);
-        }
-        Some(result)
+    pub(super) fn reads_error_value(&self) -> bool {
+        self.reads_trait_path(|path| {
+            matches!(
+                path,
+                [
+                    Key("error") | Segment::Keys | Segment::Values | Segment::Length,
+                    ..
+                ]
+            )
+        })
     }
 
     pub(super) fn reads_traits(&self) -> bool {
@@ -582,7 +653,7 @@ impl Attribute<'_> {
         }
     }
 
-    fn matches_root(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
+    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
         let root = Part::Shape(vertex, error);
         match self {
             Self::Plain(path, comparison) => {
@@ -647,7 +718,7 @@ impl Comparison<'_> {
                         .parts
                         .iter()
                         .chain(&lhs.optional)
-                        .all(|part| !part.is_nullable())
+                        .all(|part| !part.may_lack_text())
                 {
                     return Some(matches!(self.operator, "{=}" | "{<}"));
                 }
@@ -744,12 +815,12 @@ impl Comparison<'_> {
 
     fn matches_self(&self, lhs: &Resolved<'_>) -> bool {
         if self.operator == "=" {
-            return lhs.parts.iter().any(|part| !part.is_nullable());
+            return lhs.parts.iter().any(|part| !part.may_lack_text());
         }
         let [part] = lhs.parts.as_slice() else {
             return false;
         };
-        if lhs.projection != Projection::Absent || part.is_nullable() {
+        if lhs.projection != Projection::Absent || part.may_lack_text() {
             return false;
         }
         match self.operator {
@@ -1368,7 +1439,11 @@ mod tests {
 
     fn subset_of_unknown_trait_keys(text: &str, insensitive: bool) -> Option<bool> {
         let lhs = Resolved::resolve(Part::Text(text), &[]).unwrap();
-        let rhs = Resolved::resolve(Part::UnknownTraits, &[Segment::Keys]).unwrap();
+        let traits = Part::PartialTraits {
+            error: None,
+            synthetic_enum: false,
+        };
+        let rhs = Resolved::resolve(traits, &[Segment::Keys]).unwrap();
         lhs.index(insensitive)
             .subset_of(&rhs.index(insensitive), insensitive)
     }

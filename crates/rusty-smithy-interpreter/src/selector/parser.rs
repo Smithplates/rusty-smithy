@@ -55,6 +55,24 @@ impl Effect {
 }
 
 impl Step<'_> {
+    // A traversal, even inside a predicate, can observe a different endpoint.
+    fn local_error_reads(&self) -> Option<usize> {
+        match self {
+            Self::Type(_) => Some(0),
+            Self::Attribute(attr) => Some(usize::from(attr.reads_error_value())),
+            Self::Local(_) => Some(1),
+            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => {
+                arg.steps.steps.iter().map(Self::local_error_reads).sum()
+            }
+            Self::Union(arms) => arms
+                .iter()
+                .flat_map(|arm| &arm.steps)
+                .map(Self::local_error_reads)
+                .sum(),
+            _ => None,
+        }
+    }
+
     fn effect(&self) -> Effect {
         match self {
             Self::Not(arg) if arg.steps.needs_error_choices(false) => Effect::Exclusion,
@@ -207,43 +225,50 @@ impl<'a> Parser<'a> {
                 if exclusions.len() == 1 {
                     result.append(&mut exclusions);
                 } else {
-                    Self::append_exclusions(&mut result, exclusions.drain(..));
+                    let arms = Self::excluded_paths(exclusions.drain(..), &mut result);
+                    let position = arms[0].error_continuations.borrow().position;
+                    result.push(Step::Not(Self::alternatives(position, arms)));
                 }
             }
         }
         result
     }
 
-    fn append_exclusions(result: &mut Vec<Step<'a>>, steps: impl Iterator<Item = Step<'a>>) {
+    fn excluded_paths(
+        steps: impl IntoIterator<Item = Step<'a>>,
+        gates: &mut Vec<Step<'a>>,
+    ) -> Vec<Selector<'a>> {
         let mut excluded = Vec::new();
         for step in steps {
-            match step {
-                Step::Not(arg) => excluded.push(arg.steps),
-                // A local union fails only when every arm misses. Keep that
-                // conjunction intact rather than distributing paths.
-                Step::Union(arms) if !arms.is_empty() => {
+            match (step.effect(), step) {
+                (Effect::Exclusion, Step::Not(arg)) => excluded.push(arg.steps),
+                // A local union fails only when every arm misses.
+                (Effect::Exclusion, Step::Union(arms)) => {
                     let position = arms[0].error_continuations.borrow().position;
                     let misses = arms.into_iter().map(Self::miss).collect();
                     excluded.push(Self::selector(position, misses));
                 }
-                other => result.push(other),
+                (_, other) => gates.push(other),
             }
         }
-        if let Some(first) = excluded.first() {
-            let position = first.error_continuations.borrow().position;
-            result.push(Step::Not(Self::alternatives(position, excluded)));
-        }
+        excluded
     }
 
-    fn miss(mut arm: Selector<'a>) -> Step<'a> {
-        // Double negation is existence, not a reason to collapse several
-        // independent endpoint witnesses into a single possible match.
-        if matches!(arm.steps.as_slice(), [Step::Not(_)])
-            && let Some(Step::Not(arg)) = arm.steps.pop()
-        {
-            return Step::Test(arg);
+    fn miss(arm: Selector<'a>) -> Step<'a> {
+        if Effect::of(&arm.steps) != Effect::Exclusion {
+            return Step::Not(Predicate::new(arm));
         }
-        Step::Not(Predicate::new(arm))
+        // A gated arm misses if its gates fail OR an excluded path matches.
+        // Keep each path's endpoint witnesses instead of negating a boolean
+        // for the whole arm. Nested unions stay factored.
+        let position = arm.error_continuations.borrow().position;
+        let mut gates = Vec::new();
+        let mut excluded = Self::excluded_paths(arm.steps, &mut gates);
+        if !gates.is_empty() {
+            let gate = Predicate::new(Self::selector(position, gates));
+            excluded.push(Self::selector(position, vec![Step::Not(gate)]));
+        }
+        Step::Test(Self::alternatives(position, excluded))
     }
 
     fn alternatives(position: usize, mut arms: Vec<Selector<'a>>) -> Predicate<'a> {
@@ -255,9 +280,32 @@ impl<'a> Parser<'a> {
         Predicate::new(selector)
     }
 
+    fn group_local_errors(steps: Vec<Step<'a>>) -> Vec<Step<'a>> {
+        if matches!(steps.as_slice(), [step] if !matches!(step, Step::Union(_))) {
+            return steps;
+        }
+        let mut result = Vec::with_capacity(steps.len());
+        let mut steps = steps.into_iter().peekable();
+        while steps.peek().is_some() {
+            let start = result.len();
+            let mut reads = 0;
+            while let Some(count) = steps.peek().and_then(Step::local_error_reads) {
+                reads += count;
+                result.extend(steps.next());
+            }
+            // Collapse only repeated reads. Nested groups reuse the outer choice.
+            if reads > 1 {
+                let group = result.split_off(start);
+                result.push(Step::Local(group));
+            }
+            result.extend(steps.next());
+        }
+        result
+    }
+
     fn selector(position: usize, steps: Vec<Step<'a>>) -> Selector<'a> {
         Selector {
-            steps,
+            steps: Self::group_local_errors(steps),
             continuations: super::Cache::default(),
             error_continuations: super::ErrorCache {
                 position,
@@ -285,7 +333,9 @@ impl<'a> Parser<'a> {
             )),
             "topdown" => None,
             "not" | "in" | "recursive" | "root" if arguments.len() != 1 => None,
-            "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
+            // Negate local exclusions while their paths are still factored.
+            // Projecting a multi-endpoint miss first would lose its pins.
+            "not" => Some(Self::miss(arguments.pop()?)),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?, Box::default())),
             "root" => Some(Step::Root(self.0.len(), arguments.pop()?, OnceCell::new())),
