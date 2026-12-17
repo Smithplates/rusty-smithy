@@ -256,6 +256,7 @@ impl<'a> ValidationCache<'a> {
             introduced_bindings: BTreeMap::new(),
             mixins: BTreeMap::new(),
             inherited: BTreeMap::new(),
+            overlapping_declarations: BTreeMap::new(),
             inferred_enum_values: BTreeSet::new(),
             shapes: BTreeMap::new(),
             metadata: BTreeMap::new(),

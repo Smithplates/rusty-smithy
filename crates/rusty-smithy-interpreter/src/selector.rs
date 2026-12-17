@@ -260,19 +260,6 @@ impl Step<'_> {
             _ => false,
         }
     }
-
-    fn reads_error_value(&self) -> bool {
-        match self {
-            Self::Attribute(attr) => attr.reads_error_value(),
-            Self::Test(args) | Self::TopDown(args) => {
-                args.iter().any(|arg| arg.steps.reads_error_value())
-            }
-            Self::Not(arg) | Self::In(arg) => arg.steps.reads_error_value(),
-            Self::Union(args) => args.iter().any(Selector::reads_error_value),
-            Self::Root(_, arg, _) | Self::Recursive(arg, _) => arg.reads_error_value(),
-            _ => false,
-        }
-    }
 }
 
 // A nested union or recursion needs its enclosing suffix when a traversal
@@ -284,8 +271,31 @@ struct ErrorFlow {
 }
 
 impl Selector<'_> {
+    fn any_step(&self, test: fn(&Step<'_>) -> bool) -> bool {
+        self.steps.iter().any(|step| {
+            test(step)
+                || match step {
+                    Step::Union(args) => args.iter().any(|arg| arg.any_step(test)),
+                    Step::Test(args) | Step::TopDown(args) => {
+                        args.iter().any(|arg| arg.steps.any_step(test))
+                    }
+                    Step::Not(arg) | Step::In(arg) => arg.steps.any_step(test),
+                    Step::Recursive(arg, _) | Step::Root(_, arg, _) => arg.any_step(test),
+                    _ => false,
+                }
+        })
+    }
+
+    fn follows_mixins(&self) -> bool {
+        self.any_step(|step| match step {
+            Step::Neighbor(false, labels) => labels.is_empty() || labels.contains(&"mixin"),
+            Step::Closure => true,
+            _ => false,
+        })
+    }
+
     fn reads_error_value(&self) -> bool {
-        self.steps.iter().any(Step::reads_error_value)
+        self.any_step(|step| matches!(step, Step::Attribute(attr) if attr.reads_error_value()))
     }
 
     fn needs_recursive_choices(&self, starts_at_error: bool) -> bool {
@@ -593,6 +603,21 @@ impl<'a> Predicate<'a> {
         *self.ordinary.borrow_mut().entry(i).or_insert_with(|| {
             goal.satisfied(&graph.evaluate(&self.steps, Rc::new(Matches::from([i])), goal))
         })
+    }
+
+    fn excludes(&self, graph: &Graph<'_>, i: usize) -> bool {
+        // A parent predicate needs a definite miss even when negation starts
+        // one step earlier on the consumer. Other relationships keep their
+        // own recovery rules, including independent operation error choices.
+        let node = &graph.nodes[i];
+        if node
+            .neighbors(false, &["mixin"])
+            .any(|parent| graph.nodes[parent].required_trait == Some(crate::mixins::MIXIN))
+            && self.steps.follows_mixins()
+        {
+            return self.check(graph, (i, None), Goal::Exists) == Some(false);
+        }
+        !self.test(graph, i, false)
     }
 
     fn check(&self, graph: &Graph<'_>, state: ErrorState, goal: Goal) -> Option<bool> {
@@ -1229,7 +1254,7 @@ impl Graph<'_> {
         match step {
             Step::Attribute(attr) => attr.matches(&self.nodes[i], None) == Some(true),
             Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false)),
-            Step::Not(arg) => !arg.test(self, i, false),
+            Step::Not(arg) => arg.excludes(self, i),
             Step::In(arg) => arg.test(self, i, true),
             _ => false,
         }

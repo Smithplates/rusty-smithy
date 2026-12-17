@@ -66,7 +66,6 @@ impl<'a> JsonModel<'a> {
                     iter,
                     model: self.model,
                     id,
-                    has_mixins: parents.is_some(),
                     sparse_enum: self.sparse_enums && kind == "enum",
                 }),
                 fields,
@@ -186,16 +185,12 @@ struct Members<'a> {
     iter: MemberIter<'a>,
     model: &'a Model,
     id: &'a str,
-    has_mixins: bool,
     sparse_enum: bool,
 }
 
 impl Members<'_> {
     fn iter(&self) -> impl Iterator<Item = (&str, JsonMember<'_>)> {
-        self.iter.clone().filter_map(|(member, traits)| {
-            if self.has_mixins && self.model.is_inherited_member(self.id, &member.name) {
-                return None;
-            }
+        self.iter.clone().declarations().map(|(member, traits)| {
             let traits = traits.and_then(|traits| {
                 let inferred = self.sparse_enum
                     && self
@@ -203,13 +198,13 @@ impl Members<'_> {
                         .is_inferred_enum_value(&format!("{}${}", self.id, member.name));
                 (!inferred || traits.len() > 1).then_some(JsonTraits::Member(traits, inferred))
             });
-            Some((
+            (
                 member.name.as_str(),
                 JsonMember {
                     target: &member.target,
                     traits,
                 },
-            ))
+            )
         })
     }
 }
