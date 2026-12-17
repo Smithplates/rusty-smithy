@@ -61,8 +61,10 @@ fn distinguishes_exponents_from_adjacent_shape_ids() {
 
 #[test]
 fn parses_nested_metadata_with_byte_spans_and_literal_keys() {
-    let source =
-        "// café\nmetadata \"a.b#c\" = { plain: [\"雪\", true, false, null], \"quoted key\": {} }";
+    let source = concat!(
+        "// café\nmetadata \"a.b#c\" = { ",
+        "plain: [\"雪\", true, false, null, True, FALSE, Null], \"quoted key\": {} }",
+    );
     let document = parse_document(source).unwrap();
     let [statement] = document.statements.as_slice() else {
         panic!("expected one metadata statement");
@@ -78,7 +80,7 @@ fn parses_nested_metadata_with_byte_spans_and_literal_keys() {
     assert_eq!(&source[key.span.clone()], "\"a.b#c\"");
     assert_eq!(
         &source[value.span.clone()],
-        "{ plain: [\"雪\", true, false, null], \"quoted key\": {} }"
+        "{ plain: [\"雪\", true, false, null, True, FALSE, Null], \"quoted key\": {} }"
     );
     let NodeKind::Object(entries) = &value.kind else {
         panic!("expected object");
@@ -92,7 +94,10 @@ fn parses_nested_metadata_with_byte_spans_and_literal_keys() {
     assert_eq!(&source[second_key.span.clone()], "\"quoted key\"");
     assert_eq!(&source[empty.span.clone()], "{}");
     assert_eq!(empty.kind, NodeKind::Object(vec![]));
-    assert_eq!(&source[array.span.clone()], "[\"雪\", true, false, null]");
+    assert_eq!(
+        &source[array.span.clone()],
+        "[\"雪\", true, false, null, True, FALSE, Null]"
+    );
     let NodeKind::Array(items) = &array.kind else {
         panic!("expected array");
     };
@@ -101,6 +106,9 @@ fn parses_nested_metadata_with_byte_spans_and_literal_keys() {
         ("true", NodeKind::Boolean(true)),
         ("false", NodeKind::Boolean(false)),
         ("null", NodeKind::Null),
+        ("True", NodeKind::ShapeId("True".into())),
+        ("FALSE", NodeKind::ShapeId("FALSE".into())),
+        ("Null", NodeKind::ShapeId("Null".into())),
     ];
     assert_eq!(items.len(), expected.len());
     for (item, (spelling, kind)) in items.iter().zip(expected) {

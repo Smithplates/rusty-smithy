@@ -765,6 +765,7 @@ mod tests {
     #[test_case("namespace a\nuse b #C", " "; "space before import separator")]
     #[test_case("namespace a\nuse b#", ""; "missing imported shape name")]
     #[test_case("namespace a\nlist S", ""; "missing list body")]
+    #[test_case("namespace n\nstructure S with [] {}", "]"; "empty mixin list")]
     fn reports_first_unexpected_token(input: &str, token: &str) {
         let source = format!("// café\n{input}");
         let error = parse_document(&source).unwrap_err();
