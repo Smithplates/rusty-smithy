@@ -1,24 +1,30 @@
 use base64::prelude::{BASE64_STANDARD, Engine};
 use chrono::{DateTime, Datelike};
-use rusty_smithy_ast::NodeKind;
+use rusty_smithy_ast::{Node, NodeKind};
 
 use super::{Kind, ParseError, Parser};
 use crate::lexer::StringTag;
 use crate::literal::raw_content;
 
 impl Parser<'_> {
-    pub(super) fn parse_tagged_literal(&mut self) -> Result<NodeKind, ParseError> {
-        let _ = self.advance();
+    pub(super) fn parse_tagged_node(
+        &mut self,
+        is_shorthand_value: bool,
+    ) -> Result<Node, ParseError> {
+        let tag_start = self.advance().start;
         let name = self.expect(Kind::Identifier, "expected tag name after #")?;
         let tag = StringTag::from_name(&self.source[name.clone()]);
         self.skip_space();
         let start = self.current.span.start;
-        // Only ordinary strings fall back to an empty quoted token at a malformed block opener.
+        // A tagged block opener requires a newline.
         if self.current.kind == Kind::Quoted && self.source[start..].starts_with("\"\"\"") {
             return Err(ParseError {
                 span: start..start + 3,
                 message: "raw text block must start with a newline",
             });
+        }
+        if is_shorthand_value {
+            self.split_empty_string_before_quoted_key();
         }
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));
@@ -46,7 +52,10 @@ impl Parser<'_> {
             }
         };
         let _ = self.advance();
-        Ok(value)
+        Ok(Node {
+            span: tag_start..self.current.span.start,
+            kind: value,
+        })
     }
 }
 
@@ -216,6 +225,49 @@ mod tests {
             traits[0].value.as_ref().unwrap().kind,
             NodeKind::String(r"^\d+$".into())
         );
+    }
+
+    #[test_case("\n"; "LF")]
+    #[test_case("\r\n"; "CRLF")]
+    fn lowers_empty_tag_before_adjacent_multiline_shorthand_key(line_break: &str) {
+        let tagged = r#"#re"""#;
+        let quoted_key = format!("\"{line_break}next\"");
+        let source = format!("apply S @example#data(value:{tagged}{quoted_key}:0)");
+        let mut parser = preview(&source);
+        let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
+            panic!("expected apply");
+        };
+        let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+            panic!("expected structured trait");
+        };
+        let [(first, value), (next, number)] = entries.as_slice() else {
+            panic!("expected two entries");
+        };
+        assert_eq!(first.value, "value");
+        assert_eq!(value.kind, NodeKind::String(String::new()));
+        assert_eq!(&source[value.span.clone()], tagged);
+        assert_eq!(next.value, "\nnext");
+        assert_eq!(&source[next.span.clone()], quoted_key);
+        assert_eq!(number.kind, NodeKind::Number("0".into()));
+    }
+
+    #[test]
+    fn prefers_closed_tagged_block_in_shorthand() {
+        let tagged = "#re\"\"\"\nnext\":0\n\"\"\"";
+        let source = format!("apply S @example#data(value:{tagged})");
+        let mut parser = preview(&source);
+        let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
+            panic!("expected apply");
+        };
+        let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+            panic!("expected structured trait");
+        };
+        let [(key, value)] = entries.as_slice() else {
+            panic!("expected one entry");
+        };
+        assert_eq!(key.value, "value");
+        assert_eq!(value.kind, NodeKind::String("next\":0".into()));
+        assert_eq!(&source[value.span.clone()], tagged);
     }
 
     #[test]

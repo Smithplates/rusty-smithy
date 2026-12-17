@@ -109,7 +109,7 @@ impl Parser<'_> {
                 identifier_kind(&self.source[span])
             }
             Kind::Identifier => return self.parse_node_identifier(false),
-            Kind::Hash if self.supports_2_1_syntax() => self.parse_tagged_literal()?,
+            Kind::Hash if self.supports_2_1_syntax() => return self.parse_tagged_node(false),
             Kind::Hash if tagged_literal_name(&self.source[start..]).is_some() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
@@ -171,9 +171,17 @@ impl Parser<'_> {
         if self.current.kind == Kind::Identifier {
             return self.parse_node_identifier(true);
         }
+        if self.current.kind == Kind::Hash && self.supports_2_1_syntax() {
+            return self.parse_tagged_node(true);
+        }
         if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
             self.split_shorthand_exponent();
         }
+        self.split_empty_string_before_quoted_key();
+        self.parse_node(depth, false)
+    }
+
+    pub(super) fn split_empty_string_before_quoted_key(&mut self) {
         if self.current.kind == Kind::UnterminatedTextBlock {
             // An empty string may touch a quoted key whose first line is blank.
             let end = self.current.span.start + 2;
@@ -183,7 +191,6 @@ impl Parser<'_> {
                 self.current.kind = Kind::Quoted;
             }
         }
-        self.parse_node(depth, false)
     }
 
     fn split_shorthand_exponent(&mut self) {
