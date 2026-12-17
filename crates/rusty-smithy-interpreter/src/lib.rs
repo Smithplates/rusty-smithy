@@ -808,13 +808,14 @@ fn assemble_model<'d, E>(
 fn assemble_pass<'d, E>(
     files: &[(&'d str, &'d Document)],
     (mut declarations, folded_ids): reconcile::Index<'d>,
-    graph: Option<reconcile::EntityChecks<'_>>,
+    mut graph: Option<reconcile::EntityChecks<'_>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
     let mut raw_mixins = BTreeMap::new();
     let file_state = collect_file_state(files, &declarations, &mut raw_mixins, emit)?;
     let mut parents = mixins::unique_parents(&raw_mixins);
     let order = mixins::index(&mut parents, &mut declarations, emit)?;
+    reconcile::propagate_omissions(&mut graph, &order, &parents);
     let relationships = traits::Relationships::index(files, &file_state, &declarations);
     let early = relationships.early_roots(&parents, &declarations);
     let pass = TargetPass {
@@ -851,7 +852,7 @@ fn assemble_pass<'d, E>(
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id| !operation::is_relationship_trait(id),
     );
-    let comparisons = reconcile::compare(
+    let mut comparisons = reconcile::compare(
         candidates,
         &mut model,
         &parents,
@@ -863,6 +864,7 @@ fn assemble_pass<'d, E>(
         },
         &rejected,
     );
+    expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
     let checks = validate_expansion(
         &mut model,
@@ -1067,7 +1069,7 @@ fn validate_relationships<'a, E>(
         |report| model.check_entity_targets(|target| declarations.contains_key(target), report),
         emit,
     )?;
-    let (omitted, mut graph) = graph.unzip();
+    let (incomplete, mut graph) = graph.unzip();
     let mut collect = |d, emit: &mut Emit<'_, E>| {
         if let Some(graph) = &mut graph {
             graph.push(d);
@@ -1078,7 +1080,7 @@ fn validate_relationships<'a, E>(
     };
     entities.check(
         declarations,
-        |report| model.check_entity_graph(omitted, report),
+        |report| model.check_entity_graph(incomplete.as_deref(), report),
         &mut |d| collect(d, emit),
     )?;
     model.check_indexes(
