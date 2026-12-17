@@ -290,13 +290,26 @@ impl Parser<'_> {
 
     fn has_adjacent_tag(&self) -> bool {
         let tail = &self.source[self.current.span.end..];
-        // Prefer a complete shape ID before a separate quoted value. Scalar
-        // keywords can precede a tag even when its body is spaced.
-        tagged_literal_name(tail).is_some_and(|name| {
-            StringTag::from_name(name).is_some()
-                && (matches!(self.text(), "true" | "false" | "null")
-                    || tail[1 + name.len()..].starts_with('"'))
-        })
+        let Some(name) = tagged_literal_name(tail) else {
+            return false;
+        };
+        let Some(tag) = StringTag::from_name(name) else {
+            return false;
+        };
+        let body = &tail[1 + name.len()..];
+        if matches!(self.text(), "true" | "false" | "null") || body.starts_with('"') {
+            return true;
+        }
+        // Prefer a qualified ID unless the spaced body requires raw escapes.
+        if !matches!(tag, StringTag::Regex | StringTag::Binary) {
+            return false;
+        }
+        let quoted = body.trim_start_matches([' ', '\t']);
+        let token = next_token(quoted, 0, true);
+        let text = &quoted[token.span];
+        matches!(token.kind, Kind::Quoted | Kind::TextBlock)
+            && text.contains('\\')
+            && decode_string(text).is_none()
     }
 
     pub(super) fn parse_trait_value(

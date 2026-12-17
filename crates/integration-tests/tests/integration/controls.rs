@@ -108,6 +108,15 @@ fn later_version_does_not_allow_legacy_tokenization(version: &str) {
     assert_eq!(&source[error.span], "\"zz\"");
 }
 
+#[test_case("$extra: #hex \"61\"\n$version: \"2.1\""; "tag before version")]
+#[test_case("$x:[#re\"\"\"\n\" \"\"\"\n]\n$version:\"2.0\"\n\"\"\"]\n$version:\"2\""; "version after block retry")]
+fn late_version_preserves_the_following_syntax_error(controls: &str) {
+    let source = format!("{controls}\nmetadata x = ]");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.span, source.len() - 1..source.len());
+    assert_eq!(error.message, "expected node value");
+}
+
 #[test]
 fn retries_controls_when_block_hides_an_earlier_minor() {
     let source = "$x:[#re\"\"\"\n\" \"\"\"\n]\n$version:\"2.0\"\n\"\"\"]\n$version:\"2\"";

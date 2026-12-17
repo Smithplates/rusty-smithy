@@ -52,6 +52,24 @@ fn preserves_qualified_ids_before_separate_strings(version: &str, name: &str, sp
     assert!(model.shapes.contains_key(&format!("demo#{name}")));
 }
 
+#[test_case(r#"#re "\d""#, r"\d"; "regex escape")]
+#[test_case("#b\t\"\\x00\"", "AA=="; "binary escape")]
+#[test_case("#re \"\"\"\n  \\d\"\"\"", r"\d"; "raw block escape")]
+fn spaced_tag_after_identifier_decodes_raw_only_escapes(tagged: &str, expected: &str) {
+    let source = format!("$version: \"2.1\"\nmetadata x = [String{tagged}]");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
+        panic!("expected metadata");
+    };
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].kind, NodeKind::ShapeId("String".into()));
+    assert_eq!(&source[items[1].span.clone()], tagged);
+    assert_eq!(items[1].kind, NodeKind::String(expected.into()));
+}
+
 #[test]
 fn distinguishes_exponents_from_adjacent_shape_ids() {
     for (number, id) in [

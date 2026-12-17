@@ -20,6 +20,8 @@ Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-s
   followed by a string. Java recognizes the tag even across the space.
   Write `[demo #hex "61"]` for a separate tag or `[demo#hex, "hello"]`
   for a separate string. Without either space, `[demo#hex"61"]` uses the tag.
+  A raw-only escape disambiguates `[String#re "\d"]` and `[String#b "\x00"]`:
+  Rust reads `String` followed by a tag. Pinned Java rejects `String#`.
 - Both reject paired triple quotes without a newline, such as `[#re"""a"""]`.
   Write `[#re"", "a", ""]` for three strings instead.
 - Java combines `#hex "a b"` into `"qw=="` and rejects `#hex "ff,00"`.
