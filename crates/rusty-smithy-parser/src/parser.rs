@@ -337,10 +337,11 @@ impl<'a> Parser<'a> {
             return Err(self.error("inline collections require Smithy 2.1"));
         }
         let first = self.expect(Kind::Identifier, "expected member target")?;
+        let first_end = first.end;
         let id = self.parse_shape_id(first, IdContext::Target)?;
         let end = id.end;
         let text = self.name(id);
-        let target = if text.value.contains('#') {
+        let target = if end > first_end {
             Target::Absolute(text)
         } else {
             Target::Relative(text)
