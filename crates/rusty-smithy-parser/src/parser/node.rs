@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
 use super::{IdContext, Kind, ParseError, Parser};
-use crate::lexer::has_tagged_literal_prefix;
+use crate::lexer::{has_known_tagged_literal_prefix, tagged_literal_name};
 use crate::literal::decode_string;
 
 impl Parser<'_> {
@@ -86,7 +86,7 @@ impl Parser<'_> {
             Kind::LeftBrace => {
                 let _ = self.advance();
                 self.skip_whitespace();
-                let object = self.parse_object(depth + 1, Kind::RightBrace, None)?;
+                let object = self.parse_object(depth + 1, Kind::RightBrace)?;
                 let _ = self.advance();
                 object.kind
             }
@@ -98,9 +98,18 @@ impl Parser<'_> {
                 let _ = self.advance();
                 NodeKind::Number(value)
             }
-            Kind::Identifier => self.parse_node_identifier(is_array_element)?,
+            // Only arrays allow another node here; a quote can start the next trait key.
+            Kind::Identifier
+                if is_array_element
+                    && self.supports_2_1_syntax()
+                    && has_known_tagged_literal_prefix(&self.source[self.current.span.end..]) =>
+            {
+                let span = self.advance();
+                identifier_kind(&self.source[span])
+            }
+            Kind::Identifier => return self.parse_node_identifier(false),
             Kind::Hash if self.supports_2_1_syntax() => self.parse_tagged_literal()?,
-            Kind::Hash if self.is_tagged_string_prefix() => {
+            Kind::Hash if tagged_literal_name(&self.source[start..]).is_some() => {
                 return Err(self.error("tagged string literals require Smithy 2.1"));
             }
             _ => return Err(self.error("expected node value")),
@@ -111,75 +120,31 @@ impl Parser<'_> {
         })
     }
 
-    fn is_tagged_string_prefix(&self) -> bool {
-        let tag = self.token_at(self.current.span.end);
-        tag.kind == Kind::Identifier
-            && self.source[tag.span.end..]
-                .trim_start_matches([' ', '\t'])
-                .starts_with('"')
-    }
-
     pub(super) fn parse_trait_value(&mut self) -> Result<Node, ParseError> {
-        let token_kind = self.current.kind;
-        let first_end = self.current.span.end;
-        let span = match token_kind {
-            Kind::Identifier => {
-                let first = self.advance();
-                self.parse_shape_id(first, IdContext::RootOrMember)?
-            }
-            Kind::Quoted => self.advance(),
-            _ => return self.parse_node(0, false),
-        };
-
-        self.skip_whitespace();
-        let is_shorthand = span.end == first_end && self.current.kind == Kind::Colon;
-        let text = &self.source[span.clone()];
-        let quoted = if token_kind == Kind::Quoted {
-            Some(decode_string(text).ok_or_else(|| ParseError {
-                span: span.clone(),
-                message: if is_shorthand {
-                    "expected identifier or quoted key"
-                } else {
-                    "invalid string literal"
-                },
-            })?)
+        if matches!(self.current.kind, Kind::Identifier | Kind::Quoted)
+            && self.is_followed_by_colon()
+        {
+            self.parse_object(1, Kind::RightParen)
         } else {
-            None
-        };
-        if is_shorthand {
-            let value = quoted.unwrap_or_else(|| text.to_owned());
-            return self.parse_object(1, Kind::RightParen, Some(SpannedText { span, value }));
+            self.parse_node(0, false)
         }
-        let kind = quoted.map_or_else(|| identifier_kind(text), NodeKind::String);
-        Ok(Node { span, kind })
     }
 
-    fn parse_object(
-        &mut self,
-        depth: usize,
-        closing: Kind,
-        mut first_key: Option<SpannedText>,
-    ) -> Result<Node, ParseError> {
-        let start = first_key
-            .as_ref()
-            .map_or(self.current.span.start, |key| key.span.start);
+    fn parse_object(&mut self, depth: usize, closing: Kind) -> Result<Node, ParseError> {
+        let start = self.current.span.start;
         let mut end = start;
         let mut entries = Vec::new();
         let mut keys = HashSet::new();
         while self.current.kind != closing {
-            let key = if let Some(key) = first_key.take() {
-                let _ = keys.insert(key.value.clone());
-                key
-            } else {
-                self.parse_unique_key(&mut keys, "duplicate object key")?
-            };
+            let key = self.parse_unique_key(&mut keys, "duplicate object key")?;
             self.skip_whitespace();
             let _ = self.expect(Kind::Colon, "expected : after object key")?;
             self.skip_whitespace();
-            if closing == Kind::RightParen {
-                self.split_shorthand_exponent();
-            }
-            let value = self.parse_node(depth, false)?;
+            let value = if closing == Kind::RightParen {
+                self.parse_shorthand_value(depth)?
+            } else {
+                self.parse_node(depth, false)?
+            };
             end = value.span.end;
             entries.push((key, value));
             self.skip_whitespace();
@@ -197,42 +162,79 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_node_identifier(&mut self, is_array_element: bool) -> Result<NodeKind, ParseError> {
-        let first = self.advance();
-        // Only arrays allow a second node here; a quote can start the next object key.
-        let span = if is_array_element
-            && self.current.kind == Kind::Hash
-            && self.supports_2_1_syntax()
-            && has_tagged_literal_prefix(&self.source[first.end..])
-        {
-            first
-        } else {
-            self.parse_shape_id(first, IdContext::RootOrMember)?
-        };
-        Ok(identifier_kind(&self.source[span]))
-    }
-
-    fn split_shorthand_exponent(&mut self) {
-        if !matches!(self.current.kind, Kind::Number | Kind::Invalid) {
-            return;
-        }
-        let Some((mantissa, exponent)) = self.text().split_once(['e', 'E']) else {
-            return;
-        };
-        if !exponent.bytes().all(|byte| byte.is_ascii_digit()) || !crate::is_valid_number(mantissa)
-        {
-            return;
-        }
-        // A colon after an unsigned exponent suffix makes that suffix the next key.
+    fn is_followed_by_colon(&self) -> bool {
         let mut next = self.token_at(self.current.span.end);
         while next.kind.is_whitespace() {
             next = self.token_at(next.span.end);
         }
-        if next.kind == Kind::Colon {
+        next.kind == Kind::Colon
+    }
+
+    fn parse_shorthand_value(&mut self, depth: usize) -> Result<Node, ParseError> {
+        if self.current.kind == Kind::Identifier {
+            return self.parse_node_identifier(true);
+        }
+        if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
+            self.split_shorthand_exponent();
+        }
+        self.parse_node(depth, false)
+    }
+
+    fn split_shorthand_exponent(&mut self) {
+        let Some((mantissa, exponent)) = self.text().split_once(['e', 'E']) else {
+            return;
+        };
+        // Only a following colon makes the suffix the next key.
+        if exponent.bytes().all(|byte| byte.is_ascii_digit())
+            && crate::is_valid_number(mantissa)
+            && self.is_followed_by_colon()
+        {
             self.current.span.end = self.current.span.start + mantissa.len();
             self.current.kind = Kind::Number;
         }
     }
+
+    fn parse_node_identifier(&mut self, shorthand: bool) -> Result<Node, ParseError> {
+        let first = self.advance();
+        let mut span = self.parse_shape_id(first, IdContext::RootOrMember)?;
+        if shorthand
+            && (self.current.kind == Kind::Colon
+                || (self.current.kind.is_whitespace() && self.is_followed_by_colon()))
+            && let Some(boundary) = shorthand_id_boundary(&self.source[span.clone()])
+        {
+            span.end = span.start + boundary;
+            self.current = self.token_at(span.end);
+        }
+        Ok(Node {
+            span: span.start..self.current.span.start,
+            kind: identifier_kind(&self.source[span]),
+        })
+    }
+}
+
+fn shorthand_id_boundary(id: &str) -> Option<usize> {
+    let component = id.rsplit(['#', '$']).next()?;
+    if component.len() == id.len()
+        && let Some(keyword) = ["true", "false", "null"].into_iter().find(|keyword| {
+            id.strip_prefix(keyword)
+                .is_some_and(crate::is_valid_identifier)
+        })
+    {
+        return Some(keyword.len());
+    }
+
+    // The final component is a validated ASCII identifier. Each side needs
+    // a non-underscore character, and the key cannot start with a digit.
+    let first = component.len() - component.trim_start_matches('_').len() + 1;
+    let end = component.trim_end_matches('_').len();
+    let mut boundaries =
+        (first..end).filter(|&offset| !component.as_bytes()[offset].is_ascii_digit());
+    let boundary = boundaries.next()?;
+    // A separator is required when more than one split is possible.
+    boundaries
+        .next()
+        .is_none()
+        .then_some(id.len() - component.len() + boundary)
 }
 
 fn identifier_kind(text: &str) -> NodeKind {
