@@ -808,7 +808,7 @@ fn assemble_model<'d, E>(
 fn assemble_pass<'d, E>(
     files: &[(&'d str, &'d Document)],
     (mut declarations, folded_ids): reconcile::Index<'d>,
-    graph: Option<&mut Vec<Diagnostic>>,
+    graph: Option<reconcile::EntityChecks<'_>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Model, E> {
     let mut raw_mixins = BTreeMap::new();
@@ -1056,7 +1056,7 @@ struct ExpansionChecks<'a> {
 fn validate_relationships<'a, E>(
     model: &Model,
     declarations: &Declarations<'a>,
-    (entities, mut graph): (&entity::Locations, Option<&mut Vec<Diagnostic>>),
+    (entities, graph): (&entity::Locations, Option<reconcile::EntityChecks<'_>>),
     sources: &ValidationSources,
     checks: ExpansionChecks<'_>,
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
@@ -1067,6 +1067,7 @@ fn validate_relationships<'a, E>(
         |report| model.check_entity_targets(|target| declarations.contains_key(target), report),
         emit,
     )?;
+    let (omitted, mut graph) = graph.unzip();
     let mut collect = |d, emit: &mut Emit<'_, E>| {
         if let Some(graph) = &mut graph {
             graph.push(d);
@@ -1077,7 +1078,7 @@ fn validate_relationships<'a, E>(
     };
     entities.check(
         declarations,
-        |report| model.check_entity_graph(report),
+        |report| model.check_entity_graph(omitted, report),
         &mut |d| collect(d, emit),
     )?;
     model.check_indexes(

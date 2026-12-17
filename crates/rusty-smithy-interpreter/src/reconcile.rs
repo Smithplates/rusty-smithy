@@ -7,8 +7,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
 pub(super) type Index<'a> = (Declarations<'a>, HashMap<String, String>);
+pub(super) type EntityChecks<'a> = (&'a BTreeSet<String>, &'a mut Vec<Diagnostic>);
+
 #[derive(Default)]
 struct Graph {
+    omitted: BTreeSet<String>,
     early: Vec<Diagnostic>,
     late: Vec<Diagnostic>,
 }
@@ -21,7 +24,8 @@ impl Graph {
         mut local: impl FnMut(Diagnostic),
     ) -> Model {
         let mut entities = Vec::new();
-        let Ok(model) = crate::assemble_pass(files, index, Some(&mut entities), &mut |d| {
+        let checks = (&self.omitted, &mut entities);
+        let Ok(model) = crate::assemble_pass(files, index, Some(checks), &mut |d| {
             match d.kind {
                 Kind::MixinCycle(_) | Kind::ReusedOperationIo(_) => self.early.push(d),
                 Kind::MissingIndex(_) | Kind::DuplicateIndex(..) | Kind::IndexGap(..) => {
@@ -103,15 +107,19 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
         let mut folded = HashMap::new();
         let Ok(mut declarations) =
             crate::index_declarations(files, &mut folded, &mut |_| Ok::<_, Infallible>(()));
-        declarations.retain(|_, d| {
+        let mut graph = Graph::default();
+        declarations.retain(|id, d| {
             let generated = d.io_owner.is_some();
-            d.select(files, |file, shape| {
+            let retained = d.select(files, |file, shape| {
                 include(file, shape)
                     && (!generated || selected[file] || !layers[file].contains("operation"))
-            })
+            });
+            if !retained {
+                let _ = graph.omitted.insert(id.clone());
+            }
+            retained
         });
         folded.retain(|_, id| declarations.contains_key(id));
-        let mut graph = Graph::default();
         drop(graph.collect(files, (declarations, folded), |_| {}));
         let mut fresh = HashSet::new();
         for (source, target) in [
@@ -308,8 +316,13 @@ impl ResolvedShape {
         if self == other {
             return true;
         }
-        // Only aggregate declaration order is incidental. Keep the original
-        // vector intact for visitors, validation spans and serialization.
+        // Compare without reordering the first declaration's vectors.
+        if let (Self::Operation(left), Self::Operation(right)) = (self, other) {
+            return left.input == right.input
+                && left.output == right.output
+                && left.errors.iter().collect::<BTreeSet<_>>()
+                    == right.errors.iter().collect::<BTreeSet<_>>();
+        }
         if self.keyword() != other.keyword()
             || self.members().is_empty()
             || self.members().len() != other.members().len()
