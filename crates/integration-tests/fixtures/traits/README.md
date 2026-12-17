@@ -135,6 +135,11 @@ per [RFC 3339 §5.6](https://www.rfc-editor.org/rfc/rfc3339#section-5.6) and
 treats it as `Z` for equality. Java rejects it. Trait timestamps still reject
 numeric UTC offsets.
 
+Constructed numeric trait nodes must follow the [IDL number grammar](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-Number).
+Java accepts `@t(01)` for an integer trait; Rust rejects the leading zero.
+Both accept `-0`, padded exponents such as `-1.25E+0002`, and `"NaN"` as a
+double trait value. A floating-point special value is a string node.
+
 With the same probe header, `@mixin structure Fields { @required label: String }`,
 `@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`
 produce a missing `label` error. Moving `@trait` to `Fields` gives the same

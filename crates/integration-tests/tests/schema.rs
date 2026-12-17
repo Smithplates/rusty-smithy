@@ -436,6 +436,8 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([\"2016-12-31T23:59:59Z\", \"2016-12-31T23:59:60Z\", 1483228800, \"2017-01-01T00:00:00.1Z\", \"2016-12-31T23:59:60.1Z\"])"; "leap second distinct from adjacent epoch seconds")]
 #[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([\"1970-01-01T00:00:00.1234567891Z\", \"1970-01-01T00:00:00.1234567892Z\"])"; "timestamp fractions past nanoseconds remain distinct")]
 #[test_case("@trait structure t { child: Child }\nstructure Child { child: Child }\n@t(child:{child:{}})"; "finite recursive value")]
+#[test_case("@trait integer t\n@t(-0)"; "negative zero integer")]
+#[test_case("@trait bigDecimal t\n@t(-1.25E+0002)"; "padded exponent with plus sign")]
 fn accepts_valid_values(body: &str) {
     let doc = parse_document(&format!("{HEADER}{body} string S")).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
@@ -585,6 +587,55 @@ fn rejects_invalid_values_across_interchange(
     drop(traits.insert("example.schema#t".into(), invalid_node));
     assert!(to_json_ast(&model).unwrap_err().contains(reason));
     assert!(to_idl(&model).unwrap_err().contains(reason));
+}
+
+#[test_case("@trait integer t", "1", "+1", MetadataValue::Number("+1".into()), "$"; "integer leading plus")]
+#[test_case("@trait integer t", "1", "01", MetadataValue::Number("01".into()), "$"; "integer leading zero")]
+#[test_case("@trait bigInteger t", "12345678901234567890", "xyz", MetadataValue::Number("xyz".into()), "$"; "bigInteger nonnumeric text")]
+#[test_case("@trait bigDecimal t", "-1.25E+0002", "1e+", MetadataValue::Number("1e+".into()), "$"; "bigDecimal incomplete exponent")]
+#[test_case("@trait double t", r#""NaN""#, "NaN", MetadataValue::Number("NaN".into()), "$"; "double special requires string node")]
+#[test_case("@trait float t", "0.5", ".5", MetadataValue::Number(".5".into()), "$"; "float missing integer part")]
+#[test_case(
+    "intEnum E { A = 12345\n}\nlist Values { member: E }\n@trait structure t { v: Values }",
+    "{v:[12345]}", "+12345",
+    MetadataValue::Object(BTreeMap::from([(
+        "v".into(), MetadataValue::Array(vec![MetadataValue::Number("+12345".into())])
+    )])),
+    "$.v[0]"; "intEnum matching wire in nested list"
+)]
+#[test_case(
+    "union U { amount: BigDecimal }\n@trait map t { key: String, value: U }",
+    "{entry:{amount:1.0}}", "1.",
+    MetadataValue::Object(BTreeMap::from([(
+        "entry".into(), MetadataValue::Object(BTreeMap::from([(
+            "amount".into(), MetadataValue::Number("1.".into())
+        )]))
+    )])),
+    "$[\"entry\"].amount"; "decimal in map union value"
+)]
+fn rejects_malformed_constructed_trait_numbers(
+    schema: &str,
+    valid: &str,
+    token: &str,
+    invalid_node: MetadataValue,
+    path: &str,
+) {
+    let doc = parse_document(&format!("{HEADER}{schema}\n@t({valid}) string S")).unwrap();
+    let mut model = assemble(&[("input", &doc)]).unwrap();
+    model.validate_trait_values().unwrap();
+    let traits = model.traits.get_mut("example.schema#S").unwrap();
+    *traits.get_mut("example.schema#t").unwrap() = invalid_node;
+    assert_eq!(
+        model.validate_trait_values(),
+        Err(DiagnosticKind::InvalidTraitValue {
+            target: "example.schema#S".into(),
+            trait_id: "example.schema#t".into(),
+            reason: format!("{path}: invalid number {token:?}"),
+        })
+    );
+    let wire_error = format!("invalid node number: {token}");
+    assert_eq!(to_idl(&model).unwrap_err(), wire_error);
+    assert_eq!(to_json_ast(&model).unwrap_err(), wire_error);
 }
 
 #[test]

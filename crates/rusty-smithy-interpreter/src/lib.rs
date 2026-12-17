@@ -495,9 +495,19 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     model.check_enums(&ordered, &origins, emit)?;
     let case_conflicts = model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &origins, emit)?;
-    entities.check(&model, &declarations, emit)?;
+    // Establish the graph before indexes and validate trait nodes before binding resource fields.
+    entities.check(
+        &declarations,
+        |report| model.check_entity_graph(report),
+        emit,
+    )?;
     model.check_indexes(&declarations, &index_locations, &case_conflicts, emit)?;
     model.check_trait_values(&origins, &invalid_mixins, emit)?;
+    entities.check(
+        &declarations,
+        |report| model.check_resource_bindings(report),
+        emit,
+    )?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }

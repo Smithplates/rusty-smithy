@@ -180,11 +180,11 @@ impl Locations {
 
     pub(super) fn check<E>(
         &self,
-        model: &Model,
         declarations: &Declarations<'_>,
+        validate: impl FnOnce(&mut Report<'_, E>) -> Result<(), E>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        model.check_entities(&mut |id, role, target, kind| {
+        validate(&mut |id, role, target, kind| {
             let declaration = &declarations[id];
             let primary = self.0[id]
                 .get(&(role, target.to_owned()))
@@ -212,10 +212,12 @@ impl Model {
     /// # Errors
     /// Returns the first invalid relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        self.check_entities(&mut |_, _, _, kind| Err(kind))
+        let report: &mut Report<'_, _> = &mut |_, _, _, kind| Err(kind);
+        self.check_entity_graph(report)?;
+        self.check_resource_bindings(report)
     }
 
-    fn check_entities<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+    pub(super) fn check_entity_graph<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         for (id, shape) in &self.shapes {
             if let Some(entity) = shape.entity() {
                 let relationships = entity.relationships();
@@ -235,12 +237,19 @@ impl Model {
         }
         self.check_containment(report)?;
         for (id, shape) in &self.shapes {
-            match shape {
-                ResolvedShape::Service(service) => self.check_service(id, service, report)?,
-                ResolvedShape::Resource(resource) if !self.is_mixin(id) => {
-                    self.check_resource(id, resource, report)?;
-                }
-                _ => {}
+            if let ResolvedShape::Service(service) = shape {
+                self.check_service(id, service, report)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_resource_bindings<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+        for (id, shape) in &self.shapes {
+            if let ResolvedShape::Resource(resource) = shape
+                && !self.is_mixin(id)
+            {
+                self.check_resource(id, resource, report)?;
             }
         }
         Ok(())

@@ -423,6 +423,11 @@ impl<'model, E> Visitor<'model, '_, E> {
         if depth > rusty_smithy_ast::MAX_NODE_DEPTH {
             return self.invalid(format!("{path}: excessive node nesting"));
         }
+        if let Value::Number(text) = value
+            && !is_valid_number(text)
+        {
+            return self.invalid(format!("{path}: invalid number {text:?}"));
+        }
         let valid = match (shape.kind, value) {
             ("list", _) => matches!(value, Value::Array(_)),
             ("map" | "structure" | "union", _) => matches!(value, Value::Object(_)),
@@ -440,8 +445,7 @@ impl<'model, E> Visitor<'model, '_, E> {
             ("timestamp", Value::String(text)) => parse_timestamp(text).is_some(),
             ("timestamp", Value::Number(text)) => {
                 // From 0001-01-01 inclusive to 10000-01-01 exclusive.
-                is_valid_number(text)
-                    && !metadata::compare_numbers(text, "-62135596800").is_lt()
+                !metadata::compare_numbers(text, "-62135596800").is_lt()
                     && metadata::compare_numbers(text, "253402300800").is_lt()
             }
             ("bigInteger" | "bigDecimal", Value::String(text)) => {
