@@ -9,6 +9,7 @@ use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
+use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
 
 const DATA: &str = include_str!("../../fixtures/inline/data.smithy");
@@ -102,6 +103,19 @@ fn operation_io_shares_collections_and_preserves_member_traits() {
         model.traits["example.io#ReadInput$key"]["smithy.api#default"],
         MetadataValue::String("a".into())
     );
+}
+
+#[test]
+fn model_writers_round_trip_synthetic_collections() {
+    let doc = fixture(OPERATION, &["[String]", "{Key: [String]}"]);
+    let model = assemble(&[("io", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+
+    let idl = to_idl(&model).unwrap();
+    let (name, source) = idl.iter().next().unwrap();
+    let doc = parse_document(source).unwrap();
+    assert_eq!(assemble(&[(name, &doc)]).unwrap(), model);
 }
 
 #[test_case("Read"; "operation")]

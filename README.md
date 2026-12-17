@@ -30,8 +30,11 @@ statements; the final line break is optional.
 
 The [inline collection preview](crates/integration-tests/fixtures/inline)
 exercises `[T]` and `{K: V}` through three levels behind the 2.1 gate.
-Avoid `_Synthetic` names: assembly reserves generated IDs in the declaring
-namespace. The suffix is private. Use a named collection for shape-level traits.
+Public parsing remains gated until [#39](https://github.com/Jacoby6000/rusty-smithy/issues/39).
+Assembly of inline targets supplied through the public AST adds
+`smithy.api#synthetic` lists and maps to `Model::shapes`. Avoid `_Synthetic`
+names: assembly reserves generated IDs in the declaring namespace. The suffix
+is private. Use a named collection for shape-level traits.
 
 ```smithy
 $version: "2.0"
@@ -79,7 +82,7 @@ Private prelude shapes can be imported or targeted only within `smithy.api`.
 Metadata cannot reference private prelude IDs. Absolute metadata IDs can
 reference user-defined shapes and members. Trait definitions cannot be
 member targets.
-The model contains user declarations with absolute member targets. Errors
+The model contains assembled shapes with absolute member targets. Errors
 identify the source file and byte range. See the [Java parity fixture](crates/integration-tests/fixtures/assembly).
 
 Lists require `member`; maps require `key` targeting a string or string enum
@@ -118,8 +121,9 @@ same resolver. A missing import never falls back to a local or prelude shape.
 
 ## Exchange assembled models
 
-`Model::visit` lends metadata and shapes to a fallible visitor. The two
-writers in `rusty_smithy_serialization` use this traversal:
+`Model::visit` lends metadata and all assembled shapes, including synthetic
+collections, to a fallible visitor. The two writers in
+`rusty_smithy_serialization` use this traversal:
 
 ```rust
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
