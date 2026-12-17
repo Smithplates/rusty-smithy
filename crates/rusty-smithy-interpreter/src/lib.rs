@@ -865,19 +865,15 @@ fn validate_relationships<'a, E>(
         |report| model.check_entity_graph(report),
         emit,
     )?;
-    model.check_indexes(
-        |id| expansion.target_range(id, declarations, rejected),
-        sources,
-        &checks.case_conflicts,
-        emit,
-    )?;
+    let location = |id: &str| expansion.target_range(id, declarations, rejected);
+    model.check_indexes(location, sources, &checks.case_conflicts, emit)?;
     model.check_trait_values(sources, checks.enums, emit)?;
     entities.check(
         declarations,
         |report| model.check_resource_bindings(report),
         emit,
     )?;
-    model.check_conflicts(&sources.origins, declarations, &sources.io_uses, emit)
+    model.check_conflicts(location, sources, emit)
 }
 
 fn validate_expansion<'a, E>(

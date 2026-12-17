@@ -266,6 +266,11 @@ type and range diagnostics.
 Rust reports one finding per target in absolute ID order, with sorted
 directed pairs and the later application linked to the earlier one.
 
+For `@trait(conflicts: [enumValue]) structure custom {}` and
+`enum E { @custom A }`, pinned Java reports `TraitConflict` at `A`.
+Rust links `@custom` to `A`, including the original mixin member name
+when the value is inferred on an inherited member.
+
 Both retain known conflicts when a syntactic ID in `conflicts` is missing
 and report the missing reference. Rust omits pairs involving an application
 rejected because the trait definition is a mixin; Java also reports the conflict.

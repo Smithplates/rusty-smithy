@@ -107,6 +107,37 @@ fn conflicts_retain_cross_file_origins(original: &str, applied: &str) {
     assert_eq!(&a[related.span.clone()], original);
 }
 
+#[test_case("enum E { @custom A }", "", "@custom", "A"; "inferred member name")]
+#[test_case("@mixin enum Base { A }", "enum E with [Base] {}\napply E$A @custom", "@custom", "A"; "inferred mixin member name")]
+#[test_case("enum E { @custom A = \"x\"\n}", "", "\"x\"", "@custom"; "explicit assignment")]
+#[test_case("enum E { @enumValue(\"x\") @custom A }", "", "@custom", "@enumValue(\"x\")"; "explicit annotation")]
+#[test_case("enum E { @custom A }", "apply E$A @enumValue(\"x\")", "@enumValue(\"x\")", "@custom"; "external application")]
+fn enum_value_conflict_origins(definition: &str, extra: &str, primary: &str, related: &str) {
+    let base =
+        format!("{HEADER}@trait(conflicts: [enumValue]) structure custom {{}}\n{definition}");
+    let child = format!("{HEADER}{extra}");
+    let base_doc = parse_document(&base).unwrap();
+    let child_doc = parse_document(&child).unwrap();
+    let report = assemble_with_diagnostics(&[("base", &base_doc), ("child", &child_doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        &finding.kind,
+        DiagnosticKind::ConflictingTraits { target, .. } if target == "example.traits#E$A"
+    ));
+    let (file, source) = if extra.is_empty() {
+        ("base", &base)
+    } else {
+        ("child", &child)
+    };
+    assert_eq!(finding.primary.source, file);
+    assert_eq!(&source[finding.primary.span.clone()], primary);
+    let other = finding.related.as_ref().unwrap();
+    assert_eq!(other.source, "base");
+    assert_eq!(&base[other.span.clone()], related);
+}
+
 #[test]
 fn detects_incompatibility_after_inheritance() {
     let source = format!(
