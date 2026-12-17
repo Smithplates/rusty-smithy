@@ -401,6 +401,7 @@ impl<'a> Parser<'a> {
 
     fn selector(steps: Vec<Step<'a>>, position: usize) -> Selector<'a> {
         Selector {
+            reads_attributes: steps.iter().any(Step::reads_attributes),
             is_local: steps.iter().all(Step::is_local),
             stream_len: steps.iter().rposition(Step::uses_variables).map_or(0, |i| {
                 // Keep adjacent filters together so recursive seeds can be

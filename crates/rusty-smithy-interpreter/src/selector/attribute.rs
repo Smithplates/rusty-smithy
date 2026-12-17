@@ -11,7 +11,7 @@ use rusty_smithy_ast::{
 };
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
-use super::variables::Context;
+use super::variables::{Context, Mask};
 use crate::operation::{ERROR, ERROR_CLASSES};
 use crate::{MetadataValue as Value, Traits, metadata};
 use IdDomain::{Member, Root};
@@ -55,7 +55,7 @@ pub(super) struct Scope<'a> {
     context: Option<&'a Context<'a>>,
     endpoint: &'a OnceCell<*const ()>,
     error: &'static str,
-    optional_error: Option<(&'a OnceCell<*const ()>, Option<&'static str>)>,
+    optional_error: Option<(&'a OnceCell<*const ()>, u8)>,
 }
 
 pub(super) fn alternatives(
@@ -108,44 +108,60 @@ impl<'a> Scope<'a> {
         }
         // Optional errors do not replace the required endpoint's choice.
         let endpoint = OnceCell::new();
-        let check = |value| {
-            check(Scope {
-                optional_error: Some((&endpoint, value)),
-                ..self
-            })
-        };
-        let absent = check(None)?;
+        let check = |value| check(self.with_class(&endpoint, value));
+        let absent = check(Mask::ABSENT)?;
         (endpoint.get().is_none()
-            || ERROR_CLASSES
+            || [Mask::CLIENT, Mask::SERVER]
                 .into_iter()
-                .all(|value| check(Some(value)) == Some(absent)))
+                .all(|value| check(value) == Some(absent)))
         .then_some(absent)
     }
 
-    fn optional_error(self, vertex: &Vertex<'_>) -> ErrorProbe<'a> {
-        let Some((endpoint, value)) = self.optional_error else {
-            return ErrorProbe::Unpinned;
-        };
-        let identity = std::ptr::from_ref(vertex).cast();
-        if *endpoint.get_or_init(|| identity) != identity {
-            return ErrorProbe::Unpinned;
+    pub(super) fn with_class<'b>(self, endpoint: &'b OnceCell<*const ()>, value: u8) -> Scope<'b>
+    where
+        'a: 'b,
+    {
+        Scope {
+            optional_error: Some((endpoint, value)),
+            ..self
         }
-        value.map_or(ErrorProbe::Absent, |value| {
-            ErrorProbe::Present(Part::Text(value))
-        })
     }
 
-    pub(super) fn choice(self, identity: *const ()) -> Option<&'static str> {
-        self.context
-            .and_then(|ctx| ctx.choice(identity))
-            .or_else(|| (*self.endpoint.get_or_init(|| identity) == identity).then_some(self.error))
+    fn optional_error(self, vertex: &Vertex<'_>) -> ErrorProbe<'a> {
+        let identity = std::ptr::from_ref(vertex).cast();
+        match self.available(identity, Mask::OPTIONAL) {
+            Mask::ABSENT => ErrorProbe::Absent,
+            bits => Mask::value(bits).map_or(ErrorProbe::Unpinned, |value| {
+                ErrorProbe::Present(Part::Text(value))
+            }),
+        }
+    }
+
+    pub(super) fn available(self, identity: *const (), domain: u8) -> u8 {
+        let bits = self
+            .context
+            .map_or(domain, |ctx| ctx.available(identity, domain));
+        if bits.count_ones() <= 1 {
+            return bits;
+        }
+        let probe = if domain == Mask::REQUIRED {
+            Some((self.endpoint, Mask::class(self.error)))
+        } else {
+            self.optional_error
+        };
+        if let Some((endpoint, value)) = probe
+            && *endpoint.get_or_init(|| identity) == identity
+        {
+            return bits & value;
+        }
+        bits
     }
 
     fn error_value(self, vertex: &'a Vertex<'a>) -> Part<'a> {
         // Only aliases of the same endpoint share a choice. Retain
         // guaranteed lengths for other errors without branching again.
         let identity = std::ptr::from_ref(vertex).cast();
-        if let Some(error) = self.choice(identity) {
+        if let Some(error) = Mask::value(self.available(identity, Mask::REQUIRED)) {
             Part::Text(error)
         } else {
             Part::UnknownText(Some(self.error.len()))

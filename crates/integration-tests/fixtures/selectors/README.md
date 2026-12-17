@@ -202,6 +202,13 @@ wrapped exclusions can still clear an existing binding on server only.
 A new server-only name inside negation stays private for a missing error,
 while Java rejects the absence check on a resolved server.
 
+When both classes write the same capture in a failing arm, the next ordered
+`:is` or `:test` arm can read it. A write reachable under only one class stays
+guarded. Java `4a9450b` accepts both forms with either resolved class.
+Across a store and replay, an optional error can be absent, client, or server,
+but it cannot change classes. Java accepts the negated contradiction with a
+plain structure and with either resolved error class.
+
 For errors `A` and `B`, Java rejects all four client/server assignments
 for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
 :not(-[error]-> [id|name=B][trait|error=server])`. The inner `operation`

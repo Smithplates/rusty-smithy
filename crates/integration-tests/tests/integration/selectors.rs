@@ -191,6 +191,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:test(> member > :not([@trait: @{error|(length)} = 6]))", "@mark structure S { x: Missing }", true; "scoped optional error can have legal length")]
 #[test_case("structure:test(> member > :not([@trait: client = @{smithy.api#error}]))", "@mark structure S { x: Missing }", true; "scoped optional error on right can be client")]
 #[test_case("structure:test(> member > :not([@trait: @{error} = client && @{smithy.api#error} = server]))", "@mark structure S { x: Missing }", false; "scoped optional error aliases share one class")]
+#[test_case("structure $d(> member >) :not(${d} [trait|error=client] $x(*) [trait|smithy.api#error=client])", "@mark structure S { x: Missing }", true; "matching optional class survives a store")]
+#[test_case("structure $d(> member >) :not(${d} :not([trait|error=client]) $x(*) [trait|error ?= false])", "@mark structure S { x: Missing }", true; "excluding client retains optional absence")]
 #[test_case("structure:test(> member > :not([trait|error=client][trait|error=server]))", MISSING_DATA, false; "local error choice cannot be both classes")]
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client, server]))", MISSING_DATA, false; "local error choice covers absence and both classes")]
 #[test_case("structure:test(> member > :is([trait|error ?= false], [trait|error=client]))", MISSING_DATA, true; "local error choice still permits server")]
@@ -803,7 +805,10 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) [var|x]", true; "nested negation clears client binding")]
 #[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) :not([var|x] [var|a|trait|error=client])", false; "nested clear cannot leave a client witness")]
 #[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) :not([var|x] [var|a|trait|error=server])", true; "nested clear keeps server witness")]
-#[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)) $x(*) integer, [var|x])", false; "nested sibling sees both guarded writes")]
+#[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)) $x(*) integer, [var|x])", false; "test sibling sees both guarded writes")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)) $x(*) integer, [var|x])", false; "ordered union sibling sees both guarded writes")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)) integer, [var|x])", true; "ordered union sibling cannot see a single guarded introduction")]
+#[test_case("operation $a(-[error]->) :is([var|a|trait|error=client] $x(*) integer, [var|a|trait|error=server] $x(*) integer, [var|x])", false; "ordered union siblings combine separate guarded introductions")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=server] $x(*)) $x(*) integer, ${x}) [var|x]", false; "nested sibling replay establishes reversed stores")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)), [var|x])", false; "nested sibling sees excluded client store")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)), [var|x]) [var|x ?= false]", false; "nested sibling leaves speculative introduction private")]
@@ -2864,11 +2869,14 @@ fn check_distinct_errors(count: usize, selector: &str) {
 
 #[test_case("structure $d(> member >) :not([var|d|trait|error=other])", "@mark structure S { x: A, y: B }", 2; "multiple optional errors exclude illegal classes")]
 #[test_case("structure $d(> member >) :not([var|d|trait|error|(length) != 6])", "@mark structure S { x: A, y: B }", 2; "multiple optional errors retain class length")]
+#[test_case("structure $d(> member >) :not(${d} [trait|error=client] $x(*) [trait|error=server])", "@mark structure S { x: Missing }", 1; "optional error contradiction without unrelated error")]
+#[test_case("structure $d(> member >) :not(${d} [trait|error=client] $x(*) [trait|error=server])", "@mark structure S { x: Missing }\noperation Other { errors: [UnresolvedError] }", 2; "optional error contradiction with unrelated error")]
+#[test_case("structure $d(> member >) :not(${d} [trait|error=client] $x(*) [@trait: server = @{smithy.api#error}])", "@mark structure S { x: Missing }\noperation Other { errors: [UnresolvedError] }", 2; "scoped alias cannot change a captured optional error class")]
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {
     let text = marked_selector_source(selector, body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
-    assert_eq!(report.diagnostics.len(), count);
+    assert_eq!(report.diagnostics.len(), count, "{report:?}");
     assert!(
         report
             .diagnostics
@@ -3031,8 +3039,26 @@ fn check_nested_reads(tail: &str, missing: bool, rejected: bool) {
 #[test_case(3, "member [id|member!=m000] [id|member!=m001]", true; "three skip prefix probe")]
 #[test_case(3, "member", true; "three combined overwrites")]
 fn repeated_capture_fanout(depth: usize, filter: &str, missing: bool) {
+    check_capture_fanout(48, depth, filter, missing);
+}
+
+#[test_case(64, false; "resolved 64")]
+#[test_case(128, false; "resolved 128")]
+#[test_case(256, false; "resolved 256")]
+#[test_case(64, true; "unrelated error 64")]
+#[test_case(128, true; "unrelated error 128")]
+#[test_case(256, true; "unrelated error 256")]
+fn combined_overwrite_fanout(members: usize, missing: bool) {
+    let start = std::time::Instant::now();
+    check_capture_fanout(members, 3, "member", missing);
+    let elapsed = start.elapsed();
+    eprintln!("{members} members, unrelated error={missing}: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+}
+
+fn check_capture_fanout(members: usize, depth: usize, filter: &str, missing: bool) {
     let mut body = String::from("@mark structure A {\n");
-    for i in 0..48 {
+    for i in 0..members {
         writeln!(body, "m{i:03}: String").unwrap();
     }
     body.push('}');
@@ -3043,7 +3069,8 @@ fn repeated_capture_fanout(depth: usize, filter: &str, missing: bool) {
         format!("${{x}} {filter} $s(*) $y(< structure > member :not(:in(${{s}}))) ").repeat(depth);
     check_unknown_targets(
         &format!(
-            "structure $x(> member) :not({reads}integer) [var|s|id|member=m047] [var|y|id|member=m000] :not([var|y|id|member=m047])"
+            "structure $x(> member) :not({reads}integer) [var|s|id|member=m{last:03}] [var|y|id|member=m000] :not([var|y|id|member=m{last:03}])",
+            last = members - 1,
         ),
         &body,
         usize::from(missing),

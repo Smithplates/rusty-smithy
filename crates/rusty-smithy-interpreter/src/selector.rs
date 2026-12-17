@@ -95,6 +95,7 @@ impl ErrorCache {
 }
 
 struct Selector<'a> {
+    reads_attributes: bool,
     is_local: bool,
     steps: Vec<Step<'a>>,
     // Stream through the last binding access. Only the remaining steps
@@ -1303,7 +1304,10 @@ impl Graph<'_> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
         if !stream.is_empty() {
             // Complementary emissions can converge in the read-only suffix.
-            if self.has_missing_errors && stream.iter().any(Step::is_conditional_producer) {
+            if self.has_missing_errors
+                && selector.reads_attributes
+                && stream.iter().any(Step::is_conditional_producer)
+            {
                 return variables::guaranteed_outputs(self, &selector.steps, &current);
             }
             current = Rc::new(variables::evaluate(self, stream, &current, None));
