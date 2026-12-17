@@ -1427,7 +1427,7 @@ impl Graph<'_> {
         let node = &self.nodes[state.0];
         match step {
             Step::Type(name) => Some(is_kind(node.kind, name)),
-            Step::Attribute(attr) => attr.matches(node, state.1),
+            Step::Attribute(attr) => attr.matches(self, state.0, state.1),
             Step::Test(args) => {
                 let mut result = Some(false);
                 for arg in args {
@@ -1454,7 +1454,7 @@ impl Graph<'_> {
         match step {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
             Step::Attribute(attr) => attr
-                .matches(&self.nodes[i], None)
+                .matches(self, i, None)
                 .unwrap_or(probe_mixins && self.nodes[i].has_open_traits()),
             Step::Test(args) => args
                 .iter()

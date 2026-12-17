@@ -59,6 +59,15 @@ With `Later` unresolved, Java reports model errors. Rust retains the known
 key and edge, but treats its value as uncertain until a later known export
 or a local application settles it.
 
+Java `4a9450b` retains a document trait's key when a later parent sets
+its value to `null`, but `[trait|example#data ?= true]` then fails. Reversing
+the parents restores the non-null value. An ordinary input never projects
+the `mixin` key, and `localTraits` removes the excluded documentation key.
+On matching member slots, the later parent's documentation wins unless
+the consumer supplies its own. Rust uses the same order during recovery,
+including for existing members. Java reports a model error for a prelude
+`String` parent; Rust reports `UnknownTarget` and treats it as ineligible.
+
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic

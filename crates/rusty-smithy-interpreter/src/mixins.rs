@@ -879,7 +879,9 @@ pub(super) fn inherit_shape_traits(
         } in parents[id].iter().filter(|edge| !edge.cyclic)
         {
             let Some(parent_kind) = keyword(parent) else {
-                provisional.missing_parent(&include);
+                if !crate::is_prelude_id(parent) {
+                    provisional.missing_parent(&include);
+                }
                 continue;
             };
             let marker = exclusions.get(parent);
@@ -1423,7 +1425,7 @@ impl Model {
                 .iter()
                 .any(|&parent| sources.uncertain_member_suppliers.contains(parent))
         {
-            inheritance.record_provisional_member_constraints(self, id, sources);
+            inheritance.record_provisional_member_traits(self, id, sources);
             let _ = sources.uncertain_member_suppliers.insert(id.into());
         }
         let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
@@ -1580,7 +1582,7 @@ impl<'a> Inheritance<'a> {
                 .contains(&format!("{parent}${}", field.name))
     }
 
-    fn record_provisional_member_constraints(
+    fn record_provisional_member_traits(
         &self,
         model: &Model,
         id: &str,
@@ -1605,34 +1607,35 @@ impl<'a> Inheritance<'a> {
                 (parent, fields)
             })
             .collect();
+        let excluded = HashSet::from([IDX.to_owned()]);
         for member in shape.members() {
-            let mut constraints = ProvisionalTraits::default();
+            let mut provisional = ProvisionalTraits::default();
             for (position, (parent, fields)) in parents.iter().enumerate() {
                 if self.last_missing_parent == Some(position) {
-                    constraints.missing(|_| true);
+                    provisional.missing_parent(|_| true);
                 }
                 if fields.contains(member.name.as_str()) {
                     let parent_member = format!("{parent}${}", member.name);
-                    let values = model.traits.get(&parent_member);
-                    constraints.inherit(
+                    let values = model.schema_traits(&parent_member);
+                    provisional.inherit(
                         &parent_member,
                         sources,
                         |_| true,
                         // String enum members supply a value even before inference.
-                        |id| {
-                            (id == ENUM_VALUE && is_string_enum)
-                                || values.is_some_and(|values| values.contains_key(id))
-                        },
+                        |id| (id == ENUM_VALUE && is_string_enum) || values.contains_key(id),
                     );
+                    provisional.inherit_exports(&parent_member, values, sources, &excluded, |id| {
+                        id != IDX
+                    });
                 } else if sources.uncertain_member_suppliers.contains(*parent) {
-                    constraints.missing(|_| true);
+                    provisional.missing_parent(|_| true);
                 }
             }
             if self.last_missing_parent == Some(parents.len()) {
-                constraints.missing(|_| true);
+                provisional.missing_parent(|_| true);
             }
             let target = format!("{id}${}", member.name);
-            constraints.finish(&target, model.traits.get(&target), sources);
+            provisional.finish(&target, model.traits.get(&target), sources);
         }
     }
 }
@@ -1714,6 +1717,9 @@ impl ProvisionalTraits {
                     .cloned(),
             );
             let _ = settled.insert(MIXIN.into());
+            if target.contains('$') {
+                let _ = settled.insert(IDX.into());
+            }
             drop(sources.settled_traits.insert(target.into(), settled));
         }
         let status = sources.constraint_status(target);
