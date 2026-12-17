@@ -69,6 +69,11 @@ always rejects the model. Further graph errors are supplementary.
   collision. With resource identifiers `b#Key` and `c#Key` both strings,
   `b#Key` declared alongside `string P` / `integer P`, Java and Rust report
   only the conflict on `b#P` in either order.
+- When `@readonly operation O {input: I }` reads `R` with identifier `id`,
+  `structure I with [M] {}` inherits `@required id: String` from `M`.
+  Declaring `M` alongside `structure P {}` / `structure P {z: String}`
+  produces only the `P` conflict in both orders on Java and Rust. A pass
+  omitting `M` cannot prove a missing identifier or unused property.
 - In input order, pack documents with disjoint claims into one pass. Prefer
   uncovered documents next, then fill with compatible earlier files. Stop
   when all documents have participated or after eight passes. Disjoint
@@ -149,6 +154,11 @@ Additional 2.0 probes used `structure S for R {$id}` with an identifier `id`:
 - Explicit `id: String` and elision agree for `R.id: String`. Two resources
   with that target also agree. Importing different `R` definitions with
   `id: String` versus `id: Key` gives Java `Model` and Rust `IncompatibleShape`.
+- With private `b#Key` and `c#Key`, eliding `id` from `b#R` versus `c#R`
+  gives Java `Model` and Rust `IncompatibleShape` plus two `PrivateTarget`
+  errors. Restating `b#Key` explicitly instead gives Java `PrivateAccess`
+  and Rust `PrivateTarget` and `UnknownTarget` without a conflict. Both
+  results hold in either order.
 - `@required $id` and `@recommended id: String` produce Java `TraitConflict`
   and Rust `ConflictingTraits`, with both Rust application locations.
 - Repeating `@trait structure note for R {@required $id}` as
