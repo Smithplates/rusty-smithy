@@ -17,16 +17,27 @@ const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.jso
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
 
-#[test_case(false; "indexed service grows on repeat")]
-#[test_case(true; "indexed service shrinks on repeat")]
-fn checks_indexes_in_both_service_closures(reverse: bool) {
+#[test_case("S", false; "indexed service grows on repeat")]
+#[test_case("S", true; "indexed service shrinks on repeat")]
+#[test_case("O", false; "operation gains indexed input")]
+#[test_case("O", true; "operation loses indexed input")]
+fn checks_indexes_in_both_service_closures(repeated: &str, reverse: bool) {
     let protocol = parse_document(PROTOCOL).unwrap();
     let header = "$version: \"2.0\"\nnamespace example\n";
-    let empty =
-        parse_document(&format!("{header}@smithy.protocols#indexed service S {{}}")).unwrap();
-    let source = format!(
-        "{header}service S {{operations: [O]}}\noperation O {{input: Input}}\nstructure Input {{x: String}}"
-    );
+    let (empty, service) = if repeated == "S" {
+        (
+            "@smithy.protocols#indexed service S {}",
+            "service S {operations: [O]}",
+        )
+    } else {
+        (
+            "@smithy.protocols#indexed service S {operations: [O]}\noperation O {}",
+            "",
+        )
+    };
+    let empty = parse_document(&format!("{header}{empty}")).unwrap();
+    let source =
+        format!("{header}{service}\noperation O {{input: Input}}\nstructure Input {{x: String}}");
     let full = parse_document(&source).unwrap();
     let mut files = [("empty", &empty), ("full", &full), ("protocol", &protocol)];
     if reverse {
@@ -38,7 +49,7 @@ fn checks_indexes_in_both_service_closures(reverse: bool) {
     };
     assert_eq!(
         incompatible.kind,
-        DiagnosticKind::IncompatibleShape("example#S".into())
+        DiagnosticKind::IncompatibleShape(format!("example#{repeated}"))
     );
     assert_eq!(
         missing.kind,
