@@ -110,20 +110,25 @@ static PRELUDE: LazyLock<u64> = LazyLock::new(|| {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Row {
     same: bool,
+    keeps_input: bool,
     other: u64,
     guaranteed: u64,
     // At least one actual output has a kind in this mask. No individual
     // kind in the mask is guaranteed, or necessarily the starting vertex.
     one_of: u64,
+    // Kinds of the originating key's own target, rather than any string.
+    key_targets: u64,
+    // A reverse path includes the key if it starts on that key's target.
+    returns_to_key: bool,
 }
 
 impl Row {
     fn filter(i: usize, result: Option<bool>) -> Self {
         Self {
             same: result != Some(false),
-            other: 0,
+            keeps_input: result == Some(true),
             guaranteed: if result == Some(true) { 1 << i } else { 0 },
-            one_of: 0,
+            ..Self::default()
         }
     }
 
@@ -142,9 +147,12 @@ impl Row {
 
     fn extend(&mut self, other: Self) {
         self.same |= other.same;
+        self.keeps_input |= other.keeps_input;
         self.other |= other.other;
         self.guaranteed |= other.guaranteed;
         self.require_one_of(other.one_of);
+        self.key_targets |= other.key_targets;
+        self.returns_to_key |= other.returns_to_key;
     }
 
     fn require_one_of(&mut self, choices: u64) {
@@ -177,6 +185,7 @@ impl Row {
     fn then(self, start: usize, next: &[Self]) -> Self {
         let mut result = Self {
             same: self.same && next[start].same,
+            keeps_input: self.keeps_input && next[start].keeps_input,
             ..Self::default()
         };
         let known = FAMILY[start] | *PRELUDE;
@@ -205,7 +214,38 @@ impl Row {
             via &= via - 1;
         }
         result.require_one_of(self.advance_choices(next));
+        result.carry_key_identity(self, start, next);
         result
+    }
+
+    fn carry_key_identity(&mut self, prefix: Self, start: usize, next: &[Self]) {
+        if prefix.keeps_input {
+            self.key_targets |= next[start].key_targets;
+            self.returns_to_key |= next[start].returns_to_key;
+        }
+        if prefix.returns_to_key {
+            self.returns_to_key |= KINDS
+                .iter()
+                .zip(next)
+                .any(|(kind, row)| kind.is_map_key && row.keeps_input);
+        }
+        if prefix.key_targets == 0 {
+            return;
+        }
+        let mut choices = next
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| prefix.key_targets & (1 << i) != 0)
+            .map(|(_, row)| row);
+        if choices.clone().all(|row| row.keeps_input) {
+            self.key_targets |= prefix.key_targets;
+        }
+        if choices.all(|row| row.returns_to_key) {
+            // Each possible target leads back to this same key.
+            self.same = true;
+            self.keeps_input = true;
+            self.guaranteed |= 1 << start;
+        }
     }
 }
 
@@ -266,7 +306,7 @@ fn transitions(step: &Step<'_>) -> Vec<Row> {
                 same: true,
                 other: all,
                 guaranteed: all,
-                one_of: 0,
+                ..Row::default()
             };
             (0..KINDS.len()).map(|i| root.then(i, &rows)).collect()
         }
@@ -276,6 +316,7 @@ fn transitions(step: &Step<'_>) -> Vec<Row> {
             let mut rows = closure(neighbors(false, &[]));
             for (i, row) in rows.iter_mut().enumerate() {
                 row.same = false;
+                row.keeps_input = false;
                 row.guaranteed &= !(1 << i);
                 if row.one_of & (1 << i) != 0 {
                     row.one_of = 0;
@@ -316,6 +357,7 @@ fn top_down(args: &[Predicate<'_>]) -> Vec<Row> {
     let mut starts = closure(children.clone());
     for (i, row) in children.iter_mut().enumerate() {
         row.same &= allowed & (1 << i) != 0;
+        row.keeps_input &= allowed & (1 << i) != 0;
         row.other &= allowed;
         row.guaranteed &= allowed;
         if row.one_of & !allowed != 0 {
@@ -343,10 +385,15 @@ fn neighbors(reverse: bool, labels: &[&str]) -> Vec<Row> {
             if label == "member" {
                 rows[from].guaranteed |= 1 << to;
             }
-            if !reverse && label.is_empty() && KINDS[from].is_map_key {
-                // A map key targets a string or enum. Model their union
-                // as required without making either concrete kind definite.
-                rows[from].one_of |= 1 << to;
+            if label.is_empty() && KINDS[source].is_map_key {
+                if reverse {
+                    rows[from].returns_to_key = true;
+                } else {
+                    // A map key targets a string or enum. Model their union
+                    // as required without making either concrete kind definite.
+                    rows[from].one_of |= 1 << to;
+                    rows[from].key_targets |= 1 << to;
+                }
             }
         }
         if label == "resource" && labels.contains(&"bound") {

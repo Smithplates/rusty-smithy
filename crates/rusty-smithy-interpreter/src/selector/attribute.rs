@@ -166,23 +166,61 @@ fn can_match_member_fragment(prefix: &str, expected: &str, operator: &str) -> bo
     identifier_prefix(expected) == expected
 }
 
-fn matches_folded_fragment(text: &str, fixed: usize, expected: &str, operator: &str) -> bool {
-    let (text, expected) = (text.as_bytes(), expected.as_bytes());
-    let Some(last) = text.len().checked_sub(expected.len()) else {
-        return false;
-    };
-    let matches_at = |start: usize| {
-        let exact = fixed.saturating_sub(start).min(expected.len());
-        let prefix = &text[start..start + expected.len()];
-        prefix[..exact] == expected[..exact]
-            && prefix[exact..].eq_ignore_ascii_case(&expected[exact..])
-    };
-    match operator {
-        "^=" => matches_at(0),
-        "$=" => matches_at(last),
-        "*=" => (0..=last).any(matches_at),
-        _ => false,
+fn refine_folded_fragments(
+    text: &str,
+    fixed: usize,
+    expected: &[&str],
+    operator: &str,
+    spelling: &mut [Option<u8>],
+) -> Option<bool> {
+    let text = text.as_bytes();
+    let mut common: Option<Vec<Option<u8>>> = None;
+    for value in expected {
+        let value = value.as_bytes();
+        let Some(last) = text.len().checked_sub(value.len()) else {
+            continue;
+        };
+        let starts = match operator {
+            "^=" => 0..=0,
+            "$=" => last..=last,
+            _ => 0..=last,
+        };
+        for start in starts {
+            let exact = fixed.saturating_sub(start).min(value.len());
+            let candidate = &text[start..start + value.len()];
+            let name_start = start.saturating_sub(fixed);
+            let name = &value[exact..];
+            if candidate[..exact] != value[..exact]
+                || !candidate[exact..].eq_ignore_ascii_case(name)
+                || spelling[name_start..name_start + name.len()]
+                    .iter()
+                    .zip(name)
+                    .any(|(&case, &byte)| case.is_some_and(|case| case != byte))
+            {
+                continue;
+            }
+            let required_at =
+                |i: usize| i.checked_sub(name_start).and_then(|i| name.get(i)).copied();
+            if let Some(common) = &mut common {
+                for (i, case) in common.iter_mut().enumerate() {
+                    if *case != required_at(i) {
+                        *case = None;
+                    }
+                }
+            } else {
+                common = Some((0..spelling.len()).map(required_at).collect());
+            }
+        }
     }
+    let mut changed = false;
+    // Only fix case shared by every surviving value and placement.
+    for (case, required) in spelling.iter_mut().zip(common?) {
+        if case.is_none() && required.is_some() {
+            *case = required;
+            changed = true;
+        }
+    }
+    Some(changed)
 }
 
 impl<'a> Part<'a> {
@@ -572,17 +610,38 @@ impl Attribute<'_> {
             };
             member.is_some_and(|member| {
                 let id = format!("{owner}${member}");
-                filters
-                    .iter()
-                    .all(|attr| attr.matches_member_candidate(&id, member, self.insensitive))
+                if !self.insensitive {
+                    return filters.iter().all(|attr| attr.matches_known_id(&id));
+                }
+                let mut spelling = vec![None; member.len()];
+                loop {
+                    let mut changed = false;
+                    for attr in filters {
+                        let Some(refined) =
+                            attr.refine_member_candidate(&id, member, &mut spelling)
+                        else {
+                            return false;
+                        };
+                        changed |= refined;
+                    }
+                    // Each pass fixes at least one letter or stops.
+                    if !changed {
+                        return true;
+                    }
+                }
             })
         })
     }
 
-    fn matches_member_candidate(&self, id: &str, member: &str, folded: bool) -> bool {
+    fn refine_member_candidate(
+        &self,
+        id: &str,
+        member: &str,
+        spelling: &mut [Option<u8>],
+    ) -> Option<bool> {
         use Segment::Name;
 
-        if folded && !self.insensitive {
+        if !self.insensitive {
             let text = match self.path.as_slice() {
                 [Name("id")] => Some((id, id.len() - member.len())),
                 [Name("id"), Name("member")] => Some((member, 0)),
@@ -590,18 +649,34 @@ impl Attribute<'_> {
             };
             if let Some((text, fixed)) = text {
                 if matches!(self.operator, "^=" | "$=" | "*=") {
-                    return self.values.iter().any(|expected| {
-                        matches_folded_fragment(text, fixed, expected, self.operator)
-                    });
+                    return refine_folded_fragments(
+                        text,
+                        fixed,
+                        &self.values,
+                        self.operator,
+                        spelling,
+                    );
                 }
-                // A sensitive inequality can use a different spelling of
-                // the same member. Lengths and the owner do not change.
-                if self.operator == "!=" && member.bytes().any(|byte| byte.is_ascii_alphabetic()) {
-                    return true;
+                if self.operator == "!=" {
+                    if member
+                        .bytes()
+                        .zip(&*spelling)
+                        .any(|(byte, case)| byte.is_ascii_alphabetic() && case.is_none())
+                    {
+                        return Some(false);
+                    }
+                    let mut spelled = id[..id.len() - member.len()].to_owned();
+                    spelled.extend(
+                        member
+                            .bytes()
+                            .zip(&*spelling)
+                            .map(|(byte, case)| char::from(case.unwrap_or(byte))),
+                    );
+                    return self.matches_known_id(&spelled).then_some(false);
                 }
             }
         }
-        self.matches_known_id(id)
+        self.matches_known_id(id).then_some(false)
     }
 
     fn matches_known_id(&self, id: &str) -> bool {
