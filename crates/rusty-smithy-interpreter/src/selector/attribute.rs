@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use rusty_smithy_ast::{is_valid_absolute_root_id, lexical::is_valid_number};
+use rusty_smithy_ast::{is_valid_absolute_root_id, is_valid_identifier, lexical::is_valid_number};
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
@@ -47,7 +47,8 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText,
-    NonemptyText,
+    UnknownIdentifier,
+    UnknownNamespace,
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
@@ -130,7 +131,8 @@ impl<'a> Part<'a> {
             (
                 Self::RequiredTrait(..)
                 | Self::PartialId(_)
-                | Self::NonemptyText
+                | Self::UnknownIdentifier
+                | Self::UnknownNamespace
                 | Self::UnknownLength
                 | Self::PositiveLength,
                 Segment::Length,
@@ -151,9 +153,11 @@ impl<'a> Part<'a> {
             {
                 out.push(Self::Text(value));
             }
-            (Self::PartialId(Some(_)), Key("member"))
-            | (Self::PartialId(None), Key("namespace" | "name")) => {
-                out.push(Self::NonemptyText);
+            (Self::PartialId(Some(_)), Key("member")) | (Self::PartialId(None), Key("name")) => {
+                out.push(Self::UnknownIdentifier);
+            }
+            (Self::PartialId(None), Key("namespace")) => {
+                out.push(Self::UnknownNamespace);
             }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
@@ -214,12 +218,20 @@ impl<'a> Part<'a> {
             }
             Self::PartialId(_)
             | Self::UnknownText
-            | Self::NonemptyText
+            | Self::UnknownIdentifier
+            | Self::UnknownNamespace
             | Self::UnknownLength
             | Self::PositiveLength
             | Self::UnknownNode => true,
             _ => false,
         }
+    }
+
+    fn has_nonempty_unknown_text(self) -> bool {
+        matches!(
+            self,
+            Self::PartialId(_) | Self::UnknownIdentifier | Self::UnknownNamespace
+        ) || self.minimum_length().is_some()
     }
 
     fn number(&self) -> Option<Cow<'_, str>> {
@@ -235,11 +247,7 @@ impl<'a> Part<'a> {
     fn may_have_unknown_number(&self) -> bool {
         matches!(
             self,
-            Self::UnknownText
-                | Self::NonemptyText
-                | Self::UnknownNode
-                | Self::UnknownLength
-                | Self::PositiveLength
+            Self::UnknownText | Self::UnknownNode | Self::UnknownLength | Self::PositiveLength
         )
     }
 
@@ -271,7 +279,8 @@ impl<'a> Part<'a> {
             Self::Node(Value::Null)
             | Self::PartialId(_)
             | Self::UnknownText
-            | Self::NonemptyText
+            | Self::UnknownIdentifier
+            | Self::UnknownNamespace
             | Self::UnknownLength
             | Self::UnknownNode
             | Self::PositiveLength => return None,
@@ -295,7 +304,13 @@ impl<'a> Part<'a> {
         let possible = match self {
             // The comparison has already folded the expected text if needed.
             Self::PartialId(None) => is_valid_absolute_root_id(expected),
-            Self::NonemptyText => !expected.is_empty(),
+            Self::PartialId(Some(owner)) => {
+                expected.split_once('$').is_some_and(|(root, member)| {
+                    id_owners_match(owner, root, insensitive) && is_valid_identifier(member)
+                })
+            }
+            Self::UnknownIdentifier => is_valid_identifier(expected),
+            Self::UnknownNamespace => expected.split('.').all(is_valid_identifier),
             _ => self.minimum_length().map_or_else(
                 || self.has_unknown_text(),
                 |bound| is_possible_length(expected, bound),
@@ -303,6 +318,31 @@ impl<'a> Part<'a> {
         };
         (!possible).then_some(false)
     }
+
+    fn text_equality(self, other: Self, insensitive: bool) -> Option<bool> {
+        if let Some(text) = self.text(insensitive) {
+            return other.text_equals(&text, insensitive);
+        }
+        if let Some(text) = other.text(insensitive) {
+            return self.text_equals(&text, insensitive);
+        }
+        let compatible = match (self, other) {
+            (Self::PartialId(Some(a)), Self::PartialId(Some(b))) => {
+                id_owners_match(a, b, insensitive)
+            }
+            (Self::PartialId(a), Self::PartialId(b)) => a.is_some() == b.is_some(),
+            (Self::PartialId(_), Self::UnknownIdentifier | Self::UnknownNamespace)
+            | (Self::UnknownIdentifier | Self::UnknownNamespace, Self::PartialId(_)) => false,
+            (a, b) if a.minimum_length().is_some() => b.may_have_unknown_number(),
+            (a, b) if b.minimum_length().is_some() => a.may_have_unknown_number(),
+            (a, b) => a.has_unknown_text() && b.has_unknown_text(),
+        };
+        (!compatible).then_some(false)
+    }
+}
+
+fn id_owners_match(a: &str, b: &str, insensitive: bool) -> bool {
+    a == b || insensitive && a.eq_ignore_ascii_case(b)
 }
 
 struct Resolved<'a> {
@@ -578,20 +618,15 @@ impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
         if self.operator == "!="
-            && let [
-                unknown @ (Part::PartialId(_)
-                | Part::UnknownText
-                | Part::NonemptyText
-                | Part::UnknownLength
-                | Part::PositiveLength),
-            ] = lhs.parts.as_slice()
+            && let [unknown] = lhs.parts.as_slice()
+            && (matches!(unknown, Part::UnknownText) || unknown.has_nonempty_unknown_text())
         {
             // A required value cannot equal two distinct alternatives.
             let mut first = None;
             return values.any(|rhs| {
                 rhs.parts.iter().any(|part| {
                     let Some(text) = part.text(self.insensitive) else {
-                        return false;
+                        return compare(unknown, part, "!=", self.insensitive);
                     };
                     if let Some(previous) = &first {
                         return previous != &text;
@@ -602,7 +637,10 @@ impl Comparison<'_> {
                 })
             });
         }
-        if matches!(self.operator, "=" | "!=") && lhs.projection != Projection::Absent {
+        if matches!(self.operator, "=" | "!=")
+            && lhs.projection != Projection::Absent
+            && (self.operator == "=" || !lhs.parts.iter().any(Part::has_unknown_text))
+        {
             let left = lhs.index(self.insensitive);
             // With two distinct texts, at least one differs from any right text.
             let count = left.texts.len();
@@ -622,7 +660,7 @@ impl Comparison<'_> {
                     }
                     self.operator == "!="
                         && part.has_unknown_text()
-                        && (count > 1 && part.minimum_length().is_some()
+                        && (count > 1 && part.has_nonempty_unknown_text()
                             || only_text.is_some_and(|text| {
                                 part.text_equals(text, self.insensitive) == Some(false)
                             }))
@@ -646,13 +684,7 @@ fn is_possible_length(text: &str, minimum: usize) -> bool {
 
 fn may_compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     if operator == "=" {
-        if let Some(text) = a.text(insensitive) {
-            return b.text_equals(&text, insensitive) != Some(false);
-        }
-        if let Some(text) = b.text(insensitive) {
-            return a.text_equals(&text, insensitive) != Some(false);
-        }
-        return a.has_unknown_text() && b.has_unknown_text();
+        return a.text_equality(*b, insensitive) != Some(false);
     }
 
     // When a lower bound is the most favorable possible value, test that bound.
@@ -693,7 +725,7 @@ fn compare_numbers(left: &str, right: &str, operator: &str) -> bool {
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     if matches!(operator, "^=" | "$=" | "*=")
-        && matches!(a, Part::PartialId(_) | Part::NonemptyText)
+        && a.has_nonempty_unknown_text()
         && b.text(insensitive).as_deref() == Some("")
     {
         return true;
@@ -709,17 +741,10 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
     {
         return compare(a, &Part::Length(minimum), operator, insensitive);
     }
-    if operator == "!=" {
-        if a.has_unknown_text() {
-            return b
-                .text(insensitive)
-                .is_some_and(|text| a.text_equals(&text, insensitive) == Some(false));
-        }
-        if b.has_unknown_text() {
-            return a
-                .text(insensitive)
-                .is_some_and(|text| b.text_equals(&text, insensitive) == Some(false));
-        }
+    if matches!(operator, "=" | "!=") {
+        return !matches!(a, Part::Node(Value::Null))
+            && !matches!(b, Part::Node(Value::Null))
+            && a.text_equality(*b, insensitive) == Some(operator == "=");
     }
     if matches!(operator, "<" | "<=" | ">" | ">=") {
         let (Some(left), Some(right)) = (a.number(), b.number()) else {
@@ -732,8 +757,6 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
     };
     let (left, right) = (text.as_ref(), expected.as_ref());
     match operator {
-        "=" => left == right,
-        "!=" => left != right,
         "^=" => left.starts_with(right),
         "$=" => left.ends_with(right),
         "*=" => left.contains(right),

@@ -323,6 +323,14 @@ or take part in numeric ordering, and that its first key differs from
 `6`. Rust keeps those results for unresolved errors. An optional key can
 still match valid absolute ID text, including after case folding.
 
+An inherited member's ID keeps its known owner and requires a member
+name, so `id != ''` holds during mixin recovery. An unresolved error's
+trait count cannot equal a trait ID, even when both values are unknown.
+Trait key names and namespaces also retain their grammar through projection
+and case folding. Unknown counts still render decimal text, so `^= ''`,
+`$= ''`, and `*= ''` match when the count exists. Java `4a9450b` confirms
+these comparisons on resolved inherited members and errors.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
