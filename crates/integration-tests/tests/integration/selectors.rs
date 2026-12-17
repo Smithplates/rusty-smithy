@@ -325,6 +325,35 @@ fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
 const NULL_DOCUMENT_TRAIT: &str = "@trait document info\n@info(null) @mark string S";
 const SELF_CYCLE: &str = "@mark structure A { a: A }\nstructure B { a: A }";
 
+#[test_case("1e3", "1000.0"; "exponent spelling retained first")]
+#[test_case("1000.0", "1e3"; "plain spelling retained first")]
+fn merged_numbers_have_stable_selector_text(first: &str, second: &str) {
+    let body = format!("@range(min: {first}) @mark bigDecimal S\napply S @range(min: {second})");
+    let text = marked_selector_source("[trait|range|min = 1000.0]", &body);
+    let document = parse_document(&text).unwrap();
+    let model = assemble(&[("test", &document)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert!(json.contains(&format!("\"min\":{first}")));
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+}
+
+#[test_case("[trait|range|min ^= '9.007199254740993125']", "9007199254740993.12500", None; "prefix uses exact digits")]
+#[test_case("[trait|range|min $= '.125']", "1234.12500", None; "suffix omits redundant zeroes")]
+#[test_case("[trait|range|min *= 'e+401' i]", "10.00e400", None; "scientific text is normalized")]
+#[test_case("[trait|range|min = '1E+3']", "1e3", Some("example#S"); "string comparison keeps operand spelling")]
+#[test_case("[trait|range|min = 0.0]", "-0e10", None; "decimal negative zero is stable")]
+#[test_case("[trait|range|min = 0]", "-0", None; "integer negative zero is stable")]
+#[test_case("[trait|range|min = -1E-1000000000000000000000000000000000000000]", "-0.10e-999999999999999999999999999999999999999", None; "unbounded negative exponent borrows")]
+#[test_case("[trait|range|min = 1E+1000000000000000000000000000000000000000]", "10e999999999999999999999999999999999999999", None; "unbounded positive exponent carries")]
+#[test_case("[trait|range|min > 9007199254740993.125000000000000000001]", "9007199254740993.125000000000000000002", None; "ordering does not round")]
+fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>) {
+    check_marked_selector(
+        selector,
+        &format!("@range(min: {number}) @mark bigDecimal S"),
+        rejected,
+    );
+}
+
 #[test_case("enum > member :not(>)", "enum E { @mark X }", None; "enum member has no outgoing target")]
 #[test_case("enum > member :test(> [id=smithy.api#Unit])", "enum E { @mark X }", Some("example#E$X"); "enum unit edge absent and application checked")]
 #[test_case("intEnum > member :not(>)", "intEnum E { @mark X = 1\n}", None; "intEnum member has no outgoing target")]
@@ -356,6 +385,11 @@ const SELF_CYCLE: &str = "@mark structure A { a: A }\nstructure B { a: A }";
 #[test_case("integer:in(:root(number) integer)", "@mark integer N", None; "steps can filter cached root")]
 #[test_case("integer:in(:root(number) blob :root(integer))", "@mark integer N", Some("example#N"); "empty suffix prevents a second root")]
 #[test_case("integer:in(:root(number) integer :root(number) integer)", "@mark integer N", None; "nonempty suffix reaches a second root")]
+#[test_case("integer:in(:recursive(:is(:root(number), :root(string)) integer))", "@mark integer N", None; "recursive union of fixed arms includes member")]
+#[test_case("integer:in(:recursive(:is(:root(number), :root(string)) string))", "@mark integer N", Some("example#N"); "recursive union still filters by membership")]
+#[test_case("integer:not(:recursive(:is(blob :root(number), :root(number) blob)))", "@mark integer N", None; "empty inputs cannot restart nested roots")]
+#[test_case("[id=example#T] :recursive(:is(>)) string", MARKED_STRING, None; "input dependent recursion still takes multiple steps")]
+#[test_case("string:in(:is(:root(blob), string))", MARKED_STRING, None; "mixed union still evaluates input dependent arm")]
 #[test_case("[id=example#A] ~> [id=example#A]", SELF_CYCLE, Some("example#A"); "closure excludes its own start on a cycle")]
 #[test_case("structure ~> [id=example#A]", SELF_CYCLE, None; "closure includes a start reached from another start")]
 #[test_case("[id=example#S] ~> [id=example#mark]", MARKED_STRING, Some("example#S"); "closure skips trait edges")]
@@ -392,6 +426,10 @@ fn check_marked_selector(selector: &str, body: &str, rejected: Option<&str>) {
 
 #[test_case("string:in(:root(string))"; "terminal root")]
 #[test_case("string:in(:root(string) string)"; "root with suffix")]
+#[test_case("string:in(:is(:root(string)))"; "single root union")]
+#[test_case("string:in(:recursive(:root(string)))"; "recursive root")]
+#[test_case("string:in(:recursive(string :root(string)))"; "recursive root behind a filter")]
+#[test_case("string:in(:each(:recursive(:is(:root(number), :root(string))) string))"; "nested recursive root union with suffix")]
 fn cached_root_membership_across_many_applications(selector: &str) {
     let mut body = String::new();
     for index in 0..2048 {

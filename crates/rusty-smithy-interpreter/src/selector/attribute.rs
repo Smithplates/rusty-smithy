@@ -1,7 +1,7 @@
 use rusty_smithy_ast::lexical::is_valid_number;
 
 use super::graph::Vertex;
-use crate::{MetadataValue as Value, Traits};
+use crate::{MetadataValue as Value, Traits, metadata};
 
 pub(super) struct Attribute<'a> {
     pub path: Vec<&'a str>,
@@ -108,6 +108,12 @@ impl Attribute<'_> {
                 .values
                 .contains(&if parts.is_empty() { "false" } else { "true" }),
             _ => parts.iter().any(|part| match part {
+                Part::Node(Value::Number(s))
+                    if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
+                        && is_valid_number(s) =>
+                {
+                    self.compare(&metadata::number_text(s))
+                }
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
@@ -138,7 +144,7 @@ impl Attribute<'_> {
                     if ![left, right].into_iter().all(is_valid_number) {
                         return false;
                     }
-                    let order = crate::metadata::compare_numbers(left, right);
+                    let order = metadata::compare_numbers(left, right);
                     match op {
                         "<" => order.is_lt(),
                         "<=" => order.is_le(),

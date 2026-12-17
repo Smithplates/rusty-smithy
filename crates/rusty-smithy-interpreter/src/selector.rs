@@ -1,8 +1,8 @@
 //! Trait targets are the *outputs* of selectors over the complete model.
 
-use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::rc::Rc;
 
 use rusty_smithy_ast::Lifecycle;
 
@@ -18,7 +18,28 @@ mod parser;
 
 const TRAIT: &str = "smithy.api#trait";
 type Matches = BTreeSet<usize>;
-type Selector<'a> = Vec<Step<'a>>;
+
+struct Selector<'a> {
+    steps: Vec<Step<'a>>,
+    cached_suffix: Option<(usize, OnceCell<Rc<Matches>>)>,
+}
+
+impl<'a> Selector<'a> {
+    fn new(steps: Vec<Step<'a>>) -> Self {
+        let cached_suffix = steps
+            .iter()
+            .position(Step::is_input_independent)
+            .map(|start| (start, OnceCell::new()));
+        Self {
+            steps,
+            cached_suffix,
+        }
+    }
+
+    fn is_input_independent(&self) -> bool {
+        matches!(self.cached_suffix, Some((0, _)))
+    }
+}
 
 #[derive(Default)]
 struct Group<'a> {
@@ -35,13 +56,21 @@ enum Step<'a> {
     Test(Vec<Predicate<'a>>),
     Not(Predicate<'a>),
     In(Predicate<'a>),
-    Root {
-        argument: Selector<'a>,
-        suffix: Selector<'a>,
-        results: OnceCell<Matches>,
-    },
+    Root(Selector<'a>),
     Recursive(Selector<'a>),
     TopDown(Vec<Predicate<'a>>),
+}
+
+impl Step<'_> {
+    // These steps yield a fixed set when reached with any nonempty input.
+    fn is_input_independent(&self) -> bool {
+        match self {
+            Self::Root(_) => true,
+            Self::Union(args) => args.iter().all(Selector::is_input_independent),
+            Self::Recursive(arg) => arg.is_input_independent(),
+            _ => false,
+        }
+    }
 }
 
 // Nested predicates can revisit the same vertex along many paths.
@@ -60,7 +89,7 @@ impl<'a> Predicate<'a> {
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
         *self.results.borrow_mut().entry(i).or_insert_with(|| {
-            let output = graph.select(&self.steps, Cow::Owned(Matches::from([i])));
+            let output = graph.select(&self.steps, Rc::new(Matches::from([i])));
             if membership {
                 output.contains(&i)
             } else {
@@ -99,14 +128,10 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 }
 
 impl Graph<'_> {
-    fn targets<'s>(
-        &self,
-        steps: &'s [Step<'_>],
-        applications: &[(&str, &str)],
-    ) -> Cow<'s, Matches> {
+    fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
-        if steps.iter().all(|step| {
+        if selector.steps.iter().all(|step| {
             matches!(
                 step,
                 Step::Type(_) | Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_)
@@ -116,28 +141,39 @@ impl Graph<'_> {
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
                 .collect();
-            self.select(steps, Cow::Owned(candidates))
+            self.select(selector, Rc::new(candidates))
         } else {
-            self.all(steps)
+            self.all(selector)
         }
     }
 
-    fn select<'s>(
-        &self,
-        selector: &'s [Step<'_>],
-        mut current: Cow<'s, Matches>,
-    ) -> Cow<'s, Matches> {
-        for step in selector {
+    fn select(&self, selector: &Selector<'_>, current: Rc<Matches>) -> Rc<Matches> {
+        let Some((start, results)) = &selector.cached_suffix else {
+            return self.apply_steps(&selector.steps, current);
+        };
+        let (prefix, suffix) = selector.steps.split_at(*start);
+        let current = self.apply_steps(prefix, current);
+        if current.is_empty() {
+            current
+        } else {
+            Rc::clone(results.get_or_init(|| self.apply_steps(suffix, current)))
+        }
+    }
+
+    fn apply_steps(&self, steps: &[Step<'_>], mut current: Rc<Matches>) -> Rc<Matches> {
+        for step in steps {
             if current.is_empty() {
                 break;
             }
             match step {
-                Step::Type(name) => current
-                    .to_mut()
-                    .retain(|&i| is_kind(self.nodes[i].kind, name)),
-                Step::Attribute(attr) => current.to_mut().retain(|&i| attr.matches(&self.nodes[i])),
+                Step::Type(name) => {
+                    Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
+                }
+                Step::Attribute(attr) => {
+                    Rc::make_mut(&mut current).retain(|&i| attr.matches(&self.nodes[i]));
+                }
                 Step::Neighbor(reverse, labels) => {
-                    current = Cow::Owned(
+                    current = Rc::new(
                         current
                             .iter()
                             .flat_map(|&i| self.nodes[i].neighbors(*reverse, labels))
@@ -145,48 +181,46 @@ impl Graph<'_> {
                     );
                 }
                 Step::Closure => {
-                    current = Cow::Owned(self.closure(&current));
+                    current = Rc::new(self.closure(&current));
                 }
                 Step::Union(args) => {
-                    let mut union = Matches::new();
-                    for arg in args {
-                        union.extend(self.select(arg, current.clone()).iter().copied());
-                    }
-                    current = Cow::Owned(union);
+                    current = if let [arg] = args.as_slice() {
+                        self.select(arg, current)
+                    } else {
+                        let mut union = Matches::new();
+                        for arg in args {
+                            union.extend(self.select(arg, Rc::clone(&current)).iter().copied());
+                        }
+                        Rc::new(union)
+                    };
                 }
                 Step::Test(args) => {
-                    current
-                        .to_mut()
+                    Rc::make_mut(&mut current)
                         .retain(|&i| args.iter().any(|arg| arg.test(self, i, false)));
                 }
-                Step::Not(arg) => current.to_mut().retain(|&i| !arg.test(self, i, false)),
-                Step::In(arg) => current.to_mut().retain(|&i| arg.test(self, i, true)),
-                Step::Root {
-                    argument,
-                    suffix,
-                    results,
-                } => {
-                    current = Cow::Borrowed(
-                        results
-                            .get_or_init(|| self.select(suffix, self.all(argument)).into_owned()),
-                    );
+                Step::Not(arg) => Rc::make_mut(&mut current).retain(|&i| !arg.test(self, i, false)),
+                Step::In(arg) => Rc::make_mut(&mut current).retain(|&i| arg.test(self, i, true)),
+                Step::Root(arg) => current = self.all(arg),
+                Step::Recursive(arg) if arg.cached_suffix.is_some() => {
+                    // Further iterations could only yield the same set or nothing.
+                    current = self.select(arg, current);
                 }
                 Step::Recursive(arg) => {
                     let mut visited = Matches::new();
                     while !current.is_empty() {
                         current = self.select(arg, current);
-                        current.to_mut().retain(|&i| visited.insert(i));
+                        Rc::make_mut(&mut current).retain(|&i| visited.insert(i));
                     }
-                    current = Cow::Owned(visited);
+                    current = Rc::new(visited);
                 }
-                Step::TopDown(args) => current = Cow::Owned(self.top_down(args, &current)),
+                Step::TopDown(args) => current = Rc::new(self.top_down(args, &current)),
             }
         }
         current
     }
 
-    fn all<'s>(&self, steps: &'s [Step<'_>]) -> Cow<'s, Matches> {
-        self.select(steps, Cow::Owned((0..self.nodes.len()).collect()))
+    fn all(&self, selector: &Selector<'_>) -> Rc<Matches> {
+        self.select(selector, Rc::new((0..self.nodes.len()).collect()))
     }
 
     fn closure(&self, starts: &Matches) -> Matches {

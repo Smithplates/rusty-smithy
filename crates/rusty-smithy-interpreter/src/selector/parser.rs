@@ -86,18 +86,10 @@ impl<'a> Parser<'a> {
                 }
                 Step::Type(name)
             };
-            // After a root, steps depend only on its result until another root
-            // is reached. Keep each suffix with the root that caches it.
-            if !matches!(step, Step::Root { .. })
-                && let Some(Step::Root { suffix, .. }) = steps.last_mut()
-            {
-                suffix.push(step);
-            } else {
-                steps.push(step);
-            }
+            steps.push(step);
             self.skip_space();
         }
-        (!steps.is_empty()).then_some(steps)
+        (!steps.is_empty()).then(|| Selector::new(steps))
     }
 
     fn function(&mut self, depth: usize) -> Option<Step<'a>> {
@@ -122,11 +114,7 @@ impl<'a> Parser<'a> {
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
             "recursive" => Some(Step::Recursive(arguments.pop()?)),
-            "root" => Some(Step::Root {
-                argument: arguments.pop()?,
-                suffix: Vec::new(),
-                results: std::cell::OnceCell::new(),
-            }),
+            "root" => Some(Step::Root(arguments.pop()?)),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }
