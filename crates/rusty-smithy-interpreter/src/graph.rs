@@ -7,6 +7,18 @@ pub(super) fn add_cycles<'a>(
     invalid: &mut impl Extend<&'a str>,
     should_report: impl Fn(&str) -> bool,
 ) {
+    visit_components(edges, |component, cyclic| {
+        if cyclic {
+            invalid.extend(component.iter().copied().filter(|id| should_report(id)));
+        }
+    });
+}
+
+// Components are visited in topological order.
+pub(super) fn visit_components<'a>(
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+    visit: impl FnMut(&[&'a str], bool),
+) {
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut visited = HashSet::new();
     let mut finished = Vec::new();
@@ -37,16 +49,15 @@ pub(super) fn add_cycles<'a>(
             }
         }
     }
-    add_cyclic_nodes(&finished, &reverse, visited, invalid, should_report);
+    walk_components(&finished, &reverse, visited, visit);
 }
 
 // The reverse pass of Kosaraju's algorithm visits one component at a time.
-pub(super) fn add_cyclic_nodes<'a>(
+pub(super) fn walk_components<'a>(
     finished: &[&'a str],
     reverse: &HashMap<&'a str, Vec<&'a str>>,
     mut unvisited: HashSet<&'a str>,
-    cyclic: &mut impl Extend<&'a str>,
-    should_report: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(&[&'a str], bool),
 ) {
     let mut component = Vec::new();
     let mut pending = Vec::new();
@@ -67,8 +78,8 @@ pub(super) fn add_cyclic_nodes<'a>(
                 );
             }
         }
-        if component.len() > 1 || reverse.get(root).is_some_and(|next| next.contains(&root)) {
-            cyclic.extend(component.iter().copied().filter(|id| should_report(id)));
-        }
+        let cyclic =
+            component.len() > 1 || reverse.get(root).is_some_and(|next| next.contains(&root));
+        visit(&component, cyclic);
     }
 }

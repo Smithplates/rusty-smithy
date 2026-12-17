@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-use rusty_smithy_ast::{Shape, Target};
+use rusty_smithy_ast::Shape;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, FileResolver, Model, ResolvedResource, ResolvedShape,
@@ -20,81 +20,128 @@ pub(super) enum Elision {
     Failed,
 }
 
-// Only an elision conflict can change the marker inputs after expansion.
-// Explicit overrides keep the independent shape traits of their parents.
-pub(super) fn update_markers<'a>(
-    parents: &mut mixins::Parents<'a>,
-    expansion: &mixins::Expansion<'_>,
-    model: &Model,
-) -> BTreeSet<&'a str> {
-    let mut changed = BTreeSet::new();
-    for (&id, edges) in parents {
-        for edge in edges {
-            let blocks_markers = expansion.conflicts.contains(&(id, edge.id));
-            if edge.blocks_markers != blocks_markers {
-                if model.traits.get(edge.id).is_some_and(|values| {
-                    values
-                        .keys()
-                        .any(|name| operation::is_relationship_trait(name))
-                }) {
-                    let _ = changed.insert(id);
-                }
-                edge.blocks_markers = blocks_markers;
-            }
-        }
-    }
-    changed
+#[derive(Default)]
+pub(super) struct MarkerRounds<'a> {
+    round: usize,
+    checkpoint: HashSet<(&'a str, &'a str)>,
+    varying: HashSet<(&'a str, &'a str)>,
+    elisions: HashSet<(&'a str, &'a str)>,
 }
 
-// A dependency chain can propagate one marker change per round. If it
-// outlasts every mixed root, locate the cycle rather than blaming a consumer.
-pub(super) fn unstable_root<'a>(
-    parents: &mixins::Parents<'a>,
-    declarations: &crate::Declarations<'_>,
-    states: &[crate::FileState<'_>],
-    model: &Model,
-    changed: &BTreeSet<&'a str>,
-) -> &'a str {
-    let mut edges = HashMap::new();
-    for (&id, bases) in parents {
-        let declaration = &declarations[id];
-        let scope = states[declaration.file_index].scope();
-        let mut dependencies: Vec<_> = bases.iter().map(|base| base.id).collect();
-        let mut add = |target: &str| {
-            if let Some((&target, _)) = parents.get_key_value(target) {
-                dependencies.push(target);
-            }
-        };
-        let resource = declaration.shape.resource.as_ref().and_then(|binding| {
-            let resource = shape_id::resolve(&binding.target.value, scope, declarations).0;
-            add(&resource);
-            model.shapes.get(&resource)
-        });
-        for field in declaration.shape.kind.members() {
-            if let Target::Relative(text) | Target::Absolute(text) = &field.target {
-                add(&shape_id::resolve(&text.value, scope, declarations).0);
-            } else if matches!(field.target, Target::Elided(_))
-                && let Some(ResolvedShape::Resource(resource)) = resource
-            {
-                let name = &field.name.value;
-                for target in resource
-                    .identifiers
-                    .get(name)
-                    .into_iter()
-                    .chain(resource.properties.get(name))
-                {
-                    add(target);
+pub(super) enum MarkerStep {
+    Settled,
+    Retry,
+    Unstable,
+}
+
+impl<'a> MarkerRounds<'a> {
+    // Compare exact edge states at doubling intervals. Keep only one checkpoint
+    // and the edges that varied since it, even for long propagation chains.
+    pub(super) fn advance(
+        &mut self,
+        parents: &mut mixins::Parents<'a>,
+        expansion: &mixins::Expansion<'a>,
+        model: &Model,
+    ) -> MarkerStep {
+        let mut changed = false;
+        for (&id, edges) in &mut *parents {
+            for edge in edges {
+                let blocked = expansion.conflicts.contains(&(id, edge.id));
+                if edge.blocks_markers != blocked {
+                    edge.blocks_markers = blocked;
+                    if model.traits.get(edge.id).is_some_and(|values| {
+                        values
+                            .keys()
+                            .any(|name| operation::is_relationship_trait(name))
+                    }) {
+                        changed = true;
+                        let _ = self.varying.insert((id, edge.id));
+                    }
                 }
             }
         }
-        drop(edges.insert(id, dependencies));
+        if !changed {
+            return MarkerStep::Settled;
+        }
+        self.elisions.extend(&expansion.conflicting_elisions);
+        self.round += 1;
+        // Independent cycles need not synchronize within a practical period.
+        // Allow a full dependency chain to settle before the fallback window.
+        if self.checkpoint == expansion.conflicts
+            || (self.round.is_power_of_two() && self.round / 2 > parents.len())
+        {
+            // Suppress every oscillating contribution for the diagnostic pass,
+            // regardless of which phase repeated.
+            for (&id, edges) in parents {
+                for edge in edges {
+                    edge.blocks_markers |= self.varying.contains(&(id, edge.id));
+                }
+            }
+            return MarkerStep::Unstable;
+        }
+        if self.round.is_power_of_two() {
+            self.checkpoint.clone_from(&expansion.conflicts);
+            self.varying.clear();
+            self.elisions.clear();
+        }
+        MarkerStep::Retry
     }
-    let mut cyclic = BTreeSet::new();
-    crate::graph::add_cycles(&edges, &mut cyclic, |id| changed.contains(id));
-    cyclic
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| *changed.first().expect("changed parent"))
+
+    // Follow providers to consumers. Ordinary member references do not decide
+    // whether a resource field can supply an elided target.
+    pub(super) fn unstable_root(
+        &self,
+        parents: &mixins::Parents<'a>,
+        declarations: &crate::Declarations<'_>,
+        states: &[crate::FileState<'_>],
+        model: &Model,
+    ) -> &'a str {
+        let changed: BTreeSet<_> = self.varying.iter().map(|&(id, _)| id).collect();
+        let mut consumers = HashMap::<_, Vec<_>>::new();
+        for (&id, bases) in parents {
+            for base in bases {
+                consumers.entry(base.id).or_default().push(id);
+            }
+        }
+        for &(id, name) in &self.elisions {
+            let declaration = &declarations[id];
+            let Some(binding) = &declaration.shape.resource else {
+                continue;
+            };
+            let scope = states[declaration.file_index].scope();
+            let resource = shape_id::resolve(&binding.target.value, scope, declarations).0;
+            let Some(ResolvedShape::Resource(resource)) = model.shapes.get(&resource) else {
+                continue;
+            };
+            for target in resource
+                .identifiers
+                .get(name)
+                .into_iter()
+                .chain(resource.properties.get(name))
+            {
+                if let Some((&target, _)) = parents.get_key_value(target.as_str()) {
+                    consumers.entry(target).or_default().push(id);
+                }
+            }
+        }
+        let mut downstream = HashSet::new();
+        let mut origins = BTreeSet::new();
+        crate::graph::visit_components(&consumers, |component, cyclic| {
+            if !component.iter().any(|id| downstream.contains(id)) {
+                if !cyclic || !component.iter().any(|id| changed.contains(id)) {
+                    return;
+                }
+                origins.extend(component.iter().copied().filter(|id| changed.contains(id)));
+            }
+            for id in component {
+                downstream.extend(consumers.get(id).into_iter().flatten().copied());
+            }
+        });
+        origins
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| *changed.first().expect("changed parent"))
+    }
 }
 
 impl FileResolver<'_, '_> {
