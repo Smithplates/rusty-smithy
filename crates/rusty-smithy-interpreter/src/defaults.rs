@@ -143,7 +143,7 @@ impl Model {
     }
 
     fn default_value(&self, id: &str) -> Option<&Value> {
-        self.traits.get(id)?.get(ID)
+        self.schema_traits(id).get(ID)
     }
 
     fn member_default_mismatch(
@@ -155,8 +155,7 @@ impl Model {
         if matches!(value, Some(Value::Null)) {
             return None;
         }
-        let primitive = prelude::lookup(target).and_then(|shape| shape.primitive_default());
-        if let Some(required) = self.default_value(target).or(primitive.as_ref())
+        if let Some(required) = self.default_value(target)
             && !value.is_some_and(|v| metadata::are_equal(v, required))
         {
             return Some(Kind::DefaultMismatch(id.to_owned()));
@@ -189,16 +188,11 @@ impl Model {
                 .is_some_and(|values| values.allows_value(id, value)),
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
-            (Value::String(text), _) if keyword == "enum" => {
-                // Pinned catalog enum members carry one unescaped string trait.
-                catalog?.members.iter().any(|member| {
-                    member
-                        .traits
-                        .strip_prefix(r#"{"smithy.api#enumValue":""#)
-                        .and_then(|value| value.strip_suffix(r#""}"#))
-                        == Some(text)
-                })
-            }
+            (Value::String(_), _) if keyword == "enum" => catalog?.members.iter().any(|member| {
+                self.schema_traits(&format!("{target}${}", member.name))
+                    .get(ENUM_VALUE)
+                    == Some(value)
+            }),
             (Value::String(text), _) if keyword == "blob" && base64_len(text).is_none() => {
                 return Some(Kind::InvalidBlobEncoding(id.to_owned()));
             }
