@@ -333,18 +333,6 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    pub(super) fn inheritance_consumers(&self) -> HashMap<&'a str, Vec<&'a str>> {
-        let mut consumers = HashMap::<_, Vec<_>>::new();
-        for (child, inheritance) in &self.members {
-            // Leaves can still supply resource fields to other consumers.
-            let _ = consumers.entry(*child).or_default();
-            for &parent in &inheritance.parents {
-                consumers.entry(parent).or_default().push(*child);
-            }
-        }
-        consumers
-    }
-
     pub(super) fn locate_member_trait_diagnostics(
         &self,
         declarations: &Declarations<'a>,
@@ -658,21 +646,25 @@ pub(super) fn mixin_exclusions<E>(
     Ok(exclusions)
 }
 
-// Operation and data targets depend on effective input, output and error traits.
-pub(super) fn inherit_shape_traits(
+pub(super) type MarkerEdges<'a> = HashSet<(&'a str, &'a str, &'static str)>;
+
+// Record only winning inherited markers, after local and later overrides.
+pub(super) fn inherit_shape_traits<'a>(
     traits: &mut BTreeMap<String, Traits>,
-    ordered: &[&str],
-    parents: &Parents<'_>,
+    ordered: &[&'a str],
+    parents: &Parents<'a>,
     exclusions: &Exclusions,
     sources: &mut ValidationSources,
     keyword: impl Fn(&str) -> Option<&'static str>,
     include: impl Fn(&str) -> bool,
-) {
+) -> MarkerEdges<'a> {
+    let mut edges = MarkerEdges::new();
     for &id in ordered {
         let Some(local_kind) = keyword(id) else {
             continue;
         };
         let mut inherited = InheritedTraits::new();
+        let mut providers = HashMap::new();
         let mut constraints = ProvisionalConstraints::default();
         for &Parent {
             id: parent,
@@ -701,6 +693,11 @@ pub(super) fn inherit_shape_traits(
                         && (!blocks_markers || !operation::is_relationship_trait(id))
                 };
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
+                for name in operation::ELISION_MARKERS {
+                    if exports(name) && values.contains_key(name) {
+                        let _ = providers.insert(name, parent);
+                    }
+                }
                 constraints.inherit(parent, sources, exports, |id| values.contains_key(id));
                 if let Some(uncertain) = sources.uncertain_exports.get(parent) {
                     constraints.missing(|id| {
@@ -719,9 +716,15 @@ pub(super) fn inherit_shape_traits(
             }
         }
         let inherited = resolve_inherited_traits(id, inherited, traits.get(id), sources);
+        for (name, parent) in providers {
+            if inherited.values.contains_key(name) {
+                let _ = edges.insert((parent, id, name));
+            }
+        }
         constraints.finish(id, traits.get(id), sources);
         inherited.apply(id, traits, sources);
     }
+    edges
 }
 
 impl Model {
@@ -786,7 +789,7 @@ impl Model {
             |id| matches!(self.shapes.get(id), Some(ResolvedShape::Operation(_))),
             |_, kind| Err(kind),
         )?;
-        inherit_shape_traits(
+        drop(inherit_shape_traits(
             &mut self.traits,
             &ordered,
             &parents,
@@ -794,7 +797,7 @@ impl Model {
             &mut sources,
             |id| self.shapes.get(id).map(ResolvedShape::keyword),
             |_| true,
-        );
+        ));
         for id in ordered {
             let inheritance = self.inherit(
                 id,

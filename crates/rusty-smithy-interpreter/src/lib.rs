@@ -687,15 +687,15 @@ struct PreparedRoots {
     syntax: Vec<Vec<Diagnostic>>,
 }
 
-fn prepare_mixin_roots(
+fn prepare_mixin_roots<'a>(
     files: &[(&str, &Document)],
     file_state: &[FileState<'_>],
     declarations: &mut Declarations<'_>,
     early: &traits::EarlyRoots<'_>,
     relationships: &traits::Relationships<'_>,
-    order: &[&str],
-    parents: &mixins::Parents<'_>,
-) -> PreparedRoots {
+    order: &[&'a str],
+    parents: &mixins::Parents<'a>,
+) -> (PreparedRoots, mixins::MarkerEdges<'a>) {
     let mut reconciliation = mixins::Reconciliation::new(declarations, early.len());
     let mut eligible = HashMap::new();
     loop {
@@ -742,7 +742,7 @@ fn prepare_mixin_roots(
             &mut roots.syntax,
             declarations,
         );
-        mixins::inherit_shape_traits(
+        let marker_edges = mixins::inherit_shape_traits(
             &mut roots.traits,
             order,
             parents,
@@ -768,7 +768,7 @@ fn prepare_mixin_roots(
             }
         }
         if !changed {
-            return roots;
+            return (roots, marker_edges);
         }
         // Marker payloads and cached relationship values may name removed slots.
         relationships.invalidate();
@@ -845,7 +845,7 @@ fn assemble_model<'d, E>(
     for (target, values) in traits {
         model.traits.entry(target).or_default().extend(values);
     }
-    mixins::inherit_shape_traits(
+    drop(mixins::inherit_shape_traits(
         &mut model.traits,
         &order,
         &parents,
@@ -853,7 +853,7 @@ fn assemble_model<'d, E>(
         &mut sources,
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id| !operation::is_relationship_trait(id),
-    );
+    ));
     let checks = validate_expansion(&mut model, &mut ordered, &mut expansion, &mut sources, emit)?;
     validate_relationships(
         &model,
@@ -893,7 +893,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         let mut markers = binding::MarkerRounds::default();
         let mut unstable = None;
         loop {
-            let mut roots = prepare_mixin_roots(
+            let (mut roots, marker_edges) = prepare_mixin_roots(
                 self.files,
                 self.states,
                 declarations,
@@ -943,10 +943,17 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             if let Some(diagnostic) = unstable {
                 expansion.diagnostics.insert(0, diagnostic);
             } else if let step @ (binding::MarkerStep::Retry | binding::MarkerStep::Unstable) =
-                markers.advance(parents, &expansion, model, declarations, candidates)
+                markers.advance(
+                    parents,
+                    &expansion,
+                    model,
+                    declarations,
+                    candidates,
+                    marker_edges,
+                )
             {
                 if matches!(step, binding::MarkerStep::Unstable) {
-                    let id = markers.unstable_root(&expansion);
+                    let id = markers.unstable_root();
                     unstable = Some(Diagnostic {
                         kind: DiagnosticKind::UnstableMixinTargets(id.into()),
                         primary: declarations[id].name_range(),
