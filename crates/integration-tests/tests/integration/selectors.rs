@@ -282,6 +282,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(:is(-[error]-> [trait|error=client], -[error]-> [trait|error=server]))", MISSING_ERROR, false; "parallel traversals cover one error")]
 #[test_case("operation:test(-[error]-> [trait|error=client], -[error]-> [trait|error=server])", MISSING_ERROR, false; "variadic test covers one error")]
 #[test_case("operation:test(:test(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])", MISSING_ERROR, false; "nested test complements traversal")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :not(:root(operation -[error]-> [trait|error=server])), [trait|error=server]))", MISSING_ERROR, false; "client rules out possible server through root")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation -[error]-> [trait|error=server]), [trait|error=server]))", MISSING_ERROR, false; "client rules out possible server through reverse traversal")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] :not(< operation -[error]-> [trait|error=client]), [trait|error=server]))", MISSING_ERROR, true; "client cannot rule out itself on return")]
+#[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [trait|error=server])", MISSING_ERROR, false; "double negation retains client witness")]
+#[test_case("operation:test(:not(:not(-[error]-> [trait|error=client])), -[error]-> [trait|error=client])", MISSING_ERROR, true; "double negation cannot manufacture server witness")]
+#[test_case("operation:test(:topdown(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])", MISSING_ERROR, false; "topdown retains client witness")]
+#[test_case("operation :is(:topdown(-[error]-> [trait|error=client]), -[error]-> [trait|error=server] < operation)", MISSING_ERROR, false; "topdown set converges with reverse operation")]
+#[test_case("operation:test(:topdown(-[error]-> [trait|error=client]), -[error]-> [trait|error=client])", MISSING_ERROR, true; "topdown client alone is conditional")]
+#[test_case("operation:test(:topdown(*, -[error]-> [trait|error=server]), -[error]-> [trait|error=server])", MISSING_ERROR, false; "topdown exclusion retains complementary witness")]
+#[test_case("service:test(:topdown(-[error]-> [trait|error=client]) operation, -[error]-> [trait|error=server])", "operation O {}\n@mark service S { operations: [O], errors: [Missing] }", false; "topdown inherits conditional service witness")]
 #[test_case("operation:test(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server]))", MISSING_ERROR, false; "two nested tests cover one error")]
 #[test_case(&format!("operation:test({}-[error]-> [trait|error=client]{}, -[error]-> [trait|error=server])", ":test(".repeat(55), ")".repeat(55)), MISSING_ERROR, false; "deep nested tests preserve traversal witness")]
 #[test_case("operation:not(:test(:test(-[error]-> [trait|error=client]), :test(-[error]-> [trait|error=server])))", MISSING_ERROR, true; "cannot negate exhaustive nested tests")]
@@ -407,6 +417,10 @@ fn incomplete_relationship_preserves_independent_errors(
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
 #[test_case("operation:test(:test(-[error]-> [id|name=A][trait|error=client]), :test(-[error]-> [id|name=B][trait|error=server]))"; "nested tests need same error")]
+#[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :not(:root(operation -[error]-> [id|name=B][trait|error=server])), [trait|error=server]))"; "client cannot rule out independent possible server")]
+#[test_case("operation:test(-[error]-> [id|name=A] :not(< operation -[error]-> [id|name=B][trait|error=client] < operation -[error]-> [id|name=A][trait|error=server]))"; "independent client and server remain possible together")]
+#[test_case("operation:test(:not(:not(-[error]-> [id|name=A][trait|error=client])), -[error]-> [id|name=B][trait|error=server])"; "double negation needs same error")]
+#[test_case("operation:test(:topdown(-[error]-> [id|name=A][trait|error=client]), -[error]-> [id|name=B][trait|error=server])"; "topdown needs same error")]
 #[test_case("operation:test(-[error]-> [id|name=A] :is([trait|error=client] :root(operation -[error]-> [id|name=B][trait|error=client]), [trait|error=server]))"; "client pin cannot discharge different root endpoint")]
 #[test_case("operation:in(:is(:recursive(-[error]-> [id|name=A][trait|error=client]) < operation, -[error]-> [id|name=B][trait|error=server] < operation))"; "recursive membership needs same error")]
 #[test_case("operation:test(:is(:root(operation -[error]-> [id|name=A][trait|error=client]), :root(operation -[error]-> [id|name=B][trait|error=server])))"; "root alternatives need same error")]
@@ -619,7 +633,7 @@ fn rejects_prelude_target(body: &str) {
 #[test_case("[id=example#mark] <-[trait]-"; "explicit trait edge")]
 #[test_case("[trait|(keys)|namespace=example]"; "trait keys projection")]
 #[test_case("[id=example#T] :recursive(>) string"; "recursive result")]
-#[test_case(&format!("{}string{}", ":test(".repeat(63), ")".repeat(63)); "deep valid predicate")]
+#[test_case(&format!("{}string{}", ":test(".repeat(99), ")".repeat(99)); "predicate at nesting limit")]
 fn custom_selector_matches_root(selector: &str) {
     check_marked_selector(selector, MARKED_STRING, None);
 }
@@ -652,12 +666,6 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case(&format!("{}*{}", ":test(".repeat(100), ")".repeat(100)); "depth limit")]
 fn malformed_definition_is_reported_once(selector: &str) {
     check_malformed_selector(selector, "@mark string A\n@mark string B");
-}
-
-#[test]
-fn selector_at_nesting_limit() {
-    let selector = format!("{}*{}", ":test(".repeat(99), ")".repeat(99));
-    check_marked_selector(&selector, MARKED_STRING, None);
 }
 
 #[test]
@@ -1102,6 +1110,15 @@ fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
 #[test_case(":root(operation -[error]-> :recursive(:is(-[trait]->, <-[trait]-)) < operation)"; "root shares recursive trait hub")]
 fn missing_error_predicates_share_root(predicate: &str) {
     check_distinct_errors(1024, &format!("operation:test(-[error]-> {predicate})"));
+}
+
+#[test_case(256; "projected roots 256")]
+#[test_case(1024; "projected roots 1024")]
+fn shared_projected_witnesses(count: usize) {
+    check_distinct_errors(
+        count,
+        "operation:test(:test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))",
+    );
 }
 
 fn check_distinct_errors(count: usize, selector: &str) {
