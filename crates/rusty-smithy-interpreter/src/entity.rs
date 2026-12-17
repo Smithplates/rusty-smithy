@@ -26,13 +26,9 @@ pub struct ResolvedService {
 }
 
 impl ResolvedService {
-    // Apply parents in declaration order. The consumer's version is handled separately.
+    // Apply parents in declaration order, then the consumer.
     pub(super) fn overlay(&mut self, later: &Self) {
-        if later
-            .version
-            .as_ref()
-            .is_some_and(|version| !version.is_empty())
-        {
+        if later.version.is_some() {
             self.version.clone_from(&later.version);
         }
         self.operations.extend(later.operations.iter().cloned());
