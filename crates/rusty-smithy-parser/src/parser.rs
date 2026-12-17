@@ -14,7 +14,7 @@ use rusty_smithy_ast::{
 
 use crate::lexer::{Kind, Token, next_token};
 
-use self::node::NodeContext;
+use self::node::{BlockChoices, NodeContext};
 
 /// The first syntax or version error encountered in a document.
 #[derive(Debug, PartialEq, Eq)]
@@ -98,8 +98,15 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
             }
             parser.parse_apply()?
         } else {
-            let annotations = parser.parse_annotations()?;
-            parser.parse_shape(has_namespace, annotations, (&input_suffix, &output_suffix))?
+            parser.with_block_choices(|parser, choices| {
+                let annotations = parser.parse_annotations(choices)?;
+                parser.parse_shape(
+                    has_namespace,
+                    annotations,
+                    (&input_suffix, &output_suffix),
+                    choices,
+                )
+            })?
         };
         document.statements.push(statement);
         parser.finish_statement(&mut document.statements)?;
@@ -206,19 +213,30 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn require_break(&mut self) -> Result<(), ParseError> {
-        self.skip_space();
+    fn require_statement_end(&self) -> Result<(), ParseError> {
+        let token = if self.current.kind == Kind::Space {
+            &next_token(
+                self.source,
+                self.current.span.end,
+                self.supports_2_1_syntax(),
+            )
+        } else {
+            &self.current
+        };
         if !matches!(
-            self.current.kind,
+            token.kind,
             Kind::Newline | Kind::Comment | Kind::Documentation | Kind::Eof
         ) {
-            return Err(self.error("expected a line break"));
+            return Err(ParseError {
+                span: token.span.clone(),
+                message: "expected a line break",
+            });
         }
         Ok(())
     }
 
     fn finish_statement(&mut self, statements: &mut Vec<Statement>) -> Result<(), ParseError> {
-        self.require_break()?;
+        self.require_statement_end()?;
         self.skip_whitespace();
         statements.extend(self.documentation.drain(..).map(documentation_statement));
         Ok(())
@@ -291,6 +309,7 @@ impl<'a> Parser<'a> {
         has_namespace: bool,
         annotations: Annotations,
         operation_suffixes: (&str, &str),
+        choices: &mut BlockChoices,
     ) -> Result<Statement, ParseError> {
         let scalar = match self.text() {
             "apply" => return Err(self.error("cannot annotate an apply statement")),
@@ -318,9 +337,9 @@ impl<'a> Parser<'a> {
         let (kind, end) = if let Some(scalar) = scalar {
             (ShapeKind::Simple(scalar), name_span.end)
         } else if &self.source[keyword.clone()] == "operation" {
-            self.parse_operation(&self.source[name_span.clone()], operation_suffixes)?
+            self.parse_operation(&self.source[name_span.clone()], operation_suffixes, choices)?
         } else {
-            self.parse_member_shape(&self.source[keyword], self.documentation.len())?
+            self.parse_member_shape(&self.source[keyword], self.documentation.len(), choices)?
         };
         Ok(Statement {
             span: start..end,
@@ -336,6 +355,7 @@ impl<'a> Parser<'a> {
         &mut self,
         keyword: &str,
         documentation_start: usize,
+        choices: &mut BlockChoices,
     ) -> Result<(ShapeKind, usize), ParseError> {
         let enumeration = EnumKind::from_keyword(keyword);
         self.skip_whitespace();
@@ -347,7 +367,7 @@ impl<'a> Parser<'a> {
             if matches!(self.current.kind, Kind::RightBrace | Kind::Eof) {
                 break;
             }
-            let annotations = self.parse_annotations()?;
+            let annotations = self.parse_annotations(choices)?;
             let index = if enumeration.is_some() {
                 None
             } else {
@@ -360,7 +380,13 @@ impl<'a> Parser<'a> {
                     message: "duplicate member name",
                 });
             }
-            members.push(self.parse_member(name, annotations, index, enumeration.is_some())?);
+            members.push(self.parse_member(
+                name,
+                annotations,
+                index,
+                enumeration.is_some(),
+                choices,
+            )?);
         }
         if enumeration.is_some() && members.is_empty() {
             return Err(self.error("expected enum member"));
@@ -429,10 +455,11 @@ impl<'a> Parser<'a> {
         annotations: Annotations,
         index: Option<SpannedText>,
         is_enum: bool,
+        choices: &mut BlockChoices,
     ) -> Result<Member, ParseError> {
         self.skip_space();
         let (target, end) = if is_enum {
-            let value = self.parse_enum_assignment()?;
+            let value = self.parse_enum_assignment(choices)?;
             let end = value.as_ref().map_or(name.end, |node| node.span.end);
             (Target::EnumValue(value), end)
         } else {
@@ -450,18 +477,21 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_enum_assignment(&mut self) -> Result<Option<Node>, ParseError> {
+    fn parse_enum_assignment(
+        &mut self,
+        choices: &mut BlockChoices,
+    ) -> Result<Option<Node>, ParseError> {
         if self.current.kind != Kind::Equals {
             return Ok(None);
         }
         let _ = self.advance();
         self.skip_space();
-        let value = self.parse_node(0, NodeContext::Ordinary)?;
+        let value = self.parse_value(0, NodeContext::Ordinary, choices)?;
         self.skip_space();
         if self.current.kind == Kind::Comma {
             let _ = self.advance();
         }
-        self.require_break()?;
+        self.require_statement_end()?;
         Ok(Some(value))
     }
 
@@ -488,7 +518,7 @@ impl<'a> Parser<'a> {
         let mut keys = HashSet::new();
         while self.current.kind == Kind::Dollar {
             let start = self.advance().start;
-            let key = self.parse_unique_key(&mut keys, "duplicate control key")?;
+            let key = self.parse_unique_key(|key| keys.insert(key), "duplicate control key")?;
             self.skip_space();
             let _ = self.expect(Kind::Colon, "expected colon after control key")?;
             self.skip_space();
@@ -503,7 +533,7 @@ impl<'a> Parser<'a> {
                 } else {
                     NodeContext::Ordinary
                 };
-                let value = self.parse_node(0, context)?;
+                let value = self.parse_node(context)?;
                 StatementKind::Control { key, value }
             };
             let span = start..self.current.span.start;
@@ -554,12 +584,16 @@ mod tests {
 
     use super::{Parser, ShapeKind, StatementKind, Version, parse_document, preview};
 
+    fn preview_members(input: &str, keyword: &str) -> Result<ShapeKind, super::ParseError> {
+        preview(input)
+            .with_block_choices(|parser, choices| parser.parse_member_shape(keyword, 0, choices))
+            .map(|(kind, _)| kind)
+    }
+
     #[test_case("enum"; "string")]
     #[test_case("intEnum"; "integer")]
     fn rejects_index_on_enum_even_in_preview(keyword: &str) {
-        let error = preview("{ 1. A }")
-            .parse_member_shape(keyword, 0)
-            .unwrap_err();
+        let error = preview_members("{ 1. A }", keyword).unwrap_err();
         assert_eq!(error.message, "expected member name");
     }
 
@@ -568,8 +602,7 @@ mod tests {
     #[test_case("123456789012345678901234567890", "  "; "unbounded syntax")]
     fn preserves_member_index(digits: &str, gap: &str) {
         let input = format!("{{ @required {digits}.{gap}name: String }}");
-        let (ShapeKind::Structure { members, .. }, _) =
-            preview(&input).parse_member_shape("structure", 0).unwrap()
+        let ShapeKind::Structure { members, .. } = preview_members(&input, "structure").unwrap()
         else {
             panic!("expected structure");
         };
@@ -591,9 +624,7 @@ mod tests {
     #[test_case("1. @required ", "@"; "trait after index")]
     fn rejects_invalid_member_index(prefix: &str, token: &str) {
         let input = format!("{{ {prefix}name: String }}");
-        let error = preview(&input)
-            .parse_member_shape("structure", 0)
-            .unwrap_err();
+        let error = preview_members(&input, "structure").unwrap_err();
         assert_eq!(&input[error.span], token);
     }
 

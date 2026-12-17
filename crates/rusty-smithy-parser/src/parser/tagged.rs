@@ -2,7 +2,10 @@ use base64::prelude::{BASE64_STANDARD, Engine};
 use chrono::{DateTime, Datelike};
 use rusty_smithy_ast::NodeKind;
 
-use super::{Kind, ParseError, Parser, node::NodeContext};
+use super::{
+    Kind, ParseError, Parser,
+    node::{BlockChoices, NodeContext},
+};
 use crate::lexer::StringTag;
 use crate::literal::raw_content;
 
@@ -10,6 +13,7 @@ impl Parser<'_> {
     pub(super) fn parse_tagged_literal(
         &mut self,
         position: NodeContext,
+        choices: &mut BlockChoices,
     ) -> Result<NodeKind, ParseError> {
         let _ = self.advance();
         let name = self.expect(Kind::Identifier, "expected tag name after #")?;
@@ -18,7 +22,7 @@ impl Parser<'_> {
         let start = self.current.span.start;
         // A tagged block opener requires a newline.
         if self.source[start..].starts_with("\"\"\"")
-            && !self.split_empty_string(position)
+            && !self.split_empty_string(position, choices)
             && self.current.kind == Kind::Quoted
         {
             return Err(ParseError {
@@ -305,23 +309,28 @@ mod tests {
         assert_eq!(&source[next.span.clone()], quoted);
     }
 
-    #[test]
-    fn adjacent_empty_strings_between_array_values() {
-        let source = r#"metadata x=[#re"""a""""b"]"#;
-        let NodeKind::Array(values) = preview_metadata(source).unwrap().kind else {
+    #[test_case(r#"#re"""a""""b""#, &["", "a", "", "b"]; "empty strings between values")]
+    #[test_case(r#"#re"""status=" "200" " done""""#, &["", "status=", "200", " done", ""]; "separated values before final empty string")]
+    #[test_case("#re\"\"\"\na\"b\n\"\"\"\n\"\"\"x\"", &["a\"b", "", "x"]; "complete block before adjacent strings")]
+    #[test_case("#re\"\"\"\na\"b\n\"\"\"\n#re\"\"\"\nnext\" \"\"\"\nx: \"y\n\"\"\"", &["a\"b", "", "\nnext", "x: \"y\n"]; "complete block then split tag")]
+    #[test_case("#re\"\"\"\nnext\" \"\"\"\nx: \"y\n\"\"\" #re\"\"\"\na\"b\n\"\"\"\n\"\"\"x\"", &["", "\nnext", "x: \"y\n", "a\"b", "", "x"]; "split tag then complete block")]
+    fn adjacent_empty_strings_between_array_values(input: &str, expected: &[&str]) {
+        let source = format!("metadata x=[{input}]");
+        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
             panic!("expected array");
         };
         let strings: Vec<_> = values
             .iter()
             .map(|node| node.string_value().unwrap())
             .collect();
-        assert_eq!(strings, ["", "a", "", "b"]);
+        assert_eq!(strings, expected);
     }
 
     #[test_case("!\n", ""; "punctuation")]
     #[test_case("]\n", ""; "closing bracket")]
     #[test_case("!\n", "0"; "intervening number")]
     #[test_case("// text", ""; "comment text before closing quotes")]
+    #[test_case("a: \"b\n", ""; "unmatched quote inside later block")]
     fn multiline_array_string_before_block(body: &str, between: &str) {
         let source = format!("metadata x=[#re\"\"\"\nnext\" {between} \"\"\"\n{body}\"\"\"]");
         let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
@@ -531,6 +540,8 @@ mod tests {
     #[test_case("# re \"x\"", " ", "expected tag name after #"; "space before name")]
     #[test_case("#re\n\"x\"", "\n", "expected string after tag"; "newline before quote")]
     #[test_case("[#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed regex block in array")]
+    #[test_case(r#"[#re"""status="200" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with quoted number")]
+    #[test_case(r#"[#b"""status="ok" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed binary block with quoted identifier")]
     #[test_case("[String#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed block adjacent to shape ID")]
     #[test_case("[#re \t\"\"\" \rfoo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "bare carriage return after block opener")]
     #[test_case("#re \"x\ry\"", "\"x\ry\"", "invalid raw string literal"; "bare carriage return")]
