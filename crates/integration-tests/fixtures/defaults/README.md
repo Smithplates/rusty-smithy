@@ -38,6 +38,9 @@ Differences observed with `$version: "2.0"`:
 - Java accepts numeric `1e40` for `Float` and `1e400` for `Double`.
   Rust rejects numeric overflow and permits the explicit strings
   `"Infinity"`, `"-Infinity"`, and `"NaN"`.
+- Java reads `01` as `1` in integer and `intEnum` defaults. Rust rejects
+  leading zeroes per the IDL number grammar, including numbers supplied
+  directly through the public AST.
 
 Both report one target error for `field: Op = null` when `Op` is an
 operation, and for `field: Count = false` when `Count` defines a trait.

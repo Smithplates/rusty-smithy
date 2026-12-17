@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::EnumKind;
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{DiagnosticKind, MetadataValue};
 
@@ -17,11 +18,8 @@ pub(super) fn integer_value(
     let Some(MetadataValue::Number(text)) = value else {
         return Err(invalid());
     };
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    match digits.as_bytes() {
-        [b'0'] => {}
-        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => {}
-        _ => return Err(invalid()),
+    if !is_valid_number(text) {
+        return Err(invalid());
     }
     text.parse().map_err(|_| invalid())
 }

@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use rusty_smithy_ast::timestamp;
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, IndexedShape, MetadataValue as Value,
-    Model, ResolvedShape, SourceRange, metadata, prelude,
+    Model, ResolvedShape, SourceRange, member_traits, metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
@@ -162,9 +163,9 @@ impl Model {
         }
         let valid = match (value, shape) {
             (Value::Null, _) => id != target,
+            (Value::Number(text), _) if !is_valid_number(text) => false,
             (_, Some(ResolvedShape::Enum(_, members))) => members.iter().any(|member| {
-                self.traits
-                    .get(&format!("{target}${}", member.name))
+                member_traits(&self.traits, target, &member.name)
                     .and_then(|traits| traits.get(ENUM_VALUE))
                     .is_some_and(|variant| metadata::are_equal(variant, value))
             }),

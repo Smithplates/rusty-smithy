@@ -1,6 +1,6 @@
 //! Smithy 2.0 defaults through the public parser, assembler and interchange APIs.
 
-use rusty_smithy_ast::{NodeKind, StatementKind};
+use rusty_smithy_ast::{NodeKind, ShapeKind, StatementKind};
 use rusty_smithy_interpreter::{
     DiagnosticKind as Kind, MetadataValue, Model, Severity, assemble, assemble_with_diagnostics,
 };
@@ -330,6 +330,39 @@ fn rejects_out_of_range_scalar_defaults(target: &str, value: &str) {
         &format!("\"smithy.api#default\":{value}"),
     );
     assert!(from_json_ast(&invalid).unwrap_err().contains("a#S$field"));
+}
+
+#[test_case("Integer", "+1"; "integer leading plus")]
+#[test_case("Integer", "01"; "integer leading zero")]
+#[test_case("Timestamp", "oops"; "nonnumeric timestamp")]
+#[test_case("BigDecimal", "oops"; "nonnumeric big decimal")]
+#[test_case("Code", "01"; "intEnum leading zero matches variant")]
+fn rejects_malformed_public_ast_default_numbers(target: &str, spelling: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\nintEnum Code {{ ONE = 1\n}}\n\
+         structure S {{ field: {target} = 1\n}}"
+    );
+    let mut doc = parse_document(&source).unwrap();
+    let StatementKind::Shape(shape) = &mut doc.statements.last_mut().unwrap().kind else {
+        panic!("expected S");
+    };
+    let ShapeKind::Structure { members, .. } = &mut shape.kind else {
+        panic!("expected structure S");
+    };
+    let default = members[0].default.as_mut().unwrap();
+    let span = default.span.clone();
+    default.kind = NodeKind::Number(spelling.into());
+
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none(), "accepted {spelling:?}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(error.primary.source, "invalid");
+    assert_eq!(error.primary.span, span);
+    assert!(error.related.is_none());
+    assert_eq!(assemble(&[("invalid", &doc)]).unwrap_err().span, span);
 }
 
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]
