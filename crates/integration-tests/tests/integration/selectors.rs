@@ -13,6 +13,7 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
 const REVERSE_ROOT: &str = ":root([id=smithy.api#error] <-[trait]- :is([trait|error=client], [trait|error=server] < operation))";
 const RETURN_CHOICE: &str =
     "< operation -[error]-> :is([trait|error=client], [trait|error=server] < operation)";
@@ -192,6 +193,13 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(length) != 1, 1])", "@mark operation S { errors: [Missing] }", true; "repeated inequality can miss the trait count")]
 #[test_case("operation:test(-[error]-> :not([trait|(length) != 1, 2]))", "@mark operation S { errors: [Missing] }", true; "cannot negate exhaustive trait count alternatives")]
 #[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [Missing] }", true; "missing error has no known server value")]
+#[test_case("operation:test(-[error]-> :not(< operation -[error]-> [trait|documentation]))", MISSING_ERROR, true; "return traversal has possible documentation")]
+#[test_case("operation:test(-[error]-> :not(< operation :test(-[error]-> [trait|documentation])))", MISSING_ERROR, true; "nested test has possible documentation")]
+#[test_case("operation:test(-[error]-> :not(:root(operation :test(-[error]-> [trait|documentation]))))", MISSING_ERROR, true; "nested root has possible documentation")]
+#[test_case("operation:test(-[error]-> :not(< operation :in(-[error]-> [trait|documentation] < operation)))", MISSING_ERROR, true; "nested membership has possible documentation")]
+#[test_case("operation:test(-[error]-> :not(< operation :test(-[error]-> service)))", MISSING_ERROR, false; "nested test has impossible type")]
+#[test_case(RECURSIVE_WITNESS, MISSING_ERROR, false; "recursive existence permits different witnesses")]
+#[test_case("operation:test(-[error]-> :test(:recursive([trait|error=client])))", MISSING_ERROR, true; "recursive existence needs both choices")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server]))", "@mark operation S { errors: [Missing] }", false; "error union covers both values")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server], >))", "@mark operation S { errors: [Missing] }", false; "mixed union covers both errors")]
 #[test_case("operation:test(-[error]-> :test(>, [trait|error=server], [trait|error=client]))", "@mark operation S { errors: [Missing] }", false; "mixed test covers both errors")]
@@ -844,6 +852,8 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("member:not(>)", "structure S { @mark x: String }", Some("example#S$x"); "resolved member has an edge")]
 #[test_case("member:not(>)", "enum S { @mark X }", None; "enum member has no edge")]
 #[test_case("resource:not(-[put]-> operation)", "@mark resource S { put: Put }\n@idempotent operation Put {}", Some("example#S"); "resolved put is operation")]
+#[test_case(RECURSIVE_WITNESS, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "resolved recursive client witness")]
+#[test_case(RECURSIVE_WITNESS, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "resolved recursive server witness")]
 #[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "resolved client matches alternatives")]
 #[test_case("operation:test(-[error]-> [trait|error=client, server])", "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "resolved server matches alternatives")]
 #[test_case("resource:test(-[property]-> dataType)", "@mark resource S {}", Some("example#S"); "missing property edge was never declared")]
@@ -982,6 +992,8 @@ fn membership_with_missing_error(count: usize, selector: &str) {
     check_unknown_targets(&format!("string:in({selector})"), &body, 1);
 }
 
+#[test_case(1024, ":is([trait|error=client] :root(operation), [trait|error=server] :root(operation))"; "equivalent roots 1024")]
+#[test_case(1024, ":is([trait|error=client] :root(operation), [trait|error=server] :root(serviceType))"; "overlapping roots 1024")]
 #[test_case(256, ":is(:root(operation), blob)"; "union 256")]
 #[test_case(512, ":is(:root(operation), blob)"; "union 512")]
 #[test_case(512, ":is(:root(operation), structure)"; "mixed root 512")]
@@ -994,6 +1006,8 @@ fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
 
 #[test_case(":root(operation)"; "direct root")]
 #[test_case(":test(:root(operation))"; "nested root")]
+#[test_case(":test(:recursive(:root(operation)))"; "nested recursive root")]
+#[test_case(":test(:recursive(:root(operation)) [id|name=S0])"; "nested recursive root continuation")]
 #[test_case(":test(:root(operation) [id|name=S0])"; "nested root continuation")]
 fn missing_error_predicates_share_root(predicate: &str) {
     check_distinct_errors(1024, &format!("operation:test(-[error]-> {predicate})"));
