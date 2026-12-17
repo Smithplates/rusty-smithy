@@ -358,6 +358,15 @@ itself even when unknown, and a present projection of trait IDs equals
 itself as a set. This does not make projections containing null reflexive.
 Java `4a9450b` confirms these cases in resolved models.
 
+An identical required numeric scalar matches `<=` and `>=` but cannot
+match `<` or `>`. A required scalar also matches its own prefix, suffix,
+and substring. These shortcuts do not replace pairwise projection
+comparisons: distinct projected lengths can still satisfy `<`.
+
+An inherited member cannot match an incompatible owner prefix or an
+invalid member name continuation. An absolute root ID needs at least
+three characters; Java `4a9450b` confirms the bound on `a#b`.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
