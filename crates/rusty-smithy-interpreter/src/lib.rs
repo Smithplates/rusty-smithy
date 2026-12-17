@@ -633,7 +633,7 @@ fn check_mixin_markers(
                     && sources
                         .incomplete_traits
                         .get(target)
-                        .is_some_and(|traits| traits.contains_key(id)))
+                        .is_some_and(|ids| ids.contains(id)))
         },
         |id| operation::is_operation(id, declarations),
         |id, kind| {
@@ -661,8 +661,10 @@ fn check_mixin_markers(
 struct ValidationSources {
     missing_members: BTreeMap<String, String>,
     origins: traits::Origins,
-    incomplete_traits: traits::IncompleteTraits,
+    incomplete_traits: HashMap<String, HashSet<String>>,
+    evidence: Vec<(String, String, traits::TraitEvidence)>,
     provisional_constraints: HashMap<String, HashSet<&'static str>>,
+    uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
@@ -679,23 +681,18 @@ impl ValidationSources {
                 .incomplete_traits
                 .entry(target)
                 .or_default()
-                .entry(id.into())
-                .or_insert(None);
+                .insert(id.into());
         } else {
             self.dispute_index_trait(id, target);
         }
     }
 
     fn record_failure(&mut self, id: &str, target: String) {
-        let failed = match id {
-            defaults::ID => &mut self.defaults.unresolved,
-            ENUM_VALUE => &mut self.defaults.failed_enum_values,
-            _ => {
-                self.dispute_index_trait(id, target);
-                return;
-            }
-        };
-        let _ = failed.insert(target);
+        if id == defaults::ID {
+            let _ = self.defaults.unresolved.insert(target);
+        } else {
+            self.dispute_trait(id, target);
+        }
     }
 
     fn dispute_index_trait(&mut self, id: &str, target: String) {
@@ -889,8 +886,9 @@ fn assemble_pass<'d, E>(
             declarations: &declarations,
             relationships: &relationships,
             exclusions: &exclusions,
+            rejections: &rejections,
         },
-        (&rejected, &rejections),
+        &rejected,
     );
     expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
@@ -1005,7 +1003,8 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         mut folded_ids: HashMap<String, String>,
         parents: &mut mixins::Parents<'a>,
     ) -> ResolvedTargets<'a> {
-        let mut retries = 0;
+        let mut markers = binding::MarkerRounds::default();
+        let mut unstable = None;
         loop {
             let mut roots = prepare_mixin_roots(
                 self.files,
@@ -1043,7 +1042,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
             roots.sources.missing_members = std::mem::take(&mut resolver.missing_members);
             let mut resolution = resolver.finish();
-            let (model, _, _, _, rejections) = &mut resolution;
+            let (model, _, _, candidates, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
             let mut expansion = mixins::expand(
                 model,
@@ -1052,41 +1051,27 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &roots.exclusions,
                 declarations,
                 self.relationships,
-                (&mut rejected, rejections),
+                (&mut rejected, rejections, !candidates.is_empty()),
             );
-            let changed = binding::update_markers(parents, &expansion, model);
-            if !changed.is_empty() {
-                let bound = self
-                    .order
-                    .iter()
-                    .filter(|&&id| {
-                        declarations[id]
-                            .shape
-                            .kind
-                            .members()
-                            .iter()
-                            .any(|m| matches!(m.target, rusty_smithy_ast::Target::Elided(_)))
-                    })
-                    .count();
-                if retries < bound {
-                    retries += 1;
-                    folded_ids = declarations
-                        .keys()
-                        .map(|id| (id.to_ascii_lowercase(), id.clone()))
-                        .collect();
-                    self.relationships.invalidate();
-                    continue;
-                }
-                let id =
-                    binding::unstable_root(parents, declarations, self.states, model, &changed);
-                expansion.diagnostics.insert(
-                    0,
-                    Diagnostic {
+            if let Some(diagnostic) = unstable {
+                expansion.diagnostics.insert(0, diagnostic);
+            } else if let step @ (binding::MarkerStep::Retry | binding::MarkerStep::Unstable) =
+                markers.advance(parents, &expansion, model)
+            {
+                if matches!(step, binding::MarkerStep::Unstable) {
+                    let id = markers.unstable_root(parents, declarations, self.states, model);
+                    unstable = Some(Diagnostic {
                         kind: DiagnosticKind::UnstableMixinTargets(id.into()),
                         primary: declarations[id].name_range(),
                         related: None,
-                    },
-                );
+                    });
+                }
+                folded_ids = declarations
+                    .keys()
+                    .map(|id| (id.to_ascii_lowercase(), id.clone()))
+                    .collect();
+                self.relationships.invalidate();
+                continue;
             }
             return ResolvedTargets {
                 resolution,
@@ -1146,19 +1131,15 @@ fn validate_relationships<'a, E>(
         |report| model.check_entity_graph(incomplete.as_deref(), report),
         &mut |d| collect(d, emit),
     )?;
-    model.check_indexes(
-        |id| expansion.target_range(id, declarations, rejected),
-        sources,
-        &checks.case_conflicts,
-        emit,
-    )?;
+    let location = |id: &str| expansion.target_range(id, declarations, rejected);
+    model.check_indexes(location, sources, &checks.case_conflicts, emit)?;
     model.check_trait_values(sources, checks.enums, emit)?;
     entities.check(
         declarations,
         |report| model.check_resource_bindings(incomplete.as_deref(), report),
         &mut |d| collect(d, emit),
     )?;
-    model.check_conflicts(&sources.origins, declarations, &sources.io_uses, emit)?;
+    model.check_conflicts(location, sources, emit)?;
     Ok(service.filter(|_| graph.is_none_or(|events| events.is_empty())))
 }
 
@@ -1178,8 +1159,8 @@ fn validate_expansion<'a, E>(
         aggregate.align_members(&model.shapes);
     }
     let defaults = &sources.defaults;
-    model.infer_enum_values(&defaults.failed_enum_values, &defaults.incomplete_mixins);
-    let checked = model.check_enums(ordered, &sources.enum_values, defaults, emit)?;
+    model.infer_enum_values(sources);
+    let checked = model.check_enums(ordered, sources, emit)?;
     let case_conflicts = model.check_aggregates(ordered, defaults, &mut |mut d| {
         if let DiagnosticKind::MemberCaseConflict(id, previous) = &d.kind
             && id != previous

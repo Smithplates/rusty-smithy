@@ -43,6 +43,13 @@ const MIXED: &str =
 const PROPERTY: &str = "resource R {properties: {id: Item} operations: [O]}";
 const MEMBER: &str = "operation O {input: I }\nstructure I {field: Child}";
 const ERROR: &str = "@error(\"client\") structure E {id: Item}";
+const MISSING_MEMBER: &str = "@mixin structure M {x:Missing}\nstructure S with [M] {$x}";
+const MISSING_ERROR: &str = "@mixin operation M { errors:[Missing] }\noperation S with [M] {}";
+const INDIRECT_MEMBER: &str =
+    "@mixin structure A {x:Missing}\n@mixin structure M with [A] {}\nstructure S with [M] {$x}";
+const INDIRECT_ERROR: &str = "@mixin operation A { errors:[Missing] }\n@mixin operation M with [A] {}\noperation S with [M] {}";
+const EXPLICIT_MEMBER: &str = "structure S with [M] {x:example#Missing}";
+const EXPLICIT_ERROR: &str = "operation S with [M] { errors:[example#Missing] }";
 
 #[test_case(false, false; "identifier first")]
 #[test_case(true, false; "identifier last")]
@@ -80,6 +87,18 @@ fn partial_witness_compatibility(reverse: bool, nested: bool) {
     assert_eq!(conflict.kind, Kind::IncompatibleShape("b#P".into()));
 }
 
+#[test_case(false, MISSING_MEMBER, EXPLICIT_MEMBER, "", 2; "inherited member first")]
+#[test_case(true, MISSING_MEMBER, EXPLICIT_MEMBER, "", 2; "inherited member last")]
+#[test_case(false, MISSING_ERROR, EXPLICIT_ERROR, "", 2; "inherited error first")]
+#[test_case(true, MISSING_ERROR, EXPLICIT_ERROR, "", 2; "inherited error last")]
+#[test_case(false, INDIRECT_MEMBER, EXPLICIT_MEMBER, "", 2; "transitive member first")]
+#[test_case(true, INDIRECT_MEMBER, EXPLICIT_MEMBER, "", 2; "transitive member last")]
+#[test_case(false, INDIRECT_ERROR, EXPLICIT_ERROR, "", 2; "transitive error first")]
+#[test_case(true, INDIRECT_ERROR, EXPLICIT_ERROR, "", 2; "transitive error last")]
+#[test_case(false, MISSING_MEMBER, "structure S with [M] {x:Other}", "S", 2; "other member last")]
+#[test_case(true, MISSING_MEMBER, "structure S with [M] {x:Other}", "S", 2; "other member first")]
+#[test_case(false, MISSING_ERROR, "operation S with [M] { errors:[Other] }", "S", 2; "other error last")]
+#[test_case(true, MISSING_ERROR, "operation S with [M] { errors:[Other] }", "S", 2; "other error first")]
 #[test_case(false, "operation O {}", "operation O {errors:[Missing]}", "O", 1; "missing error last")]
 #[test_case(true, "operation O {}", "operation O {errors:[Missing]}", "O", 1; "missing error first")]
 #[test_case(false, "structure S {x:X}", "structure S {x:Y}", "S", 2; "different members forward")]
@@ -231,15 +250,22 @@ fn partial_witness_does_not_rebind_to_prelude(reverse: bool, identifiers: bool) 
     assert_eq!(conflict.kind, Kind::IncompatibleShape("example#P".into()));
 }
 
-#[test_case(false, "Integer"; "same explicit target last")]
-#[test_case(true, "Integer"; "same explicit target first")]
-#[test_case(false, "String"; "different explicit target last")]
-#[test_case(true, "String"; "different explicit target first")]
-fn rejected_identifier_elision_matches_known_target(reverse: bool, target: &str) {
-    let resource = format!("{HEADER}resource R {{identifiers: {{id: Integer}}}}");
+#[test_case(false, "Integer", ""; "same explicit target last")]
+#[test_case(true, "Integer", ""; "same explicit target first")]
+#[test_case(false, "String", ""; "different explicit target last")]
+#[test_case(true, "String", ""; "different explicit target first")]
+#[test_case(false, "Integer", "with [M]"; "same retained target last")]
+#[test_case(true, "Integer", "with [M]"; "same retained target first")]
+#[test_case(false, "String", "with [M]"; "different retained target last")]
+#[test_case(true, "String", "with [M]"; "different retained target first")]
+fn rejected_identifier_elision_matches_known_target(reverse: bool, target: &str, mixin: &str) {
+    let resource = format!(
+        "{HEADER}resource R {{identifiers: {{id: Integer}}}}\n@mixin structure M {{id: Integer}}"
+    );
     let base = parse_document(&resource).unwrap();
-    let elided = parse_document(&format!("{HEADER}structure S for R {{$id}}")).unwrap();
-    let explicit = parse_document(&format!("{HEADER}structure S {{id: {target}}}")).unwrap();
+    let elided = parse_document(&format!("{HEADER}structure S for R {mixin} {{$id}}")).unwrap();
+    let explicit =
+        parse_document(&format!("{HEADER}structure S {mixin} {{id: {target}}}")).unwrap();
     let mut files = [
         ("elided", &elided),
         ("explicit", &explicit),
@@ -270,6 +296,13 @@ fn rejected_identifier_elision_matches_known_target(reverse: bool, target: &str)
             invalid.kind.to_string()
         );
     } else {
+        let conflicts = if mixin.is_empty() {
+            conflicts
+        } else {
+            let (failure, rest) = conflicts.split_first().unwrap();
+            assert_eq!(failure.kind, Kind::MixinConflict("example#S$id".into()));
+            rest
+        };
         let [conflict] = conflicts else {
             panic!("{report:?}")
         };
