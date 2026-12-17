@@ -32,7 +32,8 @@ pub type Traits = BTreeMap<String, MetadataValue>;
 /// A model assembled from one or more Smithy documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
-    /// User declarations keyed by absolute shape ID.
+    /// Assembled shapes keyed by absolute shape ID, including generated inline
+    /// lists and maps marked with `smithy.api#synthetic`.
     pub shapes: BTreeMap<String, ResolvedShape>,
     /// Model-wide metadata keyed by literal name.
     pub metadata: BTreeMap<String, MetadataValue>,
@@ -145,7 +146,8 @@ impl Model {
         self.shapes.get(id).map(ResolvedShape::keyword)
     }
 
-    /// Visit metadata by key, then user shapes by absolute ID.
+    /// Visit metadata by key, then all shapes by absolute ID. Generated inline
+    /// lists and maps are passed to [`ModelVisitor::visit_aggregate`].
     ///
     /// # Errors
     /// Stops at and returns the first visitor error.
