@@ -672,6 +672,46 @@ fn repeated_service_closures_report_each_conflicting_owner_once(owners: &str, ex
     }
 }
 
+#[test_case("read", "", "missing", true; "read lacks readonly")]
+#[test_case("list", "", "missing", true; "list lacks readonly")]
+#[test_case("put", "", "missing", true; "put lacks idempotent")]
+#[test_case("delete", "", "missing", true; "delete lacks idempotent")]
+#[test_case("update", "@readonly", "missing", true; "update forbids readonly")]
+#[test_case("create", "@readonly", "missing", true; "create forbids readonly")]
+#[test_case("read", "", "", true; "empty identifier does not suppress lifecycle")]
+#[test_case("read", "@readonly", "missing", false; "valid read avoids missing identifier cascade")]
+#[test_case("put", "@idempotent", "missing", false; "valid put avoids missing identifier cascade")]
+#[test_case("list", "@readonly", "missing", false; "valid list avoids inherited identifier cascade")]
+fn checks_lifecycle_despite_invalid_identifier(
+    role: &'static str,
+    traits: &str,
+    name: &str,
+    invalid_lifecycle: bool,
+) {
+    let source = format!(
+        r#"{HEADER}resource Parent {{identifiers: {{id: String}} resources: [R]}}
+resource R {{identifiers: {{id: String local: String}} {role}: Get}}
+{traits} operation Get {{
+    input: In
+}}
+structure In {{@required @resourceIdentifier("{name}") alias: String}}"#
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("lifecycle", &doc)]);
+    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    let field = if name.is_empty() { "alias" } else { name };
+    assert!(kinds.contains(&DiagnosticKind::InvalidResourceField(field.into())));
+    assert_eq!(
+        kinds.contains(&DiagnosticKind::InvalidRelationship {
+            property: role,
+            target: "ns#Get".into(),
+        }),
+        invalid_lifecycle,
+        "{kinds:?}"
+    );
+    assert_eq!(kinds.len(), 1 + usize::from(invalid_lifecycle));
+}
+
 #[test_case("\"\""; "empty identifier")]
 #[test_case("42"; "non-string identifier")]
 fn invalid_explicit_name_reports_only_the_member(value: &str) {
