@@ -425,7 +425,8 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         files,
         &bindings,
         &mut effective_origins,
-    );
+        emit,
+    )?;
     applications.check_definitions(&resolver.model, emit)?;
     let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
     let target::Resolver {

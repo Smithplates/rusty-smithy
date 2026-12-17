@@ -61,10 +61,10 @@ impl<'a> Binding<'a> {
     pub(super) fn target<E>(
         &self,
         resolver: &Resolver<'_, '_>,
+        owner: &str,
         name: &str,
         inherited: bool,
-        source: &str,
-        span: &Range<usize>,
+        location: (&str, &Range<usize>),
         emit: &mut Emit<'_, E>,
     ) -> Result<Option<String>, E> {
         let (resource, related) = match self {
@@ -100,13 +100,24 @@ impl<'a> Binding<'a> {
                 first: a.clone(),
                 second: b.clone(),
             },
-            (Some(target), _) | (_, Some(target)) => return Ok(Some(target.clone())),
+            (Some(target), _) | (_, Some(target)) => {
+                if !resolver
+                    .model
+                    .traits
+                    .get(target)
+                    .is_some_and(|traits| is_private_from(traits, target, owner))
+                {
+                    return Ok(Some(target.clone()));
+                }
+                Kind::PrivateTarget(target.clone())
+            }
             // Entity validation reports invalid fields at the resource declaration.
             (None, None) if inherited || identifier.is_some() || property.is_some() => {
                 return Ok(None);
             }
             (None, None) => Kind::MissingElision(name.into()),
         };
+        let (source, span) = location;
         emit(Diagnostic {
             kind,
             primary: SourceRange::new(source, span),

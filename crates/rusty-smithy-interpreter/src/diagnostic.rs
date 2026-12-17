@@ -78,7 +78,7 @@ pub enum DiagnosticKind {
     UnknownImport(String),
     /// Relationship targeting an undefined shape.
     UnknownTarget(String),
-    /// A service or resource directly targets a private shape in another namespace.
+    /// A relationship or elided member targets a private shape in another namespace.
     PrivateTarget(String),
     /// Invalid service or resource relationship.
     InvalidRelationship {
@@ -141,6 +141,8 @@ pub enum DiagnosticKind {
     InvalidRecursion(String),
     /// Cyclic mixin dependency.
     MixinCycle(String),
+    /// Effective markers and member targets do not stabilize in a dependency cycle.
+    UnstableMixinTargets(String),
     /// The referenced shape is not marked with `@mixin`.
     NotAMixin(String),
     /// Mixin and consuming shape have different types.
@@ -312,6 +314,12 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::InvalidRecursion(id) => write!(f, "invalid shape recursion in {id}"),
             Self::MixinCycle(id) => write!(f, "cyclic mixin dependency on {id}"),
+            Self::UnstableMixinTargets(id) => {
+                write!(
+                    f,
+                    "cyclic elision and mixin targets are inconsistent at {id}"
+                )
+            }
             Self::NotAMixin(id) => write!(f, "{id} is not a mixin"),
             Self::MixinKind(id) => write!(f, "incompatible mixin type for {id}"),
             Self::MixinConflict(id) => write!(f, "conflicting mixin member {id}"),

@@ -391,6 +391,44 @@ fn links_invalid_resource_declaration(body: &str, severity: Severity) {
     assert_eq!(&other[related.span.clone()], "R");
 }
 
+#[test_case("ns", "structure S for data#R {$id}", "identifiers", "@private string Key"; "cross namespace identifier")]
+#[test_case("ns", "operation S {input := for data#R {$id}}", "identifiers", "@private string Key"; "cross namespace inline input")]
+#[test_case(
+    "ns", "@mixin structure Fields {id: String}\nstructure S for data#R with [Fields] {$id}", "properties",
+    "@mixin @private structure Base {}\nstructure Key with [Base] {}";
+    "cross namespace inherited private property"
+)]
+#[test_case("data", "structure S for data#R {$id}", "identifiers", "@private string Key"; "same namespace private target")]
+fn checks_elided_target_visibility(namespace: &str, body: &str, role: &str, definition: &str) {
+    let source = format!("namespace {namespace}\n{body}");
+    let api = parse_document(&source).unwrap();
+    let read = if role == "properties" {
+        "read: Read"
+    } else {
+        ""
+    };
+    let data = parse_document(&format!(
+        "namespace data\n{definition}\nresource R {{{role}: {{id: Key}} {read}}}\n\
+         @readonly operation Read {{output := {{id: Key}}}}"
+    ))
+    .unwrap();
+    let files = [("api", &api), ("data", &data)];
+    if namespace == "data" {
+        let model = assemble(&files).unwrap();
+        assert_eq!(model.shapes["data#S"].members()[0].target, "data#Key");
+    } else {
+        let report = assemble_with_diagnostics(&files);
+        assert!(report.model.is_none(), "{report:?}");
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(finding.kind, Kind::PrivateTarget("data#Key".into()));
+        assert_eq!(finding.primary.source, "api");
+        assert_eq!(&source[finding.primary.span.clone()], "$id");
+        assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+    }
+}
+
 #[test_case("structure S with [A B]", "B"; "two inherited targets")]
 #[test_case("structure S with [B A]", "A"; "reversed inherited targets")]
 #[test_case("structure S for R with [B]", "B"; "resource and mixin")]
@@ -476,6 +514,66 @@ fn inherited_input_is_not_a_resource_elision_candidate() {
     );
     assert_eq!(unused.kind, Kind::InvalidResourceField("id".into()));
     assert_eq!(&source[finding.primary.span.clone()], "Input");
+    assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+}
+
+#[test]
+fn chained_inherited_input_is_not_a_resource_elision_candidate() {
+    let source = format!(
+        "{HEADER}@mixin @input structure Mark {{id: String}}\n\
+         structure Input with [Mark] {{}}\n\
+         resource A {{properties: {{id: Input}}}}\n\
+         structure Derived for A with [Mark] {{$id}}\n\
+         resource B {{properties: {{id: Derived}}}}\n\
+         @mixin structure Fields {{id: String}}\n\
+         structure S for B with [Fields] {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none(), "{report:?}");
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(&source[error.span.clone()], "Input");
+    assert_eq!(error.span, report.diagnostics[0].primary.span);
+    assert!(report.diagnostics.iter().any(|finding| matches!(
+        &finding.kind,
+        Kind::InvalidRelationship { property: "properties", target }
+            if target == "ns#Derived" && &source[finding.primary.span.clone()] == "Derived"
+    )));
+    assert!(!report.diagnostics.iter().any(|finding| matches!(
+        finding.kind,
+        Kind::ConflictingElision { .. } | Kind::MissingElision(_)
+    )));
+}
+
+#[test]
+fn recursive_resource_property_converges() {
+    let doc = parse_document(&format!(
+        "{HEADER}resource R {{properties: {{id: S}} read: Read}}\n\
+         @readonly operation Read {{output := {{id: S}}}}\n\
+         @mixin @sensitive structure Fields {{}}\n\
+         structure S for R with [Fields] {{$id}}"
+    ))
+    .unwrap();
+    let model = assemble(&[("api", &doc)]).unwrap();
+    assert_eq!(model.shapes["ns#S"].members()[0].target, "ns#S");
+    assert!(model.traits["ns#S"].contains_key("smithy.api#sensitive"));
+}
+
+#[test]
+fn inconsistent_marker_cycle_terminates() {
+    let source = format!(
+        "{HEADER}@mixin @input structure Fields {{id: Integer}}\n\
+         resource R {{identifiers: {{id: String}} properties: {{id: S}}}}\n\
+         structure S for R with [Fields] {{$id}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none(), "{report:?}");
+    let finding = &report.diagnostics[0];
+    assert_eq!(finding.kind, Kind::UnstableMixinTargets("ns#S".into()));
+    assert_eq!(&source[finding.primary.span.clone()], "S");
     assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
 }
 

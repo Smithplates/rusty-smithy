@@ -81,7 +81,7 @@ impl<'a> Resolver<'a, '_> {
                     .declarations
                     .get(id)
                     .is_some_and(|d| d.inherited.contains_key(name.as_str()));
-                let target = binding.target(self, name, inherited, source, span, emit)?;
+                let target = binding.target(self, id, name, inherited, (source, span), emit)?;
                 if target.is_none() && inherited {
                     // The mixin pass supplies the effective slot, target and inherited traits.
                     continue;

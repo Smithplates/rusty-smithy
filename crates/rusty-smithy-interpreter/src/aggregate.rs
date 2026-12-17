@@ -252,14 +252,26 @@ impl Model {
     }
 }
 
-// Iterative Kosaraju traversal. Only cyclic components are errors; a
-// required path leading into one does not make the prefix a cycle.
 fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet<&'a str>) {
+    for component in dependency_components(edges) {
+        let root = component[0];
+        if component.len() > 1 || edges.get(root).is_some_and(|next| next.contains(&root)) {
+            invalid.extend(component);
+        }
+    }
+}
+
+// Iterative Kosaraju traversal. Return components with dependencies first.
+pub(super) fn dependency_components<'a>(
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+) -> Vec<Vec<&'a str>> {
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut visited = HashSet::new();
     let mut finished = Vec::new();
     let mut stack = Vec::new();
-    for &root in edges.keys() {
+    let mut roots: Vec<_> = edges.keys().copied().collect();
+    roots.sort_unstable();
+    for root in roots {
         stack.push((root, false));
         while let Some((id, leaving)) = stack.pop() {
             if leaving {
@@ -275,13 +287,13 @@ fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet
             }
         }
     }
-    let mut component = Vec::new();
+    let mut components = Vec::new();
     let mut pending = Vec::new();
     for root in finished.into_iter().rev() {
         if !visited.contains(root) {
             continue;
         }
-        component.clear();
+        let mut component = Vec::new();
         pending.push(root);
         while let Some(id) = pending.pop() {
             if visited.remove(id) {
@@ -291,8 +303,8 @@ fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet
                 }
             }
         }
-        if component.len() > 1 || edges.get(root).is_some_and(|next| next.contains(&root)) {
-            invalid.extend(component.iter().copied());
-        }
+        components.push(component);
     }
+    components.reverse();
+    components
 }
