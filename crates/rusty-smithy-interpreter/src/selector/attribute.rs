@@ -45,9 +45,8 @@ enum Part<'a> {
         error_absent: bool,
     },
     NonErrorKey,
-    Tags,
-    EnumField,
-    Deprecated,
+    EnumTags,
+    Boolean(bool),
     UnknownNode,
     Node(&'a Value),
     Length(usize),
@@ -120,7 +119,7 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 
 impl Part<'_> {
     fn has_unknown_text(self) -> bool {
-        matches!(self, Self::UnknownText | Self::EnumField) || self.has_nonempty_unknown_text()
+        matches!(self, Self::UnknownText) || self.has_nonempty_unknown_text()
     }
 
     fn has_nonempty_unknown_text(self) -> bool {
@@ -190,18 +189,7 @@ impl Part<'_> {
         }
     }
 
-    fn optional_enum_field(key: &Segment<'_>) -> Option<Self> {
-        match key {
-            Segment::Name("documentation") => Some(Self::UnknownText),
-            Segment::Values => Some(Self::EnumField),
-            Segment::Name("deprecated") => Some(Self::Deprecated),
-            Segment::Name("tags") => Some(Self::Tags),
-            Segment::Keys => Some(Self::UnknownIdentifier),
-            _ => None,
-        }
-    }
-
-    fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>) {
+    fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>, optional: &mut Vec<Self>) {
         use Segment::{Keys, Length, Name, Values};
 
         match (self, key) {
@@ -220,7 +208,7 @@ impl Part<'_> {
             (Self::PartialId(None), Length) => out.push(Self::UnknownLength(3)),
             (
                 Self::EnumList
-                | Self::Tags
+                | Self::EnumTags
                 | Self::NonemptyText
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace,
@@ -228,20 +216,18 @@ impl Part<'_> {
             ) => {
                 out.push(Self::UnknownLength(1));
             }
-            (Self::EnumList, Values) => out.push(Self::EnumEntry),
-            (Self::EnumEntry, Length) => out.push(Self::UnknownLength(2)),
-            (Self::EnumEntry, Keys) => out.extend([Self::Text("name"), Self::Text("value")]),
-            (Self::EnumEntry, Name("name")) => out.push(Self::UnknownIdentifier),
-            (Self::EnumEntry, Values | Name("value")) => out.push(Self::NonemptyText),
-            (Self::UnknownText | Self::OptionalTraits { .. } | Self::UnknownNode, Length) => {
+            (Self::UnknownText | Self::UnknownNode, Length) => {
                 out.push(Self::UnknownLength(0));
             }
+            (Self::EnumList, Values) => out.push(Self::EnumEntry),
+            (Self::EnumTags, Values) | (Self::UnknownNode, Keys) => out.push(Self::UnknownText),
+            (Self::EnumEntry, key) => Self::project_enum_entry(key, out, optional),
             (Self::PartialId(Some(_)), Name("member")) | (Self::PartialId(None), Name("name")) => {
                 out.push(Self::UnknownIdentifier);
             }
             (Self::PartialId(None), Name("namespace")) => out.push(Self::UnknownNamespace),
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
-                Self::Id(owner).descend(key, out);
+                Self::Id(owner).descend(key, out, optional);
             }
             (Self::Node(Value::String(value)), Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
@@ -265,8 +251,7 @@ impl Part<'_> {
                     Self::PartialId(None)
                 });
             }
-            (Self::NonErrorKey, _) => Self::PartialId(None).descend(key, out),
-            (Self::UnknownNode, Keys) | (Self::Tags, Values) => out.push(Self::UnknownText),
+            (Self::NonErrorKey, _) => Self::PartialId(None).descend(key, out, optional),
             (Self::OptionalTraits { .. }, Name(id)) if id.contains('$') => {}
             (Self::OptionalTraits { .. } | Self::UnknownNode, Values | Name(_)) => {
                 out.push(Self::UnknownNode);
@@ -303,6 +288,35 @@ impl Part<'_> {
                 );
             }
             _ => {}
+        }
+    }
+
+    fn project_enum_entry(key: &Segment<'_>, out: &mut Vec<Self>, optional: &mut Vec<Self>) {
+        use Segment::{First, Keys, Length, Name, Values};
+
+        // Each entry has an identifier and a nonempty wire value.
+        match key {
+            Length => {
+                out.push(Self::UnknownLength(2));
+                return;
+            }
+            First => return,
+            Keys => out.extend([Self::Text("name"), Self::Text("value")]),
+            Values | Name("value") => out.push(Self::NonemptyText),
+            Name("name") => out.push(Self::UnknownIdentifier),
+            Name(_) => {}
+        }
+        for (field, part) in [
+            ("documentation", Self::UnknownText),
+            ("deprecated", Self::Boolean(true)),
+            ("tags", Self::EnumTags),
+        ] {
+            match key {
+                Keys => optional.push(Self::Text(field)),
+                Values => optional.push(part),
+                Name(name) if *name == field => optional.push(part),
+                _ => {}
+            }
         }
     }
 }
@@ -536,106 +550,109 @@ impl Attribute<'_> {
             }
             _ => None,
         };
-        self.matches_path(first, path, optional)
+        self.matches_path(
+            first.into_iter().collect(),
+            path,
+            optional.into_iter().collect(),
+        )
     }
 
     fn matches_path<'a>(
         &self,
-        first: Option<Part<'a>>,
+        mut parts: Vec<Part<'a>>,
         path: &[Segment<'_>],
-        mut optional: Option<Part<'a>>,
+        mut optional: Vec<Part<'a>>,
     ) -> Option<bool> {
-        let mut parts: Vec<_> = first.into_iter().collect();
         // Property lookups preserve a projection until (first) consumes it.
         let mut projected = false;
-        for key in path {
+        for (index, key) in path.iter().enumerate() {
             if projected && matches!(key, Segment::First) {
                 parts.truncate(1);
                 parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
-                // A required entry guarantees a result, not its identity.
-                // Only an unfiltered node can be a leading null.
-                if let Some(other) = optional {
-                    if matches!(other, Part::UnknownNode) {
-                        parts.clear();
-                    } else {
-                        parts.fill(other);
-                    }
+                if !parts.is_empty() && !optional.is_empty() {
+                    // An optional entry can displace the first required one.
+                    // Compare each candidate with the same remaining path.
+                    let tail = &path[index + 1..];
+                    let required = self.matches_path(parts, tail, Vec::new())?;
+                    return optional
+                        .into_iter()
+                        .all(|part| {
+                            let outcome = if matches!(part, Part::UnknownNode) {
+                                self.matches_path(Vec::new(), tail, vec![part])
+                            } else {
+                                self.matches_path(vec![part], tail, Vec::new())
+                            };
+                            outcome == Some(required)
+                        })
+                        .then_some(required);
                 }
                 projected = false;
                 continue;
             }
             projected |= matches!(key, Segment::Keys | Segment::Values);
             let mut next = Vec::new();
-            if let Some(other) = optional {
-                if matches!(other, Part::EnumField) {
-                    // Only tags can yield elements. A Boolean has no length.
-                    optional = match key {
-                        Segment::Values => Some(Part::UnknownText),
-                        Segment::Length => Some(Part::UnknownLength(0)),
-                        _ => None,
-                    };
-                } else {
-                    other.descend(key, &mut next);
-                    optional = next.pop();
-                }
+            let mut next_optional = Vec::new();
+            // Children of an optional field are optional too.
+            for value in optional {
+                value.descend(key, &mut next_optional, &mut next);
             }
+            next_optional.append(&mut next);
             for value in parts {
-                if optional.is_none() && matches!(value, Part::EnumEntry) {
-                    optional = Part::optional_enum_field(key);
-                }
-                value.descend(key, &mut next);
+                value.descend(key, &mut next, &mut next_optional);
             }
             parts = next;
+            optional = next_optional;
         }
-        self.matches_parts(&parts, optional)
+        self.matches_parts(&parts, &optional)
     }
 
-    fn matches_parts(&self, parts: &[Part<'_>], optional: Option<Part<'_>>) -> Option<bool> {
+    fn matches_parts(&self, parts: &[Part<'_>], optional: &[Part<'_>]) -> Option<bool> {
         if self.operator == "?=" {
             let present = self.values.contains(&"true");
             if !parts.is_empty() {
                 return Some(present);
             }
             let absent = self.values.contains(&"false");
-            return (optional.is_none() || present == absent).then_some(absent);
+            return (optional.is_empty() || present == absent).then_some(absent);
         }
-        if let [part] = parts
-            && part.has_unknown_text()
-        {
-            return self.bound_match(*part);
-        }
-        let matched = match self.operator {
-            "" => !parts.is_empty(),
-            _ => parts.iter().any(|part| match part {
-                Part::Node(Value::Number(s))
-                    if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
-                        && is_valid_number(s) =>
-                {
-                    self.compare(&metadata::number_text(s))
-                }
-                Part::Id(s) | Part::Text(s) => self.compare(s),
-                Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
-                Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) | Part::EnumList | Part::EnumEntry => false,
-                part if part.has_unknown_text() => self.bound_match(*part) == Some(true),
-                Part::Length(n) => self.compare(&n.to_string()),
-                _ => self.compare(""),
-            }),
-        };
-        if !matched && let Some(other) = optional {
-            // Optional entries can rescue a miss only if their bounds allow it.
-            if other.has_unknown_text() {
-                return self.bound_match(other).filter(|matched| !matched);
+        let mut uncertain = false;
+        for part in parts {
+            match self.compare_part(part) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => uncertain = true,
             }
-            if matches!(other, Part::Deprecated)
-                && !self.operator.is_empty()
-                && !self.compare("true")
+        }
+        // Other traits can supply additional keys, values and fields.
+        (!uncertain
+            && optional
+                .iter()
+                .all(|part| self.compare_part(part) == Some(false)))
+        .then_some(false)
+    }
+
+    fn compare_part(&self, part: &Part<'_>) -> Option<bool> {
+        if self.operator.is_empty() {
+            return Some(true);
+        }
+        Some(match part {
+            Part::Node(Value::Number(s))
+                if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
+                    && is_valid_number(s) =>
             {
-                return Some(false);
+                self.compare(&metadata::number_text(s))
             }
-            return None;
-        }
-        Some(matched)
+            Part::Id(s) | Part::Text(s) => self.compare(s),
+            Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
+            Part::Boolean(b) | Part::Node(Value::Boolean(b)) => {
+                self.compare(if *b { "true" } else { "false" })
+            }
+            Part::Node(Value::Null) => false,
+            Part::UnknownNode | Part::OptionalTraits { .. } => return None,
+            part if part.has_unknown_text() => return self.bound_match(*part),
+            Part::Length(n) => self.compare(&n.to_string()),
+            _ => self.compare(""),
+        })
     }
 
     fn compare(&self, text: &str) -> bool {
