@@ -84,13 +84,14 @@ structure Input {{ @mark value: {target} }}
 #[test_case(false; "string key first")]
 #[test_case(true; "integer key first")]
 fn reused_inline_maps_check_their_local_key_kind(reverse: bool) {
-    let body = "structure S {field: {Key: String}}";
-    let valid = fixture(
-        &format!("namespace example\nstring Key\n{body}"),
-        &["{Key: String}"],
-    );
-    let source = format!("namespace example\ninteger Key\n{body}");
-    let invalid = fixture(&source, &["{Key: String}"]);
+    let document = |kind: &str| {
+        format!(
+            "$version: \"2.1\"\nnamespace example\n{kind} Key\nstructure S {{field: {{Key: String}}}}"
+        )
+    };
+    let valid = parse_document(&document("string")).unwrap();
+    let source = document("integer");
+    let invalid = parse_document(&source).unwrap();
     let mut files = [("valid", &valid), ("invalid", &invalid)];
     assert!(assemble(&files[..1]).is_ok());
     let invalid_alone = assemble(&files[1..]).unwrap_err();
