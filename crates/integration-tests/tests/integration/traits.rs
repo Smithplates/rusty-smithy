@@ -493,6 +493,23 @@ fn applies_before_definition_and_resolves_argument_in_applying_file() {
 }
 
 #[test]
+fn resolves_imported_root_and_member_in_trait_arguments() {
+    let caller = parse_document(&format!(
+        "{HEADER}use defs#Data\n@trait document note\n@note([Data, Data$field]) string S"
+    ))
+    .unwrap();
+    let defs = parse_document("namespace defs\nstructure Data { field: String }").unwrap();
+    let model = assemble(&[("caller", &caller), ("defs", &defs)]).unwrap();
+    assert_eq!(
+        model.traits["example.traits#S"]["example.traits#note"],
+        Value::Array(vec![
+            Value::String("defs#Data".into()),
+            Value::String("defs#Data$field".into()),
+        ])
+    );
+}
+
+#[test]
 fn conflicting_documentation_reports_both_sources() {
     let first = format!("{HEADER}/// café\nstring S");
     let second = format!("{HEADER}apply S @documentation(\"other\")");
@@ -816,6 +833,19 @@ fn diagnoses_imported_private_prelude_applications(
         DiagnosticKind::UnknownTraitValueTarget("defs#Missing".into()),
     ];
     "unresolved imported argument"
+)]
+#[test_case(
+    "defs#Missing", "@note(Missing$field)", "Missing$field", &[
+        DiagnosticKind::UnknownImport("defs#Missing".into()),
+        DiagnosticKind::UnknownTraitValueTarget("defs#Missing$field".into()),
+    ];
+    "qualified argument with unresolved import"
+)]
+#[test_case(
+    "defs#Data", "@note(Data$field)", "Data$field", &[
+        DiagnosticKind::UnknownTraitValueTarget("defs#Data$field".into()),
+    ];
+    "missing member of resolved import"
 )]
 #[test_case(
     "smithy.api#TraitDiffRule", "@note(TraitDiffRule)", "TraitDiffRule", &[

@@ -91,12 +91,14 @@ pub(super) fn resolve<'a>(
     if id.root.contains('#') {
         return (value.to_owned(), id.exists(declarations, scope), None);
     }
-    let (mut root, _, import) = resolve_relative_root(id.root, namespace, imports, declarations);
-    let exists = ShapeId {
-        root: &root,
-        member: id.member,
-    }
-    .exists(declarations, scope);
+    let (mut root, kind, import) = resolve_relative_root(id.root, namespace, imports, declarations);
+    let exists = kind.is_some()
+        && (id.member.is_none()
+            || ShapeId {
+                root: &root,
+                member: id.member,
+            }
+            .exists(declarations, scope));
     if let Some(member) = id.member {
         root.push('$');
         root.push_str(member);
