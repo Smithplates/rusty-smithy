@@ -78,11 +78,14 @@ struct MissingEdge<'a> {
     kind: TargetKind,
 }
 
-fn is_selected_label(label: &str, labels: &[&str]) -> bool {
+pub(super) fn is_selected_label(kind: &str, label: &str, labels: &[&str]) -> bool {
     if labels.is_empty() {
         label != "trait"
     } else {
         labels.contains(&label)
+            || (kind == "resource"
+                && labels.contains(&"instanceOperation")
+                && matches!(label, "operation" | "read" | "update" | "delete" | "put"))
     }
 }
 
@@ -119,9 +122,17 @@ impl Vertex<'_> {
         reverse: bool,
         labels: &'a [&str],
     ) -> impl Iterator<Item = usize> + 'a {
+        // Java's deprecated bound selector follows incoming resource
+        // bindings in both directions, never ordinary operation bindings.
+        let owners = (self.kind == "resource" && labels.contains(&"bound"))
+            .then_some(&self.reverse)
+            .into_iter()
+            .flatten()
+            .filter(|(label, _)| *label == "resource");
         self.edges(reverse)
             .iter()
-            .filter(move |(label, _)| is_selected_label(label, labels))
+            .filter(move |(label, _)| is_selected_label(self.kind, label, labels))
+            .chain(owners)
             .map(|&(_, index)| index)
     }
 }
@@ -161,6 +172,16 @@ impl<'a> Graph<'a> {
             }
         }
         for (id, shape) in &model.shapes {
+            if let Some(parents) = model.mixins.get(id) {
+                for parent in parents {
+                    graph.relationship(
+                        graph.ids[id],
+                        "mixin",
+                        parent,
+                        TargetKind::Shape(shape.keyword()),
+                    );
+                }
+            }
             graph.connect(id, shape);
         }
         for index in 0..graph.nodes.len() {

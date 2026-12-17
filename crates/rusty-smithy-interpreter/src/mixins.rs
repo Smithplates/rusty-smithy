@@ -37,6 +37,19 @@ pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_>
         .collect()
 }
 
+pub(super) fn direct_parents(parents: &Parents<'_>) -> BTreeMap<String, Vec<String>> {
+    parents
+        .iter()
+        .filter(|(_, edges)| !edges.is_empty())
+        .map(|(&id, edges)| {
+            (
+                id.to_owned(),
+                edges.iter().map(|edge| edge.id.to_owned()).collect(),
+            )
+        })
+        .collect()
+}
+
 pub(super) fn distinct(parents: &[String]) -> Vec<Parent<'_>> {
     let mut seen = HashSet::new();
     parents
@@ -681,11 +694,83 @@ pub(super) fn inherit_shape_traits(
             &sources.origins,
             &mut sources.defaults,
         );
-        inherited.apply(id, traits, &mut sources.origins);
+        inherited.apply(id, traits, sources);
     }
 }
 
 impl Model {
+    /// Whether a direct mixin supplies this effective member.
+    #[must_use]
+    pub fn is_inherited_member(&self, id: &str, name: &str) -> bool {
+        self.mixins.contains_key(id) && self.inherited.contains_key(&format!("{id}${name}"))
+    }
+
+    /// Applications introduced by a declaration or `apply`, including explicit overrides.
+    pub fn introduced_traits<'a>(
+        &'a self,
+        target: &str,
+    ) -> impl Iterator<Item = (&'a String, &'a Value)> + use<'a> {
+        let inherited = self.inherited.get(target);
+        self.traits
+            .get(target)
+            .into_iter()
+            .flatten()
+            .filter(move |(id, _)| !inherited.is_some_and(|names| names.contains(*id)))
+    }
+
+    /// Check that retained relationships reproduce the effective model.
+    ///
+    /// # Errors
+    /// Returns the first expansion error or inconsistent consumer.
+    pub fn validate_mixins(&self) -> Result<(), Kind> {
+        for id in self.introduced_bindings.keys() {
+            if !self.mixins.contains_key(id) {
+                return Err(Kind::MixinConflict(id.clone()));
+            }
+        }
+        if self.mixins.is_empty() && self.inherited.is_empty() {
+            return self.validate_mixin_traits();
+        }
+        // Replay only introduced applications. Effective members already occupy
+        // their inherited slots; composition checks their targets and order.
+        let mut replay = Self {
+            shapes: self.shapes.clone(),
+            traits: self.traits.clone(),
+            ..Self::default()
+        };
+        for (id, local) in &self.introduced_bindings {
+            let Some(shape) = replay.shapes.get_mut(id) else {
+                return Err(Kind::MixinConflict(id.clone()));
+            };
+            shape.clone_from(local);
+        }
+        for (target, names) in &self.inherited {
+            if let Some(values) = replay.traits.get_mut(target) {
+                values.retain(|key, _| !names.contains(key));
+                if values.is_empty() {
+                    drop(replay.traits.remove(target));
+                }
+            }
+        }
+        replay.expand_mixins_in_place(&self.mixins)?;
+        for id in self.mixins.keys() {
+            if replay.mixins.get(id) != self.mixins.get(id)
+                || replay.shapes.get(id) != self.shapes.get(id)
+                || replay.introduced_bindings.get(id) != self.introduced_bindings.get(id)
+            {
+                return Err(Kind::MixinConflict(id.clone()));
+            }
+        }
+        for target in self.inherited.keys().chain(replay.inherited.keys()) {
+            if replay.inherited.get(target) != self.inherited.get(target)
+                || replay.traits.get(target) != self.traits.get(target)
+            {
+                return Err(Kind::MixinConflict(target.clone()));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate mixin markers without expanding the model.
     ///
     /// # Errors
@@ -710,11 +795,14 @@ impl Model {
         let mut staged = Self {
             shapes: self.shapes.clone(),
             traits: self.traits.clone(),
-            metadata: BTreeMap::new(),
+            ..Self::default()
         };
         staged.expand_mixins_in_place(parents)?;
         self.shapes = staged.shapes;
         self.traits = staged.traits;
+        self.mixins = staged.mixins;
+        self.inherited = staged.inherited;
+        self.introduced_bindings = staged.introduced_bindings;
         Ok(())
     }
 
@@ -765,6 +853,8 @@ impl Model {
             )?;
             self.inherit_member_traits(id, &inheritance, &mut sources);
         }
+        self.mixins = direct_parents(&parents);
+        self.inherited = sources.inherited;
         self.infer_enum_values(&sources.defaults.failed_enum_values, &HashSet::new());
         Ok(())
     }
@@ -972,10 +1062,24 @@ impl Model {
                 fields.push(field.clone());
             }
         }
+        if !inheritance.parents.is_empty() {
+            self.retain_bindings(id);
+        }
         if let Some(shape) = self.shapes.get_mut(id) {
             apply_inherited_fields(shape, service, errors, fields);
         }
         Ok(inheritance)
+    }
+
+    fn retain_bindings(&mut self, id: &str) {
+        if let Some(shape @ (ResolvedShape::Service(_) | ResolvedShape::Operation(_))) =
+            self.shapes.get(id)
+        {
+            let _ = self
+                .introduced_bindings
+                .entry(id.into())
+                .or_insert_with(|| shape.clone());
+        }
     }
 
     pub(super) fn inherit_member_traits(
@@ -1040,7 +1144,7 @@ impl Model {
             })
             .collect();
         for (target, traits) in member_traits {
-            traits.apply(target, &mut self.traits, &mut sources.origins);
+            traits.apply(target, &mut self.traits, sources);
         }
     }
 }
@@ -1080,14 +1184,22 @@ impl InheritedApplications {
         self,
         target: impl Into<String>,
         traits: &mut BTreeMap<String, Traits>,
-        origins: &mut Origins,
+        sources: &mut ValidationSources,
     ) {
+        let target = target.into();
+        if !self.values.is_empty() || target.contains('$') {
+            sources
+                .inherited
+                .entry(target.clone())
+                .or_default()
+                .extend(self.values.keys().cloned());
+        }
         if self.values.is_empty() && self.locations.is_empty() {
             return;
         }
-        let target = target.into();
         if !self.locations.is_empty() {
-            origins
+            sources
+                .origins
                 .entry(target.clone())
                 .or_default()
                 .extend(self.locations);
@@ -1183,12 +1295,6 @@ fn merge_member_traits<'a>(
     let values = values.filter(|values| values.len() > 1 || !values.contains_key(MIXIN));
     let is_implicit = matches!(base, ResolvedShape::Enum(EnumKind::String, _))
         && !values.is_some_and(|traits| traits.contains_key(ENUM_VALUE));
-    if values.is_none() && !failed_default && !failed_enum {
-        if is_implicit && let Some(previous) = inherited.get_mut(&format!("{shape}${member}")) {
-            let _ = previous.remove(ENUM_VALUE);
-        }
-        return;
-    }
     let candidates = inherited.entry(format!("{shape}${member}")).or_default();
     if is_implicit {
         let _ = candidates.remove(ENUM_VALUE);

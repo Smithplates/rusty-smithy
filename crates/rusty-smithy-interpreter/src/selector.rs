@@ -896,12 +896,30 @@ impl Graph<'_> {
         target: usize,
     ) -> bool {
         // Stop estimating as soon as probing from the target is cheaper.
-        let mut budget = self.nodes[target].edges(!reverse).len();
+        let node = &self.nodes[target];
+        let incoming = node.edges(!reverse);
+        // `bound` always walks from resource to owner. Probe the owner's
+        // outgoing resource edges even for a forward selector.
+        let children = if labels.contains(&"bound") {
+            node.edges(false)
+        } else {
+            &[]
+        };
+        let mut budget = incoming.len() + children.len();
         for &i in starts {
-            let Some(left) = budget.checked_sub(self.nodes[i].edges(reverse).len() + 1) else {
-                return self.nodes[target]
-                    .neighbors(!reverse, labels)
-                    .any(|i| starts.contains(&i));
+            let source = &self.nodes[i];
+            let extra = if !reverse && labels.contains(&"bound") {
+                source.edges(true).len()
+            } else {
+                0
+            };
+            let Some(left) = budget.checked_sub(source.edges(reverse).len() + extra + 1) else {
+                return incoming.iter().any(|&(label, j)| {
+                    starts.contains(&j)
+                        && graph::is_selected_label(self.nodes[j].kind, label, labels)
+                }) || children.iter().any(|&(label, j)| {
+                    label == "resource" && self.nodes[j].kind == "resource" && starts.contains(&j)
+                });
             };
             budget = left;
         }
@@ -1228,19 +1246,10 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::{Graph, Model, References, constraint, parser};
-    use std::collections::BTreeMap;
-
-    fn empty_model() -> Model {
-        Model {
-            shapes: BTreeMap::new(),
-            traits: BTreeMap::new(),
-            metadata: BTreeMap::new(),
-        }
-    }
 
     #[test]
     fn broad_reference_selectors_share_a_bounded_output_cache() {
-        let model = empty_model();
+        let model = Model::default();
         let selectors: Vec<_> = (0..64)
             .map(|i| format!(":root(:not([id|name=Absent{i}]))"))
             .collect();
@@ -1258,7 +1267,7 @@ mod tests {
 
     #[test]
     fn generated_prelude_selectors_parse_and_evaluate() {
-        let model = empty_model();
+        let model = Model::default();
         let graph = Graph::new(&model, None);
         for node in &graph.nodes {
             if let Some(selector) = node.traits.as_deref().and_then(constraint) {

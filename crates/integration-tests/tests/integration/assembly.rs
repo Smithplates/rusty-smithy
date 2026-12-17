@@ -219,9 +219,7 @@ fn composed_bindings_match_java(origin: Origin) {
     assert!(input.contains_key("smithy.api#required"));
     assert!(input.contains_key("smithy.api#documentation"));
     assert!(model.traits["example.compose#Item"].contains_key("smithy.api#tags"));
-    let flat = Output::from_model(&model);
-    assert_eq!(load_idl(&flat.idl, flat.origin), model);
-    assert_eq!(from_json_ast(&flat.json).unwrap(), model);
+    Output::from_model(&model).verify(&java.json);
 }
 
 #[test_case(["base.smithy", "store.smithy"]; "base before service")]
@@ -256,9 +254,7 @@ fn effective_entities_match_java(names: [&str; 2]) {
     );
     assert!(model.traits["example.shop#Cart"].contains_key("smithy.api#tags"));
     assert!(!model.is_mixin("example.shop#Cart"));
-    let flat = Output::from_model(&model);
-    assert_eq!(load_idl(&flat.idl, flat.origin), model);
-    assert_eq!(from_json_ast(&flat.json).unwrap(), model);
+    Output::from_model(&model).verify(&java.json);
 }
 
 #[test]
@@ -389,6 +385,35 @@ fn mixed_interchange(work: &Path) {
     assert_eq!(reloaded, java_idl);
 }
 
+#[test_case("fixtures/mixins", true; "diamond json")]
+#[test_case("fixtures/mixins", false; "diamond idl")]
+#[test_case(ENTITY_MIXINS, true; "service json")]
+#[test_case(ENTITY_MIXINS, false; "service idl")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn live_mixin_exchange(fixture: &str, json: bool) {
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap());
+    let mut output = Output::read(&Path::new(fixture).join("expected"));
+    let expected = output.json.clone();
+    for hop in 0..4 {
+        output.verify(&expected);
+        output = match output.origin {
+            Origin::Java if json => Output::from_model(&from_json_ast(&output.json).unwrap()),
+            Origin::Java => Output::from_model(&load_idl(&output.idl, Origin::Java)),
+            Origin::Rust => {
+                let files = if json {
+                    vec![("model.json".into(), output.json)]
+                } else {
+                    output.idl
+                };
+                let name = fixture.replace('/', "-");
+                Output::read(&java(&work.join(format!("{name}-{json}-{hop}")), &files))
+            }
+            Origin::Input => unreachable!(),
+        };
+    }
+    output.verify(&expected);
+}
+
 #[test]
 #[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
 fn live_interchange() {
@@ -403,16 +428,13 @@ fn live_interchange() {
     Output::read(&java(&work.join("defaults"), &defaults.idl)).verify(DEFAULTS);
     let entities = Output::from_model(&from_json_ast(ENTITIES).unwrap());
     Output::read(&java(&work.join("entities"), &entities.idl)).verify(ENTITIES);
-    let native = Output::read(&Path::new(ENTITY_MIXINS).join("expected"));
-    let flat = Output::from_model(&from_json_ast(&native.json).unwrap());
-    Output::read(&java(&work.join("entity-mixins"), &flat.idl)).verify(&flat.json);
     let bindings = Output::from_model(&from_json_ast(BINDINGS).unwrap());
     Output::read(&java(&work.join("bindings"), &bindings.idl)).verify(BINDINGS);
     let source = vec![("composition.smithy".into(), COMPOSITION.into())];
     let composed = Output::read(&java(&work.join("composition"), &source));
     assert_eq!(composed, Output::read(Path::new(COMPOSED)));
-    let flat = Output::from_model(&load_idl(&source, Origin::Input));
-    Output::read(&java(&work.join("composed-flat"), &flat.idl)).verify(&flat.json);
+    let rust = Output::from_model(&load_idl(&source, Origin::Input));
+    Output::read(&java(&work.join("composed-rust"), &rust.idl)).verify(&composed.json);
     let collision = colliding_namespace();
     let loaded = java(&work.join("collision"), &collision.idl);
     assert_eq!(Output::read(&loaded).json, collision.json);

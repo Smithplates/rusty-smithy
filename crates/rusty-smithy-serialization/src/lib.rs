@@ -124,9 +124,7 @@ fn validate_names<'a>(id: &'a str, shape: &ResolvedShape) -> Result<&'a str, Str
 }
 
 fn validate_for_write(model: &Model) -> Result<(), String> {
-    model
-        .validate_mixin_traits()
-        .map_err(|error| error.to_string())?;
+    model.validate_mixins().map_err(|error| error.to_string())?;
     validate_model(model, &[])
 }
 

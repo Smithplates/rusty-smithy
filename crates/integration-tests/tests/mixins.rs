@@ -14,6 +14,76 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case("structure:test(-[mixin]-> [id|name=Left])"; "direct parent")]
+#[test_case("structure:test(> [id|name=Right])"; "unlabeled traversal")]
+#[test_case("[id|name=Right] <-[mixin]-"; "reverse traversal")]
+#[test_case("structure:test(~> [id|name=Base])"; "transitive parent")]
+#[test_case("structure:not(-[mixin]-> [id|name=Base])"; "no transitive shortcut")]
+#[test_case("structure:test(> member:not(-[mixin]->))"; "effective member has no mixin edge")]
+fn retains_mixin_edges_across_interchange(selector: &str) {
+    let source = format!(
+        "{HEADER}@trait(selector: \"{selector}\") structure mark {{}}\n\
+         @mixin structure Base {{ x: String }}\n\
+         @mixin structure Left with [Base] {{}}\n\
+         @mixin structure Right with [Base] {{}}\n\
+         @mark structure S with [Right Left Right] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let original = assemble(&[("source", &doc)]).unwrap();
+    let mut model = original.clone();
+    for _ in 0..2 {
+        let json = to_json_ast(&model).unwrap();
+        assert!(
+            json.contains(r#""mixins":[{"target":"example#Right"},{"target":"example#Left"}]"#)
+        );
+        model = from_json_ast(&json).unwrap();
+        assert_eq!(model, original);
+        let files = to_idl(&model).unwrap();
+        let text = files.values().next().unwrap();
+        assert!(text.contains("structure S with [example#Right, example#Left]"));
+        let doc = parse_document(text).unwrap();
+        model = assemble(&[("roundtrip", &doc)]).unwrap();
+        assert_eq!(model, original);
+    }
+}
+
+#[test]
+fn preserves_explicit_override_equal_to_inherited_value() {
+    let source = format!(
+        "{HEADER}@mixin structure Base {{ @required x: String }}\n\
+         structure Child with [Base] {{}}\napply Child$x @required"
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("test", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert!(
+        json.contains(r#""example#Child$x":{"type":"apply","traits":{"smithy.api#required":{}}}"#)
+    );
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+}
+
+#[test_case("trait"; "changed inherited value")]
+#[test_case("edge"; "removed mixin relationship")]
+#[test_case("parent"; "unknown mixin")]
+fn rejects_inconsistent_mixin_transform(change: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin @documentation(\"base\") string Base\nstring Child with [Base]"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("test", &doc)]).unwrap();
+    match change {
+        "trait" => {
+            let traits = model.traits.get_mut("example#Child").unwrap();
+            *traits.get_mut("smithy.api#documentation").unwrap() = Value::String("edited".into());
+        }
+        "edge" => model.mixins.clear(),
+        "parent" => model.mixins.get_mut("example#Child").unwrap()[0] = "example#Absent".into(),
+        _ => unreachable!(),
+    }
+    assert!(to_json_ast(&model).is_err());
+    assert!(to_idl(&model).is_err());
+}
+
 #[test_case("structure T with [Empty] {}", &Kind::NotATrait("example#T".into()); "mixed non trait")]
 #[test_case("@trait @mixin structure T {}", &Kind::MixinTrait("example#T".into()); "trait mixin")]
 #[test_case("@trait @mixin structure T with [Empty] {}", &Kind::MixinTrait("example#T".into()); "mixed trait mixin")]
@@ -1032,7 +1102,14 @@ fn operation_errors_keep_first_seen_mixin_order(json: bool) {
         assemble(&[("source", &doc)]).unwrap()
     };
     let output = to_json_ast(&model).unwrap();
-    assert!(output.contains(r#""errors":[{"target":"example#Z"},{"target":"example#M"},{"target":"example#B"},{"target":"example#A"}]"#));
+    let ResolvedShape::Operation(get) = &model.shapes["example#Get"] else {
+        panic!("expected operation Get")
+    };
+    assert_eq!(
+        get.errors,
+        ["example#Z", "example#M", "example#B", "example#A"]
+    );
+    assert!(output.contains(r#""errors":[{"target":"example#A"},{"target":"example#Z"}]"#));
     assert_eq!(from_json_ast(&output).unwrap(), model);
     let idl = to_idl(&model).unwrap();
     let doc = parse_document(&idl["example.smithy"]).unwrap();
@@ -1354,6 +1431,64 @@ fn writers_reject_invalid_mixin_markers(target: &str, value: Value, reason: &str
     .to_string();
     assert_eq!(to_json_ast(&model).unwrap_err(), expected);
     assert_eq!(to_idl(&model).unwrap_err(), expected);
+}
+
+#[test_case("", None, 1; "inherited operation error")]
+#[test_case("errors: [Problem]", None, 2; "explicit equal operation error")]
+#[test_case("", Some("errors: [Problem]"), 2; "last declaration restates inherited error")]
+#[test_case("errors: [Problem]", Some(""), 1; "last declaration inherits error")]
+fn writes_only_introduced_errors(local: &str, repeated: Option<&str>, occurrences: usize) {
+    let source = format!(
+        "{HEADER}@error(\"client\") structure Problem {{}}\n\
+         @mixin operation Common {{ errors: [Problem] }}\n\
+         operation Get with [Common] {{ {local} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let repeat = repeated.map(|errors| {
+        parse_document(&format!(
+            "{HEADER}operation Get with [Common] {{ {errors} }}"
+        ))
+        .unwrap()
+    });
+    let mut files = vec![("api", &doc)];
+    if let Some(other) = &repeat {
+        files.push(("repeat", other));
+    }
+    let model = assemble(&files).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(json.matches(r#""errors":["#).count(), occurrences);
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let files = to_idl(&model).unwrap();
+    assert_eq!(
+        files["example.smithy"].matches("errors:").count(),
+        occurrences
+    );
+    let doc = parse_document(&files["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("api", &doc)]).unwrap(), model);
+}
+
+#[test_case("missing"; "missing introduced bindings")]
+#[test_case("stale"; "changed inherited version")]
+#[test_case("orphan"; "orphaned introduced bindings")]
+fn rejects_inconsistent_service_bindings(change: &str) {
+    let source = format!(
+        "{HEADER}@mixin service Base {{ version: \"one\" }}\nservice Child with [Base] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    match change {
+        "missing" => model.introduced_bindings.clear(),
+        "stale" => {
+            let Some(ResolvedShape::Service(child)) = model.shapes.get_mut("example#Child") else {
+                panic!()
+            };
+            child.version = Some("two".into());
+        }
+        "orphan" => model.mixins.clear(),
+        _ => unreachable!(),
+    }
+    assert!(to_json_ast(&model).is_err());
+    assert!(to_idl(&model).is_err());
 }
 
 #[test]

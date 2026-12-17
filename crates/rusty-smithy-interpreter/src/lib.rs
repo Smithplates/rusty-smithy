@@ -41,7 +41,7 @@ pub use schema::normalize_trait_value;
 pub type Traits = BTreeMap<String, MetadataValue>;
 
 /// A model assembled from one or more Smithy documents.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     /// Assembled shapes keyed by absolute shape ID, including generated inline
     /// lists and maps marked with `smithy.api#synthetic`.
@@ -50,6 +50,12 @@ pub struct Model {
     pub metadata: BTreeMap<String, MetadataValue>,
     /// Nonempty trait sets keyed by absolute shape or member ID.
     pub traits: BTreeMap<String, Traits>,
+    /// Direct mixin IDs per consumer, in first occurrence order.
+    pub mixins: BTreeMap<String, Vec<String>>,
+    /// Inherited trait IDs by target. Inherited members have an entry even without traits.
+    pub inherited: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Service and operation bindings before composition, keyed by mixin consumer.
+    pub introduced_bindings: BTreeMap<String, ResolvedShape>,
 }
 
 /// A fallible transformation over resolved definitions, without copying the model.
@@ -192,10 +198,32 @@ impl Model {
         &'model self,
         visitor: &mut V,
     ) -> Result<(), V::Error> {
+        self.visit_shapes(visitor, |_, shape| shape)
+    }
+
+    /// Like [`Self::visit`], but emit only declared service and operation bindings.
+    ///
+    /// # Errors
+    /// Returns the first visitor error.
+    pub fn visit_introduced_bindings<'model, V: ModelVisitor<'model>>(
+        &'model self,
+        visitor: &mut V,
+    ) -> Result<(), V::Error> {
+        self.visit_shapes(visitor, |id, shape| {
+            self.introduced_bindings.get(id).unwrap_or(shape)
+        })
+    }
+
+    fn visit_shapes<'model, V: ModelVisitor<'model>>(
+        &'model self,
+        visitor: &mut V,
+        select: impl Fn(&str, &'model ResolvedShape) -> &'model ResolvedShape,
+    ) -> Result<(), V::Error> {
         for (key, value) in &self.metadata {
             visitor.visit_metadata(key, value)?;
         }
         for (id, shape) in &self.shapes {
+            let shape = select(id, shape);
             if let ResolvedShape::Simple(kind) = shape {
                 visitor.visit_simple(id, *kind)?;
             } else if let ResolvedShape::Operation(operation) = shape {
@@ -658,6 +686,7 @@ fn check_mixin_markers(
 
 #[derive(Default)]
 struct ValidationSources {
+    inherited: BTreeMap<String, std::collections::BTreeSet<String>>,
     missing_members: BTreeMap<String, String>,
     origins: traits::Origins,
     defaults: defaults::Sources,
@@ -853,6 +882,8 @@ fn assemble_pass<'d, E>(
         (&expansion, &rejected),
         &mut record,
     )?;
+    // Selectors also need the identity and kind of unresolved direct parents.
+    model.mixins = mixins::direct_parents(&parents);
     model.check_selectors(&sources, &declarations, &invalid, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
@@ -1082,6 +1113,7 @@ fn validate_expansion<'a, E>(
         aggregate.align_members(&model.shapes);
     }
     let defaults = &sources.defaults;
+    model.inherited = std::mem::take(&mut sources.inherited);
     model.infer_enum_values(&defaults.failed_enum_values, &defaults.incomplete_mixins);
     let checked = model.check_enums(ordered, &sources.enum_values, defaults, emit)?;
     let case_conflicts = model.check_aggregates(ordered, defaults, &mut |mut d| {

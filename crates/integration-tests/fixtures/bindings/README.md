@@ -22,7 +22,8 @@ the consuming file imports only `Item`. The Java advisory about missing
 mixin and two agreeing parents on inline input. Java retains mixin references
 and emits member overrides as `apply` entries. Compare effective models after
 expansion, including `count = 2` on input and `count = null` on output.
-The live check regenerates `composed/` and sends flattened Rust IDL to Java.
+The live check regenerates `composed/` and sends Rust IDL with `with` and
+member `apply` statements to Java.
 
 Additional probes used `$version: "2.0"` and `namespace example.weather`
 on separate lines. `R` below is `resource R {identifiers: {id: String}}`.

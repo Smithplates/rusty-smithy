@@ -622,8 +622,7 @@ fn writers_reject_invalid_programmatic_map_key() {
                 },
             ]),
         )]),
-        metadata: BTreeMap::new(),
-        traits: BTreeMap::new(),
+        ..Model::default()
     };
     let expected = "map key must target a string, found smithy.api#Integer";
     assert_eq!(to_idl(&model).unwrap_err(), expected);

@@ -43,10 +43,15 @@ impl Model {
                     if !failed_values.contains(&id) {
                         let _ = self
                             .traits
-                            .entry(id)
+                            .entry(id.clone())
                             .or_default()
                             .entry(ENUM_VALUE.into())
-                            .or_insert_with(|| MetadataValue::String(member.name.clone()));
+                            .or_insert_with(|| {
+                                if let Some(names) = self.inherited.get_mut(&id) {
+                                    let _ = names.insert(ENUM_VALUE.into());
+                                }
+                                MetadataValue::String(member.name.clone())
+                            });
                     }
                 }
             }

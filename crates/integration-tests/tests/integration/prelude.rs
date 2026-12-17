@@ -97,8 +97,7 @@ fn rejects_reserved_prelude_declaration_in_serialization(id: &str) {
 
     let model = Model {
         shapes: [(id.to_owned(), ResolvedShape::Simple(SimpleType::String))].into(),
-        metadata: std::collections::BTreeMap::new(),
-        traits: std::collections::BTreeMap::new(),
+        ..Model::default()
     };
     assert_eq!(to_json_ast(&model).unwrap_err(), expected);
     assert_eq!(to_idl(&model).unwrap_err(), expected);

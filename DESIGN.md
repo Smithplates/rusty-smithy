@@ -68,9 +68,10 @@ Resolve shape traits before checking operation relationships. Check enum
 values and defaults against expanded members. A redeclaration without an
 explicit enum value keeps its inherited value.
 
-The AST retains the original `with` list. The resolved model and both
-writers use effective members and traits and retain the source mixin shapes.
-Java retains the relationships in serialized models. Compare after expansion.
+The AST retains the original `with` list. The resolved model keeps distinct
+direct parents in first occurrence order alongside effective members and
+traits. Selectors traverse these edges. Both writers omit inherited members
+and traits, emit member overrides as `apply`, and keep effective bindings.
 
 Resolve resource fields in their declaring file before resolving aggregate
 targets. For `$name`, compare identifier and property targets by absolute ID.

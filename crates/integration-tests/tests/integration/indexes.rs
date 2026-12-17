@@ -320,10 +320,16 @@ fn indexed_elisions_match_explicit_targets_and_java(binding: &str) {
         model,
         assemble(&[("protocol", &protocol), ("explicit", &explicit)]).unwrap()
     );
-    assert_eq!(
-        model,
-        rusty_smithy_serialization::from_json_ast(ELIDED_JSON).unwrap()
-    );
+    let mut expected = rusty_smithy_serialization::from_json_ast(ELIDED_JSON).unwrap();
+    if binding == "for Item" {
+        drop(expected.inherited.remove("example#ReadInput$id"));
+        // The Java fixture uses both bindings. A resource alone adds no mixin edge.
+        assert_eq!(
+            expected.mixins.remove("example#ReadInput").unwrap(),
+            ["example#Keys"]
+        );
+    }
+    assert_eq!(model, expected);
     assert_eq!(
         model.traits["example#ReadInput$id"]["smithy.protocols#idx"],
         MetadataValue::Number("1".into())

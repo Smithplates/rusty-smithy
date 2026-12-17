@@ -182,6 +182,10 @@ pub(super) fn compare(
             .map(|p| p.id)
             .eq(edges.iter().map(|p| p.id));
         let mut incompatible = !same_parents || expansion.failures.incompatible.contains(&id);
+        let local = model
+            .introduced_bindings
+            .contains_key(&id)
+            .then(|| definition.clone());
         let mut origins = HashMap::new();
         if !edges.is_empty() {
             // Expand only this declaration against the settled parent definitions.
@@ -233,6 +237,9 @@ pub(super) fn compare(
                 primary: SourceRange::new(source, &shape.name.span),
                 related: Some(first.name_range()),
             });
+        } else if let Some(local) = local {
+            // Preserve the last compatible declaration's explicit bindings.
+            drop(model.introduced_bindings.insert(id.clone(), local));
         }
         let Ok(()) = locations.check(
             declarations,

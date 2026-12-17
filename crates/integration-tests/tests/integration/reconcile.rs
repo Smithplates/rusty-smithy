@@ -277,6 +277,8 @@ fn matches_java_effective_service_and_data(reverse: bool, java: &str) {
     }
     let model = assemble(&files).unwrap();
     assert_eq!(model, from_json_ast(java).unwrap());
+    // Protocol trait object keys differ in order; the binding provenance must not.
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
     assert_eq!(
         model.traits["example#Result$count"]["smithy.protocols#idx"],
         MetadataValue::Number("1".into())

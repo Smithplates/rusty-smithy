@@ -19,9 +19,8 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
     }
 
     let mut model = Model {
-        shapes: BTreeMap::new(),
         metadata: root.read_nodes("metadata")?,
-        traits: BTreeMap::new(),
+        ..Model::default()
     };
     let mut parents = BTreeMap::new();
     let mut empty_applies = Vec::new();

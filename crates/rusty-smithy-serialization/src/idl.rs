@@ -4,7 +4,6 @@ use std::fmt::Write;
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
     ENUM_VALUE, EntityRef, MemberIter, MetadataValue, Model, ModelVisitor, ResolvedOperation,
-    Traits,
 };
 
 use crate::{Field, Fields, validate_for_write};
@@ -26,9 +25,9 @@ pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
     let mut writer = IdlWriter {
         namespaces: BTreeMap::new(),
         metadata: Vec::new(),
-        traits: &model.traits,
+        model,
     };
-    model.visit(&mut writer)?;
+    model.visit_introduced_bindings(&mut writer)?;
     let mut files = BTreeMap::new();
     for (namespace, mut shapes) in writer.namespaces {
         shapes.sort_unstable_by(|(left, _), (right, _)| crate::compare_ids(left, right));
@@ -57,7 +56,7 @@ pub fn to_idl(model: &Model) -> Result<BTreeMap<String, String>, String> {
 struct IdlWriter<'a> {
     namespaces: BTreeMap<&'a str, Vec<(&'a str, String)>>,
     metadata: Vec<(&'a str, String)>,
-    traits: &'a BTreeMap<String, Traits>,
+    model: &'a Model,
 }
 
 fn node_text(value: &MetadataValue) -> Result<String, String> {
@@ -65,20 +64,18 @@ fn node_text(value: &MetadataValue) -> Result<String, String> {
     serde_json::to_string(&crate::json::JsonNode::<false>(value)).map_err(|error| error.to_string())
 }
 
-fn write_traits(
+fn write_traits<'a>(
     output: &mut String,
     indent: &str,
-    traits: Option<&Traits>,
+    traits: impl IntoIterator<Item = (&'a String, &'a MetadataValue)>,
     omit: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(traits) = traits {
-        for (id, value) in traits {
-            if Some(id.as_str()) == omit {
-                continue;
-            }
-            writeln!(output, "{indent}@{id}({})", node_text(value)?)
-                .expect("writing to a String cannot fail");
+    for (id, value) in traits {
+        if Some(id.as_str()) == omit {
+            continue;
         }
+        writeln!(output, "{indent}@{id}({})", node_text(value)?)
+            .expect("writing to a String cannot fail");
     }
     Ok(())
 }
@@ -130,8 +127,12 @@ impl<'a> IdlWriter<'a> {
             .ok_or_else(|| format!("expected absolute shape ID: {id}"))?;
         let shapes = self.namespaces.entry(namespace).or_default();
         let mut declaration = String::from("\n");
-        write_traits(&mut declaration, "", self.traits.get(id), None)?;
+        write_traits(&mut declaration, "", self.model.introduced_traits(id), None)?;
         write!(declaration, "{keyword} {name}").expect("writing to a String cannot fail");
+        if let Some(parents) = self.model.mixins.get(id) {
+            write!(declaration, " with [{}]", parents.join(", "))
+                .expect("writing to a String cannot fail");
+        }
         shapes.push((name, declaration));
         Ok(&mut shapes.last_mut().expect("just pushed a declaration").1)
     }
@@ -171,11 +172,26 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
         keyword: &'static str,
         members: MemberIter<'a>,
     ) -> Result<(), Self::Error> {
+        let model = self.model;
         let declaration = self.start_shape(id, keyword)?;
         let assignment = EnumKind::from_keyword(keyword).map(|_| ENUM_VALUE);
+        let mut applications = String::new();
         declaration.push_str(" {\n");
         for (member, traits) in members {
-            write_traits(declaration, "    ", traits, assignment)?;
+            if model.is_inherited_member(id, &member.name) {
+                let target = format!("{id}${}", member.name);
+                for (key, value) in model.introduced_traits(&target) {
+                    writeln!(applications, "apply {target} @{key}({})", node_text(value)?)
+                        .expect("writing to a String cannot fail");
+                }
+                continue;
+            }
+            write_traits(
+                declaration,
+                "    ",
+                traits.into_iter().flatten(),
+                assignment,
+            )?;
             write!(declaration, "    {}", member.name).expect("writing to a String cannot fail");
             if let Some(key) = assignment {
                 let value = traits
@@ -192,6 +208,7 @@ impl<'a> ModelVisitor<'a> for IdlWriter<'a> {
             declaration.push('\n');
         }
         declaration.push_str("}\n");
+        declaration.push_str(&applications);
         Ok(())
     }
 }
@@ -209,8 +226,6 @@ mod tests {
     #[test]
     fn groups_namespaces_and_preserves_member_order_and_absolute_targets() {
         let model = Model {
-            traits: BTreeMap::new(),
-            metadata: BTreeMap::new(),
             shapes: BTreeMap::from([
                 (
                     "example#Zulu".to_owned(),
@@ -235,6 +250,7 @@ mod tests {
                     ResolvedShape::Simple(SimpleType::String),
                 ),
             ]),
+            ..Model::default()
         };
         let files = to_idl(&model).unwrap();
         assert_eq!(files.len(), 2);
@@ -256,7 +272,6 @@ mod tests {
     #[test]
     fn writes_metadata_without_losing_number_lexemes_or_string_escapes() {
         let model = Model {
-            traits: BTreeMap::new(),
             metadata: BTreeMap::from([
                 (
                     "z".to_owned(),
@@ -275,7 +290,7 @@ mod tests {
                     ]),
                 ),
             ]),
-            shapes: BTreeMap::new(),
+            ..Model::default()
         };
         let files = to_idl(&model).unwrap();
         assert_eq!(files.len(), 1);
@@ -293,12 +308,12 @@ mod tests {
     #[test]
     fn keeps_the_metadata_namespace_file_when_metadata_is_present() {
         let model = Model {
-            traits: BTreeMap::new(),
             shapes: BTreeMap::from([(
                 "metadata#Example".to_owned(),
                 ResolvedShape::Simple(SimpleType::String),
             )]),
             metadata: BTreeMap::from([("example".to_owned(), MetadataValue::Boolean(true))]),
+            ..Model::default()
         };
         let files = to_idl(&model).unwrap();
         assert_eq!(files.len(), 2);
@@ -317,12 +332,11 @@ mod tests {
     #[test_case("0\nmetadata extra = true"; "injected statement")]
     fn rejects_invalid_number_lexemes(number: &str) {
         let model = Model {
-            traits: BTreeMap::new(),
-            shapes: BTreeMap::new(),
             metadata: BTreeMap::from([(
                 "example".to_owned(),
                 MetadataValue::Number(number.to_owned()),
             )]),
+            ..Model::default()
         };
         assert!(to_idl(&model).is_err(), "{number:?}");
     }
