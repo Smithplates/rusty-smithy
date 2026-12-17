@@ -501,7 +501,7 @@ pub(super) fn compare(
     expansion: &mut mixins::Expansion<'_>,
     composition: &mixins::Composition<'_, '_>,
     rejected: &HashSet<String>,
-    (defaults, selected): (&crate::defaults::Sources, Option<&[bool]>),
+    (checks, selected): (crate::defaults::Checks<'_, '_>, Option<&[bool]>),
 ) -> Vec<Diagnostic> {
     let mut findings = Vec::new();
     if candidates.is_empty() {
@@ -545,7 +545,7 @@ pub(super) fn compare(
                 (&mut findings, &mut expansion.failures),
             );
             complete = start == findings.len()
-                && inheritance.is_complete(&edges, |p| expansion.incomplete.contains(p));
+                && inheritance.is_complete(&edges, |p| checks.0.incomplete_mixins.contains(p));
             std::mem::swap(
                 model.shapes.get_mut(&id).expect("indexed shape"),
                 &mut definition,
@@ -566,7 +566,7 @@ pub(super) fn compare(
                 complete,
                 TargetKinds::for_file((declarations, selected), file_index, &local_rejected),
             ),
-            defaults,
+            checks,
             &mut findings,
         );
         let canonical = &model.shapes[&id];

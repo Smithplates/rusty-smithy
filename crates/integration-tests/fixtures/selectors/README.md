@@ -45,6 +45,16 @@ enums do not receive it. For a map key `enum Key { X }`, Java accepts
 `[trait|(length) >= 1]`. A plain `string Key` fails all three. Rust
 preserves these guarantees when probing a missing key as an enum, without
 assuming a member name or wire value.
+For `X` and `LONG = "wire"`, Java `4a9450b` accepts `?= true` on
+`trait|enum|(values)` and its `name` and `value` fields. Both fields have
+positive length, and the entry has at least two keys. Neither entry has
+documentation. Java rejects an empty wire value with `EnumShape`.
+The resolved map key also matches `[trait|enum|(values)|value != '']` and
+`[trait|enum|(values)|name|x ?= false]`. Rust preserves both facts when
+recovering a missing key; optional `documentation`, `deprecated` and `tags`
+remain uncertain.
+The synthetic list and entry compare as empty text, like resolved arrays
+and objects. Their `name` and `value` fields still compare as nonempty text.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
@@ -157,6 +167,15 @@ Repeating the client exclusion accepts server. Negating the two opposite
 exclusions accepts both. Java reports only `Target.UnresolvedShape` for a
 missing error; Rust also rejects exclusions that leave no legal value on
 the same endpoint.
+For `operation:not(:not(-[error]-> [trait|error=client])
+:test(-[error]-> [trait|error=client]))`, all four assignments of two resolved
+errors match in Java `4a9450b`. Rust also matches when both errors are missing:
+the prefix requires both errors to be server errors, so the client suffix
+cannot match. Java rejects `operation:topdown(:not(-[error]-> [trait|error=client]),
+-[error]-> [trait|error=server])` on a resolved client or server error.
+Rust rejects it even for a missing error because neither value survives
+both the inclusion and exclusion. Java reports only the unresolved
+reference on that model.
 Wrapping the client exclusion in `:test` or `:in`, even nested across an
 `:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
 An alternative `operation` arm admits client; `service` does not. Traversing
@@ -168,6 +187,10 @@ for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
 filter does not change the exclusion on `B`. On a structure member target,
 `:not([trait|error])` accepts a plain structure and rejects a client error.
 Rust cannot prove this negation on an undeclared data target.
+Java also rejects all four assignments when the client exclusion is
+`:not(:not(:not(-[error]-> [trait|error=client])))` and the server
+exclusion still targets `B`. Rust keeps both endpoint alternatives through
+the inner double negation.
 
 For both resolved values Java `4a9450b` also accepts the two traversals as
 separate `:test` arguments or separate `:root` arms, and rejects the

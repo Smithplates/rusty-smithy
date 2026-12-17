@@ -22,11 +22,14 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText,
+    UnknownText(usize),
     UnknownLength(usize),
     Traits(&'a Traits),
     PartialTraits(Option<Required<'a>>),
     EnumList,
+    EnumEntry,
+    EnumTags,
+    Boolean(bool),
     Node(&'a Value),
     Length(usize),
 }
@@ -67,7 +70,7 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
-    fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>) {
+    fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>, optional: &mut Vec<Self>) {
         use Segment::{Keys, Length, Name, Values};
 
         match (self, key) {
@@ -81,16 +84,38 @@ impl Part<'_> {
             (Self::PartialTraits(required), Length) => {
                 out.push(Self::UnknownLength(usize::from(required.is_some())));
             }
-            (Self::EnumList, Length) => out.push(Self::UnknownLength(1)),
-            (Self::PartialId(_) | Self::UnknownText, Length) => {
-                out.push(Self::UnknownLength(0));
+            (Self::EnumList | Self::EnumTags, Length) => out.push(Self::UnknownLength(1)),
+            (Self::EnumList, Values) => out.push(Self::EnumEntry),
+            (Self::EnumTags, Values) => out.push(Self::UnknownText(0)),
+            // Every synthetic entry has both fields. Their text is unknown
+            // but neither an enum member name nor its wire value can be empty.
+            (Self::EnumEntry, Length) => out.push(Self::UnknownLength(2)),
+            (Self::EnumEntry, Keys) => {
+                out.extend([Self::Text("name"), Self::Text("value")]);
+                optional.extend(["documentation", "deprecated", "tags"].map(Self::Text));
             }
+            (Self::EnumEntry, Values | Name(_)) => {
+                if matches!(key, Values | Name("name" | "value")) {
+                    out.push(Self::UnknownText(1));
+                }
+                for (field, part) in [
+                    ("documentation", Self::UnknownText(0)),
+                    ("deprecated", Self::Boolean(true)),
+                    ("tags", Self::EnumTags),
+                ] {
+                    if matches!(key, Values) || matches!(key, Name(name) if *name == field) {
+                        optional.push(part);
+                    }
+                }
+            }
+            (Self::UnknownText(minimum), Length) => out.push(Self::UnknownLength(minimum)),
+            (Self::PartialId(_), Length) => out.push(Self::UnknownLength(0)),
             (Self::PartialId(Some(_)), Name("member"))
             | (Self::PartialId(None), Name("namespace" | "name")) => {
-                out.push(Self::UnknownText);
+                out.push(Self::UnknownText(0));
             }
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
-                Self::Id(owner).descend(key, out);
+                Self::Id(owner).descend(key, out, optional);
             }
             (Self::Node(Value::String(value)), Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
@@ -225,12 +250,20 @@ impl Attribute<'_> {
             _ => return Some(false),
         };
         let mut parts: Vec<_> = first.into_iter().collect();
+        let mut optional: Vec<Part<'_>> = Vec::new();
         for key in path {
             let mut next = Vec::new();
+            let mut next_optional = Vec::new();
+            // Children of an optional field are optional too.
+            for value in optional {
+                value.descend(key, &mut next_optional, &mut next);
+            }
+            next_optional.append(&mut next);
             for value in parts {
-                value.descend(key, &mut next);
+                value.descend(key, &mut next, &mut next_optional);
             }
             parts = next;
+            optional = next_optional;
         }
         // Trait keys are root IDs even when no trait is required. Only
         // their name, namespace and scalar lengths can be projected.
@@ -243,6 +276,8 @@ impl Attribute<'_> {
         let incomplete = vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
             && !(vertex.required_trait.is_some() && self.selects_error())
+            && !(vertex.kind == "enum"
+                && matches!(path, [Name(name), ..] if Required::Enum.matches(name)))
             && !missing_key_field
             && !path
                 .windows(2)
@@ -255,37 +290,66 @@ impl Attribute<'_> {
             // An optional projection is uncertain only if the alternatives
             // give different answers for presence and absence.
             let absent = self.values.contains(&"false");
-            return (!incomplete || present == absent).then_some(absent);
+            return ((!incomplete && optional.is_empty()) || present == absent).then_some(absent);
         }
-        if let [Part::UnknownLength(minimum)] = parts.as_slice() {
+        if let [Part::UnknownLength(minimum)] = parts.as_slice()
+            && optional.is_empty()
+        {
             return self.length_bound_match(*minimum);
         }
-        let matched = match self.operator {
-            "" => !parts.is_empty(),
-            _ => parts.iter().any(|part| match part {
-                Part::Node(Value::Number(s))
-                    if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
-                        && is_valid_number(s) =>
-                {
-                    self.compare(&metadata::number_text(s))
-                }
-                Part::Id(s) | Part::Text(s) => self.compare(s),
-                Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
-                Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) | Part::EnumList => false,
-                Part::PartialId(_) | Part::UnknownText => {
-                    self.operator == "!="
-                        && self.values.first().is_some_and(|first| self.compare(first))
-                }
-                Part::Length(n) => self.compare(&n.to_string()),
-                _ => self.compare(""),
-            }),
-        };
-        // Other traits can supply additional keys, values and fields.
-        if !matched && incomplete {
-            return None;
+        let mut uncertain = incomplete;
+        for part in parts {
+            match self.compare_part(&part) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => uncertain = true,
+            }
         }
-        Some(matched)
+        // Other traits can supply additional keys, values and fields.
+        (!uncertain
+            && optional
+                .iter()
+                .all(|part| self.compare_part(part) == Some(false)))
+        .then_some(false)
+    }
+
+    fn compare_part(&self, part: &Part<'_>) -> Option<bool> {
+        if self.operator.is_empty() {
+            return Some(true);
+        }
+        Some(match part {
+            Part::Node(Value::Number(s))
+                if matches!(self.operator, "=" | "!=" | "^=" | "$=" | "*=")
+                    && is_valid_number(s) =>
+            {
+                self.compare(&metadata::number_text(s))
+            }
+            Part::Id(s) | Part::Text(s) => self.compare(s),
+            Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
+            Part::Boolean(b) | Part::Node(Value::Boolean(b)) => {
+                self.compare(if *b { "true" } else { "false" })
+            }
+            Part::Node(Value::Null) => false,
+            Part::UnknownText(minimum) => {
+                let too_short = |text: &str| text.encode_utf16().count() < *minimum;
+                return match self.operator {
+                    "=" if self.values.iter().all(|text| too_short(text)) => Some(false),
+                    "!=" if self.values.iter().any(|text| too_short(text))
+                        || self.values.first().is_some_and(|text| self.compare(text)) =>
+                    {
+                        Some(true)
+                    }
+                    _ => None,
+                };
+            }
+            Part::PartialId(_) => {
+                self.operator == "!="
+                    && self.values.first().is_some_and(|first| self.compare(first))
+            }
+            Part::UnknownLength(minimum) => return self.length_bound_match(*minimum),
+            Part::Length(n) => self.compare(&n.to_string()),
+            _ => self.compare(""),
+        })
     }
 
     fn compare(&self, text: &str) -> bool {
