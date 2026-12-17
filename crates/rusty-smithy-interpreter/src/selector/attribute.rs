@@ -313,6 +313,22 @@ impl Operand<'_> {
 impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
+        if self.operator == "!=" && matches!(lhs.parts.as_slice(), [Part::PositiveLength]) {
+            // A single count cannot equal two distinct alternatives.
+            let mut first = None;
+            return values.any(|rhs| {
+                rhs.parts.iter().any(|part| {
+                    let Some(text) = part.text(self.insensitive) else {
+                        return false;
+                    };
+                    if let Some(previous) = &first {
+                        return previous != &text;
+                    }
+                    first = Some(text.into_owned());
+                    compare(&Part::PositiveLength, part, "!=", self.insensitive)
+                })
+            });
+        }
         if matches!(self.operator, "=" | "!=")
             && let Some(left) = lhs.index(self.insensitive)
         {

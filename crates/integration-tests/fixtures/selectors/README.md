@@ -58,6 +58,10 @@ upper bound. Rust rejects `-[error]-> :not([trait|error])` and
 when the sole error is unresolved. Java `4a9450b` reports only the unresolved
 reference until the target is defined.
 
+Inequality alternatives are disjunctive. `[trait|(length) != 1, 2]` holds
+for every count, while `!= 1, 1` can fail for an error with only `@error`.
+Java `4a9450b` agrees for resolved errors with one and two traits.
+
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
 mismatches, such as a wrong member name on an unresolved member.
