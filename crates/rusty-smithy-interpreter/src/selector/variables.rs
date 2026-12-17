@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::{
     Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
-    attribute::{Arm, Coverage, Scope, alternatives, choices},
+    attribute::{Scope, alternatives, choices},
     graph::Vertex,
     is_kind,
 };
@@ -114,6 +114,13 @@ impl Conditions {
 }
 
 impl Term {
+    fn pin(identity: *const (), value: &'static str) -> Self {
+        Self {
+            required: BTreeMap::from([(identity, value)]),
+            incomplete: false,
+        }
+    }
+
     fn complements(&self, other: &Self) -> bool {
         !self.incomplete
             && !other.incomplete
@@ -145,6 +152,50 @@ impl Term {
             }
         }
         known.then_some(true)
+    }
+}
+
+#[derive(Default)]
+struct Coverage {
+    endpoints: BTreeMap<*const (), Conditions>,
+    complete: bool,
+}
+
+#[derive(PartialEq)]
+enum Arm {
+    Miss,
+    Individual,
+    Combined,
+}
+
+impl Coverage {
+    // Each local arm chooses its own endpoint. Stream guaranteed arms
+    // independently, but synthesize only the first combined emission.
+    fn include(&mut self, context: &Context<'_>, node: &Vertex<'_>, arm: &Selector<'_>) -> Arm {
+        let endpoint = OnceCell::new();
+        let [client, server] = choices(Some(context), &endpoint, |scope| {
+            arm.local_match(node, scope)
+        })
+        .map(|result| result == Some(true));
+        if client && server {
+            self.complete = true;
+            return Arm::Individual;
+        }
+        if !self.complete
+            && client != server
+            && let Some(id) = endpoint.into_inner()
+        {
+            let paths = self
+                .endpoints
+                .entry(id)
+                .or_insert_with(|| Conditions(Vec::new()));
+            paths.add(Term::pin(id, if client { "client" } else { "server" }));
+            if paths.unconditional() {
+                self.complete = true;
+                return Arm::Combined;
+            }
+        }
+        Arm::Miss
     }
 }
 
@@ -281,7 +332,7 @@ enum Source<'a> {
     Candidates(Rc<Candidates>, usize),
     Union(usize, std::slice::Iter<'a, Selector<'a>>, Coverage),
     ErrorUnion(Box<ErrorUnion<'a>>),
-    Recursive(&'a [Step<'a>], VecDeque<(usize, Choices)>, Matches),
+    Recursive(&'a [Step<'a>], VecDeque<(usize, Choices)>, Candidates),
     TopDown(&'a [Predicate<'a>], Walk<'a>),
 }
 
@@ -360,19 +411,12 @@ impl<'a> ErrorUnion<'a> {
             }
             let mut individual = false;
             for (j, choices) in outputs {
-                individual |= choices.unconditional();
-                let _ = self
-                    .covered
-                    .entry(j)
-                    .and_modify(|prior| {
-                        if !prior.unconditional() {
-                            Rc::make_mut(prior).include(&choices);
-                            if prior.unconditional() && !choices.unconditional() {
-                                let _ = self.pending.insert(j);
-                            }
-                        }
-                    })
-                    .or_insert(choices);
+                let grew = record_candidate(&mut self.covered, j, &choices);
+                if choices.unconditional() {
+                    individual = true;
+                } else if grew && self.covered[&j].unconditional() {
+                    let _ = self.pending.insert(j);
+                }
             }
             if individual {
                 return Some((
@@ -504,10 +548,13 @@ impl<'a> Frame<'a> {
     fn receive(&mut self, i: usize, choices: &Choices) -> Option<Path<'a>> {
         self.received += 1;
         if let Source::Recursive(_, queue, visited) = &mut self.source {
-            if !visited.insert(i) {
+            // Ordinary emissions are unconditional and visit once. A probe
+            // must also propagate a new path to the vertex's descendants.
+            let choices = Conditions::retained(choices);
+            if !record_candidate(visited, i, &choices) {
                 return None;
             }
-            queue.push_back((i, Conditions::retained(choices)));
+            queue.push_back((i, choices));
         }
         Some(self.tail)
     }
@@ -531,6 +578,23 @@ impl<'a> Frame<'a> {
             );
         }
     }
+}
+
+fn record_candidate(values: &mut Candidates, i: usize, choices: &Choices) -> bool {
+    use std::collections::btree_map::Entry;
+    let prior = match values.entry(i) {
+        Entry::Vacant(slot) => {
+            let _ = slot.insert(Rc::clone(choices));
+            return true;
+        }
+        Entry::Occupied(slot) => slot.into_mut(),
+    };
+    if prior.unconditional() || prior == choices {
+        return false;
+    }
+    let previous = Rc::clone(prior);
+    Rc::make_mut(prior).include(choices);
+    *prior != previous
 }
 
 pub(super) fn evaluate(
@@ -707,15 +771,7 @@ impl<'a> Context<'a> {
 
     fn collect_candidates(&mut self, i: usize, steps: &'a [Step<'a>], output: &mut Candidates) {
         let _ = self.run(i, steps, &mut |j, ctx| {
-            let choices = Conditions::retained(&ctx.bindings.choices);
-            let _ = output
-                .entry(j)
-                .and_modify(|prior| {
-                    if *prior != choices {
-                        Rc::make_mut(prior).include(&choices);
-                    }
-                })
-                .or_insert(choices);
+            let _ = record_candidate(output, j, &Conditions::retained(&ctx.bindings.choices));
             false
         });
     }
@@ -942,10 +998,7 @@ impl<'a> Context<'a> {
                 } else {
                     "client"
                 };
-                misses.add(Term {
-                    required: BTreeMap::from([(id, opposite)]),
-                    incomplete: false,
-                });
+                misses.add(Term::pin(id, opposite));
             }
             if !self.accepts(&misses) {
                 return false;
@@ -1177,7 +1230,7 @@ impl<'a> Context<'a> {
             Step::Recursive(arg, _) => Source::Recursive(
                 &arg.steps,
                 VecDeque::from([(i, Rc::clone(&self.bindings.choices))]),
-                Matches::new(),
+                Candidates::new(),
             ),
             Step::TopDown(args) => Source::TopDown(args, Walk::new(i)),
             Step::Neighbor(reverse, labels) => {

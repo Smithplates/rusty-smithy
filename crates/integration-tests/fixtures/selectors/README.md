@@ -270,6 +270,15 @@ scope also fails, even if the assertion tests absence with `?= false`.
 Java rejected `@{}` and a dangling `&&` while creating the trait. Rust
 reports `InvalidTraitSelector` once per malformed definition.
 
+Java `4a9450b` accepts `[trait]` and `[@trait: x = x]` on inputs with or
+without traits. Rust also keeps the trait map present during recovery,
+with optional entries. For errors, Java accepts the negations of scoped
+`1 > @{trait|(length)}` and `0 = @{trait|(length)}`, and accepts
+`@{trait|(keys)|name} != @{trait|(length)}`, with one or two traits.
+Rust establishes the same results when the error is unresolved, even when
+the impossible count equality has an absent operand as another alternative.
+Java reports only unresolved references when the targets are missing.
+
 Scalar comparisons test any pair of projected values. Set operators compare
 whole projections: `{<}` subset, `{<<}` proper subset, `{=}` equality,
 `{!=}` negated equality. Java accepted `["x","x"]` as a proper subset of
@@ -380,6 +389,16 @@ with B client. Rust keeps up to eight alternatives per captured shape
 and eight pins per retained alternative. Overflow can establish a possible
 match but cannot prove coverage. Both projected trait counts are positive:
 `= 0` fails with the projection on either side.
+
+For captures `a` and `b` of A and B, Java `4a9450b` accepts
+`:test([var|a|trait|error=client], [var|b|trait|error=client], [var|b|trait|error=server])`
+and the equivalent `:is` for all four resolutions. The two B arms cover
+both values even after checking A. A later test arm cannot write a capture.
+
+If `:recursive` reaches S through either client error, a read of S can
+still find A server and B client. Java rejects the negated read only for
+that resolution, in either arm order. Rust propagates new conditions to
+descendants while ordinary traversal emits each vertex once.
 
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:

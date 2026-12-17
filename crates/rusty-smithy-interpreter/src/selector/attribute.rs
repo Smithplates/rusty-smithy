@@ -41,49 +41,6 @@ pub(super) struct Scope<'a> {
     error: &'static str,
 }
 
-#[derive(Default)]
-pub(super) struct Coverage {
-    endpoint: OnceCell<*const ()>,
-    client: bool,
-    server: bool,
-}
-
-#[derive(PartialEq)]
-pub(super) enum Arm {
-    Miss,
-    Individual,
-    Combined,
-}
-
-impl Coverage {
-    // Stream arms in order. Emit once when complementary local arms cover
-    // the endpoint; individually guaranteed arms still emit independently.
-    pub(super) fn include(
-        &mut self,
-        context: &Context<'_>,
-        node: &Vertex<'_>,
-        arm: &super::Selector<'_>,
-    ) -> Arm {
-        let [client, server] = choices(Some(context), &self.endpoint, |scope| {
-            arm.local_match(node, scope)
-        })
-        .map(|result| result == Some(true));
-        if client && server {
-            self.client = true;
-            self.server = true;
-            return Arm::Individual;
-        }
-        let complete = self.client && self.server;
-        self.client |= client;
-        self.server |= server;
-        if !complete && self.client && self.server {
-            Arm::Combined
-        } else {
-            Arm::Miss
-        }
-    }
-}
-
 pub(super) fn alternatives(
     context: Option<&Context<'_>>,
     check: impl Fn(Scope<'_>) -> Option<bool>,
@@ -151,7 +108,7 @@ enum Part<'a> {
     Traits(&'a Traits),
     RequiredTrait(&'a str, &'a Vertex<'a>, Scope<'a>),
     PartialObject,
-    OptionalTraits,
+    UnknownTraits,
     UnknownNode,
     Node(&'a Value),
     Length(usize),
@@ -204,17 +161,6 @@ impl<'a> Part<'a> {
         }
     }
 
-    fn id_property(id: &'a str, property: &str) -> Option<&'a str> {
-        let (namespace, name) = id.split_once('#')?;
-        let member = name.split_once('$');
-        match property {
-            "namespace" => Some(namespace),
-            "name" => Some(member.map_or(name, |(root, _)| root)),
-            "member" => member.map(|(_, field)| field),
-            _ => None,
-        }
-    }
-
     fn projects(self, segment: Segment<'_>) -> bool {
         matches!(
             (self, segment),
@@ -222,13 +168,24 @@ impl<'a> Part<'a> {
                 Self::Traits(_)
                     | Self::RequiredTrait(..)
                     | Self::PartialObject
-                    | Self::OptionalTraits
+                    | Self::UnknownTraits
                     | Self::UnknownNode
                     | Self::Node(Value::Object(_)),
                 Segment::Keys | Segment::Values
             ) | (Self::Node(Value::Array(_)), Segment::Values)
                 | (Self::Variables(_), Key(_))
         )
+    }
+
+    fn id_component(id: &'a str, property: &str) -> Option<Self> {
+        let (namespace, name) = id.split_once('#')?;
+        let member = name.split_once('$');
+        match property {
+            "namespace" => Some(Self::Text(namespace)),
+            "name" => Some(Self::Text(member.map_or(name, |(root, _)| root))),
+            "member" => member.map(|(_, field)| Self::Text(field)),
+            _ => None,
+        }
     }
 
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>, optional: &mut Option<Self>) {
@@ -244,7 +201,7 @@ impl<'a> Part<'a> {
                 Some(id) => out.push(Self::RequiredTrait(id, vertex, scope)),
                 None => match vertex.traits.as_deref() {
                     Some(map) => out.push(Self::Traits(map)),
-                    None => *optional = Some(Self::OptionalTraits),
+                    None => out.push(Self::UnknownTraits),
                 },
             },
             (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
@@ -257,14 +214,14 @@ impl<'a> Part<'a> {
             (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
             (Self::Length(n), Segment::Length) => out.push(Self::Length(n.to_string().len())),
             (
-                Self::RequiredTrait(..) | Self::UnknownLength | Self::PositiveLength,
+                Self::RequiredTrait(..)
+                | Self::PartialId(_)
+                | Self::UnknownLength
+                | Self::PositiveLength,
                 Segment::Length,
             ) => out.push(Self::PositiveLength),
             (
-                Self::PartialId(_)
-                | Self::UnknownText(None)
-                | Self::PartialObject
-                | Self::OptionalTraits,
+                Self::UnknownText(None) | Self::PartialObject | Self::UnknownTraits,
                 Segment::Length,
             ) => out.push(Self::UnknownLength),
             (Self::RequiredTrait(id, ..), Segment::Keys) => {
@@ -286,24 +243,20 @@ impl<'a> Part<'a> {
             | (Self::PartialId(None), Key("namespace" | "name")) => {
                 out.push(Self::UnknownText(None));
             }
-            (Self::PartialId(Some(owner)), Key(property @ ("namespace" | "name"))) => {
-                out.extend(Self::id_property(owner, property).map(Self::Text));
-            }
             (Self::Node(Value::String(value)), Segment::Length) => {
                 out.push(Self::Length(value.encode_utf16().count()));
             }
-            (Self::Id(id), Key(property)) => {
-                out.extend(Self::id_property(id, property).map(Self::Text));
-            }
+            (Self::PartialId(Some(id)), Key(property @ ("namespace" | "name")))
+            | (Self::Id(id), Key(property)) => out.extend(Self::id_component(id, property)),
             (Self::Traits(map), Segment::Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::OptionalTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
+            (Self::UnknownTraits, Segment::Keys) => *optional = Some(Self::PartialId(None)),
             (Self::PartialObject | Self::UnknownNode, Segment::Keys) => {
                 *optional = Some(Self::UnknownText(None));
             }
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::UnknownLength),
             (Self::RequiredTrait(..), Key(_))
             | (
-                Self::PartialObject | Self::OptionalTraits | Self::UnknownNode,
+                Self::PartialObject | Self::UnknownTraits | Self::UnknownNode,
                 Segment::Values | Key(_),
             ) => {
                 *optional = Some(Self::UnknownNode);
@@ -354,7 +307,7 @@ impl<'a> Part<'a> {
             | Self::UnknownLength
             | Self::PositiveLength
             | Self::UnknownNode
-            | Self::OptionalTraits
+            | Self::UnknownTraits
             | Self::RequiredTrait(..) => true,
             _ => false,
         }
@@ -400,7 +353,7 @@ impl<'a> Part<'a> {
             | Self::UnknownText(_)
             | Self::UnknownLength
             | Self::UnknownNode
-            | Self::OptionalTraits
+            | Self::UnknownTraits
             | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             _ => "",
@@ -498,14 +451,15 @@ impl<'a> Resolved<'a> {
         (!self.parts.is_empty() || self.optional.is_empty()).then_some(!self.parts.is_empty())
     }
 
-    // Exact pairs have already missed. Group unknown lengths by the weakest
-    // bound so projected equality still takes linear time.
+    // A projected length can have any value from the weakest bound upward.
     fn may_match_unknown(&self, other: &Self, operator: &str, reversed: bool) -> bool {
         let mut minimum = None;
-        for part in self.parts.iter().chain(&self.optional) {
+        let required = self.parts.iter().map(|part| (part, false));
+        let optional = self.optional.iter().map(|part| (part, true));
+        for (part, optional) in required.chain(optional) {
             if let Some(bound) = part.minimum_length() {
                 minimum = Some(minimum.map_or(bound, |n: usize| n.min(bound)));
-            } else if part.is_unknown() || !self.optional.is_empty() {
+            } else if optional || part.is_unknown() {
                 return other.has_parts() != Some(false);
             }
         }
