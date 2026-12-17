@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use super::{
-    Evidence, Fixed, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
+    ErrorCache, Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
     attribute::{Arm, Coverage, alternatives},
     graph::Vertex,
     is_kind,
@@ -155,7 +155,7 @@ impl<'a> ErrorUnion<'a> {
                 sections,
                 Goal::Set,
                 Evidence::Definite,
-                &mut Fixed::new(),
+                &mut ErrorCache::default(),
             );
             let [client, server] =
                 choices.map(|state| results.remove(&state).unwrap_or_default().collect());
