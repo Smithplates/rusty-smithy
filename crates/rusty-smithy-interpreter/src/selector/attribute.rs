@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use rusty_smithy_ast::lexical::is_valid_number;
+use rusty_smithy_ast::lexical::{is_valid_identifier, is_valid_number};
 
 use super::graph::{Graph, SYNTHETIC_ENUM, Vertex, VertexId};
 use crate::{MetadataValue as Value, Traits, metadata};
@@ -25,6 +25,7 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText(usize),
+    UnknownMemberName,
     UnknownInteger,
     UnknownLength(usize),
     Traits(&'a Graph<'a>, &'a Vertex<'a>, &'a Traits),
@@ -62,6 +63,14 @@ enum Required<'a> {
 }
 
 impl<'a> Required<'a> {
+    fn enum_value(graph: &Graph<'_>, vertex: &Vertex<'_>) -> Self {
+        if graph.member_owner_kind(vertex) == Some("intEnum") {
+            Self::IntegerEnumValue
+        } else {
+            Self::StringEnumValue
+        }
+    }
+
     fn project_entries(
         marker: Option<Self>,
         synthetic_enum: bool,
@@ -85,14 +94,18 @@ impl<'a> Required<'a> {
             Segment::Name(name) if self.matches(name) => {}
             _ => return None,
         }
-        Some(match self {
+        Some(self.value())
+    }
+
+    fn value(self) -> Part<'a> {
+        match self {
             Self::Error(value) => Part::Text(value),
             Self::Enum => Part::EnumList(None),
             Self::StringEnumValue => Part::UnknownText(1),
             Self::IntegerEnumValue => Part::UnknownInteger,
             // @mixin is present, but its localTraits field is optional.
             Self::Mixin => Part::PartialObject,
-        })
+        }
     }
 
     fn id(&self) -> &'static str {
@@ -165,8 +178,9 @@ impl<'a> Part<'a> {
             }
             (Self::UnknownText(minimum), Length) => out.push(Self::UnknownLength(minimum)),
             (Self::PartialId(_), Length) => out.push(Self::UnknownLength(0)),
-            (Self::PartialId(Some(_)), Name("member"))
-            | (Self::PartialId(None), Name("namespace" | "name")) => {
+            (Self::PartialId(Some(_)), Name("member")) => out.push(Self::UnknownMemberName),
+            (Self::UnknownMemberName, Length) => out.push(Self::UnknownLength(1)),
+            (Self::PartialId(None), Name("namespace" | "name")) => {
                 out.push(Self::UnknownText(1));
             }
             (Self::PartialId(Some(owner)), Name("namespace" | "name")) => {
@@ -217,10 +231,9 @@ impl<'a> Part<'a> {
             (Self::Node(Value::Array(items)), Length) => out.push(Self::Length(items.len())),
             (Self::Traits(graph, vertex, map), Name(name)) => {
                 let id = trait_id(Some(map), name);
-                if let Some((id, value)) = map
-                    .get_key_value(id.as_ref())
-                    .filter(|(_, value)| !matches!(value, Value::Null))
-                {
+                if let Some((id, value)) = map.get_key_value(id.as_ref()).filter(|(id, value)| {
+                    !matches!(value, Value::Null) || vertex.requires_trait(id)
+                }) {
                     out.push(Self::trait_part(graph, vertex, id, value));
                 }
             }
@@ -429,6 +442,11 @@ impl<'a> Part<'a> {
             && let Value::Array(items) = value
         {
             Self::EnumList(Some((graph, vertex, items)))
+        } else if id == crate::ENUM_VALUE
+            && vertex.requires_trait(id)
+            && (matches!(value, Value::Null) || vertex.may_inherit(id))
+        {
+            Required::enum_value(graph, vertex).value()
         } else if vertex.may_inherit(id) {
             Self::Provisional(id)
         } else {
@@ -474,8 +492,12 @@ impl Attribute<'_> {
             )
     }
 
-    pub(super) fn reads_traits(&self) -> bool {
+    fn reads_traits(&self) -> bool {
         matches!(self.path.first(), Some(Segment::Name("trait")))
+    }
+
+    pub(super) fn reads_open_vertex(&self) -> bool {
+        matches!(self.path.first(), Some(Segment::Name("trait" | "id")))
     }
 
     fn has_unknown_parts(&self, graph: &Graph<'_>, index: usize, path: &[Segment<'_>]) -> bool {
@@ -573,12 +595,7 @@ impl Attribute<'_> {
                     None => Part::PartialTraits {
                         marker: match vertex.required_trait {
                             Some(crate::mixins::MIXIN) => Some(Required::Mixin),
-                            Some(crate::ENUM_VALUE)
-                                if graph.member_owner_kind(vertex) == Some("intEnum") =>
-                            {
-                                Some(Required::IntegerEnumValue)
-                            }
-                            Some(crate::ENUM_VALUE) => Some(Required::StringEnumValue),
+                            Some(crate::ENUM_VALUE) => Some(Required::enum_value(graph, vertex)),
                             _ => error.map(Required::Error),
                         },
                         synthetic_enum: vertex.kind == "enum",
@@ -642,6 +659,13 @@ impl Attribute<'_> {
                 Part::UnknownText(minimum) => {
                     self.unknown_scalar_match(|text| text.encode_utf16().count() >= *minimum)
                 }
+                Part::UnknownMemberName => self.unknown_scalar_match(is_valid_identifier),
+                Part::PartialId(Some(owner)) => self.unknown_scalar_match(|text| {
+                    text.split_once('$').is_some_and(|(root, name)| {
+                        (root == *owner || (self.insensitive && root.eq_ignore_ascii_case(owner)))
+                            && is_valid_identifier(name)
+                    })
+                }),
                 Part::UnknownInteger => self.unknown_scalar_match(|text| {
                     text.parse::<i32>()
                         .is_ok_and(|value| value.to_string() == text)

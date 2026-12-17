@@ -44,6 +44,12 @@ const REVERSED_GATE: &str =
 const INDEPENDENT_GATE: &str = "operation:not(:not(-[error]-> [id|name=A][trait|error=client]) :test(-[error]-> [id|name=B][trait|error=client]))";
 const TOPDOWN_EXCLUSION: &str =
     "operation:topdown(:not(-[error]-> [trait|error=client]), -[error]-> [trait|error=server])";
+const SPLIT_TOPDOWN: &str = "operation:topdown(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_TEST: &str = "operation:test(:is([id|name=A] -[error]-> [trait|error=client], [id|name=B] -[error]-> [trait|error=server]))";
+const SPLIT_IN: &str = "operation:in(:is([id|name=A] -[error]-> [trait|error=client] <-[error]- [id|name=A], [id|name=B] -[error]-> [trait|error=server] <-[error]- [id|name=B]))";
+const SPLIT_ROOT: &str = " :root([id|name=Z])";
+const SHARED_ERROR: &str =
+    "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z";
 const INHERITED_EXCLUSION: &str = "service:test(:topdown(:test(-[error]-> [trait|error=client]), operation :root(service -[error]-> [trait|error=client])) operation, -[error]-> [trait|error=server])";
 const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
@@ -600,6 +606,10 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("enum:not(-[mixin]-> -[member]->)", "@mark enum S with [Missing] { Y }", true; "missing enum mixin defeats member edge negation")]
 #[test_case("enum:test(-[mixin]-> -[member]-> [id|namespace=example][id|name=Missing] <-[member]- [id=example#Missing])", "@mark enum S with [Missing] { Y }", false; "missing enum member retains its owner in both directions")]
 #[test_case("enum:test(-[mixin]-> -[member]-> [id|member=Y])", "@mark enum S with [Missing] { Y }", true; "missing enum member has no invented name")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member=X])", "@mark enum S with [Missing] { Y }", true; "unknown enum member name defeats negation")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member=X][trait|enumValue])", "@mark enum S with [Missing] { Y }", true; "required trait does not change unknown member identity")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$X'])", "@mark enum S with [Missing] { Y }", true; "unknown full enum member ID defeats negation")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Other$X'])", "@mark enum S with [Missing] { Y }", false; "unknown member cannot have a different owner")]
 #[test_case("enum:test(-[mixin]-> -[member]-> [trait|enumValue])", "@mark enum S with [Missing] { Y }", false; "missing enum member guarantees enum value presence")]
 #[test_case("enum:test(-[mixin]-> -[member]-> [trait|(keys)=smithy.api#enumValue][trait|(length)>=1])", "@mark enum S with [Missing] { Y }", false; "missing enum member projects the required enum value key")]
 #[test_case("enum:test(-[mixin]-> -[member]-> [trait|smithy.api#enumValue|(length)>=1])", "@mark enum S with [Missing] { Y }", false; "missing string enum member has a nonempty wire")]
@@ -610,6 +620,8 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("enum:not(-[mixin]-> -[member]-> [trait|(keys)=smithy.api#documentation])", "@mark enum S with [Missing] { Y }", true; "missing enum member may project the documentation key")]
 #[test_case("enum:not(-[mixin]-> -[member]-> -[trait]-> [id=smithy.api#documentation])", "@mark enum S with [Missing] { Y }", true; "missing enum member may supply a forward documentation edge")]
 #[test_case("enum:not(:root([id=smithy.api#documentation]) <-[trait]- [id|name=Missing] <-[member]- enum <-[mixin]- [id=example#S])", "@mark enum S with [Missing] { Y }", true; "missing enum member may supply a reverse documentation edge")]
+#[test_case("enum:not(:root([id=smithy.api#documentation]) <-[trait]- [id|member=X] <-[member]- [id=example#Missing])", "@mark enum S with [Missing] { Y }", true; "optional reverse edge may reach an unknown member name")]
+#[test_case("enum:not(:root([id=smithy.api#documentation]) <-[trait]- [id='example#Missing$X'] <-[member]- [id=example#Missing])", "@mark enum S with [Missing] { Y }", true; "optional reverse edge may reach an unknown full member ID")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [trait|required])", "@mark enum S with [Missing] { Y }", false; "required is ineligible on a missing enum member")]
 #[test_case("enum:test(-[mixin]-> -[member]-> [trait|enumValue=Y])", "@mark enum S with [Missing] { Y }", true; "missing enum member has no invented wire value")]
 #[test_case("enum:test(-[mixin]-> -[member]-> >)", "@mark enum S with [Missing] { Y }", true; "missing enum member has no target edge")]
@@ -637,6 +649,11 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("enum:not([trait|enum|(length)>1])", "@mark enum S with [Missing] { Y }", true; "missing parent may extend enum array")]
 #[test_case("enum [trait|smithy.api#enum|(length)>=2]", "@mark enum S with [Missing] { Y Z }", false; "known members raise partial array lower bound")]
 #[test_case("enum [trait|enum|(values)|name=Y][trait|smithy.api#enum|(values)|value|(length)>=1]", "@mark enum S with [Missing] { Y }", false; "partial enum retains known member name and nonempty wire value")]
+#[test_case("enum:test(-[member]-> [id|member=Y][trait|enumValue])", "@mark enum S with [Missing] { Y }", false; "known enum member guarantees a provisional enum value key")]
+#[test_case("enum:test(-[member]-> [id|member=Y] -[trait]-> [id=smithy.api#enumValue] <-[trait]- [id='example#S$Y'])", "@mark enum S with [Missing] { Y }", false; "known enum member guarantees both provisional enum value edges")]
+#[test_case("enum:test(-[member]-> [id|member=Y][trait|enumValue=Y])", "@mark enum S with [Missing] { Y }", true; "known enum member does not guarantee an inferred provisional wire")]
+#[test_case("enum:not(-[member]-> [id|member=Y][trait|enumValue=Y])", "@mark enum S with [Missing] { Y }", true; "known enum member cannot rule out its inferred provisional wire")]
+#[test_case("intEnum:test(-[member]-> [id|member=Y][trait|enumValue=1] -[trait]-> [id=smithy.api#enumValue])", "@mark intEnum S with [Missing] { Y = 1\n}", false; "known integer enum member preserves its settled wire and edge")]
 #[test_case("enum [trait|enum|(values)|value=Y]", "@mark enum S with [Missing] { Y }", true; "implicit wire value may come from missing parent")]
 #[test_case("enum [trait|smithy.api#enum|(values)|value=wire]", "@mark enum S with [Missing] { Y = \"wire\"\n}", false; "partial enum retains a settled wire value")]
 #[test_case("enum:not([trait|enum|(values)|value=wire])", "@mark enum S with [Missing] { Y = \"wire\"\n}", true; "known wire value defeats negation")]
@@ -658,7 +675,13 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("intEnum:not([trait|example#custom])", "@trait(selector: \"intEnum:not(-[member]->)\") structure custom {}\n@mark intEnum S with [Missing] {}", false; "empty integer enum selector cannot supply a possible trait")]
 #[test_case("enum:not([trait|example#custom])", "@trait(selector: \"enum:test(-[member]->)\") structure custom {}\n@mark enum S with [Missing] {}", true; "nonempty enum selector can supply a possible trait")]
 #[test_case("list:test(-[mixin]-> -[member]-> >)", "@mark list S with [Missing] {}", false; "missing list mixin guarantees a member and target")]
+#[test_case("list:test(-[mixin]-> -[member]-> [id|member=member] [id='example#Missing$member'])", "@mark list S with [Missing] {}", false; "missing list mixin has its named member slot")]
 #[test_case("map:test(-[mixin]-> -[member]-> <-[member]- [id=example#Missing])", "@mark map S with [Missing] {}", false; "missing map mixin guarantees a member and reverse owner edge")]
+#[test_case("map:test(-[mixin]-> -[member]-> [id|member=key] > string):test(-[mixin]-> -[member]-> [id='example#Missing$value'] > dataType)", "@mark map S with [Missing] {}", false; "missing map mixin supplies both named slots and their target kinds")]
+#[test_case("map:test(-[mixin]-> -[member]-> [id|member=key] > enum)", "@mark map S with [Missing] {}", false; "missing map mixin key may target a string enum")]
+#[test_case("map:test(-[mixin]-> -[member]-> [id|member=key] > integer)", "@mark map S with [Missing] {}", true; "missing map mixin key cannot target an integer")]
+#[test_case("map:not(-[mixin]-> -[member]-> [id|member=value])", "@mark map S with [Missing] {}", true; "missing map mixin guarantees its value slot")]
+#[test_case("map:test(-[member]-> [id='example#S$value'] > dataType):test(-[member]-> [id='example#S$key'] > [id=smithy.api#String])", "@mark map S with [Missing] { key: String }", false; "incomplete map adds the missing slot without replacing its key")]
 #[test_case("union:not(-[mixin]-> -[member]->)", "@mark union S with [Missing] {}", true; "missing union mixin cannot be empty")]
 #[test_case("structure:not(-[mixin]-> -[member]->)", "@mark structure S with [Missing] {}", false; "missing structure mixin may be empty")]
 #[test_case("list:not([trait|example#custom])", "@trait(selector: \"list:not(-[member]->)\") structure custom {}\n@mark list S with [Missing] {}", false; "empty list selector cannot supply a possible trait")]
@@ -800,6 +823,10 @@ fn optional_trait_target_kinds(rule: &str, rejected: bool) {
 #[test_case("enum [trait|enum|(values)|name ?= true]", false; "enum entry requires a name")]
 #[test_case("enum [trait|enum|(values)|value ?= true]", false; "enum entry requires a wire value")]
 #[test_case("enum [trait|enum|(values)|value != '']", false; "enum entry wire value cannot be empty")]
+#[test_case("enum [trait|enum|(values)|value ^= '']", false; "enum wire value starts with empty text")]
+#[test_case("enum [trait|enum|(values)|value $= '']", false; "enum wire value ends with empty text")]
+#[test_case("enum [trait|enum|(values)|value *= '']", false; "enum wire value contains empty text")]
+#[test_case("enum [trait|enum|(values)|value *= 'wire']", true; "enum wire value may lack a nonempty fragment")]
 #[test_case("enum [trait|enum|(values)|name|x ?= false]", false; "enum name has no child field")]
 #[test_case("enum [trait|enum|(values)|value = '']", true; "enum entry cannot match empty wire value")]
 #[test_case("enum [trait|enum|(values)|documentation ?= false]", true; "enum entry may have documentation")]
@@ -1048,6 +1075,120 @@ fn possible_gated_exclusions(selector: &str) {
 #[test_case("service:test(:topdown(:test(-[error]-> [trait|error=client], operation :root(service -[error]-> [trait|error=server]))) operation)", "@mark service S { operations: [O], errors: [Missing] }\noperation O {}", false; "local admission complements inherited inclusion")]
 fn incomplete_conditional_filters(selector: &str, body: &str, rejected: bool) {
     check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [E] }\n@mark string Z", None; "split topdown starts converge on the same output")]
+#[test_case("", "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "split topdown starts emit distinct outputs")]
+#[test_case(" :root([id|name=Z])", "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent topdown starts can both miss the shared output")]
+fn split_topdown_outputs(suffix: &str, body: &str, rejected: Option<&str>) {
+    check_guarded_selection(&format!("{SPLIT_TOPDOWN}{suffix}"), body, 2, rejected);
+}
+
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), SHARED_ERROR, None; "test guards converge at a shared root")]
+#[test_case(&format!("{SPLIT_IN}{SPLIT_ROOT}"), SHARED_ERROR, None; "membership guards converge at a shared root")]
+#[test_case(&format!(":is({SPLIT_TEST}, blob){SPLIT_ROOT}"), SHARED_ERROR, None; "union arm retains test guards through its suffix")]
+#[test_case(&format!("string:not(:root({SPLIT_TEST}{SPLIT_ROOT}))"), SHARED_ERROR, Some("example#Z"); "negation sees the guaranteed shared root")]
+#[test_case(SPLIT_TEST, "@mark operation A { errors: [E] }\noperation B { errors: [E] }", Some("example#A"); "test guards do not qualify distinct outputs")]
+#[test_case(&format!("{SPLIT_TEST}{SPLIT_ROOT}"), "operation A { errors: [E] }\noperation B { errors: [F] }\n@mark string Z", Some("example#Z"); "independent test guards can both miss the shared root")]
+fn split_predicate_outputs(selector: &str, body: &str, rejected: Option<&str>) {
+    check_guarded_selection(selector, body, 2, rejected);
+}
+
+#[test_case(6, None; "matching pairs cover all three error choices")]
+#[test_case(5, Some("example#S"); "omitting BC servers leaves a gap")]
+fn mixed_error_coverage(arms: usize, rejected: Option<&str>) {
+    let arms = [("A", "B"), ("A", "C"), ("B", "C")]
+        .into_iter()
+        .flat_map(|(first, second)| {
+            ["client", "server"].map(|value| {
+                format!(
+                    ":test(-[error]-> [id|name={first}][trait|error={value}]) \
+                     :test(-[error]-> [id|name={second}][trait|error={value}])"
+                )
+            })
+        })
+        .take(arms)
+        .collect::<Vec<_>>()
+        .join(", ");
+    check_guarded_selection(
+        &format!("operation:is({arms})"),
+        "@mark operation S { errors: [A, B, C] }",
+        3,
+        rejected,
+    );
+}
+
+#[test_case(true, None; "narrower copies do not exhaust the mixed budget")]
+#[test_case(false, Some("example#S"); "narrower copies cannot fill the absent pair")]
+fn subsumed_error_guards(include_last_pair: bool, rejected: Option<&str>) {
+    let test = |name, value| format!(":test(-[error]-> [id|name={name}][trait|error={value}])");
+    let pairs = [("D", "E"), ("D", "F"), ("E", "F")];
+    let mut arms: Vec<_> = pairs
+        .into_iter()
+        .flat_map(|(first, second)| {
+            ["client", "server"]
+                .map(|value| format!("{} {}", test(first, value), test(second, value)))
+        })
+        .collect();
+    arms.extend(
+        (0..3)
+            .map(|i| format!("{} {}", test("A", "client"), arms[i]))
+            .collect::<Vec<_>>(),
+    );
+    if !include_last_pair {
+        drop(arms.remove(5));
+    }
+    check_guarded_selection(
+        &format!("operation:is({})", arms.join(", ")),
+        "@mark operation S { errors: [A, D, E, F] }",
+        4,
+        rejected,
+    );
+}
+
+#[test_case(1024; "1024 distinct guarded operations")]
+#[test_case(4096; "4096 distinct guarded operations")]
+fn distinct_mixed_topdown_outputs(count: usize) {
+    let mut body = String::from("@mark ");
+    for index in 0..count {
+        writeln!(
+            body,
+            "operation S{index} {{ errors: [A{index}, B{index}] }}"
+        )
+        .unwrap();
+    }
+    check_guarded_selection(
+        "operation:topdown(:not(-[error]-> [trait|error=client]))",
+        &body,
+        2 * count,
+        Some("example#S0"),
+    );
+}
+
+fn check_guarded_selection(selector: &str, body: &str, unresolved: usize, rejected: Option<&str>) {
+    let text = marked_selector_source(selector, body);
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let Some((unknown, rest)) = report.diagnostics.split_at_checked(unresolved) else {
+        panic!("{report:?}");
+    };
+    assert!(
+        unknown
+            .iter()
+            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_))),
+        "{report:?}"
+    );
+    if let Some(expected) = rejected {
+        let [error] = rest else { panic!("{report:?}") };
+        assert!(
+            matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
+                if target == expected && trait_id == "example#mark"),
+            "{report:?}"
+        );
+        assert_eq!(&text[error.primary.span.clone()], "@mark");
+    } else {
+        assert!(rest.is_empty(), "{report:?}");
+    }
 }
 
 #[test_case(GATED_EXCLUSION, "client", "client", Some("example#S"); "gated exclusion rejects two clients")]
@@ -1721,6 +1862,7 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("operation:test(-[error]-> [trait|error|(length)=6] [trait|(values)|(length)=6])", "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "server error lengths")]
 #[test_case("map:test(> [id|member=key] > string)", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved string enum map key matches string")]
 #[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|value != ''])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key has nonempty wire value")]
+#[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|value ^= ''][trait|enum|(values)|value $= ''][trait|enum|(values)|value *= ''])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key matches empty fragments")]
 #[test_case("map:test(> [id|member=key] > enum [trait|enum|(values)|name|x ?= false])", "@mark map S { key: Key, value: String }\nenum Key { K }", None; "resolved enum map key name has no child field")]
 #[test_case(TOPDOWN_EXCLUSION, "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "resolved client fails topdown inclusion")]
 #[test_case(TOPDOWN_EXCLUSION, "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", Some("example#S"); "resolved server triggers topdown exclusion")]
@@ -2103,16 +2245,7 @@ fn unrelated_mixin_branch_preserves_error_alternatives(value: &str) {
 }
 
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {
-    let text = marked_selector_source(selector, body);
-    let document = parse_document(&text).unwrap();
-    let report = assemble_with_diagnostics(&[("test", &document)]);
-    assert_eq!(report.diagnostics.len(), count);
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .all(|d| matches!(d.kind, DiagnosticKind::UnknownTarget(_)))
-    );
+    check_guarded_selection(selector, body, count, None);
 }
 
 #[test_case(1024, "member:in(> < *)"; "wildcard 1024")]

@@ -149,6 +149,8 @@ recovering a missing key; optional `documentation`, `deprecated` and `tags`
 remain uncertain.
 The synthetic list and entry compare as empty text, like resolved arrays
 and objects. Their `name` and `value` fields still compare as nonempty text.
+An enum wire value also matches the empty prefix, suffix and substring in
+Java `4a9450b`. Rust preserves all three comparisons when the key is missing.
 
 For `enum E with [Base] { Y }`, Java `4a9450b` accepts either enum alias
 on a resolved `@mixin enum Base { X }`. Negating that parent match or
@@ -172,13 +174,21 @@ still project when their marker keys are known.
 
 Java `4a9450b` exposes `enumValue` and its trait edge on resolved string
 and integer enum members. Rust retains both for a missing mixin member;
-it does not assume the wire value. Java rejects negating documentation
+it also retains them on known members whose wire value may come from
+the missing parent. Java accepts `[trait|enumValue=wire]` on a resolved
+member when the parent supplies that wire. Rust does not assume that
+a missing parent supplies the inferred member name as the wire value.
+Java rejects negating documentation
 when the parent member supplies it. Rust also rejects that negation
 when the parent is missing because its member could supply documentation
-by name or through either direction of the trait edge.
+by name or through either direction of the trait edge. Negated name and
+full-ID filters use the same possible member identity, with or without
+an `enumValue` presence filter.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
-Rust retains a member on missing mixin parents of the first three kinds.
+Rust retains the named `member` slot on missing list mixins and `key`
+and `value` slots on missing map mixins. The map key still targets the
+string family. A missing union mixin guarantees an unnamed member.
 Selectors requiring an empty list, map, or union cannot supply optional
 traits; selectors requiring an empty structure still can.
 
@@ -312,6 +322,22 @@ reference on that model.
 The exclusion also rejects either value inherited through an operation
 mixin. A separate server arm complements the top-down guard and admits
 both values. Rust retains this match when the inherited error is missing.
+
+With two operations sharing an error, complementary `:topdown` predicates
+can select different operations and still reach the same shape through
+`:root`. Java `4a9450b` selects the shared root for either error value.
+Rust preserves this result when the error is missing. Without the shared
+suffix, neither individual operation is selected for both values.
+The same shared suffix works with `:test` and `:in`. A `:not` around the
+converged traversal fails because the root is reached for either value.
+
+For three errors, at least two must share the same value. The six
+pair-and-value arms match all eight resolved assignments in Java `4a9450b`
+and cover the missing errors in Rust. Dropping the arm for the second and
+third errors both being servers leaves one assignment uncovered.
+Adding narrower copies of those arms with a fourth error guard does not
+change the match. Rust removes subsumed conjunctions before applying the
+mixed-alternative limit.
 Wrapping the client exclusion in `:test` or `:in`, even nested across an
 `:is(operation, service)` filter, still rejects both values in Java `4a9450b`.
 An alternative `operation` arm admits client; `service` does not. Traversing
