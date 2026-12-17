@@ -1820,6 +1820,148 @@ fn merges_cross_file_applications(value: &str) {
     assert_eq!(*actual == MetadataValue::Null, value == "null");
 }
 
+// Java 4a9450b5 reports only the range conflict in either input order.
+#[test_case(2, 1; "target rejects first")]
+#[test_case(1, 2; "target accepts first")]
+fn conflicting_range_skips_shape_and_member_defaults(inline: u8, applied: u8) {
+    let body = format!(
+        "@range(min: {inline}) @default(1) integer N\n\
+         structure S {{ n: N = 1\n}}\napply N @range(min: {applied})"
+    );
+    assert_only_conflict(&body, "a#N", "smithy.api#range");
+}
+
+#[test_case(2, 1; "member rejects first")]
+#[test_case(1, 2; "member accepts first")]
+fn conflicting_range_on_member_masks_target_range(inline: u8, applied: u8) {
+    let body = format!(
+        "@range(min: 3) integer N\n\
+         structure S {{ @range(min: {inline}) n: N = 1\n}}\napply S$n @range(min: {applied})"
+    );
+    assert_only_conflict(&body, "a#S$n", "smithy.api#range");
+}
+
+#[test_case(1, 2; "invalid first")]
+#[test_case(2, 1; "invalid last")]
+#[test_case(0, 2; "zero first")]
+#[test_case(2, 0; "zero last")]
+fn disputed_root_default_skips_range_and_inheritance(inline: u8, applied: u8) {
+    let body = format!(
+        "@range(min: 2) @default({inline}) integer N\n\
+         structure S {{ missing: N\n explicit: N = 3\n}}\napply N @default({applied})"
+    );
+    assert_only_conflict(&body, "a#N", "smithy.api#default");
+}
+
+#[test_case(1, 2, ""; "invalid first")]
+#[test_case(2, 1, ""; "invalid last")]
+#[test_case(0, 2, ""; "zero first")]
+#[test_case(2, 0, ""; "zero last")]
+#[test_case(3, 2, "@default(2)"; "mismatch first")]
+#[test_case(2, 3, "@default(2)"; "mismatch last")]
+fn disputed_member_default_skips_range_and_inheritance(inline: u8, applied: u8, root: &str) {
+    let body = format!(
+        "@range(min: 2) {root} integer N\n\
+         structure S {{ n: N = {inline}\n}}\napply S$n @default({applied})"
+    );
+    assert_only_conflict(&body, "a#S$n", "smithy.api#default");
+}
+
+#[test_case("@mixin @default(\"!\") blob M\napply M @default(\"YQ==\")\nblob B with [M]\nstructure S { b: B }", "a#M"; "inherited root blob warning")]
+#[test_case("@mixin structure M { b: Blob = \"!\"\n}\napply M$b @default(\"YQ==\")\nstructure S with [M] {}", "a#M$b"; "inherited member blob warning")]
+fn disputed_mixin_default_skips_dependent_checks(body: &str, target: &str) {
+    assert_only_conflict(body, target, "smithy.api#default");
+}
+
+const LOCAL_DEFAULT: &str = "(localTraits: [default])";
+
+#[test_case("", LOCAL_DEFAULT, "M"; "export first")]
+#[test_case(LOCAL_DEFAULT, "", "M"; "exclusion first")]
+#[test_case("", LOCAL_DEFAULT, "Base, M"; "uncertain export after known default")]
+#[test_case(LOCAL_DEFAULT, "", "Base, M"; "uncertain exclusion after known default")]
+#[test_case("", LOCAL_DEFAULT, "Mid"; "transitive export")]
+#[test_case(LOCAL_DEFAULT, "", "Mid"; "transitive exclusion")]
+fn disputed_default_export_skips_dependent_checks(first: &str, second: &str, parents: &str) {
+    let body = format!(
+        "@mixin{first} @default(0) integer M\napply M @mixin{second}\n\
+         @mixin @default(1) integer Base\n@mixin integer Mid with [M]\n\
+         @range(min: 2) integer N with [{parents}]\nstructure S {{ n: N }}"
+    );
+    assert_only_conflict(&body, "a#M", "smithy.api#mixin");
+}
+
+#[test_case("", "M, Base"; "later parent")]
+#[test_case("@default(2)", "M"; "local override")]
+fn settled_default_after_disputed_export(local: &str, parents: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@mixin @default(0) integer M\n\
+         apply M @mixin{LOCAL_DEFAULT}\n@mixin @default(2) integer Base\n\
+         {local} integer N with [{parents}]\nstructure S {{ n: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("conflict", &doc)]);
+    assert!(
+        matches!(report.diagnostics.as_slice(), [conflict, mismatch]
+            if matches!(conflict.kind, Kind::TraitConflict { .. })
+                && mismatch.kind == Kind::DefaultMismatch("a#S$n".into())),
+        "{report:?}"
+    );
+}
+
+fn assert_only_conflict(body: &str, expected_target: &str, expected_trait: &str) {
+    let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("conflict", &doc)]);
+    assert!(report.model.is_none());
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d]
+            if matches!(&d.kind, Kind::TraitConflict { target, trait_id }
+                if target == expected_target && trait_id == expected_trait)),
+        "{report:?}"
+    );
+}
+
+#[test_case(2, 3; "smaller first")]
+#[test_case(3, 2; "larger first")]
+fn disputed_root_default_preserves_member_range_check(inline: u8, applied: u8) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n@range(min: 2) @default({inline}) integer N\n\
+         structure S {{ n: N = 1\n}}\napply N @default({applied})"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("conflict", &doc)]);
+    assert!(
+        matches!(report.diagnostics.as_slice(), [conflict, error]
+            if matches!(conflict.kind, Kind::TraitConflict { .. })
+                && matches!(&error.kind, Kind::DefaultConstraint(id, _) if id == "a#S$n")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn conflicting_length_preserves_independent_pattern_check() {
+    let doc = parse_document(
+        r#"$version: "2.0"
+namespace a
+@pattern("^B") string T
+structure S {
+    @length(min: 2) v: T = "A"
+}
+apply S$v @length(min: 1)"#,
+    )
+    .unwrap();
+    let report = assemble_with_diagnostics(&[("conflict", &doc)]);
+    assert!(report.model.is_none());
+    let kinds: Vec<_> = report.diagnostics.iter().map(|d| &d.kind).collect();
+    assert!(
+        matches!(kinds.as_slice(),
+            [Kind::TraitConflict { target, trait_id }, Kind::DefaultConstraint(id, reason)]
+            if target == "a#S$v" && trait_id == "smithy.api#length"
+                && id == "a#S$v" && reason == "does not match pattern \"^B\""),
+        "{report:?}"
+    );
+}
+
 #[test_case("@default(2) a: Integer = 1\n}"; "annotation")]
 #[test_case("a: Integer = 1\n}\napply S$a @default(null)"; "apply")]
 fn reports_both_conflicting_applications(body: &str) {

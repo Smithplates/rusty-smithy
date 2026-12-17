@@ -704,7 +704,7 @@ struct ValidationSources {
 
 impl ValidationSources {
     fn dispute_trait(&mut self, id: &str, target: String) {
-        if schema::CONSTRAINTS.contains(&id) {
+        if id == defaults::ID || schema::CONSTRAINTS.contains(&id) {
             // Retain the definition for diagnostics but mask its value in schema checks.
             let _ = self
                 .incomplete_traits

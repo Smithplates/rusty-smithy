@@ -105,4 +105,16 @@ For an integer default on a target with `[M, Missing]`, both defer the
 inherited range. Rust still checks explicit local ranges; Java reports only
 the missing mixin.
 
+For conflicting `@range(min: 2)` and `@range(min: 1)` applications, both
+report only the conflict in either order for a default of `1`. A member
+conflict masks the target range. For conflicting member lengths, Rust still
+checks the target pattern; Java reports only the conflict.
+
+With `@range(min: 2)` and conflicting root defaults `1` and `2` (or `0`
+and `2`), both report only the conflict in either order. For a member
+assignment followed by `apply`, Java checks the applied value instead:
+`1` fails, `0` warns and `2` passes. Rust reports the conflict per #28.
+It skips checks that need the disputed value, including inherited default
+comparisons, but still checks a settled member value against the target range.
+
 [Timestamp range]: https://smithy.io/2.0/spec/simple-types.html#timestamp
