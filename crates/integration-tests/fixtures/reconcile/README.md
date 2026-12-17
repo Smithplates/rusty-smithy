@@ -29,7 +29,7 @@ on separate lines unless noted. `/` separates files.
 | Repeated `O` with different targets for the same inline input member | `Model` conflict on `OInput` | `IncompatibleShape` on `OInput` |
 | `operation O { input := {} }` / `structure OInput {}` | Note | `DuplicateShape` |
 | Custom suffixes make the input and output of two declarations of `O` share a name | Merges the generated definitions; `Model` conflict on `O` | `DuplicateShape` on the generated ID |
-| `string New` in `smithy.api` | Accepted | `ReservedNamespace` |
+| `string New` in `smithy.api` | Accepted | Accepted |
 | `string String` in `smithy.protocols` | Accepted | Accepted |
 | `enum E { X }` / `enum E { X = "y"` then newline and `}` | Conflicting definitions | Merge `enumValue` before inference, as with `@enumValue("y")` |
 
@@ -40,7 +40,7 @@ as [trait applications](https://smithy.io/2.0/spec/idl.html#enum-shapes).
 [Inline I/O](https://smithy.io/2.0/spec/idl.html#inline-input-output-shapes)
 defines ordinary structures with generated names and role traits. Rust permits
 cross-file repeats from the same operation and role. Same-file uniqueness,
-other generated-name collisions and reserving the exact prelude namespace are
+other generated-name collisions and reserving built-in prelude names are
 local assembly policies. Public and private built-in IDs retain their duplicate
 diagnostics; rejected definitions cannot extend prelude visibility.
 

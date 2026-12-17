@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ShapeId,
-    SourceRange, mixins::TraitOrigins, operation::IoUses,
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model,
+    operation::IoUses, shape_id::ShapeId, traits::Origins,
 };
 
 impl Model {
@@ -13,6 +13,7 @@ impl Model {
         mut report: impl FnMut(&str, Vec<(String, String)>) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut member_names = HashMap::<_, HashSet<_>>::new();
+        let mut conflict_counts = HashMap::<_, HashMap<_, usize>>::new();
         for (target, traits) in &self.traits {
             let mut pairs = Vec::new();
             for id in traits.keys() {
@@ -24,11 +25,35 @@ impl Model {
                 let Some(Value::Array(conflicts)) = definition.get("conflicts") else {
                     continue;
                 };
-                for other in conflicts {
-                    if let Value::String(name) = other
-                        && traits.contains_key(name)
-                    {
-                        pairs.push((id.clone(), name.clone()));
+                if !self.is_applicable_trait(id) {
+                    continue;
+                }
+                let declared = conflicts.iter().filter_map(|value| match value {
+                    Value::String(name) => Some(name.as_str()),
+                    _ => None,
+                });
+                let mut add_pairs = |name: &str, count| {
+                    if self.is_applicable_trait(name) {
+                        pairs.extend((0..count).map(|_| (id.clone(), name.to_owned())));
+                    }
+                };
+                if conflicts.len() <= traits.len() {
+                    for name in declared.filter(|&name| traits.contains_key(name)) {
+                        add_pairs(name, 1);
+                    }
+                } else {
+                    // Reuse the index across targets and retain duplicate declarations.
+                    let counts = conflict_counts.entry(id.as_str()).or_insert_with(|| {
+                        let mut counts = HashMap::new();
+                        for name in declared {
+                            *counts.entry(name).or_default() += 1;
+                        }
+                        counts
+                    });
+                    for name in traits.keys() {
+                        if let Some(&count) = counts.get(name.as_str()) {
+                            add_pairs(name, count);
+                        }
                     }
                 }
             }
@@ -74,7 +99,7 @@ impl Model {
 
     pub(super) fn check_conflicts<E>(
         &self,
-        origins: &TraitOrigins<'_>,
+        origins: &Origins,
         declarations: &Declarations<'_>,
         io_uses: &IoUses,
         emit: &mut Emit<'_, E>,
@@ -86,13 +111,13 @@ impl Model {
             };
             let mut sites = [left, right]
                 .into_iter()
-                .filter_map(|id| origins.get(target, id))
+                .filter_map(|id| origins.get(target)?.get(id))
                 .collect::<Vec<_>>();
             sites.sort_unstable_by_key(|site| site.order);
             let primary = sites.pop().map(|site| site.first.clone()).or_else(|| {
                 declarations
                     .get(ShapeId::split(target).root)
-                    .map(|d| SourceRange::new(d.source, &d.shape.name.span))
+                    .map(crate::Declaration::name_range)
             });
             if let Some(primary) = primary {
                 emit(Diagnostic {

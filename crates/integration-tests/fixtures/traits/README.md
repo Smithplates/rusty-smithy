@@ -28,6 +28,42 @@ as `"first\nsecond"`. Rust follows [immediate placement](https://smithy.io/2.0/s
 warn on `first`, attach `second`. For `string A /// inline\nstring B`,
 Java warns; Rust preserves the raw inline token without treating it as documentation.
 
+With `@trait document t` and `string A` declared, Java rejects
+`@t(x:Ab:false) string S` at the second colon and accepts `@t(x:A b:false) string S`.
+Rust follows the [TraitStructure ABNF](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-TraitStructure),
+which permits adjacent pairs. After keyword and exponent precedence, Rust splits
+an ID before an adjacent key only at a unique boundary in the final identifier.
+`Abc:` needs an explicit separator because both `A bc:` and `Ab c:` are valid.
+
+An empty string can also touch a quoted key. Rust prefers complete text
+blocks. If the enclosing statement fails, Rust retries ambiguous delimiters
+as empty strings, with a shared limit of 64 retries per statement. If
+later syntax fails, Rust can revisit up to 64 earlier choices because
+block contents may resemble complete statements.
+This also applies to tagged strings. Java requires separation in this example:
+
+```smithy
+apply S @example#data(value:#re"""
+next":"""
+foo
+""")
+```
+
+With a space after `#re""`, both read `{"value":"","\nnext":"foo\n"}`.
+
+`NodeArray` allows adjacent values. Rust reads `[#re"""next"]` as two
+strings, `""` and `"next"`. Pinned Java reports an unterminated block
+unless the strings are separated. Both reject `[#re"""foo"""]` because
+paired triple quotes require a newline after the opener. Rust also rejects
+`[#re"""status="200" done"""]` rather than silently producing five values.
+Separate adjacent values with whitespace to avoid delimiter ambiguity.
+
+`TraitStatements = *(Trait [WS])` permits adjacency at a token boundary.
+Rust and pinned Java consume the whole [trait ID](https://smithy.io/2.0/spec/model.html#shape-id-abnf):
+`@tstring S` and `structure S { @ta: String }` fail at `S` and `:`.
+Both accept the spaced forms and the delimited forms `@t()string S` and
+`structure S { @t()a: String }`.
+
 ## Trait values
 
 Run `java Schema.java schema.smithy errors.smithy` here with the
@@ -75,6 +111,12 @@ and [integer bounds](https://smithy.io/2.0/spec/simple-types.html#long), plus
 and [value equality](https://smithy.io/2.0/spec/constraint-traits.html#value-equality).
 Blob defaults retain Java-compatible warning behavior.
 
+Both accept `@t(v:null)` for `@trait union t { v: Document }` and reject it
+when `v` targets `String`. [Document](https://smithy.io/2.0/spec/simple-types.html#document)
+includes null. Rust requires exactly one union alternative; Java also accepts
+an empty object. Both reject null for a required structure member targeting
+`Document`.
+
 Both accept `@discriminated union U { a: V }` with `structure V {}` and
 resolve the omitted discriminator to `__type`; Java emits an unstable-trait
 warning. Both reject `@range(max:1)` on a float trait applied with `"Infinity"`
@@ -87,7 +129,72 @@ ECMAScript pattern once per validation pass.
 Both reject malformed absolute `idRef` values and missing shapes when
 `failWhenMissing` is true. Rust checks effective member precedence, absolute
 root and member IDs, and existence; `idRef` selector evaluation is separate.
-Both accept a leap second and the following second as distinct list items.
+Both accept `2016-12-31T23:59:60Z` and the following second as distinct list
+items. Both reject a leap second outside the final UTC minute in ordinary trait
+values. Java accepts `2020-01-01T23:59:60Z` in both ordinary trait values and
+defaults. Rust checks recorded UTC insertions for ordinary traits and tagged
+literals per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).
+Rust also rejects unrecorded leap seconds in defaults. Defaults require
+uppercase `Z` and at most nine fractional digits.
+
+Both reject negative lengths, reversed bounds, and fractional bounds on
+integer shapes. Rust also rejects bounds outside the numeric target's range,
+including resolved member targets, as required by the [range trait](https://smithy.io/2.0/spec/constraint-traits.html#range-trait).
+Java accepts `@range(max:256)` on `Byte`, including a member targeting `Byte`,
+and bounds that overflow `float`, `double` or `intEnum`. Java rejects quoted
+arbitrary-precision bounds; Rust accepts them under the big-number node mapping.
+With `@range(min:false,max:1)` and `@t("NaN")` on a `double` trait, or
+`@length(min:false,max:1)` and `@t("wide")` on a `string` trait, Java reports
+one model error on the definition. Rust reports the invalid `$.min` at the
+constraint annotation and skips the dependent comparison.
+
+With `@t("x")` on two shapes and `@trait @length(max:-1) string t`, pinned
+Java instead reports `TraitValue` on both applications. Reversed length
+bounds behave likewise. With `@t(1)` and `@range(min:2,max:1)` on `integer t`
+or `@range(min:128)` on `byte t`, Java reports `TraitValue.Target.InvalidRange`
+twice. Rust reports the invalid definition once to avoid cascading errors
+(#38). Valid bounds still apply to each use, and node types are checked independently.
+
+Both enforce legacy [`@enum`](https://smithy.io/2.0/spec/constraint-traits.html#enum-trait)
+membership by wire value. In the merged list, wires and names must be unique,
+and either every entry has a name or none does. Rust points at the application
+contributing the duplicate or unnamed entry; Java reports `EnumTrait` on the
+shape. Lowercase ASCII and leading underscores are valid; Java warns about
+these names and all-unnamed lists. Rust rejects trailing newlines per the
+ASCII name grammar; Java accepts them with a warning.
+Rust uses the effective member definition in the schema pass; Java rejects
+a member annotation with `TraitTarget` and checks the target's wire values.
+Both enforce range on `intEnum` trait nodes. For
+`@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
+Rust accepts the member value `1` when declared by the enum; Java rejects it.
+
+[String enums](https://smithy.io/2.0/spec/simple-types.html#enum-is-a-specialization-of-string)
+must satisfy wire membership and effective `length`, `pattern`, and `idRef`
+value checks. Java accepts declared enum wire values that violate those checks.
+
+Java accepts `0000-01-01T00:00:00Z`, `9999-12-31T23:59:59.9991Z`, and epoch
+`253402300800` as trait timestamps. Rust enforces the inclusive
+[timestamp range](https://smithy.io/2.0/spec/simple-types.html#timestamp)
+from `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z` in both
+representations, without rounding. Rust accepts lowercase `z`
+per [RFC 3339 §5.6](https://www.rfc-editor.org/rfc/rfc3339#section-5.6) and
+treats it as `Z` for equality. Java rejects it. Trait timestamps still reject
+numeric UTC offsets.
+
+Constructed numeric trait nodes must follow the [IDL number grammar](https://smithy.io/2.0/spec/idl.html#grammar-token-smithy-Number).
+Rust reports a conflict if an invalid spelling would otherwise coalesce with
+a valid application. Java rejects textual `1e` before merging.
+Java accepts `@t(01)` for an integer trait; Rust rejects the leading zero.
+Both accept `-0`, padded exponents such as `-1.25E+0002`, and `"NaN"` as a
+double trait value. A floating-point special value is a string node.
+Rust renders literal diagnostic keys with bracket quoting: `$.a.b` descends
+through two fields; `$["a.b"]` names one field.
+
+[IDL object keys](https://smithy.io/2.0/spec/idl.html#node-values) must be
+unique. Pinned Java rejects duplicate keys in textual shorthand and nested
+trait objects with `Model` at the second key. Rust also rejects duplicates
+when assembling a constructed syntax tree and relates the first key's span.
+Equal values in separate applications can still coalesce.
 
 With the same probe header, `@mixin structure Fields { @required label: String }`,
 `@trait structure note with [Fields] {}` and `@note service Api { version: "1" }`
@@ -110,3 +217,7 @@ type and range diagnostics.
 `ERROR TraitConflict` at 13:16, 16:23 and 19:28. Java anchors the target.
 Rust reports one finding per target in absolute ID order, with sorted
 directed pairs and the later application linked to the earlier one.
+
+Both retain known conflicts when a syntactic ID in `conflicts` is missing
+and report the missing reference. Rust omits pairs involving an application
+rejected because the trait definition is a mixin; Java also reports the conflict.
