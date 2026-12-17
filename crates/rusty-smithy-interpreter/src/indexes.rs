@@ -12,8 +12,11 @@ use crate::{
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
 pub(super) const INDEXED: &str = "smithy.protocols#indexed";
-// Presence defers continuity or activation. Only constructible discarded
-// applications need a selector check after mixin expansion.
+const HEADER: &str = "smithy.api#eventHeader";
+const PAYLOAD: &str = "smithy.api#eventPayload";
+const STREAMING: &str = "smithy.api#streaming";
+pub(super) const TRACKED: [&str; 5] = [IDX, INDEXED, HEADER, PAYLOAD, STREAMING];
+// Only constructible discarded applications need a selector check after mixin expansion.
 pub(super) type Conflicts = BTreeMap<String, Vec<SourceRange>>;
 
 fn is_object_value(value: &MetadataValue) -> bool {
@@ -110,6 +113,24 @@ fn check_index<E>(
     Ok(index.filter(|_| eligible))
 }
 
+fn check_sequence<E>(
+    mut indexes: Vec<(u16, String)>,
+    has_unknown_index: bool,
+    emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
+) -> Result<(), E> {
+    indexes.sort_unstable();
+    let mut last = 0;
+    for (index, key) in indexes {
+        if index == last {
+            emit(&key, Kind::DuplicateIndex(key.clone(), index))?;
+        } else if !has_unknown_index && index > last + 1 {
+            emit(&key, Kind::IndexGap(key.clone(), last + 1, index - 1))?;
+        }
+        last = index;
+    }
+    Ok(())
+}
+
 impl Model {
     /// Check effective protocol indexes in a constructed or deserialized model.
     /// Call after [`Self::validate_aggregates`].
@@ -183,7 +204,7 @@ impl Model {
                 if !is_object_value(value) {
                     emit(id, Kind::InvalidIndexedValue(id.clone()))?;
                 } else if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
-                    if !sources.conflicting_policies.contains_key(id) {
+                    if !sources.is_disputed(id, INDEXED) {
                         indexed_services.push(id.as_str());
                     }
                 } else {
@@ -229,7 +250,7 @@ impl Model {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
                     // A failed application is not a missing index. Its correction
                     // could fill a gap, but cannot resolve errors on siblings.
-                    if sources.failed_indexes.contains(key.as_str()) {
+                    if sources.is_disputed(&key, IDX) {
                         has_unknown_index = true;
                         continue;
                     }
@@ -237,7 +258,14 @@ impl Model {
                         && !is_ambiguous
                         && let Some(shape) = shape
                         && let Some(kind) = self.eligible_member_target_kind(id, shape, member)
-                        && self.requires_index(is_structure, traits, &member.target, kind)
+                        && self.requires_index(
+                            is_structure,
+                            &key,
+                            traits,
+                            &member.target,
+                            kind,
+                            sources,
+                        )
                     {
                         missing.push(key);
                     }
@@ -248,7 +276,7 @@ impl Model {
                 // establishes a position in the member sequence.
                 if let Some(index) = check_index(&key, value, eligible, emit)?
                     && !is_ambiguous
-                    && !sources.conflicting_indexes.contains_key(key.as_str())
+                    && !sources.is_disputed(&key, IDX)
                 {
                     indexes.push((index, key));
                 } else {
@@ -269,16 +297,7 @@ impl Model {
             for key in missing {
                 emit(&key, Kind::MissingIndex(key.clone()))?;
             }
-            indexes.sort_unstable();
-            let mut last = 0;
-            for (index, key) in indexes {
-                if index == last {
-                    emit(&key, Kind::DuplicateIndex(key.clone(), index))?;
-                } else if !has_unknown_index && index > last + 1 {
-                    emit(&key, Kind::IndexGap(key.clone(), last + 1, index - 1))?;
-                }
-                last = index;
-            }
+            check_sequence(indexes, has_unknown_index, emit)?;
         }
         Ok(())
     }
@@ -286,31 +305,34 @@ impl Model {
     fn requires_index(
         &self,
         is_structure: bool,
+        member: &str,
         traits: Option<&Traits>,
         target: &str,
         kind: &str,
+        sources: &ValidationSources,
     ) -> bool {
-        let is_annotation = |values: &Traits, id| values.get(id).is_some_and(is_object_value);
-        let is_event_exempt = is_structure
-            && traits.is_some_and(|values| {
-                let header = is_annotation(values, "smithy.api#eventHeader");
-                let payload = is_annotation(values, "smithy.api#eventPayload");
-                // The prelude selectors match enum as string and intEnum as integer.
-                match kind {
-                    "blob" | "string" | "enum" => header || payload,
-                    "boolean" | "byte" | "short" | "integer" | "intEnum" | "long" | "timestamp" => {
-                        header
-                    }
-                    "structure" | "union" => payload,
-                    _ => false,
+        let may_apply = |key: &str, values: Option<&Traits>, id: &str| {
+            sources.is_disputed(key, id)
+                || values
+                    .and_then(|values| values.get(id))
+                    .is_some_and(is_object_value)
+        };
+        let is_event_exempt = is_structure && {
+            let header = may_apply(member, traits, HEADER);
+            let payload = may_apply(member, traits, PAYLOAD);
+            // The prelude selectors match enum as string and intEnum as integer.
+            match kind {
+                "blob" | "string" | "enum" => header || payload,
+                "boolean" | "byte" | "short" | "integer" | "intEnum" | "long" | "timestamp" => {
+                    header
                 }
-            });
+                "structure" | "union" => payload,
+                _ => false,
+            }
+        };
         !(is_event_exempt
             || (matches!(kind, "blob" | "union")
                 && self.shapes.contains_key(target)
-                && self
-                    .traits
-                    .get(target)
-                    .is_some_and(|values| is_annotation(values, "smithy.api#streaming"))))
+                && may_apply(target, self.traits.get(target), STREAMING)))
     }
 }
