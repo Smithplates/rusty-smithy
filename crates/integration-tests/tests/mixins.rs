@@ -702,15 +702,24 @@ fn edited_ast_duplicate_local_member_is_rejected(mixins: &str, target: &str) {
     assert_eq!(assemble(&files).unwrap_err().span, duplicate.primary.span);
 }
 
-#[test_case(false; "IDL writer")]
-#[test_case(true; "JSON writer")]
-fn writers_reject_duplicate_constructed_operation_errors(json: bool) {
+#[test_case(false, false; "IDL effective errors")]
+#[test_case(true, false; "JSON effective errors")]
+#[test_case(false, true; "IDL introduced errors")]
+#[test_case(true, true; "JSON introduced errors")]
+fn writers_reject_duplicate_constructed_operation_errors(json: bool, introduced: bool) {
+    let parents = if introduced { " with [Base]" } else { "" };
     let doc = parse_document(&format!(
-        "{HEADER}@error(\"client\") structure E {{}}\noperation O {{ errors: [E] }}"
+        "{HEADER}@error(\"client\") structure E {{}}\n@mixin operation Base {{ errors: [E] }}\n\
+         operation O{parents} {{ errors: [E] }}"
     ))
     .unwrap();
     let mut model = assemble(&[("model", &doc)]).unwrap();
-    let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+    let bindings = if introduced {
+        &mut model.introduced_bindings
+    } else {
+        &mut model.shapes
+    };
+    let ResolvedShape::Operation(operation) = bindings.get_mut("example#O").unwrap() else {
         panic!("expected operation");
     };
     operation.errors.push("example#E".into());
@@ -1102,7 +1111,14 @@ fn operation_errors_keep_first_seen_mixin_order(json: bool) {
         assemble(&[("source", &doc)]).unwrap()
     };
     let output = to_json_ast(&model).unwrap();
-    assert!(output.contains(r#""errors":[{"target":"example#Z"},{"target":"example#M"},{"target":"example#B"},{"target":"example#A"}]"#));
+    let ResolvedShape::Operation(get) = &model.shapes["example#Get"] else {
+        panic!("expected operation Get")
+    };
+    assert_eq!(
+        get.errors,
+        ["example#Z", "example#M", "example#B", "example#A"]
+    );
+    assert!(output.contains(r#""errors":[{"target":"example#A"},{"target":"example#Z"}]"#));
     assert_eq!(from_json_ast(&output).unwrap(), model);
     let idl = to_idl(&model).unwrap();
     let doc = parse_document(&idl["example.smithy"]).unwrap();
@@ -1424,6 +1440,64 @@ fn writers_reject_invalid_mixin_markers(target: &str, value: Value, reason: &str
     .to_string();
     assert_eq!(to_json_ast(&model).unwrap_err(), expected);
     assert_eq!(to_idl(&model).unwrap_err(), expected);
+}
+
+#[test_case("", None, 1; "inherited operation error")]
+#[test_case("errors: [Problem]", None, 2; "explicit equal operation error")]
+#[test_case("", Some("errors: [Problem]"), 2; "last declaration restates inherited error")]
+#[test_case("errors: [Problem]", Some(""), 1; "last declaration inherits error")]
+fn writes_only_introduced_errors(local: &str, repeated: Option<&str>, occurrences: usize) {
+    let source = format!(
+        "{HEADER}@error(\"client\") structure Problem {{}}\n\
+         @mixin operation Common {{ errors: [Problem] }}\n\
+         operation Get with [Common] {{ {local} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let repeat = repeated.map(|errors| {
+        parse_document(&format!(
+            "{HEADER}operation Get with [Common] {{ {errors} }}"
+        ))
+        .unwrap()
+    });
+    let mut files = vec![("api", &doc)];
+    if let Some(other) = &repeat {
+        files.push(("repeat", other));
+    }
+    let model = assemble(&files).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(json.matches(r#""errors":["#).count(), occurrences);
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let files = to_idl(&model).unwrap();
+    assert_eq!(
+        files["example.smithy"].matches("errors:").count(),
+        occurrences
+    );
+    let doc = parse_document(&files["example.smithy"]).unwrap();
+    assert_eq!(assemble(&[("api", &doc)]).unwrap(), model);
+}
+
+#[test_case("missing"; "missing introduced bindings")]
+#[test_case("stale"; "changed inherited version")]
+#[test_case("orphan"; "orphaned introduced bindings")]
+fn rejects_inconsistent_service_bindings(change: &str) {
+    let source = format!(
+        "{HEADER}@mixin service Base {{ version: \"one\" }}\nservice Child with [Base] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    match change {
+        "missing" => model.introduced_bindings.clear(),
+        "stale" => {
+            let Some(ResolvedShape::Service(child)) = model.shapes.get_mut("example#Child") else {
+                panic!()
+            };
+            child.version = Some("two".into());
+        }
+        "orphan" => model.mixins.clear(),
+        _ => unreachable!(),
+    }
+    assert!(to_json_ast(&model).is_err());
+    assert!(to_idl(&model).is_err());
 }
 
 #[test]

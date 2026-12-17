@@ -269,15 +269,9 @@ impl Model {
                 .map(TraitValue::of_value);
             let is_mixin = is_operation_mixin(id, mixin)?;
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
-            let mut errors = HashSet::new();
+            operation.validate_unique_errors(id)?;
             for (property, target) in operation.relationships() {
                 self.check_operation_target(namespace, property, target, is_mixin)?;
-                if property == "errors" && !errors.insert(target) {
-                    return Err(DiagnosticKind::DuplicateOperationError {
-                        operation: id.clone(),
-                        target: target.into(),
-                    });
-                }
                 let trait_value = self.operation_target_traits(target);
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.into()));
@@ -297,6 +291,19 @@ impl Model {
 }
 
 impl ResolvedOperation {
+    pub(super) fn validate_unique_errors(&self, id: &str) -> Result<(), DiagnosticKind> {
+        let mut seen = HashSet::new();
+        for target in &self.errors {
+            if !seen.insert(target) {
+                return Err(DiagnosticKind::DuplicateOperationError {
+                    operation: id.into(),
+                    target: target.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Set error targets, retaining the first occurrence of each absolute ID.
     pub fn set_errors(&mut self, errors: impl IntoIterator<Item = String>) {
         let mut seen = HashSet::new();

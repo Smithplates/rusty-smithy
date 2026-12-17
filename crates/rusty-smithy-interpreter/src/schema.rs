@@ -211,6 +211,7 @@ impl<'a> ValidationCache<'a> {
     fn is_valid_prelude_trait(&mut self, id: &'static str, value: &'a Value) -> bool {
         // Leave malformed definitions and unknown field warnings to trait validation.
         static PRELUDE: Model = Model {
+            introduced_bindings: BTreeMap::new(),
             mixins: BTreeMap::new(),
             inherited: BTreeMap::new(),
             shapes: BTreeMap::new(),

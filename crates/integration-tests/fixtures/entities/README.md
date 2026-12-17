@@ -80,8 +80,8 @@ Java preserves `with` and JSON `mixins`. Compare effective models after
 expansion. `Store` inherits `Base` through `Regional`, combines `Local`'s
 operations and errors, and uses `RegionalReply` to avoid a closure collision.
 `Item` and `Cart` inherit `Tagged`'s tags. The live check reloads Rust IDL
-with Java. Rust preserves direct mixins but spells out effective service
-properties, including inherited operations and resources.
+with Java. Four alternating hops per format preserve the explicit `Sell`
+binding on `Store` without restating the inherited `Ping` or `Item` bindings.
 
 With the same 2.0 probe header, `@mixin resource R { identifiers: {k: String} }`
 fails Java's `Model` check. A `collectionOperations` binding alone fails

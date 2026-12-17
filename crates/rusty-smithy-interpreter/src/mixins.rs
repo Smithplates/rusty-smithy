@@ -741,6 +741,11 @@ impl Model {
     /// # Errors
     /// Returns the first expansion error or inconsistent consumer.
     pub fn validate_mixins(&self) -> Result<(), Kind> {
+        for id in self.introduced_bindings.keys() {
+            if !self.mixins.contains_key(id) {
+                return Err(Kind::MixinConflict(id.clone()));
+            }
+        }
         if self.mixins.is_empty() && self.inherited.is_empty() {
             return self.validate_mixin_traits();
         }
@@ -751,6 +756,16 @@ impl Model {
             traits: self.traits.clone(),
             ..Self::default()
         };
+        for (id, local) in &self.introduced_bindings {
+            let Some(shape) = replay.shapes.get_mut(id) else {
+                return Err(Kind::MixinConflict(id.clone()));
+            };
+            // Composition deduplicates across parents and would hide local duplicates.
+            if let ResolvedShape::Operation(operation) = local {
+                operation.validate_unique_errors(id)?;
+            }
+            shape.clone_from(local);
+        }
         for (target, names) in &self.inherited {
             if let Some(values) = replay.traits.get_mut(target) {
                 values.retain(|key, _| !names.contains(key));
@@ -763,6 +778,7 @@ impl Model {
         for id in self.mixins.keys() {
             if replay.mixins.get(id) != self.mixins.get(id)
                 || replay.shapes.get(id) != self.shapes.get(id)
+                || replay.introduced_bindings.get(id) != self.introduced_bindings.get(id)
             {
                 return Err(Kind::MixinConflict(id.clone()));
             }
@@ -808,6 +824,7 @@ impl Model {
         self.traits = staged.traits;
         self.mixins = staged.mixins;
         self.inherited = staged.inherited;
+        self.introduced_bindings = staged.introduced_bindings;
         Ok(())
     }
 
@@ -1067,10 +1084,24 @@ impl Model {
                 fields.push(field.clone());
             }
         }
+        if !inheritance.parents.is_empty() {
+            self.retain_bindings(id);
+        }
         if let Some(shape) = self.shapes.get_mut(id) {
             apply_inherited_fields(shape, service, errors, fields);
         }
         Ok(inheritance)
+    }
+
+    fn retain_bindings(&mut self, id: &str) {
+        if let Some(shape @ (ResolvedShape::Service(_) | ResolvedShape::Operation(_))) =
+            self.shapes.get(id)
+        {
+            let _ = self
+                .introduced_bindings
+                .entry(id.into())
+                .or_insert_with(|| shape.clone());
+        }
     }
 
     pub(super) fn inherit_member_traits(

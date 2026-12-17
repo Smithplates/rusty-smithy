@@ -54,6 +54,8 @@ pub struct Model {
     pub mixins: BTreeMap<String, Vec<String>>,
     /// Inherited trait IDs by target. Inherited members have an entry even without traits.
     pub inherited: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Service and operation bindings before composition, keyed by mixin consumer.
+    pub introduced_bindings: BTreeMap<String, ResolvedShape>,
 }
 
 /// A fallible transformation over resolved definitions, without copying the model.
@@ -196,10 +198,32 @@ impl Model {
         &'model self,
         visitor: &mut V,
     ) -> Result<(), V::Error> {
+        self.visit_shapes(visitor, |_, shape| shape)
+    }
+
+    /// Like [`Self::visit`], but emit only declared service and operation bindings.
+    ///
+    /// # Errors
+    /// Returns the first visitor error.
+    pub fn visit_introduced_bindings<'model, V: ModelVisitor<'model>>(
+        &'model self,
+        visitor: &mut V,
+    ) -> Result<(), V::Error> {
+        self.visit_shapes(visitor, |id, shape| {
+            self.introduced_bindings.get(id).unwrap_or(shape)
+        })
+    }
+
+    fn visit_shapes<'model, V: ModelVisitor<'model>>(
+        &'model self,
+        visitor: &mut V,
+        select: impl Fn(&str, &'model ResolvedShape) -> &'model ResolvedShape,
+    ) -> Result<(), V::Error> {
         for (key, value) in &self.metadata {
             visitor.visit_metadata(key, value)?;
         }
         for (id, shape) in &self.shapes {
+            let shape = select(id, shape);
             if let ResolvedShape::Simple(kind) = shape {
                 visitor.visit_simple(id, *kind)?;
             } else if let ResolvedShape::Operation(operation) = shape {
