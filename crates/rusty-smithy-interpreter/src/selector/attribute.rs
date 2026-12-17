@@ -1134,56 +1134,16 @@ impl Comparison<'_> {
         if matches!(self.operator, "^=" | "$=" | "*=") {
             return self.matches_fragments(lhs, values);
         }
-        if self.operator == "!="
-            && let [unknown] = lhs.parts.as_slice()
-            && unknown.has_unknown_text()
-            && !unknown.may_lack_text()
-        {
-            // A required value cannot equal two distinct alternatives.
-            let mut first = None;
-            return values.any(|rhs| {
-                rhs.parts.iter().any(|part| {
-                    let Some(text) = part.text(self.insensitive) else {
-                        return compare(unknown, part, "!=", self.insensitive);
-                    };
-                    if let Some(previous) = &first {
-                        return previous != &text;
-                    }
-                    let differs = unknown.text_equals(&text, self.insensitive) == Some(false);
-                    first = Some(text.into_owned());
-                    differs
-                })
-            });
+        if self.operator == "!=" {
+            return self.matches_inequality(lhs, values);
         }
-        if matches!(self.operator, "=" | "!=")
-            && lhs.projection != Projection::Absent
-            && (self.operator == "=" || !lhs.parts.iter().any(Part::has_unknown_text))
-        {
+        if lhs.projection != Projection::Absent {
             let left = lhs.index(self.insensitive);
-            // With two distinct texts, at least one differs from any right text.
-            let count = left.texts.len();
-            if count == 0 {
-                return false;
-            }
-            let only_text = (self.operator == "!=" && count == 1)
-                .then(|| left.texts.iter().next())
-                .flatten();
-            return values.any(|value| {
-                value.parts.iter().any(|part| {
-                    if let Some(text) = part.text(self.insensitive) {
-                        if self.operator == "=" {
-                            return left.texts.contains(&text);
-                        }
-                        return count > 1 || !left.texts.contains(&text);
-                    }
-                    self.operator == "!="
-                        && part.has_unknown_text()
-                        && (count > 1 && !part.may_lack_text()
-                            || only_text.is_some_and(|text| {
-                                part.text_equals(text, self.insensitive) == Some(false)
-                            }))
-                })
-            });
+            return !left.texts.is_empty()
+                && values.flat_map(|rhs| rhs.parts).any(|part| {
+                    part.text(self.insensitive)
+                        .is_some_and(|text| left.texts.contains(&text))
+                });
         }
         values.any(|rhs| {
             lhs.parts.iter().any(|a| {
@@ -1191,6 +1151,44 @@ impl Comparison<'_> {
                     .iter()
                     .any(|b| compare(a, b, self.operator, self.insensitive))
             })
+        })
+    }
+
+    fn matches_inequality<'a>(
+        &self,
+        lhs: &Resolved<'_>,
+        values: impl Iterator<Item = Resolved<'a>>,
+    ) -> bool {
+        let left = lhs.index(self.insensitive);
+        let unknown = left.unknown.iter().filter(|part| !part.may_lack_text());
+        let has_unknown = unknown.clone().next().is_some();
+        let count = left.texts.len();
+        if count == 0 && !has_unknown {
+            return false;
+        }
+        let only_text = left.texts.iter().next();
+        let mut first = None;
+        values.flat_map(|rhs| rhs.parts).any(|part| {
+            if let Some(text) = part.text(self.insensitive) {
+                if count > 1 || only_text.is_some_and(|left| left != &text) {
+                    return true;
+                }
+                // A required value cannot equal two distinct right-hand texts.
+                return has_unknown
+                    && (first.get_or_insert_with(|| text.to_string()).as_str() != text.as_ref()
+                        || unknown
+                            .clone()
+                            .any(|left| left.text_equals(&text, self.insensitive) == Some(false)));
+            }
+            part.has_unknown_text()
+                && !part.may_lack_text()
+                && (count > 1
+                    || only_text.is_some_and(|text| {
+                        part.text_equals(text, self.insensitive) == Some(false)
+                    })
+                    || unknown
+                        .clone()
+                        .any(|left| compare(left, &part, "!=", self.insensitive)))
         })
     }
 

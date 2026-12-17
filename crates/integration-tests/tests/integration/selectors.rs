@@ -965,6 +965,12 @@ fn scoped_incomplete_traits(edge: &str, body: &str, filter: &str, rejected: bool
 #[test_case("enum [@trait: @{enum|(values)|(values)|(first)} $= '']", false; "first enum field always matches the empty suffix")]
 #[test_case("enum [@trait: @{enum|(values)|(values)|(first)} *= '']", false; "first enum field always matches the empty substring")]
 #[test_case("enum [trait|enum|(values)|(values)|(first) != a,b]", false; "first enum field differs from at least one distinct alternative")]
+#[test_case("enum [trait|enum|(values)|(values) != a,b]", false; "required enum fields differ from at least one distinct alternative")]
+#[test_case("enum [@trait: @{enum|(values)|(values)} != @{enum|(values)|(keys)}]", false; "required enum fields differ from at least one required key")]
+#[test_case("enum [@trait: @{enum|(values)|(values)} != 6]", false; "required enum name differs from a decimal")]
+#[test_case("enum [@trait: @{enum|(values)|(values)} != a,A i]", true; "folded duplicates do not prove inequality for projected fields")]
+#[test_case("enum [@trait: @{enum|(values)|(values)} != a, @{enum|(values)|documentation}]", true; "optional right documentation cannot complete distinct alternatives")]
+#[test_case("enum [@trait: @{enum|(values)|tags|(values)} != a,b]", true; "optional tag projection cannot witness inequality")]
 #[test_case("enum [@trait: @{enum|(values)|(keys)} != @{enum|(values)|(values)|(first)}]", false; "one required enum key differs from the first field")]
 #[test_case("enum [@trait: @{enum|(values)|(values)|(first)} != a,A i]", true; "folded duplicate alternatives do not prove inequality")]
 #[test_case("enum [@trait: @{enum|(values)|documentation|(first)} *= '']", true; "optional first documentation cannot prove an empty substring match")]
@@ -2214,6 +2220,8 @@ fn large_disjoint_projection_comparison(size: usize, operator: &str) {
 #[test_case("*=", r#"["A\u212aÄ"]"#, r#"["other","kä"]"#, true; "singleton substring keeps unicode folding")]
 #[test_case(">=", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", true; "ordering uses an exact extreme")]
 #[test_case(">", r#"[null,"2",1e9999]"#, "[2e9999,1e9999]", false; "strict ordering rejects equal extrema")]
+#[test_case("!=", "[null,null]", r#"["a","b"]"#, false; "null left projection cannot differ from required alternatives")]
+#[test_case("!=", r#"["a","b"]"#, "[null,null]", false; "null right projection cannot witness inequality")]
 fn indexed_projection_comparison(operator: &str, left: &str, right: &str, accepted: bool) {
     check_document_selector(
         &format!("{{a:{left},b:{right}}}"),

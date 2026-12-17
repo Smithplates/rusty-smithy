@@ -533,8 +533,10 @@ checked after case folding. Java `4a9450b` confirms these comparisons
 on resolved errors.
 
 A required enum field can render empty text. It still matches an empty
-prefix, suffix, or substring and differs from at least one of two distinct
-texts. An optional or possibly null field does not establish either match.
+prefix, suffix, or substring. Any required field in a projection differs
+from at least one of two required alternatives that remain distinct under
+the comparison's case rules. An optional or possibly null field does not
+establish either match.
 
 A fragment of an unknown root ID must fit the namespace, `#`, and name
 grammar. For example, `example.` can start a key and `6#item` can end it,
