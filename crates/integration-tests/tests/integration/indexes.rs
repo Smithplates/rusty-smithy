@@ -320,7 +320,7 @@ fn explicit_protocol_indexes(source: &str) -> String {
         .replace("5. ", "@smithy.protocols#idx(5) ")
 }
 
-#[test_case("resources: [A]", r#", "resources": [{"target": "example#A"}]"#, &[DiagnosticKind::ResourceCycle("example#A".into()), DiagnosticKind::MultipleBindings("example#A".into()), DiagnosticKind::MissingIndex("example#Request$x".into())]; "cycle precedes missing index")]
+#[test_case("resources: [A]", r#", "resources": [{"target": "example#A"}]"#, &[DiagnosticKind::ResourceCycle("example#A".into()), DiagnosticKind::MissingIndex("example#Request$x".into())]; "cycle precedes missing index without a duplicate binding cascade")]
 #[test_case("", "", &[DiagnosticKind::MissingIndex("example#Request$x".into())]; "acyclic closure still requires index")]
 fn checks_containment_before_index_continuity(
     back_edge: &str,
@@ -1053,6 +1053,44 @@ fn constructed_model_rejects_invalid_index_spelling(index: &str) {
     assert_eq!(
         model.validate_indexes(),
         Err(DiagnosticKind::IndexRange(target.into()))
+    );
+}
+
+#[test_case("1e", false; "missing exponent digits")]
+#[test_case("1.", false; "missing fractional digits")]
+#[test_case("01.0", false; "decimal with leading zero")]
+#[test_case("1.0", true; "exact decimal")]
+fn constructed_mixin_index_inheritance(index: &str, inherited: bool) {
+    let doc = parse_document(
+        "$version: \"2.0\"\nnamespace example\n@mixin structure Z {}\nstructure A {}",
+    )
+    .unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let mut model = assemble(&[("protocol", &protocol), ("doc", &doc)]).unwrap();
+    let idx = "smithy.protocols#idx";
+    let value = MetadataValue::Number(index.into());
+    let previous = model
+        .traits
+        .entry("example#Z".into())
+        .or_default()
+        .insert(idx.into(), value.clone());
+    assert!(previous.is_none());
+    model
+        .expand_mixins(&[("example#A".into(), vec!["example#Z".into()])].into())
+        .unwrap();
+
+    let expected = if inherited {
+        DiagnosticKind::IndexTarget("example#A".into())
+    } else {
+        DiagnosticKind::IndexRange("example#Z".into())
+    };
+    assert_eq!(model.validate_indexes(), Err(expected));
+    assert_eq!(
+        model
+            .traits
+            .get("example#A")
+            .and_then(|traits| traits.get(idx)),
+        inherited.then_some(&value)
     );
 }
 

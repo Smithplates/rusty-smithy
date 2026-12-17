@@ -26,15 +26,18 @@ const ID_REF: &str = "smithy.api#idRef";
 const LENGTH: &str = "smithy.api#length";
 const PATTERN: &str = "smithy.api#pattern";
 const RANGE: &str = "smithy.api#range";
+const REQUIRED: &str = "smithy.api#required";
+const SPARSE: &str = "smithy.api#sparse";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
 type CompiledPattern = Result<regress::Regex, regress::Error>;
 type BoundsKey = (&'static str, Option<&'static str>, *const Value);
 
 #[derive(Default)]
-struct ValidationCache<'a> {
+pub(super) struct ValidationCache<'a> {
+    prelude_definitions: HashMap<(&'static str, *const Value), bool>,
     patterns: HashMap<&'a str, Rc<CompiledPattern>>,
-    enums: HashMap<&'a str, EnumValues<()>>,
+    enums: BTreeMap<&'a str, EnumValues<usize>>,
     // Effective trait nodes are immutable during a pass.
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
@@ -146,37 +149,42 @@ impl<'a> ValidationCache<'a> {
         )
     }
 
-    fn member_index(&mut self, model: &'a Model, shape: &Schema<'a>) -> &Rc<MemberIndex<'a>> {
-        self.members.entry(shape.id).or_insert_with(|| {
-            let mut index = MemberIndex::default();
-            index.by_name.reserve(shape.members.len());
-            for (position, member) in shape.members.iter().enumerate() {
-                let name = member.name.as_str();
-                let traits = model.schema_traits(&format!("{}${name}", shape.id));
-                let required =
-                    shape.kind == "structure" && traits.contains_key("smithy.api#required");
-                let entry = SchemaMember {
-                    definition: member,
-                    traits,
-                    position,
-                    required,
-                };
-                if required {
-                    index.required.push(entry);
-                }
-                match index.by_name.entry(name) {
-                    Entry::Vacant(slot) => {
-                        let _ = slot.insert((entry, Vec::new()));
-                    }
-                    // Direct validation of constructed structures visits every declaration.
-                    Entry::Occupied(mut slot) if shape.kind == "structure" => {
-                        slot.get_mut().1.push(entry);
-                    }
-                    Entry::Occupied(_) => {}
-                }
+    fn member_index(&mut self, model: &'a Model, shape: &Schema<'a>) -> Rc<MemberIndex<'a>> {
+        if let Some(index) = self.members.get(shape.id) {
+            return Rc::clone(index);
+        }
+        let mut index = MemberIndex::default();
+        index.by_name.reserve(shape.members.len());
+        for (position, member) in shape.members.iter().enumerate() {
+            let name = member.name.as_str();
+            let traits = model.schema_traits(&format!("{}${name}", shape.id));
+            let required = shape.kind == "structure"
+                && traits
+                    .get(REQUIRED)
+                    .is_some_and(|node| self.is_valid_prelude_trait(REQUIRED, node));
+            let entry = SchemaMember {
+                definition: member,
+                traits,
+                position,
+                required,
+            };
+            if required {
+                index.required.push(entry);
             }
-            Rc::new(index)
-        })
+            match index.by_name.entry(name) {
+                Entry::Vacant(slot) => {
+                    let _ = slot.insert((entry, Vec::new()));
+                }
+                // Direct validation of constructed structures visits every declaration.
+                Entry::Occupied(mut slot) if shape.kind == "structure" => {
+                    slot.get_mut().1.push(entry);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        let index = Rc::new(index);
+        drop(self.members.insert(shape.id, Rc::clone(&index)));
+        index
     }
 
     fn member(
@@ -198,6 +206,24 @@ impl<'a> ValidationCache<'a> {
             .entry((constraint, kind, std::ptr::from_ref(definition)))
             .or_insert_with(|| Bounds::read(constraint, kind, definition))
             .as_ref()
+    }
+
+    fn is_valid_prelude_trait(&mut self, id: &'static str, value: &'a Value) -> bool {
+        // Leave malformed definitions and unknown field warnings to trait validation.
+        static PRELUDE: Model = Model {
+            shapes: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            traits: BTreeMap::new(),
+        };
+        let key = (id, std::ptr::from_ref(value));
+        if let Some(&valid) = self.prelude_definitions.get(&key) {
+            return valid;
+        }
+        let valid = PRELUDE
+            .visit_trait_value(id, id, value, self, reject_invalid_trait)
+            .is_ok();
+        let _ = self.prelude_definitions.insert(key, valid);
+        valid
     }
 
     fn id_ref_error(
@@ -341,10 +367,7 @@ impl Model {
         let mut cache = ValidationCache::default();
         for (target, traits) in &self.traits {
             for (id, value) in traits {
-                self.visit_trait_value(target, id, value, &mut cache, |_, kind| match kind {
-                    Kind::UnknownTraitField(..) => Ok(()),
-                    _ => Err(kind),
-                })?;
+                self.visit_trait_value(target, id, value, &mut cache, reject_invalid_trait)?;
             }
         }
         Ok(())
@@ -353,6 +376,7 @@ impl Model {
     pub(super) fn check_trait_values<E>(
         &self,
         origins: &Origins,
+        enums: BTreeMap<&str, EnumValues<usize>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let mut ordered = Vec::new();
@@ -365,7 +389,10 @@ impl Model {
             }
         }
         ordered.sort_unstable_by_key(|(_, _, origin)| origin.order);
-        let mut cache = ValidationCache::default();
+        let mut cache = ValidationCache {
+            enums,
+            ..ValidationCache::default()
+        };
         for (target, id, origin) in ordered {
             self.visit_trait_value(
                 target,
@@ -516,12 +543,13 @@ impl<'model, E> Visitor<'model, '_, E> {
                     .entry(shape.id)
                     .or_insert_with(|| {
                         let mut values = EnumValues::new(kind);
-                        for member in shape.members {
+                        // Prelude and directly constructed models have no assembly index.
+                        for (position, member) in shape.members.iter().enumerate() {
                             let id = format!("{}${}", shape.id, member.name);
                             drop(values.check(
                                 &id,
                                 self.model.schema_traits(&id).get(ENUM_VALUE),
-                                (),
+                                position,
                             ));
                         }
                         values
@@ -557,7 +585,8 @@ impl<'model, E> Visitor<'model, '_, E> {
                     self.collection(&shape, "member", item, &format!("{path}[{i}]"), depth)?;
                 }
                 if self.depth_issues == depth_issues
-                    && effective(UNIQUE_ITEMS).is_some()
+                    && effective(UNIQUE_ITEMS)
+                        .is_some_and(|node| self.cache.is_valid_prelude_trait(UNIQUE_ITEMS, node))
                     && let Some(index) = self.model.duplicate_item(self.cache, &shape, items)
                 {
                     if depth == 0 {
@@ -605,7 +634,11 @@ impl<'model, E> Visitor<'model, '_, E> {
         depth: usize,
     ) -> Result<(), E> {
         if matches!(value, Value::Null) {
-            return if shape.traits.contains_key("smithy.api#sparse") {
+            return if shape
+                .traits
+                .get(SPARSE)
+                .is_some_and(|node| self.cache.is_valid_prelude_trait(SPARSE, node))
+            {
                 Ok(())
             } else {
                 self.invalid(format!("{path}: null in non-sparse {}", shape.kind))
@@ -695,6 +728,13 @@ impl<'model, E> Visitor<'model, '_, E> {
     }
 }
 
+fn reject_invalid_trait(_: Option<usize>, kind: Kind) -> Result<(), Kind> {
+    match kind {
+        Kind::UnknownTraitField(..) => Ok(()),
+        _ => Err(kind),
+    }
+}
+
 fn node_path(path: &str, steps: &[NodeStep<'_>]) -> String {
     let mut path = path.to_owned();
     for step in steps {
@@ -756,7 +796,8 @@ fn constraint_error<'a>(
             None => return Some("invalid Base64 blob".into()),
         },
         ("string" | "enum", Value::String(text)) => {
-            if let Some(Value::Object(config)) = effective(ID_REF)
+            if let Some(definition @ Value::Object(config)) = effective(ID_REF)
+                && cache.is_valid_prelude_trait(ID_REF, definition)
                 && let Some(reason) = cache.id_ref_error(model, text, config)
             {
                 return Some(reason);
@@ -765,6 +806,7 @@ fn constraint_error<'a>(
                 && let Some(definition) = effective(ENUM)
                 && let Some(index) = cache.legacy_enum(definition)
                 && !index.wires.contains(text.as_str())
+                && cache.is_valid_prelude_trait(ENUM, definition)
             {
                 return Some(format!("{text:?} is not a member of {ENUM}"));
             }
