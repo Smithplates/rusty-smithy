@@ -275,24 +275,5 @@ fn add_cycles<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, invalid: &mut BTreeSet
             }
         }
     }
-    let mut component = Vec::new();
-    let mut pending = Vec::new();
-    for root in finished.into_iter().rev() {
-        if !visited.contains(root) {
-            continue;
-        }
-        component.clear();
-        pending.push(root);
-        while let Some(id) = pending.pop() {
-            if visited.remove(id) {
-                component.push(id);
-                if let Some(parents) = reverse.get(id) {
-                    pending.extend(parents);
-                }
-            }
-        }
-        if component.len() > 1 || edges.get(root).is_some_and(|next| next.contains(&root)) {
-            invalid.extend(component.iter().copied());
-        }
-    }
+    crate::graph::add_cyclic_nodes(&finished, &reverse, visited, invalid);
 }

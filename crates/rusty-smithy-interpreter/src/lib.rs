@@ -15,6 +15,7 @@ mod defaults;
 mod diagnostic;
 mod entity;
 mod enums;
+mod graph;
 mod indexes;
 mod metadata;
 mod mixins;

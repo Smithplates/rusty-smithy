@@ -62,8 +62,9 @@ impl<'a> Resolver<'a, '_> {
         emit: &mut Emit<'_, E>,
     ) -> Result<Vec<ResolvedMember>, E> {
         let mut fields = Vec::with_capacity(members.len());
+        let scope = Scope::File { namespace, imports };
         for member in members {
-            let target = self.resolve(source, namespace, imports, &member.target, 0, emit)?;
+            let target = self.resolve(source, namespace, scope, &member.target, 0, emit)?;
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
                 // Keep positions for later diagnostics when resolution failed.
@@ -77,15 +78,14 @@ impl<'a> Resolver<'a, '_> {
         &mut self,
         source: &'a str,
         namespace: &str,
-        imports: &BTreeMap<&str, &SpannedText>,
+        scope: Scope<'_>,
         target: &'a Target,
         depth: usize,
         emit: &mut Emit<'_, E>,
     ) -> Result<Option<String>, E> {
-        let (shape, span) = match target {
+        let span = match target {
             Target::EnumValue(_) => return Ok(Some(UNIT.into())),
             Target::Absolute(text) | Target::Relative(text) => {
-                let scope = Scope::File { namespace, imports };
                 return self.resolve_leaf(source, scope, text, emit);
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
@@ -96,40 +96,13 @@ impl<'a> Resolver<'a, '_> {
                 })?;
                 return Ok(None);
             }
-            Target::List { member, span } => {
-                let Some(target) =
-                    self.resolve(source, namespace, imports, member, depth + 1, emit)?
-                else {
-                    return Ok(None);
-                };
-                (
-                    ResolvedShape::List(vec![ResolvedMember {
-                        name: "member".into(),
-                        target,
-                    }]),
-                    span,
-                )
-            }
-            Target::Map { key, value, span } => {
-                let key = self.resolve(source, namespace, imports, key, depth + 1, emit)?;
-                let value = self.resolve(source, namespace, imports, value, depth + 1, emit)?;
-                let (Some(key), Some(value)) = (key, value) else {
-                    return Ok(None);
-                };
-                (
-                    ResolvedShape::Map(vec![
-                        ResolvedMember {
-                            name: "key".into(),
-                            target: key,
-                        },
-                        ResolvedMember {
-                            name: "value".into(),
-                            target: value,
-                        },
-                    ]),
-                    span,
-                )
-            }
+            Target::List { span, .. } | Target::Map { span, .. } => span,
+        };
+        let Some(shape) = inline_shape(target, |child| {
+            self.resolve(source, namespace, scope, child, depth + 1, emit)
+        })?
+        else {
+            return Ok(None);
         };
         let id = synthetic_id(namespace, &shape);
         if let Some(declaration) = self.declarations.get(&id) {
@@ -154,6 +127,66 @@ impl<'a> Resolver<'a, '_> {
         }
         Ok(Some(id))
     }
+}
+
+// Bind before checking eligibility so rejected targets still have distinct IDs.
+pub(super) fn identity(
+    target: &Target,
+    namespace: &str,
+    scope: Scope<'_>,
+    declarations: &Declarations<'_>,
+    depth: usize,
+) -> Option<String> {
+    match target {
+        Target::EnumValue(_) => Some(UNIT.into()),
+        Target::Absolute(text) | Target::Relative(text) => {
+            Some(ShapeId::split(&text.value).resolve(scope, declarations).0)
+        }
+        _ if depth >= MAX_INLINE_DEPTH => None,
+        _ => {
+            let Ok(shape) = inline_shape(target, |child| {
+                Ok::<_, std::convert::Infallible>(identity(
+                    child,
+                    namespace,
+                    scope,
+                    declarations,
+                    depth + 1,
+                ))
+            });
+            shape.map(|shape| synthetic_id(namespace, &shape))
+        }
+    }
+}
+
+fn inline_shape<'a, E>(
+    target: &'a Target,
+    mut resolve: impl FnMut(&'a Target) -> Result<Option<String>, E>,
+) -> Result<Option<ResolvedShape>, E> {
+    Ok(match target {
+        Target::List { member, .. } => resolve(member)?.map(|target| {
+            ResolvedShape::List(vec![ResolvedMember {
+                name: "member".into(),
+                target,
+            }])
+        }),
+        Target::Map { key, value, .. } => {
+            let key = resolve(key)?;
+            let value = resolve(value)?;
+            key.zip(value).map(|(key, value)| {
+                ResolvedShape::Map(vec![
+                    ResolvedMember {
+                        name: "key".into(),
+                        target: key,
+                    },
+                    ResolvedMember {
+                        name: "value".into(),
+                        target: value,
+                    },
+                ])
+            })
+        }
+        _ => None,
+    })
 }
 
 // Escape punctuation and the escape character itself. `_t` only starts a

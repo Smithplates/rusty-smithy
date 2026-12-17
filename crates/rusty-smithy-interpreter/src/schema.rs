@@ -203,7 +203,22 @@ impl Model {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
             visitor.invalid(reason)?;
         }
-        visitor.visit(id, value, "$", 0, None)
+        visitor.visit(id, value, "$", 0, None)?;
+        // The prelude models conflicts as a string list. Each entry is a
+        // shape ID, but the referenced trait need not be present.
+        if id == "smithy.api#trait"
+            && let Value::Object(definition) = value
+            && let Some(Value::Array(conflicts)) = definition.get("conflicts")
+        {
+            for (index, item) in conflicts.iter().enumerate() {
+                if let Value::String(text) = item
+                    && let Err(reason) = absolute_id(text)
+                {
+                    visitor.invalid(format!("$.conflicts[{index}]: {reason}"))?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -438,11 +453,20 @@ fn compile_pattern<'cache, 'a>(
         .or_insert_with(|| regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), ""))
 }
 
-fn id_ref_error(model: &Model, text: &str, config: &BTreeMap<String, Value>) -> Option<String> {
+fn absolute_id(text: &str) -> Result<ShapeId<'_>, String> {
     let id = ShapeId::split(text);
-    if !id.is_absolute() {
-        return Some(format!("expected absolute shape ID, found {text:?}"));
+    if id.is_absolute() {
+        Ok(id)
+    } else {
+        Err(format!("expected absolute shape ID, found {text:?}"))
     }
+}
+
+fn id_ref_error(model: &Model, text: &str, config: &BTreeMap<String, Value>) -> Option<String> {
+    let id = match absolute_id(text) {
+        Ok(id) => id,
+        Err(reason) => return Some(reason),
+    };
     if config.get("failWhenMissing") == Some(&Value::Boolean(true)) && !id.exists_in_model(model) {
         return Some(match config.get("errorMessage") {
             Some(Value::String(message)) => message.clone(),

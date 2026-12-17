@@ -326,11 +326,16 @@ fn cycle_keeps_independent_mixin_diagnostics() {
     let files = [("test", &doc)];
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none());
-    let [cycle, missing] = report.diagnostics.as_slice() else {
-        panic!("expected cycle and missing mixin: {:?}", report.diagnostics);
+    let [cycle, absent, missing] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected cycle and missing mixins: {:?}",
+            report.diagnostics
+        );
     };
     assert_eq!(cycle.kind, Kind::MixinCycle("example#Loop".into()));
     assert_eq!(&source[cycle.primary.span.clone()], "Loop");
+    assert_eq!(absent.kind, Kind::UnknownTarget("example#Absent".into()));
+    assert_eq!(&source[absent.primary.span.clone()], "Absent");
     assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
     assert_eq!(&source[missing.primary.span.clone()], "Missing");
     assert_eq!(assemble(&files).unwrap_err().span, cycle.primary.span);

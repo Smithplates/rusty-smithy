@@ -374,6 +374,117 @@ fn rejected_mixin_collisions_keep_only_eligible_traits(
     );
 }
 
+#[test_case("Second", true; "distinct rejected target IDs")]
+#[test_case("example.traits#First", false; "same rejected target ID")]
+fn mixin_members_compare_canonical_target_ids(child_target: &str, collision: bool) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [b]) structure a {{}}\n\
+         @trait structure b {{}}\n\
+         operation First {{}}\n\
+         operation Second {{}}\n\
+         @mixin @a structure Parent {{ x: First }}\n\
+         @b structure Child with [Parent] {{ x: {child_target} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let [first, second, edge] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        first.kind,
+        DiagnosticKind::InvalidMemberTarget("example.traits#First".into())
+    );
+    assert_eq!(
+        second.kind,
+        DiagnosticKind::InvalidMemberTarget(if collision {
+            "example.traits#Second".into()
+        } else {
+            child_target.into()
+        })
+    );
+    assert_eq!(
+        edge.kind,
+        if collision {
+            DiagnosticKind::MixinConflict("example.traits#Child$x".into())
+        } else {
+            DiagnosticKind::ConflictingTraits {
+                target: "example.traits#Child".into(),
+                pairs: vec![("example.traits#a".into(), "example.traits#b".into())],
+            }
+        }
+    );
+}
+
+#[test_case("Loop", ""; "self cycle before valid sibling")]
+#[test_case("Other", "@mixin structure Other with [Loop] {}"; "multi-node cycle before valid sibling")]
+fn cyclic_mixin_parents_preserve_valid_siblings(loop_parent: &str, other: &str) {
+    let source = format!(
+        "{HEADER}@mixin structure Loop with [{loop_parent}] {{ @recommended leaked: String }}\n\
+         {other}\n\
+         @mixin structure Good {{ @required x: String }}\n\
+         @mixin structure Middle with [Loop Good] {{}}\n\
+         structure Child with [Middle] {{ @recommended x: String, @required leaked: String }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let [cycle, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        cycle.kind,
+        DiagnosticKind::MixinCycle("example.traits#Loop".into())
+    );
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Child$x".into(),
+            pairs: vec![(
+                "smithy.api#recommended".into(),
+                "smithy.api#required".into()
+            )],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@recommended");
+    assert_eq!(
+        conflict.related.as_ref().unwrap().span.start,
+        source.find("@required x").unwrap()
+    );
+}
+
+#[test_case(r#""b""#, true; "quoted relative ID")]
+#[test_case(r#""example.traits#bad-name""#, true; "malformed absolute ID")]
+#[test_case(r#""example.traits#absent""#, false; "unknown absolute ID")]
+fn validates_declared_conflict_ids_in_idl_and_json(id: &str, invalid: bool) {
+    let declaration = format!("@trait(conflicts: [{id}])");
+    let source = format!(
+        "{HEADER}{declaration} structure a {{}}\n@trait structure b {{}}\n@a @b string Item"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("mixed", &doc)]);
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{"example.traits#a":{{"type":"structure","traits":{{
+            "smithy.api#trait":{{"conflicts":[{id}]}}
+        }}}}}}}}"#
+    );
+    let decoded = rusty_smithy_serialization::from_json_ast(&json);
+    if invalid {
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert!(matches!(
+            &diagnostic.kind,
+            DiagnosticKind::InvalidTraitValue { target, trait_id, reason }
+                if target == "example.traits#a" && trait_id == "smithy.api#trait"
+                    && reason.starts_with("$.conflicts[0]: expected absolute shape ID")
+        ));
+        assert_eq!(&source[diagnostic.primary.span.clone()], declaration);
+        assert_eq!(decoded.unwrap_err(), diagnostic.kind.to_string());
+    } else {
+        assert!(report.model.is_some(), "{report:?}");
+        assert!(decoded.is_ok(), "{decoded:?}");
+    }
+}
+
 #[test_case("String"; "eligible edge carries privacy")]
 #[test_case("Integer"; "colliding edge carries no privacy")]
 fn only_eligible_edges_carry_privacy_to_downstream_mixins(target: &str) {
@@ -497,6 +608,22 @@ fn json_mixin_collision_fails_before_trait_conflicts() {
     assert_eq!(
         rusty_smithy_serialization::from_json_ast(json).unwrap_err(),
         DiagnosticKind::MixinConflict("example#Child$x".into()).to_string()
+    );
+}
+
+#[test]
+fn json_mixin_cycle_fails_before_inherited_member_conflicts() {
+    let json = r#"{"smithy":"2","shapes":{
+        "example#Loop":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "mixins":[{"target":"example#Loop"}]},
+        "example#Good":{"type":"structure","traits":{"smithy.api#mixin":{}},
+            "members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#required":{}}}}},
+        "example#Child":{"type":"structure","mixins":[{"target":"example#Loop"},{"target":"example#Good"}],
+            "members":{"x":{"target":"smithy.api#String","traits":{"smithy.api#recommended":{}}}}}
+    }}"#;
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(json).unwrap_err(),
+        DiagnosticKind::MixinCycle("example#Loop".into()).to_string()
     );
 }
 
