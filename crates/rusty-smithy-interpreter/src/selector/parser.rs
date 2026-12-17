@@ -330,20 +330,11 @@ impl<'a> Parser<'a> {
 }
 
 fn validate_root(path: &[Segment<'_>]) -> Option<()> {
-    // On a scalar, (first) and every subsequent lookup yield absence.
-    let scalar = |tail: &[Segment<'_>]| {
-        tail.iter()
-            .find(|s| !matches!(s, Segment::Length))
-            .is_none_or(|s| matches!(s, Segment::First))
-            .then_some(())
-    };
     match path {
         [Key("trait"), Segment::First, ..] => None,
-        [Key("service")] | [Key("trait"), ..] => Some(()),
-        [Key("service"), Key("version"), tail @ ..] => scalar(tail),
+        [Key("service")] | [Key("trait"), ..] | [Key("service"), Key("version"), ..] => Some(()),
         [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {
-            [Key("name" | "member" | "namespace"), rest @ ..] => scalar(rest),
-            [] | [Segment::Length, ..] => scalar(tail),
+            [] | [Key("name" | "member" | "namespace") | Segment::Length, ..] => Some(()),
             _ => None,
         },
         _ => None,

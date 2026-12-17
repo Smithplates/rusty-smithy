@@ -74,6 +74,14 @@ always rejects the model. Further graph errors are supplementary.
   Declaring `M` alongside `structure P {}` / `structure P {z: String}`
   produces only the `P` conflict in both orders on Java and Rust. A pass
   omitting `M` cannot prove a missing identifier or unused property.
+  The pin also reports only `P` when the omitted declaration supplies a
+  property target, a nested property structure or list element, an explicit
+  identifier target, or `@readonly` through an operation mixin. Rust defers
+  those binding checks until the required declarations are present.
+  If the omitted declaration is an operation named `String`, a resource
+  `read: String` must also defer unused-property checks rather than treat the
+  binding as pointing to the prelude string. Java and Rust report only the
+  conflict on `P` in both orders.
 - In input order, pack documents with disjoint claims into one pass. Prefer
   uncovered documents next, then fill with compatible earlier files. Stop
   when all documents have participated or after eight passes. Disjoint
@@ -113,6 +121,7 @@ Further probes on the same Java pin:
 | 2.0 | `structure S {}` / `structure S with [M] { $x }` with `@mixin structure M { x: String }` | `Model` conflict in both orders | `IncompatibleShape` in both orders; `$x` resolves using its own `with` clause |
 | 2.0 | `structure S {}` / `structure S with [M] {}` with unmarked `structure M { x: String }` | `Model` conflict in both orders | `NotAMixin` at the `with` target and `IncompatibleShape` in both orders |
 | 2.0 | Identical `structure S with [M] {}` with an unrelated mixin cycle | Cycle errors and an equivalent-duplicate note for `S` | `MixinCycle`; no `IncompatibleShape` for `S` |
+| 2.0 | Repeat `@mixin structure A with [B] {}` while `@mixin structure B with [A] { x: String }` closes a cycle | Cycle errors at all three declarations | `MixinCycle` at the back edge; no `IncompatibleShape` in either order |
 | 2.0 | `S with [M] { x: String }` / `S with [M] { x: Integer }`, with an unrelated mixin cycle | Cycle errors and a definition conflict for `S` | `MixinCycle` and `IncompatibleShape` in both orders |
 | 2.0 | `S with [M] {}` / `S { X: String }` when `M` has `x: String` | `Model` conflict in both orders | `ShapeIdConflict` links the explicit and inherited names, plus `IncompatibleShape` |
 | 2.0 | `S with [M] { x: Integer }` / `S with [N M] {}` where `M.x` is `String` and `N.x` is `Boolean` | Two member conflicts in both orders | Two `MixinConflict` diagnostics at the respective `with` targets, plus `IncompatibleShape` |
@@ -154,11 +163,20 @@ Additional 2.0 probes used `structure S for R {$id}` with an identifier `id`:
 - Explicit `id: String` and elision agree for `R.id: String`. Two resources
   with that target also agree. Importing different `R` definitions with
   `id: String` versus `id: Key` gives Java `Model` and Rust `IncompatibleShape`.
+- Explicit `id: Integer` and elision agree for `R.id: Integer` in both orders.
+  Java reports `Target` and Rust reports `InvalidRelationship` at `R`'s
+  identifier reference.
 - With private `b#Key` and `c#Key`, eliding `id` from `b#R` versus `c#R`
   gives Java `Model` and Rust `IncompatibleShape` plus two `PrivateTarget`
   errors. Restating `b#Key` explicitly instead gives Java `PrivateAccess`
   and Rust `PrivateTarget` and `UnknownTarget` without a conflict. Both
   results hold in either order.
+- With `b#M.id` targeting private `b#Key`, eliding and explicitly restating
+  `id: b#Key` in two consumers with `[b#M]` agree in both orders. Java reports
+  `PrivateAccess`; Rust reports the rejected target references.
+- If `M.id` is `Integer` and the two bound resources supply `Key` and `String`,
+  Java reports two member conflicts and a definition conflict. Rust reports
+  two `ConflictingElision` errors and `IncompatibleShape` in both orders.
 - `@required $id` and `@recommended id: String` produce Java `TraitConflict`
   and Rust `ConflictingTraits`, with both Rust application locations.
 - Repeating `@trait structure note for R {@required $id}` as

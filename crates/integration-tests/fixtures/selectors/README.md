@@ -41,7 +41,13 @@ from effective string enum members and exposes `smithy.api#enum` as a lookup
 alias. `@mark enum E { X }` matches `[trait|enum]` and `[trait|(length)=2]`.
 The synthetic entry is absent from stored traits and interchange. Integer
 enums do not receive it. Both implementations accept repeated `(length)`
-on ID components and service versions. The selector specification says
+on ID components and service versions. `[service|version|missing ?= false]`
+matches a service: the scalar version has no `missing` property. ID
+components and length results follow the same rule. An unknown property
+directly on an ID or service remains invalid.
+Rust rejects unknown attribute functions such as `(missing)`. Java
+`4a9450b` accepts `[service|version|(missing) ?= false]` on a service.
+The selector specification says
 “characters” without specifying a unit. Like Java `4a9450b`, Rust counts
 UTF-16 code units for selector strings. Five `😀` characters match
 `[trait|documentation|(length)|(length)=2]` because `10` has two digits.
@@ -128,6 +134,13 @@ reaches the declaring operation for both values. Java `4a9450b` rejects both
 values when a nested `:test` requires `:root(operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server])) operation`.
 Rust keeps the recursive outputs separate through the suffix and checks
 the root's negations against possible matches.
+
+Java `4a9450b` accepts `operation:test(:recursive(:is(-[error]->,
+[trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))`
+for either resolved error. The second iteration reaches the operation or
+the error trait. With `:in` and suffix `:is(operation, <-[trait]- < operation)`,
+both paths return to the operation. Rust also checks both continuations
+when the error first appears inside the recursive frontier.
 
 Java also accepts `member:in(> < *)`
 on a string member and `operation -[error]-> :is(:root(operation), blob)`
