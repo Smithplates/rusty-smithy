@@ -52,6 +52,8 @@ distinguishes `SelectorValue` from `SelectorFunctionProperty`. Rust looks up
 For `x: [{"(first)":"z"}]`, `x|(values)|'(first)' = z` matches in Rust.
 Pinned Java's [parser](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/selector/SelectorParser.java#L615-L633)
 stores both forms as the same string, so Java selects the object instead.
+Conversely, for `x: {"(first)":"z"}`, Java resolves `x|(first)` to the
+literal field `z`. Rust returns absence because the object is not a projection.
 
 ## First projected value
 
