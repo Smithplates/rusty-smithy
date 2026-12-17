@@ -4,8 +4,6 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::rc::Rc;
 
-use rusty_smithy_ast::Lifecycle;
-
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
     indexes, traits,
@@ -88,14 +86,11 @@ impl<'a> Predicate<'a> {
     }
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
-        *self.results.borrow_mut().entry(i).or_insert_with(|| {
-            let output = graph.select(&self.steps, Rc::new(Matches::from([i])));
-            if membership {
-                output.contains(&i)
-            } else {
-                !output.is_empty()
-            }
-        })
+        *self
+            .results
+            .borrow_mut()
+            .entry(i)
+            .or_insert_with(|| graph.test(&self.steps, Rc::new(Matches::from([i])), i, membership))
     }
 }
 
@@ -104,10 +99,10 @@ fn is_kind(kind: &str, selector: &str) -> bool {
     let service = matches!(kind, "operation" | "service" | "resource");
     match selector {
         "*" => true,
-        "simpleType" => !aggregate && !service && kind != "member",
+        "simpleType" => !aggregate && !service && !matches!(kind, "member" | ""),
         "aggregateType" => aggregate,
         "serviceType" => service,
-        "dataType" => !service && kind != "member",
+        "dataType" => !service && !matches!(kind, "member" | ""),
         "collection" | "set" => kind == "list",
         "number" => matches!(
             kind,
@@ -128,6 +123,32 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 }
 
 impl Graph<'_> {
+    fn test(
+        &self,
+        selector: &Selector<'_>,
+        current: Rc<Matches>,
+        i: usize,
+        membership: bool,
+    ) -> bool {
+        // A terminal union needs only one matching arm. Keep cached suffixes
+        // and unions that feed later steps on the set-producing path.
+        if selector.cached_suffix.is_none()
+            && let Some((Step::Union(args), prefix)) = selector.steps.split_last()
+        {
+            let current = self.apply_steps(prefix, current);
+            return !current.is_empty()
+                && args
+                    .iter()
+                    .any(|arg| self.test(arg, Rc::clone(&current), i, membership));
+        }
+        let output = self.select(selector, current);
+        if membership {
+            output.contains(&i)
+        } else {
+            !output.is_empty()
+        }
+    }
+
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
@@ -220,7 +241,7 @@ impl Graph<'_> {
     }
 
     fn all(&self, selector: &Selector<'_>) -> Rc<Matches> {
-        self.select(selector, Rc::new((0..self.nodes.len()).collect()))
+        self.select(selector, Rc::new((0..self.root_count).collect()))
     }
 
     fn closure(&self, starts: &Matches) -> Matches {
@@ -301,16 +322,6 @@ impl Rejected {
         };
         let _ = self.0.entry(target.clone()).or_default().insert(id.into());
     }
-
-    pub(super) fn record_relationship(&mut self, owner: &str, role: &str, kind: &DiagnosticKind) {
-        if role == Lifecycle::Put.keyword() && matches!(kind, DiagnosticKind::UnknownTarget(_)) {
-            let _ = self
-                .0
-                .entry(owner.into())
-                .or_default()
-                .insert("smithy.api#noReplace".into());
-        }
-    }
 }
 
 impl Model {
@@ -319,7 +330,7 @@ impl Model {
     /// # Errors
     /// Returns the first invalid selector or incompatible target.
     pub fn validate_trait_selectors(&self) -> Result<(), DiagnosticKind> {
-        self.visit_selectors(|_, _, kind| Err(kind))
+        self.visit_selectors(None, |_, _, kind| Err(kind))
     }
 
     pub(super) fn check_selectors<E>(
@@ -328,9 +339,10 @@ impl Model {
         declarations: &Declarations<'_>,
         invalid_io: &BTreeSet<String>,
         rejected: &Rejected,
+        unavailable: &BTreeSet<&str>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_selectors(|target, id, kind| {
+        self.visit_selectors(Some(unavailable), |target, id, kind| {
             // Dedicated checks already report these invalid targets.
             if rejected.0.get(target).is_some_and(|ids| ids.contains(id))
                 || (matches!(
@@ -355,6 +367,7 @@ impl Model {
 
     fn visit_selectors<E>(
         &self,
+        unavailable: Option<&BTreeSet<&str>>,
         mut report: impl FnMut(&str, &str, DiagnosticKind) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.traits.is_empty() {
@@ -376,6 +389,7 @@ impl Model {
             }
         }
         let graph = OnceCell::new();
+        let incomplete = OnceCell::new();
         for (selector, group) in groups {
             let applications = group.applications;
             let steps = match parser::parse(selector) {
@@ -401,7 +415,8 @@ impl Model {
             }
             let graph = graph.get_or_init(|| Graph::new(self));
             let matches = graph.targets(&steps, &applications);
-            for (target, id) in applications {
+            let recovered = OnceCell::new();
+            for &(target, id) in &applications {
                 let Some(&index) = graph.ids.get(target) else {
                     continue;
                 };
@@ -409,6 +424,18 @@ impl Model {
                     continue; // Unresolved target already diagnosed.
                 }
                 if !matches.contains(&index) {
+                    // Only defer a failure if it matches when the missing
+                    // relationships are present. Each graph needs its own caches.
+                    let rescued = recovered.get_or_init(|| {
+                        let graph = incomplete
+                            .get_or_init(|| graph.with_missing_edges(unavailable?))
+                            .as_ref()?;
+                        let steps = parser::parse(selector).ok()?;
+                        Some(graph.targets(&steps, &applications))
+                    });
+                    if rescued.as_ref().is_some_and(|set| set.contains(&index)) {
+                        continue;
+                    }
                     report(
                         target,
                         id,

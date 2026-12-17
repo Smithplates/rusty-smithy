@@ -299,41 +299,12 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         roots,
     } = reconcile::index(files, emit)?;
     let mut applications = traits::Applications::default();
-    let mut bindings = Vec::with_capacity(files.len());
-    let mut mixins = BTreeMap::new();
-    let mut resources = BTreeMap::new();
-    let mut entities = entity::Locations::default();
-    for (&(source, document), shapes) in files.iter().zip(&candidates) {
-        let namespace = namespace(document);
-        let imports = resolve_imports(source, document, &declarations, emit)?;
-        let scope = Scope::File {
-            namespace,
-            imports: &imports,
-        };
-        // Resource fields use the resource file's imports, even for forward bindings.
-        for &shape in shapes
-            .iter()
-            .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
-        {
-            let id = format!("{namespace}#{}", shape.name.value);
-            if declarations
-                .get(&id)
-                .is_some_and(|d| std::ptr::eq(d.shape, shape))
-            {
-                if let ShapeKind::Resource(properties) = &shape.kind {
-                    let resource =
-                        entities.resolve(&id, source, scope, &declarations, properties, false);
-                    drop(resources.insert(id.clone(), resource));
-                }
-                if shape.mixins.is_empty() {
-                    continue;
-                }
-                let parents = reconcile::parents(shape, scope, &declarations);
-                drop(mixins.insert(id, parents));
-            }
-        }
-        bindings.push(imports);
-    }
+    let FileLinks {
+        bindings,
+        mixins,
+        resources,
+        mut entities,
+    } = resolve_file_links(files, &candidates, &declarations, emit)?;
     let order = mixins::index(&mixins, &mut declarations, emit)?;
     for (&(source, document), imports) in files.iter().zip(&bindings) {
         applications.collect(
@@ -376,8 +347,15 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     let mut model = resolver.model;
     let ordered = resolver.ordered;
     reconcile::check_generated(roots, &ordered, emit)?;
-    let expansion = mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
-    reconcile::check_definitions(repeated, &model, &mixins, &declarations, expansion, emit)?;
+    let mut expansion = mixins::expand(&mut model, &order, &mixins, &mut declarations, emit)?;
+    reconcile::check_definitions(
+        repeated,
+        &model,
+        &mixins,
+        &declarations,
+        &mut expansion,
+        emit,
+    )?;
     model.check_enums(&ordered, &origins, emit)?;
     let mut rejected = selector::Rejected::default();
     let mut record = |diagnostic: Diagnostic| {
@@ -388,11 +366,72 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
     model.check_aggregates(&ordered, &mut record)?;
     model.check_defaults(&ordered, &origins, &mut record)?;
     model.check_trait_values(&origins, &mut record)?;
-    entities.check(&model, &declarations, &mut rejected, emit)?;
+    entities.check(&model, &declarations, emit)?;
     model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
-    model.check_selectors(&origins, &declarations, &invalid_io, &rejected, emit)?;
+    model.check_selectors(
+        &origins,
+        &declarations,
+        &invalid_io,
+        &rejected,
+        &expansion.unavailable,
+        emit,
+    )?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
+}
+
+#[derive(Default)]
+struct FileLinks<'a> {
+    bindings: Vec<BTreeMap<&'a str, &'a SpannedText>>,
+    mixins: mixins::Parents,
+    resources: BTreeMap<String, ResolvedShape>,
+    entities: entity::Locations,
+}
+
+fn resolve_file_links<'a, E>(
+    files: &[(&'a str, &'a Document)],
+    candidates: &[Vec<&Shape>],
+    declarations: &Declarations<'_>,
+    emit: &mut Emit<'_, E>,
+) -> Result<FileLinks<'a>, E> {
+    let mut links = FileLinks {
+        bindings: Vec::with_capacity(files.len()),
+        ..FileLinks::default()
+    };
+    for (&(source, document), shapes) in files.iter().zip(candidates) {
+        let namespace = namespace(document);
+        let imports = resolve_imports(source, document, declarations, emit)?;
+        let scope = Scope::File {
+            namespace,
+            imports: &imports,
+        };
+        // Resource fields use the resource file's imports, even for forward bindings.
+        for &shape in shapes
+            .iter()
+            .filter(|s| !s.mixins.is_empty() || matches!(s.kind, ShapeKind::Resource(_)))
+        {
+            let id = format!("{namespace}#{}", shape.name.value);
+            if declarations
+                .get(&id)
+                .is_some_and(|d| std::ptr::eq(d.shape, shape))
+            {
+                if let ShapeKind::Resource(properties) = &shape.kind {
+                    let resource =
+                        links
+                            .entities
+                            .resolve(&id, source, scope, declarations, properties, false);
+                    drop(links.resources.insert(id.clone(), resource));
+                }
+                if shape.mixins.is_empty() {
+                    continue;
+                }
+                let parents = reconcile::parents(shape, scope, declarations);
+                drop(links.mixins.insert(id, parents));
+            }
+        }
+        links.bindings.push(imports);
+    }
+    Ok(links)
 }
 
 fn resolve_shapes<'a, E>(

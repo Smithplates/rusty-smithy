@@ -4,10 +4,18 @@ use super::graph::Vertex;
 use crate::{MetadataValue as Value, Traits, metadata};
 
 pub(super) struct Attribute<'a> {
-    pub path: Vec<&'a str>,
+    pub path: Vec<Segment<'a>>,
     pub operator: &'static str,
     pub values: Vec<&'a str>,
     pub insensitive: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Segment<'a> {
+    Name(&'a str),
+    Length,
+    Keys,
+    Values,
 }
 
 enum Part<'a> {
@@ -27,18 +35,20 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 }
 
 impl Part<'_> {
-    fn descend(self, key: &str, out: &mut Vec<Self>) {
+    fn descend(self, key: &Segment<'_>, out: &mut Vec<Self>) {
+        use Segment::{Keys, Length, Name, Values};
+
         match (self, key) {
-            (Self::Id(id) | Self::Text(id), "(length)") => {
+            (Self::Id(id) | Self::Text(id), Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::Node(Value::String(value)), "(length)") => {
+            (Self::Node(Value::String(value)), Length) => {
                 out.push(Self::Length(value.chars().count()));
             }
-            (Self::Id(id), property) => {
+            (Self::Id(id), Name(property)) => {
                 if let Some((namespace, name)) = id.split_once('#') {
                     let member = name.split_once('$');
-                    match property {
+                    match *property {
                         "namespace" => out.push(Self::Text(namespace)),
                         "name" => out.push(Self::Text(member.map_or(name, |(root, _)| root))),
                         "member" => out.extend(member.map(|(_, field)| Self::Text(field))),
@@ -46,24 +56,24 @@ impl Part<'_> {
                     }
                 }
             }
-            (Self::Traits(map), "(keys)") => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::Node(Value::Object(map)), "(keys)") => {
+            (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
+            (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
             }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), "(values)") => {
+            (Self::Traits(map) | Self::Node(Value::Object(map)), Values) => {
                 out.extend(map.values().map(Self::Node));
             }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), "(length)") => {
+            (Self::Traits(map) | Self::Node(Value::Object(map)), Length) => {
                 out.push(Self::Length(map.len()));
             }
-            (Self::Node(Value::Array(items)), "(values)") => {
+            (Self::Node(Value::Array(items)), Values) => {
                 out.extend(items.iter().map(Self::Node));
             }
-            (Self::Node(Value::Array(items)), "(length)") => out.push(Self::Length(items.len())),
-            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), name) => {
+            (Self::Node(Value::Array(items)), Length) => out.push(Self::Length(items.len())),
+            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), Name(name)) => {
                 let node = match part {
                     Self::Traits(_) => trait_value(map, name),
-                    _ => map.get(name),
+                    _ => map.get(*name),
                 };
                 // A null field is absent; a projection can still contain null elements.
                 out.extend(
@@ -78,17 +88,22 @@ impl Part<'_> {
 
 impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
-        if let ["trait", id] = self.path.as_slice()
-            && !id.starts_with('(')
+        use Segment::Name;
+
+        // An unavailable mixin can contribute a member, but its attributes are unknown.
+        if vertex.id.is_empty() {
+            return false;
+        }
+        if let [Name("trait"), Name(id)] = self.path.as_slice()
             && self.operator.is_empty()
         {
             return trait_value(vertex.traits, id).is_some();
         }
         let (first, path) = match self.path.as_slice() {
-            ["id", rest @ ..] => (Some(Part::Id(vertex.id.as_str())), rest),
-            ["trait", rest @ ..] => (Some(Part::Traits(vertex.traits)), rest),
-            ["service", "version", rest @ ..] => (vertex.version.map(Part::Text), rest),
-            ["service", "id", rest @ ..] | ["service", rest @ ..] => (
+            [Name("id"), rest @ ..] => (Some(Part::Id(vertex.id.as_str())), rest),
+            [Name("trait"), rest @ ..] => (Some(Part::Traits(vertex.traits)), rest),
+            [Name("service"), Name("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
+            [Name("service"), Name("id"), rest @ ..] | [Name("service"), rest @ ..] => (
                 (vertex.kind == "service").then_some(Part::Id(vertex.id.as_str())),
                 rest,
             ),

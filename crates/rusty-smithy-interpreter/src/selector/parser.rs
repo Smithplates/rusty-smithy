@@ -1,7 +1,10 @@
-use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, is_valid_number};
+use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, number_prefix};
 use rusty_smithy_ast::{Lifecycle, SimpleType};
 
-use super::{Predicate, Selector, Step, attribute::Attribute};
+use super::{
+    Predicate, Selector, Step,
+    attribute::{Attribute, Segment},
+};
 
 pub(super) fn parse(text: &str) -> Result<Selector<'_>, usize> {
     let mut parser = Parser(text);
@@ -152,8 +155,10 @@ impl<'a> Parser<'a> {
     }
 
     fn attribute(&mut self) -> Option<Attribute<'a>> {
+        use Segment::{Keys, Length, Name, Values};
+
         self.skip_space();
-        let mut path = vec![self.identifier()?];
+        let mut path = vec![Name(self.identifier()?)];
         self.skip_space();
         while self.take("|") {
             self.skip_space();
@@ -161,36 +166,36 @@ impl<'a> Parser<'a> {
                 let property = self.identifier()?;
                 self.take(")").then_some(())?;
                 match property {
-                    "length" => "(length)",
-                    "values" => "(values)",
-                    "keys" => "(keys)",
+                    "length" => Length,
+                    "values" => Values,
+                    "keys" => Keys,
                     _ => return None,
                 }
             } else {
                 let start = self.0;
                 let segment = self.literal()?;
-                if path == ["trait"] {
+                if path == [Name("trait")] {
                     let mut id = Self(segment);
                     if id.shape_id().is_none() || !id.0.is_empty() {
                         self.0 = start;
                         return None;
                     }
                 }
-                segment
+                Name(segment)
             };
             path.push(segment);
             self.skip_space();
         }
         match path.as_slice() {
-            ["service"]
-            | ["service", "version"]
-            | ["service", "version", "(length)"]
-            | ["trait", ..] => {}
-            ["id", tail @ ..] | ["service", "id", tail @ ..]
+            [Name("service")]
+            | [Name("service"), Name("version")]
+            | [Name("service"), Name("version"), Length]
+            | [Name("trait"), ..] => {}
+            [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..]
                 if matches!(
                     tail,
-                    [] | ["(length)" | "name" | "member" | "namespace"]
-                        | ["name" | "member" | "namespace", "(length)"]
+                    [] | [Length | Name("name" | "member" | "namespace")]
+                        | [Name("name" | "member" | "namespace"), Length]
                 ) => {}
             _ => return None,
         }
@@ -228,11 +233,10 @@ impl<'a> Parser<'a> {
             return Some(value);
         }
         if first.is_ascii_digit() || first == '-' {
-            self.0 = text.trim_start_matches(|c: char| {
-                c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E')
-            });
-            let value = text.get(..text.len() - self.0.len())?;
-            return is_valid_number(value).then_some(value);
+            let (len, valid) = number_prefix(text);
+            let (value, rest) = text.split_at(len);
+            self.0 = rest;
+            return valid.then_some(value);
         }
         self.shape_id()
     }

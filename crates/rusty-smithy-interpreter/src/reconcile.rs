@@ -273,8 +273,8 @@ pub(super) fn check_definitions<E>(
     declarations: &Declarations<'_>,
     Expansion {
         unavailable,
-        mut failures,
-    }: Expansion<'_>,
+        failures,
+    }: &mut Expansion<'_>,
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
     for Candidate {
