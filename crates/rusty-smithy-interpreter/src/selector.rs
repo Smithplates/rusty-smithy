@@ -54,6 +54,7 @@ type SeedUnions = (Vec<Seed>, Vec<Seed>);
 #[derive(Default)]
 struct ErrorCache {
     position: usize,
+    transient: bool,
     roots: Fixed,
     intersections: BTreeMap<SeedUnions, (Seed, Rc<Matches>)>,
 }
@@ -525,14 +526,19 @@ impl Recursion {
 }
 
 impl Layer {
-    // A local layer contributes its entire forward frontier to the union
-    // over starts. Roots need a cache entry; choices need per-input results.
-    fn is_local(&self) -> bool {
+    // The forward frontier already includes every uncached root's exits.
+    // Fold them together only when no separate continuation is needed.
+    // A cache hit has no forward seeds and must replay its saved result.
+    fn can_fold(&self, fold_roots: bool) -> bool {
         match self {
             Self::Paths(_) => true,
             Self::Recursive(plan) => !plan.has_choices,
-            Self::Union(arms) => arms.iter().flatten().all(Self::is_local),
-            Self::Root(..) | Self::Choices(..) => false,
+            Self::Union(arms) => arms
+                .iter()
+                .flatten()
+                .all(|layer| layer.can_fold(fold_roots)),
+            Self::Root(_, _, seeds) => fold_roots && !seeds.is_empty(),
+            Self::Choices(..) => false,
         }
     }
 
@@ -552,7 +558,7 @@ impl Layer {
                 // Only the outer root owns the shared continuation. A
                 // cached root is always terminal and handled by resolve.
                 outer_root = outer_root.or(Some(*root));
-            } else if !first.is_local() {
+            } else if !first.can_fold(cache.transient || outer_root.is_some()) {
                 break;
             }
             layers = tail;
@@ -1059,7 +1065,10 @@ impl Graph<'_> {
         cache: Option<&RefCell<ErrorCache>>,
     ) -> Output {
         let mut cache = cache.map(RefCell::borrow_mut);
-        let mut temporary = ErrorCache::default();
+        let mut temporary = ErrorCache {
+            transient: true,
+            ..ErrorCache::default()
+        };
         let cache = cache.as_deref_mut().unwrap_or(&mut temporary);
         let layers = self.error_layers(
             &mut states,
@@ -1102,7 +1111,7 @@ impl Graph<'_> {
         cache: &mut ErrorCache,
         index: impl Fn(ErrorState) -> usize,
     ) -> Output {
-        if layers.iter().all(Layer::is_local) {
+        if layers.iter().all(|layer| layer.can_fold(cache.transient)) {
             return Output {
                 local: Rc::new(states.into_iter().map(index).collect()),
                 fixed: Fixed::new(),
