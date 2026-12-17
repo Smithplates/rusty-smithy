@@ -5,7 +5,7 @@ use rusty_smithy_ast::{Lifecycle, SimpleType};
 
 use super::{
     Predicate, Selector, Step,
-    attribute::{Attribute, Segment},
+    attribute::{Attribute, Comparison, Operand, Segment, Segment::Key},
 };
 
 fn is_filtered_closure(steps: &[Step<'_>]) -> bool {
@@ -183,77 +183,109 @@ impl<'a> Parser<'a> {
     }
 
     fn attribute(&mut self) -> Option<Attribute<'a>> {
-        use Segment::{Keys, Length, Name, Values};
-
+        let scoped = self.take("@");
         self.skip_space();
-        let mut path = vec![Name(self.identifier()?)];
-        self.skip_space();
-        while self.take("|") {
-            self.skip_space();
-            let segment = if self.take("(") {
-                self.skip_space();
-                let property = self.identifier()?;
-                self.skip_space();
-                self.take(")").then_some(())?;
-                match property {
-                    "length" => Length,
-                    "values" => Values,
-                    "keys" => Keys,
-                    _ => return None,
-                }
-            } else {
-                let start = self.0;
-                let segment = self.literal()?;
-                if path == [Name("trait")] {
-                    let mut id = Self(segment);
-                    if !id.is_trait_id() {
-                        self.0 = start;
-                        return None;
-                    }
-                }
-                Name(segment)
-            };
-            path.push(segment);
-            self.skip_space();
-        }
-        match path.as_slice() {
-            [Name("service")] | [Name("trait"), ..] => {}
-            [Name("service"), Name("version"), tail @ ..]
-                if tail.iter().all(|segment| *segment == Length) => {}
-            [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..] => {
-                let suffix = match tail {
-                    [Name("name" | "member" | "namespace"), suffix @ ..] => suffix,
-                    _ => tail,
-                };
-                if suffix.iter().any(|segment| *segment != Length) {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-        let mut attr = Attribute {
-            path,
-            operator: "",
-            values: Vec::new(),
-            insensitive: false,
+        let path = if scoped && self.0.starts_with(':') {
+            Vec::new()
+        } else {
+            let first = Key(self.identifier()?);
+            let path = self.path(first, true)?;
+            validate_root(&path)?;
+            path
         };
-        if !self.take("]") {
-            attr.operator = ["!=", "=", "^=", "$=", "*=", "?=", ">=", "<=", ">", "<"]
-                .into_iter()
-                .find(|op| self.take(op))?;
+        let attribute = if scoped {
+            self.take(":").then_some(())?;
+            let mut assertions = Vec::new();
             loop {
-                self.skip_space();
-                attr.values.push(self.literal()?);
-                self.skip_space();
-                if !self.take(",") {
+                assertions.push((self.operand(Some(&path))?, self.comparison(Some(&path))?));
+                if !self.take("&&") {
                     break;
                 }
             }
-            attr.insensitive = self.take("i");
+            Attribute::Scoped(path, assertions)
+        } else {
+            let comparison = if self.0.starts_with(']') {
+                None
+            } else {
+                Some(self.comparison(None)?)
+            };
+            Attribute::Plain(path, comparison)
+        };
+        self.take("]").then_some(attribute)
+    }
+
+    fn path(&mut self, first: Segment<'a>, at_root: bool) -> Option<Vec<Segment<'a>>> {
+        let mut path = vec![first];
+        self.skip_space();
+        while self.take("|") {
+            path.push(self.segment(at_root && matches!(path.as_slice(), [Key("trait")]))?);
             self.skip_space();
-            self.take("]").then_some(())?;
         }
-        Some(attr)
+        Some(path)
+    }
+
+    fn segment(&mut self, trait_key: bool) -> Option<Segment<'a>> {
+        self.skip_space();
+        if !self.take("(") {
+            let start = self.0;
+            let name = self.literal()?;
+            if trait_key && !Parser(name).is_trait_id() {
+                self.0 = start;
+                return None;
+            }
+            return Some(Key(name));
+        }
+        self.skip_space();
+        let property = self.identifier()?;
+        self.skip_space();
+        self.take(")").then_some(())?;
+        match property {
+            "first" => Some(Segment::First),
+            "length" => Some(Segment::Length),
+            "values" => Some(Segment::Values),
+            "keys" => Some(Segment::Keys),
+            _ => None,
+        }
+    }
+
+    fn operand(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Operand<'a>> {
+        self.skip_space();
+        let value = if self.0.starts_with("@{") {
+            let prefix = scope?;
+            let _ = self.take("@{");
+            let first = self.segment(matches!(prefix, [Key("trait")]))?;
+            let path = self.path(first, prefix.is_empty())?;
+            self.take("}").then_some(())?;
+            if prefix.is_empty() {
+                validate_root(&path)?;
+            } else if !matches!(prefix, [Key("trait"), _, ..]) {
+                validate_root(&[prefix, &path].concat())?;
+            }
+            Operand::Path(path)
+        } else {
+            Operand::Literal(self.literal()?)
+        };
+        self.skip_space();
+        Some(value)
+    }
+
+    fn comparison(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Comparison<'a>> {
+        let operator = [
+            "!=", "=", "^=", "$=", "*=", "?=", ">=", "<=", ">", "<", "{<}", "{<<}", "{=}", "{!=}",
+        ]
+        .into_iter()
+        .find(|op| self.take(op))?;
+        let mut values = vec![self.operand(scope)?];
+        while self.take(",") {
+            values.push(self.operand(scope)?);
+        }
+        let insensitive = self.take("i");
+        self.skip_space();
+        Some(Comparison {
+            operator,
+            values,
+            insensitive,
+        })
     }
 
     fn literal(&mut self) -> Option<&'a str> {
@@ -292,5 +324,26 @@ impl<'a> Parser<'a> {
         self.shape_id().is_some()
             && (!self.take("$") || self.identifier().is_some())
             && self.0.is_empty()
+    }
+}
+
+fn validate_root(path: &[Segment<'_>]) -> Option<()> {
+    // On a scalar, (first) and every subsequent lookup yield absence.
+    let scalar = |tail: &[Segment<'_>]| {
+        tail.iter()
+            .find(|s| !matches!(s, Segment::Length))
+            .is_none_or(|s| matches!(s, Segment::First))
+            .then_some(())
+    };
+    match path {
+        [Key("trait"), Segment::First, ..] => None,
+        [Key("service")] | [Key("trait"), ..] => Some(()),
+        [Key("service"), Key("version"), tail @ ..] => scalar(tail),
+        [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {
+            [Key("name" | "member" | "namespace"), rest @ ..] => scalar(rest),
+            [] | [Segment::Length, ..] => scalar(tail),
+            _ => None,
+        },
+        _ => None,
     }
 }
