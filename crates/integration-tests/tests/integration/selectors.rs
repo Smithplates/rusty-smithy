@@ -588,6 +588,18 @@ fn streaming_error_choices(second: &str, rejected: bool) {
 #[test_case("operation $e(-[error]->) :not([@: 1 > @{var|e|trait|(length)}])", false; "reversed ordering respects projected counts")]
 #[test_case("operation $e(-[error]->) :not([var|e|trait|(length)=0, 1])", true; "one possible count defeats negation")]
 #[test_case("operation :test(-[error]-> [id|name=A] [trait|error=client], -[error]-> [id|name=B] [trait|error=server]) $x(*) [var|x]", true; "different endpoints cannot cover a test")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :test([var|a|trait|error=client], [var|b|trait|error=client], [var|b|trait|error=server])", false; "later endpoint completes local test")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :is([var|a|trait|error=client], [var|b|trait|error=client], [var|b|trait|error=server])", false; "later endpoint completes local union")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :test([var|b|trait|error=server], [var|b|trait|error=client], [var|a|trait|error=client])", false; "first endpoint completes local test")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :is([var|b|trait|error=server], [var|a|trait|error=client], [var|b|trait|error=client])", false; "interleaved arms complete local union")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :test([var|a|trait|error=client], [var|b|trait|error=client], [var|b|trait|error=server], $late(*)) [var|late ?= false]", false; "later endpoint stops test before write")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :is([var|a|trait|error=client], [var|b|trait|error=server])", true; "opposite pins on different endpoints miss local union")]
+#[test_case("operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :test([var|a|trait|error=client], [var|b|trait|error=client], [var|b|trait|error=client])", true; "repeated client misses local test")]
+#[test_case("operation $e(:recursive(:is(-[error]-> [id|name=A] [trait|error=client] < operation, -[error]-> [id|name=B] [trait|error=client] < operation))) :not(${e} :test(-[error]-> [id|name=A] [trait|error=server]) :test(-[error]-> [id|name=B] [trait|error=client]))", true; "second recursive path admits B client")]
+#[test_case("operation $e(:recursive(:is(-[error]-> [id|name=B] [trait|error=client] < operation, -[error]-> [id|name=A] [trait|error=client] < operation))) :not(${e} :test(-[error]-> [id|name=A] [trait|error=server]) :test(-[error]-> [id|name=B] [trait|error=client]))", true; "first recursive path admits B client")]
+#[test_case("operation $e(:recursive(:is(-[error]-> [id|name=A] [trait|error=client] < operation, -[error]-> [id|name=B] [trait|error=client] < operation))) :not(${e} :test(-[error]-> [id|name=A] [trait|error=server]) :test(-[error]-> [id|name=B] [trait|error=server]))", false; "neither recursive path permits two servers")]
+#[test_case("operation $e(-[error]-> [id|name=A] :recursive(:is(structure < operation -[error]-> [id|name=A] [trait|error=client] < operation, structure < operation -[error]-> [id|name=B] [trait|error=client] < operation, operation -[error]-> [id|name=B])) [id|name=B]) :not(${e} [trait|error=client] < operation -[error]-> [id|name=A] [trait|error=server])", true; "recursive revisit propagates second path to child")]
+#[test_case("operation :not(:recursive(:is(*, *)) $x(:not([var|x])) integer) [var|x]", false; "ordinary recursive duplicate emits only once")]
 fn conditional_error_pair(selector: &str, rejected: bool) {
     let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
     let document = parse_document(&text).unwrap();

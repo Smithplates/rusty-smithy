@@ -364,6 +364,16 @@ and eight pins per retained alternative. Overflow can establish a possible
 match but cannot prove coverage. Both projected trait counts are positive:
 `= 0` fails with the projection on either side.
 
+For captures `a` and `b` of A and B, Java `4a9450b` accepts
+`:test([var|a|trait|error=client], [var|b|trait|error=client], [var|b|trait|error=server])`
+and the equivalent `:is` for all four resolutions. The two B arms cover
+both values even after checking A. A later test arm cannot write a capture.
+
+If `:recursive` reaches S through either client error, a read of S can
+still find A server and B client. Java rejects the negated read only for
+that resolution, in either arm order. Rust propagates new conditions to
+descendants while ordinary traversal emits each vertex once.
+
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
 

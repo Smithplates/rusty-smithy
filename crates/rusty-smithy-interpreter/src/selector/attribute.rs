@@ -41,49 +41,6 @@ pub(super) struct Scope<'a> {
     error: &'static str,
 }
 
-#[derive(Default)]
-pub(super) struct Coverage {
-    endpoint: OnceCell<*const ()>,
-    client: bool,
-    server: bool,
-}
-
-#[derive(PartialEq)]
-pub(super) enum Arm {
-    Miss,
-    Individual,
-    Combined,
-}
-
-impl Coverage {
-    // Stream arms in order. Emit once when complementary local arms cover
-    // the endpoint; individually guaranteed arms still emit independently.
-    pub(super) fn include(
-        &mut self,
-        context: &Context<'_>,
-        node: &Vertex<'_>,
-        arm: &super::Selector<'_>,
-    ) -> Arm {
-        let [client, server] = choices(Some(context), &self.endpoint, |scope| {
-            arm.local_match(node, scope)
-        })
-        .map(|result| result == Some(true));
-        if client && server {
-            self.client = true;
-            self.server = true;
-            return Arm::Individual;
-        }
-        let complete = self.client && self.server;
-        self.client |= client;
-        self.server |= server;
-        if !complete && self.client && self.server {
-            Arm::Combined
-        } else {
-            Arm::Miss
-        }
-    }
-}
-
 pub(super) fn alternatives(
     context: Option<&Context<'_>>,
     check: impl Fn(Scope<'_>) -> Option<bool>,
