@@ -2491,7 +2491,7 @@ fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_late
     let report = assemble_with_diagnostics(&files);
     let kinds: Vec<_> = report.diagnostics.iter().map(|d| d.kind.clone()).collect();
     let unresolved = DiagnosticKind::UnknownTraitValueTarget("example.traits#Missing".into());
-    let expected = match marker {
+    let mut expected = match marker {
         "output" => vec![
             DiagnosticKind::InvalidMemberTarget("example.traits#T".into()),
             unresolved,
@@ -2502,6 +2502,18 @@ fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_late
         ],
         _ => vec![unresolved],
     };
+    let trait_id = format!("smithy.api#{marker}");
+    if has_later_marker {
+        expected.push(DiagnosticKind::TraitConflict {
+            target: "example.traits#T".into(),
+            trait_id: trait_id.clone(),
+        });
+    }
+    expected.push(DiagnosticKind::UnknownTraitField(
+        "example.traits#T".into(),
+        trait_id,
+        "$.extra".into(),
+    ));
     assert_eq!(kinds, expected);
     assert_eq!(
         assemble(&files).unwrap_err(),

@@ -236,9 +236,21 @@ fn resolved_marker_still_supplies_members(annotation: &str, apply: &str) {
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("model", &doc)]);
-    let [unknown, cycle] = report.diagnostics.as_slice() else {
+    let [first, second, cycle] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
+    let (unknown, conflict) = if annotation == "@mixin" {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    assert_eq!(
+        conflict.kind,
+        Kind::TraitConflict {
+            target: "example#M".into(),
+            trait_id: "smithy.api#mixin".into(),
+        }
+    );
     assert_eq!(
         unknown.kind,
         Kind::UnknownTraitValueTarget("example#Missing".into())
