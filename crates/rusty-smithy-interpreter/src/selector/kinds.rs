@@ -231,7 +231,7 @@ fn transitions(step: &Step<'_>) -> Vec<Row> {
             };
             (0..KINDS.len()).map(|i| root.then(i, &rows)).collect()
         }
-        Step::Neighbor(reverse, labels) => neighbors(*reverse, labels),
+        Step::Neighbor(reverse, labels, _) => neighbors(*reverse, labels),
         Step::Closure => {
             // Unlike :recursive, ~> removes the origin even after a cycle.
             let mut rows = closure(neighbors(false, &[]));

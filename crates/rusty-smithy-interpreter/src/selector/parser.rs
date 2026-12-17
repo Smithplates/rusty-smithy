@@ -145,9 +145,9 @@ impl<'a> Parser<'a> {
             } else if self.take("-[") {
                 self.directed(false)?
             } else if self.take(">") {
-                Step::Neighbor(false, Vec::new())
+                Step::Neighbor(false, Vec::new(), None)
             } else if self.take("<") {
-                Step::Neighbor(true, Vec::new())
+                Step::Neighbor(true, Vec::new(), None)
             } else {
                 let name = self.identifier()?;
                 if !matches!(
@@ -385,7 +385,18 @@ impl<'a> Parser<'a> {
         result
     }
 
-    fn selector(steps: Vec<Step<'a>>, position: usize) -> Selector<'a> {
+    fn selector(mut steps: Vec<Step<'a>>, position: usize) -> Selector<'a> {
+        // Discard vertices of the wrong kind before allocating reverse lanes.
+        let mut next_kind = None;
+        for step in steps.iter_mut().rev() {
+            if let Step::Neighbor(true, _, kind) = step {
+                *kind = next_kind;
+            }
+            next_kind = match step {
+                Step::Type(kind) => Some(*kind),
+                _ => None,
+            };
+        }
         Selector {
             is_local: steps.iter().all(Step::is_local),
             stream_len: steps.iter().rposition(Step::uses_variables).map_or(0, |i| {
@@ -472,7 +483,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.take(if reverse { "]-" } else { "]->" })
-            .then_some(Step::Neighbor(reverse, labels))
+            .then_some(Step::Neighbor(reverse, labels, None))
     }
 
     fn attribute(&mut self) -> Option<Attribute<'a>> {

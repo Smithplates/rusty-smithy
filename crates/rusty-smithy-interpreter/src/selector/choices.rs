@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use super::{ErrorState, Evidence};
+use super::{ErrorEvidence as Evidence, ErrorState};
 
 type Pin = (usize, usize);
 type Pins = Rc<Vec<Pin>>;
@@ -131,7 +131,7 @@ impl Witness {
                     combined.insert(pins);
                 }
                 if combined.terms.len() > MIXED_LIMIT && combined.prune_terms() {
-                    if mode.allows_unknown_errors() {
+                    if mode == Evidence::Possible {
                         return if required(self) {
                             self.clone()
                         } else {
@@ -247,7 +247,7 @@ impl Alternatives {
                     self.terms.push(term);
                 }
             }
-            if self.prune_terms() && mode.allows_unknown_errors() {
+            if self.prune_terms() && mode == Evidence::Possible {
                 // The upper bound cannot rule out an assignment based on
                 // dropped alternatives.
                 return Witness::Pass;
@@ -375,14 +375,14 @@ mod tests {
         let required = Witness::Pin((0, 1));
         let alternatives = Witness::union(
             (1..=2 * MIXED_LIMIT).map(|id| Witness::Pin((id, 0))),
-            Evidence::DEFINITE,
+            Evidence::Definite,
         );
         assert!(matches!(
-            required.and(&alternatives, Evidence::DEFINITE),
+            required.and(&alternatives, Evidence::Definite),
             Witness::Mixed(_)
         ));
-        let possible = required.and(&alternatives, Evidence::POSSIBLE);
+        let possible = required.and(&alternatives, Evidence::Possible);
         assert!(possible == required);
-        assert!(possible.under((0, Some("client")), Evidence::POSSIBLE) == Witness::Fail);
+        assert!(possible.under((0, Some("client")), Evidence::Possible) == Witness::Fail);
     }
 }

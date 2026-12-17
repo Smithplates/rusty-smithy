@@ -208,7 +208,7 @@ impl Output {
         };
         if matches!(goal, Goal::Exists | Goal::ContainsShape(..)) {
             if !goal.satisfied(&self)
-                && self.witness(goal, Evidence::DEFINITE) == Witness::Pass
+                && self.witness(goal, ErrorEvidence::Definite) == Witness::Pass
                 && let Some(branch) = paths.values().find(|branch| goal.satisfied(branch))
             {
                 return Self::union([branch.clone(), self].into_iter());
@@ -256,7 +256,7 @@ impl Output {
         let mut reached = BTreeMap::<usize, Vec<usize>>::new();
         for (set, guards) in sets.into_values() {
             if guards.len() > 1
-                && Witness::union(guards.iter().copied().cloned(), Evidence::DEFINITE)
+                && Witness::union(guards.iter().copied().cloned(), ErrorEvidence::Definite)
                     == Witness::Pass
             {
                 proven.push(Rc::clone(set));
@@ -277,7 +277,7 @@ impl Output {
                     .entry(sets)
                     .or_insert_with_key(|sets| {
                         let guards = sets.iter().flat_map(|&index| guards_by_set[index].iter());
-                        Witness::union(guards.copied().cloned(), Evidence::DEFINITE)
+                        Witness::union(guards.copied().cloned(), ErrorEvidence::Definite)
                             == Witness::Pass
                     })
                     .then_some(output)
@@ -287,7 +287,7 @@ impl Output {
         union_outputs(proven.into_iter())
     }
 
-    fn witness(&self, goal: Goal, evidence: Evidence) -> Witness {
+    fn witness(&self, goal: Goal, evidence: ErrorEvidence) -> Witness {
         if goal.satisfied(self) {
             return Witness::Pass;
         }
@@ -331,7 +331,7 @@ impl Output {
             for (suffix, branch) in paths.iter() {
                 // Apply all required pins before projecting a suffix
                 // witness. Choices of other endpoints remain conditional.
-                record(guard.and(suffix, evidence), branch.clone());
+                record(guard.and(suffix, evidence.errors), branch.clone());
             }
         }
         let mut output = Self::union(guaranteed.into_iter());
@@ -537,7 +537,7 @@ enum Step<'a> {
     Store(&'a str, Selector<'a>),
     Get(&'a str),
     Local(Vec<Step<'a>>),
-    Neighbor(bool, Vec<&'a str>),
+    Neighbor(bool, Vec<&'a str>, Option<&'a str>),
     Closure,
     Union(Vec<Selector<'a>>),
     Test(Vec<Predicate<'a>>),
@@ -694,7 +694,7 @@ impl Selector<'_> {
 
     fn reads_traits(&self) -> bool {
         self.any_step(|step| match step {
-            Step::Neighbor(_, labels) => labels.contains(&"trait"),
+            Step::Neighbor(_, labels, _) => labels.contains(&"trait"),
             Step::Attribute(_) | Step::Local(_) => step.reads_error_value(),
             _ => false,
         })
@@ -889,11 +889,6 @@ impl Evidence {
 
     const POSSIBLE: Self = Self {
         errors: ErrorEvidence::Possible,
-        ..Self::ORDINARY
-    };
-
-    const DEFINITE: Self = Self {
-        errors: ErrorEvidence::Definite,
         ..Self::ORDINARY
     };
 
@@ -1493,10 +1488,10 @@ impl<'a> Predicate<'a> {
             .entry((key, evidence.index()))
             .or_insert_with(|| {
                 let output = self.resolve(graph, state, goal, evidence);
-                output.witness(goal, evidence)
+                output.witness(goal, evidence.errors)
             })
             .clone()
-            .under((graph.origin(state.0), state.1), evidence)
+            .under((graph.origin(state.0), state.1), evidence.errors)
     }
 }
 
@@ -1674,7 +1669,33 @@ impl Graph<'_> {
         )
     }
 
-    fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
+    fn targets(
+        &self,
+        source: &str,
+        selector: &Selector<'_>,
+        applications: &[(&str, &str)],
+    ) -> Rc<Matches> {
+        if !self.has_scopes() {
+            return self.evaluate_targets(selector, applications);
+        }
+        let mut graph = self.clone();
+        let mut selected = graph.evaluate_targets(selector, applications);
+        // Unassigned reverse paths initially admit any unrequested scope.
+        // Replay with concrete lanes only for scopes the selector encounters.
+        while graph.activate_reverse_checks() {
+            let Ok(steps) = parser::parse(source) else {
+                break;
+            };
+            selected = graph.evaluate_targets(&steps, applications);
+        }
+        selected
+    }
+
+    fn evaluate_targets(
+        &self,
+        selector: &Selector<'_>,
+        applications: &[(&str, &str)],
+    ) -> Rc<Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
         let starts = if selector.steps.iter().all(Step::is_filter) {
@@ -1760,7 +1781,7 @@ impl Graph<'_> {
         steps: &Selector<'_>,
         applications: &[(&str, &str)],
     ) -> Rc<Matches> {
-        let partial = self.targets(steps, applications);
+        let partial = self.targets(selector, steps, applications);
         let targets: Vec<_> = (self.root_count..self.nodes.len())
             .filter(|&i| self.nodes[i].kind == "dataType")
             .collect();
@@ -1789,7 +1810,7 @@ impl Graph<'_> {
             let Ok(steps) = parser::parse(selector) else {
                 break;
             };
-            let selected = graph.targets(&steps, applications);
+            let selected = graph.targets(selector, &steps, applications);
             rescued.extend(pending.intersection(&selected).copied());
             pending.retain(|i| !selected.contains(i));
         }
@@ -2386,16 +2407,17 @@ impl Graph<'_> {
                 Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i, evidence));
             }
             Step::Store(..) | Step::Get(_) => unreachable!("evaluated per path"),
-            Step::Neighbor(reverse, labels) => {
+            Step::Neighbor(reverse, labels, kind) => {
                 let neighbors = current
                     .iter()
-                    .flat_map(|&i| self.neighbors(i, *reverse, labels, evidence));
+                    .flat_map(|&i| self.neighbors_of_kind(i, *reverse, labels, *kind, evidence));
                 current = Rc::new(match goal {
-                    Goal::Contains(i) => self
-                        .has_neighbor(&current, *reverse, labels, i, evidence)
-                        .then_some(i)
-                        .into_iter()
-                        .collect(),
+                    Goal::Contains(i) => (kind
+                        .is_none_or(|kind| is_kind(self.vertex(i).kind, kind))
+                        && self.has_neighbor(&current, *reverse, labels, i, evidence))
+                    .then_some(i)
+                    .into_iter()
+                    .collect(),
                     Goal::Exists => neighbors.take(1).collect(),
                     _ => neighbors.collect(),
                 });
@@ -2542,7 +2564,8 @@ impl Graph<'_> {
             };
         }
         if exclude {
-            arg.witness(self, state, Goal::Exists, bound).negate(mode)
+            arg.witness(self, state, Goal::Exists, bound)
+                .negate(mode.errors)
         } else {
             arg.witness(self, state, Goal::Exists, bound)
         }
@@ -2565,7 +2588,7 @@ impl Graph<'_> {
             let inherited = match incoming.entry(i) {
                 Entry::Vacant(entry) => entry.insert(inherited),
                 Entry::Occupied(mut entry) => {
-                    let combined = entry.get().clone().or(inherited, evidence);
+                    let combined = entry.get().clone().or(inherited, evidence.errors);
                     if combined == *entry.get() {
                         continue;
                     }
@@ -2578,7 +2601,7 @@ impl Graph<'_> {
             if matched != Witness::Pass {
                 matched = matched.or(
                     self.predicate_witness(&args[0], state, evidence, false),
-                    evidence,
+                    evidence.errors,
                 );
             }
             if matched != Witness::Fail
@@ -2586,7 +2609,7 @@ impl Graph<'_> {
             {
                 matched = matched.and(
                     &self.predicate_witness(arg, state, evidence, true),
-                    evidence,
+                    evidence.errors,
                 );
             }
             if result.get(&state) == Some(&matched) {
@@ -3035,10 +3058,7 @@ mod tests {
             parser::parse(":root(operation -[error]-> [trait|error=client])").unwrap(),
         );
 
-        assert!(
-            matches!(predicate.witness(&graph, state, Goal::Exists, upper), Witness::Pin((id, 0))
-            if id == error)
-        );
+        assert!(predicate.witness(&graph, state, Goal::Exists, upper) == Witness::Pin((error, 0)));
         assert!(matches!(
             predicate.witness(&graph, state, Goal::Exists, lower),
             Witness::Fail

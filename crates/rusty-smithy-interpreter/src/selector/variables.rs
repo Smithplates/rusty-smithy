@@ -1672,9 +1672,9 @@ impl<'a> Context<'a> {
                 Candidates::new(),
             ),
             Step::TopDown(args) => Source::TopDown(args, Walk::new(i)),
-            Step::Neighbor(reverse, labels) => {
-                Source::Shapes(Box::new(graph.neighbors(i, *reverse, labels, evidence)))
-            }
+            Step::Neighbor(reverse, labels, kind) => Source::Shapes(Box::new(
+                graph.neighbors_of_kind(i, *reverse, labels, *kind, evidence),
+            )),
             Step::Closure => Source::Shapes(Box::new(graph.walk_closure(i, evidence))),
             Step::Root(_, arg, results) => {
                 if self.probe.is_some() {
