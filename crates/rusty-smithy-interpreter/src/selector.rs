@@ -1751,6 +1751,10 @@ impl Graph<'_> {
                 .into_iter()
                 .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
         }
+        if self.nodes[i].traits.is_none() {
+            // Negating an unknown predicate cannot prove a placeholder matches.
+            return self.error_filter((i, None), step) == Some(true);
+        }
         match step {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
             Step::Attribute(attr) => attr.matches(&self.nodes[i], None) == Some(true),

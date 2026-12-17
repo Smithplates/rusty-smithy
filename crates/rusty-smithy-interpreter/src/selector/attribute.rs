@@ -25,13 +25,36 @@ enum Part<'a> {
     UnknownText,
     UnknownLength(usize),
     Traits(&'a Traits),
-    PartialTraits(Option<(&'a str, &'a str)>),
+    PartialTraits(Option<Required<'a>>),
+    EnumList,
     Node(&'a Value),
     Length(usize),
 }
 
+enum Required<'a> {
+    Error(&'a str),
+    Enum,
+}
+
+impl Required<'_> {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Error(_) => crate::operation::ERROR,
+            Self::Enum => SYNTHETIC_ENUM,
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.id() == name
+            || match self {
+                Self::Error(_) => name == "error",
+                Self::Enum => matches!(name, "enum" | "smithy.api#enum"),
+            }
+    }
+}
+
 fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
-    if matches!(name, "enum" | "smithy.api#enum")
+    if Required::Enum.matches(name)
         && let Some(value) = map.get(SYNTHETIC_ENUM)
     {
         return Some(value);
@@ -58,6 +81,7 @@ impl Part<'_> {
             (Self::PartialTraits(required), Length) => {
                 out.push(Self::UnknownLength(usize::from(required.is_some())));
             }
+            (Self::EnumList, Length) => out.push(Self::UnknownLength(1)),
             (Self::PartialId(_) | Self::UnknownText, Length) => {
                 out.push(Self::UnknownLength(0));
             }
@@ -83,12 +107,14 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::PartialTraits(Some((id, _))), Keys) => out.push(Self::Id(id)),
-            (Self::PartialTraits(Some((id, value))), key)
-                if matches!(key, Values)
-                    || matches!(key, Name(name) if id == *name || id.strip_prefix("smithy.api#") == Some(*name)) =>
+            (Self::PartialTraits(Some(required)), Keys) => out.push(Self::Id(required.id())),
+            (Self::PartialTraits(Some(required)), key)
+                if matches!(key, Values) || matches!(key, Name(name) if required.matches(name)) =>
             {
-                out.push(Self::Text(value));
+                out.push(match required {
+                    Required::Error(value) => Self::Text(value),
+                    Required::Enum => Self::EnumList,
+                });
             }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -181,10 +207,15 @@ impl Attribute<'_> {
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
             [Name("trait"), rest @ ..] => {
-                let traits = vertex.traits.as_deref().map_or(
-                    Part::PartialTraits(vertex.required_trait.zip(error)),
-                    Part::Traits,
-                );
+                let traits = match vertex.traits.as_deref() {
+                    Some(map) => Part::Traits(map),
+                    // Probing an enum guarantees its synthetic entry, not
+                    // the names or wire values of its members.
+                    None if vertex.kind == "enum" => Part::PartialTraits(Some(Required::Enum)),
+                    None => {
+                        Part::PartialTraits(vertex.required_trait.and(error).map(Required::Error))
+                    }
+                };
                 (Some(traits), rest)
             }
             [Name("service"), Name("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
@@ -211,6 +242,7 @@ impl Attribute<'_> {
         };
         let incomplete = vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
+            && !(vertex.required_trait.is_some() && self.selects_error())
             && !missing_key_field
             && !path
                 .windows(2)
@@ -223,8 +255,7 @@ impl Attribute<'_> {
             // An optional projection is uncertain only if the alternatives
             // give different answers for presence and absence.
             let absent = self.values.contains(&"false");
-            let optional = incomplete && !(vertex.required_trait.is_some() && self.selects_error());
-            return (!optional || present == absent).then_some(absent);
+            return (!incomplete || present == absent).then_some(absent);
         }
         if let [Part::UnknownLength(minimum)] = parts.as_slice() {
             return self.length_bound_match(*minimum);
@@ -241,7 +272,7 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
-                Part::Node(Value::Null) => false,
+                Part::Node(Value::Null) | Part::EnumList => false,
                 Part::PartialId(_) | Part::UnknownText => {
                     self.operator == "!="
                         && self.values.first().is_some_and(|first| self.compare(first))
@@ -251,7 +282,7 @@ impl Attribute<'_> {
             }),
         };
         // Other traits can supply additional keys, values and fields.
-        if !matched && incomplete && !self.selects_error() {
+        if !matched && incomplete {
             return None;
         }
         Some(matched)

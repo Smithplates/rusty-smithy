@@ -410,7 +410,7 @@ impl<'a> Expansion<'a> {
             })
     }
 
-    fn member_range(
+    pub(super) fn member_range(
         &self,
         id: &str,
         declarations: &Declarations<'a>,
