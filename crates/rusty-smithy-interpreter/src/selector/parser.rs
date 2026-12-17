@@ -109,6 +109,7 @@ impl<'a> Parser<'a> {
         (!steps.is_empty()).then(|| Selector {
             steps,
             continuations: super::Cache::default(),
+            choices: std::cell::RefCell::default(),
         })
     }
 
@@ -194,16 +195,18 @@ impl<'a> Parser<'a> {
             self.skip_space();
         }
         match path.as_slice() {
-            [Name("service")]
-            | [Name("service"), Name("version")]
-            | [Name("service"), Name("version"), Length]
-            | [Name("trait"), ..] => {}
-            [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..]
-                if matches!(
-                    tail,
-                    [] | [Length | Name("name" | "member" | "namespace")]
-                        | [Name("name" | "member" | "namespace"), Length]
-                ) => {}
+            [Name("service")] | [Name("trait"), ..] => {}
+            [Name("service"), Name("version"), tail @ ..]
+                if tail.iter().all(|segment| *segment == Length) => {}
+            [Name("id"), tail @ ..] | [Name("service"), Name("id"), tail @ ..] => {
+                let suffix = match tail {
+                    [Name("name" | "member" | "namespace"), suffix @ ..] => suffix,
+                    _ => tail,
+                };
+                if suffix.iter().any(|segment| *segment != Length) {
+                    return None;
+                }
+            }
             _ => return None,
         }
         let mut attr = Attribute {
