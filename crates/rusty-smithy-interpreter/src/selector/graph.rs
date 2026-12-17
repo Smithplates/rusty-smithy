@@ -31,10 +31,17 @@ fn target_kind(label: &str) -> TargetKind {
 
 #[derive(Clone, Copy)]
 struct MissingEdge<'a> {
-    owner: usize,
     label: &'static str,
     target: &'a str,
     kind: TargetKind,
+}
+
+fn is_selected_label(label: &str, labels: &[&str]) -> bool {
+    if labels.is_empty() {
+        label != "trait"
+    } else {
+        labels.contains(&label)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -69,13 +76,7 @@ impl Vertex<'_> {
         };
         edges
             .iter()
-            .filter(move |(label, _)| {
-                if labels.is_empty() {
-                    *label != "trait"
-                } else {
-                    labels.contains(label)
-                }
-            })
+            .filter(move |(label, _)| is_selected_label(label, labels))
             .map(|&(_, index)| index)
     }
 }
@@ -86,7 +87,7 @@ pub(super) struct Graph<'a> {
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
     pub string_targets: Vec<usize>,
-    missing: Vec<MissingEdge<'a>>,
+    missing: BTreeMap<usize, Vec<MissingEdge<'a>>>,
     missing_errors: BTreeMap<&'a str, usize>,
 }
 
@@ -180,13 +181,25 @@ impl<'a> Graph<'a> {
                 self.link(owner, label, dest);
                 return;
             }
-            self.missing.push(MissingEdge {
-                owner,
+            self.missing.entry(owner).or_default().push(MissingEdge {
                 label,
                 target,
                 kind,
             });
         }
+    }
+
+    pub(super) fn has_declared_missing_neighbor(
+        &self,
+        sources: &BTreeSet<usize>,
+        labels: &[&str],
+    ) -> bool {
+        !self.missing.is_empty()
+            && sources
+                .iter()
+                .filter_map(|source| self.missing.get(source))
+                .flatten()
+                .any(|edge| !edge.target.is_empty() && is_selected_label(edge.label, labels))
     }
 
     pub(super) fn with_missing_edges(
@@ -203,15 +216,15 @@ impl<'a> Graph<'a> {
         let edges: Vec<_> = self
             .missing
             .iter()
-            .copied()
-            .map(|mut edge| {
+            .flat_map(|(&owner, edges)| edges.iter().copied().map(move |edge| (owner, edge)))
+            .map(|(owner, mut edge)| {
                 if edge.target.is_empty()
-                    && let VertexId::Known(member) = &self.nodes[edge.owner].id
+                    && let VertexId::Known(member) = &self.nodes[owner].id
                     && let Some(target) = missing_members.get(member)
                 {
                     edge.target = target;
                 }
-                edge
+                (owner, edge)
             })
             .collect();
         let mut data_requirements: BTreeMap<_, _> = self
@@ -219,7 +232,7 @@ impl<'a> Graph<'a> {
             .keys()
             .map(|&target| (target, Some(TargetKind::Error)))
             .collect();
-        for &MissingEdge { target, kind, .. } in &edges {
+        for &(_, MissingEdge { target, kind, .. }) in &edges {
             let is_restricted_data = match kind {
                 TargetKind::Shape(kind) => kind != "dataType" && is_kind(kind, "dataType"),
                 TargetKind::StringFamily | TargetKind::Error => true,
@@ -236,12 +249,14 @@ impl<'a> Graph<'a> {
             .iter()
             .map(|(&target, &dest)| ((target, TargetKind::Error), dest))
             .collect();
-        for MissingEdge {
+        for (
             owner,
-            label,
-            target,
-            mut kind,
-        } in edges
+            MissingEdge {
+                label,
+                target,
+                mut kind,
+            },
+        ) in edges
         {
             if target.is_empty() {
                 let dest = graph.placeholder(VertexId::Anonymous, kind);
