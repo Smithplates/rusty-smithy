@@ -1,6 +1,6 @@
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedMember, ResolvedShape,
-    SourceRange, aggregate::MapKeys, entity, mixins, namespace, operation, shape_id,
+    SourceRange, aggregate::TargetKinds, entity, mixins, namespace, operation, shape_id,
     top_level_shapes,
 };
 use rusty_smithy_ast::{
@@ -564,7 +564,7 @@ pub(super) fn compare(
             (source, shape),
             (
                 complete,
-                MapKeys::for_file((declarations, selected), file_index),
+                TargetKinds::for_file((declarations, selected), file_index, &local_rejected),
             ),
             defaults,
             &mut findings,
