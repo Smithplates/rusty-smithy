@@ -852,6 +852,11 @@ impl Applications {
                 continue;
             };
             let value = crate::normalize_trait_value(&id, value);
+            if id == defaults::ID && shape_id::is_member_id(&target) {
+                sources
+                    .defaults
+                    .record_local(file_index, &target, &value, &location);
+            }
             match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
                     if entry.key() == MIXIN && !shape_id::is_member_id(&target) {
