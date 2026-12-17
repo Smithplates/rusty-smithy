@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, is_valid_number};
 
@@ -166,23 +167,81 @@ fn can_match_member_fragment(prefix: &str, expected: &str, operator: &str) -> bo
     identifier_prefix(expected) == expected
 }
 
-fn matches_folded_fragment(text: &str, fixed: usize, expected: &str, operator: &str) -> bool {
-    let (text, expected) = (text.as_bytes(), expected.as_bytes());
-    let Some(last) = text.len().checked_sub(expected.len()) else {
-        return false;
-    };
-    let matches_at = |start: usize| {
-        let exact = fixed.saturating_sub(start).min(expected.len());
-        let prefix = &text[start..start + expected.len()];
-        prefix[..exact] == expected[..exact]
-            && prefix[exact..].eq_ignore_ascii_case(&expected[exact..])
-    };
-    match operator {
-        "^=" => matches_at(0),
-        "$=" => matches_at(last),
-        "*=" => (0..=last).any(matches_at),
-        _ => false,
+// Bound the number of correlated placements, independently of name length.
+const SPELLING_LIMIT: usize = 32;
+
+fn retain_folded_fragments(
+    text: &str,
+    fixed: usize,
+    expected: &[&str],
+    operator: &str,
+    spellings: &mut BTreeSet<Vec<Option<u8>>>,
+) {
+    let text = text.as_bytes();
+    let mut retained = BTreeSet::new();
+    for value in expected {
+        let value = value.as_bytes();
+        let Some(last) = text.len().checked_sub(value.len()) else {
+            continue;
+        };
+        let starts = match operator {
+            "^=" => 0..=0,
+            "$=" => last..=last,
+            _ => 0..=last,
+        };
+        for start in starts {
+            let exact = fixed.saturating_sub(start).min(value.len());
+            let candidate = &text[start..start + value.len()];
+            let name_start = start.saturating_sub(fixed);
+            let name = &value[exact..];
+            if candidate[..exact] != value[..exact]
+                || !candidate[exact..].eq_ignore_ascii_case(name)
+            {
+                continue;
+            }
+            let range = name_start..name_start + name.len();
+            for spelling in &*spellings {
+                if compatible_spelling(&spelling[range.clone()], name) {
+                    let mut refined = spelling.clone();
+                    for (case, &byte) in refined[range.clone()].iter_mut().zip(name) {
+                        *case = Some(byte);
+                    }
+                    // Keep the original possibilities if this filter is too wide.
+                    if retained.insert(refined) && retained.len() > SPELLING_LIMIT {
+                        return;
+                    }
+                }
+            }
+        }
     }
+    *spellings = retained;
+}
+
+fn compatible_spelling(spelling: &[Option<u8>], text: &[u8]) -> bool {
+    spelling
+        .iter()
+        .zip(text)
+        .all(|(&case, &byte)| case.is_none_or(|case| case == byte))
+}
+
+fn has_unexcluded_spelling(
+    member: &str,
+    spelling: &[Option<u8>],
+    excluded: &BTreeSet<&str>,
+) -> bool {
+    let free = member
+        .bytes()
+        .zip(spelling)
+        .filter(|(byte, case)| byte.is_ascii_alphabetic() && case.is_none())
+        .count();
+    // Every distinct matching exclusion removes one complete spelling.
+    free >= usize::BITS as usize
+        || (1usize << free) > excluded.len()
+        || (1usize << free)
+            > excluded
+                .iter()
+                .filter(|name| compatible_spelling(spelling, name.as_bytes()))
+                .count()
 }
 
 impl<'a> Part<'a> {
@@ -572,36 +631,56 @@ impl Attribute<'_> {
             };
             member.is_some_and(|member| {
                 let id = format!("{owner}${member}");
-                filters
-                    .iter()
-                    .all(|attr| attr.matches_member_candidate(&id, member, self.insensitive))
+                if !self.insensitive {
+                    return filters.iter().all(|attr| attr.matches_known_id(&id));
+                }
+                Self::matches_folded_member(&id, member, filters)
             })
         })
     }
 
-    fn matches_member_candidate(&self, id: &str, member: &str, folded: bool) -> bool {
+    fn matches_folded_member(id: &str, member: &str, filters: &[&Self]) -> bool {
         use Segment::Name;
 
-        if folded && !self.insensitive {
-            let text = match self.path.as_slice() {
-                [Name("id")] => Some((id, id.len() - member.len())),
-                [Name("id"), Name("member")] => Some((member, 0)),
+        let mut spellings = BTreeSet::from([vec![None; member.len()]]);
+        let mut excluded = BTreeSet::new();
+        for attr in filters {
+            let surface = match attr.path.as_slice() {
+                [Name("id")] if !attr.insensitive => Some((id, id.len() - member.len())),
+                [Name("id"), Name("member")] if !attr.insensitive => Some((member, 0)),
                 _ => None,
             };
-            if let Some((text, fixed)) = text {
-                if matches!(self.operator, "^=" | "$=" | "*=") {
-                    return self.values.iter().any(|expected| {
-                        matches_folded_fragment(text, fixed, expected, self.operator)
-                    });
+            match (surface, attr.operator) {
+                (Some((text, fixed)), "^=" | "$=" | "*=") => {
+                    retain_folded_fragments(
+                        text,
+                        fixed,
+                        &attr.values,
+                        attr.operator,
+                        &mut spellings,
+                    );
+                    if spellings.is_empty() {
+                        return false;
+                    }
                 }
-                // A sensitive inequality can use a different spelling of
-                // the same member. Lengths and the owner do not change.
-                if self.operator == "!=" && member.bytes().any(|byte| byte.is_ascii_alphabetic()) {
-                    return true;
-                }
+                (Some((text, fixed)), "!=") => match attr.values.as_slice() {
+                    [first, rest @ ..] if rest.iter().all(|value| value == first) => {
+                        if let Some(name) = first.strip_prefix(&text[..fixed])
+                            && name.eq_ignore_ascii_case(member)
+                        {
+                            let _ = excluded.insert(name);
+                        }
+                    }
+                    [] => return false,
+                    _ => {} // Distinct values are alternatives, so one always differs.
+                },
+                _ if !attr.matches_known_id(id) => return false,
+                _ => {}
             }
         }
-        self.matches_known_id(id)
+        spellings
+            .iter()
+            .any(|spelling| has_unexcluded_spelling(member, spelling, &excluded))
     }
 
     fn matches_known_id(&self, id: &str) -> bool {

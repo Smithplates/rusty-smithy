@@ -193,6 +193,9 @@ bound during recovery.
 A case-insensitive equality can leave the member's spelling uncertain
 without changing its length. Sensitive fragments can still rule out
 incompatible letters or an incorrect spelling of the known owner.
+Rust tracks a bounded set of case constraints for fragment placements
+and counts excluded complete spellings without enumerating case variants.
+For example, excluding both `X` and `x` rules out the folded name `X`.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
 Rust retains the named `member` slot on missing list mixins and `key`
@@ -206,6 +209,10 @@ when probing optional trait attributes and edges on missing map slots.
 Java also rejects `member:not(> string)` on both string and enum map keys.
 Rust treats a missing map key's target as necessarily string-family
 while leaving its concrete subtype open.
+In both implementations, `:in(> string <)` returns to the originating
+key for either target kind. Rust uses that guarantee to exclude optional
+traits whose selector negates the round trip. Preceding the target trip
+with `<-[member]- -[member]->` still includes that same key.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
