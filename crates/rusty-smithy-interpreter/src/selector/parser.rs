@@ -94,7 +94,10 @@ impl<'a> Parser<'a> {
             steps.push(step);
             self.skip_space();
         }
-        (!steps.is_empty()).then(|| Selector::new(steps))
+        (!steps.is_empty()).then(|| Selector {
+            steps,
+            continuations: super::Cache::default(),
+        })
     }
 
     fn function(&mut self, depth: usize) -> Option<Step<'a>> {
@@ -119,8 +122,8 @@ impl<'a> Parser<'a> {
             "not" | "in" | "recursive" | "root" if arguments.len() != 1 => None,
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
-            "recursive" => Some(Step::Recursive(arguments.pop()?, OnceCell::new())),
-            "root" => Some(Step::Root(arguments.pop()?)),
+            "recursive" => Some(Step::Recursive(arguments.pop()?, super::Cache::default())),
+            "root" => Some(Step::Root(self.0.len(), arguments.pop()?, OnceCell::new())),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
         }
