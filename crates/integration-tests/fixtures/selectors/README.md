@@ -310,6 +310,11 @@ the comparison text after any case folding. Java `4a9450b` rejects the
 reverse subset with and without `i`, and matches `example.weather#K`
 against the key `example.weather#K` only with `i`.
 
+Java `4a9450b` also confirms that an error's trait key cannot equal `6`
+or take part in numeric ordering, and that its first key differs from
+`6`. Rust keeps those results for unresolved errors. An optional key can
+still match valid absolute ID text, including after case folding.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
