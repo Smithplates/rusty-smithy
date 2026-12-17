@@ -631,7 +631,14 @@ fn check_mixin_markers(
 ) -> mixins::Exclusions {
     let Ok(mut exclusions) = mixins::mixin_exclusions(
         traits,
-        &sources.defaults.unresolved,
+        |target, id| {
+            (id == defaults::ID && sources.defaults.unresolved.contains(target))
+                || (schema::CONSTRAINTS.contains(&id)
+                    && sources
+                        .incomplete_traits
+                        .get(target)
+                        .is_some_and(|traits| traits.contains_key(id)))
+        },
         |id| operation::is_operation(id, declarations),
         |id, kind| {
             let (file_index, primary) = locations.remove(id).expect("indexed mixin application");
@@ -647,7 +654,9 @@ fn check_mixin_markers(
         },
     );
     for target in locations.into_keys() {
-        let _ = exclusions.entry(target).or_insert(None);
+        let _ = exclusions
+            .entry(target)
+            .or_insert(mixins::MixinMarker::Unresolved);
     }
     exclusions
 }
@@ -657,7 +666,8 @@ struct ValidationSources {
     inherited: BTreeMap<String, BTreeSet<String>>,
     missing_members: BTreeMap<String, String>,
     origins: traits::Origins,
-    incomplete_arrays: traits::IncompleteArrays,
+    incomplete_traits: traits::IncompleteTraits,
+    provisional_constraints: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
@@ -667,6 +677,20 @@ struct ValidationSources {
 }
 
 impl ValidationSources {
+    fn dispute_trait(&mut self, id: &str, target: String) {
+        if schema::CONSTRAINTS.contains(&id) {
+            // Retain the definition for diagnostics but mask its value in schema checks.
+            let _ = self
+                .incomplete_traits
+                .entry(target)
+                .or_default()
+                .entry(id.into())
+                .or_insert(None);
+        } else {
+            self.dispute_index_trait(id, target);
+        }
+    }
+
     fn record_failure(&mut self, id: &str, target: String) {
         let failed = match id {
             defaults::ID => &mut self.defaults.unresolved,
@@ -829,7 +853,7 @@ fn assemble_pass<'d, E>(
         mut expansion,
         rejected,
         roots,
-    } = pass.resolve(&mut declarations, folded_ids, &mut parents, emit)?;
+    } = pass.resolve(&mut declarations, folded_ids, &mut parents);
     let mut invalid = selector::Rejected::default();
     let mut record = |diagnostic: Diagnostic| {
         invalid.record(&diagnostic.kind);
@@ -952,13 +976,12 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         Ok((exclusions, sources))
     }
 
-    fn resolve<E>(
+    fn resolve(
         &self,
         declarations: &mut Declarations<'d>,
         mut folded_ids: HashMap<String, String>,
         parents: &mut mixins::Parents<'a>,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<ResolvedTargets<'a>, E> {
+    ) -> ResolvedTargets<'a> {
         let mut retries = 0;
         loop {
             let mut roots = prepare_mixin_roots(
@@ -999,7 +1022,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             let mut resolution = resolver.finish();
             let (model, _, _, _, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
-            let expansion = mixins::expand(
+            let mut expansion = mixins::expand(
                 model,
                 self.order,
                 parents,
@@ -1033,18 +1056,21 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 }
                 let id =
                     binding::unstable_root(parents, declarations, self.states, model, &changed);
-                emit(Diagnostic {
-                    kind: DiagnosticKind::UnstableMixinTargets(id.into()),
-                    primary: declarations[id].name_range(),
-                    related: None,
-                })?;
+                expansion.diagnostics.insert(
+                    0,
+                    Diagnostic {
+                        kind: DiagnosticKind::UnstableMixinTargets(id.into()),
+                        primary: declarations[id].name_range(),
+                        related: None,
+                    },
+                );
             }
-            return Ok(ResolvedTargets {
+            return ResolvedTargets {
                 resolution,
                 expansion,
                 rejected,
                 roots,
-            });
+            };
         }
     }
 }

@@ -92,10 +92,11 @@ globally, then each file's imports and source-ordered syntax findings.
 Expand mixins in dependency order before checking enum values, aggregate
 constraints and defaults. Check the entity graph, protocol indexes, trait
 values, resource bindings and declared trait conflicts before metadata.
-Check directed conflicts on effective traits. A rejected member override
-does not discard independent shape or sibling traits. Validate merged trait values
-in first-application order. First declarations and
-imports remain bound on collisions. Invalid metadata values do not
+Check directed conflicts on effective traits. Skip member slots without a
+resolved target. A rejected override leaves a resolved inherited member
+eligible for conflict checks, alongside independent shape and sibling traits.
+Validate merged trait values in first-application order. First declarations
+and imports remain bound on collisions. Invalid metadata values do not
 participate in merges. Related ranges identify the original binding or value.
 
 As in pinned Java, missing imports warn even when used. An unresolved
