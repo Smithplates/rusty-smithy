@@ -155,17 +155,38 @@ impl Output {
 
     // A traversal can revisit a pinned endpoint, including through a root.
     // Discharge that pin before dropping paths requiring another assumption.
-    fn assuming(mut self, id: usize, value: usize) -> Self {
-        if let Some(paths) = self.pending.take()
-            && let Some(pair) = paths.get(&id)
-        {
+    fn assuming(mut self, id: usize, value: usize, evidence: Evidence) -> Self {
+        let Some(paths) = self.pending.take() else {
+            return self;
+        };
+        if evidence == Evidence::Possible {
+            // An independent endpoint can still supply either value. Its
+            // paths cannot prove a match, but they prevent a definite miss.
+            let alternatives = paths.iter().flat_map(|(&endpoint, pair)| {
+                pair.iter()
+                    .enumerate()
+                    .filter(move |(index, _)| endpoint != id || *index == value)
+                    .map(|(_, output)| output.clone())
+            });
+            return Self::union(std::iter::once(self).chain(alternatives));
+        }
+        if let Some(pair) = paths.get(&id) {
             return Self::union([self, pair[value].clone()].into_iter());
         }
         self
     }
 
-    fn choose(id: usize, [client, server]: [Self; 2], goal: Goal, cache: &mut ErrorCache) -> Self {
-        let pair = [client.assuming(id, 0), server.assuming(id, 1)];
+    fn choose(
+        id: usize,
+        [client, server]: [Self; 2],
+        goal: Goal,
+        cache: &mut ErrorCache,
+        evidence: Evidence,
+    ) -> Self {
+        let pair = [
+            client.assuming(id, 0, evidence),
+            server.assuming(id, 1, evidence),
+        ];
         let [client, server] = &pair;
         let mut shared = client.clone().common(server.clone(), goal, cache);
         if client != server {
@@ -412,6 +433,17 @@ impl Selector<'_> {
         })
     }
 
+    // An initial root ignores its input. Existence tests and unions of
+    // such answers also have one projection shared by every starting shape.
+    fn fixed_presence(&self) -> bool {
+        match self.steps.as_slice() {
+            [Step::Root(..), ..] => true,
+            [Step::Test(arg) | Step::Not(arg)] => arg.steps.fixed_presence(),
+            [Step::Union(args)] => args.iter().all(Self::fixed_presence),
+            _ => false,
+        }
+    }
+
     fn reads_error_value(&self) -> bool {
         self.any_step(|step| matches!(step, Step::Attribute(attr) if attr.reads_error_value()))
     }
@@ -433,7 +465,7 @@ impl Selector<'_> {
                 Step::Neighbor(..) | Step::Closure | Step::TopDown(_) => {
                     flow.reaches_error = true;
                 }
-                Step::Test(arg) | Step::In(arg) => {
+                Step::Test(arg) | Step::In(arg) | Step::Not(arg) => {
                     flow.reaches_error |= arg.steps.error_flow().reaches_error;
                 }
                 Step::Root(_, arg, _) => {
@@ -460,7 +492,7 @@ impl Selector<'_> {
 
 // Negation needs a definite miss. If no guaranteed witness exists,
 // try the same paths allowing unknown filters and either fresh value.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Evidence {
     // Layering an ordinary selector changes how choices converge, not how
     // predicates on resolved shapes interpret a missing witness.
@@ -470,6 +502,17 @@ enum Evidence {
     MixinPossible,
     Definite,
     Possible,
+}
+
+impl Evidence {
+    fn opposite(self) -> Self {
+        match self {
+            Self::Ordinary => Self::MixinPossible,
+            Self::MixinPossible => Self::Ordinary,
+            Self::Definite => Self::Possible,
+            Self::Possible => Self::Definite,
+        }
+    }
 }
 
 type ErrorState = (usize, Option<&'static str>);
@@ -491,7 +534,7 @@ fn frontier_index(vertices: usize, (i, value): ErrorState) -> usize {
 // the same branches. Union arms share both their input and their suffix.
 enum Layer {
     Paths(Vec<(ErrorState, Vec<ErrorState>)>),
-    Predicates(Vec<(ErrorState, Witness)>),
+    Predicates(BTreeMap<ErrorState, Vec<(ErrorState, Witness)>>, Evidence),
     Choices(States, Evidence, usize),
     Union(Vec<Vec<Self>>),
     Root(Seed, States, States),
@@ -617,12 +660,11 @@ impl Layer {
                     .filter(|(state, _)| inputs.contains(state))
                     .flat_map(|(_, path)| path.iter().copied())
                     .collect(),
-                Self::Predicates(filters) => filters
+                Self::Predicates(filters, _) => filters
                     .iter()
-                    .filter_map(|(state, witness)| {
-                        (matches!(witness, Witness::Pass) && inputs.contains(state))
-                            .then_some(*state)
-                    })
+                    .filter(|(state, _)| inputs.contains(state))
+                    .flat_map(|(_, paths)| paths)
+                    .filter_map(|(end, witness)| matches!(witness, Witness::Pass).then_some(*end))
                     .collect(),
                 Self::Choices(..) => continue,
                 Self::Union(arms) => {
@@ -673,7 +715,7 @@ impl Layer {
     fn can_fold(&self, fold_roots: bool) -> bool {
         match self {
             Self::Paths(_) => true,
-            Self::Predicates(_) => !self.has_choices(),
+            Self::Predicates(..) => !self.has_choices(),
             Self::Recursive(plan, _) => !plan.has_choices,
             Self::Union(arms) => arms
                 .iter()
@@ -731,8 +773,9 @@ impl Layer {
     fn has_choices(&self) -> bool {
         match self {
             Self::Choices(..) => true,
-            Self::Predicates(filters) => filters
-                .iter()
+            Self::Predicates(filters, _) => filters
+                .values()
+                .flatten()
                 .any(|(_, w)| matches!(w, Witness::Conditional(_))),
             Self::Union(arms) => arms.iter().flatten().any(Self::has_choices),
             Self::Recursive(plan, _) => plan.has_choices,
@@ -749,9 +792,16 @@ impl Layer {
                     Some(starts) if !starts.is_empty() => plan.closure(outputs, goal, starts),
                     _ => plan.resolve(outputs, goal),
                 },
-                Self::Predicates(filters) => filters
+                Self::Predicates(filters, evidence) => filters
                     .iter()
-                    .map(|(state, witness)| (*state, witness.apply(|| outputs[state].clone())))
+                    .map(|(state, paths)| {
+                        let output = Output::union(
+                            paths
+                                .iter()
+                                .map(|(end, witness)| witness.apply(&outputs[end], *evidence)),
+                        );
+                        (*state, output.complete(goal, cache))
+                    })
                     .collect(),
                 Self::Paths(paths) => paths
                     .iter()
@@ -805,11 +855,14 @@ impl Layer {
                         };
                         let client = branch("client");
                         let server = branch("server");
-                        let output = match evidence {
-                            Evidence::Ordinary | Evidence::Definite | Evidence::MixinPossible => {
-                                Output::choose(state.0, [client, server], goal, cache)
-                            }
-                            Evidence::Possible => Output::union([client, server].into_iter()),
+                        // Only an exploratory frontier needs both raw states.
+                        // Predicates must still distinguish which value made
+                        // a possible match before applying an enclosing pin.
+                        let output = if *evidence == Evidence::Possible && matches!(goal, Goal::Set)
+                        {
+                            Output::union([client, server].into_iter())
+                        } else {
+                            Output::choose(state.0, [client, server], goal, cache, *evidence)
                         };
                         (state, output)
                     })
@@ -820,9 +873,8 @@ impl Layer {
     }
 }
 
-// A positive predicate retains its input. A conditional match gates the
-// suffix on the same pin, rather than forwarding the predicate's endpoint.
-#[derive(Clone)]
+// A conditional match gates the suffix on one of its endpoint pins.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Witness {
     Pass,
     Fail,
@@ -852,17 +904,70 @@ impl Witness {
         }
     }
 
-    fn apply(&self, suffix: impl FnOnce() -> Output) -> Output {
+    fn under(self, (id, value): ErrorState) -> Self {
+        if let (Some(value), Self::Conditional(pins)) = (value, &self)
+            && let Ok(index) = pins.binary_search_by_key(&id, |pin| pin.0)
+        {
+            if pins[index].1 == usize::from(value == "server") {
+                return Self::Pass;
+            }
+            if pins.len() == 1 {
+                return Self::Fail;
+            }
+            let mut remaining = (**pins).clone();
+            let _ = remaining.remove(index);
+            return Self::Conditional(Rc::new(remaining));
+        }
+        self
+    }
+
+    fn negate(self, mode: Evidence) -> Self {
         match self {
-            Self::Pass => suffix(),
+            Self::Fail => Self::Pass,
+            Self::Conditional(pins) if pins.len() == 1 => {
+                let (id, value) = pins[0];
+                Self::Conditional(Rc::new(vec![(id, 1 - value)]))
+            }
+            // Negating several alternatives needs a conjunction. It is
+            // possible, but no single endpoint proves it.
+            Self::Conditional(_) if mode == Evidence::Possible => Self::Pass,
+            Self::Pass | Self::Conditional(_) => Self::Fail,
+        }
+    }
+
+    fn and(self, other: Self, mode: Evidence) -> Self {
+        match (self, other) {
+            (Self::Fail, _) | (_, Self::Fail) => Self::Fail,
+            (Self::Pass, value) | (value, Self::Pass) => value,
+            (Self::Conditional(a), Self::Conditional(b)) => {
+                let pins: Vec<_> = a
+                    .iter()
+                    .filter(|pin| b.binary_search(pin).is_ok())
+                    .copied()
+                    .collect();
+                if !pins.is_empty() {
+                    Self::Conditional(Rc::new(pins))
+                } else if mode == Evidence::Possible
+                    && (a.len() > 1 || b.len() > 1 || a[0].0 != b[0].0)
+                {
+                    Self::Pass
+                } else {
+                    Self::Fail
+                }
+            }
+        }
+    }
+
+    fn apply(&self, output: &Output, evidence: Evidence) -> Output {
+        match self {
+            Self::Pass => output.clone(),
             Self::Fail => Output::default(),
             Self::Conditional(pins) => {
-                let output = suffix();
                 let paths = pins
                     .iter()
                     .map(|&(id, value)| {
                         let mut pair = [Output::default(), Output::default()];
-                        pair[value] = output.clone().assuming(id, value);
+                        pair[value] = output.clone().assuming(id, value, evidence);
                         (id, pair)
                     })
                     .collect();
@@ -880,9 +985,9 @@ impl Witness {
 struct Predicate<'a> {
     steps: Selector<'a>,
     results: RefCell<BTreeMap<ErrorState, Option<bool>>>,
-    ordinary: RefCell<BTreeMap<(usize, bool), bool>>,
+    ordinary: RefCell<BTreeMap<(Option<usize>, bool), bool>>,
     mixin_continuations: RefCell<ErrorCache>,
-    witnesses: RefCell<BTreeMap<(ErrorState, bool), Witness>>,
+    witnesses: RefCell<BTreeMap<(Option<ErrorState>, Evidence), Witness>>,
     definite_continuations: RefCell<ErrorCache>,
     possible_continuations: RefCell<ErrorCache>,
 }
@@ -903,20 +1008,25 @@ impl<'a> Predicate<'a> {
     fn test(&self, graph: &Graph<'_>, i: usize, goal: Goal, probe_mixins: bool) -> bool {
         let probe =
             probe_mixins && !graph.open_trait_sources.is_empty() && self.steps.reads_traits();
-        *self
-            .ordinary
-            .borrow_mut()
-            .entry((i, probe))
-            .or_insert_with(|| {
-                if !probe {
-                    return goal.satisfied(&graph.evaluate(
-                        &self.steps,
-                        Rc::new(Matches::from([i])),
-                        goal,
-                    ));
-                }
-                goal.satisfied(&self.resolve(graph, (i, None), goal, Evidence::MixinPossible))
-            })
+        let shared = matches!(goal, Goal::Exists) && self.steps.fixed_presence();
+        let key = ((!shared).then_some(i), probe);
+        *self.ordinary.borrow_mut().entry(key).or_insert_with(|| {
+            let mode = if probe {
+                Evidence::MixinPossible
+            } else if graph.has_missing_errors
+                && self.steps.reads_error_value()
+                && self.steps.error_flow().branches
+            {
+                Evidence::Definite
+            } else {
+                return goal.satisfied(&graph.evaluate(
+                    &self.steps,
+                    Rc::new(Matches::from([i])),
+                    goal,
+                ));
+            };
+            matches!(self.witness(graph, (i, None), goal, mode), Witness::Pass)
+        })
     }
 
     fn resolve(
@@ -948,20 +1058,19 @@ impl<'a> Predicate<'a> {
         goal: Goal,
         evidence: Evidence,
     ) -> Witness {
-        let ordinary = evidence == Evidence::Ordinary && state.1.is_none();
+        let shared = matches!(goal, Goal::Exists)
+            && self.steps.fixed_presence()
+            && (state.1.is_none() || matches!(self.steps.steps.first(), Some(Step::Root(..))));
+        let key = (!shared).then_some(state);
         self.witnesses
             .borrow_mut()
-            .entry((state, ordinary))
+            .entry((key, evidence))
             .or_insert_with(|| {
-                let mode = if ordinary {
-                    Evidence::Ordinary
-                } else {
-                    Evidence::Definite
-                };
-                let output = self.resolve(graph, state, goal, mode);
+                let output = self.resolve(graph, state, goal, evidence);
                 Witness::from_output(&output, goal)
             })
             .clone()
+            .under(state)
     }
 
     fn check(&self, graph: &Graph<'_>, state: ErrorState, goal: Goal) -> Option<bool> {
@@ -971,13 +1080,15 @@ impl<'a> Predicate<'a> {
             {
                 return graph.error_filter(state, step);
             }
-            let mut output = self.resolve(graph, state, goal, Evidence::Definite);
-            if let Some(value) = state.1 {
-                output = output.assuming(state.0, usize::from(value == "server"));
-            }
-            if goal.satisfied(&output) {
+            if matches!(
+                self.witness(graph, state, goal, Evidence::Definite),
+                Witness::Pass
+            ) {
                 Some(true)
-            } else if goal.satisfied(&self.resolve(graph, state, goal, Evidence::Possible)) {
+            } else if !matches!(
+                self.witness(graph, state, goal, Evidence::Possible),
+                Witness::Fail
+            ) {
                 None
             } else {
                 Some(false)
@@ -1472,26 +1583,23 @@ impl Graph<'_> {
         evidence: Evidence,
         fixed: &RootAnswers,
     ) -> Layer {
-        if let Step::Test(arg) | Step::In(arg) = step
-            && evidence != Evidence::Possible
-            && arg.steps.needs_error_choices(false)
-        {
+        let guarded = match step {
+            Step::TopDown(_) => true,
+            Step::Test(arg) | Step::In(arg) | Step::Not(arg) => {
+                arg.steps.needs_error_choices(false)
+            }
+            _ => false,
+        };
+        if guarded {
             let filters = inputs
                 .into_iter()
                 .map(|state| {
-                    let goal = if matches!(step, Step::In(_)) {
-                        Goal::Contains(state.0)
-                    } else {
-                        Goal::Exists
-                    };
-                    let witness = arg.witness(self, state, goal, evidence);
-                    if !matches!(witness, Witness::Fail) {
-                        let _ = states.insert(state);
-                    }
-                    (state, witness)
+                    let paths = self.guarded_paths(step, state, evidence);
+                    states.extend(paths.iter().map(|&(end, _)| end));
+                    (state, paths)
                 })
                 .collect();
-            return Layer::Predicates(filters);
+            return Layer::Predicates(filters, evidence);
         }
         let mut paths = Vec::new();
         let mut roots = BTreeMap::new();
@@ -1506,11 +1614,6 @@ impl Graph<'_> {
                         .unwrap_or(evidence == Evidence::Possible),
                 };
                 matched.then_some(state).into_iter().collect()
-            } else if let Step::TopDown(args) = step {
-                self.top_down(args, &Matches::from([state.0]), Some(evidence))
-                    .into_iter()
-                    .map(|i| (i, None))
-                    .collect()
             } else {
                 // Traversal starts a fresh choice. Group recursive fixed
                 // outputs by seed so each suffix runs once, not per input.
@@ -1552,6 +1655,40 @@ impl Graph<'_> {
             arms.push(vec![Layer::Root(root, sources, seeds)]);
         }
         Layer::Union(arms)
+    }
+
+    fn guarded_paths(
+        &self,
+        step: &Step<'_>,
+        state: ErrorState,
+        evidence: Evidence,
+    ) -> Vec<(ErrorState, Witness)> {
+        let mode = if evidence == Evidence::Ordinary && state.1.is_some() {
+            Evidence::Definite
+        } else {
+            evidence
+        };
+        let witness = match step {
+            Step::TopDown(args) => {
+                let evidence = if mode == Evidence::Ordinary
+                    && args.iter().any(|arg| arg.steps.reads_error_value())
+                {
+                    Evidence::Definite
+                } else {
+                    mode
+                };
+                return self.top_down(args, &Matches::from([state.0]), evidence);
+            }
+            Step::Test(arg) => arg.witness(self, state, Goal::Exists, mode),
+            Step::In(arg) => arg.witness(self, state, Goal::Contains(state.0), mode),
+            Step::Not(arg) => self.predicate_witness(arg, state, mode, true),
+            _ => Witness::Fail,
+        };
+        if matches!(witness, Witness::Fail) {
+            Vec::new()
+        } else {
+            vec![(state, witness)]
+        }
     }
 
     fn frontier_state(&self, index: usize) -> ErrorState {
@@ -1723,7 +1860,14 @@ impl Graph<'_> {
                         self.evaluate(arg, starts, goal)
                     });
             }
-            Step::TopDown(args) => current = Rc::new(self.top_down(args, &current, None)),
+            Step::TopDown(args) => {
+                current = Rc::new(
+                    self.top_down(args, &current, Evidence::Ordinary)
+                        .into_iter()
+                        .map(|((i, _), _)| i)
+                        .collect(),
+                );
+            }
         }
         Output {
             local: current,
@@ -1764,35 +1908,65 @@ impl Graph<'_> {
         result
     }
 
+    fn predicate_witness(
+        &self,
+        arg: &Predicate<'_>,
+        state: ErrorState,
+        mode: Evidence,
+        exclude: bool,
+    ) -> Witness {
+        if mode == Evidence::Ordinary {
+            return if arg.test(self, state.0, Goal::Exists, exclude) == exclude {
+                Witness::Fail
+            } else {
+                Witness::Pass
+            };
+        }
+        if exclude {
+            arg.witness(self, state, Goal::Exists, mode.opposite())
+                .negate(mode)
+        } else {
+            arg.witness(self, state, Goal::Exists, mode)
+        }
+    }
+
     fn top_down(
         &self,
         args: &[Predicate<'_>],
         current: &Matches,
-        evidence: Option<Evidence>,
-    ) -> Matches {
-        let mut pending: Vec<_> = current.iter().map(|&i| (i, false)).collect();
+        evidence: Evidence,
+    ) -> Vec<(ErrorState, Witness)> {
+        let mut pending: Vec<_> = current.iter().map(|&i| (i, Witness::Fail)).collect();
         let mut visited = BTreeSet::new();
-        let mut result = Matches::new();
+        let mut result = Vec::new();
         while let Some((i, inherited)) = pending.pop() {
             let node = &self.nodes[i];
-            if !is_kind(node.kind, "serviceType") || !visited.insert((i, inherited)) {
+            if !is_kind(node.kind, "serviceType") || !visited.insert((i, inherited.clone())) {
                 continue;
             }
-            let test = |arg: &Predicate<'_>, exclude: bool| match evidence {
-                None | Some(Evidence::Ordinary) => arg.test(self, i, Goal::Exists, false),
-                Some(Evidence::MixinPossible) => arg.test(self, i, Goal::Exists, !exclude),
-                Some(mode) => arg
-                    .check(self, (i, None), Goal::Exists)
-                    .unwrap_or((mode == Evidence::Possible) != exclude),
+            let mut matched = match inherited {
+                Witness::Fail => self.predicate_witness(&args[0], (i, None), evidence, false),
+                Witness::Conditional(_) => {
+                    // A child may also qualify independently.
+                    pending.push((i, Witness::Fail));
+                    inherited
+                }
+                Witness::Pass => inherited,
             };
-            let matched = (inherited || test(&args[0], false))
-                && !args.get(1).is_some_and(|arg| test(arg, true));
-            if matched {
-                let _ = result.insert(i);
+            if !matches!(matched, Witness::Fail)
+                && let Some(arg) = args.get(1)
+            {
+                matched = matched.and(
+                    self.predicate_witness(arg, (i, None), evidence, true),
+                    evidence,
+                );
+            }
+            if !matches!(matched, Witness::Fail) {
+                result.push(((i, None), matched.clone()));
             }
             pending.extend(
                 node.neighbors(false, &["resource", "operation"])
-                    .map(|next| (next, matched)),
+                    .map(|next| (next, matched.clone())),
             );
         }
         result

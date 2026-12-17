@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 // Iterative Kosaraju traversal. Only cyclic components are errors; a
 // required path leading into one does not make the prefix a cycle.
@@ -15,17 +16,17 @@ pub(super) fn add_cycles<'a>(
 }
 
 // Components are visited in topological order.
-pub(super) fn visit_components<'a>(
-    edges: &HashMap<&'a str, Vec<&'a str>>,
-    visit: impl FnMut(&[&'a str], bool),
+pub(super) fn visit_components<T: Copy + Eq + Hash>(
+    edges: &HashMap<T, Vec<T>>,
+    visit: impl FnMut(&[T], bool),
 ) {
-    let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut reverse = HashMap::<T, Vec<T>>::new();
     let mut visited = HashSet::new();
     let mut finished = Vec::new();
     let mut stack = Vec::new();
     let children = |id| {
         edges
-            .get(id)
+            .get(&id)
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .rev()
@@ -53,23 +54,23 @@ pub(super) fn visit_components<'a>(
 }
 
 // The reverse pass of Kosaraju's algorithm visits one component at a time.
-pub(super) fn walk_components<'a>(
-    finished: &[&'a str],
-    reverse: &HashMap<&'a str, Vec<&'a str>>,
-    mut unvisited: HashSet<&'a str>,
-    mut visit: impl FnMut(&[&'a str], bool),
+pub(super) fn walk_components<T: Copy + Eq + Hash>(
+    finished: &[T],
+    reverse: &HashMap<T, Vec<T>>,
+    mut unvisited: HashSet<T>,
+    mut visit: impl FnMut(&[T], bool),
 ) {
     let mut component = Vec::new();
     let mut pending = Vec::new();
     for &root in finished.iter().rev() {
-        if !unvisited.remove(root) {
+        if !unvisited.remove(&root) {
             continue;
         }
         component.clear();
         pending.push(root);
         while let Some(id) = pending.pop() {
             component.push(id);
-            if let Some(parents) = reverse.get(id) {
+            if let Some(parents) = reverse.get(&id) {
                 pending.extend(
                     parents
                         .iter()
@@ -79,7 +80,7 @@ pub(super) fn walk_components<'a>(
             }
         }
         let cyclic =
-            component.len() > 1 || reverse.get(root).is_some_and(|next| next.contains(&root));
+            component.len() > 1 || reverse.get(&root).is_some_and(|next| next.contains(&root));
         visit(&component, cyclic);
     }
 }
