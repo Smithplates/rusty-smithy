@@ -4,7 +4,7 @@ use rusty_smithy_ast::EnumKind;
 
 use crate::{
     Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, ResolvedShape, SourceRange,
-    aggregate::Origin,
+    aggregate::{Aggregate, Origin},
 };
 
 /// Absolute trait ID used by both enum kinds.
@@ -30,14 +30,16 @@ impl Model {
 
     pub(super) fn check_enums<E>(
         &self,
-        ordered: &[(String, &str, Origin<'_>)],
+        ordered: &[(&str, Aggregate<'_>)],
         locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for (root, source, origin) in ordered {
+        for (source, aggregate) in ordered {
+            let Some((root, Origin::Named(origin))) = &aggregate.definition else {
+                continue;
+            };
             let resolved = &self.shapes[root];
-            let (Origin::Named(origin), ResolvedShape::Enum(kind, members)) = (origin, resolved)
-            else {
+            let ResolvedShape::Enum(kind, members) = resolved else {
                 continue;
             };
             let locate = |index: usize| {

@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
-    ResolvedShape, SourceRange, aggregate::Origin, metadata, prelude,
+    ResolvedShape, SourceRange,
+    aggregate::{Aggregate, Origin},
+    metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
 
 impl Model {
-    /// Check default applications after resolving member targets and merging traits.
+    /// Check default values and inheritance after [`Self::validate_aggregates`].
     ///
     /// # Errors
     /// Returns the first forbidden, incompatible or missing default.
@@ -24,12 +26,12 @@ impl Model {
 
     pub(super) fn check_defaults<E>(
         &self,
-        ordered: &[(String, &str, Origin<'_>)],
+        ordered: &[(&str, Aggregate<'_>)],
         locations: &BTreeMap<String, SourceRange>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        for (root, source, origin) in ordered {
-            let Origin::Named(origin) = origin else {
+        for (source, aggregate) in ordered {
+            let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
             self.visit_defaults(root, |index, id, kind| {
@@ -61,21 +63,23 @@ impl Model {
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let shape = &self.shapes[root];
-        if let Some(value) = self.default_value(root)
+        // Aggregate validation owns forbidden aggregate and member locations.
+        if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
+            && let Some(value) = self.default_value(root)
             && let Some(kind) = self.default_finding(root, root, value)
         {
             report(None, root, kind)?;
         }
-        for (i, member) in shape.members().iter().enumerate() {
+        let ResolvedShape::Structure(members) = shape else {
+            return Ok(());
+        };
+        for (i, member) in members.iter().enumerate() {
+            if self.is_invalid_structure_default_target(&member.target) {
+                continue;
+            }
             let id = format!("{root}${}", member.name);
             let value = self.default_value(&id);
-            let target = &member.target;
-            let error = if matches!(shape, ResolvedShape::Structure(_)) {
-                self.member_default_error(&id, target, value)
-            } else {
-                value.map(|_| Kind::InvalidDefaultTarget(id.clone()))
-            };
-            if let Some(kind) = error {
+            if let Some(kind) = self.member_default_error(&id, &member.target, value) {
                 report(Some(i), &id, kind)?;
             }
         }
@@ -119,7 +123,7 @@ impl Model {
         let keyword = shape
             .map(ResolvedShape::keyword)
             .or_else(|| prelude::lookup(target).map(|shape| shape.kind))?;
-        if matches!(keyword, "structure" | "union" | "operation") {
+        if keyword == "operation" {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
         let valid = match (value, shape) {

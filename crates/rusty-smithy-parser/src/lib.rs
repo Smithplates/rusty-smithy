@@ -10,7 +10,7 @@ pub use rusty_smithy_ast::is_valid_identifier;
 /// Returns whether the complete input is one Smithy number without whitespace.
 #[must_use]
 pub fn is_valid_number(value: &str) -> bool {
-    let token = lexer::next_token(value, 0);
+    let token = lexer::next_token(value, 0, false);
     token.kind == lexer::Kind::Number && token.span.end == value.len()
 }
 

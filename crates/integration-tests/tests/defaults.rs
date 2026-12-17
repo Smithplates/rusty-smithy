@@ -182,6 +182,7 @@ fn rejects_invalid_defaults(body: &str) {
     let doc = parse_document(&format!("$version: \"2.0\"\nnamespace a\n{body}")).unwrap();
     let report = assemble_with_diagnostics(&[("invalid", &doc)]);
     assert!(report.model.is_none());
+    assert_eq!(report.diagnostics.len(), 1, "{:?}", report.diagnostics);
     assert!(matches!(
         report.diagnostics[0].kind,
         Kind::InvalidDefaultTarget(_) | Kind::InvalidDefaultValue(_) | Kind::DefaultMismatch(_)

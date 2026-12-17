@@ -36,9 +36,9 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
-        if !id.contains('#') {
+        let Some((namespace, _)) = id.split_once('#') else {
             return Err(format!("expected absolute shape ID: {id}"));
-        }
+        };
         if !is_valid_absolute_root_id(id) || is_prelude_id(id) {
             return Err(format!("invalid user shape ID: {id}"));
         }
@@ -86,7 +86,7 @@ fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String>
                 ));
             }
             if !model.shapes.contains_key(&member.target)
-                && !prelude::is_member_target(&member.target)
+                && !prelude::is_member_target_from(&member.target, namespace)
             {
                 return Err(format!(
                     "unknown target {} for {id}${}",
