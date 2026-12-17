@@ -33,6 +33,10 @@ to refresh all three outputs.
   `@idx("bad")` on a list member, the Java pin reports only the trait
   conflict. Rust checks each value and each constructible application's
   selector, but does not activate a conflicting service policy.
+- In either order, `@indexed([Missing])` and `@idx([Missing])` competing
+  with valid applications produce a `Model` conflict and a
+  `SyntacticShapeIdTarget` danger in Java. Rust also diagnoses the wrong
+  root type. An unresolved root reference alone supplies no type evidence.
 - The pin likewise reports only the conflict for a disputed mixin member
   `@indexed`, mixin root `@idx`, or member `@eventHeader`. Rust keeps
   declaration errors, omits disputed values from inheritance and defers

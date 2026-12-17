@@ -303,6 +303,33 @@ impl Model {
         Ok(())
     }
 
+    pub(super) fn check_candidate_aggregate(
+        &self,
+        id: &str,
+        definition: &ResolvedShape,
+        (source, shape): (&str, &Shape),
+        complete: bool,
+        defaults: &crate::defaults::Sources,
+        findings: &mut Vec<Diagnostic>,
+    ) {
+        let origin = Origin::Named(NamedOrigin::new(shape));
+        for (position, kind) in self.aggregate_errors(id, definition, Some(&origin), complete) {
+            let related = match &kind {
+                // Resolution and cross-declaration comparison already link these spans.
+                DiagnosticKind::MemberCaseConflict(..) => continue,
+                DiagnosticKind::InvalidDefaultTarget(target) => {
+                    defaults.locations.get(target).cloned()
+                }
+                _ => None,
+            };
+            findings.push(Diagnostic {
+                primary: SourceRange::new(source, origin.span(definition, position, &kind)),
+                related,
+                kind,
+            });
+        }
+    }
+
     fn aggregate_errors(
         &self,
         id: &str,
