@@ -14,6 +14,7 @@ use graph::{Graph, Vertex, VertexLayout};
 
 mod attribute;
 mod graph;
+mod kinds;
 mod parser;
 mod variables;
 
@@ -465,41 +466,6 @@ fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> 
 }
 
 impl Step<'_> {
-    fn permits_kind(&self, kind: &str, input: bool, owner: bool) -> bool {
-        match self {
-            Self::Neighbor(false, labels) => graph::permits_destination(labels, kind, input, owner),
-            Self::TopDown(_) => is_kind(kind, "serviceType"),
-            step if step.is_filter() => input && step.kind_filter(kind) != Some(false),
-            // Other traversals can reach the kind from a different input.
-            _ => true,
-        }
-    }
-
-    fn kind_filter(&self, kind: &str) -> Option<bool> {
-        match self {
-            Self::Type(name) => Some(is_kind(kind, name)),
-            Self::Test(args) => {
-                local_result(args.iter().map(|arg| arg.selector.kind_test(kind)), true)
-            }
-            Self::In(arg) => arg.selector.kind_test(kind),
-            Self::Not(arg) => arg.selector.kind_test(kind).map(|matched| !matched),
-            Self::Union(arms) => local_result(arms.iter().map(|arm| arm.kind_test(kind)), true),
-            _ => None,
-        }
-    }
-
-    fn preserves_input(&self) -> bool {
-        match self {
-            Self::Union(arms) => arms
-                .iter()
-                .all(|arm| arm.steps.iter().all(Self::preserves_input)),
-            _ => {
-                self.is_simple_filter()
-                    || matches!(self, Self::Test(_) | Self::Not(_) | Self::In(_))
-            }
-        }
-    }
-
     fn needs_error_layers(&self) -> bool {
         match self {
             Self::Union(args) => ErrorFlow::union(args).branches,
@@ -655,68 +621,7 @@ impl ErrorFlow {
     }
 }
 
-// Only a forward member edge needs the kind of the previous vertex.
-#[derive(Clone, Copy, Default)]
-struct KindMatches {
-    target: bool,
-    owner: bool,
-}
-
-impl KindMatches {
-    const ALL: Self = Self {
-        target: true,
-        owner: true,
-    };
-}
-
 impl Selector<'_> {
-    // Inspect only syntax: an optional trait's selector can read that trait.
-    fn permits_output(&self, kind: &str, owner: Option<&str>) -> bool {
-        self.output_kinds(kind, owner, KindMatches::ALL).target
-    }
-
-    fn output_kinds(&self, kind: &str, owner: Option<&str>, mut input: KindMatches) -> KindMatches {
-        for step in &self.steps {
-            input = match step {
-                Step::Union(arms) => {
-                    // Every arm inherits the same prefix, including nested unions.
-                    let mut combined = KindMatches::default();
-                    for arm in arms {
-                        let output = arm.output_kinds(kind, owner, input);
-                        combined.target |= output.target;
-                        combined.owner |= output.owner;
-                    }
-                    combined
-                }
-                Step::Root(_, arg, _) => arg.output_kinds(kind, owner, KindMatches::ALL),
-                _ => KindMatches {
-                    target: step.permits_kind(kind, input.target, input.owner),
-                    owner: owner.is_none_or(|parent| step.permits_kind(parent, input.owner, true)),
-                },
-            };
-        }
-        input
-    }
-
-    // A predicate tests its input, not the kind reached after a traversal.
-    fn kind_test(&self, kind: &str) -> Option<bool> {
-        if let [step] = self.steps.as_slice() {
-            return step.kind_filter(kind);
-        }
-        let mut result = Some(true);
-        for step in &self.steps {
-            if !step.preserves_input() {
-                return None;
-            }
-            match step.kind_filter(kind) {
-                Some(false) => return Some(false),
-                None => result = None,
-                Some(true) => {}
-            }
-        }
-        result
-    }
-
     // Local gates retain the input vertex. Once their outcomes agree,
     // roots and their projected predicates have the same existence answer.
     // A union before a suffix must also preserve the input in every arm.
@@ -1830,12 +1735,6 @@ impl Graph<'_> {
             .filter_map(|&(target, _)| self.ids.get(target).copied())
             .filter(|&i| partial.contains(&i) || self.nodes[i].unresolved_member)
             .collect();
-        let kinds: BTreeSet<_> = crate::prelude::SHAPES
-            .iter()
-            .map(|shape| shape.kind)
-            .chain(["list", "map", "structure", "union", "enum", "intEnum"])
-            .filter(|kind| is_kind(kind, "dataType"))
-            .collect();
         let mut graph = self.clone();
         let mut rescued = Matches::new();
         // A partial match must also survive with a concrete data kind.
@@ -1843,7 +1742,7 @@ impl Graph<'_> {
         // As before, an unresolved member application can match directly
         // through its possible target kind. Probe one kind at a time, not
         // every combination across missing vertices.
-        for kind in kinds {
+        for &kind in kinds::DATA_KINDS.iter() {
             if pending.is_empty() {
                 break;
             }

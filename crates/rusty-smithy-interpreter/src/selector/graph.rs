@@ -5,12 +5,13 @@ use std::convert::Infallible;
 use std::ops::Range;
 use std::rc::Rc;
 
+use rusty_smithy_ast::Lifecycle;
+
+use super::{Evidence, is_kind, kinds::Kind};
 use crate::{
     DiagnosticKind, ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits,
     entity::ResourceBindingReport, prelude, shape_id::ShapeId, target::MemberTargetFailure,
 };
-
-use super::{Evidence, is_kind};
 
 pub(super) const SYNTHETIC_ENUM: &str = "smithy.synthetic#enum";
 
@@ -63,39 +64,69 @@ enum TargetKind {
 }
 
 fn target_kind(label: &str) -> TargetKind {
-    label_target(label).expect("declared relationship has a target kind")
+    RELATIONSHIPS
+        .iter()
+        .find(|(name, _, _)| *name == label)
+        .expect("declared relationship has a target kind")
+        .2
 }
 
-fn label_target(label: &str) -> Option<TargetKind> {
-    Some(TargetKind::Shape(match label {
-        "input" | "output" => "structure",
-        "error" => return Some(TargetKind::Error),
-        "member" => "member",
-        "resource" => "resource",
-        "identifier" => return Some(TargetKind::StringFamily),
-        "" | "property" => "dataType",
-        "operation" | "collectionOperation" | "instanceOperation" => "operation",
-        _ if rusty_smithy_ast::Lifecycle::from_keyword(label).is_some() => "operation",
-        _ => return None,
-    }))
-}
-
-pub(super) fn permits_destination(labels: &[&str], kind: &str, input: bool, owner: bool) -> bool {
-    if kind == "member" {
-        return owner && (labels.is_empty() || labels.contains(&"member"));
+const RELATIONSHIPS: &[(&str, &[&str], TargetKind)] = {
+    use TargetKind::{Error, Shape, StringFamily};
+    const fn lifecycle(role: Lifecycle) -> (&'static str, &'static [&'static str], TargetKind) {
+        (role.keyword(), &["resource"], Shape("operation"))
     }
-    labels.is_empty()
-        || labels.iter().any(|&label| match label {
-            "mixin" => input, // A mixin has the same kind as its consumer.
-            "trait" => crate::traits::can_define_trait(kind),
-            "bound" => matches!(kind, "service" | "resource"),
-            _ => match label_target(label) {
-                Some(TargetKind::Shape(target)) => is_kind(kind, target),
-                Some(TargetKind::Error) => kind == "structure",
-                Some(TargetKind::StringFamily) => is_kind(kind, "string"),
-                None => false,
-            },
-        })
+    &[
+        ("input", &["operation"], Shape("structure")),
+        ("output", &["operation"], Shape("structure")),
+        ("error", &["operation", "service"], Error),
+        (
+            "member",
+            &["aggregateType", "enum", "intEnum"],
+            Shape("member"),
+        ),
+        ("resource", &["service", "resource"], Shape("resource")),
+        ("identifier", &["resource"], StringFamily),
+        ("", &["member"], Shape("dataType")),
+        ("property", &["resource"], Shape("dataType")),
+        ("operation", &["service", "resource"], Shape("operation")),
+        ("collectionOperation", &["resource"], Shape("operation")),
+        lifecycle(Lifecycle::Read),
+        lifecycle(Lifecycle::Update),
+        lifecycle(Lifecycle::Delete),
+        lifecycle(Lifecycle::Put),
+        lifecycle(Lifecycle::List),
+        lifecycle(Lifecycle::Create),
+    ]
+};
+
+pub(super) fn kind_edges(kinds: &[Kind]) -> Vec<(usize, &'static str, usize)> {
+    let mut edges = Vec::new();
+    for (i, &(source, owner)) in kinds.iter().enumerate() {
+        if owner.is_none() {
+            edges.push((i, "mixin", i));
+        }
+        for (j, &(target, container)) in kinds.iter().enumerate() {
+            if container.is_none() && crate::traits::can_define_trait(target) {
+                edges.push((i, "trait", j));
+            }
+            for &(label, sources, dest) in RELATIONSHIPS {
+                if !sources.iter().any(|name| is_kind(source, name)) {
+                    continue;
+                }
+                let compatible = match dest {
+                    TargetKind::Shape("member") => container == Some(source),
+                    TargetKind::Shape(kind) => is_kind(target, kind),
+                    TargetKind::Error => target == "structure",
+                    TargetKind::StringFamily => is_kind(target, "string"),
+                };
+                if compatible && (!label.is_empty() || owner.is_some_and(has_member_targets)) {
+                    edges.push((i, label, j));
+                }
+            }
+        }
+    }
+    edges
 }
 
 #[derive(Clone, Copy)]
@@ -378,15 +409,16 @@ impl<'a> Graph<'a> {
             let VertexId::Known(id) = &node.id else {
                 continue;
             };
-            let rule = node
+            let outputs = node
                 .traits
                 .as_deref()
                 .and_then(super::constraint)
-                .and_then(|text| super::parser::parse(text).ok());
-            for (&(kind, owner), (_, traits)) in &mut groups {
-                if rule
+                .and_then(|text| super::parser::parse(text).ok())
+                .map(|rule| super::kinds::outputs(&rule));
+            for (kind, (_, traits)) in &mut groups {
+                if outputs
                     .as_ref()
-                    .is_none_or(|rule| rule.permits_output(kind, owner))
+                    .is_none_or(|outputs| outputs.contains(kind))
                 {
                     let _ = traits.insert(id.clone(), node.kind == "document");
                 }

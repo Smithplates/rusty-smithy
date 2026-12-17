@@ -1022,7 +1022,8 @@ fn assemble_pass<'d, E>(
     if selected.is_none() {
         expansion.local_mixins.check_enum_occurrences(
             &declarations,
-            &mut sources.defaults.enum_wires,
+            &model,
+            &mut sources,
             &mut record,
         )?;
     }

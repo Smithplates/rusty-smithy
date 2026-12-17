@@ -134,7 +134,49 @@ impl<'a> Parser<'a> {
                 position,
             ))]);
         }
-        (!steps.is_empty()).then(|| Self::selector(steps, position))
+        (!steps.is_empty()).then(|| Self::selector(Self::combine_exclusions(steps), position))
+    }
+
+    // Same-input exclusions can share a witness test. Traversals and steps
+    // that read or write captures end the group.
+    fn combine_exclusions(steps: Vec<Step<'a>>) -> Vec<Step<'a>> {
+        if steps
+            .iter()
+            .filter(|step| matches!(step, Step::Not(_)))
+            .nth(1)
+            .is_none()
+        {
+            return steps;
+        }
+        let mut result = Vec::with_capacity(steps.len());
+        let mut exclusions = Vec::new();
+        let mut steps = steps.into_iter().peekable();
+        while let Some(step) = steps.next() {
+            match step {
+                Step::Not(arg)
+                    if arg.selector.stream_len == 0 && arg.selector.needs_error_choices(false) =>
+                {
+                    exclusions.push(arg);
+                }
+                _ => result.push(step),
+            }
+            if !exclusions.is_empty() && !steps.peek().is_some_and(Step::is_single_filter) {
+                let predicate = if exclusions.len() == 1 {
+                    exclusions.pop().expect("one exclusion")
+                } else {
+                    let position = exclusions[0].selector.error_continuations[0]
+                        .borrow()
+                        .position;
+                    let arms = exclusions.drain(..).map(|arg| arg.selector).collect();
+                    Box::new(Predicate::new(Self::selector(
+                        vec![Step::Union(arms)],
+                        position,
+                    )))
+                };
+                result.push(Step::Not(predicate));
+            }
+        }
+        result
     }
 
     fn selector(steps: Vec<Step<'a>>, position: usize) -> Selector<'a> {

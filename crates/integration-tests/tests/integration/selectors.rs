@@ -39,6 +39,7 @@ const CUSTOM_OPERATION: &str = "@trait structure custom {}\nstructure Input with
 const DATA_PRESENT: &str = "operation:test(-[input]-> [trait|example#data ?= true])";
 const NO_NEW_MEMBER_DOC: &str = "structure:not(> member [trait|documentation=new])";
 const HIDDEN_DOC: &str = "@documentation(\"local\") @mixin(localTraits: [documentation]) structure Mid with [Missing] {}\nstructure Input with [Mid] {}\n@mark operation S { input: Input }";
+const MISSING_PUT: &str = "@mark resource S { put: Missing }";
 const FRONTIER_TEST: &str = "operation:test(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :not(structure))";
 const FRONTIER_IN: &str = "operation:in(:recursive(:is(-[error]->, [trait|error=client] <, [trait|error=server] -[trait]->)) :is(operation, <-[trait]- < operation))";
 const RECURSIVE_WITNESS: &str = "operation:test(-[error]-> :test(:recursive(:is([trait|error=client], [trait|error=server] < operation))))";
@@ -197,6 +198,17 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("resource:not(:is(-[read]->, -[put]-> *))", "@mark resource S { put: Missing }", true; "declared missing put supplies an existence alternative")]
 #[test_case("resource:not(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", false; "missing put does not guarantee a destination trait")]
 #[test_case("resource:not(-[put]-> [trait|(length)=0])", "@mark resource S { put: Missing }", false; "missing put need not have zero traits")]
+#[test_case("resource:test(-[put]-> [trait|(length) >= 0])", MISSING_PUT, false; "missing put trait count is nonnegative")]
+#[test_case("resource:test(-[put]-> [trait|(length) != -1])", MISSING_PUT, false; "missing put trait count excludes negative text")]
+#[test_case("resource:test(-[put]-> [trait|(length) > -0.1])", MISSING_PUT, false; "trait count exceeds negative fraction")]
+#[test_case("resource:not(-[put]-> [trait|(length) >= 0])", MISSING_PUT, true; "cannot negate nonnegative trait count")]
+#[test_case("resource:not(-[put]-> [trait|(length) != -1])", MISSING_PUT, true; "cannot negate impossible trait count inequality")]
+#[test_case("resource:test(-[put]-> [trait|(length) > 0])", MISSING_PUT, true; "missing put need not have traits")]
+#[test_case("resource:test(-[put]-> [trait|(length) != 0])", MISSING_PUT, true; "zero remains a possible count")]
+#[test_case("resource:test(-[put]-> [trait|(length) != 0, 1])", MISSING_PUT, false; "distinct inequalities include zero")]
+#[test_case("resource:test(-[put]-> [trait|(length) = 0])", MISSING_PUT, true; "zero is not an exact count")]
+#[test_case("resource:test(-[put]-> [trait|(length)|(length) >= 1])", MISSING_PUT, false; "zero count still has a digit")]
+#[test_case("resource:test(-[put]-> [trait|documentation|(length) >= 0])", MISSING_PUT, true; "optional trait has no guaranteed length")]
 #[test_case("resource:not(-[put]-> [trait|documentation ?= false])", "@mark resource S { put: Missing }", false; "missing put need not lack documentation")]
 #[test_case("resource:test(-[put]-> [trait|documentation])", "@mark resource S { put: Missing }", true; "missing put cannot supply a destination trait")]
 #[test_case("resource:is(:not(-[put]->), :test(-[read]->))", "@mark resource S { put: Missing, read: Get }\n@readonly operation Get {}", false; "resolved read provides a positive alternative to negated put")]
@@ -475,6 +487,16 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> [trait|(values)=client])", "@mark operation S { errors: [Missing] }", true; "projected error value remains uncertain")]
 #[test_case("operation:not(-[error]-> [trait|error!=other])", "@mark operation S { errors: [Missing] }", true; "both legal values differ from other")]
 #[test_case("operation:not(-[error]-> [trait|error=client])", "@mark operation S { errors: [Missing] }", false; "client is not guaranteed under negation")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server])", MISSING_ERROR, true; "sequential negations cannot exclude both values")]
+#[test_case("operation:not(-[error]-> [trait|error=server]) [id|name=S] :not(-[error]-> [trait|error=client])", MISSING_ERROR, true; "local filter retains reverse order exclusions")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):test(operation):not(:test(-[error]-> [trait|error=server]))", MISSING_ERROR, true; "nested test retains opposite exclusion")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(:root(operation -[error]-> [trait|error=server]))", MISSING_ERROR, true; "root and direct negations share endpoint")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client])", MISSING_ERROR, false; "repeated exclusion still allows server")]
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|documentation][trait|error=server])", MISSING_ERROR, false; "optional guard need not exclude server")]
+#[test_case("operation:not(:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]))", MISSING_ERROR, false; "outer negation reverses exhaustive exclusions")]
+#[test_case("operation:not(:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=client]))", MISSING_ERROR, true; "outer negation cannot guarantee client")]
+#[test_case("operation:not(-[error]-> [trait|error=client]) :test(-[error]-> [trait|error=client])", MISSING_ERROR, true; "positive predicate cannot contradict exclusion")]
+#[test_case("operation:is(operation:not(-[error]-> [trait|error=client]):not(-[error]-> [trait|error=server]), service)", MISSING_ERROR, true; "layered arm preserves exclusions")]
 #[test_case(":root(:is(operation:not(-[error]-> [trait|error=client]), blob > :is(blob, integer)))", MISSING_ERROR, false; "layered sibling preserves ordinary negation")]
 #[test_case(":is(blob > :is(blob, integer), operation:not(-[error]-> [trait|error=client, server]))", MISSING_ERROR, true; "layered sibling cannot negate guaranteed error")]
 #[test_case(":root(:is(operation:test(-[error]-> :not([trait|error=client])), blob > :is(blob, integer)))", MISSING_ERROR, true; "layered sibling keeps endpoint choice pinned")]
@@ -902,6 +924,48 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case(":test(:is(*) string)", false; "test checks string after identity union")]
 #[test_case(":not(:is(*) structure)", false; "negation checks structure after identity union")]
 #[test_case(":in(:is(*) string)", false; "membership checks string after identity union")]
+#[test_case(":test(-[member]-> structure)", false; "member traversal cannot end on structure")]
+#[test_case(":test(-[unknown]->)", false; "unknown traversal has no existential output")]
+#[test_case(":test(-[input]->)", false; "input requires operation start even for existence")]
+#[test_case(":in(-[input]->)", false; "input cannot return to a structure start")]
+#[test_case("string -[input]->", false; "string cannot declare input")]
+#[test_case("string <-[input]- -[output]->", false; "reverse input requires a structure start")]
+#[test_case("operation -[input]-> -[input]->", false; "second input cannot restart at operation")]
+#[test_case("operation -[input]-> <-[output]- -[input]->", true; "compatible chained io endpoints")]
+#[test_case(":test(-[member, input]-> structure)", false; "mixed labels cannot combine unrelated endpoints")]
+#[test_case(":test(-[member, input]-> member)", true; "compatible member survives mixed labels")]
+#[test_case(":test(-[unknown, member]-> member)", true; "known alternative rescues unknown edge")]
+#[test_case(":test(-[member]-> > string)", true; "member target can be string")]
+#[test_case(":test(-[member]-> -[input]->)", false; "member cannot declare operation input")]
+#[test_case(":test(-[member]-> <-[member]- union)", false; "member cannot return through a different owner")]
+#[test_case(":test(-[member]-> <-[member]- structure)", true; "member returns to original container kind")]
+#[test_case(":test(<-[input]- operation)", true; "reverse input can find operation")]
+#[test_case(":test(<-[member]-)", false; "reverse member requires member start")]
+#[test_case(":test(-[member]-> :test(-[input]->))", false; "nested test starts at reached member")]
+#[test_case(":test(:is(-[unknown]->, -[member]->) structure)", false; "union suffix tests only reached kinds")]
+#[test_case(":in(:is(-[member]->, <-[input]-) -[input]->)", true; "union can return through operation")]
+#[test_case(":in(:root(operation) -[input]->)", true; "root resets membership to operation")]
+#[test_case(":test(-[unknown]-> :root(operation))", false; "empty prefix cannot invoke root")]
+#[test_case(":test(:root(string) -[input]->)", false; "root output must satisfy next edge source")]
+#[test_case(":test(:is(-[unknown]->, :root(operation)) -[input]->)", true; "root alternative supplies compatible source")]
+#[test_case(":test(:recursive(-[member]->) structure)", false; "recursive member steps cannot return structure")]
+#[test_case(&format!(":test({}-[input]->)", ":is(*, -[member]->, <-[member]-) ".repeat(48)), false; "branching paths stay within member and owner kinds")]
+#[test_case(":in(:recursive(:is(-[member]->, <-[member]-)))", true; "recursive alternatives return through owner")]
+#[test_case(":not(:test(-[unknown]->))", true; "negation admits impossible test")]
+#[test_case(":not(:not(-[unknown]->))", false; "double negation preserves impossible traversal")]
+#[test_case(":in(-[member, operation]->)", false; "membership cannot return structure via member or operation")]
+#[test_case(":in(:is(-[member, operation]->, string))", false; "membership needs a compatible union output")]
+#[test_case(":in(:is(:is(-[member]->, operation), string))", false; "nested membership rejects incompatible outputs")]
+#[test_case(":in(:is(-[member]->, *))", true; "membership retains identity alternative")]
+#[test_case(":in(-[member]-> <-[member]-)", true; "membership can return through member owner")]
+#[test_case(":in(:is(string, <-[input]- -[input]->))", true; "membership can return through operation")]
+#[test_case(":in(structure > member)", false; "membership checks final kind after traversal")]
+#[test_case(":in(string > structure)", false; "membership still requires compatible starting kind")]
+#[test_case(":in(:root(operation))", false; "membership rejects incompatible root output")]
+#[test_case(":not(:in(-[member]->))", true; "negation keeps impossible membership")]
+#[test_case(":test(-[member, operation]->)", true; "existence can end on a member")]
+#[test_case(":test(:is(-[member, operation]->, string))", true; "existence keeps nonlocal union result")]
+#[test_case(":test(<-[input, output]-)", true; "existence can end on an operation")]
 #[test_case(":test(:is(:each(*, string), :test(> member)) string)", false; "nested local predicate union preserves input")]
 #[test_case(":not(:is(operation, *) :is(structure, service) aggregateType)", false; "chained local unions keep definite predicate match")]
 #[test_case(":test(:is(*, [trait|documentation]) structure)", true; "local union permits compatible suffix")]
@@ -929,6 +993,13 @@ fn conditional_capture(assertion: &str, rejected: bool) {
 #[test_case("operation :is(*, -[member]->)", false; "member edge does not rescue incompatible union prefix")]
 #[test_case("operation -[member, input]->", true; "mixed labels can output structure")]
 #[test_case("member <-[member]-", true; "reverse member traversal can reach a container")]
+#[test_case("structure <-[input, output]-", false; "reverse io returns operations not structures")]
+#[test_case("structure <-[input, unknown]-", false; "unknown reverse label cannot add structure")]
+#[test_case("structure <-[error, operation, resource]-", false; "reverse service edges exclude structure")]
+#[test_case("member <-[input, member]-", true; "reverse member alternative permits structure")]
+#[test_case("structure <-[input, mixin]-", true; "reverse mixin alternative preserves structure")]
+#[test_case("structure <-[input, trait]-", true; "reverse trait alternative permits structure")]
+#[test_case("structure <-[input]- -[output]->", true; "forward output can follow reverse input")]
 #[test_case("string :is(:root(structure), *)", true; "root arm can reset incompatible prefix")]
 #[test_case("operation :is(-[input]->, *) string", false; "suffix still filters mixed union outputs")]
 #[test_case(":not(aggregateType)", false; "negated category excludes structure")]
@@ -1108,12 +1179,31 @@ fn scoped_incomplete_traits(edge: &str, body: &str, filter: &str, rejected: bool
 #[test_case("resource -[member, collectionOperation]->", "operation S with [Missing] {}", true; "collection operation retains operation")]
 #[test_case("structure -[member, unknown]->", "operation S with [Missing] {}", false; "unknown label cannot invent an operation")]
 #[test_case("resource -[member, identifier]->", "enum S with [Missing] { A }", true; "identifier permits string enum destination")]
+#[test_case("structure <-[input, output]-", "operation S with [Missing] {}", true; "reverse io reaches operation")]
+#[test_case("structure <-[error]-", "operation S with [Missing] {}", true; "reverse error reaches operation")]
+#[test_case("operation <-[read, collectionOperation]-", "operation S with [Missing] {}", false; "reverse bindings cannot reach operation")]
+#[test_case("operation <-[read, collectionOperation]-", "resource S with [Missing] {}", true; "reverse bindings reach resource")]
+#[test_case("member <-[member]-", "enum S with [Missing] { A }", true; "reverse member reaches enum")]
+#[test_case("member <-[member]-", "operation S with [Missing] {}", false; "reverse member excludes operation")]
+#[test_case("string <-[input]-", "operation S with [Missing] {}", false; "reverse input cannot originate at string")]
+#[test_case("operation -[read]->", "operation S with [Missing] {}", false; "operation cannot declare resource read")]
+#[test_case("resource -[read]->", "operation S with [Missing] {}", true; "resource can declare read")]
+#[test_case(":test(-[input]-> structure)", "operation S with [Missing] {}", true; "operation input existential positive")]
+#[test_case(":in(-[input]-> <-[input]-)", "operation S with [Missing] {}", true; "operation input round trip")]
+#[test_case(":test(-[member]-> >)", "enum S with [Missing] { A }", false; "enum members have no target edge")]
 fn optional_trait_mixed_destinations(rule: &str, target: &str, rejected: bool) {
     let body = format!("@trait(selector: \"{rule}\") structure custom {{}}\n@mark {target}");
     check_incomplete_relationship(":not([trait|example#custom])", &body, None, rejected);
 }
 
 #[test_case("structure -[member]->", true; "member label reaches structure member")]
+#[test_case("structure <-[input, output]-", false; "reverse io excludes members")]
+#[test_case("structure <-[trait]-", true; "reverse trait can reach members")]
+#[test_case(":in(<-[member]- -[member]->)", true; "member can return through its owner")]
+#[test_case(":test(<-[member]- union)", false; "member predicate retains structure owner")]
+#[test_case(":in(<-[member]- structure -[member]->)", true; "member returns through matching owner filter")]
+#[test_case(":test(<-[member]- structure)", true; "member existence can end at owner")]
+#[test_case("operation -[member]->", false; "operation cannot emit structure member")]
 #[test_case("structure -[operation, member]->", true; "operation label does not exclude members")]
 #[test_case("structure -[unknown, member]->", true; "unknown label does not exclude members")]
 #[test_case("structure :is(:is(-[member]->), string)", true; "nested member arm keeps compatible owner")]
@@ -1404,6 +1494,7 @@ fn recursive_error_suffix(body: &str, value: &str, rejected: bool) {
     check_incomplete_relationship(&selector, MISSING_ERROR, None, rejected);
 }
 
+#[test_case("operation:not(-[error]-> [trait|error=client]):not(-[error]-> [id|name=B][trait|error=server])"; "one overlapping endpoint defeats exclusions")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(:is(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server]))"; "parallel traversals need same error")]
 #[test_case("operation:test(-[error]-> [id|name=A][trait|error=client], -[error]-> [id|name=B][trait|error=server])"; "variadic test needs same error")]
@@ -2634,6 +2725,24 @@ fn shared_projected_witnesses(count: usize, gate: &str) {
             "operation:test({gate}:test(:root(operation -[error]-> [trait|error=client])), :test(:root(operation -[error]-> [trait|error=server])))"
         ),
     );
+}
+
+#[test_case(2; "independent endpoints admit opposite exclusions")]
+#[test_case(128; "many independent exclusions avoid assignment enumeration")]
+fn independent_error_exclusions(count: usize) {
+    let mut selector = String::from("operation");
+    let mut body = String::from("@mark operation S { errors: [");
+    for i in 0..count {
+        let value = if i % 2 == 0 { "client" } else { "server" };
+        write!(
+            selector,
+            ":not(-[error]-> [id|name=E{i}][trait|error={value}])"
+        )
+        .unwrap();
+        write!(body, " E{i}").unwrap();
+    }
+    body.push_str("] }");
+    check_unknown_targets(&selector, &body, count);
 }
 
 fn check_distinct_errors(count: usize, selector: &str) {
