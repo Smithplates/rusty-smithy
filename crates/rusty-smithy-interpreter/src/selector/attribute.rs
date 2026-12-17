@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 
@@ -246,6 +246,7 @@ enum Part<'a> {
     EnumFieldValue,
     PartialObject,
     UnknownTraits {
+        vertex: Option<&'a Vertex<'a>>,
         error_absent: bool,
     },
     UnknownNode,
@@ -546,7 +547,14 @@ impl<'a> Part<'a> {
         if let Some(id) = vertex.required_trait {
             return Self::RequiredTrait(id, vertex, scope);
         }
-        let error = scope.available(std::ptr::from_ref(vertex).cast(), Mask::OPTIONAL);
+        let known_slot = matches!(vertex.id, VertexId::Known(_)).then_some(vertex);
+        let error = if known_slot
+            .is_none_or(|vertex| vertex.eligible_traits.is_none() || vertex.may_inherit(ERROR))
+        {
+            scope.available(std::ptr::from_ref(vertex).cast(), Mask::OPTIONAL)
+        } else {
+            Mask::ABSENT
+        };
         if Mask::value(error).is_some() {
             return Self::RequiredTrait(ERROR, vertex, scope);
         }
@@ -554,6 +562,7 @@ impl<'a> Part<'a> {
             Self::RequiredTrait(SYNTHETIC_ENUM, vertex, scope)
         } else {
             Self::UnknownTraits {
+                vertex: known_slot,
                 error_absent: error == Mask::ABSENT,
             }
         }
@@ -666,10 +675,54 @@ impl<'a> Part<'a> {
         }
     }
 
+    fn descend_unknown_traits(
+        vertex: Option<&'a Vertex<'a>>,
+        error_absent: bool,
+        segment: Segment<'_>,
+        out: &mut Vec<Self>,
+        optional: &mut Vec<Self>,
+    ) {
+        let eligible = vertex.filter(|vertex| vertex.eligible_traits.is_some());
+        match segment {
+            Segment::Length => out.push(Self::AtLeast(0)),
+            Segment::Keys => {
+                if let Some(vertex) = eligible {
+                    optional.extend(
+                        vertex
+                            .possible_trait_ids()
+                            .filter(|id| !error_absent || *id != ERROR)
+                            .map(Self::Id),
+                    );
+                } else {
+                    optional.push(Self::PartialId(Root {
+                        exclude_error: error_absent,
+                    }));
+                }
+            }
+            Segment::Values => optional.push(Self::UnknownNode),
+            Key(name)
+                if !(name.contains('$') || error_absent && matches!(name, "error" | ERROR))
+                    && eligible.is_none_or(|vertex| vertex.may_inherit(&trait_id(None, name))) =>
+            {
+                optional.push(Self::unknown_trait_value(name));
+            }
+            _ => {}
+        }
+    }
+
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>, optional: &mut Vec<Self>) {
         match (self, segment) {
             (Self::RequiredTrait(id, vertex, scope), _) => {
                 Self::descend_required_trait(id, vertex, scope, segment, out, optional);
+            }
+            (
+                Self::UnknownTraits {
+                    vertex,
+                    error_absent,
+                },
+                _,
+            ) => {
+                Self::descend_unknown_traits(vertex, error_absent, segment, out, optional);
             }
             (Self::EnumList(_) | Self::EnumEntry(_) | Self::EnumTags { .. }, _) => {
                 self.descend_partial_enum(segment, out, optional);
@@ -702,10 +755,9 @@ impl<'a> Part<'a> {
                 Self::NonemptyText | Self::UnknownIdentifier | Self::UnknownNamespace,
                 Segment::Length,
             ) => out.push(Self::AtLeast(1)),
-            (
-                Self::UnknownText(None) | Self::PartialObject | Self::UnknownTraits { .. },
-                Segment::Length,
-            ) => out.push(Self::AtLeast(0)),
+            (Self::UnknownText(None) | Self::PartialObject, Segment::Length) => {
+                out.push(Self::AtLeast(0));
+            }
             (Self::PartialId(Member(_)), Key("member"))
             | (Self::PartialId(Root { .. }), Key("name")) => {
                 out.push(Self::UnknownIdentifier);
@@ -716,11 +768,6 @@ impl<'a> Part<'a> {
             }
             (Self::PartialId(Member(id)), Key(property @ ("namespace" | "name")))
             | (Self::Id(id), Key(property)) => out.extend(Self::id_component(id, property)),
-            (Self::UnknownTraits { error_absent }, Segment::Keys) => {
-                optional.push(Self::PartialId(Root {
-                    exclude_error: error_absent,
-                }));
-            }
             (Self::PartialObject | Self::UnknownNode, Segment::Keys) => {
                 optional.push(Self::UnknownText(None));
             }
@@ -728,15 +775,7 @@ impl<'a> Part<'a> {
                 optional.push(Self::AtLeast(0));
             }
             (Self::EnumFieldValue, Segment::Values) => optional.push(Self::UnknownText(None)),
-            (Self::UnknownTraits { .. }, Key(id)) if id.contains('$') => {}
-            (Self::UnknownTraits { error_absent: true }, Key("error" | ERROR)) => {}
-            (Self::UnknownTraits { .. }, Key(name)) => {
-                optional.push(Self::unknown_trait_value(name));
-            }
-            (
-                Self::PartialObject | Self::UnknownTraits { .. } | Self::UnknownNode,
-                Segment::Values | Key(_),
-            ) => {
+            (Self::PartialObject | Self::UnknownNode, Segment::Values | Key(_)) => {
                 optional.push(Self::UnknownNode);
             }
             (Self::Traits(_, _, map) | Self::Node(Value::Object(map)), _) => {
@@ -1670,6 +1709,198 @@ impl Operand<'_> {
     }
 }
 
+pub(super) struct IdentityFilter<'a, 'query> {
+    path: &'a [Segment<'query>],
+    comparison: &'a Comparison<'query>,
+    literals: Vec<&'query str>,
+}
+
+impl<'a, 'query> Attribute<'query> {
+    pub(super) fn identity_filter(&'a self) -> Option<IdentityFilter<'a, 'query>> {
+        let Self::Plain(path, Some(comparison)) = self else {
+            return None;
+        };
+        let [Key("id"), path @ ..] = path.as_slice() else {
+            return None;
+        };
+        let literals = comparison
+            .values
+            .iter()
+            .map(|value| match value {
+                Operand::Literal(text) => Some(*text),
+                Operand::Path(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(IdentityFilter {
+            path,
+            comparison,
+            literals,
+        })
+    }
+}
+
+impl IdentityFilter<'_, '_> {
+    pub(super) fn equality_fold(&self) -> Option<bool> {
+        (self.comparison.operator == "=" && matches!(self.path, [] | [Key("member")]))
+            .then_some(self.comparison.insensitive)
+    }
+
+    pub(super) fn shares_member_identity(&self, owner: &str, filters: &[Self]) -> bool {
+        self.literals.iter().any(|&expected| {
+            let folded;
+            let expected = if self.comparison.insensitive {
+                folded = expected.to_lowercase();
+                folded.as_str()
+            } else {
+                expected
+            };
+            let member = if self.path.is_empty() {
+                expected.split_once('$').and_then(|(root, member)| {
+                    id_owners_match(owner, root, self.comparison.insensitive).then_some(member)
+                })
+            } else {
+                Some(expected)
+            };
+            member
+                .filter(|name| is_valid_identifier(name))
+                .is_some_and(|member| {
+                    let id = format!("{owner}${member}");
+                    if self.comparison.insensitive {
+                        Self::matches_folded_member(&id, member, filters)
+                    } else {
+                        filters.iter().all(|filter| filter.matches_known_id(&id))
+                    }
+                })
+        })
+    }
+
+    fn matches_known_id(&self, id: &str) -> bool {
+        let part = Part::Id(id);
+        self.comparison
+            .result(&Resolved::resolve(part, self.path), part, None)
+            != Some(false)
+    }
+
+    fn matches_folded_member(id: &str, member: &str, filters: &[Self]) -> bool {
+        let mut spellings = BTreeSet::from([vec![None; member.len()]]);
+        let mut excluded = BTreeSet::new();
+        for filter in filters {
+            let surface = match filter.path {
+                [] if !filter.comparison.insensitive => Some((id, id.len() - member.len())),
+                [Key("member")] if !filter.comparison.insensitive => Some((member, 0)),
+                _ => None,
+            };
+            match (surface, filter.comparison.operator) {
+                (Some((text, fixed)), operator @ ("^=" | "$=" | "*=")) => {
+                    retain_folded_fragments(
+                        text,
+                        fixed,
+                        &filter.literals,
+                        operator,
+                        &mut spellings,
+                    );
+                    if spellings.is_empty() {
+                        return false;
+                    }
+                }
+                (Some((text, fixed)), "!=") => match filter.literals.as_slice() {
+                    [first, rest @ ..] if rest.iter().all(|value| value == first) => {
+                        if let Some(name) = first.strip_prefix(&text[..fixed])
+                            && name.eq_ignore_ascii_case(member)
+                        {
+                            let _ = excluded.insert(name);
+                        }
+                    }
+                    [] => return false,
+                    _ => {}
+                },
+                _ if !filter.matches_known_id(id) => return false,
+                _ => {}
+            }
+        }
+        spellings
+            .iter()
+            .any(|spelling| has_unexcluded_spelling(member, spelling, &excluded))
+    }
+}
+
+// Bound the number of correlated placements independently of name length.
+const SPELLING_LIMIT: usize = 32;
+
+fn retain_folded_fragments(
+    text: &str,
+    fixed: usize,
+    expected: &[&str],
+    operator: &str,
+    spellings: &mut BTreeSet<Vec<Option<u8>>>,
+) {
+    let text = text.as_bytes();
+    let mut retained = BTreeSet::new();
+    for value in expected {
+        let value = value.as_bytes();
+        let Some(last) = text.len().checked_sub(value.len()) else {
+            continue;
+        };
+        let starts = match operator {
+            "^=" => 0..=0,
+            "$=" => last..=last,
+            _ => 0..=last,
+        };
+        for start in starts {
+            let exact = fixed.saturating_sub(start).min(value.len());
+            let candidate = &text[start..start + value.len()];
+            let name = &value[exact..];
+            if candidate[..exact] != value[..exact]
+                || !candidate[exact..].eq_ignore_ascii_case(name)
+            {
+                continue;
+            }
+            let name_start = start.saturating_sub(fixed);
+            let range = name_start..name_start + name.len();
+            for spelling in &*spellings {
+                if compatible_spelling(&spelling[range.clone()], name) {
+                    let mut refined = spelling.clone();
+                    for (case, &byte) in refined[range.clone()].iter_mut().zip(name) {
+                        *case = Some(byte);
+                    }
+                    // Reuse the original possibilities if the filter is too wide.
+                    if retained.insert(refined) && retained.len() > SPELLING_LIMIT {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    *spellings = retained;
+}
+
+fn compatible_spelling(spelling: &[Option<u8>], text: &[u8]) -> bool {
+    spelling
+        .iter()
+        .zip(text)
+        .all(|(&case, &byte)| case.is_none_or(|case| case == byte))
+}
+
+fn has_unexcluded_spelling(
+    member: &str,
+    spelling: &[Option<u8>],
+    excluded: &BTreeSet<&str>,
+) -> bool {
+    let free = member
+        .bytes()
+        .zip(spelling)
+        .filter(|(byte, case)| byte.is_ascii_alphabetic() && case.is_none())
+        .count();
+    // Each exclusion removes one complete spelling.
+    free >= usize::BITS as usize
+        || (1usize << free) > excluded.len()
+        || (1usize << free)
+            > excluded
+                .iter()
+                .filter(|name| compatible_spelling(spelling, name.as_bytes()))
+                .count()
+}
+
 impl Comparison<'_> {
     fn compare_sets(
         &self,
@@ -2528,7 +2759,13 @@ mod tests {
 
     fn subset_of_unknown_trait_keys(text: &str, insensitive: bool) -> Option<bool> {
         let lhs = Resolved::resolve(Part::Text(text), &[]);
-        let rhs = Resolved::resolve(Part::UnknownTraits { error_absent: true }, &[Segment::Keys]);
+        let rhs = Resolved::resolve(
+            Part::UnknownTraits {
+                vertex: None,
+                error_absent: true,
+            },
+            &[Segment::Keys],
+        );
         lhs.index(insensitive)
             .subset_of(&rhs.index(insensitive), insensitive)
     }

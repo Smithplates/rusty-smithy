@@ -201,6 +201,18 @@ when the parent is missing because its member could supply documentation
 by name or through either direction of the trait edge. Negated name and
 full-ID filters use the same possible member identity, with or without
 an `enumValue` presence filter.
+Java `4a9450b` cannot reach an enum member through contradictory full-ID
+and member-name filters, in either direction of the `enumValue` edge.
+Rust likewise checks consecutive ID filters against one candidate name
+when an equality supplies it. An unnamed member's ID includes its known
+owner, `$`, and a nonempty name. Rust uses that prefix and UTF-16 length
+bound during recovery.
+A case-insensitive equality can leave the member's spelling uncertain
+without changing its length. Sensitive fragments can still rule out
+incompatible letters or an incorrect spelling of the known owner.
+Rust tracks a bounded set of case constraints for fragment placements
+and counts excluded complete spellings without enumerating case variants.
+For example, excluding both `X` and `x` rules out the folded name `X`.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
 Rust retains the named `member` slot on missing list mixins and `key`
@@ -208,6 +220,16 @@ and `value` slots on missing map mixins. The map key still targets the
 string family. A missing union mixin guarantees an unnamed member.
 Selectors requiring an empty list, map, or union cannot supply optional
 traits; selectors requiring an empty structure still can.
+Java rejects `member:test(> integer)` as a trait selector on a string map
+key and accepts it on an integer map value. Rust preserves the distinction
+when probing optional trait attributes and edges on missing map slots.
+Java also rejects `member:not(> string)` on both string and enum map keys.
+Rust treats a missing map key's target as necessarily string-family
+while leaving its concrete subtype open.
+In both implementations, `:in(> string <)` returns to the originating
+key for either target kind. Rust uses that guarantee to exclude optional
+traits whose selector negates the round trip. Preceding the target trip
+with `<-[member]- -[member]->` still includes that same key.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`

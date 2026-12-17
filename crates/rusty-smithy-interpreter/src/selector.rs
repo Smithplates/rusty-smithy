@@ -2317,6 +2317,13 @@ impl Graph<'_> {
             if states.is_empty() {
                 break;
             }
+            if evidence.allows_inherited_traits()
+                && step.is_filter()
+                && (index == 0 || !steps[index - 1].is_filter())
+                && let Some(layer) = self.compatible_member_ids(states, &steps[index..])
+            {
+                layers.push(layer);
+            }
             let tail = &steps[index + 1..];
             let goal = if tail.is_empty() {
                 continuation.goal
@@ -2411,6 +2418,53 @@ impl Graph<'_> {
             }
         }
         layers
+    }
+
+    fn compatible_member_ids(&self, states: &mut States, steps: &[Step<'_>]) -> Option<Layer> {
+        if !states
+            .iter()
+            .any(|&(i, _)| matches!(self.vertex(i).id, graph::VertexId::InheritedMember(_)))
+        {
+            return None;
+        }
+        let filters: Vec<_> = steps
+            .iter()
+            .take_while(|step| step.is_filter())
+            .filter_map(|step| match step {
+                Step::Attribute(attr) => attr.identity_filter(),
+                _ => None,
+            })
+            .collect();
+        if filters.len() < 2 {
+            return None;
+        }
+        let anchor = filters
+            .iter()
+            .filter_map(|filter| filter.equality_fold().map(|fold| (fold, filter)))
+            .min_by_key(|&(fold, _)| fold)?
+            .1;
+        let compatible = |i| match &self.vertex(i).id {
+            graph::VertexId::InheritedMember(owner) => {
+                anchor.shares_member_identity(owner, &filters)
+            }
+            _ => true,
+        };
+        let mut rejected = States::new();
+        states.retain(|&state| {
+            compatible(state.0) || {
+                let _ = rejected.insert(state);
+                false
+            }
+        });
+        (!rejected.is_empty()).then(|| {
+            Layer::Paths(
+                states
+                    .iter()
+                    .map(|&state| (state, vec![state]))
+                    .chain(rejected.into_iter().map(|state| (state, Vec::new())))
+                    .collect(),
+            )
+        })
     }
 
     fn error_paths(
