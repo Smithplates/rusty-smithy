@@ -8,6 +8,7 @@ use crate::{
     CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
     MetadataValue as Value, Model, ResolvedShape, SourceRange, ValidationSources,
     aggregate::{Aggregate, Origin, TargetKinds, is_invalid_structure_default_kind},
+    enums::LocalWires,
     metadata, mixins, prelude, traits,
 };
 
@@ -19,6 +20,7 @@ pub(super) struct Sources {
     pub(super) unresolved: HashSet<String>,
     pub(super) incomplete_mixins: HashSet<String>,
     local: Option<HashMap<usize, HashMap<String, Vec<LocalDefault>>>>,
+    pub(super) enum_wires: LocalWires,
 }
 
 pub(super) struct LocalDefault {
@@ -325,19 +327,37 @@ pub(super) fn check_local_values<E>(
     if defaults.local.is_none() {
         return Ok(());
     }
-    // Let the merged pass check wire membership when it has the enum.
-    if let Some(keyword) = scope.contested_kind(root)
-        && (!matches!(keyword, "enum" | "intEnum") || !scope.has_canonical_kind(root, keyword))
-    {
-        for local in scope.local_defaults(defaults, root) {
-            local.check(
-                root,
-                root,
-                keyword,
-                matches!(keyword, "structure" | "union"),
-                emit,
-            )?;
+    let check = |id: &str, target: &str, is_member, emit: &mut Emit<'_, E>| {
+        let applications = scope.local_defaults(defaults, id);
+        if !applications.is_empty()
+            && let Some((file, shape)) = scope.contested_shape(target)
+        {
+            let keyword = shape.kind.keyword();
+            let values = defaults.enum_wires.check_occurrence(target, file, shape);
+            let aggregate_reports_target = if is_member {
+                is_invalid_structure_default_kind(keyword)
+            } else {
+                matches!(keyword, "structure" | "union")
+            };
+            for local in applications {
+                local.check(
+                    id,
+                    target,
+                    (keyword, values.as_ref()),
+                    aggregate_reports_target,
+                    emit,
+                )?;
+            }
         }
+        Ok(())
+    };
+    // The merged enum pass can settle inherited membership on the first enum.
+    if !scope.contested_shape(root).is_some_and(|(_, shape)| {
+        matches!(shape.kind, rusty_smithy_ast::ShapeKind::Enum { .. })
+            && !shape.mixins.is_empty()
+            && scope.is_first_declaration(root)
+    }) {
+        check(root, root, false, emit)?;
     }
     let ResolvedShape::Structure(members) = definition else {
         return Ok(());
@@ -345,22 +365,12 @@ pub(super) fn check_local_values<E>(
     let mut names = HashSet::new();
     for (index, member) in members.iter().enumerate() {
         let id = format!("{root}${}", member.name);
-        let Some(keyword) =
-            scope.member_default_kind(&id, &member.target, origin.member_target(definition, index))
-        else {
-            continue;
-        };
-        if !names.insert(member.name.to_ascii_lowercase()) {
-            continue;
-        }
-        for local in scope.local_defaults(defaults, &id) {
-            local.check(
-                &id,
-                &member.target,
-                keyword,
-                is_invalid_structure_default_kind(keyword),
-                emit,
-            )?;
+        if scope
+            .member_default_kind(&id, &member.target, origin.member_target(definition, index))
+            .is_some()
+            && names.insert(member.name.to_ascii_lowercase())
+        {
+            check(&id, &member.target, true, emit)?;
         }
     }
     Ok(())
@@ -371,7 +381,7 @@ impl LocalDefault {
         &self,
         id: &str,
         target: &str,
-        keyword: &str,
+        (keyword, values): (&str, Option<&EnumValues<()>>),
         aggregate_reports_target: bool,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
@@ -383,17 +393,7 @@ impl LocalDefault {
             Some(Kind::InvalidDefaultTarget(id.to_owned()))
         } else {
             check_default_value(id, target, keyword, &self.value, |value| {
-                // Alternate enum membership is unsettled; its wire type is known.
-                crate::enums::wire_key(
-                    if keyword == "enum" {
-                        rusty_smithy_ast::EnumKind::String
-                    } else {
-                        rusty_smithy_ast::EnumKind::Integer
-                    },
-                    id,
-                    Some(value),
-                )
-                .is_ok()
+                values.is_some_and(|values| values.allows_value(id, value))
             })
         };
         self.invalid.set(Some(
