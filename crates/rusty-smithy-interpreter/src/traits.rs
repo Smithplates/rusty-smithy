@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
@@ -8,7 +9,7 @@ use rusty_smithy_ast::{
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
     MetadataValue as Value, ResolvedShape, Scope, SourceRange, TRAIT_ID, Traits, UNIT, enums,
-    metadata, namespace, operation, prelude, shape_id,
+    metadata, operation, prelude, shape_id,
 };
 
 type LocatedTraits = BTreeMap<String, BTreeMap<String, (Value, SourceRange)>>;
@@ -32,48 +33,85 @@ struct File<'a> {
     scope: Scope<'a>,
     declarations: &'a Declarations<'a>,
     failed_enum_values: &'a mut HashSet<String>,
-    values: &'a LocatedTraits,
-    phase: Phase<'a>,
+    relationships: &'a Relationships<'a>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Phase<'a> {
-    Relationships(&'a HashSet<String>),
-    Remaining(&'a HashSet<String>),
+#[derive(Default)]
+struct Candidates<'a> {
+    annotations: Vec<(Option<&'a Node>, Scope<'a>)>,
+    effective: OnceCell<Option<operation::TraitValue>>,
 }
 
-impl Phase<'_> {
-    fn is_remaining(self) -> bool {
-        matches!(self, Self::Remaining(_))
+#[derive(Default)]
+pub(super) struct Relationships<'a> {
+    candidates: BTreeMap<String, BTreeMap<String, Candidates<'a>>>,
+}
+
+impl<'a> Relationships<'a> {
+    pub(super) fn index(
+        &mut self,
+        file_index: usize,
+        file: (&str, &'a Document),
+        scope: Scope<'a>,
+        declarations: &Declarations<'_>,
+    ) {
+        visit_roots(
+            file_index,
+            file,
+            scope,
+            declarations,
+            |traits| traits.iter().any(is_relationship_spelling),
+            |root| {
+                let Ok(root) = root else { return };
+                if shape_id::is_member_id(&root.id) {
+                    return;
+                }
+                for annotation in root.traits.iter().filter(|a| is_relationship_spelling(a)) {
+                    let (id, exists, _) =
+                        shape_id::resolve(&annotation.id.value, scope, declarations);
+                    if exists
+                        && operation::is_relationship_trait(&id)
+                        && !(id == TRAIT_ID && operation::is_operation(&root.id, declarations))
+                    {
+                        self.candidates
+                            .entry(root.id.clone())
+                            .or_default()
+                            .entry(id)
+                            .or_default()
+                            .annotations
+                            .push((annotation.value.as_ref(), scope));
+                    }
+                }
+            },
+        );
     }
 
-    fn visits(self, traits: &[Trait]) -> bool {
-        self.is_remaining() || traits.iter().any(is_relationship_spelling)
-    }
-
-    fn includes(self, target: &str, id: &str, declarations: &Declarations<'_>) -> bool {
-        let (Self::Relationships(targets) | Self::Remaining(targets)) = self;
-        let early = !shape_id::is_member_id(target)
-            && operation::is_relationship_trait(
-                id,
-                || {
-                    declarations.get(target).is_some_and(|declaration| {
-                        matches!(declaration.shape.kind, ShapeKind::Operation { .. })
-                    })
-                },
-                || targets.contains(target),
-            );
-        early != self.is_remaining()
-    }
-
-    fn may_include(self, is_root: bool, annotation: &Trait) -> bool {
-        self.is_remaining() || (is_root && is_relationship_spelling(annotation))
+    pub(super) fn value(
+        &self,
+        target: &str,
+        id: &str,
+        declarations: &Declarations<'_>,
+    ) -> Option<operation::TraitValue> {
+        if declarations.get(target).and_then(|decl| decl.io_marker) == Some(id) {
+            return Some(operation::TraitValue::Object);
+        }
+        let candidates = self.candidates.get(target)?.get(id)?;
+        // These prelude traits retain the first resolvable value. Lowering and
+        // conflict diagnostics belong to the ordinary, source-ordered pass.
+        *candidates.effective.get_or_init(|| {
+            candidates.annotations.iter().find_map(|&(node, scope)| {
+                if node.is_some_and(|node| !metadata::has_resolved_ids(node, scope, declarations)) {
+                    return None;
+                }
+                Some(operation::TraitValue::of_node(id, node))
+            })
+        })
     }
 }
 
 fn is_relationship_spelling(annotation: &Trait) -> bool {
     let name = annotation.id.value.as_str();
-    operation::is_relationship_trait(name, || true, || true)
+    operation::is_relationship_trait(name)
         || matches!(
             name,
             "trait" | "input" | "output" | "mixin" | "private" | "error"
@@ -113,7 +151,7 @@ impl Applications {
         (source, document): (&str, &Document),
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
-        phase: Phase<'_>,
+        relationships: &Relationships<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<Application> {
         let mut applications = Vec::new();
@@ -121,70 +159,33 @@ impl Applications {
             source,
             scope,
             declarations,
-            values: &self.values,
-            phase,
+            relationships,
             failed_enum_values: &mut self.failed_enum_values,
         };
-        let namespace = namespace(document);
-        for statement in &document.statements {
-            match &statement.kind {
-                StatementKind::Shape(shape) => {
-                    for (shape, _) in operation::definitions(shape) {
-                        if !phase.visits(&shape.annotations.traits) {
-                            continue;
-                        }
-                        let Some(id) =
-                            accepted_shape_id(file_index, namespace, shape, declarations)
-                        else {
-                            continue;
-                        };
-                        file.attach(
-                            &id,
-                            shape.annotations.documentation.as_ref(),
-                            &shape.annotations.traits,
-                            None,
-                            &mut applications,
-                            diagnostics,
-                        );
-                        if phase.is_remaining() {
-                            file.attach_members(&id, shape, &mut applications, diagnostics);
-                        }
+        visit_roots(
+            file_index,
+            (source, document),
+            scope,
+            declarations,
+            |_| true,
+            |root| match root {
+                Ok(RootApplication { id, shape, traits }) => {
+                    file.attach(
+                        &id,
+                        shape.and_then(|shape| shape.annotations.documentation.as_ref()),
+                        traits,
+                        None,
+                        &mut applications,
+                        diagnostics,
+                    );
+                    if let Some(shape) = shape {
+                        file.attach_members(&id, shape, &mut applications, diagnostics);
                     }
                 }
-                StatementKind::Apply { target, traits, .. } if phase.visits(traits) => {
-                    let (id, exists, import) =
-                        shape_id::resolve(&target.value, scope, declarations);
-                    let kind = if !exists {
-                        Kind::UnknownApplyTarget(id)
-                    } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
-                        Kind::ImmutablePrelude(id)
-                    } else {
-                        file.attach(&id, None, traits, None, &mut applications, diagnostics);
-                        continue;
-                    };
-                    if phase.is_remaining() {
-                        diagnostics.push(Diagnostic {
-                            kind,
-                            primary: SourceRange::new(source, &target.span),
-                            related: import.map(|target| SourceRange::new(source, &target.span)),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
+                Err(diagnostic) => diagnostics.push(diagnostic),
+            },
+        );
         applications
-    }
-
-    pub(super) fn has_trait(&self, target: &str, trait_id: &str) -> bool {
-        self.trait_value(target, trait_id).is_some()
-    }
-
-    pub(super) fn trait_value(&self, target: &str, trait_id: &str) -> Option<&Value> {
-        self.values
-            .get(target)?
-            .get(trait_id)
-            .map(|(value, _)| value)
     }
 
     pub(super) fn merge(
@@ -232,6 +233,19 @@ impl Applications {
             }
             match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
+                    if entry.key() == operation::MIXIN
+                        && operation::is_operation(&target, declarations)
+                        && let Err(kind) = operation::is_operation_mixin(
+                            &target,
+                            Some(operation::TraitValue::of_value(&value)),
+                        )
+                    {
+                        diagnostics.push(Diagnostic {
+                            kind,
+                            primary: location.clone(),
+                            related: None,
+                        });
+                    }
                     let _ = entry.insert((value, location));
                 }
                 Entry::Occupied(mut entry) => {
@@ -400,11 +414,10 @@ impl File<'_> {
             source,
             scope,
             declarations,
-            values,
-            phase,
+            relationships,
             ..
         } = *self;
-        if let Some(doc) = documentation.filter(|_| phase.is_remaining()) {
+        if let Some(doc) = documentation {
             applications.push(Application {
                 target: target.to_owned(),
                 id: "smithy.api#documentation".into(),
@@ -419,21 +432,11 @@ impl File<'_> {
                     && index.value.parse::<i32>().is_ok()
             })
             .map(index_trait);
-        let root = !shape_id::is_member_id(target);
-        for annotation in traits
-            .iter()
-            .chain(&shorthand)
-            .filter(|annotation| phase.may_include(root, annotation))
-        {
+        for annotation in traits.iter().chain(&shorthand) {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
-            if !phase.includes(target, &id, declarations) {
-                continue;
-            }
             let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_trait) = if let Some(declaration) = declarations.get(&id) {
-                let is_trait = values
-                    .get(&id)
-                    .is_some_and(|traits| traits.contains_key(TRAIT_ID));
+                let is_trait = relationships.value(&id, TRAIT_ID, declarations).is_some();
                 if !is_trait {
                     diagnostics.push(Diagnostic {
                         kind: Kind::NotATrait(id.clone()),
@@ -460,11 +463,7 @@ impl File<'_> {
                 });
                 continue;
             };
-            if id == TRAIT_ID
-                && declarations.get(target).is_some_and(|declaration| {
-                    matches!(declaration.shape.kind, ShapeKind::Operation { .. })
-                })
-            {
+            if id == TRAIT_ID && operation::is_operation(target, declarations) {
                 diagnostics.push(Diagnostic {
                     kind: Kind::InvalidOperationTraitDefinition(target.into()),
                     primary: SourceRange::new(source, &annotation.span),
@@ -521,12 +520,59 @@ impl File<'_> {
     }
 }
 
-fn accepted_shape_id(
+struct RootApplication<'a> {
+    id: String,
+    shape: Option<&'a Shape>,
+    traits: &'a [Trait],
+}
+
+fn visit_roots<'a>(
     file_index: usize,
-    namespace: &str,
-    shape: &Shape,
+    (source, document): (&str, &'a Document),
+    scope: Scope<'_>,
     declarations: &Declarations<'_>,
-) -> Option<String> {
-    let id = format!("{namespace}#{}", shape.name.value);
-    crate::is_indexed_declaration(declarations.get(&id), file_index, shape).then_some(id)
+    visits: impl Fn(&[Trait]) -> bool,
+    mut visit: impl FnMut(Result<RootApplication<'a>, Diagnostic>),
+) {
+    let namespace = crate::namespace(document);
+    for statement in &document.statements {
+        match &statement.kind {
+            StatementKind::Shape(shape) => {
+                for (shape, _) in operation::definitions(shape) {
+                    let traits = &shape.annotations.traits;
+                    if visits(traits) {
+                        let id = format!("{namespace}#{}", shape.name.value);
+                        if crate::is_indexed_declaration(declarations.get(&id), file_index, shape) {
+                            visit(Ok(RootApplication {
+                                id,
+                                shape: Some(shape),
+                                traits,
+                            }));
+                        }
+                    }
+                }
+            }
+            StatementKind::Apply { target, traits, .. } if visits(traits) => {
+                let (id, exists, import) = shape_id::resolve(&target.value, scope, declarations);
+                let kind = if !exists {
+                    Kind::UnknownApplyTarget(id)
+                } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
+                    Kind::ImmutablePrelude(id)
+                } else {
+                    visit(Ok(RootApplication {
+                        id,
+                        shape: None,
+                        traits,
+                    }));
+                    continue;
+                };
+                visit(Err(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, &target.span),
+                    related: import.map(|target| SourceRange::new(source, &target.span)),
+                }));
+            }
+            _ => {}
+        }
+    }
 }
