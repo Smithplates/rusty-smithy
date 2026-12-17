@@ -11,6 +11,15 @@ pin reports one `Model` conflict in either order. Rust also reports that
 `documentation` was not applied directly to `M`, including when another
 entry in `localTraits` is unresolved.
 
+With `@mixin(localTraits:[Missing])` on a structure member, Java `4a9450b`
+reports `TraitTarget` and two findings for `Missing`. Rust reports placement
+and resolution once each. Adding `"smithy.api#mixin"` to that list on a
+root structure produces no missing-marker error in either implementation.
+Both reject `[Missing]` as an enum or intEnum wire and as a string default
+independently of the unresolved element. Rust also keeps a provable conflict
+with a competing integer assignment; Java reports `EnumShape` and the
+unresolved element.
+
 Original Smithy 2.0 examples checked against
 [Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlTraitParser.java).
 Assemble each file separately with `Model.assembler().addUnparsedModel(name,

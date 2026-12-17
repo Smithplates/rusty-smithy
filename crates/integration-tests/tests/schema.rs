@@ -852,6 +852,169 @@ fn nested_partial_evidence(last: &str, conflict: bool) {
     assert!(findings.next().is_none());
 }
 
+#[test_case(false; "invalid complete wire first")]
+#[test_case(true; "invalid partial wire first")]
+fn rejected_wire_does_not_settle_partial_paths(apply_first: bool) {
+    let report = assemble_schema_pair(
+        apply_first,
+        "enum E { A = 1\n}",
+        "apply E$A @enumValue([Missing])",
+    );
+    let findings = &report.diagnostics;
+    assert_eq!(findings.len(), 3, "{findings:?}");
+    let mut wires: Vec<_> = findings
+        .iter()
+        .filter_map(|d| {
+            matches!(
+                d.kind,
+                DiagnosticKind::InvalidEnumValue(_, "nonempty string")
+            )
+            .then_some(d.primary.source.as_str())
+        })
+        .collect();
+    wires.sort_unstable();
+    assert_eq!(wires, ["apply", "schema"]);
+    assert!(findings.iter().any(
+        |d| d.kind == DiagnosticKind::UnknownTraitValueTarget("example.schema#Missing".into())
+    ));
+}
+
+#[test_case(false, "enum", "", "nonempty string"; "string alone declaration first")]
+#[test_case(true, "enum", "", "nonempty string"; "string alone apply first")]
+#[test_case(false, "intEnum", "", "signed 32-bit integer"; "integer alone declaration first")]
+#[test_case(true, "intEnum", "", "signed 32-bit integer"; "integer alone apply first")]
+#[test_case(false, "enum", " = \"ok\"", "nonempty string"; "string assignment first")]
+#[test_case(true, "enum", " = \"ok\"", "nonempty string"; "string assignment last")]
+#[test_case(false, "intEnum", " = 1", "signed 32-bit integer"; "integer assignment first")]
+#[test_case(true, "intEnum", " = 1", "signed 32-bit integer"; "integer assignment last")]
+fn partial_enum_wire(apply_first: bool, kind: &str, assignment: &str, expected: &'static str) {
+    let application = "apply E$A @enumValue([Missing])";
+    let report = assemble_schema_pair(
+        apply_first,
+        &format!("{kind} E {{ A{assignment}\n}}"),
+        application,
+    );
+    let findings = &report.diagnostics;
+    assert_eq!(
+        findings.len(),
+        2 + usize::from(!assignment.is_empty()),
+        "{findings:?}"
+    );
+    assert!(findings.iter().any(
+        |d| d.kind == DiagnosticKind::UnknownTraitValueTarget("example.schema#Missing".into())
+    ));
+    let invalid = findings
+        .iter()
+        .find(|d| d.kind == DiagnosticKind::InvalidEnumValue("example.schema#E$A".into(), expected))
+        .unwrap();
+    assert_eq!(invalid.primary.source, "apply");
+    assert_eq!(
+        &format!("{HEADER}{application}")[invalid.primary.span.clone()],
+        "@enumValue([Missing])"
+    );
+    if !assignment.is_empty() {
+        assert!(findings.iter().any(|d| d.kind
+            == DiagnosticKind::TraitConflict {
+                target: "example.schema#E$A".into(),
+                trait_id: "smithy.api#enumValue".into(),
+            }));
+    }
+}
+
+#[test_case(false, "structure M { a: String }", "apply M$a @mixin(localTraits:[Missing])"; "member declaration first")]
+#[test_case(true, "structure M { a: String }", "apply M$a @mixin(localTraits:[Missing])"; "member apply first")]
+#[test_case(false, "structure M { @mixin(localTraits:[Missing]) a: String }", ""; "member annotation")]
+#[test_case(true, "structure M { a: String }", "apply M$a @mixin(Missing)"; "placement independent of root")]
+fn partial_mixin_placement(apply_first: bool, definition: &str, application: &str) {
+    let report = assemble_schema_pair(apply_first, definition, application);
+    let [placement, unknown] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example.schema#Missing".into())
+    );
+    assert_eq!(
+        placement.kind,
+        DiagnosticKind::InvalidMixinTrait {
+            target: "example.schema#M$a".into(),
+            reason: "@mixin can only be applied to root shapes".into(),
+        }
+    );
+    assert_eq!(
+        placement.primary.source,
+        if application.is_empty() {
+            "schema"
+        } else {
+            "apply"
+        }
+    );
+}
+
+#[test_case(false, "structure M {}", r#"apply M @mixin(localTraits:[Missing,"smithy.api#mixin"])"#; "direct partial marker last")]
+#[test_case(true, "structure M {}", r#"apply M @mixin(localTraits:[Missing,"smithy.api#mixin"])"#; "direct partial marker first")]
+#[test_case(false, r#"@mixin(localTraits:[Missing,"smithy.api#mixin"]) structure M {}"#, ""; "direct partial marker inline")]
+#[test_case(false, "enum E { A }", "apply E$A @enumValue(Missing)"; "unknown string wire")]
+#[test_case(true, "intEnum E { A = 1\n}", "apply E$A @enumValue(Missing)"; "unknown integer wire")]
+#[test_case(true, "string S", "apply S @default(Missing)"; "unknown default")]
+fn partial_builtin_only_reports_resolution(apply_first: bool, definition: &str, application: &str) {
+    let report = assemble_schema_pair(apply_first, definition, application);
+    let [unknown] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        unknown.kind,
+        DiagnosticKind::UnknownTraitValueTarget("example.schema#Missing".into())
+    );
+}
+
+#[test_case(false, "@default(\"ok\") string S", "apply S @default([Missing])", DiagnosticKind::InvalidDefaultValue("example.schema#S".into()); "partial default last")]
+#[test_case(true, "@default(\"ok\") string S", "apply S @default([Missing])", DiagnosticKind::InvalidDefaultValue("example.schema#S".into()); "partial default first")]
+#[test_case(false, "structure S { a: Integer = 1\n}", "apply S$a @default(false)", DiagnosticKind::InvalidDefaultValue("example.schema#S$a".into()); "invalid member default last")]
+#[test_case(true, "structure S { a: Integer = 1\n}", "apply S$a @default(false)", DiagnosticKind::InvalidDefaultValue("example.schema#S$a".into()); "invalid member default first")]
+#[test_case(false, "@mixin operation O {}", "apply O @mixin([Missing])", DiagnosticKind::InvalidOperationMixin("example.schema#O".into()); "partial operation marker last")]
+#[test_case(true, "@mixin operation O {}", "apply O @mixin([Missing])", DiagnosticKind::InvalidOperationMixin("example.schema#O".into()); "partial operation marker first")]
+#[test_case(false, "@mixin structure M {}", "apply M @mixin(false)", DiagnosticKind::InvalidMixinTrait { target:"example.schema#M".into(), reason:"expected an object".into() }; "invalid marker last")]
+#[test_case(true, "@mixin structure M {}", "apply M @mixin(false)", DiagnosticKind::InvalidMixinTrait { target:"example.schema#M".into(), reason:"expected an object".into() }; "invalid marker first")]
+fn disputed_builtin_root(
+    apply_first: bool,
+    definition: &str,
+    application: &str,
+    expected: DiagnosticKind,
+) {
+    let report = assemble_schema_pair(apply_first, definition, application);
+    let findings = &report.diagnostics;
+    assert_eq!(
+        findings.len(),
+        2 + usize::from(application.contains("Missing")),
+        "{findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::TraitConflict { .. }))
+    );
+    let invalid = findings.iter().find(move |d| d.kind == expected).unwrap();
+    assert_eq!(invalid.primary.source, "apply");
+    assert_eq!(
+        &format!("{HEADER}{application}")[invalid.primary.span.clone()],
+        &application[application.find('@').unwrap()..]
+    );
+}
+
+#[test_case("structure S {}", "apply S @default(Missing)", &DiagnosticKind::InvalidDefaultTarget("example.schema#S".into()); "aggregate default placement")]
+#[test_case("union S { a: String }", "apply S$a @default([Missing])", &DiagnosticKind::InvalidDefaultTarget("example.schema#S$a".into()); "union member default placement")]
+#[test_case("string S", "apply S @enumValue(Missing)", &DiagnosticKind::InvalidEnumValueTarget("example.schema#S".into()); "unknown wire misplaced")]
+#[test_case("structure S { a: String }", "apply S$a @enumValue([Missing])", &DiagnosticKind::InvalidEnumValueTarget("example.schema#S$a".into()); "known wire misplaced")]
+fn partial_builtin_placement(definition: &str, application: &str, expected: &DiagnosticKind) {
+    let report = assemble_schema_pair(false, definition, application);
+    assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+    assert!(report.diagnostics.iter().any(|d| &d.kind == expected));
+    assert!(report.diagnostics.iter().any(
+        |d| d.kind == DiagnosticKind::UnknownTraitValueTarget("example.schema#Missing".into())
+    ));
+}
+
 fn assemble_schema_pair(apply_first: bool, definition: &str, application: &str) -> AssemblyReport {
     let schema = parse_document(&format!("{HEADER}{definition}")).unwrap();
     let applied = parse_document(&format!("{HEADER}{application}")).unwrap();
