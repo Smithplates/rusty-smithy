@@ -1,6 +1,7 @@
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedMember, ResolvedShape,
-    SourceRange, entity, mixins, namespace, operation, shape_id, top_level_shapes,
+    SourceRange, aggregate::MapKeys, entity, mixins, namespace, operation, shape_id,
+    top_level_shapes,
 };
 use rusty_smithy_ast::{
     Document, EntityPropertyKind as Property, Shape, ShapeKind, SpannedText, Target,
@@ -309,11 +310,7 @@ pub(super) fn validate<'a, E>(
     let kind_changes: HashSet<_> = index
         .0
         .iter()
-        .filter(|(_, d)| {
-            d.repeats
-                .values()
-                .any(|shape| shape.kind.keyword() != d.shape.kind.keyword())
-        })
+        .filter(|(_, d)| d.has_kind_conflict)
         .map(|(id, _)| id.clone())
         .collect();
     let mut local = Vec::new();
@@ -327,15 +324,17 @@ pub(super) fn validate<'a, E>(
         })
         .collect();
     if !conflicts.is_empty() {
-        // An incompatible target's kind is only evidence in the selection
-        // where it was resolved. Independent key checks stay in local order.
+        // Keep file-local findings independently of the bounded witnesses.
+        // Report contested keys before their definition conflict.
         let is_contested_key = |d: &Diagnostic| matches!(&d.kind, Kind::InvalidMapKey(id) if kind_changes.contains(id));
         graph = witnesses(files, &conflicts, is_contested_key);
         let position = local
             .iter()
             .position(|d| matches!(d.kind, Kind::IncompatibleShape(_)) || is_contested_key(d))
             .expect("at least one conflict");
-        local.retain(|d| !is_contested_key(d));
+        graph
+            .map_keys
+            .extend(local.extract_if(.., |d| is_contested_key(d)));
         drop(local.splice(position..position, graph.map_keys));
     }
     for diagnostic in graph.early.into_iter().chain(local).chain(graph.late) {
@@ -512,7 +511,7 @@ pub(super) fn compare(
                 &mut definition,
             );
             let start = findings.len();
-            let (inheritance, _) = composition.compose(
+            let inheritance = composition.compose(
                 model,
                 &id,
                 &edges,
@@ -532,7 +531,10 @@ pub(super) fn compare(
             &id,
             &definition,
             (source, shape),
-            (complete, selected.is_none_or(|files| files[file_index])),
+            (
+                complete,
+                MapKeys::for_file((declarations, selected), file_index),
+            ),
             defaults,
             &mut findings,
         );

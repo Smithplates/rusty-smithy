@@ -21,6 +21,39 @@ const OPERATION: &str = include_str!("../../fixtures/inline/operation.smithy");
 const SERVICE: &str = include_str!("../../fixtures/inline/service.smithy");
 const MIXINS: &str = include_str!("../../fixtures/inline/mixins.smithy");
 
+#[test_case(false; "string key first")]
+#[test_case(true; "integer key first")]
+fn reused_inline_maps_check_their_local_key_kind(reverse: bool) {
+    let body = "structure S {field: {Key: String}}";
+    let valid = fixture(
+        &format!("namespace example\nstring Key\n{body}"),
+        &["{Key: String}"],
+    );
+    let source = format!("namespace example\ninteger Key\n{body}");
+    let invalid = fixture(&source, &["{Key: String}"]);
+    let mut files = [("valid", &valid), ("invalid", &invalid)];
+    assert!(assemble(&files[..1]).is_ok());
+    let invalid_alone = assemble(&files[1..]).unwrap_err();
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [key, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        key.kind,
+        DiagnosticKind::InvalidMapKey("example#Key".into())
+    );
+    assert_eq!(key.primary.source, "invalid");
+    assert_eq!(&source[key.primary.span.clone()], "Key");
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::IncompatibleShape("example#Key".into())
+    );
+    assert_eq!(assemble(&files).unwrap_err(), invalid_alone);
+}
+
 #[test_case("FetchInput", &["names", "key", "groups", "limit"], &MetadataValue::Array(vec![]), "5"; "transitive input defaults")]
 #[test_case("FetchOutput", &["names", "key", "count"], &MetadataValue::Null, "0"; "output override retains inherited slot")]
 fn mixed_io_matches_java(role: &str, order: &[&str], names: &MetadataValue, number: &str) {
