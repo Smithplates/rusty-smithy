@@ -387,9 +387,9 @@ impl Model {
             let is_blocked = |id: &str| {
                 pending_unions.contains(id) || remaining.get(id).is_some_and(|&count| count > 0)
             };
-            parents.retain(|id, dependents| {
+            parents.retain(|_, dependents| {
                 dependents.retain(|parent| is_blocked(parent));
-                is_blocked(id) && !dependents.is_empty()
+                !dependents.is_empty()
             });
             add_cycles(&parents, &mut invalid);
             invalid.retain(|id| pending_unions.contains(id));
