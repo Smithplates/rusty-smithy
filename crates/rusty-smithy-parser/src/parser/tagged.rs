@@ -286,6 +286,10 @@ mod tests {
     }
 
     #[test_case(r#"#re"""a""""b""#, &["", "a", "", "b"]; "empty strings between values")]
+    #[test_case(r##"#re"""a"#b"x""b""##, &["", "a", "eA==", "b"]; "embedded tag without closing delimiter")]
+    #[test_case(r##"#re"""a"#b"""""##, &["", "a", "", ""]; "adjacent empty tag and empty string")]
+    #[test_case("#re\"\"\"\"#b\"x\"\"b\"\"\"", &["", "", "eA==", "b", ""]; "four opening quotes are two empty values")]
+    #[test_case(r##"#re"""a"#b"x", "b""""##, &["", "a", "eA==", "b", ""]; "separator after embedded tag")]
     #[test_case(r#"#re"""status=" "200" " done""""#, &["", "status=", "200", " done", ""]; "separated values before final empty string")]
     #[test_case("#re\"\"\"\na\"b\n\"\"\"\n\"\"\"x\"", &["a\"b", "", "x"]; "complete block before adjacent strings")]
     #[test_case("#re\"\"\"\na\"b\n\"\"\"\n#re\"\"\"\nnext\" \"\"\"\nx: \"y\n\"\"\"", &["a\"b", "", "\nnext", "x: \"y\n"]; "complete block then split tag")]
@@ -517,6 +521,9 @@ mod tests {
     #[test_case("#re\n\"x\"", "\n", "expected string after tag"; "newline before quote")]
     #[test_case("[#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed regex block in array")]
     #[test_case(r#"[#re"""status="200" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with quoted number")]
+    #[test_case(r##"[#re"""status="#b"x"" done"""]"##, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with embedded tag")]
+    #[test_case(r##"[#re"""status="#b""" done"""]"##, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with embedded empty tag")]
+    #[test_case(r##"[#re"""status="#b"x"""]"##, "\"\"\"", "raw text block must start with a newline"; "malformed regex block ending at embedded tag")]
     #[test_case(r#"[#re"""status="[0-9]" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with character class")]
     #[test_case(r#"[#re"""status="ns#Shape" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with absolute id")]
     #[test_case(r#"[#re"""status="{a:[true, false]}" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with nested values")]
@@ -544,6 +551,9 @@ mod tests {
         let source = format!("metadata x={input}");
         let error = preview_metadata(&source).unwrap_err();
         assert_eq!(error.message, message);
+        if token == "\"\"\"" {
+            assert_eq!(error.span.start, source.find(token).unwrap());
+        }
         assert_eq!(&source[error.span], token);
     }
 

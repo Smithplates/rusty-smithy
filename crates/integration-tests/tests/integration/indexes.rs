@@ -149,27 +149,18 @@ fn reports_unknown_trait_before_index_overflow(shape: &str, members: &str, suffi
     );
 }
 
-#[test_case(
-    "@documentation(\"first\") @documentation(\"second\")",
-    "@documentation(\"second\")",
-    &DiagnosticKind::TraitConflict {
-        target: "example#Record$name".into(),
-        trait_id: "smithy.api#documentation".into(),
-    };
-    "deferred trait conflict"
-)]
-fn reports_trait_conflict_before_index_overflow(
-    annotations: &str,
-    trait_error_span: &str,
-    trait_error: &DiagnosticKind,
-) {
+#[test]
+fn reports_trait_conflict_before_index_overflow() {
     assert_trait_error_before_index_overflow_and_unknown_target(
         "structure Record",
         "name: Missing",
         "",
-        annotations,
-        trait_error_span,
-        trait_error,
+        "@documentation(\"first\") @documentation(\"second\")",
+        "@documentation(\"second\")",
+        &DiagnosticKind::TraitConflict {
+            target: "example#Record$name".into(),
+            trait_id: "smithy.api#documentation".into(),
+        },
     );
 }
 
