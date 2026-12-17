@@ -667,13 +667,10 @@ impl Inheritance<'_> {
         &mut self,
         members: &[ResolvedMember],
         slots: &HashMap<&str, (usize, usize)>,
-        is_elided: impl Fn(&str) -> bool,
     ) {
-        // An inherited elision is an override even if a resource also supplies its target.
-        let local = members.iter().filter(|field| {
-            !(field.target.is_empty()
-                || slots.contains_key(field.name.as_str()) && is_elided(&field.name))
-        });
+        // Mixin-only elisions have no target until composition. Resource
+        // elisions already have one and must survive parent replacement.
+        let local = members.iter().filter(|field| !field.target.is_empty());
         if local
             .clone()
             .any(|field| slots.contains_key(field.name.as_str()))
@@ -1013,6 +1010,8 @@ impl Model {
 
     /// Expand the ordered mixin relationships. For consumers with a nonempty
     /// parent list, replay locally introduced applications, members and bindings.
+    /// Resource-backed elisions survive in memory. Sparse JSON and IDL omit
+    /// inherited elisions, so reloading cannot recover their resource targets.
     /// Consumers whose parent lists are absent or empty keep their effective
     /// traits, members and bindings as local. Leave the model unchanged on error.
     ///
@@ -1393,7 +1392,7 @@ impl Model {
                 }
             }
         }
-        inheritance.record_declarations(local.members(), &slots, is_elided);
+        inheritance.record_declarations(local.members(), &slots);
         for field in local.members() {
             if let Some(&(slot, position)) = slots.get(field.name.as_str()) {
                 if !inheritance.ambiguous.contains(&field.name)

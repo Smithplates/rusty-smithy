@@ -225,6 +225,25 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         }
     }
 
+    fn elided_member(
+        &mut self,
+        id: &str,
+        name: &str,
+        first: bool,
+        result: Elision,
+    ) -> (String, bool, Vec<String>) {
+        match result {
+            Elision::Resolved(target) => {
+                if first {
+                    let _ = self.model.resource_elisions.insert(format!("{id}${name}"));
+                }
+                (target, false, Vec::new())
+            }
+            Elision::Inherited => (String::new(), false, Vec::new()),
+            Elision::Ambiguous(fields) | Elision::Failed(fields) => (String::new(), true, fields),
+        }
+    }
+
     fn resolve_members(
         &mut self,
         file: &FileResolver<'_, 'a>,
@@ -275,21 +294,15 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     },
                     diagnostics,
                 );
-                let (target, rejected) = match result {
-                    Elision::Resolved(id) => (id, false),
-                    Elision::Inherited => (String::new(), false),
-                    Elision::Ambiguous(fields) => {
-                        if inherited && !local_names.contains_key(name) {
-                            let _ = rejections.ambiguous.insert(name.to_owned());
-                        }
-                        rejected_fields = fields;
-                        (String::new(), true)
-                    }
-                    Elision::Failed(fields) => {
-                        rejected_fields = fields;
-                        (String::new(), true)
-                    }
-                };
+                if matches!(result, Elision::Ambiguous(_))
+                    && inherited
+                    && !local_names.contains_key(name)
+                {
+                    let _ = rejections.ambiguous.insert(name.to_owned());
+                }
+                let (target, rejected, fields) =
+                    self.elided_member(id, name, parents.is_none(), result);
+                rejected_fields = fields;
                 (target, rejected, Aggregate::default())
             } else if matches!(member.target, Target::EnumValue(_))
                 && !matches!(shape.kind, ShapeKind::Enum { .. })

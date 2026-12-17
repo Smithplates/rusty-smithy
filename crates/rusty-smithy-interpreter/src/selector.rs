@@ -870,14 +870,8 @@ impl<'a> Predicate<'a> {
     }
 
     fn excludes(&self, graph: &Graph<'_>, i: usize, evidence: Evidence) -> bool {
-        // A parent predicate needs a definite miss even when negation starts
-        // one step earlier on the consumer. Other relationships keep their
-        // own recovery rules, including independent operation error choices.
-        if graph
-            .neighbors(i, false, &["mixin"], evidence)
-            .any(|parent| graph.nodes[parent].required_trait == Some(crate::mixins::MIXIN))
-            && self.selector.follows_mixins()
-        {
+        // Assembly propagates incomplete ancestry through accepted parent edges.
+        if graph.has_incomplete_mixins(i) && self.selector.follows_mixins() {
             let witness = self.check(graph, (i, None), Goal::Exists);
             return if evidence.is_possible() {
                 witness != Some(true)
