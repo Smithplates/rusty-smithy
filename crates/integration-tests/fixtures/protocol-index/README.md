@@ -30,6 +30,10 @@ refresh it.
   `@idx("bad")` on a list member, the Java pin reports only the trait
   conflict. Rust checks each value and each constructible application's
   selector, but does not activate a conflicting service policy.
+- The pin likewise reports only the conflict for a disputed mixin member
+  `@indexed`, mixin root `@idx`, or member `@eventHeader`. Rust keeps
+  declaration errors, omits disputed values from inheritance and defers
+  missing-index checks only where a disputed exemption could apply.
 - For `x` and `X` alongside duplicate and missing sibling indexes, Java
   reports only `ShapeIdConflict`. Rust excludes both spellings from index
   comparisons and defers gaps while checking unambiguous siblings.
