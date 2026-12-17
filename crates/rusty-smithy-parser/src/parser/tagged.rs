@@ -9,6 +9,13 @@ use super::{
 use crate::lexer::StringTag;
 use crate::literal::raw_content;
 
+pub(super) fn invalid_block_opening(start: usize) -> ParseError {
+    ParseError {
+        span: start..start + 3,
+        message: "raw text block must start with a newline",
+    }
+}
+
 impl Parser<'_> {
     pub(super) fn parse_tagged_literal(
         &mut self,
@@ -25,10 +32,7 @@ impl Parser<'_> {
             && !self.split_empty_string(position, choices)
             && self.current.kind == Kind::Quoted
         {
-            return Err(ParseError {
-                span: start..start + 3,
-                message: "raw text block must start with a newline",
-            });
+            return Err(invalid_block_opening(start));
         }
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));
@@ -547,6 +551,9 @@ mod tests {
     #[test_case("#re\n\"x\"", "\n", "expected string after tag"; "newline before quote")]
     #[test_case("[#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed regex block in array")]
     #[test_case(r#"[#re"""status="200" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with quoted number")]
+    #[test_case(r#"[#re"""status="[0-9]" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with character class")]
+    #[test_case(r#"[#re"""status="ns#Shape" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with absolute id")]
+    #[test_case(r#"[#re"""status="{a:[true, false]}" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with nested values")]
     #[test_case(r#"[#b"""status="ok" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed binary block with quoted identifier")]
     #[test_case("[String#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed block adjacent to shape ID")]
     #[test_case("[#re \t\"\"\" \rfoo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "bare carriage return after block opener")]
