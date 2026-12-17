@@ -284,6 +284,57 @@ fn conflicting_index_is_unknown_for_continuity(apply_first: bool, value: &str) {
     }
 }
 
+#[test_case(false, true, "[Missing]"; "indexed wrong root declaration first")]
+#[test_case(true, true, "[Missing]"; "indexed wrong root apply first")]
+#[test_case(false, false, "[Missing]"; "idx wrong root declaration first")]
+#[test_case(true, false, "[Missing]"; "idx wrong root apply first")]
+#[test_case(false, true, "Missing"; "indexed unknown root declaration first")]
+#[test_case(true, true, "Missing"; "indexed unknown root apply first")]
+#[test_case(false, false, "Missing"; "idx unknown root declaration first")]
+#[test_case(true, false, "Missing"; "idx unknown root apply first")]
+fn partial_protocol_application_root(apply_first: bool, indexed: bool, value: &str) {
+    let (body, target, name, invalid) = if indexed {
+        (
+            "@indexed service R { version: \"1\" }",
+            "R",
+            "indexed",
+            DiagnosticKind::InvalidIndexedValue("example#R".into()),
+        )
+    } else {
+        (
+            "structure R { @idx(1) x: String }",
+            "R$x",
+            "idx",
+            DiagnosticKind::IndexRange("example#R$x".into()),
+        )
+    };
+    let trait_id = format!("smithy.protocols#{name}");
+    let header = format!("namespace example\nuse {trait_id}\n");
+    let annotation = format!("@{name}({value})");
+    let application = format!("{header}apply {target} {annotation}");
+    let findings = protocol_diagnostics(apply_first, &format!("{header}{body}"), &application);
+    let unknown = DiagnosticKind::UnknownTraitValueTarget("example#Missing".into());
+    if value == "Missing" {
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, unknown);
+    } else {
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert!(findings.iter().any(|d| d.kind == unknown), "{findings:?}");
+        let conflict = DiagnosticKind::TraitConflict {
+            target: format!("example#{target}"),
+            trait_id,
+        };
+        let conflict = findings.iter().find(|d| d.kind == conflict).unwrap();
+        assert_eq!(
+            conflict.primary.source,
+            if apply_first { "declaration" } else { "apply" }
+        );
+        let malformed = findings.iter().find(|d| d.kind == invalid).unwrap();
+        assert_eq!(malformed.primary.source, "apply");
+        assert_eq!(&application[malformed.primary.span.clone()], annotation);
+    }
+}
+
 #[test_case(false, "@indexed service Api { operations: [Read] }"; "service declaration first")]
 #[test_case(true, "@indexed service Api { operations: [Read] }"; "service apply first")]
 #[test_case(false, "@mixin @indexed service Api {}\nservice Child with [Api] { operations: [Read] }"; "mixin declaration first")]

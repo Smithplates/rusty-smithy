@@ -5,6 +5,12 @@ pinned Java reports one `Model` error in either order. Rust also reports
 the type error at `@documentation(false)`, even when the conflict prevents
 that value from entering the model.
 
+For `@mixin structure M {}` and
+`apply M @mixin(localTraits:["smithy.api#documentation"])`, the same Java
+pin reports one `Model` conflict in either order. Rust also reports that
+`documentation` was not applied directly to `M`, including when another
+entry in `localTraits` is unresolved.
+
 Original Smithy 2.0 examples checked against
 [Java `4a9450b`](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlTraitParser.java).
 Assemble each file separately with `Model.assembler().addUnparsedModel(name,
