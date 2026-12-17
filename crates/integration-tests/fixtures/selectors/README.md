@@ -246,6 +246,11 @@ outputs. Pinned Java `4a9450b` accepts the `streamed_error_effects` cases
 for nested convergence, wildcard continuation and root/traversal agreement
 with either a resolved client or server error.
 
+After `operation $e(-[error]->)`, a missing error could be a client.
+Rust therefore rejects both `:not(${e} [trait|error=client])` and
+`:not([var|e|trait|error=client])`. Java `4a9450b` reports only the
+unresolved reference for both.
+
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
 
@@ -260,6 +265,10 @@ Pinned Java and Rust accept the selector above. Filtering the member with
 target `String`; a predicate there must still see the correct starting
 shape. `structure :test(:is($s(*), $s(integer))) [var|s]` succeeds because
 the first emission ends the test before the second branch can clear `s`.
+
+Both accept `structure :not(:is($s(*), $s(integer)) :root([id=example#Missing])) [var|s]`.
+The root needs only the first union emission, even when its result is empty.
+Replacing the root with `integer` resumes the second arm and clears `s`.
 
 Pinned Java also accepts `structure :test(:recursive(:is($s(*), $s(integer)))) [var|s]`.
 Reversing the alternatives produces `TraitTarget` at 4:1. Each discovery

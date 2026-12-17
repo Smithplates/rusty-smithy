@@ -115,6 +115,22 @@ impl<'a> Parser<'a> {
                 steps.push(Step::Type("*"));
             }
         }
+        // Java's AndSelector checks only for the first emission immediately
+        // before a root-only suffix, even when that suffix produces nothing.
+        if matches!(steps.last(), Some(Step::Root(..)))
+            && let Some(step) = steps
+                .iter_mut()
+                .rfind(|step| !matches!(step, Step::Root(..)))
+            && step.uses_variables()
+            && let Step::Union(arms) = step
+        {
+            *step = Step::Test(
+                std::mem::take(arms)
+                    .into_iter()
+                    .map(Predicate::new)
+                    .collect(),
+            );
+        }
         (!steps.is_empty()).then(|| Selector {
             stream_len: steps.iter().rposition(Step::uses_variables).map_or(0, |i| {
                 // Keep adjacent filters together so recursive seeds can be
