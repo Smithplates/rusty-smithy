@@ -435,7 +435,7 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
             emit(diagnostic)?;
         }
     }
-    effective.resolve_enums(&aggregates, emit)?;
+    effective.resolve_enums(&aggregates, &resolved, emit)?;
     let mut model = Model {
         shapes: resolved,
         metadata: BTreeMap::new(),
