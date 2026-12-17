@@ -201,6 +201,14 @@ in `:not(:not(...))` or `:topdown(...)` alongside a server traversal, and
 both alternatives wrapped in `:test(:root(...))`. Rust preserves the
 endpoint condition through these predicates and shares root existence
 results across inputs.
+Java `4a9450b` accepts both resolved values when the client arm negates
+`< operation :recursive(-[error]-> [trait|error=server]) structure`.
+It also accepts both values with an `operation` filter before the first
+projected root. For `:not(< operation :recursive(:test(-[error]->
+[trait|documentation][trait|error=client])) operation)` on the error,
+Java rejects a documented client but accepts an undocumented client and
+both servers. Replacing `:test` with `:topdown` gives the same results.
+Rust retains the documented-client possibility through recursion.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing

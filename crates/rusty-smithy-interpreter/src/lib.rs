@@ -1052,6 +1052,9 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             syntax,
             ..
         } = roots;
+        if self.use_local && declarations.values().any(|d| d.has_kind_conflict) {
+            sources.defaults.track_locals();
+        }
         for (file_index, ((&(source, document), state), mut syntax)) in
             self.files.iter().zip(self.states).zip(syntax).enumerate()
         {
