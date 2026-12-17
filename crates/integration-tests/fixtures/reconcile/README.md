@@ -74,6 +74,10 @@ always rejects the model. Further graph errors are supplementary.
   Declaring `M` alongside `structure P {}` / `structure P {z: String}`
   produces only the `P` conflict in both orders on Java and Rust. A pass
   omitting `M` cannot prove a missing identifier or unused property.
+  The pin also reports only `P` when the omitted declaration supplies a
+  property target, a nested property structure or list element, an explicit
+  identifier target, or `@readonly` through an operation mixin. Rust defers
+  those binding checks until the required declarations are present.
 - In input order, pack documents with disjoint claims into one pass. Prefer
   uncovered documents next, then fill with compatible earlier files. Stop
   when all documents have participated or after eight passes. Disjoint
@@ -159,6 +163,12 @@ Additional 2.0 probes used `structure S for R {$id}` with an identifier `id`:
   errors. Restating `b#Key` explicitly instead gives Java `PrivateAccess`
   and Rust `PrivateTarget` and `UnknownTarget` without a conflict. Both
   results hold in either order.
+- With `b#M.id` targeting private `b#Key`, eliding and explicitly restating
+  `id: b#Key` in two consumers with `[b#M]` agree in both orders. Java reports
+  `PrivateAccess`; Rust reports the rejected target references.
+- If `M.id` is `Integer` and the two bound resources supply `Key` and `String`,
+  Java reports two member conflicts and a definition conflict. Rust reports
+  two `ConflictingElision` errors and `IncompatibleShape` in both orders.
 - `@required $id` and `@recommended id: String` produce Java `TraitConflict`
   and Rust `ConflictingTraits`, with both Rust application locations.
 - Repeating `@trait structure note for R {@required $id}` as

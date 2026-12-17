@@ -861,7 +861,7 @@ fn assemble_pass<'d, E>(
         order: &order,
     };
     let ResolvedTargets {
-        resolution: (mut model, mut ordered, entities, candidates),
+        resolution: (mut model, mut ordered, entities, candidates, rejections),
         mut expansion,
         rejected,
         roots,
@@ -897,7 +897,7 @@ fn assemble_pass<'d, E>(
             relationships: &relationships,
             exclusions: &exclusions,
         },
-        &rejected,
+        (&rejected, &rejections),
     );
     expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
@@ -1053,7 +1053,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
             roots.sources.missing_members = std::mem::take(&mut resolver.missing_members);
             let mut resolution = resolver.finish();
-            let model = &mut resolution.0;
+            let (model, _, _, _, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
             let expansion = mixins::expand(
                 model,
@@ -1062,7 +1062,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 &roots.exclusions,
                 declarations,
                 self.relationships,
-                &mut rejected,
+                (&mut rejected, rejections),
             );
             let changed = binding::update_markers(parents, &expansion, model);
             if !changed.is_empty() {

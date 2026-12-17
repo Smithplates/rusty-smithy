@@ -1,6 +1,6 @@
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedShape, SourceRange,
-    entity, mixins, namespace, operation, shape_id, top_level_shapes,
+    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedMember, ResolvedShape,
+    SourceRange, entity, mixins, namespace, operation, shape_id, top_level_shapes,
 };
 use rusty_smithy_ast::{
     Document, EntityPropertyKind as Property, Shape, ShapeKind, SpannedText, Target,
@@ -110,16 +110,18 @@ fn targets(target: &Target) -> impl Iterator<Item = &Target> {
 
 // Keep rejected references out of the graph, but compare their qualified
 // identities before mixin recovery or empty targets erase the difference.
+type RejectedMembers = BTreeMap<String, BTreeSet<Vec<String>>>;
+
 #[derive(Default, PartialEq, Eq)]
-pub(super) struct Rejections<'a> {
-    members: BTreeSet<(&'a str, Vec<String>)>,
+pub(super) struct Rejections {
+    members: RejectedMembers,
     pub errors: BTreeSet<String>,
 }
 
-impl<'a> Rejections<'a> {
+impl Rejections {
     pub(super) fn record_member(
         &mut self,
-        name: &'a str,
+        name: &str,
         target: &Target,
         file: &crate::FileResolver<'_, '_>,
         mut identity: Vec<String>,
@@ -136,7 +138,56 @@ impl<'a> Rejections<'a> {
                 Target::Elided(_) | Target::EnumValue(_) => String::new(),
             }));
         }
-        let _ = self.members.insert((name, identity));
+        let _ = self
+            .members
+            .entry(name.into())
+            .or_default()
+            .insert(identity);
+    }
+}
+
+pub(super) struct MixinRejections {
+    local: HashMap<String, String>,
+    inherited: RejectedMembers,
+}
+
+impl MixinRejections {
+    pub(super) fn new(members: &[ResolvedMember], is_elided: impl Fn(&str) -> bool) -> Self {
+        Self {
+            local: members
+                .iter()
+                .filter(|field| !field.target.is_empty() && is_elided(&field.name))
+                .map(|field| (field.name.clone(), field.target.clone()))
+                .collect(),
+            inherited: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn capture(&mut self, kind: &Kind) {
+        if let Kind::PrivateInheritedTarget { member, target } = kind
+            && let Some((_, name)) = member.split_once('$')
+        {
+            let _ = self
+                .inherited
+                .entry(name.into())
+                .or_default()
+                .insert(vec![target.clone()]);
+        }
+    }
+
+    pub(super) fn merge(mut self, members: &[ResolvedMember], rejections: &mut Rejections) {
+        for field in members.iter().filter(|field| field.target.is_empty()) {
+            // Local targets take precedence even when resolution discarded them.
+            if let Some((name, target)) = self.local.remove_entry(&field.name) {
+                let _ = rejections
+                    .members
+                    .entry(name)
+                    .or_default()
+                    .insert(vec![target]);
+            } else if let Some((name, targets)) = self.inherited.remove_entry(&field.name) {
+                let _ = rejections.members.entry(name).or_insert(targets);
+            }
+        }
     }
 }
 
@@ -307,7 +358,7 @@ pub(super) struct Candidate<'a> {
     pub definition: ResolvedShape,
     pub parents: Vec<String>,
     pub locations: entity::Locations,
-    pub different_rejections: bool,
+    pub rejections: Rejections,
 }
 
 pub(super) fn compare(
@@ -316,7 +367,7 @@ pub(super) fn compare(
     parents: &mixins::Parents<'_>,
     expansion: &mut mixins::Expansion<'_>,
     composition: &mixins::Composition<'_, '_>,
-    rejected: &HashSet<String>,
+    (rejected, rejections): (&HashSet<String>, &HashMap<String, Rejections>),
 ) -> Vec<Diagnostic> {
     let mut findings = Vec::new();
     let mut cases = HashMap::new();
@@ -328,7 +379,7 @@ pub(super) fn compare(
         mut definition,
         parents: raw,
         locations,
-        different_rejections,
+        rejections: mut candidate_rejections,
     } in candidates
     {
         let first = &declarations[&id];
@@ -339,8 +390,7 @@ pub(super) fn compare(
             .flatten()
             .map(|p| p.id)
             .eq(edges.iter().map(|p| p.id));
-        let mut incompatible =
-            different_rejections || !same_parents || expansion.failures.incompatible.contains(&id);
+        let mut incompatible = !same_parents || expansion.failures.incompatible.contains(&id);
         let local = model
             .introduced_bindings
             .contains_key(&id)
@@ -358,7 +408,7 @@ pub(super) fn compare(
                 &id,
                 &edges,
                 (source, shape),
-                &mut local_rejected,
+                (&mut local_rejected, Some(&mut candidate_rejections)),
                 (&mut findings, &mut expansion.failures),
             );
             std::mem::swap(
@@ -368,6 +418,8 @@ pub(super) fn compare(
             incompatible |= inheritance.has_conflict;
             origins = inheritance.member_origins(model, declarations, &expansion.origins, rejected);
         }
+        incompatible |=
+            rejections.get(&id).unwrap_or(&Rejections::default()) != &candidate_rejections;
         let canonical = &model.shapes[&id];
         if incompatible || !canonical.is_equivalent(&definition) {
             let names = cases.entry(id.clone()).or_insert_with(|| {

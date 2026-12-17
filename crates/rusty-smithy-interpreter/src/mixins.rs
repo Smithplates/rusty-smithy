@@ -11,6 +11,7 @@ use crate::{
     defaults,
     indexes::{IDX, is_constructible_trait},
     prelude,
+    reconcile::{MixinRejections, Rejections},
     traits::{Origin, Relationships},
 };
 
@@ -393,7 +394,7 @@ pub(super) fn expand<'a>(
     exclusions: &Exclusions,
     declarations: &Declarations<'a>,
     relationships: &Relationships<'_>,
-    rejected: &mut HashSet<String>,
+    (rejected, rejections): (&mut HashSet<String>, &mut HashMap<String, Rejections>),
 ) -> Expansion<'a> {
     // Cyclic and failed parents leave consumers incomplete.
     let mut incomplete: HashSet<_> = parents.keys().copied().collect();
@@ -416,7 +417,10 @@ pub(super) fn expand<'a>(
             id,
             edges,
             (declaration.source, declaration.shape),
-            rejected,
+            (
+                rejected,
+                (!declaration.repeats.is_empty()).then(|| rejections.entry(id.into()).or_default()),
+            ),
             (&mut diagnostics, &mut failures),
         );
         if inheritance.has_conflict {
@@ -458,7 +462,7 @@ impl Composition<'_, '_> {
         id: &'a str,
         edges: &[Parent<'a>],
         (source, shape): (&str, &rusty_smithy_ast::Shape),
-        rejected: &mut HashSet<String>,
+        (rejected, rejections): (&mut HashSet<String>, Option<&mut Rejections>),
         (diagnostics, failures): (&mut Vec<Diagnostic>, &mut Failures),
     ) -> (Inheritance<'a>, HashSet<(&'a str, &'a str)>) {
         let Self {
@@ -477,6 +481,11 @@ impl Composition<'_, '_> {
                     .is_some()
         };
         let elisions = elision_spans(shape);
+        let mut original = rejections.as_ref().map(|_| {
+            MixinRejections::new(model.shapes[id].members(), |name| {
+                elisions.contains_key(name)
+            })
+        });
 
         let mut has_conflict = false;
         let Ok(mut inheritance) = model.inherit(
@@ -493,6 +502,9 @@ impl Composition<'_, '_> {
                 if !declarations[id].repeats.is_empty() {
                     if matches!(kind, Kind::MixinConflict(_)) {
                         has_conflict = true;
+                    }
+                    if let Some(original) = &mut original {
+                        original.capture(&kind);
                     }
                     let key = (
                         id.to_owned(),
@@ -535,6 +547,9 @@ impl Composition<'_, '_> {
                 Ok::<_, std::convert::Infallible>(())
             },
         );
+        if let Some((original, rejections)) = original.zip(rejections) {
+            original.merge(model.shapes[id].members(), rejections);
+        }
         inheritance.has_conflict = has_conflict;
         // Block every supplier, including parents that agreed before the conflict.
         if !inheritance.ambiguous.is_empty() && !elisions.is_empty() {
