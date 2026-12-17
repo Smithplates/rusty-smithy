@@ -200,7 +200,8 @@ fn rejects_unsupported_versions_after_other_controls(version: &str) {
     assert_eq!(&source[error.span], format!("\"{version}\""));
 }
 
-#[test_case("1. name: String", "1", "member indexes require Smithy 2.1"; "space after dot")]
+#[test_case("1 name: String", "1", "expected member name"; "integer without dot")]
+#[test_case("1 . name: String", "1", "expected member name"; "space before dot")]
 #[test_case("42.\tname: String", "42", "member indexes require Smithy 2.1"; "tab after dot")]
 #[test_case("-1. name: String", "-1", "expected member name"; "negative index")]
 #[test_case("0. name: String", "0", "expected member name"; "zero index")]

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
-use rusty_smithy_ast::{Document, Shape, ShapeKind, SpannedText, StatementKind, Trait};
+use rusty_smithy_ast::{
+    Document, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Trait,
+};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, MetadataValue as Value, Scope, SourceRange,
@@ -26,6 +28,43 @@ struct File<'a> {
     scope: Scope<'a>,
     declarations: &'a Declarations<'a>,
     definitions: &'a HashSet<String>,
+}
+
+fn index_trait(index: &SpannedText) -> Trait {
+    Trait {
+        id: SpannedText {
+            value: "smithy.protocols#idx".into(),
+            span: index.span.clone(),
+        },
+        value: Some(Node {
+            kind: NodeKind::Number(index.value.clone()),
+            span: index.span.clone(),
+        }),
+        span: index.span.clone(),
+    }
+}
+
+impl File<'_> {
+    fn trait_value(
+        &self,
+        node: Option<&Node>,
+        kind: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Value> {
+        let Some(node) = node else {
+            return Some(match kind {
+                "structure" | "map" => Value::Object(BTreeMap::new()),
+                "list" => Value::Array(Vec::new()),
+                _ => Value::Null,
+            });
+        };
+        let Ok(value) =
+            metadata::resolve_node(self.source, node, self.scope, self.declarations, &mut |d| {
+                diagnostics.push(d);
+                Ok::<_, Infallible>(())
+            });
+        value
+    }
 }
 
 impl Applications {
@@ -84,6 +123,7 @@ impl File<'_> {
         target: &str,
         documentation: Option<&SpannedText>,
         traits: &[Trait],
+        index: Option<&SpannedText>,
         applications: &mut Vec<Application>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
@@ -102,7 +142,13 @@ impl File<'_> {
                 kind: "string",
             });
         }
-        for annotation in traits {
+        let shorthand = index
+            .filter(|index| {
+                matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
+                    && index.value.parse::<i32>().is_ok()
+            })
+            .map(index_trait);
+        for annotation in traits.iter().chain(&shorthand) {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
             let related = import.map(|target| SourceRange::new(source, &target.span));
             let (kind, is_trait) = if let Some(declaration) = declarations.get(&id) {
@@ -137,22 +183,8 @@ impl File<'_> {
                 });
                 continue;
             };
-            let value = if let Some(node) = &annotation.value {
-                let Ok(value) =
-                    metadata::resolve_node(source, node, scope, declarations, &mut |d| {
-                        diagnostics.push(d);
-                        Ok::<_, Infallible>(())
-                    });
-                let Some(value) = value else {
-                    continue;
-                };
-                value
-            } else {
-                match kind {
-                    "structure" | "map" => Value::Object(BTreeMap::new()),
-                    "list" => Value::Array(Vec::new()),
-                    _ => Value::Null,
-                }
+            let Some(value) = self.trait_value(annotation.value.as_ref(), kind, diagnostics) else {
+                continue;
             };
             // Report unresolved arguments even on a non-trait, but never merge it.
             if !is_trait {
@@ -164,6 +196,13 @@ impl File<'_> {
                 value,
                 location: SourceRange::new(source, &annotation.span),
                 kind,
+            });
+        }
+        if let (Some(index), None) = (index, shorthand) {
+            diagnostics.push(Diagnostic {
+                kind: Kind::InvalidMemberIndex,
+                primary: SourceRange::new(source, &index.span),
+                related: None,
             });
         }
     }
@@ -249,16 +288,18 @@ pub(super) fn collect(
                     &id,
                     shape.annotations.documentation.as_ref(),
                     &shape.annotations.traits,
+                    None,
                     &mut applications,
                     diagnostics,
                 );
                 if let ShapeKind::Structure { members, .. } = &shape.kind {
                     for member in members {
-                        if member.annotations.first_span().is_some() {
+                        if member.annotations.first_span().is_some() || member.index.is_some() {
                             file.attach(
                                 &format!("{id}${}", member.name.value),
                                 member.annotations.documentation.as_ref(),
                                 &member.annotations.traits,
+                                member.index.as_ref(),
                                 &mut applications,
                                 diagnostics,
                             );
@@ -273,7 +314,7 @@ pub(super) fn collect(
                 } else if prelude::lookup(id.split('$').next().unwrap_or_default()).is_some() {
                     Kind::ImmutablePrelude(id)
                 } else {
-                    file.attach(&id, None, traits, &mut applications, diagnostics);
+                    file.attach(&id, None, traits, None, &mut applications, diagnostics);
                     continue;
                 };
                 diagnostics.push(Diagnostic {
