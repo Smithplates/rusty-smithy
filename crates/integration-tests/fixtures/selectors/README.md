@@ -467,6 +467,15 @@ resolved client error, Java sees the concrete write in both forms.
 A later probe that rewrites the private name can read its new value. The
 name is private again once that probe exits. Java rejects the second
 negation on a resolved client when that negation reads its own write.
+A positive overwrite exposes the new value under its guard and keeps
+other private values hidden in the same arm. Java `4a9450b` sees each
+concrete write on resolved targets.
+
+Selecting `(first)` from captured trait maps still allows an optional
+error guard to narrow a later overwrite. Plain and scoped comparisons,
+including a scoped error alias on the right, agree with Java `4a9450b`
+on resolved client, server, and absent errors.
+
 Duplicate union emissions run downstream stores in order. A completed
 continuation that never reached an outer receiver can reuse its store
 effects for the same input and bindings.

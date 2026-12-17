@@ -784,7 +784,9 @@ impl<'a> Part<'a> {
             }
             (Self::EnumFieldValue, Segment::Values) => optional.push(Self::UnknownText(None)),
             (Self::PartialObject | Self::UnknownNode { .. }, Segment::Values | Key(_)) => {
-                optional.push(Self::UnknownNode { nullable: true });
+                optional.push(Self::UnknownNode {
+                    nullable: matches!(segment, Segment::Values),
+                });
             }
             (Self::Traits(_, _, map) | Self::Node(Value::Object(map)), _) => {
                 self.descend_map(map, segment, out, optional);
@@ -1639,9 +1641,11 @@ impl Attribute<'_> {
     }
 
     pub(super) fn observes_error(&self) -> bool {
-        self.reads_trait_path(|path| match path.first() {
-            Some(Key(name)) => matches!(*name, "error" | ERROR),
-            _ => true,
+        self.reads_trait_path(|path| {
+            match path.iter().find(|&&segment| segment != Segment::First) {
+                Some(Key(name)) => matches!(*name, "error" | ERROR),
+                _ => true,
+            }
         })
     }
 
@@ -1651,38 +1655,39 @@ impl Attribute<'_> {
 
     pub(super) fn reads_error_class(&self) -> bool {
         match self {
-            Self::Plain(path, comparison) => {
+            Self::Plain(_, comparison) => {
                 comparison.as_ref().is_some_and(|c| c.operator != "?=")
-                    && matches!(
-                        path.as_slice(),
-                        [Key("trait"), Key("error" | ERROR) | Segment::Values]
-                            | [
-                                Key("var"),
-                                Key(_),
-                                Key("trait"),
-                                Key("error" | ERROR) | Segment::Values
-                            ]
-                    )
+                    && self.reads_trait_path(|rest| {
+                        let mut lookup = rest
+                            .iter()
+                            .skip_while(|&&segment| segment == Segment::First);
+                        let value =
+                            matches!(lookup.next(), Some(Key("error" | ERROR) | Segment::Values));
+                        value && lookup.next().is_none()
+                    })
             }
             Self::Scoped(..) => self.observes_error(),
         }
     }
 
     pub(super) fn may_read_optional_error(&self) -> bool {
-        let is_error = |segment: &Segment<'_>| {
-            matches!(segment, Segment::Keys | Segment::Values | Segment::Length)
-                || matches!(segment, Key(name) if trait_alias(name) == ERROR)
-        };
+        let reads_error =
+            |path: &[Segment<'_>]| match path.iter().find(|&&segment| segment != Segment::First) {
+                Some(Segment::Keys | Segment::Values | Segment::Length) => true,
+                Some(Key(name)) => trait_alias(name) == ERROR,
+                _ => false,
+            };
         let reads = |path: &[Segment<'_>]| {
-            path.windows(2)
-                .any(|pair| pair[0] == Key("trait") && is_error(&pair[1]))
+            path.split(|segment| *segment == Key("trait"))
+                .skip(1)
+                .any(reads_error)
         };
         match self {
             Self::Plain(path, _) => reads(path),
             Self::Scoped(path, assertions) => {
                 let reads_operand = |operand: &Operand<'_>| {
                     matches!(operand, Operand::Path(segments) if reads(segments)
-                        || path.last() == Some(&Key("trait")) && segments.first().is_some_and(is_error))
+                        || path.iter().rfind(|&&segment| segment != Segment::First) == Some(&Key("trait")) && reads_error(segments))
                 };
                 reads(path)
                     || assertions.iter().any(|(lhs, test)| {
@@ -1705,27 +1710,23 @@ impl Attribute<'_> {
         if reads_root_path(path) {
             return true;
         }
-        let relative = matches!(path.as_slice(), [Key(name)] | [Key("var"), Key(_), Key(name)] if *name == key);
-        match path.as_slice() {
-            [] | [Key(_)] | [Key("var"), Key(_)] | [Key("var"), Key(_), Key(_)] => {
-                let reads_operand = |operand: &Operand<'_>| {
-                    let Operand::Path(segments) = operand else {
-                        return false;
-                    };
-                    if relative {
-                        reads_path(segments)
-                    } else if matches!(path.as_slice(), [] | [Key("var"), Key(_)]) {
-                        reads_root_path(segments)
-                    } else {
-                        false
-                    }
-                };
-                assertions.iter().any(|(lhs, comparison)| {
-                    reads_operand(lhs) || comparison.values.iter().any(reads_operand)
-                })
+        let reads_operand = |operand: &Operand<'_>| {
+            let Operand::Path(segments) = operand else {
+                return false;
+            };
+            match path.as_slice() {
+                [] | [Key("var"), Key(_)] => reads_root_path(segments),
+                [Key(name), rest @ ..] | [Key("var"), Key(_), Key(name), rest @ ..]
+                    if *name == key && rest.iter().all(|&segment| segment == Segment::First) =>
+                {
+                    reads_path(segments)
+                }
+                _ => false,
             }
-            _ => false,
-        }
+        };
+        assertions.iter().any(|(lhs, comparison)| {
+            reads_operand(lhs) || comparison.values.iter().any(reads_operand)
+        })
     }
 
     fn matches_root<'a>(&'a self, vertex: &'a Vertex<'a>, scope: Scope<'a>) -> Option<bool> {
@@ -2038,14 +2039,7 @@ impl Comparison<'_> {
                 if self.operator == "{<<}" && same {
                     return Some(false);
                 }
-                if same
-                    && lhs.projection == Projection::Present
-                    && lhs
-                        .parts
-                        .iter()
-                        .chain(&lhs.optional)
-                        .all(|part| !part.is_nullable())
-                {
+                if same && lhs.is_nonnullable_projection() {
                     return Some(matches!(self.operator, "{=}" | "{<}"));
                 }
                 let rhs = value.resolve(scope);

@@ -349,10 +349,10 @@ impl Sources {
             && self.incomplete_mixins.contains(id)
     }
 
-    fn is_merged_default_known(&self, root: &str, id: &str) -> bool {
+    fn is_merged_default_known(&self, id: &str) -> bool {
         self.locals(id)
             .is_none_or(|applications| applications.ambiguous.is_empty())
-            && self.is_inheritance_known(root, id)
+            && (self.locations.contains_key(id) || !self.unresolved.contains(id))
     }
 
     fn is_inheritance_known(&self, root: &str, id: &str) -> bool {
@@ -361,17 +361,12 @@ impl Sources {
             || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id))
     }
 
-    fn is_effective_default_known(
-        &self,
-        root: &str,
-        id: &str,
-        cache: &schema::ValidationCache<'_>,
-    ) -> bool {
-        self.is_merged_default_known(root, id) && !cache.constraint_status(id).is_unavailable(ID)
+    fn is_effective_default_known(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
+        self.is_merged_default_known(id) && !cache.constraint_status(id).is_unavailable(ID)
     }
 
-    fn can_check_value(&self, root: &str, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
-        self.is_merged_default_known(root, id)
+    fn can_check_value(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
+        self.is_merged_default_known(id)
             && (self.locations.contains_key(id) || !cache.constraint_status(id).is_unavailable(ID))
     }
 }
@@ -511,7 +506,7 @@ impl Model {
         let namespace = mixins::namespace(root);
         if !self.forbids_aggregate_default(shape, namespace, None)
             && let Some(value) = self.default_value(root)
-            && sources.can_check_value(root, root, cache)
+            && sources.can_check_value(root, cache)
             && !sources.checked_defaults.borrow().contains(root)
             && let Some(kind) = self.default_finding(
                 root,
@@ -540,7 +535,7 @@ impl Model {
             }
             let value = self.default_value(&id);
             let finding = value
-                .filter(|_| sources.can_check_value(root, &id, cache))
+                .filter(|_| sources.can_check_value(&id, cache))
                 .and_then(|value| {
                     self.default_finding(
                         &id,
@@ -568,9 +563,13 @@ impl Model {
                 }
             };
             // An invalid parent can hide an inherited default, so absence is uncertain.
-            let mismatch = (sources.is_effective_default_known(root, &id, cache)
-                && sources.is_effective_default_known(&member.target, &member.target, cache))
-            .then(|| member_default_mismatch(&id, self.default_value(&member.target), value))
+            let target_default = self.default_value(&member.target);
+            let mismatch = (sources.is_effective_default_known(&id, cache)
+                && (value.is_some() || sources.is_inheritance_known(root, &id))
+                && sources.is_effective_default_known(&member.target, cache)
+                && (target_default.is_some()
+                    || sources.is_inheritance_known(&member.target, &member.target)))
+            .then(|| member_default_mismatch(&id, target_default, value))
             .flatten();
             if let Some(kind) = mismatch.map(DefaultFinding::Error).or(deferred) {
                 report(Some(i), &id, kind)?;
@@ -803,7 +802,7 @@ impl Occurrence<'_, '_, '_> {
             }
         }
         defaults
-            .is_merged_default_known(target, target)
+            .is_merged_default_known(target)
             .then(|| self.inherited_default(target).map(|value| (value, None)))
             .flatten()
     }

@@ -104,17 +104,12 @@ impl Step<'_> {
             Self::Type(_) => 0,
             Self::Attribute(attr) => usize::from(attr.observes_error()),
             Self::Local(_) => 1,
-            Self::Test(args) => args
+            // Topdown can emit its input before visiting any child.
+            Self::Test(args) | Self::TopDown(args) => args
                 .iter()
                 .map(|arg| InputPrefix::sequence(&arg.selector.steps).reads)
                 .sum(),
             Self::Not(arg) | Self::In(arg) => InputPrefix::sequence(&arg.selector.steps).reads,
-            Self::TopDown(args) => {
-                may_keep_input = false;
-                args.iter()
-                    .map(|arg| InputPrefix::sequence(&arg.selector.steps).reads)
-                    .sum()
-            }
             Self::Recursive(arg, _) => return InputPrefix::sequence(&arg.steps),
             // Any identity arm can carry the input choice into the suffix.
             // Traversing arms still contribute reads before their first hop.

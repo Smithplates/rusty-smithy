@@ -1694,6 +1694,7 @@ mod tests {
     };
     use crate::selector::{Recovery, parser};
     use crate::{Model, ResolvedResource, ResolvedService, ResolvedShape};
+    use std::collections::HashMap;
 
     #[test]
     fn resource_containment_materializes_only_scopes_used_by_the_selector() {
@@ -1725,11 +1726,11 @@ mod tests {
         ));
         let model = Model {
             shapes,
-            traits: BTreeMap::new(),
-            metadata: BTreeMap::new(),
+            ..Model::default()
         };
         let recovery = Recovery {
             service: None,
+            settled_traits: &HashMap::new(),
             unavailable_mixins: &BTreeSet::new(),
             missing_errors: &BTreeMap::new(),
             member_target_failures: &BTreeMap::new(),

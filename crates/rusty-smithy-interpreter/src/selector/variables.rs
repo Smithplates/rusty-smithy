@@ -385,7 +385,7 @@ struct Capture {
     // Paths reaching a store on each input, including empty assignments.
     // None means the store is definite.
     introduced_under: Option<Rc<Candidates>>,
-    // Only a negation has written this new name in the current predicate.
+    // The current predicate has not established this name.
     speculative: bool,
 }
 
@@ -432,18 +432,16 @@ impl Capture {
         }
     }
 
-    // An overwrite replaces the old set only where execution reached it.
-    fn retain_outside(&self, guard: &Conditions, values: &mut Candidates) {
-        let outside = Conditions::default().without(guard);
+    fn retain_where(&self, guard: &Conditions, values: &mut Candidates) {
         if let Some(previous) = &self.possible {
             for (&i, choices) in previous.iter() {
-                let retained = outside.intersect(choices);
+                let retained = guard.intersect(choices);
                 if !retained.0.is_empty() {
                     let _ = record_candidate(values, i, &Rc::new(retained));
                 }
             }
         } else {
-            let retained = Rc::new(outside);
+            let retained = Rc::new(guard.clone());
             for &i in self.definite.iter() {
                 let _ = record_candidate(values, i, &retained);
             }
@@ -639,12 +637,14 @@ struct UnionEffects<'a> {
     introduced: BTreeMap<&'a str, Introduction>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Introduction {
     // Only the creating probe and its descendants can read a private name.
     // Clear the origin before another probe can reuse its stack depth.
     origin: Option<usize>,
     private: bool,
+    // A positive overwrite exposes its own value within this arm.
+    positive_writes: Option<Choices>,
 }
 
 // A union branch or recursive argument returns to its suspended producer.
@@ -1143,40 +1143,54 @@ impl<'a> Context<'a> {
     ) -> impl Iterator<Item = (&'b Vertex<'a>, bool)> {
         self.visible_capture(name)
             .into_iter()
-            .flat_map(move |capture| {
-                let definite = &capture.definite;
+            .flat_map(move |(capture, guard)| {
                 // Preserve shape order for (first), including uncertain gaps.
                 let indices: Shapes<'_> = match &capture.possible {
                     Some(values) => Box::new(values.keys().copied()),
-                    None => Box::new(definite.iter().copied()),
+                    None => Box::new(capture.definite.iter().copied()),
                 };
                 indices.filter_map(move |i| {
-                    let node = self.graph.vertex(i);
-                    if let Some(values) = &capture.possible
-                        && !definite.contains(&i)
-                    {
-                        return match values[&i].satisfied(|id, domain| scope.available(id, domain))
-                        {
-                            Some(false) => None,
-                            matched => Some((node, matched == Some(true))),
-                        };
+                    let choices = capture.possible.as_ref().and_then(|values| {
+                        (!capture.definite.contains(&i)).then(|| values[&i].as_ref())
+                    });
+                    let available = |id, domain| scope.available(id, domain);
+                    let matched = match (choices, guard) {
+                        (Some(choices), Some(guard)) => {
+                            choices.intersect(guard).satisfied(available)
+                        }
+                        (Some(choices), None) | (None, Some(choices)) => {
+                            choices.satisfied(available)
+                        }
+                        (None, None) => Some(true),
+                    };
+                    match matched {
+                        Some(false) => None,
+                        matched => Some((self.graph.vertex(i), matched == Some(true))),
                     }
-                    Some((node, true))
                 })
             })
     }
 
-    fn visible_capture(&self, name: &str) -> Option<&Capture> {
-        self.bindings.captures.get(name).filter(|capture| {
-            !capture.speculative
-                || (self.probe.is_some()
-                    && !self.unions.iter().any(|scope| {
-                        scope
-                            .introduced
-                            .get(name)
-                            .is_some_and(|entry| entry.private && entry.origin.is_none())
-                    }))
-        })
+    fn visible_capture(&self, name: &str) -> Option<(&Capture, Option<&Conditions>)> {
+        let capture = self.bindings.captures.get(name)?;
+        if self.probe.is_none() {
+            return (!capture.speculative).then_some((capture, None));
+        }
+        let Some(entry) = self.unions.iter().find_map(|scope| {
+            scope.introduced.get(name).filter(|entry| {
+                entry.private
+                    && entry.origin.is_none()
+                    && (capture.speculative || entry.positive_writes.is_some())
+            })
+        }) else {
+            return Some((capture, None));
+        };
+        let guard = entry.positive_writes.as_ref()?;
+        match guard.satisfied(|id, domain| self.available(id, domain)) {
+            Some(true) => Some((capture, None)),
+            Some(false) => None,
+            None => Some((capture, Some(guard))),
+        }
     }
 
     fn snapshot(&self, bindings: Rc<Bindings<'a>>) -> Snapshot<'a> {
@@ -1200,7 +1214,7 @@ impl<'a> Context<'a> {
         };
         for (name, mut introduction) in scope.introduced {
             if let Some(capture) = self.bindings.captures.get(name)
-                && capture.speculative
+                && (capture.speculative || introduction.positive_writes.is_some())
             {
                 if let Some(parent) = Rc::make_mut(&mut self.unions).last_mut() {
                     // The name is still private to the enclosing arm. Its
@@ -1212,6 +1226,9 @@ impl<'a> Context<'a> {
                         let _ = entry.insert(introduction);
                         self.writes += 1;
                     }
+                    continue;
+                }
+                if !capture.speculative {
                     continue;
                 }
                 let established = capture.is_established(&scope.choices);
@@ -1313,7 +1330,7 @@ impl<'a> Context<'a> {
                     .unions
                     .iter()
                     .any(|scope| scope.introduced.contains_key(name)));
-        let previous_exists = previous.is_some();
+        let previously_speculative = previous.map(|capture| capture.speculative);
         let speculative = values.speculative;
         if previous != Some(&values) {
             drop(
@@ -1323,38 +1340,61 @@ impl<'a> Context<'a> {
             );
             self.writes += 1;
         }
-        if speculative {
-            self.record_private_write(name, previous_exists);
-        }
+        self.record_private_write(name, previously_speculative, speculative);
     }
 
-    fn record_private_write(&mut self, name: &'a str, previous_exists: bool) {
+    fn record_private_write(
+        &mut self,
+        name: &'a str,
+        previously_speculative: Option<bool>,
+        speculative: bool,
+    ) {
         let origin = (self.negation_depth != 0).then_some(self.negation_depth);
-        if !previous_exists {
-            if let Some(scope) = Rc::make_mut(&mut self.unions).last_mut() {
-                let _ = scope.introduced.insert(
-                    name,
-                    Introduction {
-                        origin,
-                        private: true,
-                    },
-                );
-            }
-        } else if origin.is_some()
-            && let Some(index) = self.unions.iter().rposition(|scope| {
-                scope
-                    .introduced
-                    .get(name)
-                    .is_some_and(|entry| entry.private && entry.origin.is_none())
-            })
-            && let Some(entry) = Rc::make_mut(&mut self.unions)[index]
+        if let Some(previously_speculative) = previously_speculative {
+            let private = if origin.is_some() {
+                speculative
+            } else {
+                previously_speculative
+            };
+            if let Some(index) = self.unions.iter().rposition(|scope| {
+                scope.introduced.get(name).is_some_and(|entry| {
+                    entry.private
+                        && entry.origin.is_none()
+                        && (private || entry.positive_writes.is_some())
+                })
+            }) && let Some(entry) = Rc::make_mut(&mut self.unions)[index]
                 .introduced
                 .get_mut(name)
-        {
-            // The captured value can be unchanged while access to it changes.
-            // An active ancestor's grant still covers its nested probes.
-            entry.origin = origin;
-            self.writes += 1;
+            {
+                if origin.is_some() {
+                    // An active ancestor's grant still covers its nested probes.
+                    entry.origin = origin;
+                } else {
+                    let guard = Conditions::retained(&self.bindings.choices);
+                    let writes = if let Some(previous) = &entry.positive_writes {
+                        let mut writes = (**previous).clone();
+                        writes.include(&guard);
+                        Rc::new(writes)
+                    } else {
+                        guard
+                    };
+                    if entry.positive_writes.as_ref() == Some(&writes) {
+                        return;
+                    }
+                    entry.positive_writes = Some(writes);
+                }
+                // An unchanged capture can still gain visibility.
+                self.writes += 1;
+            }
+        } else if speculative && let Some(scope) = Rc::make_mut(&mut self.unions).last_mut() {
+            drop(scope.introduced.insert(
+                name,
+                Introduction {
+                    origin,
+                    private: true,
+                    positive_writes: None,
+                },
+            ));
         }
     }
 
@@ -1389,7 +1429,8 @@ impl<'a> Context<'a> {
             if !self.bindings.choices.unconditional()
                 && let Some(previous) = self.bindings.captures.get(name)
             {
-                previous.retain_outside(&self.bindings.choices, &mut values);
+                let outside = Conditions::default().without(&self.bindings.choices);
+                previous.retain_where(&outside, &mut values);
             }
             return Capture::from_candidates(values);
         }
@@ -1518,7 +1559,7 @@ impl<'a> Context<'a> {
         }
         let goal = self.graph.predicate_goal(i, membership);
         if let [Step::Get(name)] = arg.selector.steps.as_slice()
-            && let Some(capture) = self.visible_capture(name)
+            && let Some((capture, None)) = self.visible_capture(name)
             && capture.possible.is_none()
         {
             return goal.accepts(&capture.definite);
@@ -1943,7 +1984,10 @@ impl<'a> Context<'a> {
         let Some(source) = key.captures.get(name) else {
             return key;
         };
-        if !key.choices.unconditional() || (self.probe.is_some() && source.possible.is_some()) {
+        if !key.choices.unconditional()
+            || (self.probe.is_some() && source.possible.is_some())
+            || matches!(self.visible_capture(name), Some((_, Some(_))))
+        {
             return key;
         }
         let prefix = tail
@@ -2149,7 +2193,12 @@ impl<'a> Context<'a> {
         Some(match step {
             Step::Get(name) => {
                 // A later store may replace this binding during iteration.
-                let capture = self.visible_capture(name)?;
+                let (capture, guard) = self.visible_capture(name)?;
+                if let Some(guard) = guard {
+                    let mut values = Candidates::new();
+                    capture.retain_where(guard, &mut values);
+                    return Some(Source::Candidates(Rc::new(values), 0));
+                }
                 if self.probe.is_some()
                     && let Some(values) = &capture.possible
                 {
