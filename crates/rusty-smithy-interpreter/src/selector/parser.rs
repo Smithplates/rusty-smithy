@@ -47,6 +47,7 @@ impl<'a> Parser<'a> {
     }
 
     fn sequence(&mut self, depth: usize) -> Option<Selector<'a>> {
+        let position = self.0.len();
         if depth >= 100 {
             return None;
         }
@@ -115,7 +116,11 @@ impl<'a> Parser<'a> {
         (!steps.is_empty()).then(|| Selector {
             steps,
             continuations: super::Cache::default(),
-            error_continuations: super::Cache::default(),
+            error_continuations: super::ErrorCache {
+                position,
+                ..super::ErrorCache::default()
+            }
+            .into(),
         })
     }
 
