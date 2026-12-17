@@ -139,6 +139,13 @@ pub enum DiagnosticKind {
         /// Inaccessible shape ID.
         target: String,
     },
+    /// An operation inherits an error that is private to another namespace.
+    PrivateInheritedOperationError {
+        /// Consuming operation ID.
+        operation: String,
+        /// Inaccessible error shape ID.
+        target: String,
+    },
     /// A mixin cannot be an ordinary member target.
     MixinTarget(String),
     /// Operation mixins can contribute errors, but not input or output.
@@ -249,6 +256,9 @@ impl fmt::Display for DiagnosticKind {
             }
             Self::PrivateInheritedTarget { member, target } => {
                 write!(f, "{member} cannot target private shape {target} outside its namespace")
+            }
+            Self::PrivateInheritedOperationError { operation, target } => {
+                write!(f, "{operation} cannot inherit private error {target} outside its namespace")
             }
             Self::MixinTarget(id) => write!(f, "mixin {id} cannot be a member target"),
             Self::MixinIo(id) => write!(f, "operation mixin {id} cannot define input or output"),

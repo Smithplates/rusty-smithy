@@ -10,6 +10,12 @@ member changes as `apply` entries. For these 2.0 inputs, change only the
 generated IDL version header from 2.1 to 2.0 before parsing. Compare effective
 models: Rust retains mixin declarations but writes flattened consumers.
 
+Both implementations accept JSON list and map consumers with inherited members
+only and reject inherited operation errors that are private to another namespace.
+Pinned Java `4a9450b` concatenates repeated array-valued `document` traits.
+Rust follows the [trait conflict rule](https://smithy.io/2.0/spec/model.html#trait-conflict-resolution):
+only list and set traits concatenate; equal document arrays coalesce.
+
 Both implementations reject malformed `localTraits` arrays and trait IDs.
 Rust also requires listed traits to be applied directly to the mixin, as
 required by the [specification](https://smithy.io/2.0/spec/type-refinement-traits.html#mixin-trait).

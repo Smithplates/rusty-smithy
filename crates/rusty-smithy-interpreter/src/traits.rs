@@ -122,14 +122,14 @@ impl Applications {
         let mut insert = |id: String,
                           value: Value,
                           location: SourceRange,
-                          concatenate_arrays: bool,
+                          kind: Option<&str>,
                           diagnostics: &mut Vec<Diagnostic>| {
             match values.entry(id) {
                 Entry::Vacant(entry) => {
                     let _ = entry.insert((value, location));
                 }
                 Entry::Occupied(mut entry) => {
-                    if !entry.get_mut().0.merge_value(value, concatenate_arrays) {
+                    if !entry.get_mut().0.merge_trait(value, kind) {
                         diagnostics.push(Diagnostic {
                             kind: Kind::TraitConflict {
                                 target: target.to_owned(),
@@ -147,7 +147,7 @@ impl Applications {
                 "smithy.api#documentation".into(),
                 Value::String(doc.value.clone()),
                 SourceRange::new(source, &doc.span),
-                false,
+                None,
                 diagnostics,
             );
         }
@@ -173,7 +173,7 @@ impl Applications {
                 id,
                 value,
                 SourceRange::new(source, &annotation.span),
-                matches!(kind, "list" | "set"),
+                Some(kind),
                 diagnostics,
             );
         }
@@ -188,7 +188,7 @@ impl Applications {
             && let Some(value) = resolve_value(id, node, diagnostics)
         {
             let location = SourceRange::new(source, &node.span);
-            insert(id.into(), value, location, false, diagnostics);
+            insert(id.into(), value, location, None, diagnostics);
         }
     }
 

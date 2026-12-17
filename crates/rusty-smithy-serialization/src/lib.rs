@@ -30,6 +30,13 @@ fn sorted_errors(operation: &ResolvedOperation) -> Vec<&str> {
     errors
 }
 
+fn validate_for_write(model: &Model) -> Result<(), String> {
+    model
+        .validate_mixin_traits()
+        .map_err(|error| error.to_string())?;
+    validate_model(model, &[])
+}
+
 fn validate_model(model: &Model, empty_applies: &[String]) -> Result<(), String> {
     model
         .validate_operation_targets()

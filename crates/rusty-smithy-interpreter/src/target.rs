@@ -59,7 +59,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 &mut |id, shape, diagnostics| {
                     let (fields, aggregate, rejected) =
                         self.resolve_members(file, shape, diagnostics);
-                    file.check_import_collision(shape, &id, diagnostics);
                     self.insert_shape(
                         file.source,
                         id,

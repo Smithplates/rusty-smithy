@@ -65,7 +65,13 @@ impl MetadataValue {
         self.merge_value(other, true)
     }
 
-    pub(super) fn merge_value(&mut self, other: Self, concatenate_arrays: bool) -> bool {
+    /// Merge repeated applications of a trait. Only list and set traits
+    /// concatenate arrays. Leave conflicting values unchanged.
+    pub fn merge_trait(&mut self, other: Self, kind: Option<&str>) -> bool {
+        self.merge_value(other, matches!(kind, Some("list" | "set")))
+    }
+
+    fn merge_value(&mut self, other: Self, concatenate_arrays: bool) -> bool {
         match (self, other) {
             (Self::Array(previous), Self::Array(values)) if concatenate_arrays => {
                 previous.extend(values);

@@ -196,30 +196,35 @@ fn check_parent<'a>(
     Ok(traits)
 }
 
+fn mixin_configurations(
+    traits: &BTreeMap<String, Traits>,
+) -> impl Iterator<Item = (&str, Result<HashSet<String>, Kind>)> {
+    traits.iter().filter_map(|(id, applied)| {
+        let config = applied.get(MIXIN)?;
+        let local = if id.contains('$') {
+            Err("@mixin can only be applied to root shapes".into())
+        } else {
+            local_traits(config, applied)
+        };
+        let result = local.map_err(|reason| Kind::InvalidMixinTrait {
+            target: id.clone(),
+            reason,
+        });
+        Some((id.as_str(), result))
+    })
+}
+
 pub(super) fn mixin_exclusions<E>(
     traits: &BTreeMap<String, Traits>,
     mut invalid: impl FnMut(&str, Kind) -> Result<(), E>,
 ) -> Result<HashMap<String, HashSet<String>>, E> {
     let mut exclusions = HashMap::new();
-    for (id, applied) in traits {
-        if let Some(config) = applied.get(MIXIN) {
-            let local = if id.contains('$') {
-                Err("@mixin can only be applied to root shapes".into())
-            } else {
-                local_traits(config, applied)
-            };
-            match local {
-                Ok(local) => {
-                    drop(exclusions.insert(id.clone(), local));
-                }
-                Err(reason) => invalid(
-                    id,
-                    Kind::InvalidMixinTrait {
-                        target: id.clone(),
-                        reason,
-                    },
-                )?,
+    for (id, config) in mixin_configurations(traits) {
+        match config {
+            Ok(local) => {
+                drop(exclusions.insert(id.to_owned(), local));
             }
+            Err(kind) => invalid(id, kind)?,
         }
     }
     Ok(exclusions)
@@ -262,12 +267,20 @@ pub(super) fn inherit_shape_traits(
 }
 
 impl Model {
+    /// Validate mixin markers without expanding the model.
+    ///
+    /// # Errors
+    /// Returns the first member marker or invalid configuration.
+    pub fn validate_mixin_traits(&self) -> Result<(), Kind> {
+        mixin_configurations(&self.traits).try_for_each(|(_, config)| config.map(drop))
+    }
+
     /// Expand the ordered mixin relationships of a decoded JSON AST.
     /// Leave the model unchanged on error.
     ///
     /// # Errors
     /// Returns the first cycle, invalid trait, missing definition, incompatible
-    /// mixin, member conflict or inaccessible mixin or inherited member target.
+    /// mixin, member conflict or inaccessible mixin, member target or operation error.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
         let parents = unique_parents(parents);
         let ordered = order(&parents, |_, parent| {
@@ -296,10 +309,7 @@ impl Model {
     fn check_inherited_target(&self, id: &str, field: &ResolvedMember) -> Result<(), Kind> {
         let target = &field.target;
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
-        if self
-            .traits
-            .get(target)
-            .is_some_and(|traits| is_private_from(traits, target, id))
+        if self.is_target_private_from(target, id)
             || (prelude::is_member_target_from(target, "smithy.api")
                 && !prelude::is_member_target_from(target, namespace))
         {
@@ -307,6 +317,30 @@ impl Model {
                 member: format!("{id}${}", field.name),
                 target: target.clone(),
             });
+        }
+        Ok(())
+    }
+
+    fn is_target_private_from(&self, target: &str, consumer: &str) -> bool {
+        self.traits
+            .get(target)
+            .is_some_and(|traits| is_private_from(traits, target, consumer))
+    }
+
+    fn inherit_operation_errors(
+        &self,
+        operation: &str,
+        parent_errors: &BTreeSet<String>,
+        errors: &mut BTreeSet<String>,
+    ) -> Result<(), Kind> {
+        for target in parent_errors {
+            if self.is_target_private_from(target, operation) {
+                return Err(Kind::PrivateInheritedOperationError {
+                    operation: operation.into(),
+                    target: target.clone(),
+                });
+            }
+            let _ = errors.insert(target.clone());
         }
         Ok(())
     }
@@ -333,7 +367,8 @@ impl Model {
             )
             .map_err(|kind| (position, kind))?;
             if let ResolvedShape::Operation(operation) = base {
-                errors.extend(operation.errors.iter().cloned());
+                self.inherit_operation_errors(id, &operation.errors, &mut errors)
+                    .map_err(|kind| (position, kind))?;
             }
             for field in base.members() {
                 if let Some(&(slot, _)) = slots.get(field.name.as_str()) {

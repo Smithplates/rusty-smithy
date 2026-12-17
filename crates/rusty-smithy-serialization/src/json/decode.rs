@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use rusty_smithy_ast::{EnumKind, SimpleType};
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Model, ResolvedMember, ResolvedOperation, ResolvedShape, Traits,
+    prelude,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -24,10 +25,19 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
     };
     let mut parents = BTreeMap::new();
     let mut empty_applies = Vec::new();
+    let mut applications = Vec::new();
     for (id, raw) in root.object_or_empty("shapes")?.0 {
-        read_entry(raw.get(), &id, &mut model, &mut parents, &mut empty_applies)
-            .map_err(|error| format!("shape {id:?}: {error}"))?;
+        read_entry(
+            raw.get(),
+            &id,
+            &mut model.shapes,
+            &mut parents,
+            &mut empty_applies,
+            &mut applications,
+        )
+        .map_err(|error| format!("shape {id:?}: {error}"))?;
     }
+    merge_applications(&mut model, applications)?;
     model.expand_mixins(&parents).map_err(|e| e.to_string())?;
     crate::validate_model(&model, &empty_applies)?;
     Ok(model)
@@ -36,13 +46,14 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
 fn read_entry(
     json: &str,
     id: &str,
-    model: &mut Model,
+    shapes: &mut BTreeMap<String, ResolvedShape>,
     parents: &mut BTreeMap<String, Vec<String>>,
     empty_applies: &mut Vec<String>,
+    applications: &mut Vec<(String, Traits)>,
 ) -> Result<(), String> {
     let shape: InputObject<'_> = parse(json)?;
     let kind: String = shape.require("type")?;
-    let has_traits = shape.read_traits(id, &mut model.traits)?;
+    let has_traits = shape.read_traits(id, applications)?;
     if kind == "apply" {
         shape.check_fields(&["type", "traits"])?;
         if !id.contains('$') {
@@ -60,8 +71,8 @@ fn read_entry(
             .collect::<Result<_, _>>()?;
         drop(parents.insert(id.to_owned(), targets));
     }
-    let resolved = read_shape(shape, &kind, id, &mut model.traits)?;
-    drop(model.shapes.insert(id.to_owned(), resolved));
+    let resolved = read_shape(shape, &kind, id, applications)?;
+    drop(shapes.insert(id.to_owned(), resolved));
     Ok(())
 }
 
@@ -69,7 +80,7 @@ fn read_shape(
     shape: InputObject<'_>,
     kind: &str,
     id: &str,
-    traits: &mut BTreeMap<String, Traits>,
+    applications: &mut Vec<(String, Traits)>,
 ) -> Result<ResolvedShape, String> {
     let fields = match kind {
         "operation" => {
@@ -95,9 +106,9 @@ fn read_shape(
         }
         "list" | "map" => {
             let allowed: &[&str] = if kind == "list" {
-                &["type", "traits", "member"]
+                &["type", "traits", "mixins", "member"]
             } else {
-                &["type", "traits", "key", "value"]
+                &["type", "traits", "mixins", "key", "value"]
             };
             shape.check_fields(allowed)?;
             let mut fields = shape.0;
@@ -115,7 +126,7 @@ fn read_shape(
         .into_iter()
         .map(|(name, raw)| {
             let member_id = format!("{id}${name}");
-            let target = read_target(raw.get(), &member_id, traits)
+            let target = read_target(raw.get(), &member_id, applications)
                 .map_err(|error| format!("member {name:?}: {error}"))?;
             Ok(ResolvedMember { name, target })
         })
@@ -133,12 +144,52 @@ fn read_shape(
 fn read_target(
     json: &str,
     id: &str,
-    traits: &mut BTreeMap<String, Traits>,
+    applications: &mut Vec<(String, Traits)>,
 ) -> Result<String, String> {
     let member: InputObject<'_> = parse(json)?;
     member.check_fields(&["target", "traits"])?;
-    let _ = member.read_traits(id, traits)?;
+    let _ = member.read_traits(id, applications)?;
     member.require("target")
+}
+
+fn merge_applications(
+    model: &mut Model,
+    applications: Vec<(String, Traits)>,
+) -> Result<(), String> {
+    // Definitions can follow their applications. Replay the explicit values in
+    // input order before inheriting traits.
+    for (target, values) in applications {
+        let mut existing = match model.traits.entry(target) {
+            Entry::Vacant(entry) => {
+                let _ = entry.insert(values);
+                continue;
+            }
+            Entry::Occupied(entry) => entry,
+        };
+        for (id, value) in values {
+            match existing.get_mut().entry(id) {
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert(value);
+                }
+                Entry::Occupied(mut entry) => {
+                    let kind = model
+                        .shapes
+                        .get(entry.key())
+                        .map(ResolvedShape::keyword)
+                        .or_else(|| prelude::lookup(entry.key()).map(|shape| shape.kind));
+                    if !entry.get_mut().merge_trait(value, kind) {
+                        let trait_id = entry.key().clone();
+                        return Err(DiagnosticKind::TraitConflict {
+                            target: existing.key().clone(),
+                            trait_id,
+                        }
+                        .to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_node(json: &str, depth: usize) -> Result<MetadataValue, String> {
@@ -195,29 +246,13 @@ impl<'a> InputObject<'a> {
     fn read_traits(
         &self,
         target: &str,
-        traits: &mut BTreeMap<String, Traits>,
+        applications: &mut Vec<(String, Traits)>,
     ) -> Result<bool, String> {
         let values = self.read_nodes("traits")?;
         if values.is_empty() {
             return Ok(false);
         }
-        let existing = traits.entry(target.to_owned()).or_default();
-        for (id, value) in values {
-            match existing.entry(id) {
-                Entry::Vacant(entry) => {
-                    let _ = entry.insert(value);
-                }
-                Entry::Occupied(mut entry) => {
-                    if !entry.get_mut().merge(value) {
-                        return Err(DiagnosticKind::TraitConflict {
-                            target: target.to_owned(),
-                            trait_id: entry.key().clone(),
-                        }
-                        .to_string());
-                    }
-                }
-            }
-        }
+        applications.push((target.to_owned(), values));
         Ok(true)
     }
 

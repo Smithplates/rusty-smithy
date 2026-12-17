@@ -4,13 +4,186 @@ use std::collections::BTreeMap;
 
 use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue as Value, assemble, assemble_with_diagnostics,
+    DiagnosticKind as Kind, MetadataValue as Value, ResolvedShape, assemble,
+    assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
 use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
+
+#[test_case("list", "member: String", r#""member":{"target":"smithy.api#String"}"#; "list")]
+#[test_case("map", "key: String value: Integer", r#""key":{"target":"smithy.api#String"},"value":{"target":"smithy.api#Integer"}"#; "map")]
+fn json_expands_collection_mixins(kind: &str, members: &str, fields: &str) {
+    let source = format!("{HEADER}@mixin {kind} M {{ {members} }}\n{kind} S with [M] {{}}");
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("collections", &doc)]).unwrap();
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#S":{{"type":"{kind}","mixins":[{{"target":"example#M"}}]}},
+            "example#M":{{"type":"{kind}","traits":{{"smithy.api#mixin":{{}}}},{fields}}}
+        }}}}"#
+    );
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    assert!(
+        from_json_ast(&json.replace(r#""mixins":"#, r#""unexpected":"#))
+            .unwrap_err()
+            .contains(r#"unknown field "unexpected""#)
+    );
+}
+
+#[test_case("example"; "cross namespace")]
+#[test_case("other"; "same namespace")]
+fn checks_inherited_operation_error_visibility(namespace: &str) {
+    let base = parse_document(
+        "namespace other\n@mixin @private @error(\"client\") structure ErrorTraits {}\n\
+         structure Hidden with [ErrorTraits] {}\n\
+         @mixin operation Common { errors: [Hidden] }\n\
+         @mixin operation Also { errors: [Hidden] }",
+    )
+    .unwrap();
+    let source =
+        format!("namespace {namespace}\noperation Get with [other#Common other#Also] {{}}");
+    let child = parse_document(&source).unwrap();
+    let files = [("child", &child), ("base", &base)];
+    let consumer = format!("{namespace}#Get");
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "other#ErrorTraits":{{"type":"structure","traits":{{
+                "smithy.api#mixin":{{}},"smithy.api#private":{{}},"smithy.api#error":"client"}}}},
+            "other#Hidden":{{"type":"structure","mixins":[{{"target":"other#ErrorTraits"}}]}},
+            "other#Common":{{"type":"operation","traits":{{"smithy.api#mixin":{{}}}},
+                             "errors":[{{"target":"other#Hidden"}}]}},
+            "other#Also":{{"type":"operation","traits":{{"smithy.api#mixin":{{}}}},
+                           "errors":[{{"target":"other#Hidden"}}]}},
+            "{consumer}":{{"type":"operation","mixins":[{{"target":"other#Common"}},{{"target":"other#Also"}}]}}
+        }}}}"#
+    );
+    let decoded = from_json_ast(&json);
+    let report = assemble_with_diagnostics(&files);
+    if namespace == "other" {
+        let model = report.model.unwrap();
+        assert_eq!(decoded.unwrap(), model);
+        let ResolvedShape::Operation(operation) = &model.shapes[&consumer] else {
+            panic!("expected operation");
+        };
+        assert_eq!(operation.errors, ["other#Hidden".into()].into());
+    } else {
+        assert!(report.model.is_none());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("expected one finding: {:?}", report.diagnostics);
+        };
+        assert_eq!(&source[diagnostic.primary.span.clone()], "other#Common");
+        assert_eq!(diagnostic.related.as_ref().unwrap().source, "base");
+        assert_eq!(
+            diagnostic.kind,
+            Kind::PrivateInheritedOperationError {
+                operation: consumer,
+                target: "other#Hidden".into(),
+            }
+        );
+        assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
+        assert_eq!(decoded.unwrap_err(), diagnostic.kind.to_string());
+    }
+}
+
+#[test_case("document", "", "[1]", Some("[1]"); "equal document arrays coalesce")]
+#[test_case("document", "", "[2]", None; "unequal document arrays conflict")]
+#[test_case("list", "{ member: Integer }", "[2]", Some("[1,2]"); "list values concatenate")]
+fn merges_repeated_member_traits_by_definition(
+    kind: &str,
+    body: &str,
+    applied: &str,
+    expected: Option<&str>,
+) {
+    let source = format!(
+        "{HEADER}structure S {{ @Marker([1]) x: String }}\n\
+         apply S$x @Marker({applied})\n@trait {kind} Marker {body}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let assembled = assemble_with_diagnostics(&[("traits", &doc)]);
+    let list_member = if kind == "list" {
+        r#","member":{"target":"smithy.api#Integer"}"#
+    } else {
+        ""
+    };
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#S":{{"type":"structure","members":{{
+                "x":{{"target":"smithy.api#String","traits":{{"example#Marker":[1]}}}}}}}},
+            "example#S$x":{{"type":"apply","traits":{{"example#Marker":{applied}}}}},
+            "example#Marker":{{"type":"{kind}","traits":{{"smithy.api#trait":{{}}}}{list_member}}}
+        }}}}"#
+    );
+    let decoded = from_json_ast(&json);
+    if let Some(expected) = expected {
+        let model = decoded.unwrap();
+        assert_eq!(model, assembled.model.unwrap());
+        assert!(
+            to_json_ast(&model)
+                .unwrap()
+                .contains(&format!(r#""example#Marker":{expected}"#))
+        );
+    } else {
+        let kind = Kind::TraitConflict {
+            target: "example#S$x".into(),
+            trait_id: "example#Marker".into(),
+        };
+        assert!(assembled.model.is_none());
+        assert_eq!(assembled.diagnostics.len(), 1);
+        assert_eq!(assembled.diagnostics[0].kind, kind);
+        assert!(decoded.unwrap_err().contains(&kind.to_string()));
+    }
+}
+
+#[test_case("input", "Input"; "input")]
+#[test_case("output", "Output"; "output")]
+fn reports_one_inline_io_import_collision(property: &str, suffix: &str) {
+    let imported = format!("other#Get{suffix}");
+    let source = format!(
+        "{HEADER}use {imported}\n@mixin structure M {{}}\n\
+         operation Get {{ {property} := with [M] {{}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let other = parse_document(&format!("namespace other\nstructure Get{suffix} {{}}")).unwrap();
+    let report = assemble_with_diagnostics(&[("consumer", &doc), ("other", &other)]);
+    assert!(report.model.is_none());
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        diagnostic.kind,
+        Kind::ImportCollision(format!("example#Get{suffix}"), imported.clone())
+    );
+    assert_eq!(&source[diagnostic.primary.span.clone()], property);
+    assert_eq!(
+        &source[diagnostic.related.as_ref().unwrap().span.clone()],
+        imported
+    );
+}
+
+#[test_case("example#S$x", Value::Object(BTreeMap::new()), "@mixin can only be applied to root shapes"; "member marker")]
+#[test_case("example#S", Value::String("invalid".into()), "expected an object"; "non-object marker")]
+#[test_case("example#S", Value::Object(BTreeMap::from([("localTraits".into(), Value::Array(vec![Value::String("smithy.api#tags".into())]))])), "localTraits entry smithy.api#tags must be applied directly to the mixin"; "unapplied local trait")]
+fn writers_reject_invalid_mixin_markers(target: &str, value: Value, reason: &str) {
+    let doc = parse_document(&format!("{HEADER}structure S {{ x: String }}")).unwrap();
+    let mut model = assemble(&[("writer", &doc)]).unwrap();
+    drop(
+        model
+            .traits
+            .entry(target.into())
+            .or_default()
+            .insert("smithy.api#mixin".into(), value),
+    );
+    let expected = Kind::InvalidMixinTrait {
+        target: target.into(),
+        reason: reason.into(),
+    }
+    .to_string();
+    assert_eq!(to_json_ast(&model).unwrap_err(), expected);
+    assert_eq!(to_idl(&model).unwrap_err(), expected);
+}
 
 #[test]
 fn operation_inherits_errors_and_inline_input_members() {
@@ -19,8 +192,7 @@ fn operation_inherits_errors_and_inline_input_members() {
     );
     let doc = parse_document(&source).unwrap();
     let model = assemble(&[("api", &doc)]).unwrap();
-    let rusty_smithy_interpreter::ResolvedShape::Operation(get) = &model.shapes["example#Get"]
-    else {
+    let ResolvedShape::Operation(get) = &model.shapes["example#Get"] else {
         panic!("expected operation")
     };
     assert!(get.errors.contains("example#Problem"));
