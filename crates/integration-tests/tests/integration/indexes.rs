@@ -444,6 +444,35 @@ operation Read {{ input: Request }}
     }
 }
 
+#[test_case(r#","example#Request$name":{"type":"apply","traits":{"smithy.protocols#idx":1}}"#, None; "apply completes inherited service closure")]
+#[test_case("", Some("missing idx on example#Request$name"); "inherited policy requires an index")]
+fn json_checks_indexes_after_mixin_and_apply_expansion(application: &str, expected: Option<&str>) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "smithy.protocols#idx":{{"type":"integer","traits":{{"smithy.api#trait":{{}}}}}},
+            "smithy.protocols#indexed":{{"type":"structure","traits":{{"smithy.api#trait":{{}}}}}},
+            "example#Fields":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                "members":{{"name":{{"target":"smithy.api#String"}}}}}},
+            "example#Request":{{"type":"structure","mixins":[{{"target":"example#Fields"}}]}},
+            "example#Read":{{"type":"operation","input":{{"target":"example#Request"}}}},
+            "example#Policy":{{"type":"service",
+                "traits":{{"smithy.api#mixin":{{}},"smithy.protocols#indexed":{{}}}}}},
+            "example#Api":{{"type":"service","mixins":[{{"target":"example#Policy"}}],
+                "operations":[{{"target":"example#Read"}}]}}{application}
+        }}}}"#
+    );
+    let result = rusty_smithy_serialization::from_json_ast(&json);
+    if let Some(expected) = expected {
+        assert_eq!(result.unwrap_err(), expected);
+    } else {
+        let model = result.unwrap();
+        assert_eq!(
+            model.traits["example#Request$name"]["smithy.protocols#idx"],
+            MetadataValue::Number("1".into())
+        );
+    }
+}
+
 #[test]
 fn conflicting_explicit_index_has_both_spans() {
     let source = EXPLICIT.replace("name:", "2. name:");
