@@ -201,6 +201,14 @@ scope for subsequent traversal. With `Missing` defined, pinned Java reports
 the duplicate binding without `TraitTarget` for the detour and for positive
 reverse traversal; Rust rejects the detour during recovery.
 
+An operation or child reached in reverse cannot supply evidence for a service
+that rejects that binding. Another service can still use the same path, and
+negation still sees the rejected binding. When both values of an unresolved
+`@error` lead to the same trait target, recovery compares the final shape IDs
+after following each branch in its own closure. Pinned Java accepts the
+shared target for either concrete error value, reporting the duplicate
+operation binding independently.
+
 With `operations: [Missing]`, `resources: [R]`, and
 `resource R { operations: [Read] }`, the selector
 `service -[operation]-> operation ~> structure > member:test(> string)`

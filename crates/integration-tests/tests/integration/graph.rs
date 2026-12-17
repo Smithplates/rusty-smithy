@@ -1346,6 +1346,113 @@ apply {target} @mark
     check_errors(&source, &errors);
 }
 
+const REVERSE_READ: &str = "operation[id|name=Read] <-[operation]- resource <-[resource]- service";
+const REVERSE_CHILD: &str =
+    "resource[id|name=Child] <-[resource]- resource[id|name=R] <-[resource]- service";
+
+#[test_case(REVERSE_READ, "A", true; "reverse operation witness cannot use its destination's rejected binding")]
+#[test_case(REVERSE_READ, "Other", false; "reverse operation witness still reaches an unrelated closure")]
+#[test_case("operation[id|name=Sibling] <-[operation]- resource <-[resource]- service", "A", false; "a valid operation sibling still supports the reverse witness")]
+#[test_case("operation[id|name=Read] <-[operation]- resource :is(<-[resource]- service, :not(<-[resource]- service[id|name=A]) :root(service[id|name=A]))", "A", true; "a deferred reverse exclusion cannot invent a negative branch")]
+#[test_case(":not(:not(:in(:root(operation[id|name=Read] <-[operation]- resource <-[resource]- service))))", "A", true; "double negation cannot restore a rejected reverse binding")]
+#[test_case(":is(:in(:root(operation[id|name=Read] <-[operation]- resource <-[resource]- service)), :not(:in(:root(operation[id|name=Read] <-[operation]- resource <-[resource]- service))))", "A", true; "rejected reverse binding still defeats negation")]
+#[test_case(REVERSE_CHILD, "A", true; "reverse child witness cannot use its destination's rejected binding")]
+#[test_case(REVERSE_CHILD, "Other", false; "reverse child witness still reaches an unrelated closure")]
+fn declared_operation_evidence_checks_reverse_destination(
+    traversal: &str,
+    target: &str,
+    rejected: bool,
+) {
+    let (binding, resources, duplicate) = if traversal == REVERSE_CHILD {
+        ("", "R, Child", "Child")
+    } else {
+        (", Read", "R", "Read")
+    };
+    let missing = if target == "A" { "Missing" } else { "Absent" };
+    let gate = format!(":test(-[operation]-> operation[id|name={missing}])");
+    let selector = if traversal.starts_with(':') {
+        format!("service[id|name={target}]{gate}{traversal}")
+    } else {
+        format!("{traversal}{gate}")
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service A {{ operations: [Missing{binding}], resources: [{resources}] }}
+service Other {{ operations: [Absent], resources: [R] }}
+resource R {{ resources: [Child], operations: [Read, Sibling] }}
+resource Child {{}}
+operation Read {{}}
+operation Sibling {{}}
+apply {target} @mark
+"#
+    );
+    let mut errors = vec![
+        missing_operation(),
+        (Kind::UnknownTarget("example#Absent".into()), "Absent"),
+        (
+            Kind::MultipleBindings(format!("example#{duplicate}")),
+            duplicate,
+        ),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: format!("example#{target}"),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
+#[test_case("", "", "R", false; "both error choices reach the same terminal resource")]
+#[test_case(":root(", ")", "R", false; "root keeps the same terminal resource for both error choices")]
+#[test_case("", " -[operation]-> operation[id|name=Read]", "Read", true; "different intermediate scopes keep their operation exclusions")]
+#[test_case("", " -[operation]-> operation[id|name=Sibling]", "Sibling", false; "both intermediate scopes can reach a valid sibling")]
+fn declared_operation_evidence_intersects_logical_terminals(
+    prefix: &str,
+    suffix: &str,
+    target: &str,
+    rejected: bool,
+) {
+    let selector = format!(
+        "{prefix}service{MISSING_OPERATION_TEST} -[error]-> :is([trait|error=client] <-[error]- service[id|name=A], [trait|error=server] <-[error]- service[id|name=B]) -[resource]-> resource{suffix}"
+    );
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+service A {{ operations: [Missing, Read], resources: [R], errors: [E] }}
+service B {{ resources: [R], errors: [E] }}
+resource R {{ operations: [Read, Sibling] }}
+operation Read {{}}
+operation Sibling {{}}
+apply {target} @mark
+"#
+    );
+    let mut errors = vec![
+        (Kind::UnknownTarget("example#E".into()), "E"),
+        missing_operation(),
+        (Kind::UnknownTarget("example#E".into()), "E"),
+        (Kind::MultipleBindings("example#Read".into()), "Read"),
+    ];
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: format!("example#{target}"),
+                trait_id: "example#mark".into(),
+                selector,
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test_case(":in"; "scoped resource is still a member of a set containing its original shape")]
 #[test_case(":test"; "scoped resource can be returned as a trait target")]
 fn declared_operation_evidence_preserves_scoped_resource_identity(predicate: &str) {

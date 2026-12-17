@@ -1,7 +1,7 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::ops::Range;
 use std::rc::Rc;
 
 use crate::{
@@ -131,14 +131,27 @@ pub(super) struct Graph<'a> {
     missing: Vec<MissingEdge<'a>>,
     service_scopes: BTreeMap<usize, usize>,
     scope_rejections: Vec<BTreeSet<Edge>>,
+    reverse_rejections: BTreeMap<Edge, Rc<BTreeSet<usize>>>,
+    reverse_contexts: Rc<RefCell<ReverseContexts>>,
 }
 
 type Edge = (usize, &'static str, usize);
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Traversal {
+    scope: usize,
+    blocked: Option<Rc<BTreeSet<usize>>>,
+}
+
+#[derive(Clone, Default)]
+struct ReverseContexts {
+    ids: BTreeMap<Traversal, usize>,
+    values: Vec<Traversal>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct VertexLayout {
     vertices: usize,
-    scopes: usize,
 }
 
 impl VertexLayout {
@@ -146,8 +159,7 @@ impl VertexLayout {
         if index < self.vertices {
             (index, 0)
         } else {
-            let offset = index - self.vertices;
-            (offset / self.scopes, offset % self.scopes + 1)
+            (index % self.vertices, index / self.vertices)
         }
     }
 
@@ -155,13 +167,8 @@ impl VertexLayout {
         self.position(index).0
     }
 
-    pub(super) fn span(self) -> usize {
-        self.views(self.vertices).start
-    }
-
-    fn views(self, origin: usize) -> Range<usize> {
-        let start = self.vertices + origin * self.scopes;
-        start..start + self.scopes
+    fn index(self, origin: usize, context: usize) -> usize {
+        origin + context * self.vertices
     }
 }
 
@@ -330,6 +337,7 @@ impl<'a> Graph<'a> {
     }
 
     fn install_scopes(&mut self, scopes: Vec<(usize, BTreeSet<Edge>)>) {
+        self.reverse_contexts = Rc::default();
         let mut equivalent = BTreeMap::new();
         for (service, mut rejected) in scopes {
             rejected.retain(|&edge| {
@@ -351,6 +359,10 @@ impl<'a> Graph<'a> {
         self.scope_rejections
             .resize_with(equivalent.len(), BTreeSet::new);
         for (rejected, scope) in equivalent {
+            for &edge in &rejected {
+                let _ =
+                    Rc::make_mut(self.reverse_rejections.entry(edge).or_default()).insert(scope);
+            }
             self.scope_rejections[scope - 1] = rejected;
         }
     }
@@ -520,32 +532,97 @@ impl<'a> Graph<'a> {
         evidence: Evidence,
     ) -> impl Iterator<Item = usize> + 'b {
         let layout = self.vertex_layout();
-        let (origin, mut scope) = layout.position(index);
+        let (origin, mut context) = layout.position(index);
         if self.nodes[origin].kind == "service" {
-            scope = self.service_scopes.get(&origin).copied().unwrap_or(0);
+            context = self.service_scope(origin);
         }
-        let scoped_rejections = scope.checked_sub(1).map(|i| &self.scope_rejections[i]);
+        let traversal = self.traversal(context);
+        let scoped_rejections = traversal
+            .scope
+            .checked_sub(1)
+            .map(|i| &self.scope_rejections[i]);
         self.nodes[origin]
             .edges(reverse)
             .iter()
-            .filter(move |&&(label, next)| {
+            .filter_map(move |&(label, next)| {
                 let edge = if reverse {
                     (next, label, origin)
                 } else {
                     (origin, label, next)
                 };
-                is_selected_label(label, labels)
-                    && (evidence.include_excluded_edges
-                        || (!self.uncertain_edges.contains(&edge)
-                            && scoped_rejections.is_none_or(|set| !set.contains(&edge))))
-            })
-            .map(move |&(_, next)| {
-                if scope == 0 || self.nodes[next].kind == "service" {
-                    next
-                } else {
-                    layout.views(next).start + scope - 1
+                if !is_selected_label(label, labels)
+                    || (!evidence.include_excluded_edges
+                        && (self.uncertain_edges.contains(&edge)
+                            || scoped_rejections.is_some_and(|set| set.contains(&edge))))
+                {
+                    return None;
                 }
+                if self.nodes[next].kind == "service" {
+                    return (!reverse
+                        || evidence.include_excluded_edges
+                        || traversal
+                            .blocked
+                            .as_ref()
+                            .is_none_or(|set| !set.contains(&self.service_scope(next))))
+                    .then_some(next);
+                }
+                let next_context = if reverse
+                    && !evidence.include_excluded_edges
+                    && let Some(blocked) = self.reverse_rejections.get(&edge)
+                {
+                    self.defer_reverse_exclusions(&traversal, context, blocked)
+                } else {
+                    context
+                };
+                Some(layout.index(next, next_context))
             })
+    }
+
+    fn service_scope(&self, service: usize) -> usize {
+        self.service_scopes.get(&service).copied().unwrap_or(0)
+    }
+
+    fn traversal(&self, context: usize) -> Traversal {
+        if context <= self.scope_rejections.len() {
+            Traversal {
+                scope: context,
+                blocked: None,
+            }
+        } else {
+            self.reverse_contexts.borrow().values[context - self.scope_rejections.len() - 1].clone()
+        }
+    }
+
+    // The destination of a reverse walk is not known at the rejected edge.
+    // Keep just the affected scope IDs on the path until a service is reached.
+    fn defer_reverse_exclusions(
+        &self,
+        traversal: &Traversal,
+        context: usize,
+        blocked: &Rc<BTreeSet<usize>>,
+    ) -> usize {
+        let blocked = if let Some(previous) = &traversal.blocked {
+            if blocked.is_subset(previous) {
+                return context;
+            }
+            Rc::new(previous.union(blocked).copied().collect())
+        } else {
+            Rc::clone(blocked)
+        };
+        let next = Traversal {
+            scope: traversal.scope,
+            blocked: Some(blocked),
+        };
+        let mut contexts = self.reverse_contexts.borrow_mut();
+        let id = self.scope_rejections.len() + contexts.values.len() + 1;
+        match contexts.ids.entry(next.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let _ = entry.insert(id);
+                contexts.values.push(next);
+                id
+            }
+        }
     }
 
     // Scoped vertices share their original shape and adjacency. The context
@@ -553,7 +630,6 @@ impl<'a> Graph<'a> {
     pub(super) fn vertex_layout(&self) -> VertexLayout {
         VertexLayout {
             vertices: self.nodes.len(),
-            scopes: self.scope_rejections.len(),
         }
     }
 
@@ -571,10 +647,6 @@ impl<'a> Graph<'a> {
 
     pub(super) fn has_scopes(&self) -> bool {
         !self.scope_rejections.is_empty()
-    }
-
-    pub(super) fn scope_views(&self, origin: usize) -> Range<usize> {
-        self.vertex_layout().views(origin)
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {
