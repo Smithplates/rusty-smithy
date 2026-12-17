@@ -1,5 +1,7 @@
 //! Smithy 2.0 effective trait values across assembly and interchange.
 
+use std::fmt::Write;
+
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Severity, assemble, assemble_with_diagnostics,
 };
@@ -132,7 +134,24 @@ fn matches_java_severities_for_trait_fields_and_omitted_map() {
 #[test_case("@trait list t { member: E }\nenum E { A = \"x\"\n}\n@t([\"A\"])", "enum value"; "string enum wire value")]
 #[test_case("@trait @range(max: 1.000000000000000001) bigDecimal t\n@t(1.000000000000000002)", "range max"; "decimal precision")]
 #[test_case("@trait @range(min: -1e100000000000000000000) bigDecimal t\n@t(-1e100000000000000000001)", "range min"; "huge negative magnitude")]
-#[test_case("@trait structure t { @range(min:0) v: Num }\n@range(max:2) integer Num\n@t(v:3)", "range max"; "member and target constraints")]
+#[test_case("@trait structure t { v: Num }\n@range(max:2) integer Num\n@t(v:3)", "range max"; "target range fallback")]
+#[test_case("@trait structure t { @range(min:0) v: Num }\n@range(min:-2) integer Num\n@t(v:-1)", "range min 0"; "member range rejects")]
+#[test_case("@trait @range(max:\"9223372036854775808\") bigInteger t\n@t(\"9223372036854775809\")", "range max 9223372036854775808"; "quoted integer exact bound")]
+#[test_case("@trait @range(max:1.234567890123456789) bigDecimal t\n@t(\"1.234567890123456790\")", "range max"; "quoted decimal exact bound")]
+#[test_case("@trait bigInteger t\n@t(\"1.0\")", "expected bigInteger"; "quoted integer rejects decimal")]
+#[test_case("@trait bigDecimal t\n@t(\"1e+\")", "expected bigDecimal"; "quoted decimal rejects incomplete exponent")]
+#[test_case("@trait blob t\n@t(\"not base64!\")", "invalid Base64"; "blob alphabet")]
+#[test_case("@trait blob t\n@t(\"AA=\")", "invalid Base64"; "blob partial padding")]
+#[test_case("@trait @length(max:1) blob t\n@t(\"AAA=\")", "length max 1, found 2"; "blob byte count")]
+#[test_case("@trait @range(max:1) float t\n@t(\"Infinity\")", "range max 1"; "positive infinity exceeds maximum")]
+#[test_case("@trait @range(min:0) double t\n@t(\"-Infinity\")", "range min 0"; "negative infinity below minimum")]
+#[test_case("@trait @range(min:0 max:1) double t\n@t(\"NaN\")", "range requires an ordered number"; "NaN cannot satisfy bounds")]
+#[test_case("@trait @pattern(\"^ok$\") string t\n@t(\"no\")", "does not match pattern"; "pattern mismatch")]
+#[test_case("@trait structure t { @length(max:2) v: Text }\n@pattern(\"^ok$\") string Text\n@t(v:\"no\")", "does not match pattern"; "unrelated member constraint preserves target pattern")]
+#[test_case("@trait @uniqueItems list t { member: BigDecimal }\n@t([1.0, \"1e0\"])", "$[1]: duplicate item"; "numeric value equality")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([-0.5, \"1969-12-31T23:59:59.500Z\"])", "$[1]: duplicate item"; "timestamp value equality")]
+#[test_case("@trait @uniqueItems list t { member: Blob }\n@t([\"AA==\", \"AB\"])", "$[1]: duplicate item"; "blob value equality")]
+#[test_case("@trait @uniqueItems list t { member: Row }\nstructure Row { n: BigDecimal s: String }\n@t([{n: 1.0, s:\"x\"}, {s:\"x\", n:1e0}])", "$[1]: duplicate item"; "aggregate value equality")]
 fn rejects_invalid_values(body: &str, reason: &str) {
     let source = format!("{HEADER}{body} string S");
     let doc = parse_document(&source).unwrap();
@@ -152,11 +171,120 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("@trait @sparse map t { key: String value: Boolean }\n@t(a:null)"; "sparse map")]
 #[test_case("@trait @length(max:1) string t\n@t(\"🌷\")"; "unicode scalar length")]
 #[test_case("@trait @range(min:-2.5 max:-2.5) bigDecimal t\n@t(-25e-1)"; "inclusive decimal bounds")]
+#[test_case("@trait structure t { @range(min:0) v: Num }\n@range(max:2) integer Num\n@t(v:3)"; "member range replaces whole target range")]
+#[test_case("@trait structure t { @range(min:0) v: Num }\n@range(min:1) integer Num\n@t(v:0)"; "member range replaces matching target bound")]
+#[test_case("@trait @range(min:\"9223372036854775808\") bigInteger t\n@t(\"9223372036854775808\")"; "quoted integer")]
+#[test_case("@trait @range(max:\"1.234567890123456789\") bigDecimal t\n@t(\"1.2345678901234567890\")"; "quoted decimal")]
+#[test_case("@trait @length(min:1 max:1) blob t\n@t(\"AA==\")"; "one decoded blob byte")]
+#[test_case("@trait @length(max:1) blob t\n@t(\"AA\")"; "unpadded blob")]
+#[test_case("@trait @range(min:0) float t\n@t(\"Infinity\")"; "positive infinity satisfies minimum")]
+#[test_case("@trait @range(max:0) double t\n@t(\"-Infinity\")"; "negative infinity satisfies maximum")]
+#[test_case("@trait double t\n@t(\"NaN\")"; "unconstrained NaN")]
+#[test_case("@trait @pattern(\"ok\") string t\n@t(\"!ok!\")"; "pattern substring")]
+#[test_case(r#"@trait @pattern("^(a)\\1$") string t
+@t("aa")"#; "ECMAScript backreference")]
+#[test_case("@trait structure t { @pattern(\"^no$\") v: Text }\n@pattern(\"^ok$\") string Text\n@t(v:\"no\")"; "member pattern replaces target pattern")]
+#[test_case("@trait @uniqueItems list t { member: BigDecimal }\n@t([\"1.000000000000000001\", \"1.000000000000000002\"])"; "unique exact decimals")]
 #[test_case("@trait structure t { child: Child }\nstructure Child { child: Child }\n@t(child:{child:{}})"; "finite recursive value")]
 fn accepts_valid_values(body: &str) {
     let doc = parse_document(&format!("{HEADER}{body} string S")).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
     assert!(model.traits.contains_key("example.schema#S"));
+}
+
+#[test_case("@discriminated", "@discriminated(\"__type\")"; "omitted first")]
+#[test_case("@discriminated(\"__type\")", "@discriminated(null)"; "explicit first")]
+fn discriminator_normalizes_before_merge(first: &str, second: &str) {
+    let source = format!("{HEADER}structure V {{}}\n{first} union U {{ a: V }}\napply U {second}");
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("input", &doc)]).unwrap();
+    assert_eq!(
+        model.traits["example.schema#U"]["smithy.api#discriminated"],
+        MetadataValue::String("__type".into())
+    );
+    let json = to_json_ast(&model).unwrap().replace("\"__type\"", "null");
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let doc = parse_document(&idl["example.schema.smithy"]).unwrap();
+    assert_eq!(assemble(&[("round-trip", &doc)]).unwrap(), model);
+}
+
+#[test]
+fn reports_duplicate_at_the_contributing_apply() {
+    let first = parse_document(&format!(
+        "{HEADER}@trait @uniqueItems list t {{ member: String }}\n@t([\"one\"]) string S"
+    ))
+    .unwrap();
+    let source = format!("{HEADER}apply S @t([\"two\", \"one\"])");
+    let second = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("first", &first), ("second", &second)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics)
+    };
+    assert!(report.model.is_none());
+    assert_eq!(finding.primary.source, "second");
+    assert_eq!(
+        &source[finding.primary.span.clone()],
+        "@t([\"two\", \"one\"])"
+    );
+    assert!(finding.kind.to_string().contains("$[2]: duplicate item"));
+}
+
+#[test]
+fn reports_invalid_pattern_without_an_application() {
+    let doc = parse_document(&format!("{HEADER}@pattern(\"[\") string Text")).unwrap();
+    let error = assemble(&[("input", &doc)]).unwrap_err();
+    assert!(error.to_string().contains("invalid pattern"));
+}
+
+#[test_case("example.schema#n", "\"9223372036854775808\"", "\"9223372036854775809\"", "range max"; "quoted bound")]
+#[test_case("example.schema#b", "\"AA==\"", "\"!\"", "invalid Base64"; "blob encoding")]
+#[test_case("example.schema#f", "0", "\"Infinity\"", "range max"; "special float")]
+#[test_case("example.schema#p", "\"ok\"", "\"no\"", "does not match pattern"; "pattern")]
+#[test_case("smithy.api#auth", "[\"smithy.api#noAuth\"]", "[\"smithy.api#noAuth\",\"smithy.api#noAuth\"]", "duplicate item"; "prelude uniqueness")]
+fn interchange_checks_constraints(id: &str, valid: &str, invalid: &str, reason: &str) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+        "example.schema#n":{{"type":"bigInteger","traits":{{"smithy.api#trait":{{}},"smithy.api#range":{{"max":"9223372036854775808"}}}}}},
+        "example.schema#b":{{"type":"blob","traits":{{"smithy.api#trait":{{}}}}}},
+        "example.schema#f":{{"type":"float","traits":{{"smithy.api#trait":{{}},"smithy.api#range":{{"max":1}}}}}},
+        "example.schema#p":{{"type":"string","traits":{{"smithy.api#trait":{{}},"smithy.api#pattern":"^ok$"}}}},
+        "example.schema#S":{{"type":"service","version":"1","traits":{{"{id}":VALUE}}}}
+        }}}}"#
+    );
+    let model = from_json_ast(&json.replace("VALUE", valid)).unwrap();
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+    let error = from_json_ast(&json.replace("VALUE", invalid)).unwrap_err();
+    assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn validates_wide_objects_and_orders_unknown_fields() {
+    let mut source = format!("{HEADER}@trait structure t {{\nzLast: String\naFirst: String\n");
+    for i in 0..1024 {
+        writeln!(source, "f{i}: String").unwrap();
+    }
+    source.push_str("}\n@t(\n");
+    for i in 0..1024 {
+        writeln!(source, "f{i}: \"ok\"").unwrap();
+    }
+    let clean = parse_document(&format!("{source}) string S")).unwrap();
+    let model = assemble(&[("wide", &clean)]).unwrap();
+    model.validate_trait_values().unwrap();
+    source.push_str("zUnknown: 1, zLast: 1, aUnknown: 1, aFirst: 1) string S");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("wide", &doc)]);
+    let paths: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| match &finding.kind {
+            DiagnosticKind::InvalidTraitValue { reason, .. } => reason.split_once(':').unwrap().0,
+            DiagnosticKind::UnknownTraitField(_, _, path) => path,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(paths, ["$.zLast", "$.aFirst", "$.aUnknown", "$.zUnknown"]);
 }
 
 #[test]

@@ -1,12 +1,20 @@
 //! Validate effective trait nodes against user definitions and the private prelude graph.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+
+use rusty_smithy_parser::is_valid_number;
+
+mod equality;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
     ResolvedMember, Traits, defaults, metadata, prelude, traits::Origins,
 };
+
+const PATTERN: &str = "smithy.api#pattern";
+const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
 struct Catalog {
     members: BTreeMap<String, Vec<ResolvedMember>>,
@@ -34,6 +42,15 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     }
     Catalog { members, traits }
 });
+
+/// Substitute the prelude discriminator for an omitted `discriminated` argument.
+#[must_use]
+pub fn normalize_trait_value(id: &str, value: Value) -> Value {
+    if id == "smithy.api#discriminated" && value == Value::Null {
+        return CATALOG.traits[id][defaults::ID].clone();
+    }
+    value
+}
 
 fn decode(text: &str) -> Traits {
     fn node(json: serde_json::Value) -> Value {
@@ -195,21 +212,33 @@ impl<E> Visitor<'_, E> {
         if depth > rusty_smithy_ast::MAX_NODE_DEPTH {
             return self.invalid(format!("{path}: excessive node nesting"));
         }
-        let valid = match shape.kind {
-            "list" => matches!(value, Value::Array(_)),
-            "map" | "structure" | "union" => matches!(value, Value::Object(_)),
-            "enum" | "intEnum" => self.model.matches_enum(id, shape.members, value),
-            "document" => return Ok(()),
-            kind => defaults::is_scalar_value(kind, value),
+        let valid = match (shape.kind, value) {
+            ("list", _) => matches!(value, Value::Array(_)),
+            ("map" | "structure" | "union", _) => matches!(value, Value::Object(_)),
+            ("enum" | "intEnum", _) => self.model.matches_enum(id, shape.members, value),
+            ("document", _) => return Ok(()),
+            ("bigInteger" | "bigDecimal", Value::String(text)) => {
+                is_valid_number(text)
+                    && (shape.kind == "bigDecimal" || !text.contains(['.', 'e', 'E']))
+            }
+            (kind, _) => defaults::is_scalar_value(kind, value),
         };
         if !valid {
             return self.invalid(format!("{path}: expected {} value for {id}", shape.kind));
         }
-        if let Some(reason) = member
-            .and_then(|traits| constraint_error(shape.kind, traits, value))
-            .or_else(|| constraint_error(shape.kind, shape.traits, value))
-        {
+        let effective = |id| {
+            member
+                .and_then(|traits| traits.get(id))
+                .or_else(|| shape.traits.get(id))
+        };
+        if let Some(reason) = constraint_error(shape.kind, value, effective) {
             self.invalid(format!("{path}: {reason}"))?;
+        }
+        if id == PATTERN
+            && let Value::String(pattern) = value
+            && let Err(error) = compile_pattern(pattern)
+        {
+            self.invalid(format!("{path}: invalid pattern {pattern:?}: {error}"))?;
         }
         match value {
             Value::Array(items) => {
@@ -218,6 +247,14 @@ impl<E> Visitor<'_, E> {
                         self.index = Some(i);
                     }
                     self.collection(&shape, "member", item, &format!("{path}[{i}]"), depth)?;
+                }
+                if effective(UNIQUE_ITEMS).is_some()
+                    && let Some(index) = self.model.duplicate_item(&shape, items)
+                {
+                    if depth == 0 {
+                        self.index = Some(index);
+                    }
+                    self.invalid(format!("{path}[{index}]: duplicate item"))?;
                 }
             }
             Value::Object(entries) if shape.kind == "map" => {
@@ -272,11 +309,14 @@ impl<E> Visitor<'_, E> {
         if union && entries.len() != 1 {
             return self.invalid(format!("{path}: union requires exactly one member"));
         }
+        let mut recognized = 0;
         for member in shape.members {
             let name = &member.name;
             let traits = self.model.schema_traits(&format!("{}${name}", shape.id));
             let required = traits.contains_key("smithy.api#required");
-            match entries.get(name) {
+            let supplied = entries.get(name);
+            recognized += usize::from(supplied.is_some());
+            match supplied {
                 None if required => {
                     self.invalid(format!("{path}: missing required member {name}"))?;
                 }
@@ -293,8 +333,12 @@ impl<E> Visitor<'_, E> {
                 None => {}
             }
         }
+        if recognized == entries.len() {
+            return Ok(());
+        }
+        let names: BTreeSet<_> = shape.members.iter().map(|member| &member.name).collect();
         for name in entries.keys() {
-            if !shape.members.iter().any(|m| m.name == *name) {
+            if !names.contains(name) {
                 if union {
                     self.invalid(format!("{path}.{name}: unknown union member"))?;
                 } else {
@@ -313,35 +357,76 @@ impl<E> Visitor<'_, E> {
     }
 }
 
-fn constraint_error(kind: &str, traits: &Traits, value: &Value) -> Option<String> {
-    let constraint = if matches!(value, Value::Number(_)) {
-        "smithy.api#range"
-    } else {
-        "smithy.api#length"
+fn constraint_error<'a>(
+    kind: &str,
+    value: &Value,
+    effective: impl Fn(&'static str) -> Option<&'a Value>,
+) -> Option<String> {
+    let length = match (kind, value) {
+        ("blob", Value::String(text)) => match defaults::base64_len(text) {
+            Some(length) => Some(length),
+            None => return Some("invalid Base64 blob".into()),
+        },
+        ("string", Value::String(text)) => {
+            if let Some(Value::String(pattern)) = effective(PATTERN)
+                && let Ok(regex) = compile_pattern(pattern)
+                && regex.find(text).is_none()
+            {
+                return Some(format!("does not match pattern {pattern:?}"));
+            }
+            effective("smithy.api#length").map(|_| text.chars().count())
+        }
+        ("list", Value::Array(items)) => Some(items.len()),
+        ("map", Value::Object(entries)) => Some(entries.len()),
+        _ => None,
     };
-    let Value::Object(bounds) = traits.get(constraint)? else {
+    if let Some(length) = length {
+        return bound_error(
+            "smithy.api#length",
+            effective("smithy.api#length")?,
+            &length.to_string(),
+        );
+    }
+    let bounds = effective("smithy.api#range")?;
+    if !matches!(
+        kind,
+        "byte" | "short" | "integer" | "long" | "float" | "double" | "bigInteger" | "bigDecimal"
+    ) {
+        return None;
+    }
+    bound_error("smithy.api#range", bounds, node_text(value)?)
+}
+
+fn compile_pattern(pattern: &str) -> Result<regress::Regex, regress::Error> {
+    regress::Regex::with_flags(pattern, "u")
+}
+
+fn node_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::Number(text) | Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<String> {
+    let Value::Object(bounds) = bounds else {
         return None;
     };
-    let length;
-    let actual = if let Value::Number(n) = value {
-        n
-    } else {
-        length = match value {
-            Value::String(s) if kind == "blob" => s.len(),
-            Value::String(s) => s.chars().count(),
-            Value::Array(items) => items.len(),
-            Value::Object(entries) => entries.len(),
-            _ => return None,
-        }
-        .to_string();
-        &length
-    };
-    for (name, invalid) in [
-        ("min", std::cmp::Ordering::Less),
-        ("max", std::cmp::Ordering::Greater),
-    ] {
-        if let Some(Value::Number(limit)) = bounds.get(name)
-            && metadata::compare_numbers(actual, limit) == invalid
+    if actual == "NaN" {
+        return Some(format!(
+            "{constraint} requires an ordered number, found NaN"
+        ));
+    }
+    for (name, invalid) in [("min", Ordering::Less), ("max", Ordering::Greater)] {
+        if let Some(limit) = bounds
+            .get(name)
+            .and_then(node_text)
+            .filter(|s| is_valid_number(s))
+            && match actual {
+                "Infinity" => invalid == Ordering::Greater,
+                "-Infinity" => invalid == Ordering::Less,
+                _ => metadata::compare_numbers(actual, limit) == invalid,
+            }
         {
             return Some(format!("{constraint} {name} {limit}, found {actual}"));
         }

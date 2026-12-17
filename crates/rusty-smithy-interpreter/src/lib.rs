@@ -32,6 +32,7 @@ pub use entity::{EntityRef, ResolvedResource, ResolvedService};
 pub use enums::{ENUM_VALUE, EnumValues, UNIT};
 pub use metadata::MetadataValue;
 pub use operation::ResolvedOperation;
+pub use schema::normalize_trait_value;
 
 /// Effective applications keyed by absolute trait ID.
 pub type Traits = BTreeMap<String, MetadataValue>;
@@ -212,6 +213,10 @@ impl ResolvedShape {
             | Self::Union(fields) => fields,
         }
     }
+
+    fn has_member(&self, name: &str) -> bool {
+        self.members().iter().any(|member| member.name == name)
+    }
 }
 
 /// A member and its absolute target.
@@ -264,9 +269,9 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, imports, mixin dependencies, traits, member
-/// targets, mixin expansion, enum values, indexes, aggregates, defaults, trait values,
-/// entities, then metadata.
+/// Findings follow declaration indexing, imports, mixin dependencies, traits, shape
+/// resolution, mixin expansion, enum values, indexes, aggregates, defaults, trait
+/// values, entities, declared trait conflicts, then metadata.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -394,30 +399,33 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         },
         ordered: Vec::new(),
     };
-    resolver.model.inherit_shape_traits(&order, &mixins);
+    // Keep direct origins for schema validation, which reports each application once.
+    let mut effective_origins = mixins::TraitOrigins::new(&origins);
+    mixins::inherit_shape_traits(
+        &mut resolver.model.traits,
+        &order,
+        &mixins,
+        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+        &mut effective_origins,
+    );
     applications.check_definitions(&resolver.model, emit)?;
-    let mut invalid_io = std::collections::BTreeSet::new();
-    resolve_shapes(
-        files,
-        bindings,
-        &mut resolver,
-        &mut entities,
-        &mut |diagnostic| {
-            if let DiagnosticKind::InvalidOperationTarget { target, .. } = &diagnostic.kind {
-                let _ = invalid_io.insert(target.clone());
-            }
-            emit(diagnostic)
-        },
-    )?;
+    let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
     let mut model = resolver.model;
-    mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
+    mixins::expand(
+        &mut model,
+        &order,
+        &mixins,
+        &declarations,
+        &mut effective_origins,
+        emit,
+    )?;
     model.check_enums(&resolver.ordered, &origins, emit)?;
     model.check_indexes(&declarations, &origins, emit)?;
     model.check_aggregates(&resolver.ordered, emit)?;
     model.check_defaults(&resolver.ordered, &origins, emit)?;
     model.check_trait_values(&origins, emit)?;
     entities.check(&model, &declarations, emit)?;
-    model.check_conflicts(&origins, &declarations, &invalid_io, emit)?;
+    model.check_conflicts(&effective_origins, &declarations, &io_uses, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)
 }
@@ -428,7 +436,7 @@ fn resolve_shapes<'a, E>(
     resolver: &mut target::Resolver<'a, '_>,
     entities: &mut entity::Locations,
     emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
+) -> Result<operation::IoUses, E> {
     let declarations = resolver.declarations;
     let mut io_uses = operation::IoUses::default();
     for (&(source, document), imports) in files.iter().zip(bindings) {
@@ -501,7 +509,7 @@ fn resolve_shapes<'a, E>(
             }
         }
     }
-    Ok(())
+    Ok(io_uses)
 }
 
 fn namespace(document: &Document) -> &str {

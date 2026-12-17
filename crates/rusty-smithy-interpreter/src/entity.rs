@@ -188,23 +188,27 @@ impl Locations {
         declarations: &Declarations<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        model.check_entities(&mut |id, role, target, kind| {
-            let declaration = &declarations[id];
-            let primary = self.0[id]
-                .get(&(role, target.to_owned()))
-                .cloned()
-                .unwrap_or_else(|| {
-                    SourceRange::new(declaration.source, &declaration.shape.name.span)
-                });
-            let related = declarations
-                .get(target)
-                .map(|d| SourceRange::new(d.source, &d.shape.name.span));
-            emit(Diagnostic {
-                kind,
-                primary,
-                related,
-            })
-        })
+        // IDL relationships can name declarations, but not generated inline collections.
+        model.check_entities(
+            |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+            &mut |id, role, target, kind| {
+                let declaration = &declarations[id];
+                let primary = self.0[id]
+                    .get(&(role, target.to_owned()))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        SourceRange::new(declaration.source, &declaration.shape.name.span)
+                    });
+                let related = declarations
+                    .get(target)
+                    .map(|d| SourceRange::new(d.source, &d.shape.name.span));
+                emit(Diagnostic {
+                    kind,
+                    primary,
+                    related,
+                })
+            },
+        )
     }
 }
 
@@ -216,10 +220,17 @@ impl Model {
     /// # Errors
     /// Returns the first invalid relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        self.check_entities(&mut |_, _, _, kind| Err(kind))
+        self.check_entities(
+            |id| self.shapes.get(id).map(ResolvedShape::keyword),
+            &mut |_, _, _, kind| Err(kind),
+        )
     }
 
-    fn check_entities<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+    fn check_entities<E>(
+        &self,
+        keyword: impl Fn(&str) -> Option<&'static str>,
+        report: &mut Report<'_, E>,
+    ) -> Result<(), E> {
         for (id, shape) in &self.shapes {
             if let Some(entity) = shape.entity() {
                 let relationships = entity.relationships();
@@ -231,8 +242,7 @@ impl Model {
                     continue;
                 }
                 for (role, target) in relationships {
-                    let keyword = self.shapes.get(target).map(ResolvedShape::keyword);
-                    if let Err(kind) = self.check_relationship(role, target, keyword) {
+                    if let Err(kind) = self.check_relationship(role, target, keyword(target)) {
                         report(id, role, target, kind)?;
                     }
                 }
