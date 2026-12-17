@@ -183,7 +183,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             complete &= !rejected;
             members.push(ResolvedMember {
                 name: name.into(),
-                target: if rejected { String::new() } else { id },
+                target: id,
             });
         }
         let shape = if second.is_some() {

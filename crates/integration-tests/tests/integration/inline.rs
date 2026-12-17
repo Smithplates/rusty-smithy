@@ -324,6 +324,52 @@ fn unresolved_value_keeps_map_key_validation(text: &str, key: &str) {
     assert_eq!(&input[invalid.primary.span.clone()], key);
 }
 
+#[test_case("map M { key: O, value: String }", &[]; "named map")]
+#[test_case("structure S { field: {O: String} }", &["{O: String}"]; "inline map")]
+#[test_case("structure S { field: {O: String} }\nstring _Syntheticmap_texample_hO_tsmithy_dapi_hString", &["{O: String}"]; "rejected map does not reserve an ID")]
+fn rejected_operation_key_keeps_map_key_validation(body: &str, targets: &[&str]) {
+    let input = format!("// café\n$version: \"2.1\"\nnamespace example\noperation O {{}}\n{body}");
+    let doc = fixture(&input, targets);
+    let files = [("input", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let [resolution, invalid] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected resolution and map key errors: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        resolution.kind,
+        DiagnosticKind::InvalidMemberTarget("example#O".into())
+    );
+    assert_eq!(
+        invalid.kind,
+        DiagnosticKind::InvalidMapKey("example#O".into())
+    );
+    assert_eq!(&input[resolution.primary.span.clone()], "O");
+    assert_eq!(resolution.primary, invalid.primary);
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.message, resolution.kind.to_string());
+    assert_eq!(strict.span, resolution.primary.span);
+}
+
+#[test]
+fn unresolved_inline_key_cannot_target_a_generated_shape() {
+    let map = "{_Syntheticlist_tsmithy_dapi_hString: String}";
+    let input = format!("namespace example\nstructure S {{ list: [String], map: {map} }}");
+    let doc = fixture(&input, &["[String]", map]);
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected only resolution error: {:?}", report.diagnostics);
+    };
+    assert_eq!(
+        error.kind,
+        DiagnosticKind::UnknownTarget("example#_Syntheticlist_tsmithy_dapi_hString".into())
+    );
+}
+
 #[test_case("structure S { field: {[Missing]: String} }", "{[Missing]: String}", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "[Missing]", "list"; "inline map with failed list key")]
 #[test_case("map M { key: [Missing], value: String }", "[Missing]", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "[Missing]", "list"; "named map with failed list key")]
 #[test_case("map M { key: {String: [Missing]}, value: String }", "{String: [Missing]}", "Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()), "{String: [Missing]}", "map"; "named map with nested failed map key")]
