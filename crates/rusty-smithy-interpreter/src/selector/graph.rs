@@ -59,8 +59,12 @@ fn enum_definition(member: &Vertex<'_>, recovery: Option<&super::Recovery<'_>>) 
     Some(Value::Object(fields))
 }
 
-pub(super) fn is_enum(kind: &str) -> bool {
+fn is_enum(kind: &str) -> bool {
     matches!(kind, "enum" | "intEnum")
+}
+
+pub(super) fn requires_members(kind: &str) -> bool {
+    is_enum(kind) || matches!(kind, "list" | "map" | "union")
 }
 
 fn has_member_targets(kind: &str) -> bool {
@@ -309,7 +313,7 @@ impl<'a> Graph<'a> {
         if let Some(recovery) = recovery {
             for &id in recovery.unavailable_mixins {
                 if let Some(&index) = graph.ids.get(id)
-                    && is_enum(graph.nodes[index].kind)
+                    && requires_members(graph.nodes[index].kind)
                     && graph.nodes[index]
                         .neighbors(false, &["member"])
                         .next()
@@ -338,26 +342,23 @@ impl<'a> Graph<'a> {
             }
         }
         graph.link_declared(recovery.map(|r| r.missing_members));
-        graph.index_eligible_traits();
+        graph.index_eligible_traits(0);
         graph
     }
 
     // Parse each definition once and share the allowed keys across open
     // vertices with the same owner and known member presence.
-    fn index_eligible_traits(&mut self) {
-        if self.open_trait_sources.is_empty() {
+    fn index_eligible_traits(&mut self, first_source: usize) {
+        let sources = &self.open_trait_sources[first_source..];
+        if sources.is_empty() {
             return;
         }
         let mut groups = BTreeMap::<_, (Vec<usize>, HashSet<String>)>::new();
-        for &i in &self.open_trait_sources {
+        for &i in sources {
             let node = &self.nodes[i];
-            let owner = node
-                .neighbors(true, &["member"])
-                .next()
-                .map(|j| self.nodes[j].kind);
             let kind = Kind {
                 name: node.kind,
-                owner,
+                owner: self.member_owner_kind(node),
                 has_members: node.neighbors(false, &["member"]).next().is_some(),
             };
             let (indices, _) = groups.entry(kind).or_default();
@@ -388,6 +389,13 @@ impl<'a> Graph<'a> {
         }
     }
 
+    pub(super) fn member_owner_kind(&self, member: &Vertex<'_>) -> Option<&'static str> {
+        member
+            .neighbors(true, &["member"])
+            .next()
+            .map(|i| self.nodes[i].kind)
+    }
+
     fn is_trait_definition(&self, index: usize) -> bool {
         // Definitions are collected in vertex order.
         self.trait_definitions.binary_search(&index).is_ok()
@@ -408,8 +416,13 @@ impl<'a> Graph<'a> {
             &[]
         };
         candidates.iter().copied().filter(move |&other| {
-            let (source, definition) = if reverse { (other, index) } else { (index, other) };
-            matches!(&self.nodes[definition].id, VertexId::Known(id) if self.nodes[source].may_inherit(id))
+            let (source, definition) = if reverse {
+                (other, index)
+            } else {
+                (index, other)
+            };
+            matches!(&self.nodes[definition].id, VertexId::Known(id)
+                if !self.nodes[source].requires_trait(id) && self.nodes[source].may_inherit(id))
         })
     }
 
@@ -520,7 +533,7 @@ impl<'a> Graph<'a> {
             if label == "mixin" && self.nodes[dest].required_trait.is_none() {
                 self.open_trait_sources.push(dest);
                 self.require_trait(dest, crate::mixins::MIXIN);
-                if is_enum(self.nodes[dest].kind) {
+                if requires_members(self.nodes[dest].kind) {
                     self.link_inherited_member(dest, target);
                 }
             }
@@ -539,9 +552,9 @@ impl<'a> Graph<'a> {
             };
             let kind = self.nodes[owner].kind;
             let inherited: &[&str] = match kind {
-                "structure" | "union" | "list" | "map" => &["member"],
-                "enum" | "intEnum"
-                    if self.nodes[owner]
+                "structure" => &["member"],
+                _ if requires_members(kind)
+                    && self.nodes[owner]
                         .neighbors(false, &["member"])
                         .any(|i| matches!(self.nodes[i].id, VertexId::Known(_))) =>
                 {
@@ -560,15 +573,20 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+        // A possible member must not make the owner's nonemptiness definite.
+        graph.index_eligible_traits(self.open_trait_sources.len());
         (graph.nodes.len() != self.nodes.len()).then_some(graph)
     }
 
     fn link_inherited_member(&mut self, owner: usize, id: &str) {
         let member = self.placeholder(VertexId::InheritedMember(id.into()), target_kind("member"));
         self.link(owner, "member", member);
+        self.open_trait_sources.push(member);
         if has_member_targets(self.nodes[owner].kind) {
             let target = self.placeholder(VertexId::Anonymous, target_kind(""));
             self.link(member, "", target);
+        } else {
+            self.require_trait(member, ENUM_VALUE);
         }
     }
 
