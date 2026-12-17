@@ -144,7 +144,7 @@ impl Parser<'_> {
         let adjacent = self.adjacent_documentation;
         let had_control_error = self.control_error.is_some();
         let mut choices = self.alternatives.remove(&start).unwrap_or_default();
-        let mut first_error = None;
+        let mut first_failure: Option<(ParseError, Option<ParseError>)> = None;
         let mut retries = 0;
         loop {
             let result = parse(self, &mut choices).and_then(|value| {
@@ -158,6 +158,12 @@ impl Parser<'_> {
             });
             let error = match result {
                 Ok(value) => {
+                    if !had_control_error
+                        && self.control_error.is_some()
+                        && let Some((error, deferred)) = first_failure
+                    {
+                        self.control_error = Some(deferred.unwrap_or(error));
+                    }
                     if choices.alternative.is_some()
                         || !choices.deferred.is_empty()
                         || !choices.splits.is_empty()
@@ -169,17 +175,25 @@ impl Parser<'_> {
                 Err(error) => error,
             };
             if retries == MAX_RETRIES || !choices.retry() {
-                return Err(first_error.unwrap_or(error));
+                if let Some((first, deferred)) = first_failure {
+                    if !had_control_error {
+                        self.control_error = deferred;
+                    }
+                    return Err(first);
+                }
+                return Err(error);
             }
             retries += 1;
-            let _ = first_error.get_or_insert(error);
+            let deferred = if had_control_error {
+                None
+            } else {
+                self.control_error.take()
+            };
+            let _ = first_failure.get_or_insert((error, deferred));
             self.documentation.truncate(docs);
             self.dangling_documentation.truncate(dangling);
             self.dangling_documentation.extend(last.clone());
             self.adjacent_documentation = adjacent;
-            if !had_control_error {
-                self.control_error = None;
-            }
             self.current = next_token(self.source, start, self.supports_2_1_syntax());
         }
     }

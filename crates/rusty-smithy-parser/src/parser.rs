@@ -95,8 +95,7 @@ fn parse_with_retries(mut parser: Parser<'_>) -> (Result<Document, ParseError>, 
         // Prefer a declaration (or end of controls) beyond an apparent
         // version inside a block. Keep the diagnostic from that same parse.
         if let Some(next) = parser.control_version
-            && decision
-                .is_none_or(|old| (next.offset, retry.span.start) > (old.offset, error.span.start))
+            && decision.is_none_or(|old| next.offset > old.offset)
         {
             error = retry;
             decision = Some(next);
@@ -716,10 +715,8 @@ impl<'a> Parser<'a> {
                     version: None,
                 });
             }
-            self.skip_space();
-            let _ = self.expect(Kind::Colon, "expected colon after control key")?;
-            self.skip_space();
             let kind = if is_version {
+                self.parse_control_delimiter()?;
                 let initial = self.effective_version;
                 let version = self.parse_version()?;
                 self.control_version = Some(ControlVersion {
@@ -772,7 +769,8 @@ impl<'a> Parser<'a> {
         let start = self.current.span.start;
         // A prior deferred error doesn't let this control skip its own syntax errors.
         let previous_error = self.control_error.take();
-        let value = self.parse_node(context).and_then(|value| {
+        let value = self.parse_control_delimiter().and_then(|()| {
+            let value = self.parse_node(context)?;
             self.require_statement_end()?;
             Ok(value)
         });
@@ -785,10 +783,18 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // Rescan only the malformed value. A line break in a string or container
-    // cannot start a control, and a same-line dollar cannot start a new statement.
+    fn parse_control_delimiter(&mut self) -> Result<(), ParseError> {
+        self.skip_space();
+        let _ = self.expect(Kind::Colon, "expected colon after control key")?;
+        self.skip_space();
+        Ok(())
+    }
+
+    // Rescan the remainder of this control. Only line breaks outside strings
+    // and containers can start another control.
     fn recover_control_boundary(&mut self, mut offset: usize) -> bool {
         let mut delimiters = Vec::new();
+        let mut identifier_end = None;
         loop {
             let token = next_token(self.source, offset, self.supports_2_1_syntax());
             offset = token.span.end;
@@ -806,7 +812,18 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Kind::Eof => return false,
-                Kind::Dollar if delimiters.is_empty() => return false,
+                Kind::Dollar if delimiters.is_empty() => {
+                    // A same-line control is not part of this statement. A
+                    // member suffix must be adjacent and cannot introduce a key.
+                    let member = next_token(self.source, offset, self.supports_2_1_syntax());
+                    if identifier_end != Some(token.span.start)
+                        || member.kind != Kind::Identifier
+                        || self.is_followed_by_colon(member.span.end)
+                    {
+                        return false;
+                    }
+                    offset = member.span.end;
+                }
                 Kind::Quoted if self.source[token.span.start..].starts_with("\"\"\"") => {
                     // Treat even a malformed block opener as opaque during recovery.
                     let (_, len) = crate::lexer::scan_text_block(&self.source[token.span.start..]);
@@ -814,6 +831,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => {}
             }
+            identifier_end = (token.kind == Kind::Identifier).then_some(offset);
         }
     }
 
