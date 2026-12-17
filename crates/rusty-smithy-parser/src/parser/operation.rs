@@ -6,7 +6,7 @@ use rusty_smithy_ast::{
     SpannedText,
 };
 
-use super::{IdContext, Kind, ParseError, Parser};
+use super::{Kind, ParseError, Parser};
 
 impl Parser<'_> {
     pub(super) fn parse_operation(
@@ -68,7 +68,9 @@ impl Parser<'_> {
     ) -> Result<OperationIo, ParseError> {
         if self.current.kind != Kind::Equals {
             self.skip_whitespace();
-            return self.operation_target().map(OperationIo::Named);
+            return self
+                .parse_target_reference("expected operation target")
+                .map(OperationIo::Named);
         }
         let _ = self.advance();
         let value = format!("{operation}{suffix}");
@@ -94,21 +96,8 @@ impl Parser<'_> {
     fn parse_errors(&mut self) -> Result<Vec<SpannedText>, ParseError> {
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBracket, "expected [ before operation errors")?;
-        let mut errors = Vec::new();
-        loop {
-            self.skip_whitespace();
-            if self.current.kind == Kind::RightBracket {
-                let _ = self.advance();
-                return Ok(errors);
-            }
-            errors.push(self.operation_target()?);
-        }
-    }
-
-    fn operation_target(&mut self) -> Result<SpannedText, ParseError> {
-        let first = self.expect(Kind::Identifier, "expected operation target")?;
-        let span = self.parse_shape_id(first, IdContext::Target)?;
-        Ok(self.name(span))
+        self.parse_target_list("expected operation target")
+            .map(|(errors, _)| errors)
     }
 }
 

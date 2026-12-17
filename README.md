@@ -108,8 +108,9 @@ structures. `input := { ... }` and `output := { ... }` generate file-local
 names using the configured suffixes. Assembly indexes these structures with
 ordinary declarations and applies `smithy.api#input` or `smithy.api#output`.
 Named references add no traits. Omitted I/O resolves to `smithy.api#Unit`.
-`ResolvedOperation` stores absolute IDs and a set of error structures marked
-with `@error`. IDL output uses named structures and explicit I/O. See the
+`ResolvedOperation` stores absolute IDs and retains distinct `@error` structures
+in first-seen order. Both writers reject repeated errors in constructed models.
+IDL output uses named structures and explicit I/O. See the
 [Java comparison](crates/integration-tests/fixtures/operations).
 
 ### Collect diagnostics

@@ -20,6 +20,11 @@ Both implementations reject malformed `localTraits` arrays and trait IDs.
 Rust also requires listed traits to be applied directly to the mixin, as
 required by the [specification](https://smithy.io/2.0/spec/type-refinement-traits.html#mixin-trait).
 Pinned Java accepts valid trait IDs that are absent from the mixin.
+Both report malformed markers and missing parents without a secondary
+recursion or default mismatch from incomplete inheritance. Java reports
+a private operation error on both the declaring mixin and its consumer
+when neither can access it. Rust reports the rejected reference once and
+still checks visibility for valid inherited errors.
 
 From this directory with JDK 25 and `root` set to the compiled Java checkout:
 

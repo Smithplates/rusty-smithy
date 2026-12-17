@@ -107,6 +107,13 @@ pub enum DiagnosticKind {
     InvalidEnumTarget(String),
     /// Repeated operation property in an IDL document.
     DuplicateOperationProperty(&'static str),
+    /// Repeated error target in a constructed operation.
+    DuplicateOperationError {
+        /// Absolute operation ID.
+        operation: String,
+        /// Repeated error shape ID.
+        target: String,
+    },
     /// A non-enum member uses enum value syntax in the IDL AST.
     UnexpectedEnumValue(String),
     /// An enum member uses index shorthand in the IDL AST.
@@ -247,6 +254,9 @@ impl fmt::Display for DiagnosticKind {
             Self::InvalidEnumTarget(id) => write!(f, "expected {} target for {id}", crate::UNIT),
             Self::DuplicateOperationProperty(property) => {
                 write!(f, "duplicate operation property {property}")
+            }
+            Self::DuplicateOperationError { operation, target } => {
+                write!(f, "duplicate error {target} on operation {operation}")
             }
             Self::UnexpectedEnumValue(id) => write!(f, "enum value syntax cannot apply to {id}"),
             Self::UnexpectedEnumIndex(id) => write!(f, "member index shorthand cannot apply to {id}"),

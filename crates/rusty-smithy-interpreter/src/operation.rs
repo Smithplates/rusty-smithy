@@ -128,7 +128,7 @@ impl Model {
     /// Validate operation declarations and relationships in a constructed or deserialized model.
     ///
     /// # Errors
-    /// Rejects operation trait definitions and missing, ineligible or shared dedicated targets.
+    /// Rejects invalid operation traits and missing, ineligible, repeated error or shared I/O targets.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
@@ -141,6 +141,7 @@ impl Model {
             operation.validate_mixin_io(id, self.traits.get(id))?;
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let io = [("input", &operation.input), ("output", &operation.output)];
+            let mut errors = HashSet::new();
             for (property, target) in io
                 .into_iter()
                 .chain(operation.errors.iter().map(|id| ("errors", id)))
@@ -152,6 +153,12 @@ impl Model {
                     .get(target)
                     .map(|s| matches!(s, ResolvedShape::Structure(_)));
                 validate_target(property, target, namespace, structure, traits)?;
+                if property == "errors" && !errors.insert(target) {
+                    return Err(DiagnosticKind::DuplicateOperationError {
+                        operation: id.clone(),
+                        target: target.clone(),
+                    });
+                }
                 if is_io(has_trait) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
                 }
@@ -241,6 +248,9 @@ pub(super) fn resolve<'d>(
                             definition.map(|d| SourceRange::new(d.source, &d.shape.name.span))
                         }),
                 });
+                if role == "errors" {
+                    return None;
+                }
             } else if is_io(has_trait) {
                 if let Some(first) = used.get(&id) {
                     diagnostics.push(Diagnostic {

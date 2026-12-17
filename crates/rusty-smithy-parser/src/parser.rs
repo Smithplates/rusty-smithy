@@ -318,23 +318,40 @@ impl<'a> Parser<'a> {
 
     fn parse_mixins(&mut self, end: usize) -> Result<(Vec<SpannedText>, usize), ParseError> {
         self.skip_space();
-        let mut mixins = Vec::new();
         if self.text() != "with" {
-            return Ok((mixins, end));
+            return Ok((Vec::new(), end));
         }
         let _ = self.advance();
         self.skip_whitespace();
         let _ = self.expect(Kind::LeftBracket, "expected [ after with")?;
         self.skip_whitespace();
+        if self.current.kind == Kind::RightBracket {
+            return Err(self.error("expected mixin ID"));
+        }
+        self.parse_target_list("expected mixin ID")
+    }
+
+    fn parse_target_list(
+        &mut self,
+        expected_target: &'static str,
+    ) -> Result<(Vec<SpannedText>, usize), ParseError> {
+        let mut targets = Vec::new();
         loop {
-            let first = self.expect(Kind::Identifier, "expected mixin ID")?;
-            let span = self.parse_shape_id(first, IdContext::Target)?;
-            mixins.push(self.name(span));
             self.skip_whitespace();
             if self.current.kind == Kind::RightBracket {
-                return Ok((mixins, self.advance().end));
+                return Ok((targets, self.advance().end));
             }
+            targets.push(self.parse_target_reference(expected_target)?);
         }
+    }
+
+    fn parse_target_reference(
+        &mut self,
+        expected_target: &'static str,
+    ) -> Result<SpannedText, ParseError> {
+        let first = self.expect(Kind::Identifier, expected_target)?;
+        let span = self.parse_shape_id(first, IdContext::Target)?;
+        Ok(self.name(span))
     }
 
     fn parse_member_shape(

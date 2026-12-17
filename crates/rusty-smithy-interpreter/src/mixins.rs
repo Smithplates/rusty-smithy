@@ -119,26 +119,36 @@ pub(super) fn expand<E>(
     model: &mut Model,
     ordered: &[&str],
     parents: &Parents<'_>,
+    exclusions: &HashMap<String, HashSet<String>>,
     declarations: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
-) -> Result<(), E> {
+) -> Result<HashSet<String>, E> {
+    // Cycles are absent from `ordered`; failed parents also leave consumers incomplete.
+    let mut incomplete: HashSet<_> = parents.keys().copied().collect();
     for &id in ordered {
-        if let Err((position, kind)) = model.inherit(id, &parents[id]) {
-            let declaration = &declarations[id];
-            let parent = &parents[id][position];
-            emit(Diagnostic {
-                kind,
-                primary: SourceRange::new(
-                    declaration.source,
-                    &declaration.shape.mixins[parent.position].span,
-                ),
-                related: declarations
-                    .get(parent.id)
-                    .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
-            })?;
+        let edges = &parents[id];
+        match model.inherit(id, edges, exclusions) {
+            Ok(true) if edges.iter().all(|parent| !incomplete.contains(parent.id)) => {
+                let _ = incomplete.remove(id);
+            }
+            Ok(_) => {}
+            Err((position, kind)) => {
+                let declaration = &declarations[id];
+                let parent = &edges[position];
+                emit(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(
+                        declaration.source,
+                        &declaration.shape.mixins[parent.position].span,
+                    ),
+                    related: declarations
+                        .get(parent.id)
+                        .map(|d| SourceRange::new(d.source, &d.shape.name.span)),
+                })?;
+            }
         }
     }
-    Ok(())
+    Ok(incomplete.into_iter().map(str::to_owned).collect())
 }
 
 fn local_traits(config: &Value, applied: &Traits) -> Result<HashSet<String>, String> {
@@ -296,7 +306,9 @@ impl Model {
                 staged.shapes.get(id).map(ResolvedShape::keyword)
             });
             for id in ordered {
-                staged.inherit(id, &parents[id]).map_err(|(_, kind)| kind)?;
+                let _ = staged
+                    .inherit(id, &parents[id], &exclusions)
+                    .map_err(|(_, kind)| kind)?;
             }
             self.shapes = staged.shapes;
             self.traits = staged.traits;
@@ -344,7 +356,12 @@ impl Model {
         Ok(())
     }
 
-    fn inherit(&mut self, id: &str, parents: &[Parent<'_>]) -> Result<(), (usize, Kind)> {
+    fn inherit(
+        &mut self,
+        id: &str,
+        parents: &[Parent<'_>],
+        exclusions: &HashMap<String, HashSet<String>>,
+    ) -> Result<bool, (usize, Kind)> {
         let local = self
             .shapes
             .get(id)
@@ -353,18 +370,21 @@ impl Model {
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = Vec::new();
         let mut slots = HashMap::<&str, (usize, usize)>::new();
+        let mut complete = true;
         for (position, &Parent { id: parent, .. }) in parents.iter().enumerate() {
             let Some(base) = self.shapes.get(parent) else {
                 return Err((position, Kind::UnknownTarget(parent.into())));
             };
-            let _ = check_parent(
-                id,
-                local.keyword(),
-                parent,
-                base.keyword(),
-                self.traits.get(parent),
-            )
-            .map_err(|kind| (position, kind))?;
+            let traits = self.traits.get(parent);
+            if traits.is_some_and(|traits| traits.contains_key(MIXIN))
+                && !exclusions.contains_key(parent)
+            {
+                // The invalid marker has already been reported at its application.
+                complete = false;
+                continue;
+            }
+            let _ = check_parent(id, local.keyword(), parent, base.keyword(), traits)
+                .map_err(|kind| (position, kind))?;
             if let ResolvedShape::Operation(operation) = base {
                 self.inherit_operation_errors(id, &operation.errors, &mut errors)
                     .map_err(|kind| (position, kind))?;
@@ -439,7 +459,7 @@ impl Model {
                 let _ = values.entry(name).or_insert(value);
             }
         }
-        Ok(())
+        Ok(complete)
     }
 }
 

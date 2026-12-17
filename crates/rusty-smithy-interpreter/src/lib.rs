@@ -592,7 +592,14 @@ fn assemble_model<'d, E>(
     }
     let (mut model, mut ordered) = resolver.finish();
     model.traits.extend(traits);
-    mixins::expand(&mut model, &order, &parents, &declarations, emit)?;
+    defaults.incomplete_mixins = mixins::expand(
+        &mut model,
+        &order,
+        &parents,
+        &exclusions,
+        &declarations,
+        emit,
+    )?;
     for (_, aggregate) in &mut ordered {
         aggregate.align_members(&model.shapes);
     }

@@ -18,6 +18,7 @@ pub(super) struct Sources {
     pub(super) unresolved: HashSet<String>,
     pub(super) failed_enum_values: HashSet<String>,
     pub(super) incomplete_enums: HashSet<String>,
+    pub(super) incomplete_mixins: HashSet<String>,
 }
 
 pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
@@ -55,6 +56,9 @@ impl Model {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
             };
+            if defaults.incomplete_mixins.contains(root) {
+                continue;
+            }
             self.visit_defaults(root, defaults, |index, id, kind| {
                 let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
                     let span = origin.member_name_span(&self.shapes[root], index);
@@ -90,7 +94,7 @@ impl Model {
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value, &sources.incomplete_enums)
+            && let Some(kind) = self.default_finding(root, root, value, sources)
         {
             report(None, root, kind)?;
         }
@@ -109,16 +113,18 @@ impl Model {
             if value.is_none() && sources.unresolved.contains(&id) {
                 continue;
             }
-            if let Some(kind) = value.and_then(|value| {
-                self.default_finding(&id, &member.target, value, &sources.incomplete_enums)
-            }) {
+            if let Some(kind) =
+                value.and_then(|value| self.default_finding(&id, &member.target, value, sources))
+            {
                 let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
                 report(Some(i), &id, kind)?;
                 if !is_warning {
                     continue;
                 }
             }
-            if let Some(kind) = self.member_default_mismatch(&id, &member.target, value) {
+            if !sources.incomplete_mixins.contains(&member.target)
+                && let Some(kind) = self.member_default_mismatch(&id, &member.target, value)
+            {
                 report(Some(i), &id, kind)?;
             }
         }
@@ -161,7 +167,7 @@ impl Model {
         id: &str,
         target: &str,
         value: &Value,
-        incomplete_enums: &HashSet<String>,
+        sources: &Sources,
     ) -> Option<Kind> {
         let shape = self.shapes.get(target);
         let catalog = prelude::lookup(target);
@@ -182,7 +188,8 @@ impl Model {
                     EnumKind::Integer => enums::integer_value(id, Some(value)).is_ok(),
                 };
                 fits_type
-                    && (incomplete_enums.contains(target)
+                    && (sources.incomplete_enums.contains(target)
+                        || sources.incomplete_mixins.contains(target)
                         || members.iter().any(|member| {
                             member_traits(&self.traits, target, &member.name)
                                 .and_then(|traits| traits.get(ENUM_VALUE))

@@ -13,6 +13,144 @@ use test_case::test_case;
 
 const HEADER: &str = "$version: \"2.0\"\nnamespace example\n";
 
+#[test_case(false; "IDL writer")]
+#[test_case(true; "JSON writer")]
+fn writers_reject_duplicate_constructed_operation_errors(json: bool) {
+    let doc = parse_document(&format!(
+        "{HEADER}@error(\"client\") structure E {{}}\noperation O {{ errors: [E] }}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("model", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = model.shapes.get_mut("example#O").unwrap() else {
+        panic!("expected operation");
+    };
+    operation.errors.push("example#E".into());
+    let error = if json {
+        to_json_ast(&model).unwrap_err()
+    } else {
+        to_idl(&model).unwrap_err()
+    };
+    assert_eq!(error, "duplicate error example#E on operation example#O");
+}
+
+#[test_case("structure M { @required x: S }\nstructure S with [M] {}", ""; "malformed marker supplies no recursive member")]
+#[test_case("operation M { errors: [Hidden] }\n@private @error(\"client\") structure Hidden {}", "namespace consumer\noperation O with [example#M] {}"; "malformed marker supplies no private operation error")]
+fn malformed_mixin_supplies_no_structural_inheritance(body: &str, consumer: &str) {
+    let marker = "@mixin(localTraits: \"bad\")";
+    let source = format!("{HEADER}{marker}\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let child = parse_document(consumer).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc), ("consumer", &child)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert!(
+        matches!(&finding.kind, Kind::InvalidMixinTrait { target, .. } if target == "example#M")
+    );
+    assert_eq!(finding.primary.source, "model");
+    assert_eq!(&source[finding.primary.span.clone()], marker);
+}
+
+#[test_case(false; "rejected error alone")]
+#[test_case(true; "valid private error still checked when inherited")]
+fn rejected_operation_error_is_not_inherited(include_valid: bool) {
+    let local_error = if include_valid { "Local" } else { "" };
+    let source = format!(
+        "{HEADER}@private @error(\"client\") structure Local {{}}\n\
+         @mixin operation M {{ errors: [other#Hidden {local_error}] }}"
+    );
+    let base = parse_document(&source).unwrap();
+    let other =
+        parse_document("namespace other\n@private @error(\"client\") structure Hidden {}").unwrap();
+    let consumer = parse_document("namespace consumer\noperation O with [example#M] {}").unwrap();
+    let report =
+        assemble_with_diagnostics(&[("base", &base), ("other", &other), ("consumer", &consumer)]);
+    assert!(report.model.is_none());
+    let mut findings = report.diagnostics.iter();
+    let original = findings.next().unwrap();
+    assert_eq!(original.kind, Kind::UnknownTarget("other#Hidden".into()));
+    assert_eq!(original.primary.source, "base");
+    assert_eq!(&source[original.primary.span.clone()], "other#Hidden");
+    if include_valid {
+        assert_eq!(
+            findings.next().unwrap().kind,
+            Kind::PrivateInheritedOperationError {
+                operation: "consumer#O".into(),
+                target: "example#Local".into(),
+            }
+        );
+    }
+    assert_eq!(findings.next(), None);
+}
+
+#[test_case("structure S with [M, Missing] { x: N }"; "local member would inherit a default")]
+#[test_case("@mixin structure Broken with [M, Missing] { x: N }\nstructure S with [Broken] { x: N }"; "failed expansion propagates to consumers")]
+fn incomplete_mixins_do_not_create_default_mismatches(body: &str) {
+    let source = format!(
+        "{HEADER}@default(1) integer N\n@mixin structure M {{ x: N = 1\n}}\n\
+         {body}\nstructure Independent {{ y: N }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [missing, independent] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+    assert_eq!(
+        independent.kind,
+        Kind::DefaultMismatch("example#Independent$y".into())
+    );
+    assert_eq!(&source[independent.primary.span.clone()], "y");
+}
+
+#[test_case("@mixin @default(1) integer M\ninteger N with [M, Missing]", ""; "root default may be overridden by the missing mixin")]
+#[test_case("@mixin enum M { Present }\nenum N with [M, Missing] { Local }", " = \"Present\"\n"; "enum default may match an inherited value")]
+fn defaults_do_not_assume_targets_have_expanded(definition: &str, default: &str) {
+    let source = format!("{HEADER}{definition}\nstructure S {{ x: N{default} }}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("model", &doc)]);
+    assert!(report.model.is_none());
+    let [missing] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(missing.kind, Kind::UnknownTarget("example#Missing".into()));
+    assert_eq!(&source[missing.primary.span.clone()], "Missing");
+}
+
+#[test_case("string S with [ , ]", "]", "expected mixin ID"; "empty mixin list")]
+#[test_case("string S with {A}", "{", "expected [ after with"; "mixin opener")]
+#[test_case("string S with [A, 1]", "1", "expected mixin ID"; "invalid mixin entry")]
+#[test_case("operation O { errors: {E} }", "{", "expected [ before operation errors"; "errors opener")]
+#[test_case("operation O { errors: [E, 1] }", "1", "expected operation target"; "invalid error entry")]
+fn bracketed_references_keep_their_syntax_diagnostics(body: &str, token: &str, message: &str) {
+    let source = format!("{HEADER}{body}");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, message);
+    assert_eq!(&source[error.span], token);
+}
+
+#[test]
+fn bracketed_references_keep_order_and_scalar_span() {
+    let source = format!(
+        "{HEADER}@mixin string A\n@mixin string B\nstring S with [ A,\n example#B, ]\n\
+         @error(\"client\") structure E {{}}\n@error(\"server\") structure F {{}}\n\
+         operation O {{ errors: [ E,\n example#F, ] }}\noperation Empty {{ errors: [] }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    assert_eq!(
+        &source[doc.statements[4].span.clone()],
+        "string S with [ A,\n example#B, ]"
+    );
+    let model = assemble(&[("model", &doc)]).unwrap();
+    let ResolvedShape::Operation(operation) = &model.shapes["example#O"] else {
+        panic!("expected operation");
+    };
+    assert_eq!(operation.errors, ["example#E", "example#F"]);
+}
+
 #[test_case(false, "example", false; "member crosses namespace")]
 #[test_case(true, "example", false; "operation error crosses namespace")]
 #[test_case(false, "other", false; "member in defining namespace")]

@@ -212,7 +212,7 @@ impl Applications {
             locations: BTreeMap::new(),
             unresolved: self.failed_values.remove(defaults::ID).unwrap_or_default(),
             failed_enum_values: self.failed_values.remove(ENUM_VALUE).unwrap_or_default(),
-            incomplete_enums: HashSet::new(),
+            ..defaults::Sources::default()
         };
         let traits = self
             .values
