@@ -5,8 +5,8 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Diagnostic, DiagnosticKind, FileResolver, Model, ResolvedMember, ResolvedShape, RootKind,
-    SourceRange, UNIT, is_indexed_declaration, prelude, shape_id,
+    Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember, ResolvedShape,
+    RootKind, SourceRange, UNIT, is_indexed_declaration, prelude, shape_id,
 };
 
 const INPUT: &str = "smithy.api#input";
@@ -69,13 +69,14 @@ pub(super) fn is_io(has_trait: impl Fn(&str) -> bool) -> bool {
     has_trait(INPUT) || has_trait(OUTPUT)
 }
 
-fn validate_target(
+fn validate_target<'a>(
     property: &'static str,
     target: &str,
     namespace: &str,
     structure: Option<bool>,
-    has_trait: impl Fn(&str) -> bool,
+    trait_value: impl Fn(&str) -> Option<&'a MetadataValue>,
 ) -> Result<(), DiagnosticKind> {
+    let has_trait = |id: &str| trait_value(id).is_some();
     if has_trait("smithy.api#private")
         && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
     {
@@ -89,14 +90,18 @@ fn validate_target(
     }) else {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
-    let error = has_trait("smithy.api#error");
+    let error = trait_value("smithy.api#error");
+    let is_optional_marker = |id| matches!(trait_value(id), None | Some(MetadataValue::Object(_)));
     if is_structure
         && !has_trait("smithy.api#trait")
         && !has_trait("smithy.api#mixin")
         && match property {
-            "input" => !error && !has_trait(OUTPUT),
-            "output" => !error && !has_trait(INPUT),
-            _ => error && !is_io(has_trait),
+            "input" => error.is_none() && !has_trait(OUTPUT) && is_optional_marker(INPUT),
+            "output" => error.is_none() && !has_trait(INPUT) && is_optional_marker(OUTPUT),
+            _ => {
+                matches!(error, Some(MetadataValue::String(value)) if matches!(value.as_str(), "client" | "server"))
+                    && !is_io(has_trait)
+            }
         }
     {
         Ok(())
@@ -126,13 +131,13 @@ impl Model {
                 .chain(operation.errors.iter().map(|id| ("errors", id)))
             {
                 let traits = self.traits.get(target);
-                let has_trait = |id: &str| traits.is_some_and(|values| values.contains_key(id));
+                let trait_value = |id: &str| traits.and_then(|values| values.get(id));
                 let structure = self
                     .shapes
                     .get(target)
                     .map(|s| matches!(s, ResolvedShape::Structure(_)));
-                validate_target(property, target, namespace, structure, has_trait)?;
-                if is_io(has_trait) && !used.insert(target) {
+                validate_target(property, target, namespace, structure, trait_value)?;
+                if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
                 }
             }
@@ -183,9 +188,9 @@ pub(super) fn resolve<'d>(
                 return None;
             }
             let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
-            let has_trait = |trait_id: &str| file.applications.has_trait(&id, trait_id);
+            let trait_value = |trait_id: &str| file.applications.trait_value(&id, trait_id);
             let location = || SourceRange::new(file.source, &text.span);
-            if let Err(kind) = validate_target(role, &id, file.namespace, structure, has_trait) {
+            if let Err(kind) = validate_target(role, &id, file.namespace, structure, trait_value) {
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: location(),
@@ -197,7 +202,7 @@ pub(super) fn resolve<'d>(
                             })
                         }),
                 });
-            } else if is_io(has_trait) {
+            } else if is_io(|id| trait_value(id).is_some()) {
                 if let Some(first) = used.get(&id) {
                     diagnostics.push(Diagnostic {
                         kind: DiagnosticKind::ReusedOperationIo(id.clone()),

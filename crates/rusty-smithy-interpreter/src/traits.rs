@@ -119,9 +119,14 @@ impl Applications {
     }
 
     pub(super) fn has_trait(&self, target: &str, trait_id: &str) -> bool {
+        self.trait_value(target, trait_id).is_some()
+    }
+
+    pub(super) fn trait_value(&self, target: &str, trait_id: &str) -> Option<&Value> {
         self.values
-            .get(target)
-            .is_some_and(|values| values.contains_key(trait_id))
+            .get(target)?
+            .get(trait_id)
+            .map(|(value, _)| value)
     }
 
     pub(super) fn merge(
