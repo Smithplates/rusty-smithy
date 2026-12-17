@@ -53,6 +53,11 @@ The probes check tagged bytes (`61` → `YQ==`), the synthetic list's
 resolved element target, and the effective `smithy.protocols#idx` value.
 Only the index probe loads the external protocol definitions.
 
+Six further probes cover both 2.1 spellings with a [late version](../controls)
+and [qualified IDs that look like tags](../tagged). Rust checks the generated
+input shape or the metadata array. Java rejects the control at 1:24, treats
+`hello` as invalid hex, or throws on the incomplete shape ID `demo#`.
+
 ## Pinned Java loader fixtures
 
 The assembly runner checks the loader fixtures when it downloads Java.

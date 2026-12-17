@@ -2,8 +2,8 @@
 
 use std::fmt::Write;
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use rusty_smithy_interpreter::{MetadataValue, Model};
 use rusty_smithy_parser::parse_document;
@@ -78,14 +78,7 @@ fn compares_file_gate(feature: Feature, version: &str) {
                 Index => "member indexes require Smithy 2.1",
             }
         );
-        fs::create_dir(&work).unwrap();
-        let file = work.join("probe.smithy");
-        fs::write(&file, &source).unwrap();
-        let result = Command::new("java")
-            .arg("Diagnostics")
-            .arg(file)
-            .output()
-            .unwrap();
+        let result = java_diagnostics(&work, &source);
         assert!(result.status.success(), "{result:?}");
         assert_eq!(
             String::from_utf8(result.stdout).unwrap(),
@@ -104,6 +97,57 @@ fn compares_file_gate(feature: Feature, version: &str) {
     let output = java(&work, &inputs);
     let model = from_json_ast(&fs::read_to_string(output.join("model.json")).unwrap()).unwrap();
     check_projection(feature, &model);
+}
+
+fn java_diagnostics(work: &Path, source: &str) -> Output {
+    fs::create_dir(work).unwrap();
+    let file = work.join("probe.smithy");
+    fs::write(&file, source).unwrap();
+    Command::new("java")
+        .arg("Diagnostics")
+        .arg(file)
+        .output()
+        .unwrap()
+}
+
+#[test_case("2", "control", "ERROR Model 1:24"; "bare major later version")]
+#[test_case("2.1", "control", "ERROR Model 1:24"; "explicit later version")]
+#[test_case("2", "hex", "Invalid character in hex string: `h`"; "bare major hex ID")]
+#[test_case("2.1", "hex", "Invalid character in hex string: `h`"; "explicit hex ID")]
+#[test_case("2", "b", "Invalid shape ID: demo#"; "bare major binary ID")]
+#[test_case("2.1", "b", "Invalid shape ID: demo#"; "explicit binary ID")]
+#[ignore = "requires pinned Java classes; run fixtures/assembly/check.sh"]
+fn compares_tag_disambiguation(version: &str, case: &str, expected: &str) {
+    let header = format!("$version: \"{version}\"\n");
+    let source = if case == "control" {
+        format!(
+            "$operationInputSuffix: #re \"Request\"\n{header}namespace demo\noperation Read {{ input := {{}} }}\n"
+        )
+    } else {
+        format!("{header}metadata x = [demo#{case} \"hello\"]\nnamespace demo\nstring {case}\n")
+    };
+    let work = PathBuf::from(std::env::var_os("SMITHY_ROUNDTRIP_DIR").unwrap())
+        .join(format!("ambiguity-{case}-{version}"));
+    let result = java_diagnostics(&work, &source);
+    let model = load_idl(&vec![("probe.smithy".into(), source)], Origin::Input);
+    if case == "control" {
+        assert!(model.shapes.contains_key("demo#ReadRequest"));
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
+    } else {
+        assert_eq!(
+            model.metadata["x"],
+            MetadataValue::Array(vec![
+                MetadataValue::String(format!("demo#{case}")),
+                MetadataValue::String("hello".into())
+            ])
+        );
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(expected),
+            "{result:?}"
+        );
+    }
 }
 
 fn check_projection(feature: Feature, model: &Model) {
