@@ -48,11 +48,23 @@ fn effective_local_trait_enables_marker(annotation: &str, apply: &str) {
     assert!(!model.traits.contains_key("example#S"));
 }
 
-#[test_case("Broken$x", true; "lost inherited privacy restores a consumer member")]
-#[test_case("consumer#C$y", false; "circular inherited privacy terminates conservatively")]
-fn dependent_privacy_rechecks_member_visibility(reference: &str, restored: bool) {
+#[test_case("Broken$x", 0, true; "lost inherited privacy restores a consumer member")]
+#[test_case("Broken$x", 70, true; "long acyclic chain restores a consumer member")]
+#[test_case("consumer#C$y", 0, false; "circular inherited privacy terminates conservatively")]
+fn dependent_privacy_rechecks_member_visibility(initial: &str, depth: usize, restored: bool) {
+    use std::fmt::Write;
+    let mut chain = String::new();
+    let mut reference = initial.to_owned();
+    for i in 0..depth {
+        writeln!(
+            chain,
+            "@mixin(localTraits: [documentation]) @documentation({reference}) structure Link{i} {{ x: String }}\n\
+             structure Step{i} with [Link{i}] {{}}"
+        ).unwrap();
+        reference = format!("Step{i}$x");
+    }
     let provider = parse_document(&format!(
-        "{HEADER}structure Plain {{ x: String }}\nstructure Broken with [Plain] {{}}\n\
+        "{HEADER}structure Plain {{ x: String }}\nstructure Broken with [Plain] {{}}\n{chain}\
          @private @mixin(localTraits: [documentation]) @documentation({reference}) structure Base {{}}\n\
          @mixin structure M with [Base] {{ y: String }}"
     )).unwrap();

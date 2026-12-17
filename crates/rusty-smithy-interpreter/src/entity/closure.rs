@@ -208,9 +208,11 @@ impl Model {
         while visited.insert((left, right)) {
             match (self.shapes.get(left), self.shapes.get(right)) {
                 (Some(ResolvedShape::List(a)), Some(ResolvedShape::List(b))) => {
-                    if self.traits.get(left) != self.traits.get(right)
-                        || self.traits.get(&format!("{left}$member"))
-                            != self.traits.get(&format!("{right}$member"))
+                    if !self.has_equivalent_traits(left, right)
+                        || !self.has_equivalent_traits(
+                            &format!("{left}$member"),
+                            &format!("{right}$member"),
+                        )
                     {
                         return false;
                     }
@@ -221,7 +223,11 @@ impl Model {
                     right = &b.target;
                 }
                 (Some(ResolvedShape::Simple(a)), Some(ResolvedShape::Simple(b))) => {
-                    return a == b && self.traits.get(left) == self.traits.get(right);
+                    return a == b && self.has_equivalent_traits(left, right);
+                }
+                // Enum members are not shape traits; only lists recurse into members.
+                (Some(ResolvedShape::Enum(a, _)), Some(ResolvedShape::Enum(b, _))) => {
+                    return a == b && self.has_equivalent_traits(left, right);
                 }
                 (Some(ResolvedShape::Simple(kind)), None) => {
                     return self.matches_prelude_simple(left, right, kind.keyword());
@@ -241,20 +247,18 @@ impl Model {
         false
     }
 
+    fn has_equivalent_traits(&self, left: &str, right: &str) -> bool {
+        metadata::compare_objects(self.schema_traits(left), self.schema_traits(right)).is_eq()
+    }
+
     fn matches_prelude_simple(&self, local: &str, builtin: &str, kind: &str) -> bool {
         if !prelude::lookup(builtin)
             .is_some_and(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
         {
             return false;
         }
-        let actual = self.schema_traits(local);
         prelude_traits(builtin).is_some_and(|expected| {
-            actual.len() == expected.len()
-                && expected.iter().all(|(id, value)| {
-                    actual
-                        .get(id)
-                        .is_some_and(|node| metadata::are_equal(node, value))
-                })
+            metadata::compare_objects(self.schema_traits(local), expected).is_eq()
         })
     }
 }
