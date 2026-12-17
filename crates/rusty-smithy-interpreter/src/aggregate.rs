@@ -4,8 +4,7 @@ use rusty_smithy_ast::{Shape, SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, UNIT, member_traits,
-    prelude,
+    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT, prelude,
 };
 
 use crate::defaults::ID as DEFAULT;
@@ -308,141 +307,167 @@ impl Model {
     }
 
     fn invalid_recursions(&self) -> BTreeSet<&str> {
-        let mut collections = HashMap::new();
-        for (id, shape) in &self.shapes {
-            let name = match shape {
-                ResolvedShape::List(_) => "member",
-                ResolvedShape::Map(_) => "value",
-                _ => continue,
+        let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut remaining = HashMap::new();
+        let mut pending_unions = BTreeSet::new();
+        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut terminating = Vec::new();
+        'shapes: for (id, shape) in &self.shapes {
+            let id = id.as_str();
+            match shape {
+                ResolvedShape::List(fields) | ResolvedShape::Map(fields) => {
+                    let name = if matches!(shape, ResolvedShape::List(_)) {
+                        "member"
+                    } else {
+                        "value"
+                    };
+                    if let Some(field) = fields.iter().find(|m| m.name == name)
+                        && matches!(
+                            self.user_data_target(&field.target),
+                            Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
+                        )
+                    {
+                        edges.entry(id).or_default().push(&field.target);
+                    }
+                }
+                ResolvedShape::Structure(_) => {
+                    let mut count = 0;
+                    for (field, traits) in self.members_with_traits(id, shape) {
+                        if !is_required(traits) {
+                            continue;
+                        }
+                        match self.user_data_target(&field.target) {
+                            Some(ResolvedShape::Structure(_)) => {
+                                edges.entry(id).or_default().push(&field.target);
+                            }
+                            Some(ResolvedShape::Union(_)) => {}
+                            _ => continue,
+                        }
+                        count += 1;
+                        parents.entry(&field.target).or_default().push(id);
+                    }
+                    if count == 0 {
+                        terminating.push(id);
+                    } else {
+                        let _ = remaining.insert(id, count);
+                    }
+                }
+                ResolvedShape::Union(fields) if fields.is_empty() => {
+                    // The empty-union diagnostic already accounts for this failure.
+                    terminating.push(id);
+                }
+                ResolvedShape::Union(fields) => {
+                    for field in fields {
+                        if !matches!(
+                            self.user_data_target(&field.target),
+                            Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
+                        ) {
+                            terminating.push(id);
+                            continue 'shapes;
+                        }
+                        parents.entry(&field.target).or_default().push(id);
+                    }
+                    let _ = pending_unions.insert(id);
+                }
+                _ => {}
+            }
+        }
+        while !pending_unions.is_empty()
+            && let Some(id) = terminating.pop()
+        {
+            for parent in parents.remove(id).into_iter().flatten() {
+                // A union needs one terminating alternative, a structure
+                // needs every required member (including repeated targets).
+                let is_terminating = if let Some(count) = remaining.get_mut(parent) {
+                    *count -= 1;
+                    *count == 0
+                } else {
+                    pending_unions.remove(parent)
+                };
+                if is_terminating {
+                    terminating.push(parent);
+                }
+            }
+        }
+        let mut invalid = BTreeSet::new();
+        if !pending_unions.is_empty() {
+            // Report only unions in a cycle, excluding incoming paths.
+            // Prune edges to terminating parents before copying the transpose.
+            let is_blocked = |id: &str| {
+                pending_unions.contains(id) || remaining.get(id).is_some_and(|&count| count > 0)
             };
-            if let Some(field) = shape.members().iter().find(|m| m.name == name).filter(|m| {
-                matches!(
-                    self.user_data_target(&m.target),
-                    Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
-                )
-            }) {
-                let _ = collections.insert(id.as_str(), field.target.as_str());
-            }
+            parents.retain(|_, dependents| {
+                dependents.retain(|parent| is_blocked(parent));
+                !dependents.is_empty()
+            });
+            add_cycles(&parents, &mut invalid, |id| pending_unions.contains(id));
         }
-
-        // Each collection has one outgoing value edge. Remove each path once,
-        // reporting only its cyclic suffix, never a chain leading into a cycle.
-        let mut invalid = self.unterminated_aggregates();
-        let mut path = Vec::new();
-        for start in self.shapes.keys() {
-            let mut id = start.as_str();
-            path.clear();
-            while let Some(next) = collections.remove(id) {
-                path.push(id);
-                id = next;
-            }
-            if let Some(first) = path.iter().position(|&step| step == id) {
-                invalid.extend(&path[first..]);
-            }
-        }
+        add_cycles(&edges, &mut invalid, |_| true);
         invalid
     }
+}
 
-    fn unterminated_aggregates(&self) -> BTreeSet<&str> {
-        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut remaining = HashMap::new();
-        let mut terminating = Vec::new();
-        for (id, shape) in &self.shapes {
-            let id = id.as_str();
-            let is_union = match shape {
-                ResolvedShape::Union(members) if members.is_empty() => {
-                    // Already invalid on its own; it cannot introduce a recursion edge.
-                    terminating.push(id);
-                    continue;
+// Iterative Kosaraju traversal. Only cyclic components are errors; a
+// required path leading into one does not make the prefix a cycle.
+fn add_cycles<'a>(
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+    invalid: &mut BTreeSet<&'a str>,
+    should_report: impl Fn(&str) -> bool,
+) {
+    let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut finished = Vec::new();
+    let mut stack = Vec::new();
+    let children = |id| {
+        edges
+            .get(id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .rev()
+            .copied()
+    };
+    for &root in edges.keys() {
+        if !visited.insert(root) {
+            continue;
+        }
+        stack.push((root, children(root)));
+        // Suspend each vertex at its next edge until its descendants finish.
+        while let Some((id, next)) = stack.last_mut() {
+            if let Some(child) = next.next() {
+                reverse.entry(child).or_default().push(*id);
+                if visited.insert(child) {
+                    stack.push((child, children(child)));
                 }
-                ResolvedShape::Union(_) => true,
-                ResolvedShape::Structure(_) => false,
-                _ => continue,
-            };
-            let mut needed = usize::from(is_union);
-            for member in shape.members() {
-                if !is_union
-                    && !member_traits(&self.traits, id, &member.name)
-                        .is_some_and(|traits| traits.contains_key(REQUIRED))
-                {
-                    continue;
-                }
-                let target = member.target.as_str();
-                if matches!(
-                    self.user_data_target(target),
-                    Some(ResolvedShape::Structure(_) | ResolvedShape::Union(_))
-                ) {
-                    parents.entry(target).or_default().push(id);
-                    needed += usize::from(!is_union);
-                } else if is_union {
-                    needed = 0;
-                    break;
-                }
-            }
-            if needed == 0 {
-                terminating.push(id);
             } else {
-                let _ = remaining.insert(id, needed);
+                finished.push(*id);
+                let _ = stack.pop();
             }
         }
-        // A union needs one terminating alternative; a structure needs all required targets.
-        while let Some(target) = terminating.pop() {
-            for parent in parents.remove(target).into_iter().flatten() {
-                if let Some(needed) = remaining.get_mut(parent) {
-                    *needed -= 1;
-                    if *needed == 0 {
-                        let _ = remaining.remove(parent);
-                        terminating.push(parent);
+    }
+    let mut component = Vec::new();
+    for root in finished.into_iter().rev() {
+        if !visited.remove(root) {
+            continue;
+        }
+        component.clear();
+        component.push(root);
+        let mut cursor = 0;
+        while let Some(&id) = component.get(cursor) {
+            cursor += 1;
+            if let Some(parents) = reverse.get(id) {
+                for &parent in parents {
+                    if visited.remove(parent) {
+                        component.push(parent);
                     }
                 }
             }
         }
-        parents.retain(|target, dependents| {
-            dependents.retain(|id| remaining.contains_key(id));
-            remaining.contains_key(target) && !dependents.is_empty()
-        });
-        cyclic_aggregates(&parents)
+        if component.len() > 1 || edges.get(root).is_some_and(|next| next.contains(&root)) {
+            invalid.extend(component.iter().copied().filter(|id| should_report(id)));
+        }
     }
 }
 
-fn cyclic_aggregates<'a>(parents: &HashMap<&'a str, Vec<&'a str>>) -> BTreeSet<&'a str> {
-    // Finishing order over dependency edges, then reverse traversal to isolate
-    // strongly connected components. Acyclic dependents also fail to terminate.
-    let mut seen = HashSet::new();
-    let mut finished = Vec::new();
-    let mut stack = Vec::new();
-    let mut targets: HashMap<&str, Vec<&str>> = HashMap::new();
-    for &start in parents.keys() {
-        stack.push((start, false));
-        while let Some((id, exiting)) = stack.pop() {
-            if exiting {
-                finished.push(id);
-            } else if seen.insert(id) {
-                let _ = targets.entry(id).or_default();
-                stack.push((id, true));
-                for &parent in parents.get(id).into_iter().flatten() {
-                    targets.entry(parent).or_default().push(id);
-                    stack.push((parent, false));
-                }
-            }
-        }
-    }
-
-    let mut cyclic = BTreeSet::new();
-    let mut pending = Vec::new();
-    let mut component = Vec::new();
-    for root in finished.into_iter().rev() {
-        pending.push(root);
-        while let Some(id) = pending.pop() {
-            if let Some(edges) = targets.remove(id) {
-                component.push(id);
-                pending.extend(edges);
-            }
-        }
-        if component.len() > 1 || parents.get(root).is_some_and(|edges| edges.contains(&root)) {
-            cyclic.extend(&component);
-        }
-        component.clear();
-    }
-    cyclic
+fn is_required(traits: Option<&Traits>) -> bool {
+    traits.is_some_and(|traits| traits.contains_key(REQUIRED))
 }
