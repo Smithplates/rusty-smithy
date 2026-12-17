@@ -129,12 +129,15 @@ impl Part<'_> {
 }
 
 impl Attribute<'_> {
-    fn positive_length_match(&self) -> Option<bool> {
-        let possible = |value: &&str| matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit));
-        // One is the minimum, not an estimate of the actual count.
+    fn minimum_length_match(&self, minimum: usize) -> Option<bool> {
+        let minimum = minimum.to_string();
+        let possible = |value: &&str| {
+            matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+                && (value.len(), *value) >= (minimum.len(), minimum.as_str())
+        };
         match self.operator {
-            ">" | ">=" => self.compare("1").then_some(true),
-            "<" | "<=" => (!self.compare("1")).then_some(false),
+            ">" | ">=" => self.compare(&minimum).then_some(true),
+            "<" | "<=" => (!self.compare(&minimum)).then_some(false),
             "=" => (!self.values.iter().any(possible)).then_some(false),
             "!=" => self
                 .values
@@ -168,6 +171,10 @@ impl Attribute<'_> {
             )
     }
 
+    pub(super) fn reads_traits(&self) -> bool {
+        matches!(self.path.first(), Some(Segment::Name("trait")))
+    }
+
     pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
         use Segment::Name;
 
@@ -180,7 +187,11 @@ impl Attribute<'_> {
             && let Some(traits) = vertex.traits.as_deref()
             && self.operator.is_empty()
         {
-            return Some(trait_value(traits, id).is_some());
+            return match trait_value(traits, id) {
+                Some(_) => Some(true),
+                None if vertex.requires_trait(crate::mixins::MIXIN) => None,
+                None => Some(false),
+            };
         }
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
@@ -213,9 +224,13 @@ impl Attribute<'_> {
             }
             _ => false,
         };
-        let incomplete = vertex.traits.is_none()
-            && matches!(self.path.as_slice(), [Name("trait"), ..])
-            && !(vertex.requires_error() && self.selects_error())
+        let open_map = vertex.requires_trait(crate::mixins::MIXIN) && vertex.traits.is_some();
+        let settled = open_map
+            && matches!(path.first(), Some(Name(name))
+            if vertex.traits.as_deref().is_some_and(|map| trait_value(map, name).is_some()));
+        let incomplete = (vertex.traits.is_none() || (open_map && !settled))
+            && self.reads_traits()
+            && !(vertex.requires_trait(crate::operation::ERROR) && self.selects_error())
             && !missing_key_field
             && !path
                 .windows(2)
@@ -226,7 +241,13 @@ impl Attribute<'_> {
                 .then_some(true);
         }
         if let [Part::PositiveLength] = parts.as_slice() {
-            return self.positive_length_match();
+            return self.minimum_length_match(1);
+        }
+        if incomplete
+            && matches!(path.first(), Some(Segment::Length))
+            && let [Part::Length(minimum)] = parts.as_slice()
+        {
+            return self.minimum_length_match(*minimum);
         }
         let matched = match self.operator {
             "" => !parts.is_empty(),

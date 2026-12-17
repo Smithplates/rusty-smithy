@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::rc::Rc;
 
 use crate::aggregate::STRING_TARGET_KINDS;
+use crate::mixins::MIXIN;
+use crate::operation::ERROR;
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits,
     ValidationSources, defaults, indexes,
@@ -152,6 +154,8 @@ struct RecursiveCache {
     definite_steps: RefCell<ErrorCache>,
     possible: FrontierCache,
     possible_steps: RefCell<ErrorCache>,
+    mixins: FrontierCache,
+    mixin_steps: RefCell<ErrorCache>,
 }
 
 #[derive(Default)]
@@ -289,10 +293,10 @@ impl Selector<'_> {
         })
     }
 
-    fn follows_mixins(&self) -> bool {
+    fn reads_traits(&self) -> bool {
         self.any_step(|step| match step {
-            Step::Neighbor(false, labels) => labels.is_empty() || labels.contains(&"mixin"),
-            Step::Closure => true,
+            Step::Neighbor(false, labels) => labels.contains(&"trait"),
+            Step::Attribute(attr) => attr.reads_traits(),
             _ => false,
         })
     }
@@ -344,6 +348,9 @@ enum Evidence {
     // Layering an ordinary selector changes how choices converge, not how
     // predicates on resolved shapes interpret a missing witness.
     Ordinary,
+    // Probe optional traits on reached suppliers, retaining ordinary
+    // client/server convergence on independent error paths.
+    MixinPossible,
     Definite,
     Possible,
 }
@@ -620,7 +627,7 @@ impl Layer {
                         let client = branch("client");
                         let server = branch("server");
                         let output = match evidence {
-                            Evidence::Ordinary | Evidence::Definite => {
+                            Evidence::Ordinary | Evidence::Definite | Evidence::MixinPossible => {
                                 client.common(server, goal, cache)
                             }
                             Evidence::Possible => Output::union([client, server].into_iter()),
@@ -639,7 +646,8 @@ impl Layer {
 struct Predicate<'a> {
     steps: Selector<'a>,
     results: RefCell<BTreeMap<ErrorState, Option<bool>>>,
-    ordinary: RefCell<BTreeMap<usize, bool>>,
+    ordinary: RefCell<BTreeMap<(usize, bool), bool>>,
+    mixin_continuations: RefCell<ErrorCache>,
     definite_continuations: RefCell<ErrorCache>,
     possible_continuations: RefCell<ErrorCache>,
 }
@@ -650,28 +658,34 @@ impl<'a> Predicate<'a> {
             steps,
             results: RefCell::default(),
             ordinary: RefCell::default(),
+            mixin_continuations: RefCell::default(),
             definite_continuations: RefCell::default(),
             possible_continuations: RefCell::default(),
         }
     }
 
-    fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
-        let goal = if membership {
-            Goal::Contains(i)
-        } else {
-            Goal::Exists
-        };
-        *self.ordinary.borrow_mut().entry(i).or_insert_with(|| {
-            goal.satisfied(&graph.evaluate(&self.steps, Rc::new(Matches::from([i])), goal))
-        })
-    }
-
-    fn excludes(&self, graph: &Graph<'_>, i: usize) -> bool {
-        // Assembly propagates incomplete ancestry through accepted parent edges.
-        if graph.has_incomplete_mixins(i) && self.steps.follows_mixins() {
-            return self.check(graph, (i, None), Goal::Exists) == Some(false);
-        }
-        !self.test(graph, i, false)
+    fn test(&self, graph: &Graph<'_>, i: usize, goal: Goal, probe_mixins: bool) -> bool {
+        let probe = probe_mixins && graph.has_incomplete_mixins && self.steps.reads_traits();
+        *self
+            .ordinary
+            .borrow_mut()
+            .entry((i, probe))
+            .or_insert_with(|| {
+                if !probe {
+                    return goal.satisfied(&graph.evaluate(
+                        &self.steps,
+                        Rc::new(Matches::from([i])),
+                        goal,
+                    ));
+                }
+                goal.satisfied(&graph.resolve_errors(
+                    States::from([(i, None)]),
+                    &self.steps.steps,
+                    goal,
+                    Evidence::MixinPossible,
+                    &mut self.mixin_continuations.borrow_mut(),
+                ))
+            })
     }
 
     fn check(&self, graph: &Graph<'_>, state: ErrorState, goal: Goal) -> Option<bool> {
@@ -763,7 +777,7 @@ impl Graph<'_> {
                 }
                 let errors: Matches = current
                     .range(self.root_count..)
-                    .filter(|&&i| self.nodes[i].requires_error())
+                    .filter(|&&i| self.nodes[i].requires_trait(ERROR))
                     .copied()
                     .collect();
                 if !errors.is_empty() {
@@ -1041,7 +1055,7 @@ impl Graph<'_> {
     }
 
     fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {
-        let fresh = |(i, value): ErrorState| value.is_none() && self.nodes[i].requires_error();
+        let fresh = |(i, value): ErrorState| value.is_none() && self.nodes[i].requires_trait(ERROR);
         if states.iter().copied().any(fresh) {
             let inputs = std::mem::take(states);
             for &state in &inputs {
@@ -1181,11 +1195,13 @@ impl Graph<'_> {
         let mut roots = BTreeMap::new();
         for state in inputs {
             let path: Vec<_> = if step.is_filter() {
-                let matched = if evidence == Evidence::Ordinary && state.1.is_none() {
-                    self.matches_filter(step, state.0)
-                } else {
-                    self.error_filter(state, step)
-                        .unwrap_or(evidence == Evidence::Possible)
+                let matched = match (evidence, state.1) {
+                    (Evidence::Ordinary | Evidence::MixinPossible, None) => {
+                        self.matches_filter(step, state.0, evidence == Evidence::MixinPossible)
+                    }
+                    _ => self
+                        .error_filter(state, step)
+                        .unwrap_or(evidence == Evidence::Possible),
                 };
                 matched.then_some(state).into_iter().collect()
             } else if let Step::TopDown(args) = step {
@@ -1203,8 +1219,8 @@ impl Graph<'_> {
                 };
                 // The marker is guaranteed, but a missing mixin may carry
                 // other traits. Probe them only when testing possible paths.
-                if evidence == Evidence::Possible
-                    && self.nodes[state.0].required_trait == Some(crate::mixins::MIXIN)
+                if matches!(evidence, Evidence::Possible | Evidence::MixinPossible)
+                    && self.nodes[state.0].requires_trait(MIXIN)
                     && let Step::Neighbor(false, labels) = step
                     && labels.contains(&"trait")
                 {
@@ -1256,6 +1272,7 @@ impl Graph<'_> {
     ) -> Output {
         let (frontier, steps) = match evidence {
             Evidence::Ordinary => (&cache.layered, &arg.error_continuations),
+            Evidence::MixinPossible => (&cache.mixins, &cache.mixin_steps),
             Evidence::Definite => (&cache.definite, &cache.definite_steps),
             Evidence::Possible => (&cache.possible, &cache.possible_steps),
         };
@@ -1304,21 +1321,23 @@ impl Graph<'_> {
         }
     }
 
-    fn matches_filter(&self, step: &Step<'_>, i: usize) -> bool {
-        if self.nodes[i].requires_error() {
+    fn matches_filter(&self, step: &Step<'_>, i: usize, probe_mixins: bool) -> bool {
+        if self.nodes[i].requires_trait(ERROR) {
             return ["client", "server"]
                 .into_iter()
                 .all(|value| self.error_filter((i, Some(value)), step) == Some(true));
         }
-        if self.nodes[i].required_trait.is_some() {
-            return self.error_filter((i, None), step) == Some(true);
-        }
         match step {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
-            Step::Attribute(attr) => attr.matches(&self.nodes[i], None) == Some(true),
-            Step::Test(args) => args.iter().any(|arg| arg.test(self, i, false)),
-            Step::Not(arg) => arg.excludes(self, i),
-            Step::In(arg) => arg.test(self, i, true),
+            Step::Attribute(attr) => attr
+                .matches(&self.nodes[i], None)
+                .unwrap_or(probe_mixins && self.nodes[i].requires_trait(MIXIN)),
+            Step::Test(args) => args
+                .iter()
+                .any(|arg| arg.test(self, i, Goal::Exists, probe_mixins)),
+            // Negation exchanges possible and definite witnesses.
+            Step::Not(arg) => !arg.test(self, i, Goal::Exists, !probe_mixins),
+            Step::In(arg) => arg.test(self, i, Goal::Contains(i), probe_mixins),
             _ => false,
         }
     }
@@ -1372,7 +1391,7 @@ impl Graph<'_> {
                 Rc::make_mut(&mut current).retain(|&i| is_kind(self.nodes[i].kind, name));
             }
             Step::Attribute(_) | Step::Test(_) | Step::Not(_) | Step::In(_) => {
-                Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i));
+                Rc::make_mut(&mut current).retain(|&i| self.matches_filter(step, i, false));
             }
             Step::Neighbor(reverse, labels) => {
                 let neighbors = current
@@ -1471,8 +1490,9 @@ impl Graph<'_> {
             if !is_kind(node.kind, "serviceType") || !visited.insert((i, inherited)) {
                 continue;
             }
-            let test = |arg: &Predicate<'_>, exclude| match evidence {
-                None | Some(Evidence::Ordinary) => arg.test(self, i, false),
+            let test = |arg: &Predicate<'_>, exclude: bool| match evidence {
+                None | Some(Evidence::Ordinary) => arg.test(self, i, Goal::Exists, false),
+                Some(Evidence::MixinPossible) => arg.test(self, i, Goal::Exists, !exclude),
                 Some(mode) => arg
                     .check(self, (i, None), Goal::Exists)
                     .unwrap_or((mode == Evidence::Possible) != exclude),
@@ -1515,7 +1535,7 @@ impl Rejected {
     pub(super) fn record(&mut self, kind: &DiagnosticKind) {
         let (target, id) = match kind {
             DiagnosticKind::InvalidDefaultTarget(target) => (target, defaults::ID),
-            DiagnosticKind::InvalidMixinTrait { target, .. } => (target, crate::mixins::MIXIN),
+            DiagnosticKind::InvalidMixinTrait { target, .. } => (target, MIXIN),
             DiagnosticKind::IndexTarget(target) | DiagnosticKind::IndexRange(target) => {
                 (target, indexes::IDX)
             }
