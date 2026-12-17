@@ -210,9 +210,10 @@ impl Applications {
         &mut self,
         ordered: &[IndexedShape<'_>],
         emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+    ) -> Result<HashSet<String>, E> {
         // Infer only after collecting `apply` statements from every file.
         let failed = self.failed_values.get(ENUM_VALUE);
+        let mut incomplete = HashSet::new();
         for &IndexedShape {
             id: root,
             source,
@@ -224,6 +225,7 @@ impl Applications {
                 continue;
             };
             let mut values = EnumValues::new(*kind);
+            let mut has_unusable_value = false;
             for member in members {
                 let name = &member.name;
                 let id = format!("{root}${}", name.value);
@@ -231,6 +233,7 @@ impl Applications {
                 let name_location = || SourceRange::new(source, &name.span);
                 if let Entry::Vacant(entry) = traits.entry(ENUM_VALUE.into()) {
                     if failed.is_some_and(|targets| targets.contains(&id)) {
+                        has_unusable_value = true;
                         continue;
                     }
                     if *kind == EnumKind::String {
@@ -242,6 +245,7 @@ impl Applications {
                 if let Err((kind, related)) =
                     values.check(&id, application.map(|(value, _)| value), location())
                 {
+                    has_unusable_value |= matches!(kind, Kind::InvalidEnumValue(..));
                     emit(Diagnostic {
                         kind,
                         primary: location(),
@@ -249,15 +253,21 @@ impl Applications {
                     })?;
                 }
             }
+            if has_unusable_value {
+                let _ = incomplete.insert(root.to_owned());
+            }
         }
-        Ok(())
+        Ok(incomplete)
     }
 
-    pub(super) fn into_traits(mut self) -> (BTreeMap<String, Traits>, defaults::Sources) {
+    pub(super) fn into_traits(
+        mut self,
+        incomplete_enums: HashSet<String>,
+    ) -> (BTreeMap<String, Traits>, defaults::Sources) {
         let mut defaults = defaults::Sources {
             locations: BTreeMap::new(),
             unresolved: self.failed_values.remove(defaults::ID).unwrap_or_default(),
-            failed_enum_values: self.failed_values.remove(ENUM_VALUE).unwrap_or_default(),
+            incomplete_enums,
         };
         let traits = self
             .values

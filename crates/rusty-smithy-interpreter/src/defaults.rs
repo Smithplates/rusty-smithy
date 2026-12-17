@@ -14,7 +14,7 @@ pub(super) const ID: &str = "smithy.api#default";
 pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
-    pub(super) failed_enum_values: HashSet<String>,
+    pub(super) incomplete_enums: HashSet<String>,
 }
 
 pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
@@ -92,7 +92,7 @@ impl Model {
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value, &sources.failed_enum_values)
+            && let Some(kind) = self.default_finding(root, root, value, &sources.incomplete_enums)
         {
             report(None, root, kind)?;
         }
@@ -112,7 +112,7 @@ impl Model {
                 continue;
             }
             if let Some(kind) = value.and_then(|value| {
-                self.default_finding(&id, &member.target, value, &sources.failed_enum_values)
+                self.default_finding(&id, &member.target, value, &sources.incomplete_enums)
             }) {
                 let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
                 report(Some(i), &id, kind)?;
@@ -163,7 +163,7 @@ impl Model {
         id: &str,
         target: &str,
         value: &Value,
-        failed_enum_values: &HashSet<String>,
+        incomplete_enums: &HashSet<String>,
     ) -> Option<Kind> {
         let shape = self.shapes.get(target);
         let catalog = prelude::lookup(target);
@@ -184,16 +184,12 @@ impl Model {
                     EnumKind::Integer => enums::integer_value(id, Some(value)).is_ok(),
                 };
                 fits_type
-                    && members.iter().any(|member| {
-                        if let Some(variant) = member_traits(&self.traits, target, &member.name)
-                            .and_then(|traits| traits.get(ENUM_VALUE))
-                        {
-                            metadata::are_equal(variant, value)
-                        } else {
-                            // A failed value leaves membership undecidable, unless an apply supplied it.
-                            failed_enum_values.contains(&format!("{target}${}", member.name))
-                        }
-                    })
+                    && (incomplete_enums.contains(target)
+                        || members.iter().any(|member| {
+                            member_traits(&self.traits, target, &member.name)
+                                .and_then(|traits| traits.get(ENUM_VALUE))
+                                .is_some_and(|variant| metadata::are_equal(variant, value))
+                        }))
             }
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
@@ -235,7 +231,12 @@ impl Model {
 }
 
 fn is_timestamp_string(text: &str) -> bool {
-    if !text.ends_with('Z') {
+    let Some(utc) = text.strip_suffix('Z') else {
+        return false;
+    };
+    // Check the original precision before the shared parser reduces it to milliseconds.
+    let fraction = utc.split_once('.').map_or("", |(_, fraction)| fraction);
+    if fraction.len() > 9 {
         return false;
     }
     let Some((seconds, _)) = timestamp::parse_rfc3339(text) else {
@@ -243,9 +244,7 @@ fn is_timestamp_string(text: &str) -> bool {
     };
     match seconds {
         -62_135_596_800..253_402_300_799 => true,
-        253_402_300_799 => text.split_once('.').is_none_or(|(_, fraction)| {
-            fraction.trim_end_matches('Z').trim_end_matches('0') <= "999"
-        }),
+        253_402_300_799 => fraction.trim_end_matches('0') <= "999",
         _ => false,
     }
 }

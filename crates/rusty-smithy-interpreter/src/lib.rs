@@ -564,8 +564,8 @@ fn assemble_model<'d, E>(
         }
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
-    effective.resolve_enums(&ordered, emit)?;
-    let (traits, defaults) = effective.into_traits();
+    let incomplete_enums = effective.resolve_enums(&ordered, emit)?;
+    let (traits, defaults) = effective.into_traits(incomplete_enums);
     let mut model = Model {
         shapes: resolved,
         metadata: BTreeMap::new(),
