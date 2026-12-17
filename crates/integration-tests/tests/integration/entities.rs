@@ -727,7 +727,10 @@ structure In {{@required @resourceIdentifier("{name}") alias: String}}"#
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("lifecycle", &doc)]);
-    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    let kinds = binding_diagnostics(
+        report.diagnostics,
+        name.is_empty().then_some("resourceIdentifier"),
+    );
     let field = if name.is_empty() { "alias" } else { name };
     assert!(kinds.contains(&DiagnosticKind::InvalidResourceField(field.into())));
     assert_eq!(
@@ -741,6 +744,20 @@ structure In {{@required @resourceIdentifier("{name}") alias: String}}"#
     assert_eq!(kinds.len(), 1 + usize::from(invalid_lifecycle));
 }
 
+fn binding_diagnostics(
+    diagnostics: Vec<rusty_smithy_interpreter::Diagnostic>,
+    malformed: Option<&str>,
+) -> Vec<DiagnosticKind> {
+    let mut kinds = diagnostics.into_iter().map(|d| d.kind);
+    if let Some(marker) = malformed {
+        assert!(
+            matches!(kinds.next(), Some(DiagnosticKind::InvalidTraitValue { trait_id, .. })
+            if trait_id == format!("smithy.api#{marker}"))
+        );
+    }
+    kinds.collect()
+}
+
 #[test_case("\"\""; "empty identifier")]
 #[test_case("42"; "non-string identifier")]
 fn invalid_explicit_name_reports_only_the_member(value: &str) {
@@ -752,16 +769,9 @@ structure Out {{title: String}}"
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("input", &doc)]);
-    let [schema, binding] = report.diagnostics.as_slice() else {
-        panic!("expected schema and binding diagnostics: {report:?}");
-    };
-    assert!(
-        matches!(&schema.kind, DiagnosticKind::InvalidTraitValue { trait_id, .. }
-        if trait_id == "smithy.api#resourceIdentifier")
-    );
     assert_eq!(
-        binding.kind,
-        DiagnosticKind::InvalidResourceField("alias".into())
+        binding_diagnostics(report.diagnostics, Some("resourceIdentifier")),
+        [DiagnosticKind::InvalidResourceField("alias".into())]
     );
 }
 
@@ -777,10 +787,12 @@ structure Item {{{members}}}"
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("list", &doc)]);
-    assert_eq!(report.diagnostics.len(), 1);
     assert_eq!(
-        report.diagnostics[0].kind,
-        DiagnosticKind::InvalidResourceField(error.into())
+        binding_diagnostics(
+            report.diagnostics,
+            (error == "alias").then_some("resourceIdentifier")
+        ),
+        [DiagnosticKind::InvalidResourceField(error.into())]
     );
 }
 
@@ -805,7 +817,12 @@ structure Out {{{output}}}
     );
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("properties", &doc)]);
-    let kinds: Vec<_> = report.diagnostics.into_iter().map(|d| d.kind).collect();
+    let malformed = match errors.first() {
+        Some(&"alias") => Some("resourceIdentifier"),
+        Some(&"bad") => Some("property"),
+        _ => None,
+    };
+    let kinds = binding_diagnostics(report.diagnostics, malformed);
     let expected: Vec<_> = errors
         .iter()
         .map(|&name| DiagnosticKind::InvalidResourceField(name.into()))
