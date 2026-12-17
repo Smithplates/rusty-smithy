@@ -242,6 +242,23 @@ impl Step<'_> {
         match self {
             Self::Union(args) => args.iter().any(|arg| arg.error_flow().branches),
             Self::Root(_, arg, _) => arg.error_flow().branches,
+            Self::Recursive(arg, _) => arg.needs_recursive_choices(false),
+            _ => false,
+        }
+    }
+
+    fn reads_error_value(&self) -> bool {
+        match self {
+            Self::Attribute(attr) => {
+                matches!(attr.path.first(), Some(attribute::Segment::Name("trait")))
+            }
+            Self::Test(_) | Self::Not(_) | Self::In(_) | Self::TopDown(_) => true,
+            Self::Union(args) => args
+                .iter()
+                .any(|arg| arg.steps.iter().any(Self::reads_error_value)),
+            Self::Root(_, arg, _) | Self::Recursive(arg, _) => {
+                arg.steps.iter().any(Self::reads_error_value)
+            }
             _ => false,
         }
     }
@@ -256,14 +273,19 @@ struct ErrorFlow {
 }
 
 impl Selector<'_> {
+    fn needs_recursive_choices(&self, starts_at_error: bool) -> bool {
+        self.steps.iter().any(Step::reads_error_value)
+            && (starts_at_error || self.error_flow().reaches_error)
+    }
+
     fn error_flow(&self) -> ErrorFlow {
         let mut flow = ErrorFlow::default();
         for step in &self.steps {
             match step {
                 // A shared target can also be reached through a member or
                 // property, or backwards from the required trait.
-                Step::Recursive(..) => {
-                    flow.branches = flow.reaches_error;
+                Step::Recursive(arg, _) => {
+                    flow.branches = arg.needs_recursive_choices(flow.reaches_error);
                     flow.reaches_error = true;
                 }
                 Step::Neighbor(..) | Step::Closure | Step::TopDown(_) => {
@@ -318,14 +340,49 @@ enum Layer {
     Choices(States, Evidence, usize),
     Union(Vec<Vec<Self>>),
     Root(Seed, States, States),
+    Recursive(States, Vec<Vec<Self>>),
 }
 
 impl Layer {
+    // A path can stop after any positive number of iterations. Feed the
+    // suffix and already proven longer paths through each one-step relation
+    // before intersecting client/server outcomes. Cycles add no witnesses
+    // until some exit succeeds.
+    fn recursive(inputs: &States, rounds: &[Vec<Self>], suffix: &Results, goal: Goal) -> Results {
+        let mut reached = Results::new();
+        let mut exits = suffix.clone();
+        loop {
+            let mut changed = false;
+            for round in rounds.iter().rev() {
+                // Root continuations change as more exits become reachable.
+                let paths = Self::resolve(round, &exits, goal, &mut ErrorCache::default());
+                for (state, output) in paths {
+                    let set = output.collect();
+                    let previous = reached.entry(state).or_default();
+                    if set.len() <= previous.local.len() {
+                        continue;
+                    }
+                    previous.local = set;
+                    if let Some(exit) = exits.get_mut(&state) {
+                        *exit =
+                            Output::union([suffix[&state].clone(), previous.clone()].into_iter());
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                reached.retain(|state, _| inputs.contains(state));
+                return reached;
+            }
+        }
+    }
+
     fn resolve(layers: &[Self], suffix: &Results, goal: Goal, cache: &mut ErrorCache) -> Results {
         let mut resolved = None;
         for layer in layers.iter().rev() {
             let outputs = resolved.as_ref().unwrap_or(suffix);
             resolved = Some(match layer {
+                Self::Recursive(inputs, rounds) => Self::recursive(inputs, rounds, outputs, goal),
                 Self::Paths(paths) => paths
                     .iter()
                     .map(|(state, path)| {
@@ -502,12 +559,13 @@ impl Graph<'_> {
             if current.is_empty() {
                 break;
             }
-            if self.has_missing_errors
-                && matches!(step, Step::Union(_) | Step::Root(..) | Step::Recursive(..))
-            {
+            // Value-independent recursion distributes over all starts.
+            // Expand a converged frontier once, then split at its suffix.
+            let layered = self.has_missing_errors && step.needs_error_layers();
+            if layered || (self.has_missing_errors && matches!(step, Step::Union(_))) {
                 let recover =
                     |starts: &Matches| self.error_suffix(starts, &steps[index..], goal, selector);
-                if step.needs_error_layers() {
+                if layered {
                     let output = recover(&current);
                     current = output.local;
                     fixed.extend(output.fixed);
@@ -518,7 +576,7 @@ impl Graph<'_> {
                     .filter(|&&i| self.nodes[i].required_trait.is_some())
                     .copied()
                     .collect();
-                if !matches!(step, Step::Root(..)) && !errors.is_empty() {
+                if !errors.is_empty() {
                     for i in &errors {
                         let _ = Rc::make_mut(&mut current).remove(i);
                     }
@@ -796,6 +854,22 @@ impl Graph<'_> {
         Output::union(Layer::resolve(layers, &outputs, goal, cache).into_values())
     }
 
+    fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {
+        let fresh =
+            |(i, value): ErrorState| value.is_none() && self.nodes[i].required_trait.is_some();
+        if states.iter().copied().any(fresh) {
+            let inputs = std::mem::take(states);
+            for &state in &inputs {
+                if fresh(state) {
+                    states.extend([(state.0, Some("client")), (state.0, Some("server"))]);
+                } else {
+                    let _ = states.insert(state);
+                }
+            }
+            layers.push(Layer::Choices(inputs, evidence, self.nodes.len()));
+        }
+    }
+
     fn error_layers(
         &self,
         states: &mut States,
@@ -836,22 +910,29 @@ impl Graph<'_> {
                 }
                 continue;
             }
-            if states
-                .iter()
-                .any(|&(i, value)| value.is_none() && self.nodes[i].required_trait.is_some())
-            {
-                let inputs = std::mem::take(states);
-                for &(i, value) in &inputs {
-                    if value.is_none() && self.nodes[i].required_trait.is_some() {
-                        states.extend([(i, Some("client")), (i, Some("server"))]);
-                    } else {
-                        let _ = states.insert((i, value));
-                    }
-                }
-                layers.push(Layer::Choices(inputs, evidence, self.nodes.len()));
-            }
+            self.split_errors(states, evidence, &mut layers);
             let inputs = std::mem::take(states);
-            if let Step::Union(args) = step
+            if let Step::Recursive(arg, _) = step
+                && evidence == Evidence::Definite
+                && arg.needs_recursive_choices(false)
+            {
+                let mut rounds = Vec::new();
+                let mut pending = inputs.clone();
+                while !pending.is_empty() {
+                    let mut round = self.error_layers(
+                        &mut pending,
+                        &arg.steps,
+                        evidence,
+                        &Fixed::new(),
+                        Goal::Set,
+                    );
+                    // Stopping here and continuing must use the same choice.
+                    self.split_errors(&mut pending, evidence, &mut round);
+                    rounds.push(round);
+                    pending.retain(|state| states.insert(*state) && !inputs.contains(state));
+                }
+                layers.push(Layer::Recursive(inputs, rounds));
+            } else if let Step::Union(args) = step
                 && !args.is_empty()
             {
                 let mut arms = Vec::new();
