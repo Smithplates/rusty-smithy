@@ -213,6 +213,14 @@ the projection. On inputs with or without traits, both implementations
 match `[trait|(keys)|name|missing ?= false]` with or without `(first)`
 after `(keys)`: a key name cannot have fields.
 
+Java `4a9450b` accepts `>= 0` and the negation of `< 0` on the first projected
+length of resolved errors. Rust also knows the bound when the error is
+unresolved, without assuming the length is six. A projected empty list
+can yield zero; on a bare input the first projected length is absent.
+Java accepts `>= '0.0'` as a numeric comparison but rejects `= '0.0'`
+as a text comparison on a length. A second `(length)` before `(first)`
+counts digits and raises the lower bound to one.
+
 An [ID name](https://smithy.io/2.0/spec/selectors.html#id-attribute) or
 [service version](https://smithy.io/2.0/spec/selectors.html#service-attribute)
 is text, not a projection. Both implementations match `[id|name|(first) ?= false]`

@@ -188,6 +188,10 @@ impl<'a> Part<'a> {
             }
             (Self::Length(a), Self::Length(b)) if a == b => self,
             (
+                Self::Length(1..) | Self::PositiveLength,
+                Self::Length(1..) | Self::PositiveLength,
+            ) => Self::PositiveLength,
+            (
                 Self::Length(_) | Self::UnknownLength | Self::PositiveLength,
                 Self::Length(_) | Self::UnknownLength | Self::PositiveLength,
             ) => Self::UnknownLength,
@@ -319,6 +323,14 @@ impl<'a> Part<'a> {
                 );
             }
             _ => {}
+        }
+    }
+
+    fn minimum_length(self) -> Option<usize> {
+        match self {
+            Self::UnknownLength => Some(0),
+            Self::PositiveLength => Some(1),
+            _ => None,
         }
     }
 
@@ -624,15 +636,17 @@ impl Comparison<'_> {
         if !lhs.optional.is_empty() {
             return None;
         }
-        if let [Part::PositiveLength] = lhs.parts.as_slice() {
+        if let [part] = lhs.parts.as_slice()
+            && let Some(minimum) = part.minimum_length()
+        {
             let impossible = self.values.iter().all(|value| {
                 let Operand::Literal(text) = value else {
                     return false;
                 };
                 match self.operator {
-                    "=" => !is_positive_length_text(text),
+                    "=" => !is_possible_length(text, minimum),
                     "<" | "<=" => !compare(
-                        &Part::Length(1),
+                        &Part::Length(minimum),
                         &Part::Text(text),
                         self.operator,
                         self.insensitive,
@@ -721,33 +735,28 @@ impl Comparison<'_> {
         if count == 0 && !has_required_value {
             return false;
         }
-        let has_positive_length = has_required_value
-            && lhs
-                .parts
-                .iter()
-                .any(|part| matches!(part, Part::PositiveLength));
+        let minimum = lhs
+            .parts
+            .iter()
+            .filter_map(|part| part.minimum_length())
+            .max();
         let mut first = None;
-        let mut differs_from_positive_length = None;
+        let single = left
+            .as_ref()
+            .and_then(|index| index.0.iter().flatten().next());
         values.any(|rhs| {
             rhs.parts.iter().any(|part| {
-                if matches!(part, Part::PositiveLength) {
-                    return *differs_from_positive_length.get_or_insert_with(|| {
-                        count > 1
-                            || left.as_ref().is_some_and(|index| {
-                                index
-                                    .0
-                                    .iter()
-                                    .flatten()
-                                    .any(|text| !is_positive_length_text(text))
-                            })
-                    });
+                if let Some(lower) = part.minimum_length() {
+                    return count > 1
+                        || single.is_some_and(|text| !is_possible_length(text, lower));
                 }
                 let Some(text) = part.text(self.insensitive) else {
                     return false;
                 };
                 // Even an unknown required value cannot equal two distinct texts.
                 count > 1
-                    || (has_positive_length && !is_positive_length_text(&text))
+                    || (has_required_value
+                        && minimum.is_some_and(|m| !is_possible_length(&text, m)))
                     || (has_required_value
                         && first.get_or_insert_with(|| text.to_string()) != text.as_ref())
                     || (count == 1
@@ -759,24 +768,32 @@ impl Comparison<'_> {
     }
 }
 
-fn is_positive_length_text(text: &str) -> bool {
-    matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+fn is_possible_length(text: &str, minimum: usize) -> bool {
+    (minimum == 0 && text == "0")
+        || matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
     // Only the lower bound is known. Never substitute it for an exact count.
-    if matches!(a, Part::PositiveLength) && matches!(operator, ">" | ">=") {
-        return compare(&Part::Length(1), b, operator, insensitive);
+    if let Some(minimum) = a.minimum_length()
+        && matches!(operator, ">" | ">=")
+    {
+        return compare(&Part::Length(minimum), b, operator, insensitive);
     }
-    if matches!(b, Part::PositiveLength) && matches!(operator, "<" | "<=") {
-        return compare(a, &Part::Length(1), operator, insensitive);
+    if let Some(minimum) = b.minimum_length()
+        && matches!(operator, "<" | "<=")
+    {
+        return compare(a, &Part::Length(minimum), operator, insensitive);
     }
     if operator == "!="
-        && let (Part::PositiveLength, other) | (other, Part::PositiveLength) = (a, b)
+        && let Some((minimum, other)) = a
+            .minimum_length()
+            .map(|m| (m, b))
+            .or_else(|| b.minimum_length().map(|m| (m, a)))
     {
         return other
             .text(insensitive)
-            .is_some_and(|text| !is_positive_length_text(&text));
+            .is_some_and(|text| !is_possible_length(&text, minimum));
     }
     if matches!(operator, "<" | "<=" | ">" | ">=") {
         let (Some(left), Some(right)) = (a.number(), b.number()) else {
