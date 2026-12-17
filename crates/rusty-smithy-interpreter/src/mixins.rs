@@ -426,6 +426,24 @@ fn local_traits(
         .collect()
 }
 
+impl ValidationSources {
+    // A disputed localTraits list affects exports, not checks on the mixin itself.
+    pub(super) fn dispute_exports(&mut self, target: &str, markers: Option<(&Value, &Value)>) {
+        let lists = markers.and_then(|(first, second)| {
+            Some((
+                local_traits(first, |_| true).ok()?,
+                local_traits(second, |_| true).ok()?,
+            ))
+        });
+        let uncertain = self.uncertain_exports.entry(target.into()).or_default();
+        uncertain.extend(CONSTRAINTS.into_iter().filter(|id| {
+            lists
+                .as_ref()
+                .is_none_or(|(first, second)| first.contains(*id) != second.contains(*id))
+        }));
+    }
+}
+
 pub(super) fn is_private_from(traits: Option<&Traits>, target: &str, namespace: &str) -> bool {
     traits.is_some_and(|values| values.contains_key("smithy.api#private"))
         && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
@@ -527,6 +545,14 @@ pub(super) fn inherit_shape_traits(
                 let exports = |id: &str| include(id) && !local.contains(id);
                 merge_candidates(&mut inherited, Some(values), parent, sources, exports);
                 constraints.inherit(parent, Some(values), sources, exports);
+                if let Some(uncertain) = sources.uncertain_exports.get(parent) {
+                    constraints.missing(|id| {
+                        include(id)
+                            && uncertain.contains(id)
+                            && (values.contains_key(id)
+                                || sources.constraint_status(parent).has_failed(id))
+                    });
+                }
                 if include(defaults::ID)
                     && sources.defaults.unresolved.contains(parent)
                     && !local.contains(defaults::ID)
@@ -622,7 +648,7 @@ impl Model {
             )?;
             self.inherit_member_traits(id, &inheritance, &mut sources);
         }
-        self.infer_enum_values(&sources.defaults.failed_enum_values, &HashSet::new());
+        self.infer_enum_values(&sources);
         Ok(())
     }
 
@@ -898,7 +924,7 @@ impl InheritedApplications {
                 .incomplete_traits
                 .entry(target.clone())
                 .or_default()
-                .extend(self.incomplete.into_iter().map(|id| (id, None)));
+                .extend(self.incomplete);
         }
         if self.values.is_empty() {
             return;
@@ -1023,24 +1049,14 @@ fn resolve_inherited_traits(
     local: Option<&Traits>,
     sources: &ValidationSources,
 ) -> InheritedApplications {
-    let defaults = &sources.defaults;
-    for (id, failed) in [
-        (defaults::ID, &defaults.unresolved),
-        (ENUM_VALUE, &defaults.failed_enum_values),
-    ] {
-        if failed.contains(target) {
-            // A failed local application still overrides a parent.
-            let _ = inherited.remove(id);
-        }
+    if sources.defaults.unresolved.contains(target) {
+        let _ = inherited.remove(defaults::ID);
     }
     let mut applications = InheritedApplications::default();
     for (id, candidate) in inherited {
         if local.is_some_and(|local| local.contains_key(id))
             || sources.is_disputed(target, id)
-            || sources
-                .incomplete_traits
-                .get(target)
-                .is_some_and(|traits| traits.contains_key(id))
+            || sources.constraint_status(target).has_failed(id)
         {
             continue;
         }
@@ -1085,12 +1101,12 @@ fn merge_candidates<'a>(
             let candidate = is_constructible_trait(id, value).then_some(Candidate {
                 value: Some(value),
                 location,
-                incomplete: incomplete.is_some_and(|ids| ids.contains_key(id)),
+                incomplete: incomplete.is_some_and(|ids| ids.contains(id)),
             });
             let _ = inherited.insert(id, candidate);
         }
     }
-    for id in incomplete.into_iter().flat_map(|traits| traits.keys()) {
+    for id in incomplete.into_iter().flatten() {
         if include(id) && !values.is_some_and(|traits| traits.contains_key(id)) {
             let _ = inherited.insert(
                 id,
@@ -1123,10 +1139,8 @@ fn merge_member_traits<'a>(
     let is_implicit = matches!(base, ResolvedShape::Enum(EnumKind::String, _))
         && !values.is_some_and(|traits| traits.contains_key(ENUM_VALUE));
     let failed_default = sources.defaults.unresolved.contains(parent);
-    let failed_enum = sources.defaults.failed_enum_values.contains(parent);
     if values.is_none()
         && !failed_default
-        && !failed_enum
         && !sources.disputed.contains_key(parent)
         && !sources.incomplete_traits.contains_key(parent)
     {
@@ -1143,9 +1157,6 @@ fn merge_member_traits<'a>(
     merge_candidates(candidates, values, parent, sources, |id| id != IDX);
     if failed_default {
         let _ = candidates.insert(defaults::ID, None);
-    }
-    if failed_enum {
-        let _ = candidates.insert(ENUM_VALUE, None);
     }
 }
 
