@@ -285,7 +285,6 @@ impl Model {
                 }
             }
         }
-        self.check_explicit_identifiers(report)?;
         self.check_containment(report)?;
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Service(service) = shape {
@@ -296,6 +295,7 @@ impl Model {
     }
 
     pub(super) fn check_resource_bindings<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
+        self.check_explicit_identifiers(report)?;
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Resource(resource) = shape
                 && !self.is_mixin(id)
