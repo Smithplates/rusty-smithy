@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model,
-    ResolvedShape, SimpleType, SourceRange, Traits, metadata::parse_exact_decimal_i32,
+    ResolvedShape, SimpleType, SourceRange, Traits, metadata::parse_exact_decimal_i32, prelude,
     traits::Locations,
 };
 
@@ -132,10 +132,9 @@ impl Model {
         }
         for (id, mut applications) in candidates {
             let shape = self.shapes.get(id);
-            let eligible = matches!(
-                shape,
-                Some(ResolvedShape::Structure(_) | ResolvedShape::Union(_))
-            ) && !self.is_mixin(id);
+            let is_structure = matches!(shape, Some(ResolvedShape::Structure(_)));
+            let eligible = (is_structure || matches!(shape, Some(ResolvedShape::Union(_))))
+                && !self.is_mixin(id);
             if !eligible && applications.is_empty() {
                 continue;
             }
@@ -147,7 +146,7 @@ impl Model {
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
-                    if eligible && !self.index_exempt(traits, &member.target) {
+                    if eligible && !self.index_exempt(is_structure, traits, &member.target) {
                         missing.push(key);
                     }
                     continue;
@@ -185,17 +184,36 @@ impl Model {
         Ok(())
     }
 
-    fn index_exempt(&self, traits: Option<&Traits>, target: &str) -> bool {
+    fn index_exempt(&self, is_structure: bool, traits: Option<&Traits>, target: &str) -> bool {
         let is_annotation = |values: &Traits, id| values.get(id).is_some_and(is_object_value);
-        traits.is_some_and(|values| {
-            is_annotation(values, "smithy.api#eventHeader")
-                || is_annotation(values, "smithy.api#eventPayload")
-        }) || (matches!(
-            self.shapes.get(target),
-            Some(ResolvedShape::Simple(SimpleType::Blob) | ResolvedShape::Union(_))
-        ) && self
-            .traits
-            .get(target)
-            .is_some_and(|values| is_annotation(values, "smithy.api#streaming")))
+        let shape = self.shapes.get(target);
+        let is_event_exempt = is_structure
+            && traits.is_some_and(|values| {
+                let header = is_annotation(values, "smithy.api#eventHeader");
+                let payload = is_annotation(values, "smithy.api#eventPayload");
+                if !header && !payload {
+                    return false;
+                }
+                let kind = shape
+                    .map(ResolvedShape::keyword)
+                    .or_else(|| prelude::lookup(target).map(|shape| shape.kind));
+                // The prelude selectors match enum as string and intEnum as integer.
+                match kind {
+                    Some("blob" | "string" | "enum") => header || payload,
+                    Some(
+                        "boolean" | "byte" | "short" | "integer" | "intEnum" | "long" | "timestamp",
+                    ) => header,
+                    Some("structure" | "union") => payload,
+                    _ => false,
+                }
+            });
+        is_event_exempt
+            || (matches!(
+                shape,
+                Some(ResolvedShape::Simple(SimpleType::Blob) | ResolvedShape::Union(_))
+            ) && self
+                .traits
+                .get(target)
+                .is_some_and(|values| is_annotation(values, "smithy.api#streaming")))
     }
 }

@@ -130,6 +130,9 @@ impl Model {
         container: &ResolvedShape,
         member: &ResolvedMember,
     ) -> bool {
+        if container.is_unexpected_collection_member(&member.name) {
+            return false;
+        }
         let target = &member.target;
         let Some(shape) = self.shapes.get(target) else {
             // Prelude leaves cannot contribute candidates.

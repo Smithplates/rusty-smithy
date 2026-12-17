@@ -227,6 +227,62 @@ fn numeric_annotations_do_not_exempt_indexes(trait_name: &str, member: &str) {
     );
 }
 
+#[test_case("union", "eventHeader", "smithy.api#String", "", "", false; "header on union member")]
+#[test_case("union", "eventPayload", "smithy.api#String", "", "", false; "payload on union member")]
+#[test_case("structure", "eventHeader", "smithy.api#Double", "", "", false; "header targeting double")]
+#[test_case("structure", "eventPayload", "smithy.api#Integer", "", "", false; "payload targeting integer")]
+#[test_case("structure", "eventHeader", "example#Code", "intEnum Code { OK = 1\n}", r#","example#Code":{"type":"intEnum","members":{"OK":{"target":"smithy.api#Unit","traits":{"smithy.api#enumValue":1}}}}"#, true; "header targeting integer enum")]
+#[test_case("structure", "eventPayload", "example#Code", "enum Code { OK }", r#","example#Code":{"type":"enum","members":{"OK":{"target":"smithy.api#Unit","traits":{"smithy.api#enumValue":"OK"}}}}"#, true; "payload targeting string enum")]
+fn event_index_exemptions_follow_selectors(
+    container: &str,
+    annotation: &str,
+    target: &str,
+    definition: &str,
+    json_definition: &str,
+    exempt: bool,
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
+         @indexed service Api {{ operations: [Read] }}\n\
+         operation Read {{ input: Request }}\n\
+         structure Request {{ @idx(1) value: Value }}\n\
+         {container} Value {{ @{annotation} field: {target} }}\n{definition}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let report = assemble_with_diagnostics(&files);
+
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "smithy.protocols#indexed":{{"type":"structure","traits":{{"smithy.api#trait":{{}}}}}},
+            "smithy.protocols#idx":{{"type":"integer","traits":{{"smithy.api#trait":{{}}}}}},
+            "example#Api":{{"type":"service","operations":[{{"target":"example#Read"}}],"traits":{{"smithy.protocols#indexed":{{}}}}}},
+            "example#Read":{{"type":"operation","input":{{"target":"example#Request"}}}},
+            "example#Request":{{"type":"structure","members":{{"value":{{"target":"example#Value","traits":{{"smithy.protocols#idx":1}}}}}}}},
+            "example#Value":{{"type":"{container}","members":{{"field":{{"target":"{target}","traits":{{"smithy.api#{annotation}":{{}}}}}}}}}}
+            {json_definition}
+        }}}}"#
+    );
+    let decoded = rusty_smithy_serialization::from_json_ast(&json);
+    if exempt {
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert!(decoded.is_ok(), "{decoded:?}");
+    } else {
+        let expected = DiagnosticKind::MissingIndex("example#Value$field".into());
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!("{:?}", report.diagnostics);
+        };
+        assert_eq!(diagnostic.kind, expected);
+        assert_eq!(diagnostic.primary.source, "doc");
+        assert_eq!(&source[diagnostic.primary.span.clone()], "field");
+        let error = assemble(&files).unwrap_err();
+        assert_eq!(error.span, diagnostic.primary.span);
+        assert_eq!(error.message, expected.to_string());
+        assert_eq!(decoded.unwrap_err(), expected.to_string());
+    }
+}
+
 #[test]
 fn rejects_indexed_outside_service() {
     let doc =
@@ -521,6 +577,21 @@ fn indexed_service_checks_accepted_operation_targets(
     &DiagnosticKind::InvalidMapKey("example#Data".into());
     "map key target"
 )]
+#[test_case(
+    "list Target { member: String, extra: Data }",
+    &DiagnosticKind::UnexpectedMember("example#Target$extra".into());
+    "unexpected list member"
+)]
+#[test_case(
+    "map Target { key: String, value: String, extra: Data }",
+    &DiagnosticKind::UnexpectedMember("example#Target$extra".into());
+    "unexpected map member"
+)]
+#[test_case(
+    "map Target { key: String, value: Data }",
+    &DiagnosticKind::MissingIndex("example#Data$name".into());
+    "legal map value still requires indexes"
+)]
 fn rejected_member_edges_do_not_require_indexes(definition: &str, expected: &DiagnosticKind) {
     let source = format!(
         "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
@@ -531,11 +602,15 @@ fn rejected_member_edges_do_not_require_indexes(definition: &str, expected: &Dia
     );
     let protocol = parse_document(PROTOCOL).unwrap();
     let doc = parse_document(&source).unwrap();
-    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let report = assemble_with_diagnostics(&files);
     let [error] = report.diagnostics.as_slice() else {
         panic!("{:?}", report.diagnostics);
     };
     assert_eq!(&error.kind, expected);
+    let first = assemble(&files).unwrap_err();
+    assert_eq!(first.message, expected.to_string());
+    assert_eq!(first.span, error.primary.span);
 }
 
 #[test_case("", None; "reachable enum needs no indexes")]
