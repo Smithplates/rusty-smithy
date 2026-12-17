@@ -198,6 +198,12 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not(:is([trait|error=client] < service, [trait|error=server] < service)))", "@mark operation S { errors: [Missing] }", false; "both prefixed traversals miss")]
 #[test_case("operation:test(-[error]-> :test([trait|error=client] < operation, [trait|error=server] -[trait]->))", "@mark operation S { errors: [Missing] }", false; "predicate witnesses may differ by choice")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client] < operation, [trait|error=server] -[trait]->))", "@mark operation S { errors: [Missing] }", false; "existence permits different union witnesses")]
+#[test_case("operation:in(-[error]-> :is([trait|error=client], [trait|error=server] < operation) :is(< operation, operation))", "@mark operation S { errors: [Missing] }", false; "membership suffix converges on the operation")]
+#[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server] < operation) :is(< operation, operation)", "@mark operation S { errors: [Missing] }", false; "set suffix converges on the operation")]
+#[test_case("operation:in(-[error]-> :is([trait|error=client], [trait|error=server] < operation) :is(structure, operation))", "@mark operation S { errors: [Missing] }", true; "membership suffix has distinct witnesses")]
+#[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server] < operation) :is([trait|error=server] < operation, operation)", "@mark operation S { errors: [Missing] }", true; "set suffix cannot switch error values")]
+#[test_case(&format!("operation -[error]-> {} < operation", ":is(*, < operation -[error]->) ".repeat(256)), "@mark operation S { errors: [Missing] }", false; "wide suffix shares repeated error traversals")]
+#[test_case(&format!("operation -[error]-> {}*{} < operation", ":is(< operation -[error]-> ".repeat(50), ")".repeat(50)), "@mark operation S { errors: [Missing] }", false; "deep unions share repeated error traversals")]
 #[test_case("operation:test(-[error]-> :in(:is([trait|error=client] < operation, [trait|error=server])))", "@mark operation S { errors: [Missing] }", true; "membership requires the starting endpoint for both choices")]
 #[test_case("operation:test(-[error]-> :not(:is([trait|error=client], [trait|error=server] < operation) operation))", "@mark operation S { errors: [Missing] }", true; "mixed suffix checks traversed result under negation")]
 #[test_case("operation:test(-[error]-> :not([trait|documentation] < operation))", "@mark operation S { errors: [Missing] }", true; "unknown prefix cannot prove traversal miss")]
@@ -288,6 +294,7 @@ fn incomplete_relationship_preserves_independent_errors(
 
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
 #[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client] < operation, [id|name=B][trait|error=server] < operation))"; "distinct prefixes reach same operation")]
+#[test_case("operation:in(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server] < operation) :is(< operation, operation))"; "membership suffix cannot combine independent errors")]
 fn separate_errors_cannot_complete_each_others_union(selector: &str) {
     let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
     let document = parse_document(&text).unwrap();
