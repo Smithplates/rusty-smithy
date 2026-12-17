@@ -255,32 +255,29 @@ impl Parser<'_> {
         let closer = block.span.end - 3;
         let mut offset = self.current.span.end;
         let mut nested = 0_usize;
-        let mut after_colon = false;
         while offset < closer {
             offset = self.source.len() - after_trivia(&self.source[offset..]).len();
             if offset > closer {
-                // A comment after a colon precedes a value, not a new key.
-                if context == NodeContext::TraitShorthand && nested == 0 && !after_colon {
-                    return !self.shorthand_boundary(offset);
+                let next = token(offset);
+                if context == NodeContext::TraitShorthand
+                    && nested == 0
+                    && matches!(next.kind, Kind::Identifier | Kind::Quoted)
+                {
+                    // The next statement's shape keyword is neither a
+                    // key nor a value followed by another pair or `)`.
+                    return !self.is_followed_by_colon(next.span.end)
+                        && !self.shorthand_boundary(next.span.end)
+                        && !matches!(
+                            token(next.span.end).kind,
+                            Kind::Hash | Kind::Dot | Kind::Dollar
+                        );
                 }
-                return !matches!(
-                    token(offset).kind,
-                    Kind::RightBracket
-                        | Kind::RightBrace
-                        | Kind::LeftBracket
-                        | Kind::LeftBrace
-                        | Kind::Quoted
-                        | Kind::TextBlock
-                        | Kind::Identifier
-                        | Kind::Number
-                        | Kind::Hash
-                );
+                return matches!(next.kind, Kind::Eof | Kind::At | Kind::Invalid);
             }
             if offset >= closer {
                 break;
             }
             let next = token(offset);
-            after_colon = next.kind == Kind::Colon;
             match next.kind {
                 Kind::LeftBracket | Kind::LeftBrace => nested += 1,
                 Kind::RightBracket | Kind::RightBrace => nested = nested.saturating_sub(1),
