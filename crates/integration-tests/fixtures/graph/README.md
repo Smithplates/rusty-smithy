@@ -77,6 +77,12 @@ only for applications that now match and reports the remaining errors in their
 original order. The relationship error still prevents publication. Public
 `validate_trait_selectors` uses the original bindings.
 
+Append `@trait(selector: "service:test(") structure broken {}` to the
+`[Missing]` case. Pinned Java reports `DANGER SyntacticShapeIdTarget` at
+10:18 and `Model` on `broken` at 46:18. With `[Read]` only `Model` remains.
+Rust reports `UnknownTarget` and `InvalidTraitSelector` (offset 13).
+The unchanged syntax error does not invalidate the repair of `@rank(5)`.
+
 When `b#Api` inherits `a#Base.operations: [Hidden]` and `a#Hidden` is private,
 Rust reports `PrivateTarget` and retains `InvalidTraitTarget` on `b#Read`
 for a selector requiring `Api` but excluding `Base`. Editing `Base` to bind

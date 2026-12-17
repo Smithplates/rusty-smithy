@@ -1815,9 +1815,12 @@ impl Model {
         };
         let mut original = Vec::new();
         let mut failed = BTreeSet::new();
+        let mut malformed = BTreeSet::new();
         self.visit_selectors(Some(recovery), |target, id, kind| {
             if matches!(kind, DiagnosticKind::InvalidTraitTarget { .. }) {
                 let _ = failed.insert((target, id));
+            } else if let DiagnosticKind::InvalidTraitSelector { offset, .. } = kind {
+                let _ = malformed.insert((target, id, offset));
             }
             original.push((target, id, kind));
             Ok::<(), E>(())
@@ -1828,14 +1831,17 @@ impl Model {
             // A fresh visit isolates predicate and :root caches. A new failure
             // invalidates the replacement, even if it fixed another application.
             let mut remaining = BTreeSet::new();
-            let checked = corrected.visit_selectors(None, |target, id, kind| {
-                if !matches!(kind, DiagnosticKind::InvalidTraitTarget { .. })
-                    || !failed.contains(&(target, id))
+            let checked = corrected.visit_selectors(None, |target, id, kind| match kind {
+                DiagnosticKind::InvalidTraitSelector { offset, .. }
+                    if malformed.contains(&(target, id, offset)) =>
                 {
-                    return Err(());
+                    Ok(())
                 }
-                let _ = remaining.insert((target, id));
-                Ok(())
+                DiagnosticKind::InvalidTraitTarget { .. } if failed.contains(&(target, id)) => {
+                    let _ = remaining.insert((target, id));
+                    Ok(())
+                }
+                _ => Err(()),
             });
             if checked.is_ok() {
                 original.retain(|&(target, id, ref kind)| {
