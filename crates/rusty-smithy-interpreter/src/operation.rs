@@ -5,8 +5,8 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Diagnostic, DiagnosticKind, FileResolver, Model, ResolvedMember, ResolvedShape, ShapeId,
-    SourceRange, UNIT, is_indexed_declaration, prelude,
+    Diagnostic, DiagnosticKind, FileResolver, Model, ResolvedMember, ResolvedShape, RootKind,
+    SourceRange, UNIT, is_indexed_declaration, prelude, shape_id,
 };
 
 const INPUT: &str = "smithy.api#input";
@@ -82,9 +82,10 @@ fn validate_target(
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     }
     let Some(is_structure) = structure.or_else(|| {
-        prelude::lookup(target)
-            .filter(|s| s.is_visible_from(namespace))
-            .map(|s| s.kind == "structure" && !s.is_trait)
+        prelude::lookup(target).and_then(|s| {
+            s.root_kind_from(namespace)
+                .map(|kind| s.kind == "structure" && matches!(kind, RootKind::Data))
+        })
     }) else {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
     };
@@ -171,7 +172,9 @@ pub(super) fn resolve<'d>(
             let (id, import) = if inline.is_some() {
                 (format!("{}#{}", file.namespace, text.value), None)
             } else {
-                ShapeId::split(&text.value).resolve(file.scope(), file.declarations)
+                let (id, _, import) =
+                    shape_id::resolve(&text.value, file.scope(), file.declarations);
+                (id, import)
             };
             let definition = file.declarations.get(&id);
             if inline
@@ -187,7 +190,7 @@ pub(super) fn resolve<'d>(
                     kind,
                     primary: location(),
                     related: import
-                        .map(|binding| SourceRange::new(file.source, &binding.target.span))
+                        .map(|target| SourceRange::new(file.source, &target.span))
                         .or_else(|| {
                             definition.map(|&(index, shape)| {
                                 SourceRange::new(file.files[index].0, &shape.name.span)

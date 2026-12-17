@@ -4,10 +4,12 @@ use rusty_smithy_ast::{Shape, SimpleType, Target};
 
 use crate::shape_id::root_case_collision;
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT, prelude,
+    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, UNIT, member_traits,
+    prelude,
 };
 
 const DEFAULT: &str = "smithy.api#default";
+const REQUIRED: &str = "smithy.api#required";
 
 impl Model {
     /// Check aggregate constraints after checking unique names and resolving targets.
@@ -207,8 +209,11 @@ impl Model {
                 _ => continue,
             };
             let mut needed = usize::from(is_union);
-            for (member, traits) in self.members_with_traits(id, shape) {
-                if !is_union && !is_required(traits) {
+            for member in shape.members() {
+                if !is_union
+                    && !member_traits(&self.traits, id, &member.name)
+                        .is_some_and(|traits| traits.contains_key(REQUIRED))
+                {
                     continue;
                 }
                 let target = member.target.as_str();
@@ -289,8 +294,4 @@ fn cyclic_aggregates<'a>(parents: &HashMap<&'a str, Vec<&'a str>>) -> BTreeSet<&
         component.clear();
     }
     cyclic
-}
-
-fn is_required(traits: Option<&Traits>) -> bool {
-    traits.is_some_and(|traits| traits.contains_key("smithy.api#required"))
 }

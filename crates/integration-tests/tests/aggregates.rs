@@ -151,6 +151,10 @@ fn rejects_invalid_aggregate(body: &str, token: &str, reason: &str) {
     "union First { again: First onward: Bridge }\nstructure Bridge { @required next: Last }\nunion Last { again: Last }",
     &["First", "Last"]; "acyclic bridge between cycles"
 )]
+#[test_case(
+    "union U { @documentation(\"recursive\") next: S }\nstructure S { next: U }\napply S$next @required",
+    &["U", "S"]; "applied required closes cycle through traited union alternative"
+)]
 fn reports_only_recursive_shapes(body: &str, expected: &[&str]) {
     let source = format!("namespace a\n{body}");
     let doc = parse_document(&source).unwrap();
@@ -168,6 +172,7 @@ fn reports_only_recursive_shapes(body: &str, expected: &[&str]) {
 
 #[test_case("a", "union U { next: S }\nstructure S { next: U }"; "optional structure exit")]
 #[test_case("a", "union U { next: S stop: Unit }\nstructure S { @required left: U @required right: U }"; "union exit satisfies both required members")]
+#[test_case("a", "union U { @documentation(\"recursive\") next: S stop: Unit }\nstructure S { next: U }\napply S$next @required"; "unit alternative breaks applied required cycle")]
 #[test_case("a", "union U { next: S }\nstructure S { @required next: L }\nlist L { member: U }"; "empty collection exit")]
 #[test_case("a", "@default([])\nlist L { member: String }\n@default({})\nmap M { key: String value: String }\nstructure S { @default([]) values: L }"; "legal collection defaults")]
 #[test_case("a", "union U { Item: String }\napply U$Item @documentation(\"text\")"; "spelled union member and apply")]
@@ -277,7 +282,7 @@ fn rejects_invalid_json(fields: &str, reason: &str) {
 )]
 #[test_case(
     r#""Smithy.Api#string":{"type":"string"}"#,
-    "case-insensitive shape ID collision: Smithy.Api#string and smithy.api#String"; "prelude root alias"
+    "invalid user shape ID: Smithy.Api#string"; "prelude root alias"
 )]
 #[test_case(
     r#""a#A":{"type":"structure","members":{"item":{"target":"a#Empty","traits":{"smithy.api#required":{}}}}},

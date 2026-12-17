@@ -306,17 +306,23 @@ fn discarded_operation_does_not_claim_dedicated_io(role: &str, marker: &str) {
     assert_eq!(finding.kind, DiagnosticKind::DuplicateShape("ns#O".into()));
 }
 
-#[test]
-fn discarded_operation_does_not_declare_inline_io() {
-    let doc = parse_document(&format!(
-        "{HEADER}operation O {{}}\noperation O {{ input := {{}} }}\nstructure OInput {{}}"
-    ))
-    .unwrap();
+#[test_case(
+    &format!("{HEADER}operation O {{}}\noperation O {{ input := {{}} }}\nstructure OInput {{}}"),
+    &DiagnosticKind::DuplicateShape("ns#O".into());
+    "duplicate user operation"
+)]
+#[test_case(
+    "$version: \"2\"\nnamespace smithy.api\noperation unit { input := {} }\nstructure unitInput {}",
+    &DiagnosticKind::ShapeCaseCollision("smithy.api#unit".into(), "smithy.api#Unit".into());
+    "reserved prelude case variant"
+)]
+fn discarded_operation_does_not_declare_inline_io(source: &str, expected: &DiagnosticKind) {
+    let doc = parse_document(source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{report:?}")
     };
-    assert_eq!(finding.kind, DiagnosticKind::DuplicateShape("ns#O".into()));
+    assert_eq!(&finding.kind, expected);
 }
 
 #[test_case("input", "ReadInput"; "colliding inline input")]

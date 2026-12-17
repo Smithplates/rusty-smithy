@@ -56,6 +56,12 @@ impl<T> EnumValues<T> {
                 let Some(MetadataValue::Number(text)) = value else {
                     return Err(invalid());
                 };
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                match digits.as_bytes() {
+                    [b'0'] => {}
+                    [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => {}
+                    _ => return Err(invalid()),
+                }
                 text.parse::<i32>().map_err(|_| invalid())?.to_string()
             }
         };
