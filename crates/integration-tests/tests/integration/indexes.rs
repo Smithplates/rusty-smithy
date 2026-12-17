@@ -280,6 +280,106 @@ fn shorthand_requires_external_protocol_definition() {
         && &SHORT[d.primary.span.clone()] == "1"));
 }
 
+#[test_case("", "", "first", "first"; "inherited apply across files")]
+#[test_case("apply Last$x @indexed", "", "last", "last"; "later parent wins through intermediate mixin")]
+#[test_case("apply Last$x @indexed", "apply Record$x @indexed", "last", "consumer"; "local apply wins")]
+fn inherited_indexed_selector_points_at_winning_apply(
+    last_apply: &str,
+    local_apply: &str,
+    inherited: &str,
+    winner: &str,
+) {
+    let definitions = "namespace example\n\
+        @mixin structure First { x: String }\n\
+        @mixin structure Last { x: String }\n\
+        @mixin structure Fields with [First, Last, First] {}";
+    let first = "namespace example\nuse smithy.protocols#indexed\napply First$x @indexed";
+    let last = format!("namespace example\nuse smithy.protocols#indexed\n{last_apply}");
+    let consumer = format!(
+        "namespace example\nuse smithy.protocols#indexed\n\
+         structure Record with [Fields] {{}}\n{local_apply}"
+    );
+    let sources = [
+        ("protocol", PROTOCOL),
+        ("definitions", definitions),
+        ("first", first),
+        ("last", last.as_str()),
+        ("consumer", consumer.as_str()),
+    ];
+    let documents = sources.map(|(_, source)| parse_document(source).unwrap());
+    let files: [_; 5] = std::array::from_fn(|i| (sources[i].0, &documents[i]));
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    for (target, origin) in [
+        ("example#First$x", "first"),
+        ("example#Fields$x", inherited),
+        ("example#Record$x", winner),
+    ] {
+        let error = report
+            .diagnostics
+            .iter()
+            .find(|d| d.kind == DiagnosticKind::IndexedTarget(target.into()))
+            .unwrap();
+        assert_eq!(error.primary.source, origin);
+        let (_, source) = sources.iter().find(|(name, _)| *name == origin).unwrap();
+        assert_eq!(&source[error.primary.span.clone()], "@indexed");
+    }
+}
+
+#[test_case("@mixin", &["example#Base", "example#Record"]; "inherited shape selector")]
+#[test_case("@mixin(localTraits: [indexed])", &["example#Base"]; "local shape trait stays on its application")]
+fn indexed_shape_selector_preserves_application_span(mixin: &str, targets: &[&str]) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\n\
+         {mixin} structure Base {{}}\nstructure Record with [Base] {{}}\napply Base @indexed"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    assert_eq!(report.diagnostics.len(), targets.len());
+    let start = source.find("@indexed").unwrap();
+    for (error, target) in report.diagnostics.iter().zip(targets) {
+        assert_eq!(error.kind, DiagnosticKind::IndexedTarget((*target).into()));
+        assert_eq!(error.primary.source, "doc");
+        assert_eq!(error.primary.span, start..start + "@indexed".len());
+    }
+}
+
+#[test_case("", &["example#Shared$name"]; "shared request reported once")]
+#[test_case("@indexed", &["example#SecondOnly$name", "example#Shared$name"]; "later root adds its unique request")]
+fn validates_union_of_indexed_service_closures(second_policy: &str, missing: &[&str]) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\nuse smithy.protocols#idx\n\
+         @indexed service First {{ operations: [Read] }}\n\
+         {second_policy} service Second {{ operations: [Read, Write] }}\n\
+         operation Read {{ input: Shared }}\n\
+         operation Write {{ input: SecondOnly }}\n\
+         structure Shared {{ name: String }}\n\
+         structure SecondOnly {{ name: String }}\n\
+         structure Standalone {{ @idx(2) child: Unreachable }}\n\
+         structure Unreachable {{ name: String }}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("protocol", &protocol), ("doc", &doc)]);
+    assert_eq!(
+        report
+            .diagnostics
+            .into_iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        missing
+            .iter()
+            .map(|id| DiagnosticKind::MissingIndex((*id).into()))
+            .chain([DiagnosticKind::IndexGap(
+                "example#Standalone$child".into(),
+                1,
+                1,
+            )])
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test_case("@idx(1) string Name", "example#Name"; "root")]
 #[test_case("list Values { @idx(1) member: String }", "example#Values$member"; "collection")]
 #[test_case("enum Option { @idx(1) A }", "example#Option$A"; "enumeration")]

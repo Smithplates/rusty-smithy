@@ -390,13 +390,24 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         },
         ordered: Vec::new(),
     };
-    mixins::inherit_shape_traits(&mut resolver.model.traits, &order, &mixins, |id| {
-        declarations.get(id).map(|d| d.shape.kind.keyword())
-    });
+    mixins::inherit_shape_traits(
+        &mut resolver.model.traits,
+        &order,
+        &mixins,
+        &mut locations.indexed,
+        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
+    );
     applications.check_definitions(&resolver.model, emit)?;
     let entities = resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;
-    mixins::expand(&mut model, &order, &mixins, &declarations, emit)?;
+    mixins::expand(
+        &mut model,
+        &order,
+        &mixins,
+        &declarations,
+        &mut locations.indexed,
+        emit,
+    )?;
     model.check_enums(&resolver.ordered, &locations.enum_values, emit)?;
     model.check_indexes(&declarations, &locations, emit)?;
     model.check_aggregates(&resolver.ordered, emit)?;

@@ -73,9 +73,8 @@ impl Model {
     }
 
     // Follow effective shapes, not mixin declarations or implicit operation Unit.
-    pub(crate) fn service_closure<'a>(&'a self, root: &'a str) -> BTreeSet<&'a str> {
+    pub(crate) fn service_closure<'a>(&'a self, mut pending: Vec<&'a str>) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
-        let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if id.is_empty() || !seen.insert(id) {
                 continue;
@@ -105,7 +104,7 @@ impl Model {
         service: &ResolvedService,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
-        let seen = self.service_closure(root);
+        let seen = self.service_closure(vec![root]);
         let mut bindings = BTreeMap::new();
         let mut names = BTreeMap::new();
         for &id in &seen {
