@@ -410,6 +410,28 @@ but `6` cannot start it, `#` cannot end it, and `$` and `##` cannot occur.
 Java `4a9450b` confirms the rejected fragments and accepts folded
 prefixes of resolved keys.
 
+An absolute trait key always contains `#`. An inherited member ID always
+contains its owner followed by `$`, but cannot end in `$` or contain `##`.
+Java `4a9450b` confirms the fragment comparisons on resolved errors
+and inherited members.
+
+Concrete projected comparisons fold each value once. Prefix and suffix
+comparisons use ordered lookups; substring comparisons search suffixes
+against sorted needles with redundant extensions removed. Numeric
+ordering compares one left extreme against right values using exact
+number ordering.
+
+Single-test timings, including assembly, from an unoptimized local build:
+
+| Disjoint operands per side | Comparison | Before | After |
+| --- | --- | ---: | ---: |
+| 500 | Prefix | 0.06 s | 0.03 s |
+| 1,000 | Prefix | 0.16 s | 0.02 s |
+| 2,000 | Prefix | 0.58 s | 0.02 s |
+| 2,000 | Suffix | 0.63 s | 0.03 s |
+| 2,000 | Substring | 0.73 s | 0.02 s |
+| 2,000 | Numeric ordering | 12.68 s | 0.03 s |
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
