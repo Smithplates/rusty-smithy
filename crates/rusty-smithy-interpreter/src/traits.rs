@@ -234,7 +234,9 @@ impl<'a> Relationships<'a> {
             .matching(id, declarations)
             .find_map(|(annotation, scope)| {
                 let node = annotation.value.as_ref();
-                if node.is_some_and(|node| !metadata::has_resolved_ids(node, scope, declarations)) {
+                if node.is_some_and(|node| {
+                    !metadata::can_lower_trait_node(node, scope, declarations, 0)
+                }) {
                     return None;
                 }
                 Some(operation::TraitValue::of_node(id, node))

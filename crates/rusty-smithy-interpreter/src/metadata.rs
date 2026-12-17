@@ -175,7 +175,7 @@ struct NodeResolver<'a, 'e, E> {
 impl<E> NodeResolver<'_, '_, E> {
     fn lower_node(&mut self, node: &Node, depth: usize) -> Result<MetadataValue, E> {
         Ok(match &node.kind {
-            NodeKind::Array(_) | NodeKind::Object(_) if depth >= MAX_NODE_DEPTH => {
+            _ if exceeds_node_depth(node, depth) => {
                 self.reject(DiagnosticKind::NodeDepthExceeded, &node.span, None)?;
                 MetadataValue::Null
             }
@@ -214,20 +214,16 @@ impl<E> NodeResolver<'_, '_, E> {
         let mut first_keys = BTreeMap::new();
         let mut fields = BTreeMap::new();
         for (key, value) in entries {
-            if matches!(self.scope, Scope::File { .. }) {
-                match first_keys.entry(key.value.as_str()) {
-                    Entry::Vacant(first) => {
-                        let _ = first.insert(&key.span);
-                    }
-                    Entry::Occupied(first) => {
-                        self.reject(
-                            DiagnosticKind::DuplicateTraitObjectKey(key.value.clone()),
-                            &key.span,
-                            Some(*first.get()),
-                        )?;
-                        continue;
-                    }
-                }
+            if matches!(self.scope, Scope::File { .. })
+                && entries.len() > 1
+                && let Some(first) = duplicate_key(&mut first_keys, key)
+            {
+                self.reject(
+                    DiagnosticKind::DuplicateTraitObjectKey(key.value.clone()),
+                    &key.span,
+                    Some(&first.span),
+                )?;
+                continue;
             }
             drop(fields.insert(key.value.clone(), self.lower_node(value, depth + 1)?));
         }
@@ -249,15 +245,42 @@ impl<E> NodeResolver<'_, '_, E> {
     }
 }
 
-pub(super) fn has_resolved_ids(node: &Node, scope: Scope<'_>, shapes: &Declarations<'_>) -> bool {
+fn exceeds_node_depth(node: &Node, depth: usize) -> bool {
+    depth >= MAX_NODE_DEPTH && matches!(node.kind, NodeKind::Array(_) | NodeKind::Object(_))
+}
+
+fn duplicate_key<'a>(
+    first_keys: &mut BTreeMap<&'a str, &'a SpannedText>,
+    key: &'a SpannedText,
+) -> Option<&'a SpannedText> {
+    match first_keys.entry(&key.value) {
+        Entry::Vacant(first) => {
+            let _ = first.insert(key);
+            None
+        }
+        Entry::Occupied(first) => Some(*first.get()),
+    }
+}
+
+pub(super) fn can_lower_trait_node(
+    node: &Node,
+    scope: Scope<'_>,
+    shapes: &Declarations<'_>,
+    depth: usize,
+) -> bool {
     match &node.kind {
+        _ if exceeds_node_depth(node, depth) => false,
         NodeKind::ShapeId(value) => shape_id::resolve(value, scope, shapes).1,
         NodeKind::Array(values) => values
             .iter()
-            .all(|value| has_resolved_ids(value, scope, shapes)),
-        NodeKind::Object(entries) => entries
-            .iter()
-            .all(|(_, value)| has_resolved_ids(value, scope, shapes)),
+            .all(|value| can_lower_trait_node(value, scope, shapes, depth + 1)),
+        NodeKind::Object(entries) => {
+            let mut first_keys = BTreeMap::new();
+            entries.iter().all(|(key, value)| {
+                (entries.len() == 1 || duplicate_key(&mut first_keys, key).is_none())
+                    && can_lower_trait_node(value, scope, shapes, depth + 1)
+            })
+        }
         _ => true,
     }
 }
