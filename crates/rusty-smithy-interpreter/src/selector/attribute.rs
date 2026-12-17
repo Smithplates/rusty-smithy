@@ -154,6 +154,20 @@ impl Attribute<'_> {
         )
     }
 
+    pub(super) fn reads_error_value(&self) -> bool {
+        use Segment::{Name, Values};
+        // Both values are present and have the same length. Only a
+        // comparison against the text itself can distinguish them.
+        !matches!(self.operator, "" | "?=")
+            && matches!(
+                self.path.as_slice(),
+                [
+                    Name("trait"),
+                    Name("error" | crate::operation::ERROR) | Values
+                ]
+            )
+    }
+
     pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
         use Segment::Name;
 
@@ -191,9 +205,11 @@ impl Attribute<'_> {
             }
             parts = next;
         }
-        // A length is scalar even when the map's size is unknown.
+        // Additional traits can change lengths and key names, but cannot
+        // give those scalars fields or collection projections.
         let incomplete = vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
+            && !matches!(path, [Segment::Keys, Name("name" | "namespace"), next, ..] if *next != Segment::Length)
             && !path
                 .windows(2)
                 .any(|pair| pair[0] == Segment::Length && pair[1] != Segment::Length);

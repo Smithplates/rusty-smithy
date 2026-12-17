@@ -168,6 +168,10 @@ The required trait rules out counts `< 1`, `<= 0` and `= 0`
 without fixing the count. Java accepts all three negations on errors with
 one or two traits. `[trait|error|(length)|(length)=1]` matches both values:
 the decimal text `6` has one digit. Java rejects `=6` at the second length.
+Java `4a9450b` accepts `operation:test(-[error]-> [trait|(keys)|name|missing ?= false])`
+for client and server errors with `@documentation`, also with `namespace`
+instead of `name`. It rejects `?= true` for `name`. Additional trait keys
+cannot supply fields on either scalar, even during Rust recovery.
 
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
