@@ -35,6 +35,18 @@ pub(super) enum NodeStep<'a> {
     Index(usize),
 }
 
+pub(super) enum GapStep {
+    Field(String),
+    Index(usize),
+}
+
+pub(super) struct LoweredNode {
+    pub value: MetadataValue,
+    // Null placeholders at these paths are for traversal only.
+    pub gaps: Vec<Vec<GapStep>>,
+    pub malformed: bool,
+}
+
 pub(super) fn assemble_metadata<E>(
     files: &[(&str, &Document)],
     shapes: &Declarations<'_>,
@@ -174,19 +186,11 @@ impl IdContext {
         }
     }
 
-    fn field(self, name: &str) -> Self {
-        if matches!(self, Self::TraitDefinition) && name == "conflicts" {
-            Self::Conflicts
-        } else {
-            Self::Required
-        }
-    }
-
-    fn item(self) -> Self {
-        if matches!(self, Self::Conflicts) {
-            Self::ConflictId
-        } else {
-            Self::Required
+    fn descend(self, step: &NodeStep<'_>) -> Self {
+        match (self, step) {
+            (Self::TraitDefinition, NodeStep::Field("conflicts")) => Self::Conflicts,
+            (Self::Conflicts, NodeStep::Index(_)) => Self::ConflictId,
+            _ => Self::Required,
         }
     }
 }
@@ -199,34 +203,54 @@ pub(super) fn resolve_node<E>(
     context: IdContext,
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<MetadataValue>, E> {
+    let node = lower_node(source, node, scope, shapes, context, emit)?;
+    Ok((node.gaps.is_empty() && !node.malformed).then_some(node.value))
+}
+
+pub(super) fn lower_node<E>(
+    source: &str,
+    node: &Node,
+    scope: Scope<'_>,
+    shapes: &Declarations<'_>,
+    context: IdContext,
+    emit: &mut Emit<'_, E>,
+) -> Result<LoweredNode, E> {
     let mut resolver = NodeResolver {
         source,
         scope,
         shapes,
+        context,
         emit,
-        valid: true,
+        malformed: false,
+        gaps: Vec::new(),
     };
-    let value = resolver.lower_node(node, 0, context)?;
-    Ok(resolver.valid.then_some(value))
+    let value = resolver.lower_node(node, &mut Vec::new())?;
+    Ok(LoweredNode {
+        value,
+        gaps: resolver.gaps,
+        malformed: resolver.malformed,
+    })
 }
 
 struct NodeResolver<'a, 'e, E> {
     source: &'a str,
     scope: Scope<'a>,
     shapes: &'a Declarations<'a>,
+    context: IdContext,
     emit: &'a mut Emit<'e, E>,
-    valid: bool,
+    malformed: bool,
+    gaps: Vec<Vec<GapStep>>,
 }
 
 impl<E> NodeResolver<'_, '_, E> {
-    fn lower_node(
+    fn lower_node<'a>(
         &mut self,
-        node: &Node,
-        depth: usize,
-        context: IdContext,
+        node: &'a Node,
+        path: &mut Vec<NodeStep<'a>>,
     ) -> Result<MetadataValue, E> {
         Ok(match &node.kind {
-            _ if exceeds_node_depth(node, depth) => {
+            _ if exceeds_node_depth(node, path.len()) => {
+                self.malformed = true;
                 self.reject(DiagnosticKind::NodeDepthExceeded, &node.span, None)?;
                 MetadataValue::Null
             }
@@ -234,43 +258,63 @@ impl<E> NodeResolver<'_, '_, E> {
             NodeKind::Number(value) => MetadataValue::Number(value.clone()),
             NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
             NodeKind::Null => MetadataValue::Null,
-            NodeKind::ShapeId(value) => {
-                MetadataValue::String(self.resolve_id(value, node, context)?)
-            }
+            NodeKind::ShapeId(value) => self.resolve_id(value, node, path)?,
             NodeKind::Array(values) => MetadataValue::Array(
                 values
                     .iter()
-                    .map(|value| self.lower_node(value, depth + 1, context.item()))
+                    .enumerate()
+                    .map(|(i, value)| self.lower_child(value, NodeStep::Index(i), path))
                     .collect::<Result<_, _>>()?,
             ),
-            NodeKind::Object(entries) => {
-                MetadataValue::Object(self.lower_object(entries, depth, context)?)
-            }
+            NodeKind::Object(entries) => MetadataValue::Object(self.lower_object(entries, path)?),
         })
     }
 
-    fn resolve_id(&mut self, value: &str, node: &Node, context: IdContext) -> Result<String, E> {
+    fn lower_child<'a>(
+        &mut self,
+        child: &'a Node,
+        step: NodeStep<'a>,
+        path: &mut Vec<NodeStep<'a>>,
+    ) -> Result<MetadataValue, E> {
+        path.push(step);
+        let result = self.lower_node(child, path);
+        let _ = path.pop();
+        result
+    }
+
+    fn resolve_id(
+        &mut self,
+        value: &str,
+        node: &Node,
+        path: &[NodeStep<'_>],
+    ) -> Result<MetadataValue, E> {
         let (id, exists, import) = shape_id::resolve(value, self.scope, self.shapes);
         if !exists {
+            let context = path.iter().fold(self.context, IdContext::descend);
             let kind = match self.scope {
                 Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
                 Scope::File(_) => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
             };
-            self.valid &= matches!(context, IdContext::ConflictId);
-            (self.emit)(Diagnostic {
-                kind,
-                primary: SourceRange::new(self.source, &node.span),
-                related: import.map(|target| SourceRange::new(self.source, &target.span)),
-            })?;
+            self.reject(kind, &node.span, import.map(|target| &target.span))?;
+            if !matches!(context, IdContext::ConflictId) {
+                self.gaps.push(
+                    path.iter()
+                        .map(|step| match *step {
+                            NodeStep::Field(name) => GapStep::Field(name.into()),
+                            NodeStep::Index(index) => GapStep::Index(index),
+                        })
+                        .collect(),
+                );
+                return Ok(MetadataValue::Null);
+            }
         }
-        Ok(id)
+        Ok(MetadataValue::String(id))
     }
 
-    fn lower_object(
+    fn lower_object<'a>(
         &mut self,
-        entries: &[(SpannedText, Node)],
-        depth: usize,
-        context: IdContext,
+        entries: &'a [(SpannedText, Node)],
+        path: &mut Vec<NodeStep<'a>>,
     ) -> Result<BTreeMap<String, MetadataValue>, E> {
         let mut first_keys = BTreeMap::new();
         let mut fields = BTreeMap::new();
@@ -279,6 +323,7 @@ impl<E> NodeResolver<'_, '_, E> {
                 && entries.len() > 1
                 && let Some(first) = duplicate_key(&mut first_keys, key)
             {
+                self.malformed = true;
                 self.reject(
                     DiagnosticKind::DuplicateTraitObjectKey(key.value.clone()),
                     &key.span,
@@ -286,10 +331,8 @@ impl<E> NodeResolver<'_, '_, E> {
                 )?;
                 continue;
             }
-            drop(fields.insert(
-                key.value.clone(),
-                self.lower_node(value, depth + 1, context.field(&key.value))?,
-            ));
+            let value = self.lower_child(value, NodeStep::Field(&key.value), path)?;
+            drop(fields.insert(key.value.clone(), value));
         }
         Ok(fields)
     }
@@ -300,7 +343,6 @@ impl<E> NodeResolver<'_, '_, E> {
         span: &std::ops::Range<usize>,
         first: Option<&std::ops::Range<usize>>,
     ) -> Result<(), E> {
-        self.valid = false;
         (self.emit)(Diagnostic {
             kind,
             primary: SourceRange::new(self.source, span),
@@ -338,9 +380,15 @@ pub(super) fn can_lower_trait_node(
         NodeKind::ShapeId(value) => {
             matches!(context, IdContext::ConflictId) || shape_id::resolve(value, scope, shapes).1
         }
-        NodeKind::Array(values) => values
-            .iter()
-            .all(|value| can_lower_trait_node(value, scope, shapes, context.item(), depth + 1)),
+        NodeKind::Array(values) => values.iter().enumerate().all(|(index, value)| {
+            can_lower_trait_node(
+                value,
+                scope,
+                shapes,
+                context.descend(&NodeStep::Index(index)),
+                depth + 1,
+            )
+        }),
         NodeKind::Object(entries) => {
             let mut first_keys = BTreeMap::new();
             entries.iter().all(|(key, value)| {
@@ -349,7 +397,7 @@ pub(super) fn can_lower_trait_node(
                         value,
                         scope,
                         shapes,
-                        context.field(&key.value),
+                        context.descend(&NodeStep::Field(&key.value)),
                         depth + 1,
                     )
             })
