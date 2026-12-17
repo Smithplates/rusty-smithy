@@ -158,12 +158,7 @@ fn checks_shorthand_wire_range_after_lowering(digits: &str) {
 #[test_case(include_str!("../../fixtures/protocol-index/service.smithy"), &[DiagnosticKind::MissingIndex("example#Value$text".into())]; "service through list")]
 #[test_case(include_str!("../../fixtures/protocol-index/events.smithy"), &[]; "indexed event stream service")]
 fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) {
-    // The public parser still gates 2.1. Use equivalent explicit applications.
-    let explicit = source
-        .replace("\"2.1\"", "\"2.0\"")
-        .replace("1. ", "@smithy.protocols#idx(1) ")
-        .replace("2. ", "@smithy.protocols#idx(2) ")
-        .replace("5. ", "@smithy.protocols#idx(5) ");
+    let explicit = explicit_protocol_indexes(source);
     let doc = parse_document(&explicit).unwrap();
     let idx = parse_document(PROTOCOL).unwrap();
     let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc)]);
@@ -186,6 +181,49 @@ fn matches_java_protocol_diagnostics(source: &str, expected: &[DiagnosticKind]) 
             .map(|d| d.kind)
             .collect::<Vec<_>>(),
         expected
+    );
+}
+
+fn explicit_protocol_indexes(source: &str) -> String {
+    // The public parser still gates 2.1. Use equivalent explicit applications.
+    source
+        .replace("\"2.1\"", "\"2.0\"")
+        .replace("1. ", "@smithy.protocols#idx(1) ")
+        .replace("2. ", "@smithy.protocols#idx(2) ")
+        .replace("5. ", "@smithy.protocols#idx(5) ")
+}
+
+#[test_case("eventHeader", "Update$key"; "numeric event header")]
+#[test_case("eventPayload", "Update$body"; "numeric event payload")]
+#[test_case("streaming", "SubscribeInput$data"; "numeric streaming blob")]
+fn numeric_annotations_do_not_exempt_indexes(trait_name: &str, member: &str) {
+    let source =
+        explicit_protocol_indexes(include_str!("../../fixtures/protocol-index/events.smithy"));
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let annotation = format!("@{trait_name}");
+    let invalid = source.replacen(&annotation, &format!("{annotation}(42)"), 1);
+    let doc = parse_document(&invalid).unwrap();
+    let files = [("protocol", &protocol), ("events", &doc)];
+    let expected = DiagnosticKind::MissingIndex(format!("example#{member}"));
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.message, expected.to_string());
+    assert_eq!(&invalid[error.span], member.split_once('$').unwrap().1);
+    let report = assemble_with_diagnostics(&files);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(diagnostic.kind, expected);
+
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("protocol", &protocol), ("events", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    let key = format!("\"smithy.api#{trait_name}\":");
+    let valid = format!("{key}{{}}");
+    assert!(json.contains(&valid));
+    let json = json.replacen(&valid, &format!("{key}42"), 1);
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&json).unwrap_err(),
+        expected.to_string()
     );
 }
 
@@ -392,6 +430,37 @@ fn validates_union_of_indexed_service_closures(second_policy: &str, missing: &[&
             )])
             .collect::<Vec<_>>()
     );
+}
+
+#[test_case("operations: [Data]", "", "operations"; "invalid service operation")]
+#[test_case("resources: [Data]", "", "resources"; "invalid service resource")]
+#[test_case("errors: [Data]", "", "errors"; "service error without error trait")]
+#[test_case("resources: [Nested]", "resource Nested { read: Data }", "read"; "invalid resource lifecycle operation")]
+fn invalid_entity_relationships_do_not_require_indexes(
+    service: &str,
+    extra: &str,
+    property: &'static str,
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#indexed\n\
+         @indexed service Api {{ version: \"1\", {service} }}\n\
+         structure Data {{ name: String }}\n{extra}"
+    );
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let doc = parse_document(&source).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let expected = DiagnosticKind::InvalidRelationship {
+        property,
+        target: "example#Data".into(),
+    };
+    let error = assemble(&files).unwrap_err();
+    assert_eq!(error.message, expected.to_string());
+    assert_eq!(&source[error.span], "Data");
+    let report = assemble_with_diagnostics(&files);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(diagnostic.kind, expected);
 }
 
 #[test_case("@idx(1) string Name", "example#Name"; "root")]

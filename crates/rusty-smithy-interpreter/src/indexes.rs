@@ -13,14 +13,14 @@ pub(super) const INDEXED: &str = "smithy.protocols#indexed";
 // Trait ID, then target ID.
 pub(super) type IndexLocations = BTreeMap<String, BTreeMap<String, SourceRange>>;
 
-fn is_valid_indexed_value(value: &MetadataValue) -> bool {
+fn is_object_value(value: &MetadataValue) -> bool {
     matches!(value, MetadataValue::Object(_))
 }
 
 pub(super) fn is_constructible_trait(id: &str, value: &MetadataValue) -> bool {
     match id {
         IDX => parse_idx(value).is_some(),
-        INDEXED => is_valid_indexed_value(value),
+        INDEXED => is_object_value(value),
         _ => true,
     }
 }
@@ -111,7 +111,7 @@ impl Model {
         let mut indexed_services = Vec::new();
         for (id, traits) in &self.traits {
             if let Some(value) = traits.get(INDEXED) {
-                if !is_valid_indexed_value(value) {
+                if !is_object_value(value) {
                     emit(id, Kind::InvalidIndexedValue(id.clone()))?;
                 } else if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
                     indexed_services.push(id.as_str());
@@ -127,7 +127,7 @@ impl Model {
                 }
             }
         }
-        for id in self.service_closure(indexed_services) {
+        for id in self.service_closure(indexed_services, true) {
             let _ = candidates.entry(id).or_default();
         }
         for (id, mut applications) in candidates {
@@ -183,15 +183,16 @@ impl Model {
     }
 
     fn index_exempt(&self, traits: Option<&Traits>, target: &str) -> bool {
+        let is_annotation = |values: &Traits, id| values.get(id).is_some_and(is_object_value);
         traits.is_some_and(|values| {
-            values.contains_key("smithy.api#eventHeader")
-                || values.contains_key("smithy.api#eventPayload")
+            is_annotation(values, "smithy.api#eventHeader")
+                || is_annotation(values, "smithy.api#eventPayload")
         }) || (matches!(
             self.shapes.get(target),
             Some(ResolvedShape::Simple(SimpleType::Blob) | ResolvedShape::Union(_))
         ) && self
             .traits
             .get(target)
-            .is_some_and(|values| values.contains_key("smithy.api#streaming")))
+            .is_some_and(|values| is_annotation(values, "smithy.api#streaming")))
     }
 }
