@@ -3,6 +3,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::ops::Deref;
 use std::rc::Rc;
 
 use crate::aggregate::STRING_TARGET_KINDS;
@@ -120,17 +121,34 @@ struct Selector<'a> {
 
 type Branches = BTreeMap<Condition, Output>;
 type Prefixes = Rc<BTreeSet<Condition>>;
+type Continuation = Shared<Branches>;
 
-#[derive(Clone, PartialEq, Eq)]
-struct Continuation(Rc<Branches>);
+#[derive(Clone)]
+struct Shared<T>(Rc<T>);
 
-impl PartialOrd for Continuation {
+impl<T: Eq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl<T: Eq> Eq for Shared<T> {}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Ord> PartialOrd for Shared<T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(Ord::cmp(self, other))
     }
 }
 
-impl Ord for Continuation {
+impl<T: Ord> Ord for Shared<T> {
     fn cmp(&self, other: &Self) -> Ordering {
         if Rc::ptr_eq(&self.0, &other.0) {
             Ordering::Equal
@@ -174,7 +192,7 @@ impl Pending {
     }
 
     fn share_branches(&mut self) {
-        let continuation = Continuation(Rc::new(std::mem::take(&mut self.branches)));
+        let continuation = Shared(Rc::new(std::mem::take(&mut self.branches)));
         let prefixes = Rc::new(BTreeSet::from([Condition::positive(Witness::Pass)]));
         self.include_continuation(continuation, prefixes);
     }
@@ -960,7 +978,11 @@ impl Recursion {
         }
         let mut reached = Results::new();
         let mut exits: Results = self.ends.iter().map(|&s| (s, suffix[&s].clone())).collect();
-        loop {
+        // For any assignment, repeating a state only adds requirements.
+        // A shortest positive path (or a cycle returning to its start)
+        // visits each exit state at most once. Each sweep propagates at
+        // least one more step, even if equivalent guards are regrouped.
+        for _ in 0..=self.ends.len() {
             let mut changed = false;
             for round in self.rounds.iter().rev() {
                 // Root continuations change as more exits become reachable.
@@ -996,19 +1018,20 @@ impl Recursion {
                 }
             }
             if !changed {
-                // These starts are guaranteed to be unioned at the caller.
-                // Route their collective answer through one such start.
-                if let Some(&first) = independent.first() {
-                    let shared = Output::union(stops.iter().filter_map(|s| reached.remove(s)));
-                    drop(reached.insert(first, shared));
-                }
-                reached.retain(|state, _| self.inputs.contains(state));
-                for &state in &*self.inputs {
-                    let _ = reached.entry(state).or_default();
-                }
-                return reached;
+                break;
             }
         }
+        // These starts are guaranteed to be unioned at the caller.
+        // Route their collective answer through one such start.
+        if let Some(&first) = independent.first() {
+            let shared = Output::union(stops.iter().filter_map(|s| reached.remove(s)));
+            drop(reached.insert(first, shared));
+        }
+        reached.retain(|state, _| self.inputs.contains(state));
+        for &state in &*self.inputs {
+            let _ = reached.entry(state).or_default();
+        }
+        reached
     }
 }
 

@@ -769,6 +769,72 @@ fn recursive_guard_alternatives_converge(other_error: &str, rejected: Option<&st
     );
 }
 
+const RECURSIVE_ROOT_EXCLUSION: &str =
+    "[id|name=S] :recursive(:root(operation:not(-[error]-> [trait|error=client])))";
+
+#[test_case("[id|name=S]", "@mark operation S { errors: [A] }\noperation T { errors: [B] }"; "distinct missing errors converge with a local suffix")]
+#[test_case(":root(string)", "operation S { errors: [A] }\noperation T { errors: [B] }\n@mark string Z"; "distinct missing errors converge with a rooted suffix")]
+#[test_case("[id|name=S]", "@mark operation S { errors: [A] }\noperation T { errors: [A] }"; "an error shared by both roots still qualifies")]
+#[test_case(":root(string)", "operation S { errors: [A] }\noperation T { errors: [A] }\n@mark string Z"; "a shared error still qualifies a rooted suffix")]
+fn recursive_root_exclusions_converge(suffix: &str, body: &str) {
+    check_guarded_selection(
+        &format!("{RECURSIVE_ROOT_EXCLUSION} {suffix}"),
+        body,
+        2,
+        None,
+    );
+}
+
+#[test]
+fn nested_recursive_root_exclusions_converge() {
+    check_guarded_selection(
+        "[id|name=S] :recursive(:recursive(:root(operation:not(-[error]-> [trait|error=client])))) :root(string)",
+        "operation S { errors: [A] }\noperation T { errors: [B] }\n@mark string Z",
+        2,
+        None,
+    );
+}
+
+#[test_case("client", "server", "[id|name=S]", Some("example#S"); "resolved client cannot be a local exit")]
+#[test_case("server", "client", "[id|name=S]", None; "resolved server qualifies the local exit")]
+#[test_case("client", "server", ":root([id|name=S])", None; "resolved server qualifies the shared root")]
+#[test_case("client", "client", ":root([id|name=S])", Some("example#S"); "resolved clients cannot reach the shared root")]
+fn resolved_recursive_root_exclusions(a: &str, b: &str, suffix: &str, rejected: Option<&str>) {
+    check_marked_selector(
+        &format!("{RECURSIVE_ROOT_EXCLUSION} {suffix}"),
+        &format!(
+            "@mark operation S {{ errors: [A] }}\noperation T {{ errors: [B] }}\n@error(\"{a}\") structure A {{}}\n@error(\"{b}\") structure B {{}}"
+        ),
+        rejected,
+    );
+}
+
+#[test]
+fn recursive_overlapping_root_exclusions_retain_a_shared_exit() {
+    check_guarded_selection(
+        "[id|name=S] :recursive(:is(:root(operation[id|name=S,T]:not(-[error]-> [trait|error=client])), :root(operation[id|name=T,U]:not(-[error]-> [trait|error=server])))) :root(string)",
+        "operation S { errors: [A] }\noperation T { errors: [B] }\noperation U { errors: [C] }\n@mark string Z",
+        3,
+        None,
+    );
+}
+
+#[test_case(256; "256 independent recursive root exits")]
+#[test_case(512; "512 independent recursive root exits")]
+#[test_case(1024; "1024 independent recursive root exits")]
+fn recursive_root_exclusion_scaling(count: usize) {
+    let mut body = String::from("@mark operation S0 { errors: [E0] }\n");
+    for i in 1..count {
+        writeln!(body, "operation S{i} {{ errors: [E{i}] }}").unwrap();
+    }
+    check_guarded_selection(
+        "[id|name=S0] :recursive(:root(operation:not(-[error]-> [trait|error=client]))) [id|name=S0]",
+        &body,
+        count,
+        None,
+    );
+}
+
 #[test_case("client", "", Some("example#S"); "an isolated positive arm remains conditional")]
 #[test_case("client", ":not(-[error]-> [trait|error=server])", Some("example#S"); "duplicate exclusion cannot discharge a positive arm")]
 #[test_case("client", ":not(-[error]-> [trait|error=client])", Some("example#S"); "opposite exclusion cannot discharge a positive arm")]
