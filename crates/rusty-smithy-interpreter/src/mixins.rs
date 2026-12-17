@@ -135,30 +135,57 @@ pub(super) fn is_private_from(traits: &Traits, target: &str, owner: &str) -> boo
             != owner.split_once('#').map(|(namespace, _)| namespace)
 }
 
-impl Model {
-    // Operation and data targets depend on effective input, output and error traits.
-    pub(super) fn inherit_shape_traits(&mut self, ordered: &[&str], parents: &Parents) {
-        for &id in ordered {
-            let mut inherited = Traits::new();
-            let mut seen = BTreeSet::new();
-            for parent in &parents[id] {
-                if seen.insert(parent)
-                    && let Some(values) = self.traits.get(parent)
-                    && values.contains_key(MIXIN)
-                    && !is_private_from(values, parent, id)
-                {
-                    inherit_traits(&mut inherited, values);
-                }
+fn check_parent<'a>(
+    id: &str,
+    keyword: &str,
+    parent: &str,
+    parent_keyword: &str,
+    traits: Option<&'a Traits>,
+) -> Result<&'a Traits, Kind> {
+    let Some(traits) = traits.filter(|values| values.contains_key(MIXIN)) else {
+        return Err(Kind::NotAMixin(parent.into()));
+    };
+    if parent_keyword != keyword {
+        return Err(Kind::MixinKind(parent.into()));
+    }
+    if is_private_from(traits, parent, id) {
+        return Err(Kind::PrivateMixin(parent.into()));
+    }
+    Ok(traits)
+}
+
+// Operation and data targets depend on effective input, output and error traits.
+pub(super) fn inherit_shape_traits(
+    traits: &mut BTreeMap<String, Traits>,
+    ordered: &[&str],
+    parents: &Parents,
+    keyword: impl Fn(&str) -> Option<&'static str>,
+) {
+    for &id in ordered {
+        let Some(local_kind) = keyword(id) else {
+            continue;
+        };
+        let mut inherited = Traits::new();
+        let mut seen = BTreeSet::new();
+        for parent in &parents[id] {
+            if seen.insert(parent)
+                && let Some(parent_kind) = keyword(parent)
+                && let Ok(values) =
+                    check_parent(id, local_kind, parent, parent_kind, traits.get(parent))
+            {
+                inherit_traits(&mut inherited, values);
             }
-            if !inherited.is_empty() {
-                let local = self.traits.entry(id.into()).or_default();
-                for (name, value) in inherited {
-                    let _ = local.entry(name).or_insert(value);
-                }
+        }
+        if !inherited.is_empty() {
+            let local = traits.entry(id.into()).or_default();
+            for (name, value) in inherited {
+                let _ = local.entry(name).or_insert(value);
             }
         }
     }
+}
 
+impl Model {
     /// Expand the ordered mixin relationships of a decoded JSON AST.
     ///
     /// # Errors
@@ -167,7 +194,9 @@ impl Model {
         let ordered = order(parents, |id, pos| {
             Err(Kind::MixinCycle(parents[id][pos].clone()))
         })?;
-        self.inherit_shape_traits(&ordered, parents);
+        inherit_shape_traits(&mut self.traits, &ordered, parents, |id| {
+            self.shapes.get(id).map(ResolvedShape::keyword)
+        });
         for id in ordered {
             self.inherit(id, &parents[id]).map_err(|(_, kind)| kind)?;
         }
@@ -193,19 +222,14 @@ impl Model {
             let Some(base) = self.shapes.get(parent) else {
                 return Err((position, Kind::UnknownTarget(parent.clone())));
             };
-            let Some(traits) = self
-                .traits
-                .get(parent)
-                .filter(|values| values.contains_key(MIXIN))
-            else {
-                return Err((position, Kind::NotAMixin(parent.clone())));
-            };
-            if base.keyword() != local.keyword() {
-                return Err((position, Kind::MixinKind(parent.clone())));
-            }
-            if is_private_from(traits, parent, id) {
-                return Err((position, Kind::PrivateMixin(parent.clone())));
-            }
+            let _ = check_parent(
+                id,
+                local.keyword(),
+                parent,
+                base.keyword(),
+                self.traits.get(parent),
+            )
+            .map_err(|kind| (position, kind))?;
             if let ResolvedShape::Operation(operation) = base {
                 errors.extend(operation.errors.iter().cloned());
             } else if let ResolvedShape::Service(base) = base {

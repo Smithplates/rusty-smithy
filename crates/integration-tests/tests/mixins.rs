@@ -110,6 +110,45 @@ fn rejects_invalid_inheritance(body: &str, expected: Kind) {
     );
 }
 
+#[test]
+fn incompatible_mixin_keeps_data_target_eligible() {
+    let source = format!(
+        "{HEADER}@mixin @input structure A {{}}\nlist L with [A] {{ member: String }}\nstructure S {{ values: L }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let files = [("test", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [diagnostic] = report.diagnostics.as_slice() else {
+        panic!("expected one finding: {:?}", report.diagnostics);
+    };
+    assert_eq!(diagnostic.kind, Kind::MixinKind("example#A".into()));
+    assert_eq!(
+        diagnostic.primary.span.start,
+        source.find("[A]").unwrap() + 1
+    );
+    assert_eq!(assemble(&files).unwrap_err().span, diagnostic.primary.span);
+}
+
+#[test]
+fn expands_enum_with_many_implicit_local_values() {
+    use std::fmt::Write as _;
+
+    let mut source = format!("{HEADER}@mixin enum M {{ BASE }}\nenum E with [M] {{\n");
+    for index in 0..20_000 {
+        writeln!(source, "V{index}").unwrap();
+    }
+    source.push('}');
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("test", &doc)]).unwrap();
+    let members = model.shapes["example#E"].members();
+    assert_eq!(members.len(), 20_001);
+    assert_eq!(members[0].name, "BASE");
+    assert_eq!(
+        model.traits["example#E$V19999"]["smithy.api#enumValue"],
+        Value::String("V19999".into())
+    );
+}
+
 #[test_case("enum", "\"first\"", ""; "all string members inherited")]
 #[test_case("intEnum", "42", ""; "all integer members inherited")]
 #[test_case("enum", "\"first\"", "A B"; "redeclared string keeps inherited value")]
@@ -335,5 +374,31 @@ fn json_merges_explicit_member_traits(
             let error = result.unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
+    }
+}
+
+#[test_case(r#","traits":{}"#, "x", true; "inherited target with empty traits")]
+#[test_case("", "x", true; "inherited target with omitted traits")]
+#[test_case(r#","traits":{}"#, "missing", false; "unknown target with empty traits")]
+#[test_case("", "missing", false; "unknown target with omitted traits")]
+fn json_validates_empty_applications_after_expansion(traits: &str, member: &str, exists: bool) {
+    let json = format!(
+        r#"{{"smithy":"2","shapes":{{
+            "example#S${member}":{{"type":"apply"{traits}}},
+            "example#S":{{"type":"structure","mixins":[{{"target":"example#M"}}]}},
+            "example#M":{{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
+                          "members":{{"x":{{"target":"smithy.api#String"}}}}}}
+        }}}}"#
+    );
+    let result = from_json_ast(&json);
+    if exists {
+        let model = result.unwrap();
+        assert_eq!(model.shapes["example#S"].members()[0].name, "x");
+        assert!(!model.traits.contains_key("example#S$x"));
+    } else {
+        assert_eq!(
+            result.unwrap_err(),
+            "unknown trait target example#S$missing"
+        );
     }
 }
