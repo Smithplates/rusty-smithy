@@ -140,6 +140,12 @@ impl Step<'_> {
         matches!(self, Self::Type(_) | Self::Attribute(_))
     }
 
+    // Unlike a union of filters, these emit the input at most once.
+    fn is_single_filter(&self) -> bool {
+        (self.is_simple_filter() || matches!(self, Self::Test(_) | Self::Not(_) | Self::In(_)))
+            && !self.uses_variables()
+    }
+
     fn is_filter(&self) -> bool {
         match self {
             Self::Union(args) => args.iter().all(|arg| arg.steps.iter().all(Self::is_filter)),

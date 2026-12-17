@@ -9,7 +9,7 @@ use super::{
 };
 
 fn is_filtered_closure(steps: &[Step<'_>]) -> bool {
-    let mut traversals = steps.iter().filter(|step| !step.is_filter());
+    let mut traversals = steps.iter().filter(|step| !step.is_single_filter());
     matches!(traversals.next(), Some(Step::Recursive(..))) && traversals.next().is_none()
 }
 
@@ -100,7 +100,8 @@ impl<'a> Parser<'a> {
             };
             match step {
                 // Restricting either endpoint of a transitive relation to a
-                // filter preserves transitivity, but repeating it can change bindings.
+                // filter preserves transitivity. Keep the outer deduplication
+                // if repeated emissions could reach a downstream write.
                 Step::Recursive(arg, _)
                     if arg.stream_len == 0 && is_filtered_closure(&arg.steps) =>
                 {

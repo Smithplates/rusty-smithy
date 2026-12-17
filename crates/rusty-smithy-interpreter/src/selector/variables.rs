@@ -29,17 +29,38 @@ type Bindings<'a> = BTreeMap<&'a str, Rc<Matches>>;
 
 // Keep recurring inputs even when siblings alternate writes. Once full,
 // evaluate new states normally rather than retaining every combination.
-const MAX_READ_STATES: usize = 64;
+const MAX_EFFECTS: usize = 64;
 
-struct ReadEffect<'a> {
+struct BindingEffect<'a> {
     before: Rc<Bindings<'a>>,
     after: Rc<Bindings<'a>>,
+}
+
+impl<'a> BindingEffect<'a> {
+    fn replay(&self, bindings: &mut Rc<Bindings<'a>>, writes: &mut usize) -> bool {
+        if *bindings != self.before {
+            return false;
+        }
+        if *bindings != self.after {
+            *bindings = Rc::clone(&self.after);
+            *writes += 1;
+        }
+        true
+    }
+}
+
+struct PredicateEffect<'a> {
+    input: usize,
+    bindings: BindingEffect<'a>,
+    matched: bool,
 }
 
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
     bindings: Rc<Bindings<'a>>,
     writes: usize,
+    // Predicate addresses are stable for the lifetime of the borrowed selector.
+    predicates: BTreeMap<*const Predicate<'a>, Vec<PredicateEffect<'a>>>,
 }
 
 // A union branch or recursive argument returns to its suspended producer.
@@ -54,7 +75,7 @@ struct Frame<'a> {
     source: Source<'a>,
     tail: Path<'a>,
     before_read: Option<(Rc<Bindings<'a>>, usize)>,
-    reads: BTreeMap<usize, Vec<ReadEffect<'a>>>,
+    reads: BTreeMap<usize, Vec<BindingEffect<'a>>>,
     received: usize,
     writes: usize,
     seen: BTreeSet<(usize, usize)>,
@@ -152,8 +173,8 @@ impl<'a> Frame<'a> {
         let owner = &mut pending[self.tail.receiver.unwrap_or(0)];
         if owner.received == received {
             let effects = owner.reads.entry(self.tail.steps.len()).or_default();
-            if effects.len() < MAX_READ_STATES {
-                effects.push(ReadEffect {
+            if effects.len() < MAX_EFFECTS {
+                effects.push(BindingEffect {
                     before,
                     after: Rc::clone(bindings),
                 });
@@ -167,9 +188,11 @@ pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) 
         graph,
         bindings: Rc::default(),
         writes: 0,
+        predicates: BTreeMap::new(),
     };
     let mut result = Matches::new();
     for &start in starts {
+        context.predicates.clear();
         Rc::make_mut(&mut context.bindings).clear();
         context.writes += 1;
         context.collect(start, steps, &mut result);
@@ -208,17 +231,6 @@ impl<'a> Context<'a> {
         });
     }
 
-    fn replay(&mut self, effect: &ReadEffect<'a>) -> bool {
-        if self.bindings != effect.before {
-            return false;
-        }
-        if self.bindings != effect.after {
-            self.bindings = Rc::clone(&effect.after);
-            self.writes += 1;
-        }
-        true
-    }
-
     fn test(&mut self, i: usize, arg: &'a Predicate<'a>, membership: bool) -> bool {
         if arg.selector.stream_len == 0 {
             return arg.test(self.graph, i, membership);
@@ -232,6 +244,16 @@ impl<'a> Context<'a> {
         }
         let generation = self.writes;
         arg.cached(i, generation, || {
+            let key = std::ptr::from_ref(arg);
+            if let Some(effect) = self.predicates.get(&key).and_then(|effects| {
+                effects.iter().find(|effect| {
+                    effect.input == i
+                        && effect.bindings.replay(&mut self.bindings, &mut self.writes)
+                })
+            }) {
+                return (effect.matched, self.writes == generation);
+            }
+            let before = Rc::clone(&self.bindings);
             let graph = self.graph;
             let selector = &arg.selector;
             let (stream, tail) = selector.steps.split_at(selector.stream_len);
@@ -241,6 +263,19 @@ impl<'a> Context<'a> {
                 }
                 goal.satisfied(&graph.evaluate(selector, Rc::new(Matches::from([j])), goal))
             });
+            if self.writes != generation {
+                let effects = self.predicates.entry(key).or_default();
+                if effects.len() < MAX_EFFECTS {
+                    effects.push(PredicateEffect {
+                        input: i,
+                        bindings: BindingEffect {
+                            before,
+                            after: Rc::clone(&self.bindings),
+                        },
+                        matched,
+                    });
+                }
+            }
             (matched, self.writes == generation)
         })
     }
@@ -302,7 +337,9 @@ impl<'a> Context<'a> {
                         let read = matches!(step, Step::Get(_));
                         if read
                             && owner.reads.get(&tail.len()).is_some_and(|effects| {
-                                effects.iter().any(|effect| self.replay(effect))
+                                effects.iter().any(|effect| {
+                                    effect.replay(&mut self.bindings, &mut self.writes)
+                                })
                             })
                         {
                             break;
@@ -374,16 +411,7 @@ impl<'a> Context<'a> {
                 let count = path
                     .steps
                     .iter()
-                    .take_while(|step| {
-                        matches!(
-                            step,
-                            Step::Type(_)
-                                | Step::Attribute(_)
-                                | Step::Test(_)
-                                | Step::Not(_)
-                                | Step::In(_)
-                        ) && !step.uses_variables()
-                    })
+                    .take_while(|step| step.is_single_filter())
                     .count();
                 let (filters, tail) = path.steps.split_at(count);
                 path.steps = tail;

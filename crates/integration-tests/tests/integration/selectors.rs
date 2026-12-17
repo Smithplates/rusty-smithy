@@ -756,6 +756,9 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", None; "failed predicate on A cannot hide B")]
 #[test_case("structure $s(*) :test(:recursive(:is(:root([id=example#B]), integer)) [@: @{id} = @{var|s|id}]) ${s}", "structure A {}\n@mark structure B {}", None; "recursive seed rejected for A still matches B")]
 #[test_case("structure $s(*) > member > string:test(${s} [id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", None; "shared string predicate retries for B")]
+#[test_case("structure :not(:recursive(:recursive(> member) :is(*, *)) $s(:not([var|s])) integer) [var|s]", "@mark structure A { a: String }", None; "outer closure deduplicates union emissions before capture")]
+#[test_case("structure :not(:is(*, *) $s(integer) :test($s(*)) integer) [var|s]", "@mark structure A {}", None; "successful predicate restores capture after reset")]
+#[test_case("structure :not(:is(*, *) $s(integer) :test($s(*) integer)) [var|s]", "@mark structure A {}", None; "failed predicate restores capture after reset")]
 fn selector_review_boundaries(selector: &str, body: &str, rejected: Option<&str>) {
     check_marked_selector(selector, body, rejected);
 }
@@ -1127,6 +1130,22 @@ fn nested_predicates_share_failed_reads() {
     );
 }
 
+#[test_case(14; "depth fourteen")]
+#[test_case(20; "depth twenty")]
+#[test_case(32; "depth thirty two")]
+fn nested_failed_predicates_restore_last_member(depth: usize) {
+    let nested = format!(
+        "{}integer{}",
+        ":test(${x} $s(*) ".repeat(depth),
+        ")".repeat(depth)
+    );
+    check_marked_selector(
+        &format!("structure $x(> member) :not({nested}) [var|s|id|member=b]"),
+        "@mark structure A { a: String, b: String }",
+        None,
+    );
+}
+
 #[test_case(":topdown(*)"; "every resource qualifies")]
 #[test_case(":topdown([id|name=R9999])"; "late ancestor qualifies already visited descendants")]
 fn topdown_shares_deep_resource_subtrees(selector: &str) {
@@ -1164,15 +1183,16 @@ fn nested_failed_reads_preserve_last_write(receiver: &str) {
     );
 }
 
-#[test]
-fn uncached_read_states_still_apply_late_writes() {
+#[test_case("${a} $last(${m}) integer"; "uncached read states still apply late writes")]
+#[test_case("${a} :test($last(${m}) integer)"; "uncached predicate states still apply late writes")]
+fn uncached_states_still_apply_late_writes(tail: &str) {
     let mut body = String::from("@mark structure A {\n");
     for i in 100..200 {
         writeln!(body, "m{i}: String").unwrap();
     }
     body.push('}');
     check_marked_selector(
-        "structure $a(*) :not(> member $m(*) ${a} $last(${m}) integer) [var|last|id|member=m199]",
+        &format!("structure $a(*) :not(> member $m(*) {tail}) [var|last|id|member=m199]"),
         &body,
         None,
     );
