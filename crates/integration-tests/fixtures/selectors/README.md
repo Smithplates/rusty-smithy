@@ -125,6 +125,10 @@ root and converging suffix above. Requiring `operation` immediately after
 the choice or root rejects the client in each case. Rust checks existence
 per value, but requires the same endpoint for membership. An unknown
 filter on a possible path cannot establish a definite miss for `:not`.
+This includes nested predicates reached through a resolved operation.
+Java `4a9450b` accepts both resolved values for `:test(:recursive(:is(
+[trait|error=client], [trait|error=server] < operation)))` on an error:
+the first step witnesses existence with the error or its operation.
 
 Java also accepts `member:in(> < *)`
 on a string member and `operation -[error]-> :is(:root(operation), blob)`
