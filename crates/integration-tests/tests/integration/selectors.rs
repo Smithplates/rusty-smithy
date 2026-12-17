@@ -624,6 +624,9 @@ fn scoped_conjunction(value: &str, accepted: bool) {
 }
 
 #[test_case("@{a} ?= @{yes|(values)}", true; "projected true")]
+#[test_case("@{a} ?= TRUE i", true; "case insensitive existence")]
+#[test_case("@{a} ?= TRUE", false; "case sensitive existence")]
+#[test_case("@{missing} ?= FALSE i", true; "case insensitive absence")]
 #[test_case("@{a} ?= @{no|(values)}", false; "projected false with present field")]
 #[test_case("@{missing} ?= @{no|(values)}", true; "projected false with missing field")]
 #[test_case("@{a} ?= @{both|(values)}", true; "later projected boolean")]

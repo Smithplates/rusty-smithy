@@ -129,7 +129,9 @@ and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 
 For `@{a} ?= @{b|(values)}`, Rust checks each projected boolean against
 the presence of `a`, following the [projection comparison rules](https://smithy.io/2.0/spec/selectors.html#projection-attribute).
-Pinned Java compares the whole right operand's string representation.
+Pinned Java compares the whole right operand's string representation
+and ignores `i` for `?=`. Rust treats `?=` as a string comparator, so
+`@{a} ?= TRUE i` matches a present field but `@{a} ?= TRUE` does not.
 
 Rust consumes the projection even for `[]|(values)|(first)`, so the
 absent result cannot equal an empty set under `{=}`. Pinned Java stops
