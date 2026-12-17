@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use rusty_smithy_ast::{Annotations, SpannedText, Statement, StatementKind, Trait};
 
-use super::{IdContext, Kind, ParseError, Parser};
+use super::{Kind, ParseError, Parser};
 
 const DOCUMENTATION_INDENT: [char; 3] = [' ', '\t', ','];
 
@@ -61,8 +61,8 @@ impl Parser<'_> {
 
     fn parse_trait(&mut self) -> Result<Trait, ParseError> {
         let start = self.expect(Kind::At, "expected @ before trait")?.start;
-        let first = self.expect(Kind::Identifier, "expected trait ID")?;
-        let id = self.parse_shape_id(first, IdContext::RootOrMember)?;
+        let id = self.parse_root_or_member_id("expected trait ID")?;
+        let _ = self.advance();
         let value = if self.current.kind == Kind::LeftParen {
             let _ = self.advance();
             self.skip_whitespace();
@@ -87,8 +87,8 @@ impl Parser<'_> {
     pub(super) fn parse_apply(&mut self) -> Result<Statement, ParseError> {
         let start = self.advance().start;
         let _ = self.expect(Kind::Space, "expected space after apply")?;
-        let first = self.expect(Kind::Identifier, "expected apply target")?;
-        let target = self.parse_shape_id(first, IdContext::RootOrMember)?;
+        let target = self.parse_root_or_member_id("expected apply target")?;
+        let _ = self.advance();
         if !self.current.kind.is_whitespace() {
             return Err(self.error("expected whitespace after apply target"));
         }
