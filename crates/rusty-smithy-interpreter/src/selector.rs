@@ -1288,13 +1288,8 @@ impl Graph<'_> {
     fn select(&self, selector: &Selector<'_>, mut current: Rc<Matches>) -> Rc<Matches> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
         if !stream.is_empty() {
-            // Failed arms can overwrite later reads. Keep their guards until
-            // complementary paths converge, including in the read-only suffix.
-            if self.has_missing_errors
-                && stream
-                    .iter()
-                    .any(|step| matches!(step, Step::Union(_)) && step.uses_variables())
-            {
+            // Complementary emissions can converge in the read-only suffix.
+            if self.has_missing_errors && stream.iter().any(Step::is_conditional_producer) {
                 return variables::guaranteed_outputs(self, &selector.steps, &current);
             }
             current = Rc::new(variables::evaluate(self, stream, &current, None));

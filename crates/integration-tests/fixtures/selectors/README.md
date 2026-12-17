@@ -555,6 +555,17 @@ for both resolutions. With only the client clear, `[var|x]` emits the
 operation for server. A client arm emitting `${a}` can still converge
 with that operation through `:is(< operation, operation)`.
 
+Java `4a9450b` also rejects both resolutions when `:recursive` wraps
+the union that clears `x`. A `:root` emitting the error for client and
+the operation for server matches both after `:is(< operation, operation)`.
+The root's captures stay private.
+
+For `operation $e(-[error]-> [trait|error=client]) :not(${e} $x(*) integer) [var|x ?= false]`,
+Java rejects a resolved client and accepts a resolved server. Rust accepts
+the missing error: only a speculative read of `e` could introduce `x`.
+Appending `:is(*, [var|unset])` or putting the negation inside that union
+preserves this recovery rule. Conditional writes to existing names remain visible.
+
 Java rejects `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) [trait|error=client])`
 only for client. The root keeps `e` private, but the emitted error retains
 its client condition even after traversing back through the operation.

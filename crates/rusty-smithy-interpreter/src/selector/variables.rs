@@ -14,6 +14,15 @@ use super::{
 };
 
 impl Step<'_> {
+    // Unlike a filter or store, a producer can emit different vertices
+    // under different bindings and resume after downstream writes.
+    pub(super) fn is_conditional_producer(&self) -> bool {
+        matches!(
+            self,
+            Self::Get(_) | Self::Union(_) | Self::Recursive(..) | Self::Root(..) | Self::TopDown(_)
+        ) && self.uses_variables()
+    }
+
     pub(super) fn uses_variables(&self) -> bool {
         match self {
             Self::Store(..) | Self::Get(_) => true,
@@ -245,6 +254,8 @@ impl Coverage {
 struct Capture {
     definite: Rc<Matches>,
     possible: Option<Rc<Candidates>>,
+    // A conditional overwrite does not change where the name was introduced.
+    introduced_under: Option<Choices>,
 }
 
 impl Capture {
@@ -256,6 +267,7 @@ impl Capture {
         Self {
             possible: (values.len() != definite.len()).then(|| Rc::new(values)),
             definite: Rc::new(definite),
+            introduced_under: None,
         }
     }
 
@@ -303,6 +315,7 @@ impl Hash for Snapshot<'_> {
             let values = &capture.definite;
             (name, values.len(), values.first(), values.last()).hash(state);
             capture.possible.as_ref().map(|set| set.len()).hash(state);
+            capture.introduced_under.hash(state);
         }
     }
 }
@@ -867,8 +880,16 @@ impl<'a> Context<'a> {
         });
     }
 
-    fn store(&mut self, name: &'a str, values: Capture) {
-        if self.bindings.captures.get(name) != Some(&values) {
+    fn store(&mut self, name: &'a str, mut values: Capture) {
+        let previous = self.bindings.captures.get(name);
+        values.introduced_under = if self.bindings.choices.unconditional() {
+            None
+        } else if let Some(previous) = previous {
+            previous.introduced_under.clone()
+        } else {
+            Some(Conditions::retained(&self.bindings.choices))
+        };
+        if previous != Some(&values) {
             drop(
                 Rc::make_mut(&mut self.bindings)
                     .captures
@@ -912,7 +933,11 @@ impl<'a> Context<'a> {
             let always = Choices::default();
             Rc::make_mut(values).extend(definite.iter().map(|&j| (j, Rc::clone(&always))));
         }
-        Capture { definite, possible }
+        Capture {
+            definite,
+            possible,
+            introduced_under: None,
+        }
     }
 
     fn apply_effects(&mut self, probe: Self) {
@@ -1123,6 +1148,25 @@ impl<'a> Context<'a> {
         true
     }
 
+    // Existing names can be overwritten conditionally. A new name must
+    // have been established on every path that survives the negation.
+    fn discard_speculative_names(&mut self, before: &Bindings<'a>) {
+        let count = self.bindings.captures.len();
+        if count > before.captures.len() {
+            let bindings = Rc::make_mut(&mut self.bindings);
+            bindings.captures.retain(|name, capture| {
+                before.captures.contains_key(name)
+                    || capture
+                        .introduced_under
+                        .as_ref()
+                        .is_none_or(|guard| bindings.choices.without(guard).0.is_empty())
+            });
+            if bindings.captures.len() != count {
+                self.writes += 1;
+            }
+        }
+    }
+
     fn qualify(
         &mut self,
         i: usize,
@@ -1203,13 +1247,15 @@ impl<'a> Context<'a> {
                     _ => unreachable!("local probes handled above"),
                 };
                 // The first arm identifies the entire ordered predicate.
-                self.cached_predicate(i, &args[0], |ctx, _| {
+                self.cached_predicate(i, &args[0], |ctx, before| {
                     if ctx.probe.is_none() {
                         return ctx.guaranteed_witness(i, args, check);
                     }
                     let conditions = ctx.witnesses(i, args, check);
                     if matches!(check, Check::Negated) {
-                        ctx.exclude(&conditions)
+                        let accepted = ctx.exclude(&conditions);
+                        ctx.discard_speculative_names(before);
+                        accepted
                     } else {
                         ctx.accepts(&conditions)
                     }
