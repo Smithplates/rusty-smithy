@@ -29,6 +29,8 @@ trait conflicts and [trait selectors](crates/integration-tests/fixtures/selector
 against effective shapes and members after mixin expansion and reconciliation.
 See the [trait value comparison](crates/integration-tests/fixtures/traits#trait-values)
 and [recursive service validation corpus](crates/integration-tests/fixtures/graph).
+`@pattern` uses a backtracking ECMAScript engine without a match-time limit.
+When processing untrusted models, run validation in a process with a time limit.
 Enum members target `smithy.api#Unit`. Assembly infers missing string values
 from member names after merging applications. Integer values must be explicit
 signed 32-bit integers. String enums can be map keys.
