@@ -1,6 +1,6 @@
 //! Smithy 2.0 effective trait values across assembly and interchange.
 
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Severity, assemble, assemble_with_diagnostics,
@@ -85,6 +85,29 @@ fn distinguishes_protocol_markers_on_one_target() {
 }
 
 #[test]
+fn reports_inherited_indexed_on_non_service_once_at_its_origin() {
+    let protocol =
+        parse_document(include_str!("../fixtures/protocol-index/indexed.smithy")).unwrap();
+    let source = format!("{HEADER}@smithy.protocols#indexed @mixin structure Base {{}}");
+    let base = parse_document(&source).unwrap();
+    let api = parse_document(&format!("{HEADER}structure Api with [Base] {{}}")).unwrap();
+    let report =
+        assemble_with_diagnostics(&[("protocol", &protocol), ("api", &api), ("base", &base)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::IndexedTarget("example.schema#Base".into())
+    );
+    assert_eq!(finding.primary.source, "base");
+    assert_eq!(
+        &source[finding.primary.span.clone()],
+        "@smithy.protocols#indexed"
+    );
+}
+
+#[test]
 fn matches_java_severities_for_trait_fields_and_omitted_map() {
     let source = include_str!("../fixtures/traits/errors.smithy");
     let doc = parse_document(source).unwrap();
@@ -145,9 +168,20 @@ fn matches_java_severities_for_trait_fields_and_omitted_map() {
 #[test_case("@trait @range(min:0) double t\n@t(\"-Infinity\")", "range min 0"; "negative infinity below minimum")]
 #[test_case("@trait @range(min:0 max:1) double t\n@t(\"NaN\")", "range requires an ordered number"; "NaN cannot satisfy bounds")]
 #[test_case("@trait @pattern(\"^ok$\") string t\n@t(\"no\")", "does not match pattern"; "pattern mismatch")]
+#[test_case("@trait @pattern(\"^.$\") string t\n@t(\"🌷\")", "does not match pattern"; "flagless pattern uses UTF-16 code units")]
 #[test_case("@trait structure t { @length(max:2) v: Text }\n@pattern(\"^ok$\") string Text\n@t(v:\"no\")", "does not match pattern"; "unrelated member constraint preserves target pattern")]
+#[test_case("@trait @idRef string t\n@t(\"Relative\")", "expected absolute shape ID"; "quoted relative idRef")]
+#[test_case("@trait @idRef string t\n@t(\"bad..ns#Root\")", "expected absolute shape ID"; "malformed idRef namespace")]
+#[test_case("@trait @idRef string t\n@t(\"example.schema#Root$\")", "expected absolute shape ID"; "empty idRef member")]
+#[test_case("@trait @idRef string t\n@t(\"example.schema#Root$a$b\")", "expected absolute shape ID"; "multiple idRef members")]
+#[test_case("@trait @idRef(failWhenMissing: true) string t\n@t(\"example.schema#Missing\")", "does not exist"; "missing idRef root")]
+#[test_case("structure Root { a: String }\n@trait @idRef(failWhenMissing: true) string t\n@t(\"example.schema#Root$b\")", "does not exist"; "missing idRef member")]
+#[test_case("@idRef(failWhenMissing: true, errorMessage: \"missing reference\") string Ref\n@trait structure t { v: Ref }\n@t(v:\"example.schema#Missing\")", "$.v: missing reference"; "target idRef fallback and message")]
 #[test_case("@trait @uniqueItems list t { member: BigDecimal }\n@t([1.0, \"1e0\"])", "$[1]: duplicate item"; "numeric value equality")]
 #[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([-0.5, \"1969-12-31T23:59:59.500Z\"])", "$[1]: duplicate item"; "timestamp value equality")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([-0.8765432109, \"1969-12-31T23:59:59.1234567891Z\"])", "$[1]: duplicate item"; "exact negative epoch equality")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([0.1234567891, \"1970-01-01T00:00:00.123456789100Z\"])", "$[1]: duplicate item"; "exact positive epoch equality")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([\"2016-12-31T23:59:60Z\", \"2016-12-31t23:59:60.000Z\"])", "$[1]: duplicate item"; "same leap second")]
 #[test_case("@trait @uniqueItems list t { member: Blob }\n@t([\"AA==\", \"AB\"])", "$[1]: duplicate item"; "blob value equality")]
 #[test_case("@trait @uniqueItems list t { member: Row }\nstructure Row { n: BigDecimal s: String }\n@t([{n: 1.0, s:\"x\"}, {s:\"x\", n:1e0}])", "$[1]: duplicate item"; "aggregate value equality")]
 fn rejects_invalid_values(body: &str, reason: &str) {
@@ -181,13 +215,54 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("@trait @pattern(\"ok\") string t\n@t(\"!ok!\")"; "pattern substring")]
 #[test_case(r#"@trait @pattern("^(a)\\1$") string t
 @t("aa")"#; "ECMAScript backreference")]
+#[test_case(r#"@trait @pattern("^foo\\-bar$") string t
+@t("foo-bar")"#; "flagless identity escape")]
+#[test_case("@trait @pattern(\"^..$\") string t\n@t(\"🌷\")"; "flagless supplementary character is two code units")]
 #[test_case("@trait structure t { @pattern(\"^no$\") v: Text }\n@pattern(\"^ok$\") string Text\n@t(v:\"no\")"; "member pattern replaces target pattern")]
+#[test_case("@trait @idRef(failWhenMissing: true) string t\n@t(\"smithy.api#http$method\")"; "existing prelude idRef member")]
+#[test_case("@trait @idRef(failWhenMissing: true) string t\n@t(\"smithy.api#NonEmptyString\")"; "idRef existence includes private prelude shapes")]
+#[test_case("@mixin structure Base { a: String }\nstructure Root with [Base] {}\n@trait @idRef(failWhenMissing: true) string t\n@t(Root$a)"; "existing inherited idRef member")]
+#[test_case("@trait @idRef(failWhenMissing: true, selector:\"integer\") string t\n@t(String)"; "idRef leaves selector to separate validation")]
+#[test_case("@idRef(failWhenMissing: true) string Ref\n@trait structure t { @idRef v: Ref }\n@t(v:\"example.schema#Missing\")"; "member idRef replaces target policy")]
+#[test_case("@trait @idRef(failWhenMissing: false) string t\n@t(\"example.schema#Missing$a\")"; "idRef can allow missing member")]
 #[test_case("@trait @uniqueItems list t { member: BigDecimal }\n@t([\"1.000000000000000001\", \"1.000000000000000002\"])"; "unique exact decimals")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([\"2016-12-31T23:59:59Z\", \"2016-12-31T23:59:60Z\", 1483228800, \"2017-01-01T00:00:00.1Z\", \"2016-12-31T23:59:60.1Z\"])"; "leap second distinct from adjacent epoch seconds")]
+#[test_case("@trait @uniqueItems list t { member: Timestamp }\n@t([\"1970-01-01T00:00:00.1234567891Z\", \"1970-01-01T00:00:00.1234567892Z\"])"; "timestamp fractions past nanoseconds remain distinct")]
 #[test_case("@trait structure t { child: Child }\nstructure Child { child: Child }\n@t(child:{child:{}})"; "finite recursive value")]
 fn accepts_valid_values(body: &str) {
     let doc = parse_document(&format!("{HEADER}{body} string S")).unwrap();
     let model = assemble(&[("input", &doc)]).unwrap();
     assert!(model.traits.contains_key("example.schema#S"));
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    assert!(to_idl(&model).is_ok());
+}
+
+#[test_case("length", "string", "min", 0; "length without either bound")]
+#[test_case("range", "integer", "max", 1; "range without either bound")]
+fn requires_bound_without_trait_application(id: &str, kind: &str, bound: &str, limit: u8) {
+    let source = format!("{HEADER}@{id} {kind} S");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    assert_eq!(&source[finding.primary.span.clone()], format!("@{id}"));
+    let reason = format!("smithy.api#{id} requires min or max");
+    assert!(finding.kind.to_string().contains(&reason));
+
+    let source = source.replace(&format!("@{id}"), &format!("@{id}({bound}: {limit})"));
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("input", &doc)]).unwrap();
+    let json = to_json_ast(&model)
+        .unwrap()
+        .replace(&format!("{{\"{bound}\":{limit}}}"), "{}");
+    assert!(from_json_ast(&json).unwrap_err().contains(&reason));
+    drop(model.traits.get_mut("example.schema#S").unwrap().insert(
+        format!("smithy.api#{id}"),
+        MetadataValue::Object(BTreeMap::new()),
+    ));
+    assert!(to_json_ast(&model).unwrap_err().contains(&reason));
+    assert!(to_idl(&model).unwrap_err().contains(&reason));
 }
 
 #[test_case("@discriminated", "@discriminated(\"__type\")"; "omitted first")]
@@ -205,6 +280,25 @@ fn discriminator_normalizes_before_merge(first: &str, second: &str) {
     let idl = to_idl(&model).unwrap();
     let doc = parse_document(&idl["example.schema.smithy"]).unwrap();
     assert_eq!(assemble(&[("round-trip", &doc)]).unwrap(), model);
+}
+
+#[test_case("null", r#""__type""#; "null on declaration")]
+#[test_case(r#""__type""#, "null"; "null in apply")]
+fn discriminator_normalizes_before_json_apply(first: &str, second: &str) {
+    // A separate JSON apply shape can overlay a member's inline traits.
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "example.schema#U":{{"type":"union","members":{{"v":{{"target":"example.schema#V",
+                "traits":{{"smithy.api#discriminated":{first}}}}}}}}},
+            "example.schema#V":{{"type":"structure"}},
+            "example.schema#U$v":{{"type":"apply","traits":{{"smithy.api#discriminated":{second}}}}}
+        }}}}"#
+    );
+    let model = from_json_ast(&json).unwrap();
+    assert_eq!(
+        model.traits["example.schema#U$v"]["smithy.api#discriminated"],
+        MetadataValue::String("__type".into())
+    );
 }
 
 #[test]
@@ -233,6 +327,71 @@ fn reports_invalid_pattern_without_an_application() {
     let doc = parse_document(&format!("{HEADER}@pattern(\"[\") string Text")).unwrap();
     let error = assemble(&[("input", &doc)]).unwrap_err();
     assert!(error.to_string().contains("invalid pattern"));
+}
+
+#[test]
+fn diagnoses_shared_invalid_pattern_at_each_definition() {
+    let source = format!(
+        "{HEADER}@trait list t {{ member: First }}\n@t([\"x\", \"x\"]) string S\n\
+         @pattern(\"[\") string First\n@pattern(\"[\") string Second"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("input", &doc)]);
+    let [first, second] = report.diagnostics.as_slice() else {
+        panic!("{:?}", report.diagnostics);
+    };
+    let expected: Vec<_> = source.match_indices("@pattern").map(|(i, _)| i).collect();
+    assert_eq!(
+        [first.primary.span.start, second.primary.span.start],
+        expected.as_slice()
+    );
+    assert!(first.kind.to_string().contains("invalid pattern"));
+    assert!(second.kind.to_string().contains("invalid pattern"));
+}
+
+#[test]
+fn checks_pattern_through_repeated_collection_items() {
+    let alternatives = (0..160)
+        .map(|i| format!("item{i}"))
+        .collect::<Vec<_>>()
+        .join("|");
+    let items = vec!["\"item159\""; 1000].join(",");
+    let source = format!(
+        "{HEADER}@trait list t {{ member: Text }}\n\
+        @pattern(\"^({alternatives})$\") string Text\n@t([{items}]) string S"
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("input", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+    let invalid = json.replacen("\"item159\"", "\"other\"", 1);
+    assert!(
+        from_json_ast(&invalid)
+            .unwrap_err()
+            .contains("$[0]: does not match pattern")
+    );
+    assert!(to_idl(&model).is_ok());
+}
+
+#[test_case("Relative", "expected absolute shape ID"; "invalid idRef grammar")]
+#[test_case("example.schema#S$missing", "does not exist"; "missing idRef member")]
+fn interchange_checks_id_refs(invalid: &str, reason: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}@trait @idRef(failWhenMissing: true) string t\n\
+        @t(\"smithy.api#String\") string S"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("input", &doc)]).unwrap();
+    let json = to_json_ast(&model)
+        .unwrap()
+        .replace("smithy.api#String", invalid);
+    assert!(from_json_ast(&json).unwrap_err().contains(reason));
+    drop(model.traits.get_mut("example.schema#S").unwrap().insert(
+        "example.schema#t".into(),
+        MetadataValue::String(invalid.into()),
+    ));
+    assert!(to_json_ast(&model).unwrap_err().contains(reason));
+    assert!(to_idl(&model).unwrap_err().contains(reason));
 }
 
 #[test_case("example.schema#n", "\"9223372036854775808\"", "\"9223372036854775809\"", "range max"; "quoted bound")]

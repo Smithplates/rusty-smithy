@@ -1,5 +1,7 @@
 //! Check declared incompatibilities after merging applications and mixins.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue as Value, Model, ShapeId,
     SourceRange, mixins::TraitOrigins, operation::IoUses,
@@ -10,15 +12,8 @@ impl Model {
         &self,
         mut report: impl FnMut(&str, Vec<(String, String)>) -> Result<(), E>,
     ) -> Result<(), E> {
+        let mut member_names = HashMap::<_, HashSet<_>>::new();
         for (target, traits) in &self.traits {
-            let id = ShapeId::split(target);
-            if !self
-                .shapes
-                .get(id.root)
-                .is_some_and(|shape| id.member.is_none_or(|name| shape.has_member(name)))
-            {
-                continue;
-            }
             let mut pairs = Vec::new();
             for id in traits.keys() {
                 let Some(Value::Object(definition)) =
@@ -37,10 +32,29 @@ impl Model {
                     }
                 }
             }
-            if !pairs.is_empty() {
-                pairs.sort_unstable();
-                report(target, pairs)?;
+            if pairs.is_empty() {
+                continue;
             }
+            let id = ShapeId::split(target);
+            let Some(shape) = self.shapes.get(id.root) else {
+                continue;
+            };
+            if let Some(name) = id.member
+                && !member_names
+                    .entry(id.root)
+                    .or_insert_with(|| {
+                        shape
+                            .members()
+                            .iter()
+                            .map(|field| field.name.as_str())
+                            .collect()
+                    })
+                    .contains(name)
+            {
+                continue;
+            }
+            pairs.sort_unstable();
+            report(target, pairs)?;
         }
         Ok(())
     }

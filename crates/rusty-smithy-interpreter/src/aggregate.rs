@@ -32,7 +32,11 @@ impl Origin<'_> {
             Self::Named(shape) => index.and_then(|i| self.local_member(resolved, i)).map_or(
                 &shape.name.span,
                 |member| {
-                    if matches!(kind, DiagnosticKind::UnexpectedMember(_)) {
+                    if matches!(
+                        kind,
+                        DiagnosticKind::UnexpectedMember(_)
+                            | DiagnosticKind::MemberCaseConflict(..)
+                    ) {
                         &member.name.span
                     } else {
                         member.target.span().unwrap_or(&member.name.span)
@@ -99,15 +103,28 @@ impl Model {
         let required: &[&str] = match shape {
             ResolvedShape::List(_) => &["member"],
             ResolvedShape::Map(_) => &["key", "value"],
-            ResolvedShape::Enum(..) => return errors,
             ResolvedShape::Union(members) if members.is_empty() => {
                 return vec![(None, DiagnosticKind::EmptyUnion(id.to_owned()))];
             }
             _ => &[],
         };
+        let mut names = HashMap::new();
         for (i, member) in shape.members().iter().enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
+            let earlier = *names.entry(name.to_ascii_lowercase()).or_insert(name);
+            if earlier != name {
+                errors.push((
+                    Some(i),
+                    DiagnosticKind::MemberCaseConflict(
+                        format!("{id}${name}"),
+                        format!("{id}${earlier}"),
+                    ),
+                ));
+            }
+            if matches!(shape, ResolvedShape::Enum(..)) {
+                continue;
+            }
             let kind = if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if target == "smithy.api#Unit" && !matches!(shape, ResolvedShape::Union(_)) {
@@ -150,10 +167,10 @@ impl Model {
     fn invalid_recursions(&self) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
-        let mut unions = BTreeSet::new();
+        let mut pending_unions = BTreeSet::new();
         let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut terminating = Vec::new();
-        for (id, shape) in &self.shapes {
+        'shapes: for (id, shape) in &self.shapes {
             let id = id.as_str();
             match shape {
                 ResolvedShape::List(fields) | ResolvedShape::Map(fields) => {
@@ -171,13 +188,10 @@ impl Model {
                         edges.entry(id).or_default().push(&field.target);
                     }
                 }
-                ResolvedShape::Structure(fields) => {
+                ResolvedShape::Structure(_) => {
                     let mut count = 0;
-                    for field in fields {
-                        if !self
-                            .traits
-                            .get(&format!("{id}${}", field.name))
-                            .is_some_and(|values| values.contains_key("smithy.api#required"))
+                    for (field, traits) in self.member_iter(id, shape) {
+                        if !traits.is_some_and(|values| values.contains_key("smithy.api#required"))
                         {
                             continue;
                         }
@@ -198,7 +212,6 @@ impl Model {
                     }
                 }
                 ResolvedShape::Union(fields) if !fields.is_empty() => {
-                    let _ = unions.insert(id);
                     for field in fields {
                         if matches!(
                             self.shapes.get(&field.target),
@@ -207,31 +220,35 @@ impl Model {
                             parents.entry(&field.target).or_default().push(id);
                         } else {
                             terminating.push(id);
-                            break;
+                            continue 'shapes;
                         }
                     }
+                    let _ = pending_unions.insert(id);
                 }
                 _ => {}
             }
         }
-        while let Some(id) = terminating.pop() {
-            let _ = unions.remove(id);
+        while !pending_unions.is_empty()
+            && let Some(id) = terminating.pop()
+        {
             if let Some(containers) = parents.remove(id) {
                 for parent in containers {
                     // A union needs one terminating alternative, a structure
                     // needs every required member (including repeated targets).
-                    if let Some(count) = remaining.get_mut(parent) {
+                    let is_terminating = if let Some(count) = remaining.get_mut(parent) {
                         *count -= 1;
-                        if *count != 0 {
-                            continue;
-                        }
+                        *count == 0
+                    } else {
+                        pending_unions.remove(parent)
+                    };
+                    if is_terminating {
+                        terminating.push(parent);
                     }
-                    terminating.push(parent);
                 }
             }
         }
-        add_cycles(&edges, &mut unions);
-        unions
+        add_cycles(&edges, &mut pending_unions);
+        pending_unions
     }
 }
 
