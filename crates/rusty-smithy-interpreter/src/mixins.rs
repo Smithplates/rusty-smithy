@@ -36,6 +36,7 @@ pub(super) struct Parent<'a> {
 
 pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_> {
     raw.iter()
+        .filter(|(_, parents)| !parents.is_empty())
         .map(|(id, parents)| {
             let edges = distinct(parents);
             (id.as_str(), edges)
@@ -772,12 +773,7 @@ impl Model {
             ..Self::default()
         };
         for (target, names) in &self.inherited {
-            if let Some(values) = replay.traits.get_mut(target) {
-                values.retain(|key, _| !names.contains(key));
-                if values.is_empty() {
-                    drop(replay.traits.remove(target));
-                }
-            }
+            strip_inherited_traits(&mut replay.traits, target, names);
         }
         replay.expand_mixins_in_place(&self.mixins)?;
         for id in self.mixins.keys() {
@@ -809,25 +805,29 @@ impl Model {
         .try_for_each(|(_, config)| config.map(drop))
     }
 
-    /// Expand the ordered mixin relationships of a decoded JSON AST.
-    /// Reuse introduced bindings for shapes with mixins in the new graph.
-    /// Shapes whose mixins are removed keep their effective bindings.
-    /// Leave the model unchanged on error.
+    /// Expand the ordered mixin relationships. For consumers with a nonempty
+    /// parent list, replay locally introduced applications, members and bindings.
+    /// Consumers whose parent lists are absent or empty keep their effective
+    /// traits, members and bindings as local. Leave the model unchanged on error.
     ///
     /// # Errors
-    /// Returns the first cycle, invalid trait, missing definition, incompatible
-    /// mixin, member conflict or inaccessible mixin, member target or operation error.
+    /// Returns the first inconsistent provenance, cycle, invalid trait, missing
+    /// definition, incompatible mixin, member conflict (including orphaned
+    /// overrides), or inaccessible mixin, member target or operation error.
     pub fn expand_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
-        if parents.is_empty() {
-            return self.expand_mixins_in_place(parents);
+        if parents.values().all(Vec::is_empty) {
+            // With no edges, only validation can fail and it precedes all edits.
+            return self.replay_mixins(parents);
         }
         let mut staged = Self {
             shapes: self.shapes.clone(),
             traits: self.traits.clone(),
             introduced_bindings: self.introduced_bindings.clone(),
+            mixins: self.mixins.clone(),
+            inherited: self.inherited.clone(),
             ..Self::default()
         };
-        staged.expand_mixins_in_place(parents)?;
+        staged.replay_mixins(parents)?;
         self.shapes = staged.shapes;
         self.traits = staged.traits;
         self.mixins = staged.mixins;
@@ -845,8 +845,58 @@ impl Model {
         mut self,
         parents: &BTreeMap<String, Vec<String>>,
     ) -> Result<Self, Kind> {
-        self.expand_mixins_in_place(parents)?;
+        self.replay_mixins(parents)?;
         Ok(self)
+    }
+
+    fn replay_mixins(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Result<(), Kind> {
+        if !self.mixins.is_empty()
+            || !self.inherited.is_empty()
+            || !self.introduced_bindings.is_empty()
+        {
+            self.validate_mixins()?;
+        }
+        let overrides = self.prepare_mixin_replay(parents);
+        self.expand_mixins_in_place(parents)?;
+        for target in overrides {
+            if !self.inherited.contains_key(&target) {
+                return Err(Kind::MixinConflict(target));
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_mixin_replay(&mut self, parents: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+        let retains_mixins = |id: &str| parents.get(id).is_some_and(|edges| !edges.is_empty());
+        for id in self.mixins.keys().filter(|id| retains_mixins(id)) {
+            if let Some(
+                ResolvedShape::Structure(members)
+                | ResolvedShape::Enum(_, members)
+                | ResolvedShape::List(members)
+                | ResolvedShape::Map(members)
+                | ResolvedShape::Union(members),
+            ) = self.shapes.get_mut(id)
+            {
+                members.retain(|member| {
+                    !self
+                        .inherited
+                        .contains_key(&format!("{id}${}", member.name))
+                });
+            }
+        }
+        let mut overrides = Vec::new();
+        for (target, names) in std::mem::take(&mut self.inherited) {
+            let (id, member) = target
+                .split_once('$')
+                .map_or((target.as_str(), false), |(id, _)| (id, true));
+            if retains_mixins(id) {
+                strip_inherited_traits(&mut self.traits, &target, &names);
+                if member && self.traits.contains_key(&target) {
+                    overrides.push(target);
+                }
+            }
+        }
+        overrides
     }
 
     fn expand_mixins_in_place(
@@ -1205,6 +1255,19 @@ impl Model {
             .collect();
         for (target, traits) in member_traits {
             traits.apply(target, &mut self.traits, sources);
+        }
+    }
+}
+
+fn strip_inherited_traits(
+    traits: &mut BTreeMap<String, Traits>,
+    target: &str,
+    names: &BTreeSet<String>,
+) {
+    if let Some(values) = traits.get_mut(target) {
+        values.retain(|key, _| !names.contains(key));
+        if values.is_empty() {
+            drop(traits.remove(target));
         }
     }
 }
