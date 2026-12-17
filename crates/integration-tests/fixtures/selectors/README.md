@@ -112,6 +112,14 @@ before that suffix, Java `4a9450b` accepts both values directly, inside
 `:in`, and through two enclosing unions. A suffix of `operation` rejects
 the client; `< operation` inside `:in` rejects the server. Rust keeps both
 alternatives through the suffix when the error is unresolved.
+Java `4a9450b` accepts both values when the root reaches the error via
+`[id=smithy.api#error] <-[trait]-`. It also accepts a nested `:test` that
+returns via `< operation -[error]->` before the choice, or evaluates the
+root and converging suffix above. Requiring `operation` immediately after
+the choice or root rejects the client in each case. Rust checks existence
+per value, but requires the same endpoint for membership. An unknown
+filter on a possible path cannot establish a definite miss for `:not`.
+
 Java also accepts `member:in(> < *)`
 on a string member and `operation -[error]-> :is(:root(operation), blob)`
 on an operation with a resolved client error.

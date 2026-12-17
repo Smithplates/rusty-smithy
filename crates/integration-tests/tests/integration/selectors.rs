@@ -13,6 +13,9 @@ const MARKED_STRING: &str = "@mark @length(min: 2) string S\nstructure T { a: S 
 const ERROR_ROOT: &str =
     ":root(operation -[error]-> :is([trait|error=client], [trait|error=server] < operation))";
 const MISSING_ERROR: &str = "@mark operation S { errors: [Missing] }";
+const REVERSE_ROOT: &str = ":root([id=smithy.api#error] <-[trait]- :is([trait|error=client], [trait|error=server] < operation))";
+const RETURN_CHOICE: &str =
+    "< operation -[error]-> :is([trait|error=client], [trait|error=server] < operation)";
 const NESTED_MEMBERSHIP: &str = "operation:in(:is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(< operation, operation))";
 const NESTED_SET: &str = "operation :is(-[error]-> :is([trait|error=client], [trait|error=server] < operation), blob) :is(< operation, operation)";
 
@@ -207,6 +210,18 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case(NESTED_MEMBERSHIP, "@mark operation S { errors: [Missing] }", false; "nested membership converges after outer union")]
 #[test_case(NESTED_SET, "@mark operation S { errors: [Missing] }", false; "nested set converges after outer union")]
 #[test_case(&format!("{ERROR_ROOT} :is(< operation, operation)"), MISSING_ERROR, false; "error root converges after suffix")]
+#[test_case(&format!("{REVERSE_ROOT} :is(< operation, operation)"), MISSING_ERROR, false; "reverse trait root converges")]
+#[test_case(&format!("{REVERSE_ROOT} operation"), MISSING_ERROR, true; "reverse trait root misses client")]
+#[test_case(&format!("operation:test(-[error]-> :test({RETURN_CHOICE}))"), MISSING_ERROR, false; "nested traversal accepts different witnesses")]
+#[test_case(&format!("operation:test(-[error]-> :test({RETURN_CHOICE} operation))"), MISSING_ERROR, true; "nested traversal misses client")]
+#[test_case("operation:test(:root(operation) -[error]-> :is([trait|error=client], [trait|error=server] < operation))", MISSING_ERROR, false; "fixed continuation accepts different witnesses")]
+#[test_case("operation:in(:root(operation) -[error]-> :is([trait|error=client], [trait|error=server] < operation))", MISSING_ERROR, true; "fixed continuation membership needs same witness")]
+#[test_case("operation:test(-[error]-> :not(< operation -[error]-> [trait|documentation]))", MISSING_ERROR, true; "fresh unknown cannot prove a traversal miss")]
+#[test_case(&format!("operation:test(-[error]-> :in({RETURN_CHOICE}))"), MISSING_ERROR, true; "nested traversal membership needs same witness")]
+#[test_case(&format!("operation:test(-[error]-> :not({RETURN_CHOICE}))"), MISSING_ERROR, true; "nested traversal cannot negate different witnesses")]
+#[test_case(&format!("operation:test(-[error]-> :test({ERROR_ROOT} :is(< operation, operation)))"), MISSING_ERROR, false; "nested predicate retains root suffix")]
+#[test_case(&format!("operation:test(-[error]-> :test({ERROR_ROOT} operation))"), MISSING_ERROR, true; "nested predicate root misses client")]
+#[test_case(&format!("operation:test(-[error]-> :not([trait|documentation] {ERROR_ROOT} :is(< operation, operation)))"), MISSING_ERROR, true; "unknown prefix cannot negate root suffix")]
 #[test_case(&format!(":is(:is({ERROR_ROOT}, blob), integer) :is(< operation, operation)"), MISSING_ERROR, false; "error root converges after nested unions")]
 #[test_case(&format!("operation:in({ERROR_ROOT} :is(< operation, operation))"), MISSING_ERROR, false; "error root membership converges")]
 #[test_case(&format!("{ERROR_ROOT} operation"), MISSING_ERROR, true; "error root misses client")]
@@ -332,6 +347,8 @@ fn separate_errors_cannot_complete_each_others_union(selector: &str) {
 
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
 #[test_case("operation -[error]-> [trait|error] < member", "operation Go { errors: [Missing] }", false; "compatible member shares the required error vertex")]
+#[test_case(":root(member > :is([trait|error=client], [trait|error=server] < member)) :is(< member, member)", "operation Go { errors: [Missing] }", false; "shared member root converges")]
+#[test_case(":root(member > :is([trait|error=client], [trait|error=server] < member)) member", "operation Go { errors: [Missing] }", true; "shared member root misses client")]
 #[test_case("operation -[error]-> :is([trait|error=client], [trait|error=server]) < member", "operation Go { errors: [Missing] }", false; "error union retains shared endpoint for reverse traversal")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]
@@ -356,6 +373,41 @@ fn shared_missing_target(selector: &str, relationship: &str, rejected: bool) {
         assert!(
             matches!(&error.kind, DiagnosticKind::InvalidTraitTarget {target, ..} if target == "example#Holder$x"),
             "{report:?}"
+        );
+        assert_eq!(&text[error.primary.span.clone()], "@mark");
+    }
+}
+
+#[test_case(":is(< resource, resource)", false; "property root converges")]
+#[test_case("resource", true; "property root misses client")]
+fn shared_error_property(suffix: &str, rejected: bool) {
+    let selector = format!(
+        ":root(resource -[property]-> :is([trait|error=client], [trait|error=server] < resource)) {suffix}"
+    );
+    let body =
+        "operation Go { errors: [Missing] }\n@mark resource S { properties: { x: Missing } }";
+    let text = marked_selector_source(&selector, body);
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let (missing, rest) = report.diagnostics.split_at(3);
+    assert_eq!(
+        missing
+            .iter()
+            .filter(
+                |d| matches!(&d.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing")
+            )
+            .count(),
+        2
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|d| matches!(&d.kind, DiagnosticKind::InvalidResourceField(name) if name == "x"))
+    );
+    assert_eq!(rest.len(), usize::from(rejected), "{report:?}");
+    if let [error] = rest {
+        assert!(
+            matches!(&error.kind, DiagnosticKind::InvalidTraitTarget {target, ..} if target == "example#S")
         );
         assert_eq!(&text[error.primary.span.clone()], "@mark");
     }
@@ -949,6 +1001,17 @@ fn membership_with_missing_error(count: usize, selector: &str) {
 #[test_case(256, ":root(operation)"; "direct 256")]
 #[test_case(512, ":root(operation)"; "direct 512")]
 fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
+    check_distinct_errors(count, &format!("operation -[error]-> {suffix}"));
+}
+
+#[test_case(":root(operation)"; "direct root")]
+#[test_case(":test(:root(operation))"; "nested root")]
+#[test_case(":test(:root(operation) [id|name=S0])"; "nested root continuation")]
+fn missing_error_predicates_share_root(predicate: &str) {
+    check_distinct_errors(1024, &format!("operation:test(-[error]-> {predicate})"));
+}
+
+fn check_distinct_errors(count: usize, selector: &str) {
     let mut body = String::new();
     for index in 0..count {
         writeln!(
@@ -957,7 +1020,7 @@ fn distinct_missing_errors_share_root(count: usize, suffix: &str) {
         )
         .unwrap();
     }
-    check_unknown_targets(&format!("operation -[error]-> {suffix}"), &body, count);
+    check_unknown_targets(selector, &body, count);
 }
 
 fn check_unknown_targets(selector: &str, body: &str, count: usize) {
