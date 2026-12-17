@@ -80,6 +80,21 @@ impl InputPrefix {
 }
 
 impl Step<'_> {
+    pub(super) fn shares_input_choice(steps: &[Self]) -> bool {
+        let mut reads = 0;
+        for step in steps {
+            let prefix = step.input_prefix();
+            reads += prefix.reads;
+            if reads > 1 {
+                return true;
+            }
+            if !prefix.may_keep_input {
+                break;
+            }
+        }
+        false
+    }
+
     fn input_prefix(&self) -> InputPrefix {
         let mut may_keep_input = true;
         let reads = match self {
