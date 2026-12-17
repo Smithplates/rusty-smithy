@@ -760,6 +760,10 @@ fn assemble_model<'d, E>(
         emit_file_diagnostics(source, document, syntax, emit)?;
     }
     expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
+    let (traits, _) = remaining.finish(&mut sources);
+    for (target, values) in traits {
+        model.traits.entry(target).or_default().extend(values);
+    }
     mixins::inherit_shape_traits(
         &mut model.traits,
         &order,
@@ -769,14 +773,8 @@ fn assemble_model<'d, E>(
         |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
         |id| !operation::is_relationship_trait(id),
     );
-    let case_conflicts = validate_expansion(
-        &mut model,
-        &mut ordered,
-        &mut expansion,
-        remaining,
-        &mut sources,
-        emit,
-    )?;
+    let case_conflicts =
+        validate_expansion(&mut model, &mut ordered, &mut expansion, &mut sources, emit)?;
     validate_relationships(
         &model,
         &declarations,
@@ -823,14 +821,9 @@ fn validate_expansion<'a, E>(
     model: &mut Model,
     ordered: &'a mut [(&str, aggregate::Aggregate<'_>)],
     expansion: &mut mixins::Expansion<'_>,
-    remaining: traits::Applications,
     sources: &mut ValidationSources,
     emit: &mut Emit<'_, E>,
 ) -> Result<aggregate::MemberCaseConflicts<'a>, E> {
-    let (traits, _) = remaining.finish(sources);
-    for (target, values) in traits {
-        model.traits.entry(target).or_default().extend(values);
-    }
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
     for (id, inheritance) in expansion.members.drain(..) {
         model.inherit_member_traits(id, &inheritance, sources);
