@@ -695,6 +695,18 @@ struct ValidationSources {
     failed_indexes: HashSet<String>,
 }
 
+impl ValidationSources {
+    fn record_failure(&mut self, id: &str, target: String) {
+        let failed = match id {
+            defaults::ID => &mut self.defaults.unresolved,
+            ENUM_VALUE => &mut self.defaults.failed_enum_values,
+            indexes::IDX => &mut self.failed_indexes,
+            _ => return,
+        };
+        let _ = failed.insert(target);
+    }
+}
+
 #[derive(Default)]
 struct PreparedRoots {
     traits: BTreeMap<String, Traits>,
