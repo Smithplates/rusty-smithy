@@ -262,7 +262,7 @@ impl Model {
                             if broken.is_some() || service.operations.len() != 1 {
                                 return None;
                             }
-                            broken = Some(id.as_str());
+                            broken = Some((id.as_str(), target.as_str()));
                         }
                     }
                 }
@@ -277,7 +277,15 @@ impl Model {
                 _ => {}
             }
         }
-        broken.zip(operation)
+        let ((service, invalid_target), operation) = broken.zip(operation)?;
+        let already_bound = self
+            .service_closure(service, Some(invalid_target))
+            .into_iter()
+            .any(|id| {
+                matches!(self.shapes.get(id), Some(ResolvedShape::Resource(resource))
+                    if resource.bindings().any(|(_, target)| target == operation))
+            });
+        (!already_bound).then_some((service, operation))
     }
 
     fn check_relationship(

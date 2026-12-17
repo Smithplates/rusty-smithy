@@ -69,7 +69,7 @@ impl Model {
         for (id, traits) in &self.traits {
             if traits.contains_key(INDEXED) {
                 if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
-                    candidates.extend(self.service_closure(id));
+                    candidates.extend(self.service_closure(id, None));
                 } else {
                     emit(id, Kind::IndexedTarget(id.clone()))?;
                 }

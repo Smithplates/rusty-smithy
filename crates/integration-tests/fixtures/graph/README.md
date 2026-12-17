@@ -48,15 +48,13 @@ events as `[Read, Missing]`, with the `DANGER` at 10:18. Rust reports only
 
 Assembly retries failed selector groups only if exactly one direct service
 operation reference is invalid across the model, that service has no other
-direct operation, and exactly one operation is an eligible target. It replaces
-the edge in a separate graph and reparses the selector to reset predicate and
-`:root` caches. Only applications selected there lose the secondary error.
-The relationship error still prevents publication. The model and public
-`validate_trait_selectors` use the original bindings.
-
-This check considers effective direct operation sets, not resource bindings,
-operation input/output edges or empty lists. It tests a possible correction;
-it cannot determine which operation the author intended.
+direct operation, and exactly one operation is an eligible target. The candidate
+must not already be bound to a resource in the service closure after removing
+the invalid edge. Assembly replaces the edge in a separate graph and reparses
+the selector to reset predicate and `:root` caches. Only applications selected
+there lose the secondary error. The relationship error still prevents
+publication. The model and public `validate_trait_selectors` use the original
+bindings.
 
 [Java stops after correctness errors](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/ModelValidator.java#L294-L302).
 Rust continues. With `[Read, Missing]` **and** `label: Integer`, Java reports
@@ -65,3 +63,14 @@ error. With `[Missing]` and any one of `label: Integer`, `root: String` or
 an additional `operation Other {}`, Java still reports only the relationship
 events. Rust retains `InvalidTraitTarget`: the first two edits still fail
 after replacement and the third makes the replacement ambiguous.
+
+With `operations: [Missing]`, `resources: [R]`, and
+`resource R { operations: [Read] }`, the selector
+`service -[operation]-> operation ~> structure > member:test(> string)`
+requires a direct service binding. Pinned Java reports `Target.UnresolvedShape`
+and `DANGER SyntacticShapeIdTarget`. Rust reports `UnknownTarget` on `Missing`
+and `InvalidTraitTarget` on `@rank(5)`: replacing `Missing` with `Read` would
+bind `Read` twice (Java reports `SingleOperationBinding` for that replacement).
+The same applies when `R` is nested. If `R` is reachable only through the
+wrong-kind `operations: [R]` edge, replacing that edge introduces no duplicate.
+Java reports `Target`; Rust reports only `InvalidRelationship` on `R`.

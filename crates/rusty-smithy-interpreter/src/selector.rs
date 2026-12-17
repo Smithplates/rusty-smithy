@@ -332,22 +332,24 @@ impl Model {
                 continue;
             }
             let graph = graph.get_or_init(|| Graph::new(self, None));
-            let mut matches = graph.targets(&steps, &applications);
-            if recover_service
-                && applications.iter().any(|(target, _)| {
-                    graph.ids.get(*target).is_some_and(|i| !matches.contains(i))
-                })
+            let matches = graph.targets(&steps, &applications);
+            let retry = if recover_service
+                && applications
+                    .iter()
+                    .any(|(target, _)| graph.ids.get(*target).is_some_and(|i| !matches.contains(i)))
                 && let Some(other) = alternate.get_or_init(|| {
-                    self.sole_operation_replacement().map(|edge| Graph::new(self, Some(edge)))
-                })
+                    self.sole_operation_replacement()
+                        .map(|edge| Graph::new(self, Some(edge)))
+                }) {
                 // Predicates and :root cache results for one graph.
-                && let Ok(fresh) = parser::parse(selector)
-            {
-                // Only edges change, so both graphs have the same vertex indices.
-                matches
-                    .to_mut()
-                    .extend(other.targets(&fresh, &applications).iter().copied());
-            }
+                parser::parse(selector).ok().map(|fresh| (other, fresh))
+            } else {
+                None
+            };
+            // Only edges change, so both graphs have the same vertex indices.
+            let other_matches = retry
+                .as_ref()
+                .map(|(other, fresh)| other.targets(fresh, &applications));
             for (target, id) in applications {
                 let Some(&index) = graph.ids.get(target) else {
                     continue;
@@ -355,7 +357,11 @@ impl Model {
                 if graph.nodes[index].unresolved_member {
                     continue; // Unresolved target already diagnosed.
                 }
-                if !matches.contains(&index) {
+                if !matches.contains(&index)
+                    && !other_matches
+                        .as_ref()
+                        .is_some_and(|set| set.contains(&index))
+                {
                     report(
                         target,
                         id,

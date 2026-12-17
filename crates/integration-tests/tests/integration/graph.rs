@@ -11,6 +11,8 @@ const SERVICE: &str = include_str!("../../fixtures/graph/service.smithy");
 const JAVA: &str = include_str!("../../fixtures/graph/model.json");
 const LABEL: &str = "example.graph#Branch$label";
 const RANK: &str = "example.graph#rank";
+const DIRECT_OPERATION_SELECTOR: &str =
+    "service -[operation]-> operation ~> structure > member:test(> string)";
 
 #[test]
 fn recursive_service_matches_java_and_round_trips() {
@@ -105,6 +107,54 @@ fn preserves_independent_selector_error(operations: &str, before: &str, after: &
             ),
             rejected_rank(),
         ],
+    );
+}
+
+#[test_case("resources: [R]", ""; "direct resource")]
+#[test_case("resources: [Parent]", "\nresource Parent { resources: [R] }"; "nested resource")]
+fn resource_binding_prevents_duplicate_operation_recovery(resources: &str, parent: &str) {
+    let source = SERVICE
+        .replace("[Read]", &format!("[Missing]\n    {resources}"))
+        .replace(
+            "service ~> structure > member:test(> string)",
+            DIRECT_OPERATION_SELECTOR,
+        );
+    let source = format!("{source}\nresource R {{ operations: [Read] }}{parent}");
+    check_errors(
+        &source,
+        &[
+            (
+                Kind::UnknownTarget("example.graph#Missing".into()),
+                "Missing",
+            ),
+            (
+                Kind::InvalidTraitTarget {
+                    target: LABEL.into(),
+                    trait_id: RANK.into(),
+                    selector: DIRECT_OPERATION_SELECTOR.into(),
+                },
+                "@rank(5)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn resource_reachable_only_through_removed_edge_does_not_block_recovery() {
+    let source = SERVICE.replace("[Read]", "[R]").replace(
+        "service ~> structure > member:test(> string)",
+        DIRECT_OPERATION_SELECTOR,
+    );
+    let source = format!("{source}\nresource R {{ operations: [Read] }}");
+    check_errors(
+        &source,
+        &[(
+            Kind::InvalidRelationship {
+                property: "operations",
+                target: "example.graph#R".into(),
+            },
+            "R",
+        )],
     );
 }
 
