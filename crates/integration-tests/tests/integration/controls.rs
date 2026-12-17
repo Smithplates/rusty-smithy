@@ -370,6 +370,10 @@ fn ordinary_control_recovery_bounds_container_depth(depth: usize, message: &str,
 #[test_case("$x:#re\"ok\"\n$y:\"a\x01b\"\n", "2", 14..19, "expected node value"; "raw control quote before bare major")]
 #[test_case("$x:#re\"ok\"\n$y:\"\"\"\na\x01b\n\"\"\"\n", "2.1", 14..25, "expected node value"; "raw control block before explicit minor")]
 #[test_case("$x:#re\"ok\"\n$y:\"\"\"\na\x01b\n\"\"\"\n", "2", 14..25, "expected node value"; "raw control block before bare major")]
+#[test_case("$x:#re\"ok\"\n$y:01\n", "2.1", 14..16, "expected node value"; "leading zero before explicit minor")]
+#[test_case("$x:#re\"ok\"\n$y:01\n", "2", 14..16, "expected node value"; "leading zero before bare major")]
+#[test_case("$x:#re\"ok\"\n$y:-01.2e3 // invalid\r\n", "2.1", 14..21, "expected node value"; "negative leading zero before comment and CRLF")]
+#[test_case("$x:#re\"ok\"\n$y:1E+\t\n", "2", 14..17, "expected node value"; "unfinished exponent before tab and newline")]
 fn diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
@@ -606,6 +610,8 @@ fn duplicate_recovery_does_not_promote_version_text_in_a_block(delimiter: &str) 
 #[test_case("$x: #re \"ok\"\n$x: true\n$other true\n"; "malformed control after duplicate")]
 #[test_case("$x: #re \"ok\"\n$x: 01 $other: true\n"; "control after malformed duplicate on the same line")]
 #[test_case("$x: #re \"ok\"\n$x: 01\n$other: 01\n"; "invalid unrelated body after duplicate")]
+#[test_case("$x: #re \"ok\"\n$y: 01 $other: true\n"; "same line control after invalid number")]
+#[test_case("$x: #re \"ok\"\n$y: 01\n$other: 01\n"; "unrelated second invalid number")]
 #[test_case("$x: #re \"ok\"\n$x: [01\n"; "unclosed duplicate body")]
 #[test_case("$x: #re \"ok\"\n$x: [01}\n"; "mismatched duplicate delimiters")]
 #[test_case("$x: #re \"ok\"\n$x true $other: 1\n"; "same-line control after missing colon")]

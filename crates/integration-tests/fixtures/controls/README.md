@@ -29,6 +29,9 @@ Deliberate differences:
   `$operationInputSuffix: #re "Request"` followed by `$version: "2.1"` or
   `$version: "2"`, `operation Read { input := {} }` generates `ReadRequest`.
   Java reads controls sequentially and rejects the tag before the version.
+- Java reads `$y:01` as `1` and warns about the unknown control. Rust rejects
+  the leading zero. In `$x:#re"ok"` followed by `$y:01` and `$version:"2.1"`,
+  Rust reports the malformed number; Java rejects the earlier tag.
 - Java warns on unknown controls and reports `DANGER` for `Missing` in
   `$unknown: [Missing]`. Rust follows the [control rule](https://smithy.io/2.0/spec/idl.html#control-section):
   parse the node but ignore its contents during assembly.

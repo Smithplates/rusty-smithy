@@ -325,14 +325,14 @@ impl<'a> Parser<'a> {
     }
 
     fn require_statement_end(&self) -> Result<(), ParseError> {
-        let token = if self.current.kind == Kind::Space {
-            &next_token(
-                self.source,
-                self.current.span.end,
-                self.supports_2_1_syntax(),
-            )
+        self.require_statement_end_at(&self.current)
+    }
+
+    fn require_statement_end_at(&self, current: &Token) -> Result<(), ParseError> {
+        let token = if current.kind == Kind::Space {
+            &next_token(self.source, current.span.end, self.supports_2_1_syntax())
         } else {
-            &self.current
+            current
         };
         if !matches!(
             token.kind,
@@ -824,10 +824,22 @@ impl<'a> Parser<'a> {
         let mut recovery_start = start;
         let mut recoverable = duplicate;
         let value = self.parse_control_delimiter().and_then(|()| {
-            // Invalid quoted tokens can contain raw controls. An unterminated
-            // quote consumes the rest of the source, leaving no boundary.
             let end = self.current.span.end;
+            // Only defer a malformed number if it is the entire value, and
+            // never skip a second unrelated error to find a version.
+            let bounded_number = self.current.kind == Kind::Invalid
+                && previous_error.is_none()
+                && matches!(self.text().as_bytes().first(), Some(b'-' | b'0'..=b'9'))
+                && self
+                    .require_statement_end_at(&next_token(
+                        self.source,
+                        end,
+                        self.supports_2_1_syntax(),
+                    ))
+                    .is_ok();
+            // An unterminated quote consumes the rest of the source.
             if matches!(self.current.kind, Kind::Quoted | Kind::TextBlock)
+                || bounded_number
                 || (self.current.kind == Kind::Invalid
                     && end < self.source.len()
                     && self.text().starts_with('"'))
