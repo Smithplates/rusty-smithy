@@ -161,12 +161,23 @@ pub(super) fn index<'a, E>(
             )?;
             if !shape.kind.members().is_empty() {
                 let spellings = members.entry((namespace, &name.value)).or_default();
+                let mut local_members = BTreeMap::new();
                 for member in shape.kind.members() {
+                    let name = &member.name;
+                    if let Some(&original) = local_members.get(&name.value) {
+                        emit(case_diagnostic(
+                            Kind::DuplicateShape(format!("{id}${}", name.value)),
+                            (source, &name.span),
+                            (source, original),
+                        ))?;
+                        continue;
+                    }
+                    let _ = local_members.insert(&name.value, &name.span);
                     check_case(
                         spellings,
-                        &member.name.value,
+                        &name.value,
                         source,
-                        &member.name.span,
+                        &name.span,
                         |name| format!("{id}${name}"),
                         emit,
                     )?;
@@ -283,6 +294,11 @@ fn unique_parents(parents: &[String]) -> impl Iterator<Item = &String> {
     parents.iter().filter(move |&id| seen.insert(id))
 }
 
+pub(super) struct CheckedDefinitions<'a, 'm> {
+    pub entity_graphs: Vec<Candidate<'a>>,
+    pub unavailable: BTreeSet<&'m str>,
+}
+
 pub(super) fn check_definitions<'a, 'm, E>(
     repeated: Vec<Candidate<'a>>,
     model: &mut Model,
@@ -290,13 +306,14 @@ pub(super) fn check_definitions<'a, 'm, E>(
     order: &[&'m str],
     declarations: &mut Declarations<'a>,
     emit: &mut Emit<'_, E>,
-) -> Result<BTreeSet<&'m str>, E> {
+) -> Result<CheckedDefinitions<'a, 'm>, E> {
     let mut member_cases = BTreeMap::new();
+    let mut entity_graphs = Vec::new();
     let Expansion {
         unavailable,
         mut failures,
     } = mixins::expand(model, order, mixins, declarations, &mut member_cases, emit)?;
-    for candidate in repeated {
+    for mut candidate in repeated {
         candidate
             .entity_locations
             .check_candidate(&candidate, model, declarations, emit)?;
@@ -304,18 +321,17 @@ pub(super) fn check_definitions<'a, 'm, E>(
             id,
             source,
             shape,
-            mut definition,
+            definition,
             parents,
             ..
-        } = candidate;
-        let original = &declarations[&id];
+        } = &mut candidate;
+        let original = &declarations[id];
         // Parent order affects overrides. A repeated parent contributes only once.
-        let first = mixins.get(&id).map_or(&[][..], Vec::as_slice);
-        let same_parents = unique_parents(first).eq(unique_parents(&parents));
+        let first = mixins.get(id).map_or(&[][..], Vec::as_slice);
+        let same_parents = unique_parents(first).eq(unique_parents(parents));
         let composed = if parents.is_empty() {
             true
-        } else if !same_parents
-            && let Some(position) = mixins::repeated_cycle(&id, &parents, mixins)
+        } else if !same_parents && let Some(position) = mixins::repeated_cycle(id, parents, mixins)
         {
             emit(mixins::cycle_diagnostic(
                 source,
@@ -325,11 +341,11 @@ pub(super) fn check_definitions<'a, 'm, E>(
             ))?;
             false
         } else {
-            match model.compose(&mut definition, &parents, Some(shape), |_, _, _| {}) {
+            match model.compose(definition, parents, Some(shape), |_, _, _| {}) {
                 Ok(()) => true,
                 Err((position, cause)) => {
                     let parent = &parents[position];
-                    let kind = cause.diagnostic_kind(&id, parent);
+                    let kind = cause.diagnostic_kind(id, parent);
                     if failures
                         .entry(id.clone())
                         .or_default()
@@ -354,33 +370,38 @@ pub(super) fn check_definitions<'a, 'm, E>(
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let cases = entry.insert(MemberCases::default());
                     cases.check(
-                        &id,
+                        id,
                         original.source,
                         original.shape,
-                        &model.shapes[&id],
+                        &model.shapes[id],
                         &MemberOrigins::new(),
                         emit,
                     )?;
                     cases
                 }
             };
-            let inherited = inherited_members(&parents, declarations);
-            cases.check(&id, source, shape, &definition, &inherited, emit)?;
+            let inherited = inherited_members(parents, declarations);
+            cases.check(id, source, shape, definition, &inherited, emit)?;
         }
         // A failed canonical expansion leaves only the local definition in the model.
-        if composed
-            && same_parents
-            && (unavailable.contains(id.as_str()) || model.shapes[&id].is_equivalent(&definition))
+        if !composed
+            || !same_parents
+            || !(unavailable.contains(id.as_str()) || model.shapes[id].is_equivalent(definition))
         {
-            continue;
+            emit(Diagnostic {
+                kind: Kind::IncompatibleShape(id.clone()),
+                primary: SourceRange::new(source, &shape.name.span),
+                related: Some(SourceRange::new(original.source, &original.shape.name.span)),
+            })?;
         }
-        emit(Diagnostic {
-            kind: Kind::IncompatibleShape(id),
-            primary: SourceRange::new(source, &shape.name.span),
-            related: Some(SourceRange::new(original.source, &original.shape.name.span)),
-        })?;
+        if composed && definition.changes_entity_graph(&model.shapes[id]) {
+            entity_graphs.push(candidate);
+        }
     }
-    Ok(unavailable)
+    Ok(CheckedDefinitions {
+        entity_graphs,
+        unavailable,
+    })
 }
 
 impl ResolvedShape {

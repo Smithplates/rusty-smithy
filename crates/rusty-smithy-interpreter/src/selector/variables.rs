@@ -16,7 +16,7 @@ impl Step<'_> {
             Self::Test(args) | Self::TopDown(args) => {
                 args.iter().any(|arg| arg.selector.uses_variables)
             }
-            Self::Recursive(arg) => arg.uses_variables,
+            Self::Recursive(arg, _) => arg.uses_variables,
             // Root arguments run in isolation.
             _ => false,
         }
@@ -274,7 +274,7 @@ impl<'a> Context<'a> {
                 })))
             }
             Step::Union(args) => Source::Union(i, args.iter()),
-            Step::Recursive(arg) => {
+            Step::Recursive(arg, _) => {
                 Source::Recursive(&arg.steps, VecDeque::from([i]), Matches::new())
             }
             Step::TopDown(args) => Source::TopDown(args, Walk::new(i)),

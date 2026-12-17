@@ -162,9 +162,42 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation $s(*) :test(:root([id=example#Missing]))", "resource R { put: Missing }\n@mark operation S {}", true; "bound root excludes placeholders")]
 #[test_case("operation $s(-[input]-> structure) [var|s|id|name=Missing]", "@mark operation S { input: Missing }", false; "captured input reaches recovery placeholder")]
 #[test_case(":topdown(*) operation <-[operation]- service", "@mark service S { operations: [Missing] }", false; "recovery rebuilds shared subtree cache")]
+#[test_case("structure:test(> member >)", "@mark structure S { x: Missing }", false; "missing member target still has an edge")]
+#[test_case("structure:test(> member > dataType)", "@mark structure S { x: Missing }", false; "missing member target is data")]
+#[test_case("structure:test(> member > simpleType)", "@mark structure S { x: Missing }", true; "missing member target has no known concrete category")]
+#[test_case("service:test(-[operation]-> operation)", "@mark service S with [Missing] {}", false; "failed service mixin can supply an operation")]
+#[test_case("service $ops(-[operation]-> operation) [var|ops='']", "@mark service S with [Missing] {}", true; "anonymous operation has no capture text")]
+#[test_case("service $ops(-[operation]-> operation) [var|ops|id='']", "@mark service S with [Missing] {}", true; "anonymous operation has no capture ID")]
+#[test_case("structure $targets(> member > dataType) [var|targets]", "@mark structure S { x: Missing }", false; "captured missing member target is present")]
+#[test_case("structure $targets(> member > dataType) [var|targets|id|name=Missing]", "@mark structure S { x: Missing }", true; "captured missing member target has no name")]
+#[test_case("structure $targets(> member > dataType) [var|targets='']", "@mark structure S { x: Missing }", true; "captured missing member target has no text")]
+#[test_case("service:test(-[resource]-> resource)", "@mark service S with [Missing] {}", false; "failed service mixin can supply a resource")]
+#[test_case("service:test(-[error]-> structure)", "@mark service S with [Missing] {}", false; "failed service mixin can supply an error")]
+#[test_case("service:test(-[operation]-> resource)", "@mark service S with [Missing] {}", true; "failed service mixin cannot supply an incompatible operation")]
+#[test_case("service:test(-[operation]-> operation)[trait|sensitive]", "@mark service S with [Missing] {}", true; "failed service mixin cannot supply a known owner attribute")]
 fn incomplete_relationship_preserves_independent_errors(
     selector: &str,
     body: &str,
+    rejected: bool,
+) {
+    check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test_case("dataType", false; "missing property target is data")]
+#[test_case("operation", true; "missing property cannot target an operation")]
+fn incomplete_property_target_preserves_independent_errors(kind: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("resource:test(-[property]-> {kind})"),
+        "@mark resource S { properties: { x: Missing } }",
+        Some("x"),
+        rejected,
+    );
+}
+
+fn check_incomplete_relationship(
+    selector: &str,
+    body: &str,
+    property: Option<&str>,
     rejected: bool,
 ) {
     let text = marked_selector_source(selector, body);
@@ -176,6 +209,16 @@ fn incomplete_relationship_preserves_independent_errors(
         "{report:?}"
     );
     assert_eq!(&text[target.primary.span.clone()], "Missing");
+    let rest = if let Some(property) = property {
+        let (field, rest) = rest.split_first().unwrap();
+        assert!(
+            matches!(&field.kind, DiagnosticKind::InvalidResourceField(name) if name == property)
+        );
+        assert_eq!(field.primary, target.primary);
+        rest
+    } else {
+        rest
+    };
     if rejected {
         let [error] = rest else { panic!("{report:?}") };
         assert!(
@@ -292,9 +335,14 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[trait|range|min > 1.]"; "missing fractional digits")]
 #[test_case("[trait|'not an id' ?= false]"; "invalid quoted trait id")]
 #[test_case("[trait|'bad..ns#info']"; "invalid quoted trait namespace")]
-#[test_case("[trait|'example#Foo$bar$baz']"; "invalid quoted member ID")]
 #[test_case("[@trait: @{'bad..ns#info'} = x]"; "invalid scoped trait namespace")]
 #[test_case("[@var|s|trait: @{'example#Foo$bar$baz'} = x]"; "invalid member ID in captured trait scope")]
+#[test_case("[@var|s|trait: @{'Foo$1'} = x]"; "invalid relative member ID in captured trait scope")]
+#[test_case("[trait|'example#info$']"; "empty quoted member suffix")]
+#[test_case("[trait|'example#info$1']"; "invalid quoted member identifier")]
+#[test_case("[trait|'example#info$foo$bar']"; "multiple quoted member suffixes")]
+#[test_case("[trait|example#info$foo]"; "unquoted member suffix")]
+#[test_case("[id|name|( length name )=1]"; "attribute function expects one identifier")]
 #[test_case("[trait|1]"; "numeric trait key")]
 #[test_case("[@id @{name} = S]"; "missing scope colon")]
 #[test_case("[@:]"; "empty assertion")]
@@ -411,6 +459,8 @@ const NULL_DOCUMENT_TRAIT: &str = "@trait document info\n@info(null) @mark strin
 const SELF_CYCLE: &str = "@mark structure A { a: A }\nstructure B { a: A }";
 const FUNCTION_NAMED_KEYS: &str = "@trait document info\n@info({\"(length)\": \"yes\", \"(keys)\": \"key\", \"(values)\": \"value\"}) @mark string S";
 const MIXED_UNION: &str = ":is(:root(string[id|name^=S]), string[trait|sensitive])";
+const RECURSIVE_MIXED_UNION: &str =
+    ":recursive(:is(:root(string[id|name^=S]), string[trait|sensitive]))";
 
 #[test_case(&format!("string:in({MIXED_UNION})"), "@mark string S", None; "membership matches cached arm")]
 #[test_case(&format!("string:in({MIXED_UNION})"), "@sensitive @mark string X", None; "membership matches local arm")]
@@ -419,6 +469,13 @@ const MIXED_UNION: &str = ":is(:root(string[id|name^=S]), string[trait|sensitive
 #[test_case("string:not(:each(:root(blob[id|name=Missing]), integer))", MARKED_STRING, None; "negated existence when both arms miss")]
 #[test_case(&format!("string:in(blob {MIXED_UNION})"), MARKED_STRING, Some("example#S"); "an empty prefix never reaches the union")]
 #[test_case(&format!("string:in({MIXED_UNION} [trait|sensitive])"), "@mark string S", Some("example#S"); "a later step filters the union result")]
+#[test_case(&format!("string:in({RECURSIVE_MIXED_UNION})"), "@sensitive @mark string X", None; "recursive membership matches local arm")]
+#[test_case(&format!("string:in({RECURSIVE_MIXED_UNION})"), "string S\n@mark string X", Some("example#X"); "recursive result can miss membership")]
+#[test_case(&format!("string:in(blob {RECURSIVE_MIXED_UNION})"), MARKED_STRING, Some("example#S"); "empty prefix never reaches recursion")]
+#[test_case(&format!("string:test({RECURSIVE_MIXED_UNION})"), "string S\n@mark string X", None; "recursive existence can match a different shape")]
+#[test_case("string:in(:recursive(:is(:root([id|name=Start]), >)))", "@mark string X\nstructure Start { next: Middle }\nstructure Middle { next: X }", None; "fixed seed expands through the varying arm")]
+#[test_case("string:in(:recursive(:each(:is(:root([id|name=Start]), >)) [id|namespace=example]))", "@mark string X\nstructure Start { next: Middle }\nstructure Middle { next: X }", None; "fixed closure composes with wrappers and a suffix")]
+#[test_case("string:in(:recursive(:recursive(:each(:root([id|name=Start]), >))))", "@mark string X\nstructure Start { next: X }", None; "nested recursion shares fixed output")]
 fn mixed_union_predicate(selector: &str, body: &str, rejected: Option<&str>) {
     check_marked_selector(selector, body, rejected);
 }
@@ -467,7 +524,6 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[service|id|namespace|(length) = 7]", "@mark service Api {}", None; "service namespace length")]
 #[test_case("[service|version = '']", "@mark service Api {}", None; "omitted service version is empty")]
 #[test_case("[@service: @{id|name} = Api && @{version} = 1]", "@mark service Api { version: \"1\" }", None; "service scope preserves version and id")]
-#[test_case("[trait|'example#Foo$bar' ?= false]", MARKED_STRING, None; "quoted member ID has no trait")]
 #[test_case("[service|version ?= false]", "@mark string S", None; "nonservice has no version")]
 #[test_case("[id|name|(first) ?= false]", "@mark string S", None; "first on id name is absent")]
 #[test_case("[id|(length)|(first) ?= false]", "@mark string S", None; "first on numeric length is absent")]
@@ -480,6 +536,18 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[trait|example#info|x|(values) = 'yes']", "@trait structure info { x: Document }\n@info(x: [null, \"yes\"]) @mark string S", None; "nonnull projected value still matches")]
 #[test_case("[trait|'length']", MARKED_STRING, None; "quoted relative trait id")]
 #[test_case("[trait|(keys)|(first)|namespace = example]", "@mark string S", None; "first projected trait id retains namespace")]
+#[test_case("[trait|'example#info$foo' ?= false]", MARKED_STRING, None; "quoted member shape id")]
+#[test_case("[trait|'info$foo' ?= false]", MARKED_STRING, None; "quoted relative member shape id")]
+#[test_case("$s(*) [@var|s|trait: @{'info$foo'} ?= false]", MARKED_STRING, None; "relative member ID in captured trait scope")]
+#[test_case("$s(*) [@var|s|trait: @{'example#info$foo'} ?= false]", MARKED_STRING, None; "absolute member ID in captured trait scope")]
+#[test_case("[id|name|( length )=1]", MARKED_STRING, None; "space around attribute function name")]
+#[test_case("[trait|example#info|'( length )'=yes]", "@trait document info\n@info({\"( length )\": \"yes\"}) @mark string S", None; "quoted key keeps internal spaces")]
+#[test_case("structure:test(> member >)", "@mark structure S {}", Some("example#S"); "missing member edge was never declared")]
+#[test_case("resource:test(-[property]-> dataType)", "@mark resource S {}", Some("example#S"); "missing property edge was never declared")]
+#[test_case("service:test(-[operation]-> operation)", "@mark service S {}", Some("example#S"); "service has no operation or failed mixin")]
+#[test_case("service:test(-[operation]-> operation)", "@mixin service Base { operations: [Go] }\noperation Go {}\n@mark service S with [Base] {}", None; "valid service mixin supplies operation")]
+#[test_case("operation:test(-[input]-> [id|name=Request]):test(-[output]-> [id|name=Response]):test(-[error]-> [id|name=Failure])", "service Api { operations: [Go] rename: {\"example#Failure\": \"Problem\"} }\n@mark operation Go { input: Request output: Response errors: [Failure] }\nstructure Request {}\nstructure Response {}\n@error(\"client\") structure Failure {}", None; "selector and service closure traverse effective operation edges")]
+#[test_case("operation:not(-[input,output]->)", "@mark operation Go { input: Unit output: Unit }", None; "explicit Unit also omits IO edges")]
 #[test_case("[trait|'example#info']", NULL_DOCUMENT_TRAIT, None; "applied null document trait exists")]
 #[test_case("[trait|example#info ?= false]", NULL_DOCUMENT_TRAIT, None; "null document value is absent")]
 #[test_case("[trait|example#info = '']", NULL_DOCUMENT_TRAIT, Some("example#S"); "null document trait is not empty text")]
@@ -583,6 +651,8 @@ fn topdown_first_visit_fixes_qualification(qualifier: &str, other: &str) {
 #[test_case("structure :not(:is($s(*), $s(integer)) :root([id=example#Missing])) [var|s]", false; "empty fixed suffix resumes later writes")]
 #[test_case("structure $s(*) :in(:recursive(:is(:root(${s}), :root(integer))))", false; "fixed recursive union isolates root captures")]
 #[test_case("structure $s(*) :in(:recursive(:is(:root(integer), ${s})))", true; "recursive union reads outer capture")]
+#[test_case("structure $s(*) :in(:recursive(:is(:root([id=example#B]), ${s} [id|name=B])))", false; "recursive seed cannot bypass a capture filter")]
+#[test_case("structure :test(:recursive(:is(:root([id=example#B]), $s(*)))) [var|s]", false; "recursive seed stops before a later capture")]
 #[test_case("structure $s(*) [@var|s: @{id|name}=A && @{var|s|id|name}=A]", true; "captured shapes retain variables")]
 #[test_case("structure [@: @{var|missing} {=} @{var|unset}]", true; "unset variables are empty projections")]
 #[test_case("structure [@: @{var|missing|(first)} {=} @{var|unset}]", false; "first consumes an empty capture")]
@@ -757,6 +827,10 @@ fn check_document_selector(value: &str, selector: &str, accepted: bool) {
 #[test_case("string:in(:recursive(string :root(string)))"; "recursive root behind a filter")]
 #[test_case("string:in(:each(:recursive(:is(:root(number), :root(string))) string))"; "nested recursive root union with suffix")]
 #[test_case(&format!("string:in({MIXED_UNION})"); "mixed cached and local union")]
+#[test_case(&format!("string:in({RECURSIVE_MIXED_UNION})"); "recursive mixed cached and local union")]
+#[test_case(&format!("string $s(*) :in({RECURSIVE_MIXED_UNION}) [var|s]"); "independent recursive seed in a bound predicate")]
+#[test_case(&format!("string $s({RECURSIVE_MIXED_UNION}) :in(${{s}})"); "independent recursive seed in a capture")]
+#[test_case("string:in(:recursive(:each(:recursive(:is(:root(string[id|name^=S]), string[trait|sensitive])) string)))"; "nested recursive mixed union")]
 fn cached_root_membership_across_many_applications(selector: &str) {
     let mut body = String::new();
     for index in 0..2048 {
