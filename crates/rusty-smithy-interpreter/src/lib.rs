@@ -493,7 +493,16 @@ impl FileResolver<'_, '_> {
             primary: SourceRange::new(self.source, &text.span),
             related: import.map(|binding| SourceRange::new(self.source, &binding.target.span)),
         });
-        (target, true)
+        // Keep known IDs for aggregate recovery. An unknown ID could later
+        // match a generated shape that was outside member target lookup.
+        (
+            if root.is_some() {
+                target
+            } else {
+                String::new()
+            },
+            true,
+        )
     }
 }
 
