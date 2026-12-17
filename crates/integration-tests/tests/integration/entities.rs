@@ -609,11 +609,16 @@ fn detects_reconvergence_after_independent_paths_join(fork: &str, other: &str) {
     );
 }
 
-#[test_case(100, 1; "forks above one diamond")]
-#[test_case(0, 100; "chain of diamonds")]
-#[test_case(3, 4; "forks above multiple diamonds")]
-fn reports_each_duplicate_resource_binding_once(forks: usize, diamonds: usize) {
+#[test_case(100, 1, false; "forks above one diamond")]
+#[test_case(0, 100, false; "chain of diamonds")]
+#[test_case(3, 4, false; "forks above multiple diamonds")]
+#[test_case(0, 100, true; "service above chain of diamonds")]
+#[test_case(0, 1, true; "service and containment share a diamond")]
+fn reports_each_duplicate_resource_binding_once(forks: usize, diamonds: usize, service: bool) {
     let mut source = HEADER.to_owned();
+    if service {
+        source.push_str("service S {resources: [R0]}\n");
+    }
     for i in 0..forks + diamonds {
         writeln!(source, "resource R{i} {{resources: [R{} A{i}]}}", i + 1).unwrap();
         if i < forks {
@@ -634,6 +639,19 @@ fn reports_each_duplicate_resource_binding_once(forks: usize, diamonds: usize) {
         );
         assert_eq!(&source[diagnostic.primary.span.clone()], name);
     }
+}
+
+#[test_case("resource A {resources:[B]}\nresource B {}", "ns#B"; "direct and nested resource")]
+#[test_case("resource A {resources:[C]}\nresource B {resources:[C]}\nresource C {}", "ns#C"; "distinct service roots share resource")]
+fn detects_service_only_resource_diamonds(resources: &str, target: &str) {
+    let source = format!("{HEADER}service S {{resources:[A B]}}\n{resources}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("service", &doc)]);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(
+        report.diagnostics[0].kind,
+        DiagnosticKind::MultipleBindings(target.into())
+    );
 }
 
 #[test_case(1500, ""; "linear tail")]
