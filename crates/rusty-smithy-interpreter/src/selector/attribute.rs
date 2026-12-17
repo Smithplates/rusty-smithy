@@ -209,16 +209,13 @@ impl Attribute<'_> {
         // give those scalars fields or collection projections.
         let incomplete = vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
+            && !(vertex.requires_error() && self.selects_error())
             && !matches!(path, [Segment::Keys, Name("name" | "namespace"), next, ..] if *next != Segment::Length)
             && !path
                 .windows(2)
                 .any(|pair| pair[0] == Segment::Length && pair[1] != Segment::Length);
         // Incomplete trait maps cannot establish absence of an optional trait.
-        if incomplete
-            && !(vertex.requires_error() && self.selects_error())
-            && parts.is_empty()
-            && self.operator == "?="
-        {
+        if incomplete && parts.is_empty() && self.operator == "?=" {
             return (self.values.contains(&"true") && self.values.contains(&"false"))
                 .then_some(true);
         }
@@ -250,7 +247,7 @@ impl Attribute<'_> {
             }),
         };
         // Other traits can supply additional keys, values and fields.
-        if !matched && incomplete && !self.selects_error() {
+        if !matched && incomplete {
             return None;
         }
         Some(matched)
