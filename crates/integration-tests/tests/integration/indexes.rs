@@ -456,6 +456,74 @@ fn ineligible_index_reports_selector_and_range(body: &str, id: &str, application
     assert_eq!(first.span, selector.primary.span);
 }
 
+#[test_case(r#""bad""#, false, true; "string")]
+#[test_case("1.000000000000000000001", false, true; "fraction cannot round to integer")]
+#[test_case("2147483648", false, true; "above signed maximum")]
+#[test_case("-2147483649", false, true; "below signed minimum")]
+#[test_case("-2147483648", true, true; "signed minimum")]
+#[test_case("2147483647", true, true; "signed maximum")]
+#[test_case("0", true, true; "below wire minimum")]
+#[test_case("1", true, false; "wire minimum")]
+#[test_case("65535", true, false; "wire maximum")]
+#[test_case("65536", true, true; "above wire maximum")]
+#[test_case("1.0", true, true; "exact decimal still fails integer node validation")]
+#[test_case("214748364700e-2", true, true; "exponent at signed maximum")]
+#[test_case("214748364800e-2", false, true; "exponent above signed maximum")]
+fn root_mixin_index_inheritance(value: &str, constructible: bool, invalid_wire_index: bool) {
+    let application = format!("@idx({value})");
+    let source = format!(
+        "$version: \"2.0\"\nnamespace example\nuse smithy.protocols#idx\n\
+         @mixin {application} structure Z {{}}\nstructure A with [Z] {{}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let files = [("protocol", &protocol), ("doc", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+
+    let mut expected = Vec::new();
+    if constructible {
+        for id in ["example#A", "example#Z"] {
+            expected.push(DiagnosticKind::IndexTarget(id.into()));
+            if invalid_wire_index {
+                expected.push(DiagnosticKind::IndexRange(id.into()));
+            }
+        }
+    } else {
+        expected.push(DiagnosticKind::IndexRange("example#Z".into()));
+    }
+    let span_start = source.find(&application).unwrap();
+    assert_eq!(
+        report.diagnostics.len(),
+        expected.len(),
+        "{:?}",
+        report.diagnostics
+    );
+    for (error, kind) in report.diagnostics.iter().zip(&expected) {
+        assert_eq!(&error.kind, kind);
+        assert_eq!(error.primary.source, "doc");
+        assert_eq!(
+            error.primary.span,
+            span_start..span_start + application.len()
+        );
+    }
+    let first = expected[0].to_string();
+    assert_eq!(assemble(&files).unwrap_err().message, first);
+
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{
+            "smithy.protocols#idx":{{"type":"integer","traits":{{"smithy.api#trait":{{}}}}}},
+            "example#Z":{{"type":"structure",
+                "traits":{{"smithy.api#mixin":{{}},"smithy.protocols#idx":{value}}}}},
+            "example#A":{{"type":"structure","mixins":[{{"target":"example#Z"}}]}}
+        }}}}"#
+    );
+    assert_eq!(
+        rusty_smithy_serialization::from_json_ast(&json).unwrap_err(),
+        first
+    );
+}
+
 #[test_case("", "@mixin", Some(("last", "@idx(65536)", true)); "later parent wins through intermediate mixin")]
 #[test_case("@idx(65535)", "@mixin", Some(("record", "@idx(65535)", false)); "local application wins at maximum")]
 #[test_case("", "@mixin(localTraits: [idx]) @idx(0)", None; "local trait is not inherited")]
