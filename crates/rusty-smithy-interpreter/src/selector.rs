@@ -421,21 +421,36 @@ impl ErrorFlow {
 impl Selector<'_> {
     // Local gates retain the input vertex. Once their outcomes agree,
     // roots and their projected predicates have the same existence answer.
-    // A traversal or membership check still needs the actual input.
-    fn presence_gates(&self, graph: &Graph<'_>, i: usize, gates: &mut Vec<Option<bool>>) -> bool {
+    // A union before a suffix must also preserve the input in every arm.
+    fn presence_gates(
+        &self,
+        graph: &Graph<'_>,
+        i: usize,
+        gates: &mut Vec<Option<bool>>,
+        preserve_input: bool,
+    ) -> bool {
         for (index, step) in self.steps.iter().enumerate() {
             match step {
-                Step::Root(..) => return true,
+                Step::Root(..) => return !preserve_input,
                 Step::Type(_) | Step::Attribute(_) => {
                     gates.push(graph.error_filter((i, None), step));
                 }
-                Step::Test(arg) | Step::Not(arg) => {
-                    if !arg.steps.presence_gates(graph, i, gates) {
+                Step::Test(arg) | Step::Not(arg) | Step::In(arg) => {
+                    if !arg
+                        .steps
+                        .presence_gates(graph, i, gates, matches!(step, Step::In(_)))
+                    {
                         return false;
                     }
                 }
-                Step::Union(args) if index + 1 == self.steps.len() => {
-                    return args.iter().all(|arm| arm.presence_gates(graph, i, gates));
+                Step::Union(args) => {
+                    let local = preserve_input || index + 1 < self.steps.len();
+                    if !args
+                        .iter()
+                        .all(|arm| arm.presence_gates(graph, i, gates, local))
+                    {
+                        return false;
+                    }
                 }
                 _ => return false,
             }
@@ -838,10 +853,11 @@ impl Layer {
                         let branch = |value| {
                             let choice = (state.0, Some(value));
                             let mut output = outputs[&choice].clone();
-                            // Discharge only the assumption introduced here.
-                            // A fresh traversal can return to the same vertex.
+                            // A local filter may split a fresh recursive exit.
+                            // Release only this split so the suffix can test
+                            // the endpoint under its enclosing assumption.
                             let assumed = frontier_index(*vertices, choice);
-                            if *evidence != Evidence::Possible && output.local.contains(&assumed) {
+                            if output.local.contains(&assumed) {
                                 let local = Rc::make_mut(&mut output.local);
                                 let _ = local.remove(&assumed);
                                 let _ = local.insert(state.0);
@@ -850,15 +866,8 @@ impl Layer {
                         };
                         let client = branch("client");
                         let server = branch("server");
-                        // Only an exploratory frontier needs both raw states.
-                        // Predicates must still distinguish which value made
-                        // a possible match before applying an enclosing pin.
-                        let output = if *evidence == Evidence::Possible && matches!(goal, Goal::Set)
-                        {
-                            Output::union([client, server].into_iter())
-                        } else {
-                            Output::choose(state.0, [client, server], goal, cache, *evidence)
-                        };
+                        let output =
+                            Output::choose(state.0, [client, server], goal, cache, *evidence);
                         (state, output)
                     })
                     .collect(),
@@ -1056,7 +1065,7 @@ impl<'a> Predicate<'a> {
         let key = if matches!(goal, Goal::Exists)
             && (state.0 < graph.root_count
                 || matches!(self.steps.steps.first(), Some(Step::Root(..))))
-            && self.steps.presence_gates(graph, state.0, &mut gates)
+            && self.steps.presence_gates(graph, state.0, &mut gates, false)
         {
             Projection::Gates(gates)
         } else {
@@ -2039,6 +2048,13 @@ impl Model {
                 .origins
                 .get(target)
                 .and_then(|values| values.get(id));
+            // Aggregate validation checked this application against its local
+            // target kind. The merged graph may contain a conflicting kind.
+            if id == defaults::ID
+                && site.is_some_and(|origin| sources.defaults.checked_at(target, origin).is_some())
+            {
+                return Ok(());
+            }
             let primary = site
                 .filter(|site| !site.is_inherited)
                 .map(|site| site.first.clone())

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 
 use crate::{
@@ -155,16 +155,16 @@ impl<'d> LocalMixins<'d> {
         parent_file: impl Fn(&str) -> Option<usize>,
         private: impl Fn(&str, &str) -> bool,
     ) -> Provider<'d> {
-        let local_sites = || {
-            Declaration::member_spans(shape)
-                .into_iter()
-                .map(|(name, span)| (name, (source, span)))
-        };
+        let mut local_sites: MemberSites<'_> = Declaration::member_spans(shape)
+            .into_iter()
+            .filter(|(name, _)| !rejections.has_rejected_member(name))
+            .map(|(name, span)| (name, (source, span)))
+            .collect();
         if edges.is_empty() {
             return Provider {
                 definition,
                 rejections,
-                origins: local_sites().collect(),
+                origins: local_sites,
             };
         }
         // Resolve the occurrence with the ordinary composition rules, while
@@ -174,7 +174,6 @@ impl<'d> LocalMixins<'d> {
             .insert(id.into(), definition)
             .expect("indexed mixin");
         let mut rejected_targets = MixinRejections::new(model.shapes[id].members());
-        let mut rejected_members = HashSet::new();
         let Ok(inheritance) = model.inherit(
             id,
             edges,
@@ -191,7 +190,7 @@ impl<'d> LocalMixins<'d> {
                 if let DiagnosticKind::MixinConflict(member) = kind
                     && let Some((_, name)) = member.split_once('$')
                 {
-                    let _ = rejected_members.insert(name.to_owned());
+                    let _ = local_sites.remove(name);
                 }
                 Ok::<_, Infallible>(())
             },
@@ -216,7 +215,7 @@ impl<'d> LocalMixins<'d> {
                     .map(|(&name, &site)| (name, site))
             },
         );
-        origins.extend(local_sites().filter(|(name, _)| !rejected_members.contains(*name)));
+        origins.extend(local_sites);
         Provider {
             definition,
             rejections,
