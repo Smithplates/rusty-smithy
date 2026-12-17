@@ -285,11 +285,15 @@ impl Model {
         }
         self.check_explicit_identifiers(report)?;
         self.check_containment(report)?;
+        let mut reported = BTreeSet::new();
+        let inherited = self.parent_identifiers();
         for (id, shape) in &self.shapes {
             match shape {
-                ResolvedShape::Service(service) => self.check_service(id, service, report)?,
+                ResolvedShape::Service(service) => {
+                    self.check_service(id, service, &mut reported, report)?;
+                }
                 ResolvedShape::Resource(resource) if !self.is_mixin(id) => {
-                    self.check_resource(id, resource, report)?;
+                    self.check_resource(id, resource, inherited.get(id.as_str()), report)?;
                 }
                 _ => {}
             }
