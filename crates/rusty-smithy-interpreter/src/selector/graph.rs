@@ -106,17 +106,20 @@ pub(super) struct Vertex<'a> {
 }
 
 impl Vertex<'_> {
+    pub(super) fn edges(&self, reverse: bool) -> &[(&'static str, usize)] {
+        if reverse {
+            &self.reverse
+        } else {
+            &self.forward
+        }
+    }
+
     pub(super) fn neighbors<'a>(
         &'a self,
         reverse: bool,
         labels: &'a [&str],
     ) -> impl Iterator<Item = usize> + 'a {
-        let edges = if reverse {
-            &self.reverse
-        } else {
-            &self.forward
-        };
-        edges
+        self.edges(reverse)
             .iter()
             .filter(move |(label, _)| is_selected_label(label, labels))
             .map(|&(_, index)| index)

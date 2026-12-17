@@ -50,7 +50,7 @@ impl Part<'_> {
 
         match (self, key) {
             (Self::Id(id) | Self::Text(id), Length) => {
-                out.push(Self::Length(id.chars().count()));
+                out.push(Self::Length(id.encode_utf16().count()));
             }
             (Self::Length(n), Length) => out.push(Self::Length(n.to_string().len())),
             (Self::PartialTraits(Some(_)) | Self::UnknownLength | Self::PositiveLength, Length) => {
@@ -67,7 +67,7 @@ impl Part<'_> {
                 Self::Id(owner).descend(key, out);
             }
             (Self::Node(Value::String(value)), Length) => {
-                out.push(Self::Length(value.chars().count()));
+                out.push(Self::Length(value.encode_utf16().count()));
             }
             (Self::Id(id), Name(property)) => {
                 if let Some((namespace, name)) = id.split_once('#') {
