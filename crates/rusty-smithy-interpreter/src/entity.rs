@@ -340,14 +340,14 @@ impl Model {
 
     pub(super) fn check_entity_graph<E>(
         &self,
-        omitted: Option<&BTreeSet<String>>,
+        incomplete: Option<&BTreeSet<String>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         self.check_containment(report)?;
         let mut reported = BTreeSet::new();
         for (id, shape) in &self.shapes {
             if let ResolvedShape::Service(service) = shape {
-                self.check_service(id, service, omitted, &mut reported, report)?;
+                self.check_service(id, service, incomplete, &mut reported, report)?;
             }
         }
         Ok(())

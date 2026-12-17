@@ -7,11 +7,31 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
 pub(super) type Index<'a> = (Declarations<'a>, HashMap<String, String>);
-pub(super) type EntityChecks<'a> = (&'a BTreeSet<String>, &'a mut Vec<Diagnostic>);
+pub(super) type EntityChecks<'a> = (&'a mut BTreeSet<String>, &'a mut Vec<Diagnostic>);
+
+// A witness loses inherited edges before service traversal. Propagate only
+// omissions in this witness, in parent-first expansion order.
+pub(super) fn propagate_omissions(
+    checks: &mut Option<EntityChecks<'_>>,
+    order: &[&str],
+    parents: &mixins::Parents<'_>,
+) {
+    let Some((incomplete, _)) = checks else {
+        return;
+    };
+    if incomplete.is_empty() {
+        return;
+    }
+    for &id in order {
+        if parents[id].iter().any(|p| incomplete.contains(p.id)) {
+            let _ = incomplete.insert(id.to_owned());
+        }
+    }
+}
 
 #[derive(Default)]
 struct Graph {
-    omitted: BTreeSet<String>,
+    incomplete: BTreeSet<String>,
     early: Vec<Diagnostic>,
     late: Vec<Diagnostic>,
 }
@@ -24,7 +44,7 @@ impl Graph {
         mut local: impl FnMut(Diagnostic),
     ) -> Model {
         let mut entities = Vec::new();
-        let checks = (&self.omitted, &mut entities);
+        let checks = (&mut self.incomplete, &mut entities);
         let Ok(model) = crate::assemble_pass(files, index, Some(checks), &mut |d| {
             match d.kind {
                 Kind::MixinCycle(_) | Kind::ReusedOperationIo(_) => self.early.push(d),
@@ -115,7 +135,7 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
                     && (!generated || selected[file] || !layers[file].contains("operation"))
             });
             if !retained {
-                let _ = graph.omitted.insert(id.clone());
+                let _ = graph.incomplete.insert(id.clone());
             }
             retained
         });
