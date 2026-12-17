@@ -189,43 +189,50 @@ impl<'a> Parser<'a> {
                 if exclusions.len() == 1 {
                     result.append(&mut exclusions);
                 } else {
-                    Self::append_exclusions(&mut result, exclusions.drain(..));
+                    let arms = Self::excluded_paths(exclusions.drain(..), &mut result);
+                    let position = arms[0].error_continuations.borrow().position;
+                    result.push(Step::Not(Self::alternatives(position, arms)));
                 }
             }
         }
         result
     }
 
-    fn append_exclusions(result: &mut Vec<Step<'a>>, steps: impl Iterator<Item = Step<'a>>) {
+    fn excluded_paths(
+        steps: impl IntoIterator<Item = Step<'a>>,
+        gates: &mut Vec<Step<'a>>,
+    ) -> Vec<Selector<'a>> {
         let mut excluded = Vec::new();
         for step in steps {
-            match step {
-                Step::Not(arg) => excluded.push(arg.steps),
-                // A local union fails only when every arm misses. Keep that
-                // conjunction intact rather than distributing paths.
-                Step::Union(arms) if !arms.is_empty() => {
+            match (step.effect(), step) {
+                (Effect::Exclusion, Step::Not(arg)) => excluded.push(arg.steps),
+                // A local union fails only when every arm misses.
+                (Effect::Exclusion, Step::Union(arms)) => {
                     let position = arms[0].error_continuations.borrow().position;
                     let misses = arms.into_iter().map(Self::miss).collect();
                     excluded.push(Self::selector(position, misses));
                 }
-                other => result.push(other),
+                (_, other) => gates.push(other),
             }
         }
-        if let Some(first) = excluded.first() {
-            let position = first.error_continuations.borrow().position;
-            result.push(Step::Not(Self::alternatives(position, excluded)));
-        }
+        excluded
     }
 
-    fn miss(mut arm: Selector<'a>) -> Step<'a> {
-        // Double negation is existence, not a reason to collapse several
-        // independent endpoint witnesses into a single possible match.
-        if matches!(arm.steps.as_slice(), [Step::Not(_)])
-            && let Some(Step::Not(arg)) = arm.steps.pop()
-        {
-            return Step::Test(arg);
+    fn miss(arm: Selector<'a>) -> Step<'a> {
+        if Effect::of(&arm.steps) != Effect::Exclusion {
+            return Step::Not(Predicate::new(arm));
         }
-        Step::Not(Predicate::new(arm))
+        // A gated arm misses if its gates fail OR an excluded path matches.
+        // Keep each path's endpoint witnesses instead of negating a boolean
+        // for the whole arm. Nested unions stay factored.
+        let position = arm.error_continuations.borrow().position;
+        let mut gates = Vec::new();
+        let mut excluded = Self::excluded_paths(arm.steps, &mut gates);
+        if !gates.is_empty() {
+            let gate = Predicate::new(Self::selector(position, gates));
+            excluded.push(Self::selector(position, vec![Step::Not(gate)]));
+        }
+        Step::Test(Self::alternatives(position, excluded))
     }
 
     fn alternatives(position: usize, mut arms: Vec<Selector<'a>>) -> Predicate<'a> {
