@@ -177,7 +177,7 @@ impl Model {
     ) -> Result<(), E> {
         // The protocol pass checks index values and the indexed marker's node type.
         if id == crate::indexes::IDX
-            || id == crate::indexes::INDEXED && !matches!(value, Value::Object(_))
+            || id == crate::indexes::INDEXED && !crate::indexes::is_valid_indexed_value(value)
         {
             return Ok(());
         }

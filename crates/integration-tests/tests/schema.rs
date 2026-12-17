@@ -1,6 +1,6 @@
 //! Smithy 2.0 effective trait values across assembly and interchange.
 
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 
 use rusty_smithy_interpreter::{
     DiagnosticKind, MetadataValue, Severity, assemble, assemble_with_diagnostics,
@@ -84,12 +84,12 @@ fn distinguishes_protocol_markers_on_one_target() {
 }
 
 #[test]
-fn reports_inherited_invalid_indexed_once_at_its_origin() {
+fn reports_inherited_indexed_on_non_service_once_at_its_origin() {
     let protocol =
         parse_document(include_str!("../fixtures/protocol-index/indexed.smithy")).unwrap();
-    let source = format!("{HEADER}@smithy.protocols#indexed(7) @mixin service Base {{}}");
+    let source = format!("{HEADER}@smithy.protocols#indexed @mixin structure Base {{}}");
     let base = parse_document(&source).unwrap();
-    let api = parse_document(&format!("{HEADER}service Api with [Base] {{}}")).unwrap();
+    let api = parse_document(&format!("{HEADER}structure Api with [Base] {{}}")).unwrap();
     let report =
         assemble_with_diagnostics(&[("protocol", &protocol), ("api", &api), ("base", &base)]);
     let [finding] = report.diagnostics.as_slice() else {
@@ -97,12 +97,12 @@ fn reports_inherited_invalid_indexed_once_at_its_origin() {
     };
     assert_eq!(
         finding.kind,
-        DiagnosticKind::InvalidIndexedValue("example.schema#Base".into())
+        DiagnosticKind::IndexedTarget("example.schema#Base".into())
     );
     assert_eq!(finding.primary.source, "base");
     assert_eq!(
         &source[finding.primary.span.clone()],
-        "@smithy.protocols#indexed(7)"
+        "@smithy.protocols#indexed"
     );
 }
 
@@ -258,7 +258,7 @@ fn requires_bound_without_trait_application(id: &str, kind: &str, bound: &str, l
     assert!(from_json_ast(&json).unwrap_err().contains(&reason));
     drop(model.traits.get_mut("example.schema#S").unwrap().insert(
         format!("smithy.api#{id}"),
-        MetadataValue::Object(Default::default()),
+        MetadataValue::Object(BTreeMap::new()),
     ));
     assert!(to_json_ast(&model).unwrap_err().contains(&reason));
     assert!(to_idl(&model).unwrap_err().contains(&reason));

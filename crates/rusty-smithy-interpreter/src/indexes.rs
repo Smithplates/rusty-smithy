@@ -3,13 +3,17 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedMember,
-    ResolvedShape, SimpleType, SourceRange,
+    Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue, Model, ResolvedShape,
+    SimpleType, SourceRange, Traits,
     traits::{self, Origins},
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
 pub(super) const INDEXED: &str = "smithy.protocols#indexed";
+
+pub(super) fn is_valid_indexed_value(value: &MetadataValue) -> bool {
+    matches!(value, MetadataValue::Object(_))
+}
 
 impl Model {
     /// Check effective protocol indexes in a constructed or deserialized model.
@@ -28,13 +32,14 @@ impl Model {
     ) -> Result<(), E> {
         self.visit_index_errors(&mut |id, kind| {
             let location = match kind {
-                Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => {
+                Kind::IndexedTarget(_) => {
                     // Inherited applications already have a diagnostic on their mixin.
                     let Some(location) = traits::location(origins, id, INDEXED) else {
                         return Ok(());
                     };
                     Some(location)
                 }
+                Kind::InvalidIndexedValue(_) => traits::location(origins, id, INDEXED),
                 Kind::MissingIndex(_) => None,
                 _ => traits::location(origins, id, IDX),
             };
@@ -67,7 +72,7 @@ impl Model {
         let mut candidates = BTreeSet::new();
         for (id, traits) in &self.traits {
             if let Some(value) = traits.get(INDEXED) {
-                if !matches!(value, MetadataValue::Object(_)) {
+                if !is_valid_indexed_value(value) {
                     emit(id, Kind::InvalidIndexedValue(id.clone()))?;
                 } else if matches!(self.shapes.get(id), Some(ResolvedShape::Service(_))) {
                     candidates.extend(self.service_closure(id));
@@ -94,8 +99,9 @@ impl Model {
             let mut invalid = false;
             for member in shape.members() {
                 let key = format!("{id}${}", member.name);
-                let Some(value) = self.traits.get(&key).and_then(|values| values.get(IDX)) else {
-                    if eligible && !self.index_exempt(&key, member) {
+                let traits = self.traits.get(&key);
+                let Some(value) = traits.and_then(|values| values.get(IDX)) else {
+                    if eligible && !self.index_exempt(traits, &member.target) {
                         missing.push(key);
                     }
                     continue;
@@ -136,18 +142,16 @@ impl Model {
         Ok(())
     }
 
-    fn has_marker(&self, id: &str, marker: &str) -> bool {
-        self.traits
-            .get(id)
-            .is_some_and(|values| values.contains_key(marker))
-    }
-
-    fn index_exempt(&self, id: &str, member: &ResolvedMember) -> bool {
-        self.has_marker(id, "smithy.api#eventHeader")
-            || self.has_marker(id, "smithy.api#eventPayload")
-            || (matches!(
-                self.shapes.get(&member.target),
-                Some(ResolvedShape::Simple(SimpleType::Blob) | ResolvedShape::Union(_))
-            ) && self.has_marker(&member.target, "smithy.api#streaming"))
+    fn index_exempt(&self, traits: Option<&Traits>, target: &str) -> bool {
+        traits.is_some_and(|values| {
+            values.contains_key("smithy.api#eventHeader")
+                || values.contains_key("smithy.api#eventPayload")
+        }) || (matches!(
+            self.shapes.get(target),
+            Some(ResolvedShape::Simple(SimpleType::Blob) | ResolvedShape::Union(_))
+        ) && self
+            .traits
+            .get(target)
+            .is_some_and(|values| values.contains_key("smithy.api#streaming")))
     }
 }

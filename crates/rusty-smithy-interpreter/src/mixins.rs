@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, MetadataValue as Value, Model,
-    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits, indexes::IDX,
+    ResolvedMember, ResolvedService, ResolvedShape, SourceRange, Traits,
+    indexes::{IDX, INDEXED, is_valid_indexed_value},
 };
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
@@ -132,7 +133,9 @@ fn inherit_traits(into: &mut Traits, from: &Traits) {
         _ => None,
     };
     for (id, value) in from {
+        // Keep a malformed annotation on its original application for validation.
         if id == MIXIN
+            || (id == INDEXED && !is_valid_indexed_value(value))
             || matches!(local, Some(Value::Array(ids)) if ids.iter().any(|v| matches!(v, Value::String(name) if name == id)))
         {
             continue;
