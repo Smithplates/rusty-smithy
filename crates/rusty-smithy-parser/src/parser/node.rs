@@ -254,6 +254,7 @@ impl Parser<'_> {
         // the delimiter as trivia, another block, or an adjacent key.
         let closer = block.span.end - 3;
         let mut offset = self.current.span.end;
+        let mut nested = 0_usize;
         while offset < closer {
             offset = self.source.len() - after_trivia(&self.source[offset..]).len();
             if offset > closer {
@@ -276,15 +277,24 @@ impl Parser<'_> {
             if offset >= closer {
                 break;
             }
-            offset = token(offset).span.end;
+            let next = token(offset);
+            match next.kind {
+                Kind::LeftBracket | Kind::LeftBrace => nested += 1,
+                Kind::RightBracket | Kind::RightBrace => nested = nested.saturating_sub(1),
+                _ => {}
+            }
+            offset = next.span.end;
         }
         if offset != closer || token(closer).kind == Kind::TextBlock {
             return false;
         }
         let key = token(closer + 2);
-        context != NodeContext::TraitShorthand
-            || key.kind != Kind::Quoted
-            || !self.is_followed_by_colon(key.span.end)
+        // Inside a later array the apparent delimiter may be an empty
+        // string touching a second string, without a shorthand colon.
+        key.kind != Kind::Quoted
+            || (nested == 0
+                && (context != NodeContext::TraitShorthand
+                    || !self.is_followed_by_colon(key.span.end)))
     }
 
     fn shorthand_boundary(&self, end: usize) -> bool {
