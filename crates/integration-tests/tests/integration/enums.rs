@@ -98,6 +98,8 @@ fn rejects_syntax(body: &str, message: &str, expected_span: Option<Range<usize>>
 }
 
 #[test_case("enum E { A = 0\n}", "nonempty string"; "integer in string enum")]
+#[test_case("enum E { A a }", "case-insensitive"; "case collision")]
+#[test_case("enum E { A }\napply E$A @default(\"x\")", "default cannot apply"; "applied member default")]
 #[test_case("enum E { A = \"\"\n}", "nonempty string"; "empty string")]
 #[test_case("enum E { @enumValue(null) A }", "nonempty string"; "null annotation")]
 #[test_case("enum E { A = true\n}", "nonempty string"; "boolean")]
@@ -137,6 +139,8 @@ fn locates_both_duplicate_values(body: &str, first: &str, second: &str) {
 #[test_case("2147483647", "2147483648", "signed 32-bit"; "overflow")]
 #[test_case("2147483647", "-2147483648", "duplicate enum value"; "duplicate integer")]
 #[test_case("ocean", "RED", "duplicate enum value"; "duplicate string")]
+#[test_case("\"BLUE\":", "\"red\":", "case-insensitive"; "case collision")]
+#[test_case("smithy.api#documentation", "smithy.api#default", "default cannot apply"; "member default")]
 #[test_case("target\":\"example.enums#Color", "target\":\"example.enums#Offset", "map key"; "integer enum as map key")]
 #[test_case("\"smithy.api#enumValue\":0", "", "signed 32-bit"; "missing integer")]
 fn validates_json_enums(original: &str, replacement: &str, reason: &str) {

@@ -50,7 +50,7 @@ impl<'a> Binding<'a> {
             primary: SourceRange::new(source, &text.span),
             related: definition
                 .map(|d| SourceRange::new(d.source, &d.shape.name.span))
-                .or_else(|| import.map(|i| SourceRange::new(source, &i.span))),
+                .or_else(|| import.map(|i| SourceRange::new(source, &i.target.span))),
         })?;
         Ok(Self::Invalid)
     }

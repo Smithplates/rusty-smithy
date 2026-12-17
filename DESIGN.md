@@ -39,8 +39,9 @@ the supported subset before accepting a model. Keep wire-specific dependencies
 out of the AST, parser and interpreter.
 
 The offline [prelude catalog](crates/rusty-smithy-interpreter/prelude/README.md)
-includes public data shapes, trait schemas and private dependencies. Only
-public data shapes can be member targets. Assembly rejects
+includes public data shapes, trait schemas and private dependencies. Private
+data shapes can be member targets only from `smithy.api`; trait definitions
+cannot be member targets. Assembly rejects
 duplicate shape IDs even for equivalent definitions; merging equivalent
 definitions and general model validation are deferred.
 
@@ -74,8 +75,9 @@ resource and member target dependencies to resolve effective marker traits.
 
 Both entry points use the [same diagnostic passes](crates/rusty-smithy-interpreter/src/lib.rs).
 `assemble` stops at the first finding, including warnings, and preserves
-`AssemblyError` formatting. Resource identifier and property targets are
-checked before indexes; remaining entity checks follow trait values.
+`AssemblyError` formatting. The entity graph is checked before indexes;
+resource bindings follow trait values. Merged trait values are checked in
+first-application order. Array findings point to the contributing application.
 Mixin expansion follows dependency order. First declarations and imports
 remain bound on collisions. Invalid metadata values do not participate in
 merges. Related ranges identify the original binding or value.
@@ -95,7 +97,8 @@ indexes and tagged literals. See the [delivery plan](PLAN.md).
 
 For 2.0 metadata, resolve IDs before comparing values. Check missing
 members as well as roots; Java can check only the root.
-Private prelude definitions are not visible as metadata targets.
+Metadata lookup uses the catalog for reserved roots, even during recovery from
+a redeclaration. Private prelude definitions are not visible as metadata targets.
 Ignore object key order but preserve array order. Compare integers and
 decimal/exponent literals as separate numeric categories (`1` differs from
 `1.0`), without Java floating-point rounding. Preserve the first spelling
@@ -137,13 +140,19 @@ See the [Java comparison](crates/integration-tests/fixtures/traits).
 Keep `apply` in statement order, including its unresolved member suffix
 and block form. `@t` and `@t()` both omit the value; their spans preserve
 the spelling. `@t(null)` supplies a null node. Shorthand uses the object
-parser and counts as one container. Assembly resolves arguments in the applying
+parser and counts as one container. Shorthand pairs may touch; a colon
+after an adjacent `e`, `E`, or unsigned exponent suffix makes that
+suffix a key (`@t(x:1E2:true)`), which pinned Java rejects.
+
+Assembly resolves arguments in the applying
 file. Omission gives `{}` for structure/map traits, `[]` for list traits and
 `null` otherwise. Merge arrays in input order like Java, coalesce equal values,
 and link conflicts to the first application. Check user trait definitions
-after all applications, since `apply` can supply `@trait`. Trait selectors
-and value constraints are deferred to #38. Both serializers emit effective
-traits, not their source syntax.
+after all applications, since `apply` can supply `@trait`. Assembly and
+interchange share validation of merged values against effective trait schemas,
+including constraints and private prelude dependencies. Assembly locates
+findings at contributing applications. Trait selectors and conflicts between
+different traits are separate work. Both serializers emit effective traits.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers
