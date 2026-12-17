@@ -146,6 +146,42 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
     }
 }
 
+#[test_case("resource:test(-[put]->)", "@noReplace @mark resource S { put: Missing }", false; "custom and prelude share a missing put")]
+#[test_case("operation:test(-[input]-> structure)", "@mark operation S { input: Missing }", false; "missing operation input")]
+#[test_case("operation:test(-[input]-> string)", "@mark operation S { input: Missing }", true; "required input kind cannot match")]
+#[test_case("structure:test(> member)", "@mark structure S with [Missing] {}", false; "failed mixin can supply a member")]
+#[test_case("structure:test(> member[id|member=''])", "@mark structure S with [Missing] {}", true; "failed mixin cannot supply an empty member name")]
+#[test_case("structure:test(> member) [id|name=Other]", "@mark structure S with [Missing] {}", true; "failed mixin cannot change consumer id")]
+#[test_case("resource:test(-[put]->) [trait|sensitive]", "@mark resource S { put: Missing }", true; "missing put cannot supply an owner trait")]
+#[test_case("resource:test(-[put]->)", "resource Other { put: Missing }\n@mark resource S {}", true; "missing put belongs to another resource")]
+#[test_case("operation:test(:root([id=example#Missing]))", "resource R { put: Missing }\n@mark operation S {}", true; "unresolved endpoints are not root shapes")]
+fn incomplete_relationship_preserves_independent_errors(
+    selector: &str,
+    body: &str,
+    rejected: bool,
+) {
+    let text = marked_selector_source(selector, body);
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    let (target, rest) = report.diagnostics.split_first().unwrap();
+    assert!(
+        matches!(&target.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Missing"),
+        "{report:?}"
+    );
+    assert_eq!(&text[target.primary.span.clone()], "Missing");
+    if rejected {
+        let [error] = rest else { panic!("{report:?}") };
+        assert!(
+            matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { target, trait_id, .. }
+                if target == "example#S" && trait_id == "example#mark"),
+            "{report:?}"
+        );
+        assert_eq!(&text[error.primary.span.clone()], "@mark");
+    } else {
+        assert!(rest.is_empty(), "{report:?}");
+    }
+}
+
 #[test]
 fn inherited_trait_definition_constrains_applications() {
     let text = "$version: \"2.0\"\nnamespace example\n@trait(selector: \"string\") @mixin structure Base {}\nstructure mark with [Base] {}\n@mark integer Count";
@@ -241,6 +277,8 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[id|name = _]"; "underscore only identifier")]
 #[test_case("[id = example#1]"; "qualified id starts with digit")]
 #[test_case("[trait|range|min > 01]"; "leading zero in number")]
+#[test_case("[trait|range|min > 1e+]"; "incomplete signed exponent")]
+#[test_case("[trait|range|min > 1.]"; "missing fractional digits")]
 #[test_case("[trait|'not an id' ?= false]"; "invalid quoted trait id")]
 #[test_case("[trait|'bad..ns#info']"; "invalid quoted trait namespace")]
 #[test_case("[trait|'example#Foo$bar$baz']"; "invalid quoted member ID")]
@@ -350,6 +388,48 @@ fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
 
 const NULL_DOCUMENT_TRAIT: &str = "@trait document info\n@info(null) @mark string S";
 const SELF_CYCLE: &str = "@mark structure A { a: A }\nstructure B { a: A }";
+const FUNCTION_NAMED_KEYS: &str = "@trait document info\n@info({\"(length)\": \"yes\", \"(keys)\": \"key\", \"(values)\": \"value\"}) @mark string S";
+const MIXED_UNION: &str = ":is(:root(string[id|name^=S]), string[trait|sensitive])";
+
+#[test_case(&format!("string:in({MIXED_UNION})"), "@mark string S", None; "membership matches cached arm")]
+#[test_case(&format!("string:in({MIXED_UNION})"), "@sensitive @mark string X", None; "membership matches local arm")]
+#[test_case(&format!("string:in({MIXED_UNION})"), "string S\n@mark string X", Some("example#X"); "a nonempty union can miss membership")]
+#[test_case(&format!("string:test({MIXED_UNION})"), "string S\n@mark string X", None; "existence matches a different shape")]
+#[test_case("string:not(:each(:root(blob[id|name=Missing]), integer))", MARKED_STRING, None; "negated existence when both arms miss")]
+#[test_case(&format!("string:in(blob {MIXED_UNION})"), MARKED_STRING, Some("example#S"); "an empty prefix never reaches the union")]
+#[test_case(&format!("string:in({MIXED_UNION} [trait|sensitive])"), "@mark string S", Some("example#S"); "a later step filters the union result")]
+fn mixed_union_predicate(selector: &str, body: &str, rejected: Option<&str>) {
+    check_marked_selector(selector, body, rejected);
+}
+
+#[test_case("1e3", "1000.0"; "exponent spelling retained first")]
+#[test_case("1000.0", "1e3"; "plain spelling retained first")]
+fn merged_numbers_have_stable_selector_text(first: &str, second: &str) {
+    let body = format!("@range(min: {first}) @mark bigDecimal S\napply S @range(min: {second})");
+    let text = marked_selector_source("[trait|range|min = 1000.0]", &body);
+    let document = parse_document(&text).unwrap();
+    let model = assemble(&[("test", &document)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    assert!(json.contains(&format!("\"min\":{first}")));
+    assert_eq!(from_json_ast(&json).unwrap(), model);
+}
+
+#[test_case("[trait|range|min ^= '9.007199254740993125']", "9007199254740993.12500", None; "prefix uses exact digits")]
+#[test_case("[trait|range|min $= '.125']", "1234.12500", None; "suffix omits redundant zeroes")]
+#[test_case("[trait|range|min *= 'e+401' i]", "10.00e400", None; "scientific text is normalized")]
+#[test_case("[trait|range|min = '1E+3']", "1e3", Some("example#S"); "string comparison keeps operand spelling")]
+#[test_case("[trait|range|min = 0.0]", "-0e10", None; "decimal negative zero is stable")]
+#[test_case("[trait|range|min = 0]", "-0", None; "integer negative zero is stable")]
+#[test_case("[trait|range|min = -1E-1000000000000000000000000000000000000000]", "-0.10e-999999999999999999999999999999999999999", None; "unbounded negative exponent borrows")]
+#[test_case("[trait|range|min = 1E+1000000000000000000000000000000000000000]", "10e999999999999999999999999999999999999999", None; "unbounded positive exponent carries")]
+#[test_case("[trait|range|min > 9007199254740993.125000000000000000001]", "9007199254740993.125000000000000000002", None; "ordering does not round")]
+fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>) {
+    check_marked_selector(
+        selector,
+        &format!("@range(min: {number}) @mark bigDecimal S"),
+        rejected,
+    );
+}
 
 #[test_case("enum > member :not(>)", "enum E { @mark X }", None; "enum member has no outgoing target")]
 #[test_case("enum > member :test(> [id=smithy.api#Unit])", "enum E { @mark X }", Some("example#E$X"); "enum unit edge absent and application checked")]
@@ -383,12 +463,23 @@ const SELF_CYCLE: &str = "@mark structure A { a: A }\nstructure B { a: A }";
 #[test_case("[trait|example#info = '']", NULL_DOCUMENT_TRAIT, Some("example#S"); "null document trait is not empty text")]
 #[test_case("[trait|example#info|x ?= false]", NULL_DOCUMENT_TRAIT, None; "null document trait has no fields")]
 #[test_case("[trait|example#info|'not an id' = present]", "@trait document info\n@info({\"not an id\": \"present\"}) @mark string S", None; "quoted node key is not a trait id")]
+#[test_case("[trait|example#info|'(length)' = yes]", FUNCTION_NAMED_KEYS, None; "quoted length is an object key")]
+#[test_case("[trait|example#info|'(length)' = 1]", "@trait document info\n@info({x: \"yes\"}) @mark string S", Some("example#S"); "quoted absent length is not the object size")]
+#[test_case("[trait|example#info|'(keys)' = key]", FUNCTION_NAMED_KEYS, None; "quoted keys is an object key")]
+#[test_case("[trait|example#info|'(values)' = value]", FUNCTION_NAMED_KEYS, None; "quoted values is an object key")]
+#[test_case("[trait|example#info|(length) = 3][trait|example#info|(keys) = '(keys)'][trait|example#info|(values) = value]", FUNCTION_NAMED_KEYS, None; "unquoted length keys and values are functions")]
+#[test_case("[trait|range|min > -2.5e-1i]", "@mark @range(min: -0.2) bigDecimal N", None; "number prefix leaves adjacent insensitive flag")]
 #[test_case("integer:in(:root(string))", "@mark integer N\nstring S", Some("example#N"); "root existence differs from membership")]
 #[test_case("integer:test(:root(string))", "@mark integer N\nstring S", None; "root existence ignores input membership")]
 #[test_case("integer:not(blob :root(string))", "@mark integer N\nstring S", None; "empty prefix does not restart at root")]
 #[test_case("integer:in(:root(number) integer)", "@mark integer N", None; "steps can filter cached root")]
 #[test_case("integer:in(:root(number) blob :root(integer))", "@mark integer N", Some("example#N"); "empty suffix prevents a second root")]
 #[test_case("integer:in(:root(number) integer :root(number) integer)", "@mark integer N", None; "nonempty suffix reaches a second root")]
+#[test_case("integer:in(:recursive(:is(:root(number), :root(string)) integer))", "@mark integer N", None; "recursive union of fixed arms includes member")]
+#[test_case("integer:in(:recursive(:is(:root(number), :root(string)) string))", "@mark integer N", Some("example#N"); "recursive union still filters by membership")]
+#[test_case("integer:not(:recursive(:is(blob :root(number), :root(number) blob)))", "@mark integer N", None; "empty inputs cannot restart nested roots")]
+#[test_case("[id=example#T] :recursive(:is(>)) string", MARKED_STRING, None; "input dependent recursion still takes multiple steps")]
+#[test_case("string:in(:is(:root(blob), string))", MARKED_STRING, None; "mixed union still evaluates input dependent arm")]
 #[test_case("[id=example#A] ~> [id=example#A]", SELF_CYCLE, Some("example#A"); "closure excludes its own start on a cycle")]
 #[test_case("structure ~> [id=example#A]", SELF_CYCLE, None; "closure includes a start reached from another start")]
 #[test_case("[id=example#S] ~> [id=example#mark]", MARKED_STRING, Some("example#S"); "closure skips trait edges")]
@@ -515,9 +606,10 @@ fn large_case_insensitive_projection_equality() {
     );
 }
 
-#[test_case("@{a|(values)} {=} @{b|(values)}", false; "set equality preserves number spelling")]
-#[test_case("@{a|(values)} = @{b|(values)}", false; "scalar equality preserves number spelling")]
-#[test_case("@{a|(values)} = 1e0 && @{b|(values)} = 1.0", true; "original exponent and decimal lexemes")]
+#[test_case("@{a|(values)} {=} @{b|(values)}", true; "set equality normalizes number text")]
+#[test_case("@{a|(values)} = @{b|(values)}", true; "scalar equality normalizes number text")]
+#[test_case("@{a|(values)} = 1e0", false; "literal operand keeps exponent spelling")]
+#[test_case("@{a|(values)} = 1.0 && @{b|(values)} = 1.0", true; "both nodes render as decimal")]
 #[test_case("@{a|(values)} >= @{b|(values)} && @{a|(values)} <= @{b|(values)}", true; "numeric ordering ignores spelling")]
 fn scoped_number_lexemes(assertion: &str, accepted: bool) {
     check_document_selector(
@@ -537,6 +629,11 @@ fn check_document_selector(value: &str, selector: &str, accepted: bool) {
 
 #[test_case("string:in(:root(string))"; "terminal root")]
 #[test_case("string:in(:root(string) string)"; "root with suffix")]
+#[test_case("string:in(:is(:root(string)))"; "single root union")]
+#[test_case("string:in(:recursive(:root(string)))"; "recursive root")]
+#[test_case("string:in(:recursive(string :root(string)))"; "recursive root behind a filter")]
+#[test_case("string:in(:each(:recursive(:is(:root(number), :root(string))) string))"; "nested recursive root union with suffix")]
+#[test_case(&format!("string:in({MIXED_UNION})"); "mixed cached and local union")]
 fn cached_root_membership_across_many_applications(selector: &str) {
     let mut body = String::new();
     for index in 0..2048 {

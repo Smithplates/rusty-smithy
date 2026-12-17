@@ -111,6 +111,16 @@ impl Part<'_> {
     }
 
     fn text(&self, insensitive: bool) -> Option<Cow<'_, str>> {
+        if let Self::Node(Value::Number(number)) = self
+            && is_valid_number(number)
+        {
+            let text = crate::metadata::number_text(number);
+            return Some(if insensitive {
+                Cow::Owned(text.to_lowercase())
+            } else {
+                text
+            });
+        }
         let text: &str = match self {
             Self::Shape(vertex) | Self::Service(vertex) => &vertex.id,
             Self::Id(s) | Self::Text(s) => s,
@@ -194,6 +204,9 @@ impl ProjectionIndex<'_> {
 
 impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
+        if vertex.id.is_empty() {
+            return false;
+        }
         let root = Part::Shape(vertex);
         match self {
             Self::Plain(path, comparison) => {

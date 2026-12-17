@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusty_smithy_interpreter::{
     ENUM_VALUE, EntityRef, EnumValues, MetadataValue, Model, ResolvedOperation, ResolvedShape,
-    UNIT, is_prelude_id, prelude,
+    UNIT, prelude,
 };
 use rusty_smithy_parser::{is_valid_identifier, is_valid_number};
 
@@ -54,7 +54,11 @@ fn entity_fields(entity: EntityRef<'_>) -> Fields<'_> {
     let mut fields = Vec::new();
     match entity {
         EntityRef::Service(service) => {
-            if let Some(version) = &service.version {
+            if let Some(version) = service
+                .version
+                .as_deref()
+                .filter(|version| !version.is_empty())
+            {
                 fields.push(("version", Field::Version(version)));
             }
             add_targets(&mut fields, "operations", &service.operations);
@@ -95,10 +99,7 @@ fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
     let Some((namespace, name)) = id.split_once('#') else {
         return Err(format!("expected absolute shape ID: {id}"));
     };
-    if !namespace.split('.').all(is_valid_identifier)
-        || !is_valid_identifier(name)
-        || is_prelude_id(id)
-    {
+    if !namespace.split('.').all(is_valid_identifier) || !is_valid_identifier(name) {
         return Err(format!("invalid user shape ID: {id}"));
     }
     if let ResolvedShape::Service(service) = shape
@@ -123,10 +124,9 @@ fn validate_names(id: &str, shape: &ResolvedShape) -> Result<(), String> {
 
 fn validate_model(model: &Model) -> Result<(), String> {
     model
-        .validate_operation_targets()
-        .map_err(|error| error.to_string())?;
-    model
-        .validate_entities()
+        .validate_shape_identities()
+        .and_then(|()| model.validate_operation_targets())
+        .and_then(|()| model.validate_entities())
         .map_err(|error| error.to_string())?;
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
