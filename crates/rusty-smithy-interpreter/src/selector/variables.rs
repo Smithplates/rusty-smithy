@@ -467,6 +467,8 @@ struct Snapshot<'a> {
     witness: Option<Check>,
     evidence: Option<Evidence>,
     negation_depth: usize,
+    covered: Option<Conditions>,
+    anchor: Option<*const ()>,
 }
 
 impl Hash for Snapshot<'_> {
@@ -477,6 +479,8 @@ impl Hash for Snapshot<'_> {
         self.witness.hash(state);
         self.evidence.hash(state);
         self.negation_depth.hash(state);
+        self.covered.hash(state);
+        self.anchor.hash(state);
         self.bindings.choices.hash(state);
         for (name, capture) in &self.bindings.captures {
             let values = &capture.definite;
@@ -651,12 +655,27 @@ struct Frame<'a> {
     source: Source<'a>,
     choices: Choices,
     tail: Path<'a>,
-    before_read: Option<(Snapshot<'a>, usize)>,
+    completion: Option<Completion<'a>>,
     reads: BTreeMap<usize, Effects<'a>>,
+    completed_unions: BTreeMap<*const Step<'a>, Effects<'a>>,
     received: usize,
     writes: usize,
     seen: BTreeSet<(usize, usize)>,
     owns_union_effects: bool,
+}
+
+enum Completion<'a> {
+    Read {
+        before: Snapshot<'a>,
+        received: usize,
+    },
+    Union {
+        before: Snapshot<'a>,
+        step: *const Step<'a>,
+        input: usize,
+        event: usize,
+        generation: usize,
+    },
 }
 
 enum Source<'a> {
@@ -769,8 +788,9 @@ impl<'a> Frame<'a> {
             source,
             tail,
             choices: Rc::clone(&bindings.choices),
-            before_read: None,
+            completion: None,
             reads: BTreeMap::new(),
+            completed_unions: BTreeMap::new(),
             received: 0,
             writes: 0,
             seen: BTreeSet::new(),
@@ -902,7 +922,6 @@ impl<'a> Frame<'a> {
     }
 
     fn receive(&mut self, i: usize, context: &mut Context<'a>) -> Option<Path<'a>> {
-        self.received += 1;
         if let Source::Recursive(_, queue, visited) = &mut self.source {
             // Only newly reached resolutions run the tail and visit children.
             if let Some(previous) = visited.get(&i)
@@ -919,27 +938,46 @@ impl<'a> Frame<'a> {
         Some(self.tail)
     }
 
-    // Within a run, final emissions were already collected or failed to stop
-    // the predicate. A nested read can only be reused if it never reached its
-    // receiver: even a duplicate discovery can depend on recursive walk state.
-    fn finish(self, pending: &mut [Self], context: &mut Context<'a>) {
+    fn finish(self, pending: &mut [Self], context: &mut Context<'a>, last_output: usize) {
         if self.owns_union_effects {
             context.close_union_scope();
         }
-        let Some((before, received)) = self.before_read else {
-            return;
-        };
-        let owner = &mut pending[self.tail.receiver.unwrap_or(0)];
-        if owner.received == received {
-            let effects = owner.reads.entry(self.tail.steps.len()).or_default();
-            effects.remember(
+        let owner = self.tail.receiver.unwrap_or(0);
+        let (effects, input, before, result) = match self.completion {
+            // A read can be reused if it never reached its receiver. Final
+            // emissions were already collected or failed to stop the predicate.
+            Some(Completion::Read { before, received }) if pending[owner].received == received => (
+                pending[owner]
+                    .reads
+                    .entry(self.tail.steps.len())
+                    .or_default(),
                 0,
                 before,
-                &context.snapshot(Rc::clone(&context.bindings)),
                 false,
-                context.graph.nodes.len(),
-            );
-        }
+            ),
+            // Reuse only the effects of a completed union. Even a duplicate
+            // emission can change the receiver's recursive discovery order.
+            Some(Completion::Union {
+                before,
+                step,
+                input,
+                event,
+                generation,
+            }) if last_output <= event && pending.iter().all(|frame| frame.received <= event) => (
+                pending[owner].completed_unions.entry(step).or_default(),
+                input,
+                before,
+                context.writes != generation,
+            ),
+            _ => return,
+        };
+        effects.remember(
+            input,
+            before,
+            &context.snapshot(Rc::clone(&context.bindings)),
+            result,
+            context.graph.nodes.len(),
+        );
     }
 }
 
@@ -1134,6 +1172,11 @@ impl<'a> Context<'a> {
             witness: self.witness,
             evidence: self.probe,
             negation_depth: self.negation_depth,
+            covered: None,
+            anchor: self
+                .anchor
+                .as_ref()
+                .and_then(|(endpoint, _)| endpoint.get().copied()),
         }
     }
 
@@ -1233,24 +1276,47 @@ impl<'a> Context<'a> {
                     .unions
                     .iter()
                     .any(|scope| scope.introduced.contains_key(name)));
-        if values.speculative
-            && previous.is_none()
-            && let Some(scope) = Rc::make_mut(&mut self.unions).last_mut()
-        {
-            let _ = scope.introduced.insert(
-                name,
-                Introduction {
-                    origin: (self.negation_depth != 0).then_some(self.negation_depth),
-                    private: true,
-                },
-            );
-        }
+        let previous_exists = previous.is_some();
+        let speculative = values.speculative;
         if previous != Some(&values) {
             drop(
                 Rc::make_mut(&mut self.bindings)
                     .captures
                     .insert(name, values),
             );
+            self.writes += 1;
+        }
+        if speculative {
+            self.record_private_write(name, previous_exists);
+        }
+    }
+
+    fn record_private_write(&mut self, name: &'a str, previous_exists: bool) {
+        let origin = (self.negation_depth != 0).then_some(self.negation_depth);
+        if !previous_exists {
+            if let Some(scope) = Rc::make_mut(&mut self.unions).last_mut() {
+                let _ = scope.introduced.insert(
+                    name,
+                    Introduction {
+                        origin,
+                        private: true,
+                    },
+                );
+            }
+        } else if origin.is_some()
+            && let Some(index) = self.unions.iter().rposition(|scope| {
+                scope
+                    .introduced
+                    .get(name)
+                    .is_some_and(|entry| entry.private && entry.origin.is_none())
+            })
+            && let Some(entry) = Rc::make_mut(&mut self.unions)[index]
+                .introduced
+                .get_mut(name)
+        {
+            // The captured value can be unchanged while access to it changes.
+            // An active ancestor's grant still covers its nested probes.
+            entry.origin = origin;
             self.writes += 1;
         }
     }
@@ -1862,6 +1928,8 @@ impl<'a> Context<'a> {
         should_stop: &mut dyn FnMut(usize, &Self, &mut Conditions) -> bool,
     ) -> bool {
         let union_depth = self.unions.len();
+        let mut event = 0;
+        let mut last_output = 0;
         let mut pending = vec![Frame::new(
             Source::Shapes(Box::new(std::iter::once(start))),
             Path {
@@ -1874,22 +1942,27 @@ impl<'a> Context<'a> {
             let index = pending.len() - 1;
             let Some((i, mut path)) = pending[index].resume(self, index, covered) else {
                 if let Some(frame) = pending.pop() {
-                    frame.finish(&mut pending, self);
+                    frame.finish(&mut pending, self, last_output);
                 }
                 continue;
             };
             loop {
                 let Some((step, tail)) = path.steps.split_first() else {
+                    event += 1;
                     if let Some(receiver) = path.receiver {
+                        pending[receiver].received = event;
                         if let Some(next) = pending[receiver].receive(i, self) {
                             path = next;
                             continue;
                         }
-                    } else if should_stop(i, self, covered) {
-                        while self.unions.len() > union_depth {
-                            self.close_union_scope();
+                    } else {
+                        last_output = event;
+                        if should_stop(i, self, covered) {
+                            while self.unions.len() > union_depth {
+                                self.close_union_scope();
+                            }
+                            return true;
                         }
-                        return true;
                     }
                     break;
                 };
@@ -1908,42 +1981,7 @@ impl<'a> Context<'a> {
                     | Step::Not(_)
                     | Step::In(_) => self.filter(i, step),
                     _ => {
-                        let owner = &mut pending[path.receiver.unwrap_or(0)];
-                        let before_read = if let Step::Get(name) = step {
-                            let key = self.snapshot(self.read_key(name, tail));
-                            if let Some((changes, _)) = owner
-                                .reads
-                                .get(&tail.len())
-                                .and_then(|effects| effects.lookup(0, key.clone()))
-                            {
-                                changes.apply(
-                                    &mut self.bindings,
-                                    &mut self.unions,
-                                    &mut self.writes,
-                                );
-                                break;
-                            }
-                            Some((key, owner.received))
-                        } else {
-                            None
-                        };
-                        if owner.should_expand(self.writes, step, tail.len(), i)
-                            && let Some(source) = self.source(i, step, &mut path, &pending)
-                        {
-                            let owns_union_effects = self.probe.is_some()
-                                && self.witness.is_none()
-                                && matches!(source, Source::Union(..));
-                            if owns_union_effects {
-                                Rc::make_mut(&mut self.unions).push(UnionEffects {
-                                    choices: Rc::clone(&self.bindings.choices),
-                                    introduced: BTreeMap::new(),
-                                });
-                            }
-                            let mut frame = Frame::new(source, path, &self.bindings);
-                            frame.before_read = before_read;
-                            frame.owns_union_effects = owns_union_effects;
-                            pending.push(frame);
-                        }
+                        self.start_producer(i, step, path, &mut pending, covered, event);
                         break;
                     }
                 };
@@ -1953,6 +1991,76 @@ impl<'a> Context<'a> {
             }
         }
         false
+    }
+
+    fn start_producer(
+        &mut self,
+        i: usize,
+        step: &'a Step<'a>,
+        mut path: Path<'a>,
+        pending: &mut Vec<Frame<'a>>,
+        covered: &Conditions,
+        event: usize,
+    ) {
+        let receiver = path.receiver.unwrap_or(0);
+        let owner = &mut pending[receiver];
+        let mut completion = None;
+        if let Step::Get(name) = step {
+            let before = self.snapshot(self.read_key(name, path.steps));
+            if let Some((changes, _)) = owner
+                .reads
+                .get(&path.steps.len())
+                .and_then(|cache| cache.lookup(0, before.clone()))
+            {
+                changes.apply(&mut self.bindings, &mut self.unions, &mut self.writes);
+                return;
+            }
+            completion = Some(Completion::Read {
+                before,
+                received: owner.received,
+            });
+        }
+        if !owner.should_expand(self.writes, step, path.steps.len(), i) {
+            return;
+        }
+        let Some(source) = self.source(i, step, &mut path, pending) else {
+            return;
+        };
+        let mut owns_union_effects = false;
+        if matches!(source, Source::Union(..)) {
+            let step = std::ptr::from_ref(step);
+            let mut before = self.snapshot(Rc::clone(&self.bindings));
+            before.covered = (!covered.0.is_empty()).then(|| covered.clone());
+            if let Some((changes, wrote)) = pending[receiver]
+                .completed_unions
+                .get(&step)
+                .and_then(|cache| cache.lookup(i, before.clone()))
+            {
+                changes.apply(&mut self.bindings, &mut self.unions, &mut self.writes);
+                // Transient writes can leave the bindings equal but still
+                // invalidate the receiver's generation-based duplicate check.
+                self.writes += usize::from(*wrote);
+                return;
+            }
+            completion = Some(Completion::Union {
+                before,
+                step,
+                input: i,
+                event,
+                generation: self.writes,
+            });
+            owns_union_effects = self.probe.is_some() && self.witness.is_none();
+            if owns_union_effects {
+                Rc::make_mut(&mut self.unions).push(UnionEffects {
+                    choices: Rc::clone(&self.bindings.choices),
+                    introduced: BTreeMap::new(),
+                });
+            }
+        }
+        let mut frame = Frame::new(source, path, &self.bindings);
+        frame.completion = completion;
+        frame.owns_union_effects = owns_union_effects;
+        pending.push(frame);
     }
 
     fn source(

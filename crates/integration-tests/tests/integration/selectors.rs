@@ -852,6 +852,10 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) integer)) :not(${x}), [var|unset])", false; "later negation cannot replay private capture")]
 #[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) ${x})), [var|unset])", true; "originating negation can replay its own write")]
 #[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) :test(${x}))), [var|unset])", true; "nested predicate inherits originating probe visibility")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*) integer) :not([var|a|trait|error=client] $x(*) ${x}), [var|unset])", true; "rewriting private capture grants replay to the new negation")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*) integer) :not([var|a|trait|error=client] $x(*) [var|x]), [var|unset])", true; "rewriting private capture grants projection to the new negation")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*) integer) :not([var|a|trait|error=client] $x(*) integer) :not(${x}), [var|unset])", false; "rewritten private capture is hidden after the new negation")]
+#[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*) :not($x(*) integer) ${x}), [var|unset])", true; "nested rewrite preserves the ancestor probe grant")]
 #[test_case("operation $a(-[error]->) $x(:is(*, ${a})) :is(:not([var|a|trait|error=client] $private(*) integer) ${x} $s(*) ${x} $s(*) integer, [var|s|id|name=Missing])", false; "cached private arm leaves the last overwrite for its sibling")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=server] $x(*)) $x(*) integer, ${x}) [var|x]", false; "nested sibling replay establishes reversed stores")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)), [var|x])", false; "nested sibling sees excluded client store")]
@@ -3435,6 +3439,37 @@ fn pending_capture_read_fanout(reads: usize, write: &str, read: &str) {
     let elapsed = start.elapsed();
     eprintln!("{reads} reads, write={write:?}, later probe={read:?}: {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test_case(0, ":is(*, *, *)", true; "three emissions leave a present capture")]
+#[test_case(0, ":is(*, *)", false; "two emissions leave an empty capture")]
+#[test_case(8, "", false; "eight duplicate unions")]
+#[test_case(16, "", false; "sixteen duplicate unions")]
+#[test_case(24, "", false; "twenty four duplicate unions")]
+#[test_case(30, "", false; "thirty duplicate unions")]
+fn duplicate_union_write_fanout(depth: usize, leading: &str, rejected: bool) {
+    let unions = ":is(*, *) ".repeat(depth);
+    let selector =
+        format!("structure :not({leading} {unions} $s(:not([var|s])) integer) [var|s ?= false]");
+    let start = std::time::Instant::now();
+    check_marked_selector(
+        &selector,
+        "@mark structure S {}",
+        rejected.then_some("example#S"),
+    );
+    let elapsed = start.elapsed();
+    eprintln!("{depth} duplicate unions: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test_case(":is(*, *)"; "second emission satisfies receiver")]
+#[test_case(":is(:is(*, *), *)"; "receiver stops before third emission")]
+fn duplicate_union_receiver_observes_writes(union: &str) {
+    check_marked_selector(
+        &format!("structure :test({union} $s(:not([var|s])) [var|s ?= false]) [var|s ?= false]"),
+        "@mark structure S {}",
+        None,
+    );
 }
 
 fn check_capture_fanout(members: usize, depth: usize, filter: &str, missing: bool) {

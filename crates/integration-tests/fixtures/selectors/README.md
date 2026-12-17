@@ -261,6 +261,13 @@ path, a probe can read its own new name, but later negations in the same arm
 cannot read that private name through either `${x}` or `[var|x]`. With a
 resolved client error, Java sees the concrete write in both forms.
 
+A later probe that rewrites the private name can read its new value. The
+name is private again once that probe exits. Java rejects the second
+negation on a resolved client when that negation reads its own write.
+Duplicate union emissions run downstream stores in order. A completed
+continuation that never reached an outer receiver can reuse its store
+effects for the same input and bindings.
+
 For errors `A` and `B`, Java rejects all four client/server assignments
 for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
 :not(-[error]-> [id|name=B][trait|error=server])`. The inner `operation`
