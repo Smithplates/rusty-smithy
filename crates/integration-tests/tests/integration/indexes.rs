@@ -921,6 +921,44 @@ fn constructed_model_rejects_invalid_index_spelling(index: &str) {
     );
 }
 
+#[test_case("1e", false; "missing exponent digits")]
+#[test_case("1.", false; "missing fractional digits")]
+#[test_case("01.0", false; "decimal with leading zero")]
+#[test_case("1.0", true; "exact decimal")]
+fn constructed_mixin_index_inheritance(index: &str, inherited: bool) {
+    let doc = parse_document(
+        "$version: \"2.0\"\nnamespace example\n@mixin structure Z {}\nstructure A {}",
+    )
+    .unwrap();
+    let protocol = parse_document(PROTOCOL).unwrap();
+    let mut model = assemble(&[("protocol", &protocol), ("doc", &doc)]).unwrap();
+    let idx = "smithy.protocols#idx";
+    let value = MetadataValue::Number(index.into());
+    let previous = model
+        .traits
+        .entry("example#Z".into())
+        .or_default()
+        .insert(idx.into(), value.clone());
+    assert!(previous.is_none());
+    model
+        .expand_mixins(&[("example#A".into(), vec!["example#Z".into()])].into())
+        .unwrap();
+
+    let expected = if inherited {
+        DiagnosticKind::IndexTarget("example#A".into())
+    } else {
+        DiagnosticKind::IndexRange("example#Z".into())
+    };
+    assert_eq!(model.validate_indexes(), Err(expected));
+    assert_eq!(
+        model
+            .traits
+            .get("example#A")
+            .and_then(|traits| traits.get(idx)),
+        inherited.then_some(&value)
+    );
+}
+
 #[test_case("@idx(65536) string Value", "example#Value", "@idx(65536)"; "root above maximum")]
 #[test_case("@idx(-0) string Value", "example#Value", "@idx(-0)"; "root negative zero")]
 #[test_case("list Values { @idx(0) member: String }", "example#Values$member", "@idx(0)"; "list member below minimum")]
