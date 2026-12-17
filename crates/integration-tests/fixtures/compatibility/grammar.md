@@ -63,7 +63,7 @@ The three **2.1** rows require version
   at the opener (2:12); raw failures surface as runtime exceptions.
   [Rust's ordinary parser][rust-block-errors] reports `expected a line break`
   at the next quoted token and `expected node value` over the unterminated block.
-  [Rust's preview parser][rust-raw-block-errors] reports
+  [Rust's tagged string parser][rust-raw-block-errors] reports
   `raw text block must start with a newline` at the opener and
   `expected string after tag` over the unterminated block.
 - [Nested nodes][node-parser] stop at 64 containers. [Truncation tests][lexer]
@@ -83,7 +83,7 @@ The three **2.1** rows require version
 [indexes]: ../../tests/integration/indexes.rs
 [inline]: ../../tests/integration/inline.rs
 [java-aggregates]: ../aggregates/README.md
-[java-block-errors]: ../assembly/check.sh#L38-L50
+[java-block-errors]: ../assembly/check.sh#L39-L51
 [java-comment-boundary]: ../assembly/lexical.smithy#L4-L5
 [lexer]: ../../../rusty-smithy-parser/src/lexer.rs
 [lexical]: ../../tests/integration/lexical.rs
@@ -94,8 +94,8 @@ The three **2.1** rows require version
 [operations]: ../../tests/integration/operations.rs
 [parser]: ../../../rusty-smithy-parser/src/parser.rs
 [rust-block-errors]: ../../tests/integration/lexical.rs#L61-L63
-[rust-comment-boundary]: ../../../rusty-smithy-parser/src/lexer.rs#L342-L347
-[rust-raw-block-errors]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L521-L558
+[rust-comment-boundary]: ../../../rusty-smithy-parser/src/lexer.rs#L325-L330
+[rust-raw-block-errors]: ../../../rusty-smithy-parser/src/parser/tagged.rs#L565-L602
 [shapes]: ../../tests/integration/shapes.rs
 [tagged]: ../../../rusty-smithy-parser/src/parser/tagged.rs
 [traits]: ../../tests/integration/traits.rs
