@@ -168,8 +168,8 @@ fn reports_relationship_at_target(body: &str, token: &str) {
     assert_eq!(&source[first.primary.span.clone()], token);
 }
 
-#[test_case("@default(null) service S {}", "default is not allowed on ns#S"; "service root default")]
-#[test_case("@default(\"x\") resource R {}", "default is not allowed on ns#R"; "resource root default")]
+#[test_case("@default(null) service S {}", "smithy.api#default cannot apply to ns#S"; "service root default")]
+#[test_case("@default(\"x\") resource R {}", "smithy.api#default cannot apply to ns#R"; "resource root default")]
 #[test_case("resource R {resources: [R]}", "resource containment cycle"; "self cycle")]
 #[test_case("@mixin service Base {operations: [O]}\nservice S with [Base] {resources:[R]}\nresource R {operations: [O]}\noperation O {}", "multiple bindings"; "inherited binding conflicts with resource")]
 #[test_case("@mixin service Base {errors:[E]}\n@error(\"server\") structure E {}\nservice S with [Base] {rename:{\"ns#E\":\"s\"}}", "closure collision"; "inherited error in closure")]

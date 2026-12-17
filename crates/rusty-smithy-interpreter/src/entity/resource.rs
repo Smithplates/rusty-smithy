@@ -141,7 +141,7 @@ impl Model {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(structure) else {
             return Ok(BTreeMap::new());
         };
-        for (member, traits) in self.member_iter(structure, shape) {
+        for (member, traits) in self.members_with_traits(structure, shape) {
             let required = traits.is_some_and(|values| values.contains_key("smithy.api#required"));
             if let Some(MetadataValue::String(name)) =
                 traits.and_then(|values| values.get("smithy.api#resourceIdentifier"))
@@ -152,7 +152,7 @@ impl Model {
                 }
                 if !declared
                     || !required
-                    || self.is_non_string_target(&member.target)
+                    || self.is_non_string_target(structure, &member.target)
                     || explicit.insert(name.as_str(), (member, required)).is_some()
                 {
                     return Err(name.clone());
@@ -185,7 +185,7 @@ impl Model {
         let collection = matches!(role, "list" | "collectionOperations");
         let mut nested = None;
         let mut candidates = Vec::new();
-        for (member, traits) in self.member_iter(io, shape) {
+        for (member, traits) in self.members_with_traits(io, shape) {
             let target = if collection {
                 if let Some(ResolvedShape::List(items)) = self.shapes.get(&member.target)
                     && let Some(item) = items.first()
@@ -240,7 +240,7 @@ impl Model {
             .into_values()
             .collect();
         let mut bound = BTreeSet::new();
-        for (member, traits) in self.member_iter(id, shape) {
+        for (member, traits) in self.members_with_traits(id, shape) {
             let property = traits.and_then(|values| values.get("smithy.api#property"));
             let alias = match property {
                 Some(MetadataValue::Object(args)) => match args.get("name") {

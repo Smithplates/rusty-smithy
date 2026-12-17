@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusty_smithy_ast::SimpleType;
+
 use super::{Report, ResolvedService};
 use crate::{DiagnosticKind, Model, ResolvedShape, UNIT, defaults, metadata, prelude};
 
@@ -202,8 +204,10 @@ impl Model {
                     return self.matches_prelude_simple(right, left, kind.keyword());
                 }
                 (None, None) => {
-                    // Two lists can target the same prelude scalar.
-                    return left == right && prelude::is_member_target(left);
+                    return left == right
+                        && prelude::lookup(left).is_some_and(|shape| {
+                            !shape.is_trait && SimpleType::from_keyword(shape.kind).is_some()
+                        });
                 }
                 _ => return false,
             }

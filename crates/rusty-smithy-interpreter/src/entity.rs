@@ -275,7 +275,7 @@ impl Model {
                 self.traits.get(target),
             )
             .is_ok(),
-            "identifiers" => !self.is_non_string_target(target),
+            "identifiers" => !self.is_non_string_target(owner, target),
             "properties" => {
                 target != UNIT
                     && !self.is_operation_or_io(target)

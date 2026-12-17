@@ -8,8 +8,8 @@ use crate::is_valid_identifier;
 
 impl Parser<'_> {
     pub(super) fn parse_entity(&mut self, service: bool) -> Result<(ShapeKind, usize), ParseError> {
-        self.skip_whitespace(|_| {});
-        let body = self.parse_node(0)?;
+        self.skip_whitespace();
+        let body = self.parse_node(0, false)?;
         let end = body.span.end;
         let mut properties = Vec::new();
         for (key, value) in object(body)? {
