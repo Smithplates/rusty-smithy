@@ -16,6 +16,10 @@ const OUTPUT: &str = "smithy.api#output";
 const PRIVATE: &str = "smithy.api#private";
 const ERROR: &str = "smithy.api#error";
 
+pub(super) fn is_relationship_trait(id: &str) -> bool {
+    matches!(id, INPUT | OUTPUT | ERROR | PRIVATE | TRAIT_ID)
+}
+
 pub(super) fn is_operation(id: &str, declarations: &Declarations<'_>) -> bool {
     declarations
         .get(id)
