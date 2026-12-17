@@ -20,6 +20,9 @@ on separate lines unless noted. `/` separates files.
 | Input | Java | Rust |
 | --- | --- | --- |
 | `structure S { x: T }` with `use b#T` / same with `use c#T`, both strings defined | `Model` error, members differ | `IncompatibleShape` with both names |
+| `structure S { x: X }` / `structure S { x: Y }`, both undefined | `Model` conflict | `IncompatibleShape` and both `UnknownTarget` errors |
+| `operation O {}` / `operation O { errors: [Missing] }` | `Model` conflict | `IncompatibleShape` and `UnknownTarget` |
+| Same unresolved member or error target spelled `X` / `a#X` | Equivalent duplicate note and `Target.UnresolvedShape` | `UnknownTarget` at each reference, no definition conflict |
 | `structure S { z: String a: Integer }` / reversed members | `Model` error | Merge, first order |
 | `map S { value: Integer key: String }` / reversed members | Merge | Merge, first order |
 | `operation O { errors: [A B] }` / reversed errors | Merge, identical JSON in both orders | Merge, first error order |
@@ -62,6 +65,10 @@ always rejects the model. Further graph errors are supplementary.
   that a rename target is unreachable. For `S` renaming `O`'s input `Item`
   alongside an unrelated `P` / `P` with output `Item`, both orders report
   only the conflict on `P`, as does Java.
+  A missing shape or list member also cannot prove a contextual name
+  collision. With resource identifiers `b#Key` and `c#Key` both strings,
+  `b#Key` declared alongside `string P` / `integer P`, Java and Rust report
+  only the conflict on `b#P` in either order.
 - In input order, pack documents with disjoint claims into one pass. Prefer
   uncovered documents next, then fill with compatible earlier files. Stop
   when all documents have participated or after eight passes. Disjoint
