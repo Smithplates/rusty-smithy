@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusty_smithy_ast::{EnumKind, Member, Shape, SimpleType, Target};
 
-use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, prelude};
+use crate::{
+    Diagnostic, DiagnosticKind, Emit, Model, ResolvedMember, ResolvedShape, RootKind, SourceRange,
+    Traits, UNIT, lookup_prelude_root, prelude,
+};
 
 use crate::defaults::ID as DEFAULT;
 
@@ -147,9 +150,13 @@ impl ResolvedShape {
         }
     }
 
-    pub(super) fn is_unexpected_collection_member(&self, name: &str) -> bool {
+    fn is_unexpected_collection_member(&self, name: &str) -> bool {
         let required = self.collection_member_names();
         !required.is_empty() && !required.contains(&name)
+    }
+
+    fn is_invalid_unit_target(&self, target: &str) -> bool {
+        target == UNIT && !matches!(self, Self::Union(_) | Self::Enum(..))
     }
 }
 
@@ -261,14 +268,9 @@ impl Model {
                     format!("{id}${name}"),
                     format!("{id}${earlier}"),
                 )
-            } else if target == crate::UNIT
-                && !matches!(shape, ResolvedShape::Union(_) | ResolvedShape::Enum(..))
-            {
+            } else if shape.is_invalid_unit_target(target) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
-            } else if matches!(shape, ResolvedShape::Map(_))
-                && name == "key"
-                && self.is_non_string_target(id, target)
-            {
+            } else if self.is_invalid_map_key(id, shape, member) {
                 DiagnosticKind::InvalidMapKey(target.clone())
             } else if traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
@@ -289,6 +291,44 @@ impl Model {
             }
         }
         errors
+    }
+
+    // Rejected edges do not create index requirements on either end.
+    pub(super) fn eligible_member_target_kind(
+        &self,
+        id: &str,
+        container: &ResolvedShape,
+        member: &ResolvedMember,
+    ) -> Option<&'static str> {
+        let target = member.target.as_str();
+        if container.is_unexpected_collection_member(&member.name)
+            || container.is_invalid_unit_target(target)
+            || self.is_invalid_map_key(id, container, member)
+        {
+            return None;
+        }
+        let (root, kind) = self
+            .shapes
+            .get(target)
+            .map(|shape| (RootKind::Data, shape.keyword()))
+            .or_else(|| {
+                let namespace = id.split_once('#').map_or("", |(ns, _)| ns);
+                lookup_prelude_root(target, namespace)
+            })?;
+        self.check_member_target(target, Some(root), Some(kind))
+            .ok()?;
+        Some(kind)
+    }
+
+    fn is_invalid_map_key(
+        &self,
+        id: &str,
+        container: &ResolvedShape,
+        member: &ResolvedMember,
+    ) -> bool {
+        matches!(container, ResolvedShape::Map(_))
+            && member.name == "key"
+            && self.is_non_string_target(id, &member.target)
     }
 
     // Unknown targets are already diagnosed during resolution.

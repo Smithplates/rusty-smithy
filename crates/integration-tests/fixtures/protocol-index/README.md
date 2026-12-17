@@ -40,3 +40,6 @@ refresh it.
   exclusivity validation is outside #37.
 - `service.smithy` reaches an unindexed union through a list. Java calls
   it "Structure" in the diagnostic and ignores `Unreachable`.
+- Rust skips missing-index checks on rejected member edges, including
+  structure members targeting `Unit` or dedicated operation input/output.
+  Java reports those target errors separately and can also report missing indexes.

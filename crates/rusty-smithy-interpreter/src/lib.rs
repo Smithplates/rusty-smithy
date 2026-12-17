@@ -353,14 +353,19 @@ fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Op
     if declarations.contains_key(id) {
         return Some(RootKind::Data);
     }
+    lookup_prelude_root(id, namespace).map(|(root, _)| root)
+}
+
+fn lookup_prelude_root(id: &str, namespace: &str) -> Option<(RootKind, &'static str)> {
     prelude::lookup(id)
         .filter(|shape| shape.is_visible_from(namespace))
         .map(|shape| {
-            if shape.is_trait {
+            let root = if shape.is_trait {
                 RootKind::Trait
             } else {
                 RootKind::Data
-            }
+            };
+            (root, shape.kind)
         })
 }
 

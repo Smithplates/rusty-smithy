@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusty_smithy_ast::{MAX_INLINE_DEPTH, Member, ShapeKind, SpannedText, Target};
+use rusty_smithy_ast::{MAX_INLINE_DEPTH, Member, SpannedText, Target};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, ImportBinding, MetadataValue, Model,
@@ -30,24 +30,8 @@ impl<'a> Resolver<'a, '_> {
             || lookup_root(&id, namespace, self.declarations),
             |import| import.kind,
         );
-        let traits = self.model.traits.get(&id);
-        let kind = if matches!(root, Some(RootKind::Trait))
-            || traits.is_some_and(|values| values.contains_key("smithy.api#trait"))
-        {
-            DiagnosticKind::TraitTarget(id.clone())
-        } else if self.model.is_mixin(&id) {
-            DiagnosticKind::MixinTarget(id.clone())
-        } else if root.is_none() {
-            DiagnosticKind::UnknownTarget(id.clone())
-        } else if self.declarations.get(&id).is_some_and(|d| {
-            matches!(
-                d.shape.kind,
-                ShapeKind::Operation(_) | ShapeKind::Service(_) | ShapeKind::Resource(_)
-            )
-        }) || operation::is_io(traits)
-        {
-            DiagnosticKind::InvalidMemberTarget(id.clone())
-        } else {
+        let keyword = self.declarations.get(&id).map(|d| d.shape.kind.keyword());
+        let Err(kind) = self.model.check_member_target(&id, root, keyword) else {
             return Ok(Some(id));
         };
         emit(Diagnostic {
@@ -165,6 +149,30 @@ impl<'a> Resolver<'a, '_> {
             );
         }
         Ok((Some(id), aggregate))
+    }
+}
+
+impl Model {
+    // The resolver has declarations, while later checks have effective shapes.
+    pub(super) fn check_member_target(
+        &self,
+        id: &str,
+        root: Option<RootKind>,
+        keyword: Option<&str>,
+    ) -> Result<(), DiagnosticKind> {
+        if matches!(root, Some(RootKind::Trait)) || self.has_trait_definition(id) {
+            Err(DiagnosticKind::TraitTarget(id.into()))
+        } else if self.is_mixin(id) {
+            Err(DiagnosticKind::MixinTarget(id.into()))
+        } else if root.is_none() {
+            Err(DiagnosticKind::UnknownTarget(id.into()))
+        } else if matches!(keyword, Some("operation" | "service" | "resource"))
+            || operation::is_io(self.traits.get(id))
+        {
+            Err(DiagnosticKind::InvalidMemberTarget(id.into()))
+        } else {
+            Ok(())
+        }
     }
 }
 
