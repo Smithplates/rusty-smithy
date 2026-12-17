@@ -81,6 +81,13 @@ Java accepts `= client, server`, `= CLIENT, SERVER i` and projected
 negation of `!= other` for both. With `i`, `client` and `CLIENT` count
 as one alternative.
 
+For a missing error, Rust checks local filters and their alternatives once
+per legal value on that endpoint. `:is([trait|error=client], [trait|error=server])`
+therefore covers both values. Neither scalar has a `foo` field, so
+`[trait|error|foo ?= false]` also holds. Java `4a9450b` accepts both selectors
+on resolved client and server errors. Other traits may contribute fields
+to `(values)`. Recovery does not carry a value assumption across an edge.
+
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
 mismatches, such as a wrong member name on an unresolved member.

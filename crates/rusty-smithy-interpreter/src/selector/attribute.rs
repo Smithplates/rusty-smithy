@@ -24,11 +24,10 @@ enum Part<'a> {
     PartialId(Option<&'a str>),
     Text(&'a str),
     UnknownText,
-    ErrorValue,
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
-    PartialTraits(Option<&'a str>),
+    PartialTraits(Option<(&'a str, &'a str)>),
     Node(&'a Value),
     Length(usize),
 }
@@ -50,7 +49,6 @@ impl Part<'_> {
                 out.push(Self::Length(id.chars().count()));
             }
             (Self::PartialTraits(Some(_)), Length) => out.push(Self::PositiveLength),
-            (Self::ErrorValue, Length) => out.push(Self::Length("client".len())),
             (Self::PartialTraits(None) | Self::PartialId(_) | Self::UnknownText, Length) => {
                 out.push(Self::UnknownLength);
             }
@@ -76,12 +74,12 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::PartialTraits(Some(id)), Keys) => out.push(Self::Id(id)),
-            (Self::PartialTraits(Some(id)), key)
+            (Self::PartialTraits(Some((id, _))), Keys) => out.push(Self::Id(id)),
+            (Self::PartialTraits(Some((id, value))), key)
                 if matches!(key, Values)
                     || matches!(key, Name(name) if id == *name || id.strip_prefix("smithy.api#") == Some(*name)) =>
             {
-                out.push(Self::ErrorValue);
+                out.push(Self::Text(value));
             }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -113,7 +111,27 @@ impl Part<'_> {
 }
 
 impl Attribute<'_> {
-    pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
+    fn selects_error(&self) -> bool {
+        use Segment::Name;
+        matches!(
+            self.path.as_slice(),
+            [Name("trait"), Name("error" | crate::operation::ERROR), ..]
+        )
+    }
+
+    pub(super) fn error_match(&self, vertex: &Vertex<'_>, error: &str) -> Option<bool> {
+        let matched = self.matches(vertex, Some(error));
+        // Other traits can supply additional keys, values and fields.
+        if !matched
+            && matches!(self.path.as_slice(), [Segment::Name("trait"), ..])
+            && !self.selects_error()
+        {
+            return None;
+        }
+        Some(matched)
+    }
+
+    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> bool {
         use Segment::Name;
 
         let id = match &vertex.id {
@@ -130,9 +148,10 @@ impl Attribute<'_> {
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
             [Name("trait"), rest @ ..] => {
-                let traits = vertex
-                    .traits
-                    .map_or(Part::PartialTraits(vertex.required_trait), Part::Traits);
+                let traits = vertex.traits.map_or(
+                    Part::PartialTraits(vertex.required_trait.zip(error)),
+                    Part::Traits,
+                );
                 (Some(traits), rest)
             }
             [Name("service"), Name("version"), rest @ ..] => (vertex.version.map(Part::Text), rest),
@@ -173,6 +192,7 @@ impl Attribute<'_> {
         // Incomplete trait maps cannot establish absence of an optional trait.
         if vertex.traits.is_none()
             && matches!(self.path.as_slice(), [Name("trait"), ..])
+            && !(vertex.required_trait.is_some() && self.selects_error())
             && parts.is_empty()
             && self.operator == "?="
         {
@@ -194,7 +214,6 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) => false,
-                Part::ErrorValue => self.compare("client") && self.compare("server"),
                 Part::PartialId(_) | Part::UnknownText | Part::UnknownLength | Part::PositiveLength => match self.operator {
                     ">" | ">=" if matches!(part, Part::PositiveLength) => self.compare("1"),
                     // All alternatives can fail only if they equal the same possible value.
