@@ -211,6 +211,10 @@ impl<'a> Parser<'a> {
                     && Effect::of(&arg.steps) == Effect::Exclusion
             };
             match step {
+                // Keep the inner endpoint witnesses when negating an exclusion.
+                Step::Not(arg) if Effect::of(&arg.selector.steps) == Effect::Exclusion => {
+                    result.push(Self::miss(arg.selector));
+                }
                 Step::Test(mut args) if args.len() == 1 && can_lift(&args[0].selector) => {
                     result.extend(args.remove(0).selector.steps);
                 }
