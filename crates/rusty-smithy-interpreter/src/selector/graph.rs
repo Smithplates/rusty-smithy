@@ -1309,6 +1309,15 @@ mod tests {
             "unfiltered starts have no eligible resource operation edges"
         );
         assert_eq!(
+            *select("> operation <-[operation]- service", &[]),
+            BTreeSet::from([valid.ids["example#S"]])
+        );
+        assert_eq!(
+            initialized(),
+            0,
+            "the forward wildcard's type filter rejects every resource edge"
+        );
+        assert_eq!(
             *select(
                 "resource[id|name=R000] -[resource]-> resource[id|name=R001]",
                 &[]

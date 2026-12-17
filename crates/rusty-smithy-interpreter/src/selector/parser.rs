@@ -35,10 +35,32 @@ impl Effect {
 }
 
 impl Step<'_> {
+    fn has_positive_error_gate(&self) -> bool {
+        match self {
+            Self::Attribute(attr) => attr.reads_error_value(),
+            Self::Test(arg) | Self::In(arg) => arg.steps.needs_error_choices(false),
+            Self::Union(arms) => arms
+                .iter()
+                .flat_map(|arm| &arm.steps)
+                .any(Self::has_positive_error_gate),
+            _ => false,
+        }
+    }
+
     fn effect(&self) -> Effect {
         match self {
             Self::Not(arg) if arg.steps.needs_error_choices(false) => Effect::Exclusion,
-            Self::Union(arms) => Effect::of(arms.iter().flat_map(|arm| &arm.steps)),
+            Self::Union(arms) => {
+                let mut steps = arms.iter().flat_map(|arm| &arm.steps);
+                let effect = Effect::of(steps.clone());
+                if effect == Effect::Exclusion && steps.any(Self::has_positive_error_gate) {
+                    // Lifting this union would reclassify its positive
+                    // guards as ordinary, possibly satisfiable exclusions.
+                    Effect::Filter
+                } else {
+                    effect
+                }
+            }
             _ if self.is_filter() => Effect::Filter,
             _ => Effect::Traversal,
         }
@@ -243,11 +265,10 @@ impl<'a> Parser<'a> {
     }
 
     fn selector(position: usize, mut steps: Vec<Step<'a>>) -> Selector<'a> {
-        // Apply the immediate type filter before reaching a reverse scope.
-        // A service discarded by the filter never needs a scope check.
+        // Apply an immediate type filter before initializing or checking a scope.
         let mut next_kind = None;
         for step in steps.iter_mut().rev() {
-            if let Step::Neighbor(true, _, kind) = step {
+            if let Step::Neighbor(_, _, kind) = step {
                 *kind = next_kind;
             }
             next_kind = match step {

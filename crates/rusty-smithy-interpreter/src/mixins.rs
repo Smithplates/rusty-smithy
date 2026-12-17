@@ -17,7 +17,7 @@ use crate::{
 };
 
 mod local;
-pub(super) use local::{LocalMixins, Occurrences};
+pub(super) use local::{DefaultGroup, DefaultOwner, LocalMixins, Occurrences};
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
