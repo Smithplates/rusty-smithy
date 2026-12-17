@@ -148,6 +148,15 @@ pub(super) fn is_private_from(traits: &Traits, target: &str, owner: &str) -> boo
 }
 
 impl Model {
+    fn add_inherited_traits(&mut self, target: impl Into<String>, inherited: Traits) {
+        if !inherited.is_empty() {
+            let local = self.traits.entry(target.into()).or_default();
+            for (name, value) in inherited {
+                let _ = local.entry(name).or_insert(value);
+            }
+        }
+    }
+
     // Operation and data targets depend on effective input, output and error traits.
     pub(super) fn inherit_shape_traits(&mut self, ordered: &[&str], parents: &Parents) {
         for &id in ordered {
@@ -160,12 +169,7 @@ impl Model {
                     inherit_traits(&mut inherited, values);
                 }
             }
-            if !inherited.is_empty() {
-                let local = self.traits.entry(id.into()).or_default();
-                for (name, value) in inherited {
-                    let _ = local.entry(name).or_insert(value);
-                }
-            }
+            self.add_inherited_traits(id, inherited);
         }
     }
 
@@ -282,13 +286,7 @@ impl Model {
             _ => {}
         }
         for (target, inherited) in member_traits {
-            if inherited.is_empty() {
-                continue;
-            }
-            let values = self.traits.entry(target).or_default();
-            for (name, value) in inherited {
-                let _ = values.entry(name).or_insert(value);
-            }
+            self.add_inherited_traits(target, inherited);
         }
         Ok(())
     }
