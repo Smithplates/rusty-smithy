@@ -2,7 +2,7 @@
 
 use rusty_smithy_ast::{NodeKind, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue, Model, assemble, assemble_with_diagnostics,
+    DiagnosticKind as Kind, MetadataValue, Model, Severity, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -73,6 +73,93 @@ fn matches_java_blob_warning_without_losing_model() {
         from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
         assembled
     );
+}
+
+#[test]
+fn reports_blob_warning_before_inherited_mismatch() {
+    let source = "$version: \"2.0\"\nnamespace demo\n@default(\"AA==\") blob B\n\
+                  structure S { a: B = \"!\"\n}";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("blob", &doc)]);
+    assert!(report.model.is_none());
+    let [warning, mismatch] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected a warning and a mismatch: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(warning.kind, Kind::InvalidBlobEncoding("demo#S$a".into()));
+    assert_eq!(warning.severity(), Severity::Warning);
+    assert_eq!(mismatch.kind, Kind::DefaultMismatch("demo#S$a".into()));
+    assert_eq!(mismatch.severity(), Severity::Error);
+    assert_eq!(warning.primary, mismatch.primary);
+    assert_eq!(&source[warning.primary.span.clone()], "\"!\"");
+    assert!(warning.related.is_none());
+    assert_eq!(
+        &source[mismatch.related.as_ref().unwrap().span.clone()],
+        "@default(\"AA==\")"
+    );
+
+    let valid = model(&source.replace("\"!\"", "null"));
+    assert_eq!(
+        assemble(&[("blob", &doc)]).unwrap_err().span,
+        warning.primary.span
+    );
+    let json = to_json_ast(&valid).unwrap();
+    let invalid = json.replace(
+        "\"smithy.api#default\":null",
+        "\"smithy.api#default\":\"!\"",
+    );
+    assert!(
+        from_json_ast(&invalid)
+            .unwrap_err()
+            .contains(&mismatch.kind.to_string())
+    );
+}
+
+#[test_case("a: D = Missing\n}"; "assignment")]
+#[test_case("@default(Missing) a: D }"; "annotation")]
+#[test_case("a: D }\napply S$a @default(Missing)"; "apply")]
+fn unresolved_member_default_does_not_report_missing_override(body: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace demo\n@default(\"demo#Missing\") string D\n\
+         structure S {{ {body}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("defaults", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected only the unresolved value: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownTraitValueTarget("demo#Missing".into())
+    );
+    assert_eq!(&source[error.primary.span.clone()], "Missing");
+}
+
+#[test]
+fn checks_effective_override_after_failed_default_application() {
+    let source = "$version: \"2.0\"\nnamespace demo\n@default(\"demo#Missing\") string D\n\
+                  structure S { @default(Missing) a: D = \"different\"\n}";
+    let doc = parse_document(source).unwrap();
+    let report = assemble_with_diagnostics(&[("defaults", &doc)]);
+    assert!(report.model.is_none());
+    let [error, mismatch] = report.diagnostics.as_slice() else {
+        panic!(
+            "expected resolution and mismatch findings: {:?}",
+            report.diagnostics
+        );
+    };
+    assert_eq!(
+        error.kind,
+        Kind::UnknownTraitValueTarget("demo#Missing".into())
+    );
+    assert_eq!(mismatch.kind, Kind::DefaultMismatch("demo#S$a".into()));
+    assert_eq!(&source[mismatch.primary.span.clone()], "\"different\"");
 }
 
 #[test_case(DATA; "assignments and apply")]
