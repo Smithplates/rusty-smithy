@@ -138,6 +138,52 @@ fn enum_value_conflict_origins(definition: &str, extra: &str, primary: &str, rel
     assert_eq!(&base[other.span.clone()], related);
 }
 
+#[test_case("enum E with [Bad] { @custom A }"; "local member")]
+#[test_case("@mixin enum Base { A }\nenum E with [Base Bad] {}\napply E$A @custom"; "valid sibling supplies member")]
+fn rejected_mixin_preserves_inferred_enum_conflict(body: &str) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [enumValue]) structure custom {{}}\n@mixin structure Bad {{}}\n{body}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("enum", &doc)]);
+    let [bad, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        bad.kind,
+        DiagnosticKind::MixinKind("example.traits#Bad".into())
+    );
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#E$A".into(),
+            pairs: vec![(
+                "example.traits#custom".into(),
+                "smithy.api#enumValue".into()
+            )],
+        }
+    );
+    assert_eq!(&source[conflict.primary.span.clone()], "@custom");
+    let member = source.find("A }").unwrap();
+    assert_eq!(conflict.related.as_ref().unwrap().span, member..member + 1);
+}
+
+#[test_case("enum E { @custom A = Missing\n}", DiagnosticKind::UnknownTraitValueTarget; "unresolved assignment")]
+#[test_case("enum E with [Missing] { @custom A }", DiagnosticKind::UnknownTarget; "unresolved parent")]
+#[test_case("@mixin enum Base with [Missing] { A }\nenum E with [Base] {}\napply E$A @custom", DiagnosticKind::UnknownTarget; "unresolved ancestor")]
+fn uncertain_enum_value_suppresses_inferred_conflict(
+    body: &str,
+    expected: fn(String) -> DiagnosticKind,
+) {
+    let source = format!("{HEADER}@trait(conflicts: [enumValue]) structure custom {{}}\n{body}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("enum", &doc)]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(error.kind, expected("example.traits#Missing".into()));
+}
+
 #[test]
 fn detects_incompatibility_after_inheritance() {
     let source = format!(
@@ -2451,7 +2497,7 @@ fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_late
     let report = assemble_with_diagnostics(&files);
     let kinds: Vec<_> = report.diagnostics.iter().map(|d| d.kind.clone()).collect();
     let unresolved = DiagnosticKind::UnknownTraitValueTarget("example.traits#Missing".into());
-    let expected = match marker {
+    let mut expected = match marker {
         "output" => vec![
             DiagnosticKind::InvalidMemberTarget("example.traits#T".into()),
             unresolved,
@@ -2462,6 +2508,18 @@ fn relationship_presence_requires_resolvable_trait_values(marker: &str, has_late
         ],
         _ => vec![unresolved],
     };
+    let trait_id = format!("smithy.api#{marker}");
+    if has_later_marker {
+        expected.push(DiagnosticKind::TraitConflict {
+            target: "example.traits#T".into(),
+            trait_id: trait_id.clone(),
+        });
+    }
+    expected.push(DiagnosticKind::UnknownTraitField(
+        "example.traits#T".into(),
+        trait_id,
+        "$.extra".into(),
+    ));
     assert_eq!(kinds, expected);
     assert_eq!(
         assemble(&files).unwrap_err(),
