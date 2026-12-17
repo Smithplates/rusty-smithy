@@ -12,7 +12,7 @@ use crate::{
     indexes::{IDX, is_constructible_trait},
     operation, prelude,
     reconcile::{MixinRejections, Rejections},
-    schema::CONSTRAINTS,
+    schema::{CONSTRAINTS, GapNodes},
     traits::{Origin, Relationships},
 };
 
@@ -166,7 +166,7 @@ pub(super) fn index<'a, E>(
     })?;
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
-    let _ = index_members(&ordered, parents, declarations, false, |_, _| true);
+    let _ = index_members(&ordered, parents, declarations, false, |_, _, _| true);
     Ok(ordered)
 }
 
@@ -174,18 +174,24 @@ pub(super) fn inherited_names<'a>(
     parents: &[Parent<'_>],
     declarations: &Declarations<'a>,
     accepted: impl Fn(&str, &str) -> bool,
-) -> HashSet<&'a str> {
+) -> (HashSet<&'a str>, bool) {
     let mut names = HashSet::new();
+    let mut unknown = false;
     for parent in parents {
-        if !parent.cyclic
-            && let Some(base) = declarations.get(parent.id)
-            && accepted(parent.id, base.shape.kind.keyword())
-        {
+        if parent.cyclic {
+            continue;
+        }
+        let Some(base) = declarations.get(parent.id) else {
+            unknown = true;
+            continue;
+        };
+        if accepted(parent.id, base.shape.kind.keyword()) {
+            unknown |= base.has_unknown_ancestor;
             names.extend(base.inherited.iter().copied());
             names.extend(base.members.keys().copied());
         }
     }
-    names
+    (names, unknown)
 }
 
 fn index_members(
@@ -193,17 +199,21 @@ fn index_members(
     parents: &Parents<'_>,
     declarations: &mut Declarations<'_>,
     only_remove: bool,
-    accepted: impl Fn(&str, &str) -> bool,
+    accepted: impl Fn(&str, &str, &Declarations<'_>) -> bool,
 ) -> bool {
     let mut changed = false;
     for &id in ordered {
-        let mut names = inherited_names(&parents[id], declarations, |p, _| accepted(id, p));
+        let (mut names, has_unknown_ancestor) =
+            inherited_names(&parents[id], declarations, |p, _| {
+                accepted(id, p, declarations)
+            });
         if let Some(declaration) = declarations.get_mut(id) {
             if only_remove {
                 names.retain(|name| declaration.inherited.contains(name));
             }
             changed |= declaration.inherited != names;
             declaration.inherited = names;
+            declaration.has_unknown_ancestor = has_unknown_ancestor;
         }
     }
     changed
@@ -266,34 +276,24 @@ pub(super) fn reconcile_members(
     exclusions: &Exclusions,
     state: &Reconciliation<'_, '_>,
 ) -> bool {
-    let mut rejected = HashSet::new();
-    for &id in ordered {
-        for parent in &parents[id] {
-            if let Some(base) = declarations.get(parent.id)
-                && (!matches!(exclusions.get(parent.id), Some(MixinMarker::Valid(_)))
-                    || check_parent(
-                        id,
-                        declarations[id].shape.kind.keyword(),
-                        parent.id,
-                        base.shape.kind.keyword(),
-                        traits.get(parent.id),
-                    )
-                    .is_err())
-            {
-                let _ = rejected.insert((id, parent.id));
-            }
-        }
-    }
-    // Losing inherited privacy can restore an edge. For circular marker
-    // dependencies eventually allow removals only, bounding recovery by slots.
-    (state.rounds != 0 || !rejected.is_empty())
-        && index_members(
-            ordered,
-            parents,
-            declarations,
-            state.only_remove,
-            |id, parent| !rejected.contains(&(id, parent)),
-        )
+    // Losing inherited privacy can restore the last rejected edge on a retry.
+    // Refresh both names and unknown ancestry even when all parents qualify.
+    index_members(
+        ordered,
+        parents,
+        declarations,
+        state.only_remove,
+        |id, parent, declarations| {
+            accepts_parent(
+                id,
+                declarations[id].shape.kind.keyword(),
+                parent,
+                declarations[parent].shape.kind.keyword(),
+                traits.get(parent),
+                exclusions,
+            )
+        },
+    )
 }
 
 #[derive(Default)]
@@ -648,20 +648,25 @@ impl Inheritance<'_> {
         inherited_origins
     }
 }
-fn local_traits(
+pub(super) fn local_traits(
     config: &Value,
+    gaps: &GapNodes,
     is_applied: impl Fn(&str) -> bool,
 ) -> Result<HashSet<String>, String> {
     let Value::Object(config) = config else {
         return Err("expected an object".into());
     };
-    let Some(local) = config.get("localTraits") else {
+    let Some(local) = config
+        .get("localTraits")
+        .filter(|value| !gaps.is_missing(value))
+    else {
         return Ok(HashSet::new());
     };
     let Value::Array(ids) = local else {
         return Err("expected localTraits to be an array".into());
     };
     ids.iter()
+        .filter(|id| !gaps.is_missing(id))
         .map(|id| {
             let Value::String(id) = id else {
                 return Err("localTraits entries must be strings".into());
@@ -685,9 +690,10 @@ impl ValidationSources {
     // A disputed localTraits list affects exports, not checks on the mixin itself.
     pub(super) fn dispute_exports(&mut self, target: &str, markers: Option<(&Value, &Value)>) {
         let lists = markers.and_then(|(first, second)| {
+            let gaps = GapNodes::default();
             Some((
-                local_traits(first, |_| true).ok()?,
-                local_traits(second, |_| true).ok()?,
+                local_traits(first, &gaps, |_| true).ok()?,
+                local_traits(second, &gaps, |_| true).ok()?,
             ))
         });
         let uncertain = self.uncertain_exports.entry(target.into()).or_default();
@@ -704,7 +710,19 @@ pub(super) fn is_private_from(traits: Option<&Traits>, target: &str, namespace: 
         && target.split_once('#').map(|(ns, _)| ns) != Some(namespace)
 }
 
-pub(super) fn check_parent<'a>(
+pub(super) fn accepts_parent(
+    id: &str,
+    keyword: &str,
+    parent: &str,
+    parent_keyword: &str,
+    traits: Option<&Traits>,
+    exclusions: &Exclusions,
+) -> bool {
+    matches!(exclusions.get(parent), Some(MixinMarker::Valid(_)))
+        && check_parent(id, keyword, parent, parent_keyword, traits).is_ok()
+}
+
+fn check_parent<'a>(
     id: &str,
     keyword: &str,
     parent: &str,
@@ -736,7 +754,7 @@ fn mixin_configurations(
         let local = if id.contains('$') {
             Err("@mixin can only be applied to root shapes".into())
         } else {
-            local_traits(config, |key| {
+            local_traits(config, &GapNodes::default(), |key| {
                 applied.contains_key(key) || is_incomplete(id, key)
             })
         };

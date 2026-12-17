@@ -515,12 +515,8 @@ impl Applications {
         {
             let root = match value {
                 ApplicationValue::Complete(value) => value,
-                ApplicationValue::Partial(node)
-                    if !node.malformed && !node.gaps.iter().any(Vec::is_empty) =>
-                {
-                    &node.value
-                }
-                _ => return None,
+                ApplicationValue::Partial(node) => node.known_root()?,
+                ApplicationValue::Failed => return None,
             };
             if !matches!(root, Value::Array(_)) {
                 return Some(&array.origin);
@@ -604,6 +600,16 @@ impl Applications {
                 None
             }
         };
+        if matches!(id.as_str(), IDX | INDEXED)
+            && let Some(root) = partial.as_ref().and_then(LoweredNode::known_root)
+            && let (_, Some(kind)) = classify_application(id, target, root)
+        {
+            diagnostics.push(Diagnostic {
+                kind,
+                primary: location.clone(),
+                related: None,
+            });
+        }
         let items = match (&*value, &partial) {
             (ApplicationValue::Complete(Value::Array(items)), _)
             | (
@@ -746,21 +752,26 @@ impl Applications {
         // The index pass only sees the retained value.
         if matches!(id.as_str(), IDX | INDEXED) {
             let (constructible, error) = classify_application(&id, &target, &evidence.node.value);
-            let location = evidence.origin.first;
             if constructible {
                 let conflicts = if id == IDX {
                     &mut sources.conflicting_indexes
                 } else {
                     &mut sources.conflicting_policies
                 };
-                conflicts.entry(target).or_default().push(location.clone());
+                conflicts
+                    .entry(target.clone())
+                    .or_default()
+                    .push(evidence.origin.first.clone());
             }
             if let Some(kind) = error {
                 diagnostics.push(Diagnostic {
                     kind,
-                    primary: location,
+                    primary: evidence.origin.first,
                     related: None,
                 });
+            } else if id == INDEXED {
+                // The protocol pass checks object constructibility, not its fields.
+                sources.evidence.push((target, id, evidence));
             }
         } else if let Value::Array(items) = &evidence.node.value
             && let Some(array) = self
