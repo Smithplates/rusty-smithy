@@ -95,6 +95,7 @@ fn rejects_case_insensitive_prelude_declaration_in_serialization(id: &str) {
     let model = Model {
         shapes: [(id.to_owned(), ResolvedShape::Simple(SimpleType::String))].into(),
         metadata: std::collections::BTreeMap::new(),
+        traits: std::collections::BTreeMap::new(),
     };
     assert_eq!(to_json_ast(&model).unwrap_err(), expected);
     assert_eq!(to_idl(&model).unwrap_err(), expected);
@@ -129,22 +130,19 @@ fn resolves_private_data_in_defining_namespace(import: &str, target: &str) {
     assert_eq!(assemble(&[(name, &document)]).unwrap(), model);
 }
 
-#[test_case("smithy.api", "TraitDiffRule", true; "private in defining namespace")]
-#[test_case("example", "TraitDiffRule", false; "private outside defining namespace")]
-#[test_case("smithy.api", "required", false; "trait in defining namespace")]
-fn enforces_prelude_target_visibility_in_json(namespace: &str, target: &str, valid: bool) {
+#[test_case("smithy.api", "TraitDiffRule", None; "private in defining namespace")]
+#[test_case("example", "TraitDiffRule", Some("unknown target smithy.api#TraitDiffRule for example#Record$value"); "private outside defining namespace")]
+#[test_case("smithy.api", "required", Some("trait smithy.api#required cannot be a data target for smithy.api#Record$value"); "trait in defining namespace")]
+fn enforces_prelude_target_visibility_in_json(namespace: &str, target: &str, error: Option<&str>) {
     let json = format!(
         r#"{{"smithy":"2.0","shapes":{{"{namespace}#Record":{{"type":"structure","members":{{"value":{{"target":"smithy.api#{target}"}}}}}}}}}}"#
     );
     let result = from_json_ast(&json);
-    if valid {
+    if let Some(expected) = error {
+        assert_eq!(result.unwrap_err(), expected);
+    } else {
         let model = result.unwrap();
         assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
-    } else {
-        assert_eq!(
-            result.unwrap_err(),
-            format!("unknown target smithy.api#{target} for {namespace}#Record$value")
-        );
     }
 }
 

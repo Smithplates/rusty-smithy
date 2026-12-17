@@ -49,10 +49,9 @@ definitions and general model validation are deferred.
 
 Both entry points run the same passes. `assemble` stops at the first
 finding, including warnings, and preserves `AssemblyError` formatting.
-`assemble_with_diagnostics` visits declarations globally, then imports
-and shapes per file, then metadata globally. Each pass follows input file
-and syntax order, with depth-first node traversal. First declarations and
-imports remain bound on collisions. Invalid metadata values do not
+`assemble_with_diagnostics` reports declaration findings globally, then each
+file's imports followed by its syntax findings in source order, then metadata.
+First declarations and imports remain bound on collisions. Invalid metadata values do not
 participate in merges. Related ranges identify the original binding or value.
 
 As in pinned Java, missing imports warn even when used. An unresolved
@@ -119,8 +118,24 @@ after a valid key suffix separates it from a keyword or number
 An unterminated text block in a shorthand value can split into `""` and a
 multiline quoted key followed by a colon. A closed text block takes precedence.
 Pinned Java rejects the adjacent form and accepts it with a space before the key.
-Until #25, assembly rejects attached documentation, explicit annotations
-and `apply` rather than losing them.
+
+Assembly resolves arguments using the applying file's imports and namespace.
+Omission gives `{}` for structure/map traits, `[]` for list traits and
+`null` otherwise. [Trait conflict resolution](https://smithy.io/2.0/spec/model.html#trait-conflict-resolution)
+concatenates list/set values in input order, coalesces equal values for other
+trait kinds, and links conflicts to the first application. Pinned Java
+concatenates arrays regardless of trait kind, including `document` arrays.
+Check user trait definitions after all applications, since `apply` can supply
+`@trait`. Rejected declarations do not contribute inline traits. Java can
+reconcile compatible duplicate declarations, which this subset rejects.
+Rust reports non-trait uses at each application without merging their values;
+Java can also report a value conflict for such uses.
+Trait selectors and value constraints are deferred to #38.
+
+[JSON AST `apply`](https://smithy.io/2.0/spec/json-ast.html#ast-apply-type)
+entries use the same conflict rules. The decoder merges inline member values
+before external applications. Java uses JSON entry order; the specification
+leaves concatenation order unspecified. Both serializers emit effective traits.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)
   parses a file into deferred operations. An owned AST gives Rust callers

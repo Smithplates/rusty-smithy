@@ -2,12 +2,21 @@
 
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::{ShapeKind, SpannedText};
+use rusty_smithy_ast::SpannedText;
 
-use crate::{Declarations, ImportBinding, RootKind, prelude};
+use crate::{Declarations, ImportBinding, RootKind, SourceRange, prelude};
 
 pub(super) fn is_member_id(id: &str) -> bool {
     id.contains('$')
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Scope<'a> {
+    Metadata,
+    File {
+        namespace: &'a str,
+        imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
+    },
 }
 
 struct ShapeId<'a> {
@@ -23,22 +32,30 @@ impl<'a> ShapeId<'a> {
         Self { root, member }
     }
 
-    fn exists(&self, declarations: &Declarations<'_>) -> bool {
+    fn exists(&self, declarations: &Declarations<'_>, scope: Scope<'_>) -> bool {
         if let Some(shape) = prelude::lookup(self.root) {
-            return shape.is_public
+            let is_visible = match scope {
+                Scope::Metadata => shape.is_public,
+                Scope::File { namespace, .. } => shape.root_kind_from(namespace).is_some(),
+            };
+            return is_visible
                 && self
                     .member
                     .is_none_or(|name| shape.members.iter().any(|member| member.name == name));
         }
-        declarations.get(self.root).is_some_and(|(_, shape)| {
-            self.member.is_none_or(|name| {
-                matches!(
-                    &shape.kind, ShapeKind::Structure { members, .. }
-                        if members.iter().any(|member| member.name.value == name)
-                )
-            })
+        declarations.get(self.root).is_some_and(|declaration| {
+            self.member
+                .is_none_or(|name| declaration.members.contains_key(name))
         })
     }
+}
+
+pub(super) fn member_range(id: &str, declarations: &Declarations<'_>) -> Option<SourceRange> {
+    let id = ShapeId::split(id);
+    let member = id.member?;
+    let declaration = declarations.get(id.root)?;
+    let span = declaration.members.get(member)?;
+    Some(SourceRange::new(declaration.source, span))
 }
 
 pub(super) fn resolve_relative_root<'a>(
@@ -64,12 +81,35 @@ pub(super) fn resolve_relative_root<'a>(
     (local, None, None)
 }
 
-pub(super) fn resolve_metadata(value: &str, declarations: &Declarations<'_>) -> (String, bool) {
-    let id = if value.contains('#') {
-        value.to_owned()
-    } else {
-        ["smithy.api#", value].concat()
+pub(super) fn resolve<'a>(
+    value: &str,
+    scope: Scope<'a>,
+    declarations: &Declarations<'_>,
+) -> (String, bool, Option<&'a SpannedText>) {
+    let Scope::File { namespace, imports } = scope else {
+        let id = if value.contains('#') {
+            value.to_owned()
+        } else {
+            ["smithy.api#", value].concat()
+        };
+        let exists = ShapeId::split(&id).exists(declarations, scope);
+        return (id, exists, None);
     };
-    let exists = ShapeId::split(&id).exists(declarations);
-    (id, exists)
+    let id = ShapeId::split(value);
+    if id.root.contains('#') {
+        return (value.to_owned(), id.exists(declarations, scope), None);
+    }
+    let (mut root, kind, import) = resolve_relative_root(id.root, namespace, imports, declarations);
+    let exists = kind.is_some()
+        && (id.member.is_none()
+            || ShapeId {
+                root: &root,
+                member: id.member,
+            }
+            .exists(declarations, scope));
+    if let Some(member) = id.member {
+        root.push('$');
+        root.push_str(member);
+    }
+    (root, exists, import)
 }

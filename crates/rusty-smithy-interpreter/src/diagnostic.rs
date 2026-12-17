@@ -58,7 +58,7 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Offending syntax.
     pub primary: SourceRange,
-    /// Earlier declaration, import or metadata value when applicable.
+    /// Earlier declaration, import, trait application or metadata value when applicable.
     pub related: Option<SourceRange>,
 }
 
@@ -68,8 +68,6 @@ pub struct Diagnostic {
 pub enum DiagnosticKind {
     /// Standalone documentation without an eligible declaration.
     DanglingDocumentation,
-    /// Trait resolution is not implemented yet.
-    UnsupportedTraits,
     /// Repeated absolute declaration or collision with a built-in shape.
     DuplicateShape(String),
     /// Later import and earlier import with the same local name.
@@ -86,6 +84,23 @@ pub enum DiagnosticKind {
     TraitTarget(String),
     /// Unquoted node reference to an undefined shape or member.
     UnknownMetadataTarget(String),
+    /// Unresolved syntactic shape ID in a trait argument.
+    UnknownTraitValueTarget(String),
+    /// Unknown trait ID.
+    UnknownTrait(String),
+    /// A shape used as a trait without a trait definition.
+    NotATrait(String),
+    /// Missing shape or member in an apply statement.
+    UnknownApplyTarget(String),
+    /// A trait cannot be added to a prelude definition.
+    ImmutablePrelude(String),
+    /// Incompatible applications to the same target.
+    TraitConflict {
+        /// Shape or member that received both applications.
+        target: String,
+        /// Absolute ID of the conflicting trait.
+        trait_id: String,
+    },
     /// Literal key with incompatible metadata values.
     MetadataConflict(String),
 }
@@ -98,7 +113,8 @@ impl Diagnostic {
             DiagnosticKind::UnknownImport(_) | DiagnosticKind::DanglingDocumentation => {
                 Severity::Warning
             }
-            DiagnosticKind::UnknownMetadataTarget(_) => Severity::Danger,
+            DiagnosticKind::UnknownMetadataTarget(_)
+            | DiagnosticKind::UnknownTraitValueTarget(_) => Severity::Danger,
             _ => Severity::Error,
         }
     }
@@ -108,7 +124,6 @@ impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DanglingDocumentation => f.write_str("unattached documentation comment"),
-            Self::UnsupportedTraits => f.write_str("trait assembly is not supported"),
             Self::DuplicateShape(id) => write!(f, "duplicate shape ID {id}"),
             Self::ConflictingImports(id, previous) => {
                 write!(f, "import {id} conflicts with earlier import {previous}")
@@ -121,6 +136,14 @@ impl fmt::Display for DiagnosticKind {
             Self::UnknownTarget(id) => write!(f, "unknown target {id}"),
             Self::TraitTarget(id) => write!(f, "trait definition {id} cannot be a member target"),
             Self::UnknownMetadataTarget(id) => write!(f, "unknown metadata target {id}"),
+            Self::UnknownTraitValueTarget(id) => write!(f, "unknown trait value target {id}"),
+            Self::UnknownTrait(id) => write!(f, "unknown trait {id}"),
+            Self::NotATrait(id) => write!(f, "{id} is not a trait definition"),
+            Self::UnknownApplyTarget(id) => write!(f, "unknown apply target {id}"),
+            Self::ImmutablePrelude(id) => write!(f, "cannot apply traits to prelude shape {id}"),
+            Self::TraitConflict { target, trait_id } => {
+                write!(f, "conflicting trait {trait_id} on {target}")
+            }
             Self::MetadataConflict(key) => write!(f, "metadata conflict for key `{key}`"),
         }
     }
@@ -129,7 +152,10 @@ impl fmt::Display for DiagnosticKind {
 impl From<Diagnostic> for AssemblyError {
     fn from(diagnostic: Diagnostic) -> Self {
         let message = match (&diagnostic.kind, diagnostic.related) {
-            (DiagnosticKind::MetadataConflict(_), Some(first)) => format!(
+            (
+                DiagnosticKind::MetadataConflict(_) | DiagnosticKind::TraitConflict { .. },
+                Some(first),
+            ) => format!(
                 "{}; first defined in {} at bytes {}..{}",
                 diagnostic.kind, first.source, first.span.start, first.span.end
             ),

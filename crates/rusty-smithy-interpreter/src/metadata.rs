@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusty_smithy_ast::{Document, Node, NodeKind, StatementKind};
 
-use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, SourceRange, shape_id};
+use crate::{Declarations, Diagnostic, DiagnosticKind, Emit, Scope, SourceRange, shape_id};
 
-/// A resolved metadata value.
+/// A resolved node in metadata or a trait application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetadataValue {
     /// Decoded text or a resolved absolute shape ID.
@@ -32,33 +32,22 @@ pub(super) fn assemble_metadata<E>(
             let StatementKind::Metadata { key, value } = &statement.kind else {
                 continue;
             };
-            let mut valid = true;
-            let resolved = resolve_node(source, value, shapes, &mut |diagnostic| {
-                valid = false;
-                emit(diagnostic)
-            })?;
-            if !valid {
+            let Some(resolved) = resolve_node(source, value, Scope::Metadata, shapes, emit)? else {
                 // An invalid value cannot establish a definition or cause a conflict.
                 continue;
-            }
+            };
             match metadata.entry(key.value.as_str()) {
                 Entry::Vacant(entry) => {
                     let _ = entry.insert((resolved, source, &value.span));
                 }
                 Entry::Occupied(mut entry) => {
                     let (previous, first_source, first_span) = entry.get_mut();
-                    match (previous, resolved) {
-                        (MetadataValue::Array(previous), MetadataValue::Array(values)) => {
-                            previous.extend(values);
-                        }
-                        (previous, resolved) if are_equal(previous, &resolved) => {}
-                        _ => {
-                            emit(Diagnostic {
-                                kind: DiagnosticKind::MetadataConflict(key.value.clone()),
-                                primary: SourceRange::new(source, &value.span),
-                                related: Some(SourceRange::new(first_source, first_span)),
-                            })?;
-                        }
+                    if !previous.merge(resolved, true) {
+                        emit(Diagnostic {
+                            kind: DiagnosticKind::MetadataConflict(key.value.clone()),
+                            primary: SourceRange::new(source, &value.span),
+                            related: Some(SourceRange::new(first_source, first_span)),
+                        })?;
                     }
                 }
             }
@@ -70,43 +59,75 @@ pub(super) fn assemble_metadata<E>(
         .collect())
 }
 
-fn resolve_node<E>(
+impl MetadataValue {
+    /// Merge applications of the same trait using its Smithy type keyword.
+    ///
+    /// Concatenate list and set arrays. For other values, retain the original
+    /// if both are equal. Return `false` on conflict without changing it.
+    #[must_use]
+    pub fn merge_trait(&mut self, other: Self, kind: &str) -> bool {
+        self.merge(other, matches!(kind, "list" | "set"))
+    }
+
+    /// Concatenate arrays when allowed, otherwise retain equal values. Leave conflicts unchanged.
+    pub(super) fn merge(&mut self, other: Self, concatenate_arrays: bool) -> bool {
+        match (self, other) {
+            (Self::Array(previous), Self::Array(values)) if concatenate_arrays => {
+                previous.extend(values);
+                true
+            }
+            (previous, value) => are_equal(previous, &value),
+        }
+    }
+}
+
+pub(super) fn resolve_node<E>(
     source: &str,
     node: &Node,
+    scope: Scope<'_>,
     shapes: &Declarations<'_>,
     emit: &mut Emit<'_, E>,
+) -> Result<Option<MetadataValue>, E> {
+    let mut valid = true;
+    let value = lower_node(node, &mut |value, span| {
+        let (id, exists, import) = shape_id::resolve(value, scope, shapes);
+        if !exists {
+            valid = false;
+            let kind = match scope {
+                Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
+                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
+            };
+            emit(Diagnostic {
+                kind,
+                primary: SourceRange::new(source, span),
+                related: import.map(|target| SourceRange::new(source, &target.span)),
+            })?;
+        }
+        Ok::<_, E>(id)
+    })?;
+    Ok(valid.then_some(value))
+}
+
+fn lower_node<E>(
+    node: &Node,
+    resolve: &mut impl FnMut(&str, &std::ops::Range<usize>) -> Result<String, E>,
 ) -> Result<MetadataValue, E> {
     Ok(match &node.kind {
         NodeKind::String(value) => MetadataValue::String(value.clone()),
         NodeKind::Number(value) => MetadataValue::Number(value.clone()),
         NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
         NodeKind::Null => MetadataValue::Null,
-        NodeKind::ShapeId(value) => {
-            let (id, exists) = shape_id::resolve_metadata(value, shapes);
-            if !exists {
-                emit(Diagnostic {
-                    kind: DiagnosticKind::UnknownMetadataTarget(id.clone()),
-                    primary: SourceRange::new(source, &node.span),
-                    related: None,
-                })?;
-            }
-            MetadataValue::String(id)
-        }
+        NodeKind::ShapeId(value) => MetadataValue::String(resolve(value, &node.span)?),
         NodeKind::Array(values) => MetadataValue::Array(
             values
                 .iter()
-                .map(|value| resolve_node(source, value, shapes, emit))
+                .map(|value| lower_node(value, resolve))
                 .collect::<Result<_, _>>()?,
         ),
         NodeKind::Object(entries) => MetadataValue::Object(
             entries
                 .iter()
-                .map(|(key, value)| {
-                    Ok((
-                        key.value.clone(),
-                        resolve_node(source, value, shapes, emit)?,
-                    ))
-                })
+                .map(|(key, value)| Ok((key.value.clone(), lower_node(value, resolve)?)))
                 .collect::<Result<_, E>>()?,
         ),
     })

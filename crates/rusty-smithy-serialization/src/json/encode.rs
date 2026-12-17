@@ -1,16 +1,19 @@
+use std::collections::BTreeMap;
+
 use rusty_smithy_ast::SimpleType;
-use rusty_smithy_interpreter::{MetadataValue, Model, ModelVisitor, ResolvedMember};
+use rusty_smithy_interpreter::{MetadataValue, Model, ModelVisitor, ResolvedMember, Traits};
 use serde::{Serialize, Serializer, ser};
 use serde_json::value::RawValue;
 
 use super::{Object, VERSION};
 
 pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
-    crate::validate_model(model)?;
+    crate::validate_model(model, false)?;
     let mut output = JsonModel {
         smithy: VERSION,
         metadata: Object(Vec::new()),
         shapes: Object(Vec::new()),
+        traits: &model.traits,
     };
     model.visit(&mut output)?;
     sort_metadata_keys(&mut output.metadata.0);
@@ -21,8 +24,10 @@ pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
 struct JsonModel<'a> {
     smithy: &'static str,
     #[serde(skip_serializing_if = "is_empty")]
-    metadata: Object<&'a str, JsonMetadata<'a, true>>,
+    metadata: Object<&'a str, JsonNode<'a, true>>,
     shapes: Object<&'a str, JsonShape<'a>>,
+    #[serde(skip)]
+    traits: &'a BTreeMap<String, Traits>,
 }
 
 fn is_empty<K, V>(object: &Object<K, V>) -> bool {
@@ -35,23 +40,45 @@ struct JsonShape<'a> {
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     members: Option<Members<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traits: Option<JsonTraits<'a>>,
 }
 
-struct Members<'a>(&'a [ResolvedMember]);
+struct JsonTraits<'a>(&'a Traits);
 
-impl Serialize for Members<'_> {
+impl Serialize for JsonTraits<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_map(
             self.0
                 .iter()
-                .map(|ResolvedMember { name, target }| (name, JsonMember { target })),
+                .map(|(id, value)| (id, JsonNode::<true>(value))),
         )
+    }
+}
+
+struct Members<'a> {
+    id: &'a str,
+    entries: &'a [ResolvedMember],
+    traits: &'a BTreeMap<String, Traits>,
+}
+
+impl Serialize for Members<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.entries.iter().map(|ResolvedMember { name, target }| {
+            let traits = self
+                .traits
+                .get(&format!("{}${name}", self.id))
+                .map(JsonTraits);
+            (name, JsonMember { target, traits })
+        }))
     }
 }
 
 #[derive(Serialize)]
 struct JsonMember<'a> {
     target: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traits: Option<JsonTraits<'a>>,
 }
 
 impl<'a> ModelVisitor<'a> for JsonModel<'a> {
@@ -63,7 +90,7 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
         value: &'a MetadataValue,
     ) -> Result<(), Self::Error> {
         super::check_key(key)?;
-        self.metadata.0.push((key, JsonMetadata(value)));
+        self.metadata.0.push((key, JsonNode(value)));
         Ok(())
     }
 
@@ -73,6 +100,7 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
             JsonShape {
                 kind: kind.keyword(),
                 members: None,
+                traits: self.traits.get(id).map(JsonTraits),
             },
         ));
         Ok(())
@@ -87,7 +115,12 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
             id,
             JsonShape {
                 kind: "structure",
-                members: Some(Members(members)),
+                members: Some(Members {
+                    id,
+                    entries: members,
+                    traits: self.traits,
+                }),
+                traits: self.traits.get(id).map(JsonTraits),
             },
         ));
         Ok(())
@@ -95,9 +128,9 @@ impl<'a> ModelVisitor<'a> for JsonModel<'a> {
 }
 
 // Only JSON input uses the raw decoder; IDL has no reserved object keys.
-pub(crate) struct JsonMetadata<'a, const CHECK_KEYS: bool>(pub(crate) &'a MetadataValue);
+pub(crate) struct JsonNode<'a, const CHECK_KEYS: bool>(pub(crate) &'a MetadataValue);
 
-impl<const CHECK_KEYS: bool> Serialize for JsonMetadata<'_, CHECK_KEYS> {
+impl<const CHECK_KEYS: bool> Serialize for JsonNode<'_, CHECK_KEYS> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             MetadataValue::String(value) => serializer.serialize_str(value),
