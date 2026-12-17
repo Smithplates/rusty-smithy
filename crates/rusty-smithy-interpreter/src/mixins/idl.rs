@@ -139,8 +139,7 @@ impl IdlSelection<'_> {
         for diagnostic in self.diagnostics {
             emit(diagnostic)?;
         }
-        model.inherit_members(&self.selected, origins);
-        super::index_selected_members(&self.selected, declarations);
+        model.inherit_members(&self.selected, origins, Some(declarations));
         check_effective_target_visibility(
             model,
             declarations,

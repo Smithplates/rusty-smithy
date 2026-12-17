@@ -85,53 +85,73 @@ pub(super) fn index<'a, E>(
     // `apply` and syntactic references can name an inherited member before
     // its traits and target have been resolved.
     for &id in &ordered {
-        index_members(
-            id,
+        let names = inherited_member_origins(
             distinct_parents(&parents[id]).map(|(_, parent)| parent.as_str()),
             declarations,
+            |_, _| true,
         );
+        if let Some(declaration) = declarations.get_mut(id) {
+            declaration.inherited = names;
+        }
     }
     Ok(ordered)
 }
 
-pub(super) fn index_selected_members(
-    selected: &[SelectedParents<'_>],
-    declarations: &mut Declarations<'_>,
-) {
-    for selection in selected {
-        index_members(
-            selection.id,
-            selection.parents.iter().copied(),
-            declarations,
-        );
-    }
-}
-
-fn index_members<'a>(
-    id: &'a str,
-    parents: impl Iterator<Item = &'a str>,
-    declarations: &mut Declarations<'_>,
-) {
+fn inherited_member_origins<'d, 'p>(
+    parents: impl Iterator<Item = &'p str>,
+    declarations: &Declarations<'d>,
+    includes: impl Fn(&'p str, &str) -> bool,
+) -> BTreeMap<&'d str, (&'d str, &'d rusty_smithy_ast::Member)> {
     let mut names = BTreeMap::new();
     for parent in parents {
         if let Some(base) = declarations.get(parent) {
-            names.extend(
-                base.inherited
-                    .iter()
-                    .map(|(&name, &location)| (name, location)),
-            );
             names.extend(
                 base.shape
                     .kind
                     .members()
                     .iter()
-                    .map(|m| (m.name.value.as_str(), (base.source, m))),
+                    .map(|m| (m.name.value.as_str(), (base.source, m)))
+                    .chain(base.inherited.iter().map(|(&name, &origin)| (name, origin)))
+                    .filter(|&(name, _)| includes(parent, name)),
             );
         }
     }
-    if let Some(declaration) = declarations.get_mut(id) {
-        declaration.inherited = names;
+    names
+}
+
+fn index_effective_members(
+    selection: &SelectedParents<'_>,
+    local: &[ResolvedMember],
+    suppliers: &HashMap<&str, &str>,
+    declarations: &mut Declarations<'_>,
+) {
+    let mut names = inherited_member_origins(
+        selection.parents.iter().copied(),
+        declarations,
+        |parent, name| {
+            suppliers
+                .get(name)
+                .is_none_or(|&supplier| supplier == parent)
+        },
+    );
+    let unresolved: BTreeSet<_> = local
+        .iter()
+        .filter(|field| field.target.is_empty())
+        .map(|field| field.name.as_str())
+        .collect();
+    let Some(declaration) = declarations.get_mut(selection.id) else {
+        return;
+    };
+    for member in declaration.shape.kind.members() {
+        let name = member.name.value.as_str();
+        // A local redeclaration is the origin for descendants unless its target failed.
+        if !unresolved.contains(name)
+            && let Some(origin) = names.get_mut(name)
+        {
+            *origin = (declaration.source, member);
+        }
     }
+    declaration.inherited = names;
 }
 
 enum ParentError<'a> {
@@ -208,11 +228,11 @@ fn select_shape<'a, 'm, 'o, E>(
         selection.parents.push(parent.as_str());
         inherited_traits.overlay(parent, inheritable(values), origins);
         for field in fields {
-            select_member(&mut slots, &mut members, field, &is_unresolved);
+            let _ = select_member(&mut slots, &mut members, field, &is_unresolved);
         }
     }
     for field in local {
-        select_member(&mut slots, &mut members, field, &is_unresolved);
+        let _ = select_member(&mut slots, &mut members, field, &is_unresolved);
     }
     let members = members
         .into_iter()
@@ -227,13 +247,17 @@ fn select_member<'a>(
     members: &mut Vec<&'a ResolvedMember>,
     field: &'a ResolvedMember,
     is_unresolved: impl Fn(&str) -> bool,
-) {
+) -> bool {
     let slot = *slots.entry(&field.name).or_insert(members.len());
     if slot == members.len() {
         members.push(field);
-    } else if is_unresolved(&members[slot].target) {
+    } else if is_unresolved(&members[slot].target) || members[slot].target == field.target {
+        // An agreeing declaration supplies the later origin without moving the slot.
         members[slot] = field;
+    } else {
+        return false;
     }
+    true
 }
 
 pub(super) struct TraitOrigins<'a> {
@@ -399,7 +423,7 @@ impl Model {
             }
         }
         self.traits.extend(inherited);
-        self.inherit_members(&selected, &mut origins);
+        self.inherit_members(&selected, &mut origins, None);
         Ok(())
     }
 
@@ -407,14 +431,20 @@ impl Model {
         &mut self,
         selected: &[SelectedParents<'_>],
         origins: &mut TraitOrigins<'_>,
+        mut declarations: Option<&mut Declarations<'_>>,
     ) {
         for selection in selected {
-            self.inherit(selection, origins);
+            self.inherit(selection, origins, declarations.as_deref_mut());
         }
         self.infer_enum_values();
     }
 
-    fn inherit(&mut self, selection: &SelectedParents<'_>, origins: &mut TraitOrigins<'_>) {
+    fn inherit(
+        &mut self,
+        selection: &SelectedParents<'_>,
+        origins: &mut TraitOrigins<'_>,
+        declarations: Option<&mut Declarations<'_>>,
+    ) {
         let id = selection.id;
         let local = &self.shapes[id];
         let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
@@ -422,6 +452,7 @@ impl Model {
         let mut errors = BTreeSet::new();
         let mut service = ResolvedService::default();
         let mut slots = HashMap::new();
+        let mut suppliers = HashMap::new();
         for &parent in &selection.parents {
             let base = &self.shapes[parent];
             if let ResolvedShape::Operation(operation) = base {
@@ -430,7 +461,11 @@ impl Model {
                 service.overlay(base);
             }
             for field in base.members() {
-                select_member(&mut slots, &mut fields, field, str::is_empty);
+                if select_member(&mut slots, &mut fields, field, str::is_empty)
+                    && declarations.is_some()
+                {
+                    let _ = suppliers.insert(field.name.as_str(), parent);
+                }
                 let source = format!("{parent}${}", field.name);
                 let target = format!("{id}${}", field.name);
                 let values = self.traits.get(&source);
@@ -453,8 +488,11 @@ impl Model {
                 }
             }
         }
+        if let Some(declarations) = declarations {
+            index_effective_members(selection, local.members(), &suppliers, declarations);
+        }
         for field in local.members() {
-            select_member(&mut slots, &mut fields, field, str::is_empty);
+            let _ = select_member(&mut slots, &mut fields, field, str::is_empty);
         }
         let mut fields: Vec<_> = fields.into_iter().cloned().collect();
         // Preserve the slot for diagnostics without treating a disputed target as resolved.

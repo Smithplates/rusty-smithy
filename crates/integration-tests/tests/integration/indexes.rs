@@ -510,6 +510,74 @@ fn missing_inherited_index_points_at_defining_file(parents: &str, expected_sourc
     );
 }
 
+#[test_case("data#Good broken#Bad", "", Some(("bad", "broken")), "good", "$id"; "unresolved later parent")]
+#[test_case("broken#Bad data#Good", "", Some(("bad", "broken")), "good", "$id"; "unresolved earlier parent")]
+#[test_case("data#Nested", "@mixin structure Nested with [Good broken#Bad] {}", Some(("bad", "broken")), "good", "$id"; "transitive recovery")]
+#[test_case("data#Nested", "@mixin structure Nested with [Good] {id: Missing}", Some(("nested", "data")), "good", "$id"; "transitive unresolved local override")]
+#[test_case("data#Nested", "@mixin structure Nested with [Good] {id: Key}", None, "nested", "id"; "transitive agreeing local override")]
+#[test_case("data#Good data#Agree", "", None, "agree", "id"; "agreeing later parent")]
+#[test_case("data#Agree data#Good", "", None, "good", "$id"; "reversed agreeing parents")]
+fn diagnostics_follow_effective_member_origin(
+    parents: &str,
+    nested: &str,
+    unknown: Option<(&str, &str)>,
+    expected_source: &str,
+    token: &str,
+) {
+    let record = format!(
+        "namespace api\nstructure S with [{parents}] {{ @smithy.protocols#idx(1) value: String }}"
+    );
+    let good = "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
+                @mixin structure Good for R {$id}";
+    let agree = "namespace data\n@mixin structure Agree {id: Key}";
+    let bad = "namespace broken\n@mixin structure Bad {id: Missing}";
+    let nested_source = format!("namespace data\n{nested}");
+    let mut sources = vec![
+        ("idx", IDX),
+        ("record", &record),
+        ("good", good),
+        ("agree", agree),
+    ];
+    if unknown.is_some_and(|(file, _)| file == "bad") {
+        sources.push(("bad", bad));
+    }
+    if !nested.is_empty() {
+        sources.push(("nested", &nested_source));
+    }
+    let parsed: Vec<_> = sources
+        .iter()
+        .map(|&(name, source)| (name, parse_document(source).unwrap()))
+        .collect();
+    let files: Vec<_> = parsed.iter().map(|(name, doc)| (*name, doc)).collect();
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let source = |file| sources.iter().find(|(name, _)| *name == file).unwrap().1;
+    let locations = if let Some((file, namespace)) = unknown {
+        let (error, rest) = report.diagnostics.split_first().unwrap();
+        assert_eq!(
+            error.kind,
+            DiagnosticKind::UnknownTarget(format!("{namespace}#Missing"))
+        );
+        assert_eq!(error.primary.source, file);
+        assert_eq!(&source(file)[error.primary.span.clone()], "Missing");
+        rest
+    } else {
+        &report.diagnostics
+    };
+    let [privacy, index] = locations else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        privacy.kind,
+        DiagnosticKind::PrivateTarget("data#Key".into())
+    );
+    assert_eq!(index.kind, DiagnosticKind::MissingIndex("api#S$id".into()));
+    let start = source(expected_source).rfind(token).unwrap();
+    assert_eq!(privacy.primary.source, expected_source);
+    assert_eq!(privacy.primary.span, start..start + token.len());
+    assert_eq!(index.primary, privacy.primary);
+}
+
 #[test_case(false, "@idx(1)", None; "consumer apply completes inherited service closure")]
 #[test_case(false, "@idx(2)", Some(("@idx(2)", DiagnosticKind::IndexGap("example#Request$name".into(), 1, 1))); "consumer apply locates inherited member gap")]
 #[test_case(false, "", Some(("name", DiagnosticKind::MissingIndex("example#Request$name".into()))); "indexed service checks inherited operation")]
