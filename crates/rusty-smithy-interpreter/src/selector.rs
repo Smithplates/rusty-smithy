@@ -233,6 +233,7 @@ struct Group<'a> {
 struct RootCache {
     seeds: OnceCell<Rc<Matches>>,
     filtered: OnceCell<Rc<Matches>>,
+    possible: OnceCell<Rc<Matches>>,
 }
 
 enum Step<'a> {
@@ -605,7 +606,7 @@ impl Graph<'_> {
     fn select(&self, selector: &Selector<'_>, mut current: Rc<Matches>) -> Rc<Matches> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
         if !stream.is_empty() {
-            current = Rc::new(variables::evaluate(self, stream, &current));
+            current = Rc::new(variables::evaluate(self, stream, &current, None));
         }
         self.apply_steps(tail, current)
     }
@@ -970,7 +971,7 @@ impl Graph<'_> {
                     layers.push(Layer::Root(root, inputs, states.clone()));
                     layers.extend(self.error_layers(states, &arg.steps, evidence, fixed, goal));
                 } else {
-                    let seeds = cache.seeds.get_or_init(|| self.all(arg));
+                    let seeds = self.root_seeds(arg, cache, evidence);
                     states.extend(seeds.iter().map(|&i| (i, None)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
                 }
@@ -1198,7 +1199,7 @@ impl Graph<'_> {
                 current = union_outputs(local.into_iter());
             }
             Step::Root(root, arg, cache) => {
-                let seed = cache.seeds.get_or_init(|| self.all(arg));
+                let seed = self.root_seeds(arg, cache, Evidence::Definite);
                 if !seed.is_empty() {
                     drop(fixed.insert(Seed::Root(*root), Rc::clone(seed)));
                 }
@@ -1217,6 +1218,37 @@ impl Graph<'_> {
             local: current,
             fixed,
         }
+    }
+
+    fn root_seeds<'a>(
+        &self,
+        arg: &Selector<'_>,
+        cache: &'a RootCache,
+        evidence: Evidence,
+    ) -> &'a Rc<Matches> {
+        if evidence == Evidence::Definite {
+            return cache.seeds.get_or_init(|| self.all(arg));
+        }
+        cache.possible.get_or_init(|| {
+            let starts = 0..self.root_count;
+            if arg.stream_len == 0 {
+                self.resolve_errors(
+                    starts.map(|i| (i, None)).collect(),
+                    &arg.steps,
+                    Goal::Set,
+                    evidence,
+                    None,
+                )
+                .collect()
+            } else {
+                Rc::new(variables::evaluate(
+                    self,
+                    &arg.steps,
+                    &starts.collect(),
+                    Some(evidence),
+                ))
+            }
+        })
     }
 
     fn all(&self, selector: &Selector<'_>) -> Rc<Matches> {
