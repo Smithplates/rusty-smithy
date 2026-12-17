@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use rusty_smithy_parser::is_valid_number;
@@ -21,10 +22,13 @@ const PATTERN: &str = "smithy.api#pattern";
 const RANGE: &str = "smithy.api#range";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
+type CompiledPattern = Result<regress::Regex, regress::Error>;
+
 #[derive(Default)]
 pub(super) struct ValidationCache<'a> {
-    patterns: HashMap<&'a str, Result<regress::Regex, regress::Error>>,
+    patterns: HashMap<&'a str, Rc<CompiledPattern>>,
     // Key by trait node identity; the model is immutable during a pass.
+    pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     enum_values: HashMap<*const Value, HashSet<&'a str>>,
     prelude_definitions: HashMap<(&'static str, *const Value), bool>,
     bounds: HashMap<(&'static str, *const Value), Option<Bounds<'a>>>,
@@ -205,7 +209,7 @@ impl Model {
         }
         if id == PATTERN
             && let Value::String(pattern) = value
-            && let Err(error) = visitor.cache.compile_pattern(pattern)
+            && let Err(error) = visitor.cache.compile_pattern(value, pattern)
         {
             let reason = format!("$: invalid pattern {pattern:?}: {error}");
             visitor.invalid(reason)?;
@@ -442,8 +446,8 @@ pub(super) fn constraint_error<'a>(
             {
                 return Some(ConstraintError::Violation(reason));
             }
-            if let Some(Value::String(pattern)) = effective(PATTERN)
-                && let Ok(regex) = cache.compile_pattern(pattern)
+            if let Some(node @ Value::String(pattern)) = effective(PATTERN)
+                && let Ok(regex) = cache.compile_pattern(node, pattern)
                 && regex
                     .find_from_ucs2(&text.encode_utf16().collect::<Vec<_>>(), 0)
                     .next()
@@ -492,10 +496,17 @@ fn base64_len(text: &str) -> Option<usize> {
 }
 
 impl<'a> ValidationCache<'a> {
-    fn compile_pattern(&mut self, pattern: &'a str) -> &Result<regress::Regex, regress::Error> {
-        self.patterns.entry(pattern).or_insert_with(|| {
-            regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), "")
-        })
+    fn compile_pattern(&mut self, node: &'a Value, pattern: &'a str) -> &CompiledPattern {
+        self.pattern_nodes
+            .entry(std::ptr::from_ref(node))
+            .or_insert_with(|| {
+                Rc::clone(self.patterns.entry(pattern).or_insert_with(|| {
+                    Rc::new(regress::Regex::from_unicode(
+                        pattern.encode_utf16().map(u32::from),
+                        "",
+                    ))
+                }))
+            })
     }
 
     fn enum_wire_values(&mut self, definitions: &'a Value) -> Option<&HashSet<&'a str>> {

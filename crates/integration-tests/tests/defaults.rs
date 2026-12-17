@@ -66,6 +66,7 @@ fn rejects_constrained_default(body: &str) {
 #[test_case("@enum([])", r#""bad""#, "string", "enum", "length min 1"; "empty deprecated enum")]
 #[test_case(r#"@enum([{name: "OK"}])"#, r#""bad""#, "string", "enum", "missing required member value"; "missing deprecated enum wire value")]
 #[test_case(r#"@enum([{value: "ok", name: true}])"#, r#""bad""#, "string", "enum", ".name: expected string"; "malformed deprecated enum name")]
+#[test_case(r#"@pattern("[")"#, r#""x""#, "string", "pattern", "invalid pattern"; "malformed pattern")]
 fn malformed_constraint_reports_only_trait_error(
     annotation: &str,
     value: &str,
@@ -343,6 +344,40 @@ fn applies_effective_constraints(body: &str) {
         from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
         assembled
     );
+}
+
+#[test_case("x"; "shared pattern accepts repeated defaults and member override")]
+#[test_case("z"; "shared pattern rejects a late default")]
+fn checks_repeated_defaults_against_shared_pattern(last: &str) {
+    let pattern = format!("^x$|^[{}]$", "a".repeat(128 * 1024));
+    let mut source = format!(
+        "$version: \"2.0\"\nnamespace a\n@pattern(\"{pattern}\") string T\nstructure S {{\n"
+    );
+    for i in 0..256 {
+        writeln!(source, "m{i}: T = \"x\"").unwrap();
+    }
+    write!(
+        source,
+        "@pattern(\"{pattern}\") same: T = \"x\"\n@pattern(\"^y$\") other: T = \"y\"\n\
+         last: T = \"{last}\"\n}}"
+    )
+    .unwrap();
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("constraints", &doc)]);
+    if last == "x" {
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let assembled = report.model.unwrap();
+        assert_eq!(
+            from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+            assembled
+        );
+    } else {
+        assert!(report.model.is_none());
+        assert!(matches!(report.diagnostics.as_slice(), [d]
+                if matches!(&d.kind, Kind::DefaultConstraint(id, reason)
+                    if id == "a#S$last" && reason == &format!("does not match pattern {pattern:?}"))
+                    && &source[d.primary.span.clone()] == "\"z\""));
+    }
 }
 
 #[test_case("max", "1", "-Infinity", "Infinity"; "positive infinity exceeds shared maximum")]
