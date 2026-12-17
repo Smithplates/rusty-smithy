@@ -125,7 +125,7 @@ fn matches_java_errors(name: &str, first: &str, event: &str) {
 #[test_case("union U { item: String Item: Integer }", "Item", "case-insensitive member ID collision: a#U$Item"; "case only union collision")]
 #[test_case("structure S { item: String Item: Integer }", "Item", "case-insensitive member ID collision: a#S$Item"; "case only structure collision")]
 #[test_case("list Rows { member: String }\nunion rows { alt: String }", "rows", "case-insensitive shape ID collision: a#rows and a#Rows"; "case only root collision")]
-#[test_case("union U { next: A }\nstructure A { @required item: Empty }\nunion Empty {}", "Empty", "union a#Empty requires at least one member"; "empty union is not recursive")]
+#[test_case("union U { next: A again: U }\nstructure A { @required item: Empty }\nunion Empty {}", "Empty", "union a#Empty requires at least one member"; "empty union suppresses recursion cascade")]
 #[test_case("string PreLUDE\nlist L { member: Prelude }", "Prelude", "unknown target"; "references keep exact casing")]
 #[test_case("union U { next: String }\napply U$Next @documentation(\"text\")", "U$Next", "unknown apply target a#U$Next"; "apply keeps exact casing")]
 #[test_case("union U { @default(\"x\") next: String }", "next", "smithy.api#default cannot apply to a#U$next"; "union member default")]

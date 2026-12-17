@@ -104,7 +104,7 @@ impl Model {
                 return Err(kind);
             }
         }
-        if let Some(id) = self.invalid_recursions(&HashMap::new()).first() {
+        if let Some(id) = self.invalid_recursions().first() {
             return Err(DiagnosticKind::InvalidRecursion((*id).to_owned()));
         }
         Ok(())
@@ -115,17 +115,7 @@ impl Model {
         aggregates: &[(&str, Aggregate<'_>)],
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        // Named members retain rejected IDs for local diagnostics, not graph edges.
-        let rejected_members = aggregates
-            .iter()
-            .filter_map(|(_, aggregate)| match &aggregate.definition {
-                Some((id, Origin::Named(_, rejected))) if !rejected.is_empty() => {
-                    Some((id.as_str(), rejected.as_slice()))
-                }
-                _ => None,
-            })
-            .collect();
-        let recursive = self.invalid_recursions(&rejected_members);
+        let recursive = self.invalid_recursions();
         for (source, aggregate) in aggregates {
             self.check_aggregate(source, aggregate, &recursive, emit)?;
         }
@@ -294,7 +284,7 @@ impl Model {
             .map(|_| target)
     }
 
-    fn invalid_recursions(&self, rejected_members: &HashMap<&str, &[usize]>) -> BTreeSet<&str> {
+    fn invalid_recursions(&self) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
         let mut pending_unions = BTreeSet::new();
@@ -302,8 +292,6 @@ impl Model {
         let mut terminating = Vec::new();
         'shapes: for (id, shape) in &self.shapes {
             let id = id.as_str();
-            let rejected = rejected_members.get(id).copied().unwrap_or_default();
-            let is_rejected = |index| rejected.binary_search(&index).is_ok();
             match shape {
                 ResolvedShape::List(fields) | ResolvedShape::Map(fields) => {
                     let name = if matches!(shape, ResolvedShape::List(_)) {
@@ -311,9 +299,7 @@ impl Model {
                     } else {
                         "value"
                     };
-                    if let Some((index, field)) =
-                        fields.iter().enumerate().find(|(_, m)| m.name == name)
-                        && !is_rejected(index)
+                    if let Some(field) = fields.iter().find(|m| m.name == name)
                         && matches!(
                             self.user_data_target(&field.target),
                             Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
@@ -324,9 +310,8 @@ impl Model {
                 }
                 ResolvedShape::Structure(_) => {
                     let mut count = 0;
-                    for (index, (field, traits)) in self.members_with_traits(id, shape).enumerate()
-                    {
-                        if is_rejected(index) || !is_required(traits) {
+                    for (field, traits) in self.members_with_traits(id, shape) {
+                        if !is_required(traits) {
                             continue;
                         }
                         match self.user_data_target(&field.target) {
@@ -350,13 +335,11 @@ impl Model {
                     terminating.push(id);
                 }
                 ResolvedShape::Union(fields) => {
-                    for (index, field) in fields.iter().enumerate() {
-                        if is_rejected(index)
-                            || !matches!(
-                                self.user_data_target(&field.target),
-                                Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
-                            )
-                        {
+                    for field in fields {
+                        if !matches!(
+                            self.user_data_target(&field.target),
+                            Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
+                        ) {
                             terminating.push(id);
                             continue 'shapes;
                         }
