@@ -225,7 +225,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         self.ordered.push((file.source, aggregate));
     }
 
-    fn repeated_inherited_names(
+    fn repeat_names(
         &self,
         file: &FileResolver<'_, 'a>,
         id: &str,
@@ -449,9 +449,9 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         }
         if self.alternate_files.contains(&file.file_index) {
             let raw = file.state.scope().parents(shape, self.declarations);
-            return Some(self.repeated_inherited_names(file, id, shape, &raw));
+            return Some(self.repeat_names(file, id, shape, &raw));
         }
-        parents.map(|raw| self.repeated_inherited_names(file, id, shape, raw))
+        parents.map(|raw| self.repeat_names(file, id, shape, raw))
     }
 
     fn reserve(

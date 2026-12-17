@@ -46,7 +46,6 @@ pub(super) struct Parent<'a> {
 
 pub(super) fn unique_parents(raw: &BTreeMap<String, Vec<String>>) -> Parents<'_> {
     raw.iter()
-        .filter(|(_, parents)| !parents.is_empty())
         .map(|(id, parents)| {
             let edges = distinct(parents, |_| false);
             (id.as_str(), edges)
@@ -1182,6 +1181,9 @@ impl Model {
     ) -> Result<(), Kind> {
         let overrides = self.prepare_mixin_replay(parents)?;
         let mut parents = unique_parents(parents);
+        // Empty lists detach consumers on replay. Local provider schedules
+        // still need parentless mixins as leaves.
+        parents.retain(|_, edges| !edges.is_empty());
         let ordered = order(&mut parents, |_, parent| {
             Err(Kind::MixinCycle(parent.id.into()))
         })?;
@@ -1431,11 +1433,9 @@ impl Model {
                 if !field.target.is_empty()
                     && let Err(kind) = Self::check_inherited_target(id, field, is_private)
                 {
-                    let member = format!("{parent}${}", field.name);
-                    let _ = inheritance.inaccessible.insert(member);
-                    if !is_elided(&field.name)
-                        || private_elisions.insert((&field.name, &field.target))
-                    {
+                    let name = &field.name;
+                    let _ = inheritance.inaccessible.insert(format!("{parent}${name}"));
+                    if !is_elided(name) || private_elisions.insert((name, &field.target)) {
                         report(position, kind, None)?;
                     }
                     continue;
