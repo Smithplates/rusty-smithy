@@ -234,7 +234,7 @@ impl Attribute<'_> {
         {
             return false;
         }
-        if !vertex.has_open_traits() {
+        if vertex.eligible_traits.is_none() {
             return vertex.traits.is_none();
         }
         let map = vertex.traits.as_deref();

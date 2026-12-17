@@ -1798,7 +1798,7 @@ impl Graph<'_> {
             Step::Type(name) => is_kind(self.nodes[i].kind, name),
             Step::Attribute(attr) => attr
                 .matches(self, i, None)
-                .unwrap_or(probe_mixins && self.nodes[i].has_open_traits()),
+                .unwrap_or(probe_mixins && self.nodes[i].eligible_traits.is_some()),
             Step::Test(arg) => arg.test(self, i, Goal::Exists, probe_mixins),
             // Negation exchanges possible and definite witnesses.
             Step::Not(arg) => !arg.test(self, i, Goal::Exists, !probe_mixins),
