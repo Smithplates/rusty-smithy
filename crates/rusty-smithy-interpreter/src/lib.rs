@@ -371,7 +371,9 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         },
         ordered: Vec::new(),
     };
-    resolver.model.inherit_shape_traits(&order, &mixins);
+    mixins::inherit_shape_traits(&mut resolver.model.traits, &order, &mixins, |id| {
+        declarations.get(id).map(|d| d.shape.kind.keyword())
+    });
     applications.check_definitions(&resolver.model, emit)?;
     resolve_shapes(files, bindings, &mut resolver, emit)?;
     let mut model = resolver.model;

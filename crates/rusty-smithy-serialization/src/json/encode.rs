@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 use super::{Object, VERSION};
 
 pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
-    crate::validate_model(model)?;
+    crate::validate_model(model, &[])?;
     let mut output = JsonModel {
         smithy: VERSION,
         metadata: Object(Vec::new()),
