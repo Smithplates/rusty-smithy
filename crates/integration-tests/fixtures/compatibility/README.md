@@ -9,8 +9,11 @@ in both orders. `model.json` is its unmodified JSON AST. The service uses
 tagged metadata, nonascending member indexes and an inline list shared
 between the request map and response. `searchFilters` precedes `query`
 so sorting by either member name or index changes the expected order.
-`1. $query` takes `Label` from the imported 2.0 resource `Query`; the
-resolved JSON stores the explicit target and index.
+`1. $query` takes `Label` from
+the imported 2.0 resource `Query`; the resolved JSON stores the explicit
+target and index. `Catalog` inherits its version from the imported 2.0
+service mixin `Base`. Both writers must retain the mixin reference and
+write the version only on `Base`.
 
 Both implementations read the original inputs in both orders. Rust emits
 explicit Smithy 2.0 declarations. Java writes 2.1 inline syntax. Each hop

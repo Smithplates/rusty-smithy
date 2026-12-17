@@ -3,13 +3,13 @@ metadata signature = #hex "c3 a9"
 
 namespace example.api
 
+use example.types#Base
 use example.types#Label
 use example.types#Query
 use smithy.protocols#indexed
 
 @indexed
-service Catalog {
-    version: "2026-01-01"
+service Catalog with [Base] {
     operations: [Search]
 }
 
