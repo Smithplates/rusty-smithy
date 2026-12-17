@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::rc::Rc;
 
+use rusty_smithy_ast::EnumKind;
+
 use crate::{
-    Declaration, Declarations, DiagnosticKind, Emit, Model, ResolvedShape, ValidationSources,
+    Declaration, Declarations, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange,
+    ValidationSources,
     aggregate::NamedOrigin,
     enums::{ENUM_VALUE, LocalWires, Wire, Wires, wire_key},
     reconcile::{Candidate, ComparisonTarget, MixinRejections, Rejections, sorted_targets},
@@ -51,6 +54,7 @@ pub(crate) struct LocalMixins<'d> {
     enum_order: Vec<Occurrence>,
     enum_groups: HashMap<String, HashMap<usize, usize>>,
     enum_representatives: Vec<Occurrence>,
+    enum_member_groups: HashMap<String, HashMap<String, Vec<usize>>>,
 }
 
 impl<'d> LocalMixins<'d> {
@@ -68,6 +72,21 @@ impl<'d> LocalMixins<'d> {
 
     pub(crate) fn enum_group(&self, id: &str, file: usize) -> Option<usize> {
         self.enum_groups.get(id)?.get(&file).copied()
+    }
+
+    pub(crate) fn enum_member_groups(&self, id: &str, member: &str) -> &[usize] {
+        self.enum_member_groups
+            .get(id)
+            .and_then(|members| members.get(member))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn enum_kind(&self, group: usize) -> EnumKind {
+        let (id, file) = &self.enum_representatives[group];
+        let ResolvedShape::Enum(kind, _) = self.providers[id][file].definition else {
+            unreachable!("scheduled enum");
+        };
+        kind
     }
 
     pub(crate) fn build(
@@ -213,6 +232,15 @@ impl<'d> LocalMixins<'d> {
                 .insert(*file, group);
             if *file < self.enum_representatives[group].1 {
                 self.enum_representatives[group].1 = *file;
+            }
+        }
+        for (group, (id, file)) in self.enum_representatives.iter().enumerate() {
+            let groups = self.enum_member_groups.entry(id.clone()).or_default();
+            for member in self.providers[id][file].definition.members() {
+                let occurrences = groups.entry(member.name.clone()).or_default();
+                if occurrences.last() != Some(&group) {
+                    occurrences.push(group);
+                }
             }
         }
     }
@@ -388,9 +416,20 @@ impl<'d> LocalMixins<'d> {
                 let origin = NamedOrigin::new(declarations[id].shape_for(Some(*file)));
                 let values = model.check_enum(
                     id,
-                    (provider.source, &origin),
                     &sources,
                     scope.complete,
+                    |index, _| {
+                        let name = &provider.definition.members()[index].name;
+                        provider.origins.get(name.as_str()).map_or_else(
+                            || {
+                                SourceRange::new(
+                                    provider.source,
+                                    origin.member_name_span(&provider.definition, Some(index)),
+                                )
+                            },
+                            |(source, span)| SourceRange::new(source, span),
+                        )
+                    },
                     &mut |diagnostic| wires.emit_finding(diagnostic, emit),
                 )?;
                 drop(checked.insert(group, Rc::new(values)));

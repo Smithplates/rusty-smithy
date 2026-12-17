@@ -973,7 +973,7 @@ impl<'a> Context<'a> {
         Rc::clone(cache.emissions[evidence.index()].get_or_init(|| {
             Rc::new(Self::isolated_candidates(
                 graph,
-                graph.root_starts(),
+                graph.roots(),
                 &arg.steps,
                 evidence,
             ))

@@ -1655,10 +1655,10 @@ impl Graph<'_> {
         let starts = if selector.steps.iter().all(Step::is_filter) {
             applications
                 .iter()
-                .filter_map(|&(target, _)| self.ids.get(target).copied())
+                .filter_map(|&(target, _)| self.ids.get(target).map(|&i| self.root_vertex(i)))
                 .collect()
         } else {
-            self.root_starts().collect()
+            self.roots().collect()
         };
         let goal = if self.has_scopes() {
             Goal::TargetSet
@@ -2028,7 +2028,7 @@ impl Graph<'_> {
                 } else if arg.stream_len == 0 {
                     // Ordinary root seeds can negate an uncertain match.
                     // Share the entire continuation under this evidence instead.
-                    states.extend(self.root_starts().map(|i| (i, None)));
+                    states.extend(self.roots().map(|i| (i, None)));
                     layers.push(Layer::Root(root, inputs, states.clone()));
                     layers.extend(
                         self.error_layers(states, &arg.steps, evidence, fixed, goal, plans),
@@ -2380,7 +2380,7 @@ impl Graph<'_> {
                 current = union_outputs(local.into_iter());
             }
             Step::Root(_, arg, _) if matches!(goal, Goal::TargetSet) => {
-                return self.evaluate(arg, Rc::new((0..self.root_count).collect()), goal, evidence);
+                return self.evaluate(arg, Rc::new(self.roots().collect()), goal, evidence);
             }
             Step::Root(root, arg, cache) => {
                 let seed = self.root_seeds(arg, cache, evidence);
@@ -2429,7 +2429,7 @@ impl Graph<'_> {
             if evidence.is_ordinary() && !evidence.probes_mixins() {
                 return self.all(arg, evidence);
             }
-            let starts = self.root_starts();
+            let starts = self.roots();
             if arg.stream_len == 0 {
                 self.resolve_errors(
                     starts.map(|i| (i, None)).collect(),
@@ -2453,7 +2453,7 @@ impl Graph<'_> {
     fn all(&self, selector: &Selector<'_>, evidence: Evidence) -> Rc<Matches> {
         self.select(
             selector,
-            Rc::new(self.root_starts().collect()),
+            Rc::new(self.roots().collect()),
             Goal::Set,
             evidence,
         )

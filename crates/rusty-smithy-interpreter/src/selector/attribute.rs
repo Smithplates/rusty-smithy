@@ -116,6 +116,14 @@ impl<'a> Scope<'a> {
             Part::UnknownText(Some(self.error.len()))
         }
     }
+
+    fn trait_value(self, id: &str, vertex: &'a Vertex<'a>) -> Part<'a> {
+        if id == SYNTHETIC_ENUM {
+            Part::EnumList
+        } else {
+            self.required_value(vertex)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +142,8 @@ enum Part<'a> {
     AtLeast(usize),
     Traits(&'a Vertex<'a>, &'a Traits),
     RequiredTrait(&'a str, &'a Vertex<'a>, Scope<'a>),
+    EnumList,
+    EnumEntry,
     PartialObject,
     UnknownTraits { error_absent: bool },
     UnknownNode,
@@ -223,13 +233,16 @@ impl<'a> Part<'a> {
             (
                 Self::Traits(..)
                 | Self::RequiredTrait(..)
+                | Self::EnumEntry
                 | Self::PartialObject
                 | Self::UnknownTraits { .. }
                 | Self::Node(Value::Object(_)),
                 Segment::Keys | Segment::Values,
             )
             | (Self::Variables(_), Key(_))
-            | (Self::Node(Value::Array(_)), Segment::Values) => Projection::Present,
+            | (Self::Node(Value::Array(_)) | Self::EnumList, Segment::Values) => {
+                Projection::Present
+            }
             (Self::UnknownNode, Segment::Keys | Segment::Values) => Projection::Possible,
             _ => Projection::Absent,
         }
@@ -272,13 +285,20 @@ impl<'a> Part<'a> {
         if let Some((endpoint, value)) = scope.optional_error {
             let identity = std::ptr::from_ref(vertex).cast();
             if *endpoint.get_or_init(|| identity) == identity {
-                return value.map_or(Self::UnknownTraits { error_absent: true }, |_| {
-                    Self::RequiredTrait(ERROR, vertex, scope)
-                });
+                if value.is_some() {
+                    return Self::RequiredTrait(ERROR, vertex, scope);
+                }
+                if vertex.kind != "enum" {
+                    return Self::UnknownTraits { error_absent: true };
+                }
             }
         }
-        Self::UnknownTraits {
-            error_absent: false,
+        if vertex.kind == "enum" {
+            Self::RequiredTrait(SYNTHETIC_ENUM, vertex, scope)
+        } else {
+            Self::UnknownTraits {
+                error_absent: false,
+            }
         }
     }
 
@@ -333,8 +353,65 @@ impl<'a> Part<'a> {
         }
     }
 
+    fn descend_required_trait(
+        id: &'a str,
+        vertex: &'a Vertex<'a>,
+        scope: Scope<'a>,
+        segment: Segment<'_>,
+        out: &mut Vec<Self>,
+        optional: &mut Option<Self>,
+    ) {
+        let extra_enum = vertex.kind == "enum" && id != SYNTHETIC_ENUM;
+        match segment {
+            Segment::Length => out.push(Self::AtLeast(1 + usize::from(extra_enum))),
+            Segment::Keys => {
+                out.push(Self::Id(id));
+                out.extend(extra_enum.then_some(Self::Id(SYNTHETIC_ENUM)));
+                *optional = Some(Self::PartialId(None));
+            }
+            Segment::Values => {
+                out.push(scope.trait_value(id, vertex));
+                out.extend(extra_enum.then_some(Self::EnumList));
+                *optional = Some(Self::UnknownNode);
+            }
+            Key(name)
+                if vertex.kind == "enum"
+                    && matches!(name, SYNTHETIC_ENUM | "enum" | "smithy.api#enum") =>
+            {
+                out.push(Self::EnumList);
+            }
+            Key(name) if id == name || id.strip_prefix("smithy.api#") == Some(name) => {
+                out.push(scope.trait_value(id, vertex));
+            }
+            Key("error" | ERROR)
+                if scope.optional_error.is_some_and(|(endpoint, value)| {
+                    value.is_none() && endpoint.get() == Some(&std::ptr::from_ref(vertex).cast())
+                }) => {}
+            Key(name)
+                if !name.contains('$')
+                    && (vertex.eligible_traits.is_none()
+                        || vertex.may_inherit(&trait_id(None, name))) =>
+            {
+                *optional = Some(Self::unknown_trait_value(name));
+            }
+            _ => {}
+        }
+    }
+
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>, optional: &mut Option<Self>) {
         match (self, segment) {
+            (Self::RequiredTrait(id, vertex, scope), _) => {
+                Self::descend_required_trait(id, vertex, scope, segment, out, optional);
+            }
+            (Self::EnumList, Segment::Values) => out.push(Self::EnumEntry),
+            (Self::EnumEntry, Segment::Length) => out.push(Self::AtLeast(2)),
+            (Self::EnumEntry, Segment::Keys) => {
+                out.extend([Self::Text("name"), Self::Text("value")]);
+                *optional = Some(Self::UnknownText(None));
+            }
+            (Self::EnumEntry, Segment::Values | Key("name" | "value")) => {
+                out.push(Self::NonemptyText);
+            }
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(Self::shape_id(&vertex.id));
             }
@@ -359,7 +436,7 @@ impl<'a> Part<'a> {
                 out.push(Self::AtLeast(minimum.to_string().len()));
             }
             (
-                Self::RequiredTrait(..)
+                Self::EnumList
                 | Self::NonemptyText
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace,
@@ -369,21 +446,6 @@ impl<'a> Part<'a> {
                 Self::UnknownText(None) | Self::PartialObject | Self::UnknownTraits { .. },
                 Segment::Length,
             ) => out.push(Self::AtLeast(0)),
-            (Self::RequiredTrait(id, ..), Segment::Keys) => {
-                // A first key exists, but additional keys can sort before this ID.
-                // Unknown keys are still IDs, not arbitrary object values.
-                out.push(Self::Id(id));
-                *optional = Some(Self::PartialId(None));
-            }
-            (Self::RequiredTrait(_, vertex, scope), Segment::Values) => {
-                out.push(scope.required_value(vertex));
-                *optional = Some(Self::UnknownNode);
-            }
-            (Self::RequiredTrait(id, vertex, scope), Key(name))
-                if id == name || id.strip_prefix("smithy.api#") == Some(name) =>
-            {
-                out.push(scope.required_value(vertex));
-            }
             (Self::PartialId(Some(_)), Key("member")) | (Self::PartialId(None), Key("name")) => {
                 out.push(Self::UnknownIdentifier);
             }
@@ -400,18 +462,13 @@ impl<'a> Part<'a> {
                 *optional = Some(Self::UnknownText(None));
             }
             (Self::UnknownNode, Segment::Length) => *optional = Some(Self::AtLeast(0)),
-            (Self::RequiredTrait(..) | Self::UnknownTraits { .. }, Key(id)) if id.contains('$') => {
-            }
+            (Self::UnknownTraits { .. }, Key(id)) if id.contains('$') => {}
             (Self::UnknownTraits { error_absent: true }, Key("error" | ERROR)) => {}
             (Self::UnknownTraits { .. }, Key(name)) => {
                 *optional = Some(Self::unknown_trait_value(name));
             }
-            (Self::RequiredTrait(_, vertex, _), Key(name)) => {
-                if vertex.eligible_traits.is_none() || vertex.may_inherit(&trait_id(None, name)) {
-                    *optional = Some(Self::unknown_trait_value(name));
-                }
-            }
-            (
+            (Self::EnumEntry, Key("documentation" | "tags" | "deprecated"))
+            | (
                 Self::PartialObject | Self::UnknownTraits { .. } | Self::UnknownNode,
                 Segment::Values | Key(_),
             ) => {
@@ -520,6 +577,8 @@ impl<'a> Part<'a> {
                 }
             }
             Self::Node(Value::Null)
+            | Self::EnumList
+            | Self::EnumEntry
             | Self::PartialId(_)
             | Self::ErrorClass
             | Self::UnknownText(_)
