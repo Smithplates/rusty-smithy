@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::{
     ENUM_VALUE, EntityRef, MetadataValue as Value, Model, ResolvedShape, Traits, prelude,
-    shape_id::ShapeId,
+    shape_id::ShapeId, target::MemberTargetFailure,
 };
 
 use super::{Evidence, is_kind};
@@ -166,6 +166,7 @@ pub(super) struct Graph<'a> {
     pub string_targets: Vec<usize>,
     pub uncertain_edges: BTreeSet<(usize, &'static str, usize)>,
     declared_operations: Vec<(usize, usize)>,
+    rejected_member_edges: Vec<(usize, usize)>,
     missing: Vec<MissingEdge<'a>>,
 }
 
@@ -275,7 +276,7 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        graph.link_declared(recovery.map(|r| r.missing_members));
+        graph.link_declared(recovery.map(|r| r.member_target_failures));
         graph.open_traits(recovery);
         if recovery.is_some_and(|r| r.service.is_none()) {
             for dest in graph.root_count..graph.nodes.len() {
@@ -343,6 +344,7 @@ impl<'a> Graph<'a> {
                     if model
                         .check_relationship(id, edge.role, edge.target, None)
                         .is_err()
+                        || !model.has_lifecycle_traits(edge.role, edge.target)
                     {
                         mark_uncertain(
                             self.ids[id],
@@ -376,6 +378,16 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
+        }
+        if !self.rejected_member_edges.is_empty() {
+            valid
+                .get_or_insert_with(|| self.clone())
+                .uncertain_edges
+                .extend(
+                    self.rejected_member_edges
+                        .iter()
+                        .map(|&(owner, target)| (owner, "", target)),
+                );
         }
         let mut valid = valid?;
         valid.independent = OnceCell::new();
@@ -509,13 +521,14 @@ impl<'a> Graph<'a> {
 
     // Declared edges exist before negation. Their endpoints are reachable
     // through traversal only, never as starting shapes or by ID lookup.
-    fn link_declared(&mut self, missing_members: Option<&'a BTreeMap<String, String>>) {
+    fn link_declared(&mut self, failures: Option<&'a BTreeMap<String, MemberTargetFailure>>) {
         let mut edges = std::mem::take(&mut self.missing);
         let mut data_requirements = BTreeMap::new();
         for edge in &mut edges {
             if edge.target.is_empty()
                 && let VertexId::Known(member) = &self.nodes[edge.owner].id
-                && let Some(target) = missing_members.and_then(|map| map.get(member))
+                && let Some(MemberTargetFailure::Unresolved(target)) =
+                    failures.and_then(|map| map.get(member))
             {
                 edge.target = target;
             }
@@ -543,6 +556,14 @@ impl<'a> Graph<'a> {
                 // Rejected member spellings imply no usable target identity.
                 let dest = self.placeholder(VertexId::Anonymous, kind);
                 self.link(owner, label, dest);
+                if let VertexId::Known(member) = &self.nodes[owner].id
+                    && matches!(
+                        failures.and_then(|map| map.get(member)),
+                        Some(MemberTargetFailure::Rejected)
+                    )
+                {
+                    self.rejected_member_edges.push((owner, dest));
+                }
                 continue;
             }
             // Share a generic data reference with a unique restricted data

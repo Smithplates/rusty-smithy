@@ -276,7 +276,7 @@ impl Model {
         Ok(())
     }
 
-    fn has_lifecycle_traits(&self, role: &str, target: &str) -> bool {
+    pub(crate) fn has_lifecycle_traits(&self, role: &str, target: &str) -> bool {
         let Some(role) = Lifecycle::from_keyword(role) else {
             return true;
         };

@@ -801,7 +801,7 @@ fn check_mixin_markers(
 #[derive(Default)]
 struct ValidationSources {
     inherited: BTreeMap<String, BTreeSet<String>>,
-    missing_members: BTreeMap<String, String>,
+    member_target_failures: BTreeMap<String, target::MemberTargetFailure>,
     origins: traits::Origins,
     incomplete_traits: HashMap<String, HashSet<String>>,
     evidence: Vec<(String, String, traits::TraitEvidence)>,
@@ -1222,7 +1222,8 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             }
             // Settle targets before merging local annotations and independent applies.
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
-            roots.sources.missing_members = std::mem::take(&mut resolver.missing_members);
+            roots.sources.member_target_failures =
+                std::mem::take(&mut resolver.member_target_failures);
             let participating = std::mem::take(&mut resolver.candidates);
             let mut resolution = resolver.finish();
             let (model, _, _, candidates, rejections) = &mut resolution;

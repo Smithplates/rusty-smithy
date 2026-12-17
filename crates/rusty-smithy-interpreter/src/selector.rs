@@ -1467,7 +1467,7 @@ impl Graph<'_> {
     ) -> Rc<Matches> {
         let mut matches = self.typed_targets(selector, steps, applications);
         // Only matches relying on declared service operations need to
-        // survive removal of invalid concrete relationships. Never add
+        // survive removal of rejected relationships. Never add
         // matches created by negation on either reduced graph.
         let select = |graph: &Self| {
             let steps = parser::parse(selector).ok()?;
@@ -2351,7 +2351,7 @@ pub(super) struct Recovery<'a> {
     pub settled_traits: &'a HashMap<String, HashSet<String>>,
     pub unavailable_mixins: &'a BTreeSet<&'a str>,
     pub missing_errors: &'a BTreeMap<String, BTreeSet<String>>,
-    pub missing_members: &'a BTreeMap<String, String>,
+    pub member_target_failures: &'a BTreeMap<String, crate::target::MemberTargetFailure>,
 }
 
 /// Keep selector checks from repeating a more specific application error.
@@ -2399,7 +2399,7 @@ impl Model {
             service,
             settled_traits: &sources.settled_traits,
             missing_errors: &sources.io_uses.missing_errors,
-            missing_members: &sources.missing_members,
+            member_target_failures: &sources.member_target_failures,
             unavailable_mixins: &sources
                 .defaults
                 .incomplete_mixins
@@ -2593,7 +2593,9 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
-    use super::{Evidence, Graph, Model, References, constraint, parser};
+    use super::{Evidence, Goal, Graph, Model, Predicate, References, Witness, constraint, parser};
+    use crate::{ResolvedOperation, ResolvedShape};
+    use std::collections::BTreeMap;
 
     #[test]
     fn broad_reference_selectors_share_a_bounded_output_cache() {
@@ -2624,5 +2626,47 @@ mod tests {
                 drop(graph.all(&steps, Evidence::ORDINARY));
             }
         }
+    }
+
+    #[test]
+    fn conditional_root_witness_cache_keeps_excluded_edge_polarity() {
+        let operation = "example#Read";
+        let model = Model {
+            shapes: BTreeMap::from([(
+                operation.into(),
+                ResolvedShape::Operation(ResolvedOperation {
+                    errors: vec!["example#Missing".into()],
+                    ..ResolvedOperation::default()
+                }),
+            )]),
+            ..Model::default()
+        };
+        let mut graph = Graph::new(&model, None);
+        let owner = graph.ids[operation];
+        let lower = Evidence::ORDINARY;
+        let error = graph
+            .neighbors(owner, false, &["error"], lower)
+            .next()
+            .unwrap();
+        let _ = graph.uncertain_edges.insert((owner, "error", error));
+        let upper = graph.negated_evidence(lower);
+        let state = (owner, None);
+        let predicate = Predicate::new(
+            parser::parse(":root(operation -[error]-> [trait|error=client])").unwrap(),
+        );
+
+        assert!(
+            matches!(predicate.witness(&graph, state, Goal::Exists, upper), Witness::Conditional(pins)
+            if pins.as_slice() == [(error, 0)])
+        );
+        assert!(matches!(
+            predicate.witness(&graph, state, Goal::Exists, lower),
+            Witness::Fail
+        ));
+        assert_eq!(
+            predicate.check(&graph, state, Goal::Exists, lower),
+            Some(false)
+        );
+        assert_eq!(predicate.check(&graph, state, Goal::Exists, upper), None);
     }
 }
