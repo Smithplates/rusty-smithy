@@ -1,23 +1,37 @@
 use base64::prelude::{BASE64_STANDARD, Engine};
 use rusty_smithy_ast::{NodeKind, timestamp};
 
-use super::{Kind, ParseError, Parser};
+use super::{
+    Kind, ParseError, Parser,
+    node::{BlockChoices, NodeContext},
+};
 use crate::lexer::StringTag;
 use crate::literal::raw_content;
 
+pub(super) fn invalid_block_opening(start: usize) -> ParseError {
+    ParseError {
+        span: start..start + 3,
+        message: "raw text block must start with a newline",
+    }
+}
+
 impl Parser<'_> {
-    pub(super) fn parse_tagged_literal(&mut self) -> Result<NodeKind, ParseError> {
+    pub(super) fn parse_tagged_literal(
+        &mut self,
+        position: NodeContext,
+        choices: &mut BlockChoices,
+    ) -> Result<NodeKind, ParseError> {
         let _ = self.advance();
         let name = self.expect(Kind::Identifier, "expected tag name after #")?;
         let tag = StringTag::from_name(&self.source[name.clone()]);
         self.skip_space();
         let start = self.current.span.start;
-        // Only ordinary strings fall back to an empty quoted token at a malformed block opener.
-        if self.current.kind == Kind::Quoted && self.source[start..].starts_with("\"\"\"") {
-            return Err(ParseError {
-                span: start..start + 3,
-                message: "raw text block must start with a newline",
-            });
+        // A tagged block opener requires a newline.
+        if self.source[start..].starts_with("\"\"\"")
+            && !self.split_empty_string(position, choices)
+            && self.current.kind == Kind::Quoted
+        {
+            return Err(invalid_block_opening(start));
         }
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));
@@ -44,7 +58,6 @@ impl Parser<'_> {
                 });
             }
         };
-        let _ = self.advance();
         Ok(value)
     }
 }
@@ -162,7 +175,11 @@ mod tests {
     #[test_case(r#"#timestamp "1970-01-01T00:00:01Z""#, &NodeKind::Number("1".into()); "epoch")]
     fn lowers_tagged_assignment(input: &str, expected: &NodeKind) {
         let source = format!("{{ 1. value: T = {input}\n}}");
-        let (shape, _) = preview(&source).parse_member_shape("structure", 0).unwrap();
+        let (shape, _) = preview(&source)
+            .with_block_choices(|parser, choices| {
+                parser.parse_member_shape("structure", 0, choices)
+            })
+            .unwrap();
         let value = shape.members()[0].default.as_ref().unwrap();
         assert_eq!(&value.kind, expected);
         assert_eq!(&source[value.span.clone()], input);
@@ -178,6 +195,170 @@ mod tests {
             traits[0].value.as_ref().unwrap().kind,
             NodeKind::String(r"^\d+$".into())
         );
+    }
+
+    #[test_case(r#""next""#, "next", ""; "single line")]
+    #[test_case(r#""""#, "", ""; "empty key")]
+    #[test_case(r#""né\"xt""#, "né\"xt", " // note\n"; "escaped key with trivia before colon")]
+    #[test_case("\"\nnext\"", "\nnext", ""; "LF")]
+    #[test_case("\"\r\nnext\"", "\nnext", ""; "CRLF")]
+    fn lowers_empty_tag_before_adjacent_shorthand_key(
+        quoted_key: &str,
+        decoded_key: &str,
+        trivia: &str,
+    ) {
+        check_adjacent_pair(
+            r#"#re"""#,
+            quoted_key,
+            decoded_key,
+            trivia,
+            "0",
+            &NodeKind::Number("0".into()),
+        );
+    }
+
+    fn check_adjacent_pair(
+        empty: &str,
+        quoted_key: &str,
+        decoded_key: &str,
+        trivia: &str,
+        raw: &str,
+        expected: &NodeKind,
+    ) {
+        let source = format!("apply S @example#data(value:{empty}{quoted_key}{trivia}:{raw})");
+        let mut parser = preview(&source);
+        let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
+            panic!("expected apply");
+        };
+        let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+            panic!("expected structured trait");
+        };
+        let [(first, value), (next, second)] = entries.as_slice() else {
+            panic!("expected two entries");
+        };
+        assert_eq!(first.value, "value");
+        assert_eq!(value.kind, NodeKind::String(String::new()));
+        assert_eq!(&source[value.span.clone()], empty);
+        assert_eq!(next.value, decoded_key);
+        assert_eq!(&source[next.span.clone()], quoted_key);
+        assert_eq!(&source[second.span.clone()], raw);
+        assert_eq!(&second.kind, expected);
+    }
+
+    #[test_case("#re", "\n", "foo\n"; "empty regex before block")]
+    #[test_case("#hex", "\r\n", "foo\r\n"; "empty hex before CRLF block")]
+    #[test_case("", "\n", "foo\n"; "ordinary empty string before block")]
+    #[test_case("#re", "\n", "foo: bar\n"; "key-like block after empty regex")]
+    #[test_case("", "\n", "foo: bar\n"; "key-like block after empty string")]
+    #[test_case("#re", "\n", ")\n"; "closing parenthesis inside block")]
+    #[test_case("", "\n", "foo: // text"; "comment text before closing quotes")]
+    #[test_case("#re", "\n", "foo: [// text"; "unmatched bracket and comment in block")]
+    #[test_case("#re", "\n", "foo: \"text"; "unmatched quote in block")]
+    fn adjacent_multiline_key_with_block_value(tag: &str, newline: &str, body: &str) {
+        let empty = format!("{tag}\"\"");
+        let block = format!("\"\"\"{newline}{body}\"\"\"");
+        check_adjacent_pair(
+            &empty,
+            &format!("\"{newline}next\""),
+            "\nnext",
+            "",
+            &block,
+            &NodeKind::String(body.replace("\r\n", "\n")),
+        );
+    }
+
+    #[test_case("#re", "\"next\"", "next"; "regex followed by string")]
+    #[test_case("#hex", "\"\nnext\"", "\nnext"; "hex followed by multiline string")]
+    #[test_case("#b", "\"\"", ""; "binary followed by empty string")]
+    fn empty_tag_before_array_string(tag: &str, quoted: &str, decoded: &str) {
+        let empty = format!("{tag}\"\"");
+        let source = format!("metadata x=[{empty}{quoted}]");
+        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let [first, next] = values.as_slice() else {
+            panic!("expected two values")
+        };
+        assert_eq!(first.kind, NodeKind::String(String::new()));
+        assert_eq!(&source[first.span.clone()], empty);
+        assert_eq!(next.kind, NodeKind::String(decoded.into()));
+        assert_eq!(&source[next.span.clone()], quoted);
+    }
+
+    #[test_case(r#"#re"""a""""b""#, &["", "a", "", "b"]; "empty strings between values")]
+    #[test_case(r##"#re"""a"#b"x""b""##, &["", "a", "eA==", "b"]; "embedded tag without closing delimiter")]
+    #[test_case(r##"#re"""a"#b"""""##, &["", "a", "", ""]; "adjacent empty tag and empty string")]
+    #[test_case("#re\"\"\"\"#b\"x\"\"b\"\"\"", &["", "", "eA==", "b", ""]; "four opening quotes are two empty values")]
+    #[test_case(r##"#re"""a"#b"x", "b""""##, &["", "a", "eA==", "b", ""]; "separator after embedded tag")]
+    #[test_case(r#"#re"""status=" "200" " done""""#, &["", "status=", "200", " done", ""]; "separated values before final empty string")]
+    #[test_case("#re\"\"\"\na\"b\n\"\"\"\n\"\"\"x\"", &["a\"b", "", "x"]; "complete block before adjacent strings")]
+    #[test_case("#re\"\"\"\na\"b\n\"\"\"\n#re\"\"\"\nnext\" \"\"\"\nx: \"y\n\"\"\"", &["a\"b", "", "\nnext", "x: \"y\n"]; "complete block then split tag")]
+    #[test_case("#re\"\"\"\nnext\" \"\"\"\nx: \"y\n\"\"\" #re\"\"\"\na\"b\n\"\"\"\n\"\"\"x\"", &["", "\nnext", "x: \"y\n", "a\"b", "", "x"]; "split tag then complete block")]
+    fn adjacent_empty_strings_between_array_values(input: &str, expected: &[&str]) {
+        let source = format!("metadata x=[{input}]");
+        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let strings: Vec<_> = values
+            .iter()
+            .map(|node| node.string_value().unwrap())
+            .collect();
+        assert_eq!(strings, expected);
+    }
+
+    #[test_case("!\n", ""; "punctuation")]
+    #[test_case("]\n", ""; "closing bracket")]
+    #[test_case("!\n", "0"; "intervening number")]
+    #[test_case("// text", ""; "comment text before closing quotes")]
+    #[test_case("a: \"b\n", ""; "unmatched quote inside later block")]
+    fn multiline_array_string_before_block(body: &str, between: &str) {
+        let source = format!("metadata x=[#re\"\"\"\nnext\" {between} \"\"\"\n{body}\"\"\"]");
+        let NodeKind::Array(values) = preview_metadata(&source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let [empty, next, middle @ .., block] = values.as_slice() else {
+            panic!("expected adjacent strings and a block")
+        };
+        assert_eq!(middle.len(), usize::from(!between.is_empty()));
+        if let Some(number) = middle.first() {
+            assert_eq!(number.kind, NodeKind::Number(between.into()));
+        }
+        assert_eq!(empty.kind, NodeKind::String(String::new()));
+        assert_eq!(next.kind, NodeKind::String("\nnext".into()));
+        assert_eq!(block.kind, NodeKind::String(body.into()));
+    }
+
+    #[test_case(r#"#re"""next""#, "\"\"\"", "raw text block must start with a newline"; "no colon after adjacent string")]
+    #[test_case(r#"#re"""next" other:0"#, "\"\"\"", "raw text block must start with a newline"; "colon beyond next token")]
+    #[test_case("#re\"\"\"\"\"\nnext\":0", "\"\"\"", "raw text block must start with a newline"; "text block cannot be a key")]
+    #[test_case(r#"[#re"""next":0]"#, "\"\"\"", "raw text block must start with a newline"; "quoted key pattern inside array")]
+    #[test_case(r#"#timestamp"""next":0"#, "\"\"", "invalid RFC 3339 timestamp"; "empty timestamp fails at raw string")]
+    fn rejects_invalid_adjacent_shorthand_value(input: &str, token: &str, message: &str) {
+        let prefix = "apply S @example#data(value:";
+        let source = format!("{prefix}{input})");
+        let error = preview(&source).parse_apply().unwrap_err();
+        let start = prefix.len() + input.find(token).unwrap();
+        assert_eq!(error.span, start..start + token.len());
+        assert_eq!(error.message, message);
+    }
+
+    #[test]
+    fn prefers_closed_tagged_block_in_shorthand() {
+        let tagged = "#re\"\"\"\nnext\":0\n\"\"\"";
+        let source = format!("apply S @example#data(value:{tagged})");
+        let mut parser = preview(&source);
+        let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
+            panic!("expected apply");
+        };
+        let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
+            panic!("expected structured trait");
+        };
+        let [(key, value)] = entries.as_slice() else {
+            panic!("expected one entry");
+        };
+        assert_eq!(key.value, "value");
+        assert_eq!(value.kind, NodeKind::String("next\":0".into()));
+        assert_eq!(&source[value.span.clone()], tagged);
     }
 
     #[test]
@@ -339,6 +520,14 @@ mod tests {
     #[test_case("# re \"x\"", " ", "expected tag name after #"; "space before name")]
     #[test_case("#re\n\"x\"", "\n", "expected string after tag"; "newline before quote")]
     #[test_case("[#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed regex block in array")]
+    #[test_case(r#"[#re"""status="200" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with quoted number")]
+    #[test_case(r##"[#re"""status="#b"x"" done"""]"##, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with embedded tag")]
+    #[test_case(r##"[#re"""status="#b""" done"""]"##, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with embedded empty tag")]
+    #[test_case(r##"[#re"""status="#b"x"""]"##, "\"\"\"", "raw text block must start with a newline"; "malformed regex block ending at embedded tag")]
+    #[test_case(r#"[#re"""status="[0-9]" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with character class")]
+    #[test_case(r#"[#re"""status="ns#Shape" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with absolute id")]
+    #[test_case(r#"[#re"""status="{a:[true, false]}" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed regex block with nested values")]
+    #[test_case(r#"[#b"""status="ok" done"""]"#, "\"\"\"", "raw text block must start with a newline"; "malformed binary block with quoted identifier")]
     #[test_case("[String#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed block adjacent to shape ID")]
     #[test_case("[#re \t\"\"\" \rfoo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "bare carriage return after block opener")]
     #[test_case("#re \"x\ry\"", "\"x\ry\"", "invalid raw string literal"; "bare carriage return")]
@@ -362,6 +551,9 @@ mod tests {
         let source = format!("metadata x={input}");
         let error = preview_metadata(&source).unwrap_err();
         assert_eq!(error.message, message);
+        if token == "\"\"\"" {
+            assert_eq!(error.span.start, source.find(token).unwrap());
+        }
         assert_eq!(&source[error.span], token);
     }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::ops::Range;
 
 use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, Target};
@@ -11,6 +11,12 @@ use crate::{
 };
 
 type ShapeOrigin<'a> = (&'a str, &'a Range<usize>);
+
+struct MemberResolution<'a> {
+    fields: Vec<ResolvedMember>,
+    aggregate: Aggregate<'a>,
+    rejected: Vec<usize>,
+}
 
 pub(super) struct Resolver<'a, 'd> {
     declarations: &'d Declarations<'a>,
@@ -50,16 +56,24 @@ impl<'a, 'd> Resolver<'a, 'd> {
         io_uses: &mut operation::IoUses,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let (fields, aggregate, rejected) = self.resolve_members(file, shape, diagnostics);
+        let MemberResolution {
+            fields,
+            aggregate,
+            rejected,
+        } = self.resolve_members(file, shape, diagnostics);
         let definition = match &shape.kind {
             ShapeKind::Operation { properties, .. } => {
                 ResolvedShape::Operation(operation::resolve(
+                    &id,
                     properties,
                     file,
                     io_uses,
                     &mut |id, shape, diagnostics| {
-                        let (fields, aggregate, rejected) =
-                            self.resolve_members(file, shape, diagnostics);
+                        let MemberResolution {
+                            fields,
+                            aggregate,
+                            rejected,
+                        } = self.resolve_members(file, shape, diagnostics);
                         self.insert_shape(
                             file,
                             id,
@@ -107,12 +121,15 @@ impl<'a, 'd> Resolver<'a, 'd> {
         file: &FileResolver<'_, 'a>,
         shape: &'a Shape,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> (Vec<ResolvedMember>, Aggregate<'a>, Vec<usize>) {
+    ) -> MemberResolution<'a> {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
         let mut rejected = Vec::new();
+        let is_structure = matches!(shape.kind, ShapeKind::Structure { .. });
+        let mut names = HashSet::new();
         for (index, member) in members.iter().enumerate() {
+            let duplicate = is_structure && !names.insert(member.name.value.as_str());
             let (target, is_rejected, inline) = if matches!(member.target, Target::EnumValue(_))
                 && !matches!(shape.kind, ShapeKind::Enum { .. })
             {
@@ -122,7 +139,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 self.resolve(file, &member.target, 0, diagnostics)
             };
             aggregate.add_inline(index, inline);
-            if is_rejected {
+            if duplicate || is_rejected {
                 rejected.push(index);
             }
             fields.push(ResolvedMember {
@@ -130,7 +147,11 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 target,
             });
         }
-        (fields, aggregate, rejected)
+        MemberResolution {
+            fields,
+            aggregate,
+            rejected,
+        }
     }
 
     fn reserve(
@@ -151,7 +172,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let related = self
             .declarations
             .get(&previous)
-            .map(|&(index, shape)| (file.files[index].0, &shape.name.span))
+            .map(|declaration| (declaration.source, &declaration.shape.name.span))
             .or_else(|| self.origins.get(&previous).copied());
         Some(Diagnostic {
             kind: DiagnosticKind::DuplicateShape(id.to_owned()),
