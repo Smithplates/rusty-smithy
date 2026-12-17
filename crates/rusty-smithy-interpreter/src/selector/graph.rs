@@ -158,7 +158,7 @@ pub(super) struct Vertex<'a> {
     pub kind: &'static str,
     pub traits: Option<Cow<'a, Traits>>,
     settled_traits: Option<&'a HashSet<String>>,
-    eligible_traits: Option<Rc<HashSet<String>>>,
+    pub(super) eligible_traits: Option<Rc<HashSet<String>>>,
     pub required_trait: Option<&'static str>,
     pub version: Option<&'a str>,
     pub unresolved_member: bool,
@@ -167,10 +167,6 @@ pub(super) struct Vertex<'a> {
 }
 
 impl Vertex<'_> {
-    pub(super) fn has_open_traits(&self) -> bool {
-        self.eligible_traits.is_some()
-    }
-
     pub(super) fn may_inherit(&self, id: &str) -> bool {
         self.eligible_traits
             .as_ref()
@@ -364,7 +360,7 @@ impl<'a> Graph<'a> {
     ) -> impl Iterator<Item = usize> + '_ {
         let candidates: &[usize] = if reverse && self.is_trait_definition(index) {
             &self.open_trait_sources
-        } else if !reverse && self.nodes[index].has_open_traits() {
+        } else if !reverse && self.nodes[index].eligible_traits.is_some() {
             &self.trait_definitions
         } else {
             &[]
