@@ -4,7 +4,8 @@ use rusty_smithy_ast::Shape;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, target::Resolver,
+    SourceRange,
+    target::{MemberTarget, Resolver},
 };
 
 pub(super) enum Binding<'a> {
@@ -16,6 +17,7 @@ pub(super) enum Binding<'a> {
 impl<'a> Binding<'a> {
     pub(super) fn resolve<E>(
         shape: &'a Shape,
+        owner: &str,
         source: &str,
         scope: Scope<'_>,
         declarations: &Declarations<'_>,
@@ -31,13 +33,7 @@ impl<'a> Binding<'a> {
         let kind = if model.is_mixin(&target) {
             Kind::MixinTarget(target)
         } else if matches!(model.shapes.get(&target), Some(ResolvedShape::Resource(_))) {
-            let private = model
-                .traits
-                .get(&target)
-                .is_some_and(|t| t.contains_key("smithy.api#private"));
-            if !private
-                || matches!(scope, Scope::File { namespace, .. } if target.split_once('#').is_some_and(|(ns, _)| ns == namespace))
-            {
+            if !model.is_private_target(&target, owner) {
                 return Ok(Self::Resource(target, &text.span));
             }
             Kind::PrivateResource(target)
@@ -62,20 +58,20 @@ impl<'a> Binding<'a> {
     pub(super) fn target<E>(
         &self,
         resolver: &Resolver<'_, '_>,
+        owner: &str,
         name: &str,
-        inherited: bool,
-        source: &str,
-        span: &Range<usize>,
+        skip_missing: bool,
+        location: (&str, &Range<usize>),
         emit: &mut Emit<'_, E>,
-    ) -> Result<Option<String>, E> {
+    ) -> Result<MemberTarget, E> {
         let (resource, related) = match self {
-            Self::Invalid => return Ok(None),
+            Self::Invalid => return Ok(MemberTarget::Failed(None)),
             Self::Unbound => (None, None),
             Self::Resource(id, binding) => {
                 let Some(ResolvedShape::Resource(resource)) = resolver.model.shapes.get(id) else {
-                    return Ok(None);
+                    return Ok(MemberTarget::Failed(None));
                 };
-                (Some(resource), Some(binding))
+                (Some(resource), Some((id, binding)))
             }
         };
         let identifier = resource.and_then(|r| r.identifiers.get(name));
@@ -85,10 +81,12 @@ impl<'a> Binding<'a> {
                 .declarations
                 .get(target)
                 .map(|d| d.shape.kind.keyword());
-            resolver
-                .model
-                .check_relationship(role, target, kind)
-                .is_ok()
+            related.is_some_and(|(id, _)| {
+                resolver
+                    .model
+                    .check_relationship(id, role, target, kind)
+                    .is_ok()
+            })
         };
         let kind = match (
             identifier.filter(|target| is_eligible("identifiers", target)),
@@ -99,18 +97,29 @@ impl<'a> Binding<'a> {
                 first: a.clone(),
                 second: b.clone(),
             },
-            (Some(target), _) | (_, Some(target)) => return Ok(Some(target.clone())),
-            // Entity validation reports invalid fields at the resource declaration.
-            (None, None) if inherited || identifier.is_some() || property.is_some() => {
-                return Ok(None);
+            (Some(target), _) | (_, Some(target)) => {
+                if !resolver.model.is_private_target(target, owner) {
+                    return Ok(MemberTarget::Resolved(target.clone()));
+                }
+                Kind::PrivateTarget(target.clone())
             }
+            // Entity validation reports invalid fields at the resource declaration.
+            (None, None) if identifier.is_some() || property.is_some() => {
+                return Ok(MemberTarget::Failed(None));
+            }
+            (None, None) if skip_missing => return Ok(MemberTarget::Inherited),
             (None, None) => Kind::MissingElision(name.into()),
         };
+        let private_target = match &kind {
+            Kind::PrivateTarget(target) => Some(target.clone()),
+            _ => None,
+        };
+        let (source, span) = location;
         emit(Diagnostic {
             kind,
             primary: SourceRange::new(source, span),
-            related: related.map(|binding| SourceRange::new(source, binding)),
+            related: related.map(|(_, binding)| SourceRange::new(source, binding)),
         })?;
-        Ok(None)
+        Ok(MemberTarget::Failed(private_target))
     }
 }

@@ -4,7 +4,7 @@ use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, operation, prelude,
+    SourceRange, UNIT, mixins::is_private_from, operation, prelude,
 };
 
 mod closure;
@@ -26,13 +26,9 @@ pub struct ResolvedService {
 }
 
 impl ResolvedService {
-    // Apply parents in declaration order, then the consumer's own properties.
+    // Apply parents in declaration order, then the consumer.
     pub(super) fn overlay(&mut self, later: &Self) {
-        if later
-            .version
-            .as_ref()
-            .is_some_and(|version| !version.is_empty())
-        {
+        if later.version.is_some() {
             self.version.clone_from(&later.version);
         }
         self.operations.extend(later.operations.iter().cloned());
@@ -186,33 +182,58 @@ impl Locations {
         &self,
         model: &Model,
         declarations: &Declarations<'_>,
+        phase: CheckPhase,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        // IDL relationships can name declarations, but not generated inline collections.
-        model.check_entities(
+        let mut report = self.reporter(declarations, emit);
+        model.check_relationships(
+            // IDL relationships can name declarations, but not generated inline collections.
             |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
-            &mut |id, role, target, kind| {
-                let declaration = &declarations[id];
-                let primary = self.0[id]
-                    .get(&(role, target.to_owned()))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        SourceRange::new(declaration.source, &declaration.shape.name.span)
-                    });
-                let related = declarations
-                    .get(target)
-                    .map(|d| SourceRange::new(d.source, &d.shape.name.span));
-                emit(Diagnostic {
-                    kind,
-                    primary,
-                    related,
-                })
-            },
-        )
+            |role| is_resource_field(role) == matches!(phase, CheckPhase::ResourceFields),
+            &mut report,
+        )?;
+        if matches!(phase, CheckPhase::Remaining) {
+            model.check_entity_graph(&mut report)?;
+        }
+        Ok(())
+    }
+
+    fn reporter<'a, E>(
+        &'a self,
+        declarations: &'a Declarations<'_>,
+        emit: &'a mut Emit<'_, E>,
+    ) -> impl FnMut(&str, &'static str, &str, DiagnosticKind) -> Result<(), E> + 'a {
+        move |id, role, target, kind| {
+            let declaration = &declarations[id];
+            let primary = self.0[id]
+                .get(&(role, target.to_owned()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    SourceRange::new(declaration.source, &declaration.shape.name.span)
+                });
+            let related = declarations
+                .get(target)
+                .map(|d| SourceRange::new(d.source, &d.shape.name.span));
+            emit(Diagnostic {
+                kind,
+                primary,
+                related,
+            })
+        }
     }
 }
 
 type Report<'a, E> = dyn FnMut(&str, &'static str, &str, DiagnosticKind) -> Result<(), E> + 'a;
+
+#[derive(Clone, Copy)]
+pub(super) enum CheckPhase {
+    ResourceFields,
+    Remaining,
+}
+
+fn is_resource_field(role: &str) -> bool {
+    matches!(role, "identifiers" | "properties")
+}
 
 impl Model {
     /// Validate service and resource targets, bindings, cycles and contextual names.
@@ -220,15 +241,19 @@ impl Model {
     /// # Errors
     /// Returns the first invalid relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        self.check_entities(
+        let mut report = |_: &str, _, _: &str, kind| Err(kind);
+        self.check_relationships(
             |id| self.shapes.get(id).map(ResolvedShape::keyword),
-            &mut |_, _, _, kind| Err(kind),
-        )
+            |_| true,
+            &mut report,
+        )?;
+        self.check_entity_graph(&mut report)
     }
 
-    fn check_entities<E>(
+    fn check_relationships<E>(
         &self,
         keyword: impl Fn(&str) -> Option<&'static str>,
+        should_check: impl Fn(&'static str) -> bool,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         for (id, shape) in &self.shapes {
@@ -238,16 +263,25 @@ impl Model {
                     && self.is_mixin(id)
                     && let Some(&(role, target)) = relationships.first()
                 {
-                    report(id, role, target, DiagnosticKind::MixinResource(id.clone()))?;
+                    if should_check(role) {
+                        report(id, role, target, DiagnosticKind::MixinResource(id.clone()))?;
+                    }
                     continue;
                 }
                 for (role, target) in relationships {
-                    if let Err(kind) = self.check_relationship(role, target, keyword(target)) {
+                    if should_check(role)
+                        && let Err(kind) =
+                            self.check_relationship(id, role, target, keyword(target))
+                    {
                         report(id, role, target, kind)?;
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    fn check_entity_graph<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         self.check_containment(report)?;
         for (id, shape) in &self.shapes {
             match shape {
@@ -264,6 +298,7 @@ impl Model {
     // During elision the declaration supplies the kind; resolved members are not needed.
     pub(super) fn check_relationship(
         &self,
+        owner: &str,
         property: &'static str,
         target: &str,
         declared_kind: Option<&str>,
@@ -279,6 +314,9 @@ impl Model {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
         };
         let traits = self.traits.get(target);
+        if traits.is_some_and(|traits| is_private_from(traits, target, owner)) {
+            return Err(DiagnosticKind::PrivateTarget(target.into()));
+        }
         let valid = match property {
             "resources" => declared_kind == Some("resource"),
             "errors" => operation::validate_target(

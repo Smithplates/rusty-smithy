@@ -1,6 +1,6 @@
 //! Assembly and semantic validation of Smithy documents.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -123,11 +123,21 @@ impl Model {
 
     fn is_trait_with_declaration(&self, id: &str, is_declared: bool) -> bool {
         prelude::lookup(id).is_some_and(|shape| shape.is_public && shape.is_trait)
-            || is_declared
-                && self
-                    .traits
-                    .get(id)
-                    .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+            || is_declared && self.has_trait_definition(id)
+    }
+
+    fn has_trait_definition(&self, id: &str) -> bool {
+        self.traits
+            .get(id)
+            .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
+    }
+
+    /// Whether the effective traits mark this shape as a mixin.
+    #[must_use]
+    pub fn is_mixin(&self, id: &str) -> bool {
+        self.traits
+            .get(id)
+            .is_some_and(|traits| traits.contains_key(mixins::MIXIN))
     }
 
     /// Visit metadata by key, then user shapes by absolute ID.
@@ -149,15 +159,22 @@ impl Model {
             } else if let Some(entity) = shape.entity() {
                 visitor.visit_entity(id, entity)?;
             } else {
-                let members = MemberIter {
-                    id,
-                    members: shape.members().iter(),
-                    traits: &self.traits,
-                };
-                visitor.visit_aggregate(id, shape.keyword(), members)?;
+                visitor.visit_aggregate(id, shape.keyword(), self.member_iter(id, shape))?;
             }
         }
         Ok(())
+    }
+
+    fn member_iter<'model>(
+        &'model self,
+        id: &'model str,
+        shape: &'model ResolvedShape,
+    ) -> MemberIter<'model> {
+        MemberIter {
+            id,
+            members: shape.members().iter(),
+            traits: &self.traits,
+        }
     }
 }
 
@@ -256,8 +273,9 @@ impl std::error::Error for AssemblyError {}
 /// Relative member targets resolve through file-local imports, the current
 /// namespace, and the supported prelude, in that order.
 /// Bare metadata references resolve in `smithy.api`.
-/// Stops on the first finding, even an unused missing import. For warning
-/// recovery and structured locations use [`assemble_with_diagnostics`].
+/// Stops on the first finding, even an unused missing import. See
+/// [`assemble_with_diagnostics`] for pass order, warning recovery and structured
+/// locations.
 ///
 /// # Errors
 ///
@@ -269,9 +287,13 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, imports, mixin dependencies, traits, shape
-/// resolution, mixin expansion, enum values, indexes, aggregates, defaults, trait
-/// values, entities, declared trait conflicts, then metadata.
+/// After declaration indexing, imports, mixin dependency checks, and trait
+/// collection, parent selection reports any unstable mixin target cycles.
+/// Trait definition checks and shape resolution precede buffered parent
+/// findings and mixin expansion. Enum values and resource identifier and
+/// property targets are checked before indexes, aggregates, defaults, and
+/// trait values. Remaining entity checks, declared trait conflicts, and
+/// metadata follow.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -295,6 +317,8 @@ struct Declaration<'a> {
     source: &'a str,
     shape: &'a Shape,
     inherited: BTreeMap<&'a str, (&'a str, &'a rusty_smithy_ast::Member)>,
+    // Elisions skipped in favor of inheritance, with any already-diagnosed private target.
+    failed_member_targets: HashMap<&'a str, Option<String>>,
 }
 
 fn index_declarations<'a, E>(
@@ -312,6 +336,7 @@ fn index_declarations<'a, E>(
                         source,
                         shape,
                         inherited: BTreeMap::new(),
+                        failed_member_targets: HashMap::new(),
                     });
                     continue;
                 }
@@ -390,41 +415,48 @@ fn assemble_model<E>(files: &[(&str, &Document)], emit: &mut Emit<'_, E>) -> Res
         )?;
     }
     let mut origins = traits::Origins::default();
-    let mut resolver = target::Resolver {
-        declarations: &declarations,
-        model: Model {
+    let mut resolver = target::Resolver::new(
+        &declarations,
+        Model {
             shapes: resources,
             metadata: BTreeMap::new(),
             traits: applications.take_values(&mut origins),
         },
-        ordered: Vec::new(),
-    };
+    );
     // Keep direct origins for schema validation, which reports each application once.
     let mut effective_origins = mixins::TraitOrigins::new(&origins);
-    mixins::inherit_shape_traits(
-        &mut resolver.model.traits,
+    let selection = mixins::select_idl_parents(
+        &mut resolver,
         &order,
         &mixins,
-        |id| declarations.get(id).map(|d| d.shape.kind.keyword()),
-        &mut effective_origins,
-    );
-    applications.check_definitions(&resolver.model, emit)?;
-    let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
-    let mut model = resolver.model;
-    mixins::expand(
-        &mut model,
-        &order,
-        &mixins,
-        &declarations,
+        files,
+        &bindings,
         &mut effective_origins,
         emit,
     )?;
-    model.check_enums(&resolver.ordered, &origins, emit)?;
+    resolver.unknown_mixin_ancestors = Some(&selection.unknown_ancestors);
+    applications.check_definitions(&resolver.model, emit)?;
+    let io_uses = resolve_shapes(files, bindings, &mut resolver, &mut entities, emit)?;
+    let mut model = resolver.model;
+    let ordered = resolver.ordered;
+    for (id, failed) in resolver.failed_member_targets {
+        if let Some(declaration) = declarations.get_mut(&id) {
+            declaration.failed_member_targets = failed;
+        }
+    }
+    selection.apply(&mut model, &mut declarations, &mut effective_origins, emit)?;
+    model.check_enums(&ordered, &origins, emit)?;
+    entities.check(
+        &model,
+        &declarations,
+        entity::CheckPhase::ResourceFields,
+        emit,
+    )?;
     model.check_indexes(&declarations, &origins, emit)?;
-    model.check_aggregates(&resolver.ordered, emit)?;
-    model.check_defaults(&resolver.ordered, &origins, emit)?;
+    model.check_aggregates(&ordered, emit)?;
+    model.check_defaults(&ordered, &origins, emit)?;
     model.check_trait_values(&origins, emit)?;
-    entities.check(&model, &declarations, emit)?;
+    entities.check(&model, &declarations, entity::CheckPhase::Remaining, emit)?;
     model.check_conflicts(&effective_origins, &declarations, &io_uses, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
     Ok(model)

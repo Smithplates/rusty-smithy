@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
+use std::ops::Range;
 
 use rusty_smithy_ast::{MAX_INLINE_DEPTH, Shape, ShapeKind, SpannedText, Target};
 
@@ -7,20 +8,39 @@ use crate::{
     ResolvedShape, Scope, ShapeId, SourceRange, UNIT, aggregate::Origin, operation, prelude,
 };
 
+pub(super) enum MemberTarget {
+    Resolved(String),
+    Inherited,
+    // The private ID, if reported, suppresses a repeat on the same inherited target.
+    Failed(Option<String>),
+}
+
 pub(super) struct Resolver<'a, 'd> {
     pub declarations: &'d Declarations<'a>,
+    pub unknown_mixin_ancestors: Option<&'d HashSet<&'d str>>,
+    pub failed_member_targets: HashMap<String, HashMap<&'a str, Option<String>>>,
     pub model: Model,
     pub ordered: Vec<(String, &'a str, Origin<'a>)>,
 }
 
-impl<'a> Resolver<'a, '_> {
+impl<'a, 'd> Resolver<'a, 'd> {
+    pub(super) fn new(declarations: &'d Declarations<'a>, model: Model) -> Self {
+        Self {
+            declarations,
+            model,
+            unknown_mixin_ancestors: None,
+            failed_member_targets: HashMap::new(),
+            ordered: Vec::new(),
+        }
+    }
+
     fn resolve_leaf<E>(
         &self,
-        source: &str,
+        (source, owner): (&str, &str),
         scope: Scope<'_>,
         text: &SpannedText,
         emit: &mut Emit<'_, E>,
-    ) -> Result<Option<String>, E> {
+    ) -> Result<MemberTarget, E> {
         let (id, binding) = ShapeId::split(&text.value).resolve(scope, self.declarations);
         let kind = if self
             .model
@@ -42,15 +62,23 @@ impl<'a> Resolver<'a, '_> {
         }) || operation::is_io(self.model.traits.get(&id))
         {
             DiagnosticKind::InvalidMemberTarget(id)
+        } else if self.model.is_private_target(&id, owner) {
+            emit(private_target_diagnostic(
+                self.declarations,
+                &id,
+                source,
+                &text.span,
+            ))?;
+            return Ok(MemberTarget::Failed(Some(id)));
         } else {
-            return Ok(Some(id));
+            return Ok(MemberTarget::Resolved(id));
         };
         emit(Diagnostic {
             kind,
             primary: SourceRange::new(source, &text.span),
             related: binding.map(|import| SourceRange::new(source, &import.span)),
         })?;
-        Ok(None)
+        Ok(MemberTarget::Failed(None))
     }
 
     pub(super) fn resolve_members<E>(
@@ -65,6 +93,7 @@ impl<'a> Resolver<'a, '_> {
         let scope = Scope::File { namespace, imports };
         let binding = crate::binding::Binding::resolve(
             shape,
+            id,
             source,
             scope,
             self.declarations,
@@ -72,27 +101,52 @@ impl<'a> Resolver<'a, '_> {
             emit,
         )?;
         let members = shape.kind.members();
+        let has_unknown_mixin = self
+            .unknown_mixin_ancestors
+            .is_some_and(|ancestors| ancestors.contains(id));
         let mut fields = Vec::with_capacity(members.len());
+        let declaration = self.declarations.get(id);
         for member in members {
+            let name = member.name.value.as_str();
+            let inherited = declaration.is_some_and(|d| d.inherited.contains_key(name));
             let target = if let Target::Elided(span) = &member.target {
-                let name = &member.name.value;
-                let inherited = self
-                    .declarations
-                    .get(id)
-                    .is_some_and(|d| d.inherited.contains_key(name.as_str()));
-                let target = binding.target(self, name, inherited, source, span, emit)?;
-                if target.is_none() && inherited {
-                    // The mixin pass supplies the effective slot, target and inherited traits.
-                    continue;
-                }
-                target
+                binding.target(
+                    self,
+                    id,
+                    name,
+                    inherited || has_unknown_mixin,
+                    (source, span),
+                    emit,
+                )?
             } else {
-                self.resolve(source, namespace, imports, &member.target, 0, emit)?
+                self.resolve((source, id), namespace, imports, &member.target, 0, emit)?
+            };
+            let target = match target {
+                MemberTarget::Resolved(target) => target,
+                MemberTarget::Inherited if inherited => continue,
+                MemberTarget::Failed(private_target) if inherited => {
+                    if self.unknown_mixin_ancestors.is_some()
+                        && declaration.is_some_and(|d| std::ptr::eq(d.shape, shape))
+                    {
+                        drop(
+                            self.failed_member_targets
+                                .entry(id.into())
+                                .or_default()
+                                .insert(name, private_target),
+                        );
+                    }
+                    if matches!(member.target, Target::Elided(_)) {
+                        // Recover the slot from a mixin without replacing its origin.
+                        continue;
+                    }
+                    String::new()
+                }
+                MemberTarget::Inherited | MemberTarget::Failed(_) => String::new(),
             };
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
                 // Keep positions for later diagnostics when resolution failed.
-                target: target.unwrap_or_default(),
+                target,
             });
         }
         Ok(fields)
@@ -100,13 +154,14 @@ impl<'a> Resolver<'a, '_> {
 
     fn resolve<E>(
         &mut self,
-        source: &'a str,
+        consumer: (&'a str, &str),
         namespace: &str,
         imports: &BTreeMap<&str, &SpannedText>,
         target: &'a Target,
         depth: usize,
         emit: &mut Emit<'_, E>,
-    ) -> Result<Option<String>, E> {
+    ) -> Result<MemberTarget, E> {
+        let (source, _) = consumer;
         let (shape, span) = match target {
             Target::Elided(span) => {
                 emit(Diagnostic {
@@ -114,12 +169,12 @@ impl<'a> Resolver<'a, '_> {
                     primary: SourceRange::new(source, span),
                     related: None,
                 })?;
-                return Ok(None);
+                return Ok(MemberTarget::Failed(None));
             }
-            Target::EnumValue(_) => return Ok(Some(UNIT.into())),
+            Target::EnumValue(_) => return Ok(MemberTarget::Resolved(UNIT.into())),
             Target::Absolute(text) | Target::Relative(text) => {
                 let scope = Scope::File { namespace, imports };
-                return self.resolve_leaf(source, scope, text, emit);
+                return self.resolve_leaf(consumer, scope, text, emit);
             }
             Target::List { span, .. } | Target::Map { span, .. } if depth >= MAX_INLINE_DEPTH => {
                 emit(Diagnostic {
@@ -127,13 +182,13 @@ impl<'a> Resolver<'a, '_> {
                     primary: SourceRange::new(source, span),
                     related: None,
                 })?;
-                return Ok(None);
+                return Ok(MemberTarget::Failed(None));
             }
             Target::List { member, span } => {
-                let Some(target) =
-                    self.resolve(source, namespace, imports, member, depth + 1, emit)?
+                let MemberTarget::Resolved(target) =
+                    self.resolve(consumer, namespace, imports, member, depth + 1, emit)?
                 else {
-                    return Ok(None);
+                    return Ok(MemberTarget::Failed(None));
                 };
                 (
                     ResolvedShape::List(vec![ResolvedMember {
@@ -144,10 +199,11 @@ impl<'a> Resolver<'a, '_> {
                 )
             }
             Target::Map { key, value, span } => {
-                let key = self.resolve(source, namespace, imports, key, depth + 1, emit)?;
-                let value = self.resolve(source, namespace, imports, value, depth + 1, emit)?;
-                let (Some(key), Some(value)) = (key, value) else {
-                    return Ok(None);
+                let key = self.resolve(consumer, namespace, imports, key, depth + 1, emit)?;
+                let value = self.resolve(consumer, namespace, imports, value, depth + 1, emit)?;
+                let (MemberTarget::Resolved(key), MemberTarget::Resolved(value)) = (key, value)
+                else {
+                    return Ok(MemberTarget::Failed(None));
                 };
                 (
                     ResolvedShape::Map(vec![
@@ -174,7 +230,7 @@ impl<'a> Resolver<'a, '_> {
                     &declaration.shape.name.span,
                 )),
             })?;
-            return Ok(None);
+            return Ok(MemberTarget::Failed(None));
         }
         if let Entry::Vacant(entry) = self.model.shapes.entry(id.clone()) {
             let _ = entry.insert(shape);
@@ -185,7 +241,22 @@ impl<'a> Resolver<'a, '_> {
                 MetadataValue::Object(BTreeMap::new()),
             );
         }
-        Ok(Some(id))
+        Ok(MemberTarget::Resolved(id))
+    }
+}
+
+pub(super) fn private_target_diagnostic(
+    declarations: &Declarations<'_>,
+    id: &str,
+    source: &str,
+    span: &Range<usize>,
+) -> Diagnostic {
+    Diagnostic {
+        kind: DiagnosticKind::PrivateTarget(id.into()),
+        primary: SourceRange::new(source, span),
+        related: declarations
+            .get(id)
+            .map(|target| SourceRange::new(target.source, &target.shape.name.span)),
     }
 }
 

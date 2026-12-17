@@ -6,7 +6,7 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value,
-    Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
+    Model, Scope, ShapeId, SourceRange, Traits, metadata, namespace, prelude,
 };
 
 #[derive(Default)]
@@ -315,28 +315,6 @@ impl Applications {
         Ok(())
     }
 
-    // A trait definition can inherit the trait marker from a mixin.
-    pub(super) fn check_definitions<E>(
-        self,
-        model: &crate::Model,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
-        for (id, primary) in self.pending {
-            if !model
-                .traits
-                .get(&id)
-                .is_some_and(|values| values.contains_key("smithy.api#trait"))
-            {
-                emit(Diagnostic {
-                    kind: Kind::NotATrait(id),
-                    primary,
-                    related: None,
-                })?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn take_values(&mut self, origins: &mut Origins) -> BTreeMap<String, Traits> {
         std::mem::take(&mut self.values)
             .into_iter()
@@ -354,5 +332,27 @@ impl Applications {
                 )
             })
             .collect()
+    }
+
+    pub(super) fn check_definitions<E>(
+        self,
+        model: &Model,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        for (id, primary) in self.pending {
+            let kind = if !model.has_trait_definition(&id) {
+                Kind::NotATrait(id)
+            } else if model.is_mixin(&id) {
+                Kind::MixinTrait(id)
+            } else {
+                continue;
+            };
+            emit(Diagnostic {
+                kind,
+                primary,
+                related: None,
+            })?;
+        }
+        Ok(())
     }
 }

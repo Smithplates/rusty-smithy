@@ -72,16 +72,14 @@ fn string(node: Node) -> Result<SpannedText, ParseError> {
     }
 }
 
-fn is_absolute(id: &str) -> bool {
-    id.split_once('#').is_some_and(|(ns, name)| {
-        ns.split('.').all(is_valid_identifier) && is_valid_identifier(name)
-    })
-}
-
 fn target(node: Node) -> Result<SpannedText, ParseError> {
     let value = match node.kind {
         NodeKind::ShapeId(id) if !id.contains('$') => id,
-        NodeKind::String(id) if is_valid_identifier(&id) || is_absolute(&id) => id,
+        NodeKind::String(id)
+            if is_valid_identifier(&id) || crate::is_valid_absolute_root_id(&id) =>
+        {
+            id
+        }
         _ => {
             return Err(ParseError {
                 span: node.span,
@@ -110,7 +108,7 @@ fn named_targets(node: Node, rename: bool) -> Result<Vec<(SpannedText, SpannedTe
         .into_iter()
         .map(|(key, value)| {
             if rename {
-                if !is_absolute(&key.value) {
+                if !crate::is_valid_absolute_root_id(&key.value) {
                     return Err(ParseError {
                         span: key.span,
                         message: "expected absolute rename key",

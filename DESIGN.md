@@ -65,20 +65,20 @@ Resolve resource fields in their declaring file before resolving aggregate
 targets. For `$name`, compare identifier and property targets by absolute ID.
 If neither matches, an inherited name uses its mixin slot directly. Otherwise
 the resource target participates in the same conflict check as explicit
-members. Keep local traits and defaults on the consuming member ID. Only
-`with` edges affect expansion order; `for` is not a containment edge.
+members. Keep local traits and defaults on the consuming member ID.
+Expand inheritance in `with` order. Parent-selection previews also follow
+resource and member target dependencies to resolve effective marker traits.
+`for` is not a containment edge.
 
 ## Assembly diagnostics
 
-Both entry points run the same passes. `assemble` stops at the first
-finding, including warnings, and preserves `AssemblyError` formatting.
-`assemble_with_diagnostics` visits declarations globally, then imports,
-mixin dependencies, traits, member targets, mixin expansion, enum values,
-aggregate constraints, defaults and metadata. Mixin expansion follows
-dependency order. Other passes follow input file and syntax order, with
-depth-first node traversal. First declarations and
-imports remain bound on collisions. Invalid metadata values do not
-participate in merges. Related ranges identify the original binding or value.
+Both entry points use the [same diagnostic passes](crates/rusty-smithy-interpreter/src/lib.rs).
+`assemble` stops at the first finding, including warnings, and preserves
+`AssemblyError` formatting. Resource identifier and property targets are
+checked before indexes; remaining entity checks follow trait values.
+Mixin expansion follows dependency order. First declarations and imports
+remain bound on collisions. Invalid metadata values do not participate in
+merges. Related ranges identify the original binding or value.
 
 As in pinned Java, missing imports warn even when used. An unresolved
 member target also produces an error. Java locates the member name; Rust
