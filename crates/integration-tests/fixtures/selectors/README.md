@@ -49,6 +49,16 @@ edge. With the grandparent missing, Java reports model errors. Rust also
 rejects the negation: the reached supplier may inherit documentation.
 Local trait values and the supplier's own `@mixin` configuration remain known.
 
+An ordinary input can inherit documentation but never the `@mixin` marker.
+Java `4a9450b` accepts the negated documentation attribute and edge on an
+input with a plain parent and rejects both with a documented parent.
+For `Mid with [Earlier, Later]`, where documentation is `old` then `new`,
+Java rejects `operation:not(-[input]-> -[mixin]-> [trait|documentation=new])`.
+Reversing the parents or adding `@documentation("local")` to `Mid` passes.
+With `Later` unresolved, Java reports model errors. Rust retains the known
+key and edge, but treats its value as uncertain until a later known export
+or a local application settles it.
+
 Nesting is capped at 100 levels including the outer expression, matching
 Java (99 nested `:test` calls pass; 100 fail). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
@@ -143,6 +153,10 @@ resolved values. Rust evaluates local prefixes with the same choice until
 traversal. For example, `[trait|error=client] < operation` and
 `[trait|error=server] < operation` together always reach the declaring
 operation. Coverage is checked separately for each missing error.
+Java `4a9450b` accepts `operation:test(:is(-[error]-> [trait|error=client],
+-[error]-> [trait|error=server]))` and rejects its `:not` counterpart
+for both resolved values. Rust also combines these traversals when they
+reach the same unresolved error.
 For `:is([trait|error=client], [trait|error=server] < operation)`, the
 suffix `:is(< operation, operation)` reaches the operation for either value.
 Java `4a9450b` accepts both resolved values with and without `:in`. Replacing

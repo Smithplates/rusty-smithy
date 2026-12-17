@@ -442,6 +442,7 @@ struct Declaration<'a> {
     io_marker: Option<&'static str>,
     io_owner: Option<&'a str>,
     repeats: BTreeMap<usize, &'a Shape>,
+    has_kind_conflict: bool,
 }
 
 impl<'a> Declaration<'a> {
@@ -490,6 +491,14 @@ impl<'a> Declaration<'a> {
         self.file_index == file_index && std::ptr::eq(self.shape, shape)
     }
 
+    fn in_file(&self, file_index: usize) -> Option<&'a Shape> {
+        if self.file_index == file_index {
+            Some(self.shape)
+        } else {
+            self.repeats.get(&file_index).copied()
+        }
+    }
+
     fn name_range(&self) -> SourceRange {
         SourceRange::new(self.source, &self.shape.name.span)
     }
@@ -500,13 +509,9 @@ fn is_indexed_declaration(
     file_index: usize,
     shape: &Shape,
 ) -> bool {
-    definition.is_some_and(|definition| {
-        definition.is_first(file_index, shape)
-            || definition
-                .repeats
-                .get(&file_index)
-                .is_some_and(|&other| std::ptr::eq(other, shape))
-    })
+    definition
+        .and_then(|definition| definition.in_file(file_index))
+        .is_some_and(|other| std::ptr::eq(other, shape))
 }
 
 struct ImportBinding<'a> {
@@ -571,6 +576,7 @@ fn index_declarations<'a, E>(
                                 io_marker: marker,
                                 io_owner,
                                 repeats: BTreeMap::new(),
+                                has_kind_conflict: false,
                                 inherited: HashSet::new(),
                                 has_unknown_ancestor: false,
                             });
@@ -595,6 +601,8 @@ fn index_declarations<'a, E>(
                             && let Entry::Vacant(slot) = first.repeats.entry(file_index)
                         {
                             let _ = slot.insert(shape);
+                            first.has_kind_conflict |=
+                                first.shape.kind.keyword() != shape.kind.keyword();
                             continue;
                         }
                         let related = first.repeats.get(&file_index).map_or_else(
@@ -766,6 +774,9 @@ struct ValidationSources {
     incomplete_traits: HashMap<String, HashSet<String>>,
     evidence: Vec<(String, String, traits::TraitEvidence)>,
     provisional_constraints: HashMap<String, HashSet<&'static str>>,
+    // Only open trait maps need exceptions for settled values or absences.
+    settled_traits: HashMap<String, HashSet<String>>,
+    uncertain_member_suppliers: HashSet<String>,
     uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
@@ -1095,6 +1106,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 declarations,
                 folded_ids,
                 self.states,
+                self.files,
                 parents,
                 &roots.exclusions,
             );
@@ -1138,7 +1150,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             if let Some(diagnostic) = unstable {
                 expansion.diagnostics.insert(0, diagnostic);
             } else if let step @ (binding::MarkerStep::Retry | binding::MarkerStep::Unstable) =
-                markers.advance(parents, &expansion, model, participating)
+                markers.advance(parents, &expansion, model, declarations, participating)
             {
                 if matches!(step, binding::MarkerStep::Unstable) {
                     let id = markers.unstable_root(&expansion);
@@ -1236,21 +1248,22 @@ fn validate_expansion<'a, E>(
     model.inherited = std::mem::take(&mut sources.inherited);
     model.infer_enum_values(sources);
     let checked = model.check_enums(ordered, sources, emit)?;
-    let case_conflicts = model.check_aggregates(ordered, defaults, selected, &mut |mut d| {
-        if let DiagnosticKind::MemberCaseConflict(id, previous) = &d.kind
-            && id != previous
-        {
-            if let Some((root, name)) = id.split_once('$')
-                && declarations
-                    .get(root)
-                    .is_some_and(|decl| !decl.members.contains_key(name))
+    let case_conflicts =
+        model.check_aggregates(ordered, defaults, (declarations, selected), &mut |mut d| {
+            if let DiagnosticKind::MemberCaseConflict(id, previous) = &d.kind
+                && id != previous
             {
-                d.primary = expansion.target_range(id, declarations, rejected);
+                if let Some((root, name)) = id.split_once('$')
+                    && declarations
+                        .get(root)
+                        .is_some_and(|decl| !decl.members.contains_key(name))
+                {
+                    d.primary = expansion.target_range(id, declarations, rejected);
+                }
+                d.related = Some(expansion.target_range(previous, declarations, rejected));
             }
-            d.related = Some(expansion.target_range(previous, declarations, rejected));
-        }
-        emit(d)
-    })?;
+            emit(d)
+        })?;
     model.check_defaults(ordered, sources, &checked, emit)?;
     Ok(ExpansionChecks {
         case_conflicts,
