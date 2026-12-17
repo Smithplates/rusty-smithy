@@ -35,6 +35,20 @@ which permits adjacent pairs. After keyword and exponent precedence, Rust splits
 an ID before an adjacent key only at a unique boundary in the final identifier.
 `Abc:` needs an explicit separator because both `A bc:` and `Ab c:` are valid.
 
+An empty string can also touch a quoted key. If the key starts with a
+newline, Rust prefers a text block ending before `)` or the next key and
+colon. Otherwise it splits the empty string from the quoted key. This
+also applies to tagged strings. Java requires separation in this example:
+
+```smithy
+apply S @example#data(value:#re"""
+next":"""
+foo
+""")
+```
+
+With a space after `#re""`, both read `{"value":"","\nnext":"foo\n"}`.
+
 `TraitStatements = *(Trait [WS])` permits adjacency at a token boundary.
 Rust and pinned Java consume the whole [trait ID](https://smithy.io/2.0/spec/model.html#shape-id-abnf):
 `@tstring S` and `structure S { @ta: String }` fail at `S` and `:`.

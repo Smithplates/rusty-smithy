@@ -20,7 +20,11 @@ impl Parser<'_> {
         let is_malformed_block =
             self.current.kind == Kind::Quoted && self.source[start..].starts_with("\"\"\"");
         let split_empty = is_shorthand_value
-            && (is_malformed_block || self.current.kind == Kind::UnterminatedTextBlock)
+            && (is_malformed_block
+                || matches!(
+                    self.current.kind,
+                    Kind::TextBlock | Kind::UnterminatedTextBlock
+                ))
             && self.split_empty_string_before_quoted_key();
         if is_malformed_block && !split_empty {
             return Err(ParseError {
@@ -235,8 +239,25 @@ mod tests {
         decoded_key: &str,
         trivia: &str,
     ) {
-        let tagged = r#"#re"""#;
-        let source = format!("apply S @example#data(value:{tagged}{quoted_key}{trivia}:0)");
+        check_adjacent_pair(
+            r#"#re"""#,
+            quoted_key,
+            decoded_key,
+            trivia,
+            "0",
+            &NodeKind::Number("0".into()),
+        );
+    }
+
+    fn check_adjacent_pair(
+        empty: &str,
+        quoted_key: &str,
+        decoded_key: &str,
+        trivia: &str,
+        raw: &str,
+        expected: &NodeKind,
+    ) {
+        let source = format!("apply S @example#data(value:{empty}{quoted_key}{trivia}:{raw})");
         let mut parser = preview(&source);
         let StatementKind::Apply { traits, .. } = parser.parse_apply().unwrap().kind else {
             panic!("expected apply");
@@ -244,15 +265,32 @@ mod tests {
         let NodeKind::Object(entries) = &traits[0].value.as_ref().unwrap().kind else {
             panic!("expected structured trait");
         };
-        let [(first, value), (next, number)] = entries.as_slice() else {
+        let [(first, value), (next, second)] = entries.as_slice() else {
             panic!("expected two entries");
         };
         assert_eq!(first.value, "value");
         assert_eq!(value.kind, NodeKind::String(String::new()));
-        assert_eq!(&source[value.span.clone()], tagged);
+        assert_eq!(&source[value.span.clone()], empty);
         assert_eq!(next.value, decoded_key);
         assert_eq!(&source[next.span.clone()], quoted_key);
-        assert_eq!(number.kind, NodeKind::Number("0".into()));
+        assert_eq!(&source[second.span.clone()], raw);
+        assert_eq!(&second.kind, expected);
+    }
+
+    #[test_case("#re", "\n"; "empty regex before block")]
+    #[test_case("#hex", "\r\n"; "empty hex before CRLF block")]
+    #[test_case("", "\n"; "ordinary empty string before block")]
+    fn adjacent_multiline_key_with_block_value(tag: &str, newline: &str) {
+        let empty = format!("{tag}\"\"");
+        let block = format!("\"\"\"{newline}foo{newline}\"\"\"");
+        check_adjacent_pair(
+            &empty,
+            &format!("\"{newline}next\""),
+            "\nnext",
+            "",
+            &block,
+            &NodeKind::String("foo\n".into()),
+        );
     }
 
     #[test_case(r#"#re"""next""#, "\"\"\"", "raw text block must start with a newline"; "no colon after adjacent string")]

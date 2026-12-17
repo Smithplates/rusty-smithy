@@ -196,7 +196,10 @@ impl Parser<'_> {
         if matches!(self.current.kind, Kind::Number | Kind::Invalid) {
             self.split_shorthand_exponent();
         }
-        if self.current.kind == Kind::UnterminatedTextBlock {
+        if matches!(
+            self.current.kind,
+            Kind::TextBlock | Kind::UnterminatedTextBlock
+        ) {
             let _ = self.split_empty_string_before_quoted_key();
         }
         self.parse_node(depth, NodeContext::Shorthand)
@@ -212,6 +215,22 @@ impl Parser<'_> {
         let key = next_token(self.source, end, self.supports_2_1_syntax());
         if key.kind != Kind::Quoted || !self.is_followed_by_colon(key.span.end) {
             return false;
+        }
+        // A later block's opener can look like the closing delimiter.
+        // Prefer a complete block if the shorthand can continue after it.
+        if self.current.kind == Kind::TextBlock {
+            let rest = after_trivia(&self.source[self.current.span.end..]);
+            let next = next_token(
+                self.source,
+                self.source.len() - rest.len(),
+                self.supports_2_1_syntax(),
+            );
+            if next.kind == Kind::RightParen
+                || (matches!(next.kind, Kind::Identifier | Kind::Quoted)
+                    && self.is_followed_by_colon(next.span.end))
+            {
+                return false;
+            }
         }
         self.current.span.end = end;
         self.current.kind = Kind::Quoted;
