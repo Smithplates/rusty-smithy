@@ -299,6 +299,12 @@ on resolved errors with or without extra traits. Rust preserves this when
 the extra lengths are unknown; an optional length can still match a
 compatible decimal text.
 
+The reverse subset also fails: the required error value's length, `6`,
+cannot match an absolute trait ID. Rust checks the ID grammar against
+the comparison text after any case folding. Java `4a9450b` rejects the
+reverse subset with and without `i`, and matches `example.weather#K`
+against the key `example.weather#K` only with `i`.
+
 Projected nulls never match, even against another null. With `a:["x"]`
 and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
 @{b|(values)} i` and reject equality of `b` with itself.
