@@ -79,7 +79,9 @@ fn read_shape(
                 "rename",
             ])?;
             return Ok(ResolvedShape::Service(ResolvedService {
-                version: shape.field("version")?,
+                version: shape
+                    .field::<String>("version")?
+                    .filter(|version| !version.is_empty()),
                 operations: shape.references("operations")?,
                 resources: shape.references("resources")?,
                 errors: shape.references("errors")?,

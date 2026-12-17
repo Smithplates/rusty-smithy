@@ -88,7 +88,8 @@ fixtures behind the public version gate.
 declaring shape's resource and mixins before definitions are compared. The
 [service specification](https://smithy.io/2.0/spec/service-types.html#service)
 makes `version` optional and leaves its format open. Rust follows the pinned
-Java normalization of empty versions and preserves inherited nonempty versions.
+Java normalization of empty versions in IDL and JSON AST, and preserves
+inherited nonempty versions.
 
 ## Bound member targets
 

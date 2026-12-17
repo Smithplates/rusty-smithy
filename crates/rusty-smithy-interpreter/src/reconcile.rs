@@ -235,13 +235,26 @@ pub(super) fn check_definitions<E>(
         parents,
     } in repeated
     {
+        // Parent order affects overrides. A repeated parent contributes only once.
+        let first = mixins.get(&id).map_or(&[][..], Vec::as_slice);
+        let same_parents = unique_parents(first).eq(unique_parents(&parents));
         let composed = if parents.is_empty() {
             true
+        } else if !same_parents
+            && let Some(position) = mixins::repeated_cycle(&id, &parents, mixins)
+        {
+            emit(mixins::cycle_diagnostic(
+                source,
+                shape,
+                &parents[position],
+                position,
+            ))?;
+            false
         } else {
             match model.compose(
                 &mut definition,
                 &parents,
-                |_, _| Kind::IncompatibleShape(id.clone()),
+                |first, second| mixins::member_conflict(&id, shape, first, second),
                 |_, _, _| {},
             ) {
                 Ok(()) => {
@@ -251,7 +264,7 @@ pub(super) fn check_definitions<E>(
                 }
                 Err((position, kind)) => {
                     let parent = parents[position].as_str();
-                    if !matches!(kind, Kind::IncompatibleShape(_))
+                    if !matches!(kind, Kind::MixinConflict(_))
                         && !failures
                             .get(id.as_str())
                             .is_some_and(|(first, cause)| *first == parent && *cause == kind)
@@ -269,12 +282,7 @@ pub(super) fn check_definitions<E>(
                 }
             }
         };
-        // Parent order affects overrides. A repeated parent contributes only once.
-        let first = mixins.get(&id).map_or(&[][..], Vec::as_slice);
-        if composed
-            && unique_parents(first).eq(unique_parents(&parents))
-            && model.shapes[&id].is_equivalent(&definition)
-        {
+        if composed && same_parents && model.shapes[&id].is_equivalent(&definition) {
             continue;
         }
         let original = &declarations[&id];
@@ -289,6 +297,16 @@ pub(super) fn check_definitions<E>(
 
 impl ResolvedShape {
     fn is_equivalent(&self, other: &Self) -> bool {
+        fn sorted_targets(shape: &ResolvedShape) -> Vec<(&str, &str)> {
+            let mut targets: Vec<_> = shape
+                .members()
+                .iter()
+                .map(|m| (m.name.as_str(), m.target.as_str()))
+                .collect();
+            targets.sort_unstable();
+            targets
+        }
+
         if self == other {
             return true;
         }
@@ -300,14 +318,6 @@ impl ResolvedShape {
         {
             return false;
         }
-        let targets: BTreeSet<_> = self
-            .members()
-            .iter()
-            .map(|m| (&m.name, &m.target))
-            .collect();
-        other
-            .members()
-            .iter()
-            .all(|m| targets.contains(&(&m.name, &m.target)))
+        sorted_targets(self) == sorted_targets(other)
     }
 }
