@@ -1,8 +1,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rusty_smithy_ast::{EnumKind, Member, Shape, SimpleType, Target};
+use rusty_smithy_ast::{Member, Shape, Target};
 
 use crate::{Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, prelude};
+
+pub(super) const STRING_TARGET_KINDS: [&str; 2] = ["string", "enum"];
 
 pub(super) enum Origin<'a> {
     Named(&'a Shape),
@@ -134,15 +136,10 @@ impl Model {
     pub(super) fn is_non_string_target(&self, target: &str) -> bool {
         match self.shapes.get(target) {
             Some(shape) => {
-                !self.is_trait(target)
-                    && !matches!(
-                        shape,
-                        ResolvedShape::Simple(SimpleType::String)
-                            | ResolvedShape::Enum(EnumKind::String, _)
-                    )
+                !self.is_trait(target) && !STRING_TARGET_KINDS.contains(&shape.keyword())
             }
             None => prelude::lookup(target).is_some_and(|shape| {
-                shape.is_public && !shape.is_trait && !matches!(shape.kind, "string" | "enum")
+                shape.is_public && !shape.is_trait && !STRING_TARGET_KINDS.contains(&shape.kind)
             }),
         }
     }
