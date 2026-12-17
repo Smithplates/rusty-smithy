@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashSet;
 
-use rusty_smithy_ast::lexical::is_valid_number;
+use rusty_smithy_ast::{is_valid_absolute_root_id, lexical::is_valid_number};
 
 use super::graph::{SYNTHETIC_ENUM, Vertex, VertexId};
 use super::variables::Context;
@@ -382,10 +382,14 @@ impl<'a> Part<'a> {
         if let Some(text) = self.text(insensitive) {
             return Some(text == expected);
         }
-        let possible = self.minimum_length().map_or_else(
-            || self.has_unknown_text(),
-            |bound| is_possible_length(expected, bound),
-        );
+        let possible = match self {
+            // The comparison has already folded the expected text if needed.
+            Self::PartialId(None) => is_valid_absolute_root_id(expected),
+            _ => self.minimum_length().map_or_else(
+                || self.has_unknown_text(),
+                |bound| is_possible_length(expected, bound),
+            ),
+        };
         (!possible).then_some(false)
     }
 }
@@ -858,5 +862,46 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
         "$=" => left.ends_with(right),
         "*=" => left.contains(right),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Part, Resolved, Segment};
+
+    fn subset_of_unknown_trait_keys(text: &str, insensitive: bool) -> Option<bool> {
+        let lhs = Resolved::resolve(Part::Text(text), &[]);
+        let rhs = Resolved::resolve(Part::UnknownTraits, &[Segment::Keys]);
+        lhs.index(insensitive)
+            .subset_of(&rhs.index(insensitive), insensitive)
+    }
+
+    #[test]
+    fn optional_trait_key_may_match_a_valid_absolute_id() {
+        assert_eq!(
+            subset_of_unknown_trait_keys("example.test#Extra", false),
+            None
+        );
+    }
+
+    #[test]
+    fn optional_trait_key_cannot_match_a_member_id() {
+        assert_eq!(
+            subset_of_unknown_trait_keys("example#Extra$member", false),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn optional_trait_key_cannot_match_a_non_ascii_id() {
+        assert_eq!(
+            subset_of_unknown_trait_keys("example#\u{212a}", false),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn optional_trait_key_may_match_after_case_folding_to_ascii() {
+        assert_eq!(subset_of_unknown_trait_keys("EXAMPLE#\u{212a}", true), None);
     }
 }
