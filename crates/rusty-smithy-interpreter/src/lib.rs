@@ -583,12 +583,13 @@ fn check_mixin_markers(
 #[derive(Default)]
 struct ValidationSources {
     origins: traits::Origins,
-    incomplete_arrays: Vec<(String, String)>,
+    incomplete_arrays: HashMap<String, HashSet<String>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     indexes: indexes::IndexLocations,
     failed_indexes: HashSet<String>,
-    conflicting_indexes: HashSet<String>,
+    conflicting_indexes: indexes::Conflicts,
+    conflicting_policies: indexes::Conflicts,
 }
 
 impl ValidationSources {

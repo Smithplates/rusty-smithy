@@ -169,6 +169,17 @@ these names and all-unnamed lists. Rust rejects trailing newlines per the
 ASCII name grammar; Java accepts them with a warning.
 Rust uses the effective member definition in the schema pass; Java rejects
 a member annotation with `TraitTarget` and checks the target's wire values.
+With `@enum([{value:"x"}])` on `M$v` and
+`apply M$v @enum([{value:"y",documentation:Missing}])`, Java also reports
+`SyntacticShapeIdTarget`. Rust reports the unresolved ID and defers membership
+against the partial list through mixins. A complete override restores the check.
+
+For `@trait union t with [Missing] { a: String }` and `@t(v:"y") string S`,
+both report only the missing mixin. The same holds for a structure.
+For `@length(max:1)` on a list trait, `@t(["x"]) string S` followed by
+`apply S @t(["y"])` exceeds the limit. Java points at the first annotation;
+Rust points at the application contributing the first excess item.
+
 Both enforce range on `intEnum` trait nodes. For
 `@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
 Rust accepts the member value `1` when declared by the enum; Java rejects it.
