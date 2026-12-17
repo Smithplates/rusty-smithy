@@ -613,6 +613,14 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("enum:test(-[mixin]-> -[member]-> [id|namespace=example][id|name=Missing] <-[member]- [id=example#Missing])", "@mark enum S with [Missing] { Y }", false; "missing enum member retains its owner in both directions")]
 #[test_case("enum:test(-[mixin]-> -[member]-> [id|member=Y])", "@mark enum S with [Missing] { Y }", true; "missing enum member has no invented name")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [id|member=X])", "@mark enum S with [Missing] { Y }", true; "unknown enum member name defeats negation")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "folded Kelvin sign can name a missing enum member")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}'])", "@mark enum S with [Missing] { Y }", false; "sensitive Kelvin sign cannot name an enum member")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='İ' i])", "@mark enum S with [Missing] { Y }", false; "folding to non ASCII still cannot name an enum member")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}' i][id|member=K i])", "@mark enum S with [Missing] { Y }", true; "Kelvin equality can anchor correlated member filters")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member=K i][id|member='\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "reversed Kelvin equality can match the same member")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$\u{212A}' i][id|member^=K])", "@mark enum S with [Missing] { Y }", true; "folded Kelvin full ID can match a sensitive member prefix")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member^=K][id='example#Missing$\u{212A}' i])", "@mark enum S with [Missing] { Y }", true; "reversed Kelvin full ID can match a sensitive member prefix")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$\u{212A}' i][id|member^=Y])", "@mark enum S with [Missing] { Y }", false; "folded Kelvin full ID rules out a conflicting member prefix")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [id|member=X][trait|enumValue])", "@mark enum S with [Missing] { Y }", true; "required trait does not change unknown member identity")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$X'])", "@mark enum S with [Missing] { Y }", true; "unknown full enum member ID defeats negation")]
 #[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Other$X'])", "@mark enum S with [Missing] { Y }", false; "unknown member cannot have a different owner")]
@@ -743,6 +751,12 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("structure:not(-[mixin]-> -[member]->)", "@mark structure S with [Missing] {}", false; "missing structure mixin may be empty")]
 #[test_case("list:not([trait|example#custom])", "@trait(selector: \"list:not(-[member]->)\") structure custom {}\n@mark list S with [Missing] {}", false; "empty list selector cannot supply a possible trait")]
 #[test_case("map:not([trait|example#custom])", "@trait(selector: \"map:not(-[member]->)\") structure custom {}\n@mark map S with [Missing] {}", false; "empty map selector cannot supply a possible trait")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> > string < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", false; "map returns to itself through its key for named trait eligibility")]
+#[test_case("map:not(-[mixin]-> -[trait]-> [id=example#custom])", "@trait(selector: \"map:not(:in(-[member]-> > string < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", false; "map origin round trip makes the forward trait edge ineligible")]
+#[test_case("map:not(:root([id=example#custom]) <-[trait]- [id=example#Missing])", "@trait(selector: \"map:not(:in(-[member]-> > string < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", false; "map origin round trip makes the reverse trait edge ineligible")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> :is(> string <, blob) <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", false; "map key round trip composes inside a selector alternative")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> > enum < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", true; "map does not necessarily return through an enum")]
+#[test_case("map:not(-[mixin]-> [trait|example#custom])", "@trait(selector: \"map:not(:in(-[member]-> [id|member=value] > string < <-[member]-))\") structure custom {}\n@mark map S with [Missing] {}", true; "map value does not guarantee the map origin round trip")]
 #[test_case("union:not([trait|example#custom])", "@trait(selector: \"union:not(-[member]->)\") structure custom {}\n@mark union S with [Missing] {}", false; "empty union selector cannot supply a possible trait")]
 #[test_case("structure:not([trait|example#custom])", "@trait(selector: \"structure:not(-[member]->)\") structure custom {}\n@mark structure S with [Missing] {}", true; "empty structure selector can supply a possible trait")]
 #[test_case(ENUM_A, LATE_ENUM, false; "later inferred enum value wins")]
@@ -757,6 +771,23 @@ fn incomplete_relationship_preserves_independent_errors(
     rejected: bool,
 ) {
     check_incomplete_relationship(selector, body, None, rejected);
+}
+
+#[test]
+fn folded_kelvin_sign_can_match_the_missing_owner() {
+    let text = marked_selector_source(
+        "enum:not(-[mixin]-> -[member]-> [id='example#\u{212A}nown$K' i])",
+        "@mark enum S with [Known] { Y }",
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    assert!(
+        matches!(&report.diagnostics[..], [missing, target]
+            if matches!(&missing.kind, DiagnosticKind::UnknownTarget(id) if id == "example#Known")
+                && matches!(&target.kind, DiagnosticKind::InvalidTraitTarget { target, .. }
+                    if target == "example#S")),
+        "{report:?}"
+    );
 }
 
 #[test_case(":is(operation, string)", false; "union excludes structure")]
@@ -1200,6 +1231,115 @@ fn exclusions_join_across_roots(value: &str, rejected: Option<&str>) {
         ),
         "operation S { errors: [E] }\n@mark string Z",
         1,
+        rejected,
+    );
+}
+
+#[test_case(":test", "server", Some("example#S"); "nested existence keeps an incompatible exclusion")]
+#[test_case(":in", "server", Some("example#S"); "nested membership keeps an incompatible exclusion")]
+#[test_case(":test", "client", None; "nested existence permits a repeated exclusion")]
+#[test_case(":in", "client", None; "nested membership permits a repeated exclusion")]
+fn nested_root_exclusion(predicate: &str, excluded: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "operation{predicate}(:root(operation:not(-[error]-> [trait|error=client]))):not(-[error]-> [trait|error={excluded}])"
+        ),
+        MISSING_ERROR,
+        1,
+        rejected,
+    );
+}
+
+#[test_case(":test", "client", None; "existence retains ordinary evidence through an identity union")]
+#[test_case(":in", "client", None; "membership retains ordinary evidence through an identity union")]
+#[test_case(":test", "server", Some("example#S"); "identity union cannot hide incompatible existence guards")]
+#[test_case(":in", "server", Some("example#S"); "identity union cannot hide incompatible membership guards")]
+fn preserving_union_after_nested_exclusion(
+    predicate: &str,
+    excluded: &str,
+    rejected: Option<&str>,
+) {
+    check_guarded_selection(
+        &format!(
+            "operation{predicate}(:root(operation:not(-[error]-> [trait|error=client])):is(operation)):not(-[error]-> [trait|error={excluded}])"
+        ),
+        MISSING_ERROR,
+        1,
+        rejected,
+    );
+}
+
+#[test_case("", "B", None; "recursive roots reuse one factored guard")]
+#[test_case(":test(:root(operation:not(-[error]-> [trait|error=server])))", "B", None; "recursive roots retain two different satisfiable factors")]
+#[test_case(":test(:root(operation:not(-[error]-> [trait|error=server])))", "A", Some("example#S"); "recursive roots retain conflicting factors on one error")]
+fn recursive_guard_factors_converge(second: &str, other_error: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "[id|name=S] :recursive(:test(:root(operation:not(-[error]-> [trait|error=client]))){second} :root(operation))"
+        ),
+        &format!("@mark operation S {{ errors: [A] }}\noperation T {{ errors: [{other_error}] }}"),
+        2,
+        rejected,
+    );
+}
+
+#[test_case("B", None; "alternating recursive branches retain distinct factors")]
+#[test_case("A", None; "either recursive branch can provide a satisfiable exclusion")]
+fn recursive_guard_alternatives_converge(other_error: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        "[id|name=S] :recursive(:is(:test(:root(operation:not(-[error]-> [trait|error=client]))) :root(operation), :test(:root(operation:not(-[error]-> [trait|error=server]))) :root(operation)))",
+        &format!("@mark operation S {{ errors: [A] }}\noperation T {{ errors: [{other_error}] }}"),
+        2,
+        rejected,
+    );
+}
+
+#[test_case("client", "", Some("example#S"); "an isolated positive arm remains conditional")]
+#[test_case("client", ":not(-[error]-> [trait|error=server])", Some("example#S"); "duplicate exclusion cannot discharge a positive arm")]
+#[test_case("client", ":not(-[error]-> [trait|error=client])", Some("example#S"); "opposite exclusion cannot discharge a positive arm")]
+#[test_case("client,server", "", None; "an exhaustive positive arm permits uncertain exclusion")]
+#[test_case("client,server", ":not(-[error]-> [trait|error=server])", None; "duplicate exclusion preserves an exhaustive positive arm")]
+fn exclusions_preserve_positive_union_arms(values: &str, suffix: &str, rejected: Option<&str>) {
+    check_guarded_selection(
+        &format!(
+            "operation:is(:test(-[error]-> [trait|error={values}]):not(-[error]-> [trait|error=server])){suffix}"
+        ),
+        MISSING_ERROR,
+        1,
+        rejected,
+    );
+}
+
+#[test_case(1, Some("example#Z"); "a shared endpoint cannot satisfy opposite exclusions")]
+#[test_case(256, None; "256 independent guarded root inputs")]
+#[test_case(512, None; "512 independent guarded root inputs")]
+#[test_case(1024, None; "1024 independent guarded root inputs")]
+fn shared_root_exclusions_stay_factored(count: usize, rejected: Option<&str>) {
+    let mut body = String::from("@mark string Z\n");
+    for id in 0..count {
+        writeln!(body, "operation S{id} {{ errors: [E{id}] }}").unwrap();
+    }
+    check_guarded_selection(
+        "operation:not(-[error]-> [trait|error=client]) :root(operation):not(-[error]-> [trait|error=server]) :root(string)",
+        &body,
+        count,
+        rejected,
+    );
+}
+
+#[test_case(1, Some("example#S0"); "one output has conflicting exclusions")]
+#[test_case(256, None; "256 independent guarded root exits")]
+#[test_case(512, None; "512 independent guarded root exits")]
+#[test_case(1024, None; "1024 independent guarded root exits")]
+fn distinct_root_exclusions_stay_factored(count: usize, rejected: Option<&str>) {
+    let mut body = String::from("@mark ");
+    for id in 0..count {
+        writeln!(body, "operation S{id} {{ errors: [E{id}] }}").unwrap();
+    }
+    check_guarded_selection(
+        "operation:not(-[error]-> [trait|error=client]) :root(operation):not(-[error]-> [trait|error=server])",
+        &body,
+        count,
         rejected,
     );
 }
@@ -1958,6 +2098,9 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("[trait|enum]", "@mark intEnum E { X = 1\n}", Some("example#E"); "integer enum has no synthetic trait")]
 #[test_case("enum:not([trait|enum|(length)>1])[trait|smithy.api#enum|(length)=1]", "@mark enum E { Y }", None; "complete enum has exact array length")]
 #[test_case("enum:test(-[mixin]-> [trait|enum][trait|mixin][trait|(length)=2])", "@mixin enum Base { X }\n@mark enum E with [Base] { Y }", None; "complete enum mixin exposes both keys")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}' i])", "@mixin enum Missing { K }\n@mark enum S with [Missing] { Y }", Some("example#S"); "folded Kelvin name matches a resolved K")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id='example#Missing$\u{212A}' i])", "@mixin enum Missing { K }\n@mark enum S with [Missing] { Y }", Some("example#S"); "folded Kelvin ID matches a resolved K")]
+#[test_case("enum:not(-[mixin]-> -[member]-> [id|member='\u{212A}'])", "@mixin enum Missing { K }\n@mark enum S with [Missing] { Y }", None; "sensitive Kelvin name does not match a resolved K")]
 #[test_case("enum:test([trait|enum|(values)|documentation=old])", "@mixin enum First { @documentation(\"old\") Y }\n@mixin enum Later { @documentation(\"new\") Y }\n@mark enum E with [First, Later] {}", Some("example#E"); "resolved later parent replaces synthetic documentation")]
 #[test_case("[trait|enum|(values)|value=legacy][trait|smithy.api#enum|(values)|value=legacy]:not([trait|(keys)=smithy.synthetic#enum])", "@enum([{value: \"legacy\"}]) @mark string E", None; "ordinary enum alias falls back to legacy trait")]
 #[test_case("[id|name|(length)|(length)=1]", "@mark string S", None; "repeated name length")]

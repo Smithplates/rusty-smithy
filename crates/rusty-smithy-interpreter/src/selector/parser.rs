@@ -37,10 +37,36 @@ impl Effect {
 }
 
 impl Step<'_> {
+    pub(super) fn preserves_input(&self) -> bool {
+        self.effect() != Effect::Traversal
+    }
+
+    fn has_positive_error_gate(&self) -> bool {
+        match self {
+            Self::Attribute(attr) => attr.reads_error_value(),
+            Self::Test(arg) | Self::In(arg) => arg.steps.needs_error_choices(false),
+            Self::Union(arms) => arms
+                .iter()
+                .flat_map(|arm| &arm.steps)
+                .any(Self::has_positive_error_gate),
+            _ => false,
+        }
+    }
+
     fn effect(&self) -> Effect {
         match self {
             Self::Not(arg) if arg.steps.needs_error_choices(false) => Effect::Exclusion,
-            Self::Union(arms) => Effect::of(arms.iter().flat_map(|arm| &arm.steps)),
+            Self::Union(arms) => {
+                let mut steps = arms.iter().flat_map(|arm| &arm.steps);
+                let effect = Effect::of(steps.clone());
+                if effect == Effect::Exclusion && steps.any(Self::has_positive_error_gate) {
+                    // Lifting this union would reclassify its positive
+                    // guards as ordinary, possibly satisfiable exclusions.
+                    Effect::Filter
+                } else {
+                    effect
+                }
+            }
             _ if self.is_filter() => Effect::Filter,
             _ => Effect::Traversal,
         }

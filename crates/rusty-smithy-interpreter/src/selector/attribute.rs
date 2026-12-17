@@ -140,11 +140,9 @@ fn trait_id<'a>(map: Option<&Traits>, name: &'a str) -> Cow<'a, str> {
     }
 }
 
-fn inherited_member_name<'a>(owner: &str, id: &'a str, insensitive: bool) -> Option<&'a str> {
+fn inherited_member_name<'a>(owner: &str, id: &'a str) -> Option<&'a str> {
     let (root, member) = id.split_once('$')?;
-    ((root == owner || (insensitive && root.eq_ignore_ascii_case(owner)))
-        && is_valid_identifier(member))
-    .then_some(member)
+    (root == owner && is_valid_identifier(member)).then_some(member)
 }
 
 fn can_match_member_fragment(prefix: &str, expected: &str, operator: &str) -> bool {
@@ -623,11 +621,13 @@ impl Attribute<'_> {
     }
 
     pub(super) fn shares_member_identity(&self, owner: &str, filters: &[&Self]) -> bool {
+        let compared_owner = self.comparison_text(owner);
         self.values.iter().any(|&expected| {
+            let expected = self.comparison_text(expected);
             let member = if self.path.len() == 1 {
-                inherited_member_name(owner, expected, self.insensitive)
+                inherited_member_name(&compared_owner, &expected)
             } else {
-                is_valid_identifier(expected).then_some(expected)
+                is_valid_identifier(&expected).then_some(expected.as_ref())
             };
             member.is_some_and(|member| {
                 let id = format!("{owner}${member}");
@@ -858,7 +858,8 @@ impl Attribute<'_> {
                 Part::UnknownText(minimum) => {
                     self.unknown_scalar_match(|text| text.encode_utf16().count() >= *minimum)
                 }
-                Part::UnknownMemberName => self.unknown_scalar_match(is_valid_identifier),
+                Part::UnknownMemberName => self
+                    .unknown_scalar_match(|text| is_valid_identifier(&self.comparison_text(text))),
                 Part::PartialId(Some(owner)) => self.inherited_id_match(owner),
                 Part::UnknownInteger => self.unknown_scalar_match(|text| {
                     text.parse::<i32>()
@@ -889,29 +890,23 @@ impl Attribute<'_> {
     fn inherited_id_match(&self, owner: &str) -> Option<bool> {
         match self.operator {
             "^=" | "$=" | "*=" => {
-                let mut prefix = format!("{owner}$");
+                let prefix = format!("{owner}$");
                 if self.compare("") || (self.operator != "$=" && self.compare(&prefix)) {
                     return Some(true);
                 }
-                if self.insensitive {
-                    prefix.make_ascii_lowercase();
-                }
+                let prefix = self.comparison_text(&prefix);
                 let possible = self.values.iter().any(|&value| {
-                    let folded;
-                    let expected = if self.insensitive {
-                        folded = value.to_lowercase();
-                        folded.as_str()
-                    } else {
-                        value
-                    };
-                    can_match_member_fragment(&prefix, expected, self.operator)
+                    can_match_member_fragment(&prefix, &self.comparison_text(value), self.operator)
                 });
                 (!possible).then_some(false)
             }
             "<" | "<=" | ">" | ">=" => Some(false),
-            _ => self.unknown_scalar_match(|text| {
-                inherited_member_name(owner, text, self.insensitive).is_some()
-            }),
+            _ => {
+                let owner = self.comparison_text(owner);
+                self.unknown_scalar_match(|text| {
+                    inherited_member_name(&owner, &self.comparison_text(text)).is_some()
+                })
+            }
         }
     }
 
@@ -936,16 +931,19 @@ impl Attribute<'_> {
         }
     }
 
+    fn comparison_text<'b>(&self, text: &'b str) -> Cow<'b, str> {
+        if self.insensitive {
+            Cow::Owned(text.to_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
     fn compare(&self, text: &str) -> bool {
+        let text = self.comparison_text(text);
         self.values.iter().any(|&expected| {
-            let (lower, pattern);
-            let (left, right) = if self.insensitive {
-                lower = text.to_lowercase();
-                pattern = expected.to_lowercase();
-                (lower.as_str(), pattern.as_str())
-            } else {
-                (text, expected)
-            };
+            let expected = self.comparison_text(expected);
+            let (left, right) = (text.as_ref(), expected.as_ref());
             match self.operator {
                 "=" => left == right,
                 "!=" => left != right,

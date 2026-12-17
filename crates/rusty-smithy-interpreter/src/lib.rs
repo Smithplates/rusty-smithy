@@ -910,7 +910,7 @@ fn prepare_mixin_roots<'a>(
     declarations: &mut Declarations<'_>,
     early: &traits::EarlyRoots<'_>,
     relationships: &traits::Relationships<'_>,
-    order: &[&'a str],
+    (order, track_defaults): (&[&'a str], bool),
     parents: &mixins::Parents<'a>,
 ) -> (PreparedRoots, mixins::MarkerEdges<'a>) {
     let mut reconciliation = mixins::Reconciliation::new(declarations, early.len());
@@ -920,6 +920,9 @@ fn prepare_mixin_roots<'a>(
             syntax: vec![Vec::new(); files.len()],
             ..PreparedRoots::default()
         };
+        if track_defaults {
+            roots.sources.defaults.track_locals();
+        }
         let mut effective = traits::Applications::default();
         effective.seed_io_markers(declarations, early, &mut roots.remaining);
         if !early.is_empty() {
@@ -1146,16 +1149,10 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             syntax,
             ..
         } = roots;
-        let occurrences = &expansion.local_mixins.occurrences;
-        if self.use_local
-            && (occurrences.needs_default_checks()
-                || declarations.values().any(|d| {
-                    !d.repeats.is_empty() && matches!(d.shape.kind, ShapeKind::Enum { .. })
-                }))
-        {
+        if self.use_local {
             sources
                 .defaults
-                .track_locals(std::rc::Rc::clone(occurrences));
+                .attach_occurrences(std::rc::Rc::clone(&expansion.local_mixins.occurrences));
         }
         for (file_index, ((&(source, document), state), mut syntax)) in
             self.files.iter().zip(self.states).zip(syntax).enumerate()
@@ -1203,7 +1200,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 declarations,
                 self.early,
                 self.relationships,
-                self.order,
+                (self.order, self.use_local),
                 parents,
             );
             let mut resolver = target::Resolver::new(
@@ -1364,9 +1361,10 @@ fn check_expanded_enums<'a, E>(
     emit: &mut Emit<'_, E>,
 ) -> Result<BTreeMap<&'a str, EnumValues<usize>>, E> {
     if selected.is_none() {
+        sources.defaults.settle_application_owners(declarations);
         expansion
             .local_mixins
-            .settle_root_defaults(declarations, &mut sources.defaults);
+            .settle_defaults(&mut sources.defaults);
         expansion
             .local_mixins
             .check_enum_occurrences(declarations, model, sources, emit)?;
@@ -1515,19 +1513,16 @@ impl<'d> FileResolver<'_, 'd> {
         remaining.merge(
             self.file_index,
             applications.into_iter().filter(|app| {
-                if app.is_apply || app.id == mixins::MIXIN {
-                    return true;
-                }
-                // Defaults need a usable local target. Other traits can still
-                // validate the member itself when its target is unresolved.
-                if app.id == defaults::ID
-                    && let Some(rejected) = local_mixins
-                        .occurrences
-                        .is_rejected(&app.target, self.file_index)
-                {
-                    return !rejected;
-                }
-                !rejected.contains(&app.target)
+                app.is_apply
+                    || app.id == mixins::MIXIN
+                    || !(app.id == defaults::ID)
+                        .then(|| {
+                            local_mixins
+                                .occurrences
+                                .is_rejected(&app.target, self.file_index)
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| rejected.contains(&app.target))
             }),
             |id| self.has_trait(id, TRAIT_ID),
             (self.declarations, Some(local_mixins)),

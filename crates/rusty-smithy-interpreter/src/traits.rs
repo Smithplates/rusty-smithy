@@ -1477,12 +1477,16 @@ fn visit_external_defaults<'a>(
     let Some(declaration) = declarations.get(root) else {
         return false;
     };
-    if declaration.in_file(file).is_some()
-        || mixins
-            .occurrences
-            .external_owner(id, declaration.file_index)
-            .is_none_or(|owner| mixins.occurrences.has_member_in_file(id, owner) != Some(true))
-    {
+    let occurrences = &mixins.occurrences;
+    let reachable = match occurrences.external_default_owner(id, file, declaration.file_index) {
+        crate::mixins::DefaultSelection::Anchored(owner)
+        | crate::mixins::DefaultSelection::Unique(owner) => {
+            occurrences.has_member_in_file(id, owner) == Some(true)
+        }
+        crate::mixins::DefaultSelection::Ambiguous => true,
+        crate::mixins::DefaultSelection::Missing => false,
+    };
+    if declaration.in_file(file).is_some() || !reachable {
         return false;
     }
     let mut all_defaults = !traits.is_empty();

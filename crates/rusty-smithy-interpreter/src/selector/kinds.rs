@@ -77,6 +77,33 @@ static KINDS: LazyLock<Vec<Kind>> = LazyLock::new(|| {
 
 static EDGES: LazyLock<Vec<(usize, &str, usize)>> = LazyLock::new(|| graph::kind_edges(&KINDS));
 
+const MAP_OWNER: u8 = 1;
+const MAP_KEY: u8 = 2;
+const KEY_TARGET: u8 = 4;
+static MAP_ROLES: LazyLock<[u64; 3]> = LazyLock::new(|| {
+    let mut roles = [0; 3];
+    for (i, kind) in KINDS.iter().enumerate() {
+        let role = if kind.name == "map" {
+            MAP_OWNER
+        } else if kind.is_map_key {
+            MAP_KEY
+        } else if is_kind(kind.name, "string") {
+            KEY_TARGET
+        } else {
+            continue;
+        };
+        roles[role.trailing_zeros() as usize] |= 1 << i;
+    }
+    roles
+});
+
+fn map_role(i: usize) -> u8 {
+    MAP_ROLES
+        .iter()
+        .position(|kinds| kinds & (1 << i) != 0)
+        .map_or(0, |role| 1 << role)
+}
+
 // The input and its member/owner pair exist together. A prelude witness
 // also exists independently of the input, but need not be the input.
 static FAMILY: LazyLock<Vec<u64>> = LazyLock::new(|| {
@@ -116,12 +143,9 @@ struct Row {
     // At least one actual output has a kind in this mask. No individual
     // kind in the mask is guaranteed, or necessarily the starting vertex.
     one_of: u64,
-    // Kinds of the originating key's own target, rather than any string.
-    key_targets: u64,
-    // The originating key's owner is present in the outputs.
-    key_owner: u64,
-    // This path includes the key if it starts on that key's target or owner.
-    returns_to_key: bool,
+    // Guaranteed outputs relative to the same map, starting at its owner,
+    // key, or target. For a target input, the map must actually use it as a key target.
+    map_links: u8,
 }
 
 impl Row {
@@ -153,9 +177,7 @@ impl Row {
         self.other |= other.other;
         self.guaranteed |= other.guaranteed;
         self.require_one_of(other.one_of);
-        self.key_targets |= other.key_targets;
-        self.key_owner |= other.key_owner;
-        self.returns_to_key |= other.returns_to_key;
+        self.map_links |= other.map_links;
     }
 
     fn require_one_of(&mut self, choices: u64) {
@@ -189,6 +211,11 @@ impl Row {
         let mut result = Self {
             same: self.same && next[start].same,
             keeps_input: self.keeps_input && next[start].keeps_input,
+            map_links: if self.keeps_input {
+                next[start].map_links
+            } else {
+                0
+            },
             ..Self::default()
         };
         let known = FAMILY[start] | *PRELUDE;
@@ -217,43 +244,34 @@ impl Row {
             via &= via - 1;
         }
         result.require_one_of(self.advance_choices(next));
-        result.carry_key_identity(self, start, next);
+        if self.map_links != 0 {
+            result.carry_map_links(self.map_links, start, next);
+        }
         result
     }
 
-    fn carry_key_identity(&mut self, prefix: Self, start: usize, next: &[Self]) {
-        if prefix.keeps_input {
-            self.key_targets |= next[start].key_targets;
-            self.key_owner |= next[start].key_owner;
-            self.returns_to_key |= next[start].returns_to_key;
-        }
-        if prefix.returns_to_key {
-            self.returns_to_key |= KINDS
-                .iter()
-                .zip(next)
-                .any(|(kind, row)| kind.is_map_key && row.keeps_input);
-        }
-        for (kinds, retained) in [
-            (prefix.key_targets, &mut self.key_targets),
-            (prefix.key_owner, &mut self.key_owner),
-        ] {
-            if kinds == 0 {
+    fn carry_map_links(&mut self, prefix: u8, start: usize, next: &[Self]) {
+        let origin = map_role(start);
+        for (index, &kinds) in MAP_ROLES.iter().enumerate() {
+            let role = 1 << index;
+            if prefix & role == 0 {
                 continue;
             }
-            let mut choices = next
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| kinds & (1 << i) != 0)
-                .map(|(_, row)| row);
-            if choices.clone().all(|row| row.keeps_input) {
-                *retained |= kinds;
+            let mut kinds = if role == origin { 1 << start } else { kinds };
+            let mut common = MAP_OWNER | MAP_KEY | KEY_TARGET;
+            while kinds != 0 && common != 0 {
+                let row = next[kinds.trailing_zeros() as usize];
+                common &= row.map_links | (u8::from(row.keeps_input) * role);
+                kinds &= kinds - 1;
             }
-            if choices.all(|row| row.returns_to_key) {
-                // The owner or every possible target leads back to this key.
-                self.same = true;
-                self.keeps_input = true;
-                self.guaranteed |= 1 << start;
-            }
+            self.map_links |= common;
+        }
+        // A map or its key is enough to witness this particular map. A
+        // string-family input is not guaranteed to be used as a key target.
+        if origin != KEY_TARGET && self.map_links & origin != 0 {
+            self.same = true;
+            self.keeps_input = true;
+            self.guaranteed |= 1 << start;
         }
     }
 }
@@ -326,6 +344,7 @@ fn transitions(step: &Step<'_>) -> Vec<Row> {
             for (i, row) in rows.iter_mut().enumerate() {
                 row.same = false;
                 row.keeps_input = false;
+                row.map_links &= !map_role(i);
                 row.guaranteed &= !(1 << i);
                 if row.one_of & (1 << i) != 0 {
                     row.one_of = 0;
@@ -394,21 +413,17 @@ fn neighbors(reverse: bool, labels: &[&str]) -> Vec<Row> {
             if label == "member" {
                 rows[from].guaranteed |= 1 << to;
                 if KINDS[target].is_map_key {
-                    if reverse {
-                        rows[from].key_owner |= 1 << to;
-                    } else {
-                        rows[from].returns_to_key = true;
-                    }
+                    rows[from].map_links |= if reverse { MAP_OWNER } else { MAP_KEY };
                 }
             }
             if label.is_empty() && KINDS[source].is_map_key {
                 if reverse {
-                    rows[from].returns_to_key = true;
+                    rows[from].map_links |= MAP_KEY;
                 } else {
                     // A map key targets a string or enum. Model their union
                     // as required without making either concrete kind definite.
                     rows[from].one_of |= 1 << to;
-                    rows[from].key_targets |= 1 << to;
+                    rows[from].map_links |= KEY_TARGET;
                 }
             }
         }

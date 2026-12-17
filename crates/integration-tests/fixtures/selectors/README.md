@@ -196,6 +196,9 @@ incompatible letters or an incorrect spelling of the known owner.
 Rust tracks a bounded set of case constraints for fragment placements
 and counts excluded complete spellings without enumerating case variants.
 For example, excluding both `X` and `x` rules out the folded name `X`.
+Rust lowercases insensitive operands before validating possible IDs,
+so `K` can match an ASCII `K` in either a member name or a full ID,
+just as it does on a resolved member in Java.
 
 Java rejects empty lists, maps, and unions, and accepts empty structures.
 Rust retains the named `member` slot on missing list mixins and `key`
@@ -213,6 +216,8 @@ In both implementations, `:in(> string <)` returns to the originating
 key for either target kind. Rust uses that guarantee to exclude optional
 traits whose selector negates the round trip. Preceding the target trip
 with `<-[member]- -[member]->` still includes that same key.
+Starting on the map, `-[member]-> > string < <-[member]-` likewise
+returns to that map through its key.
 
 Both implementations accept repeated `(length)`
 on ID components and service versions. `[service|version|missing ?= false]`
@@ -341,6 +346,17 @@ shared `:root`. An exhaustive positive test still admits an ordinary uncertain
 exclusion in Rust. Inserting an identity `:is(operation)` or reversing the
 filters does not change that result. Java `4a9450b` accepts the resolved
 server control and rejects the client control in each case.
+An ordinary `:test` or `:in` of a rooted exclusion retains the endpoint
+choice until the enclosing selector is checked. Opposite exclusions of the
+same endpoint fail, including across roots. Exclusions on independent
+endpoints can both hold. Repeating an exclusion after a union does not
+change the union's positive guards. The resolved controls agree with
+Java `4a9450b`.
+An identity `:is(operation)` after a rooted exclusion preserves the same
+evidence as the rooted exclusion alone. Recursive selectors can revisit
+the same guarded roots; reapplying a condition does not add a new
+requirement. A guarded root also shares its continuation when its exits
+select different shapes.
 For `operation:not(:not(-[error]-> [trait|error=client])
 :test(-[error]-> [trait|error=client]))`, all four assignments of two resolved
 errors match in Java `4a9450b`. Rust also matches when both errors are missing:
