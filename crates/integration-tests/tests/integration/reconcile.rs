@@ -36,6 +36,56 @@ fn isolates_selector_recovery(primary: &str, alternative: &str, unknown: &str, r
     assert_eq!(errors.next(), None, "{report:?}");
 }
 
+#[test_case(false; "mixin last")]
+#[test_case(true; "mixin first")]
+fn partial_witness_rename(reverse: bool) {
+    let doc = |body: &str| parse_document(&format!("{HEADER}{body}")).unwrap();
+    let service = doc(
+        "service S {operations: [O] rename: {\"example#Item\": \"Alias\" \"example#O\": \"Bad\"}}\n\
+         operation O {input: I}\nstructure I with [M] {}\nstructure Item {}",
+    );
+    let other = doc("structure P {x: Item}");
+    let mixin = doc("@mixin structure M {x: Item}\nstructure P {}");
+    let mut files = [("service", &service), ("other", &other), ("mixin", &mixin)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [conflict, rename] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#P".into()));
+    assert_eq!(rename.kind, Kind::InvalidRename("example#O".into()));
+}
+
+#[test_case(false; "bound repeat")]
+#[test_case(true; "bound first")]
+fn partial_witness_private_elision(reverse: bool) {
+    let data = parse_document(
+        "namespace data\n@private string Key\nresource R {identifiers: {id: Key}}\n\
+         @mixin structure Fields for R {$id}",
+    )
+    .unwrap();
+    let empty = parse_document(&format!("{HEADER}structure S {{}}")).unwrap();
+    let source = format!("{HEADER}structure S for data#R with [data#Fields] {{$id}}");
+    let bound = parse_document(&source).unwrap();
+    let mut files = [("empty", &empty), ("bound", &bound), ("data", &data)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [privacy, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(privacy.kind, Kind::PrivateTarget("data#Key".into()));
+    assert_eq!(privacy.primary.source, "bound");
+    assert_eq!(&source[privacy.primary.span.clone()], "$id");
+    let related = privacy.related.as_ref().unwrap();
+    assert_eq!(related.source, "bound");
+    assert_eq!(&source[related.span.clone()], "data#R");
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#S".into()));
+}
+
 #[test_case(false, ""; "A before B")]
 #[test_case(true, ""; "B before A")]
 #[test_case(false, "with [Base]"; "mixed A before B")]
