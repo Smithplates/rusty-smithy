@@ -267,10 +267,9 @@ pub fn assemble(files: &[(&str, &Document)]) -> Result<Model, AssemblyError> {
 
 /// Validate all files, retaining a model only for success or warnings alone.
 ///
-/// Findings follow declaration indexing, imports and traits, member targets,
-/// aggregate constraints, defaults, then metadata. Each pass follows input
-/// and syntax order. Default checks that require an eligible member target
-/// are skipped when resolution rejected that target.
+/// Findings follow declaration indexing, then each file's imports and
+/// source-ordered syntax diagnostics, then enum values, aggregate constraints,
+/// defaults and metadata. Default checks skip rejected member targets.
 #[must_use]
 pub fn assemble_with_diagnostics(files: &[(&str, &Document)]) -> AssemblyReport {
     let mut diagnostics = Vec::new();
@@ -312,11 +311,15 @@ struct ImportBinding<'a> {
 enum RootKind {
     Data,
     Trait,
+    Operation,
 }
 
 fn lookup_root(id: &str, namespace: &str, declarations: &Declarations<'_>) -> Option<RootKind> {
-    if declarations.contains_key(id) {
-        return Some(RootKind::Data);
+    if let Some((_, shape)) = declarations.get(id) {
+        return Some(match shape.kind {
+            ShapeKind::Operation(_) => RootKind::Operation,
+            _ => RootKind::Data,
+        });
     }
     prelude::lookup(id)
         .filter(|shape| shape.is_visible_from(namespace))
@@ -378,10 +381,12 @@ fn assemble_model<'d, E>(
 ) -> Result<Model, E> {
     let declarations = index_declarations(files, emit)?;
     let mut applications = traits::Applications::default();
-    let mut bindings = Vec::with_capacity(files.len());
+    let mut file_state = Vec::with_capacity(files.len());
     for &(source, document) in files {
         let namespace = namespace(document);
-        let imports = resolve_imports(source, document, namespace, &declarations, emit)?;
+        let mut diagnostics = Vec::new();
+        let imports = resolve_imports(source, document, namespace, &declarations, &mut diagnostics);
+        let import_count = diagnostics.len();
         applications.collect(
             source,
             document,
@@ -390,13 +395,10 @@ fn assemble_model<'d, E>(
                 imports: &imports,
             },
             &declarations,
-            emit,
-        )?;
-        bindings.push(imports);
+            &mut diagnostics,
+        );
+        file_state.push((imports, import_count, diagnostics));
     }
-    applications.resolve_enums(files, emit)?;
-    let mut defaults = BTreeMap::new();
-    let traits = applications.finish(&mut defaults, emit)?;
     let mut resolved = BTreeMap::new();
     let mut ordered = Vec::new();
     let mut insert = |id, source, shape: &'d Shape, definition, rejected_members| {
@@ -415,19 +417,25 @@ fn assemble_model<'d, E>(
         }
     };
     let mut io_uses = operation::IoUses::default();
-    for (&(source, document), imports) in files.iter().zip(bindings) {
-        let namespace = namespace(document);
+    for (&(source, document), (imports, import_count, mut syntax)) in files.iter().zip(file_state) {
+        for diagnostic in syntax.drain(..import_count) {
+            emit(diagnostic)?;
+        }
+        // Discard provisional findings for shapes marked by `@trait` in any file.
+        syntax.retain(|diagnostic| {
+            !matches!(&diagnostic.kind, DiagnosticKind::NotATrait(id) if applications.is_trait_definition(id))
+        });
         let file = FileResolver {
             source,
-            namespace,
+            namespace: namespace(document),
             imports: &imports,
             declarations: &declarations,
-            traits: &traits,
+            applications: &applications,
         };
         for shape in top_level_shapes(document) {
-            let id = format!("{namespace}#{}", shape.name.value);
-            file.check_import_collision(shape, &id, emit)?;
-            let MemberResolution { fields, rejected } = file.resolve_members(shape, emit)?;
+            let id = format!("{}#{}", file.namespace, shape.name.value);
+            file.check_import_collision(shape, &id, &mut syntax);
+            let MemberResolution { fields, rejected } = file.resolve_members(shape, &mut syntax);
             let definition = match &shape.kind {
                 ShapeKind::Operation(properties) => ResolvedShape::Operation(operation::resolve(
                     properties,
@@ -442,8 +450,8 @@ fn assemble_model<'d, E>(
                             members.rejected,
                         );
                     },
-                    emit,
-                )?),
+                    &mut syntax,
+                )),
                 ShapeKind::Simple(kind) => ResolvedShape::Simple(*kind),
                 ShapeKind::Enum { kind, .. } => ResolvedShape::Enum(*kind, fields),
                 ShapeKind::Structure { .. } => ResolvedShape::Structure(fields),
@@ -453,11 +461,14 @@ fn assemble_model<'d, E>(
             };
             insert(id, source, shape, definition, rejected);
         }
+        emit_file_diagnostics(source, document, syntax, emit)?;
     }
+    applications.resolve_enums(files, emit)?;
+    let mut defaults = BTreeMap::new();
     let mut model = Model {
         shapes: resolved,
         metadata: BTreeMap::new(),
-        traits,
+        traits: applications.into_traits(&mut defaults),
     };
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &defaults, emit)?;
@@ -465,12 +476,29 @@ fn assemble_model<'d, E>(
     Ok(model)
 }
 
+fn emit_file_diagnostics<E>(
+    source: &str,
+    document: &Document,
+    mut syntax: Vec<Diagnostic>,
+    emit: &mut Emit<'_, E>,
+) -> Result<(), E> {
+    for span in &document.dangling_documentation {
+        syntax.push(Diagnostic {
+            kind: DiagnosticKind::DanglingDocumentation,
+            primary: SourceRange::new(source, span),
+            related: None,
+        });
+    }
+    syntax.sort_by_key(|diagnostic| diagnostic.primary.span.start);
+    syntax.into_iter().try_for_each(emit)
+}
+
 struct FileResolver<'a, 'd> {
     source: &'a str,
     namespace: &'a str,
     imports: &'a BTreeMap<&'a str, ImportBinding<'a>>,
     declarations: &'a Declarations<'d>,
-    traits: &'a BTreeMap<String, Traits>,
+    applications: &'a traits::Applications,
 }
 
 impl FileResolver<'_, '_> {
@@ -481,27 +509,21 @@ impl FileResolver<'_, '_> {
         }
     }
 
-    fn check_import_collision<E>(
-        &self,
-        shape: &Shape,
-        id: &str,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+    fn check_import_collision(&self, shape: &Shape, id: &str, diagnostics: &mut Vec<Diagnostic>) {
         if let Some(import) = self.imports.get(shape.name.value.as_str()) {
-            emit(Diagnostic {
+            diagnostics.push(Diagnostic {
                 kind: DiagnosticKind::ImportCollision(id.into(), import.target.value.clone()),
                 primary: SourceRange::new(self.source, &shape.name.span),
                 related: Some(SourceRange::new(self.source, &import.target.span)),
-            })?;
+            });
         }
-        Ok(())
     }
 
-    fn resolve_members<E>(
+    fn resolve_members(
         &self,
         shape: &Shape,
-        emit: &mut Emit<'_, E>,
-    ) -> Result<MemberResolution, E> {
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> MemberResolution {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut rejected = Vec::new();
@@ -520,19 +542,13 @@ impl FileResolver<'_, '_> {
                 |binding| binding.kind,
             );
             let is_trait = matches!(root, Some(RootKind::Trait))
-                || self
-                    .traits
-                    .get(&target)
-                    .is_some_and(|values| values.contains_key("smithy.api#trait"));
+                || self.applications.is_trait_definition(&target);
             let problem = if is_trait {
                 Some(DiagnosticKind::TraitTarget(target.clone()))
             } else if root.is_none() {
                 Some(DiagnosticKind::UnknownTarget(target.clone()))
-            } else if self
-                .declarations
-                .get(&target)
-                .is_some_and(|(_, s)| matches!(s.kind, ShapeKind::Operation(_)))
-                || operation::is_io(self.traits.get(&target))
+            } else if matches!(root, Some(RootKind::Operation))
+                || operation::is_io(|id| self.applications.has_trait(&target, id))
             {
                 Some(DiagnosticKind::InvalidMemberTarget(target.clone()))
             } else {
@@ -540,19 +556,19 @@ impl FileResolver<'_, '_> {
             };
             if let Some(kind) = problem {
                 rejected.push(index);
-                emit(Diagnostic {
+                diagnostics.push(Diagnostic {
                     kind,
                     primary: SourceRange::new(self.source, &text.span),
                     related: import
                         .map(|binding| SourceRange::new(self.source, &binding.target.span)),
-                })?;
+                });
             }
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
                 target,
             });
         }
-        Ok(MemberResolution { fields, rejected })
+        MemberResolution { fields, rejected }
     }
 }
 
@@ -582,13 +598,13 @@ fn top_level_shapes(document: &Document) -> impl Iterator<Item = &Shape> {
         })
 }
 
-fn resolve_imports<'a, E>(
+fn resolve_imports<'a>(
     source: &str,
     document: &'a Document,
     namespace: &str,
     declarations: &Declarations<'_>,
-    emit: &mut Emit<'_, E>,
-) -> Result<BTreeMap<&'a str, ImportBinding<'a>>, E> {
+    diagnostics: &mut Vec<Diagnostic>,
+) -> BTreeMap<&'a str, ImportBinding<'a>> {
     let mut imports: BTreeMap<&str, ImportBinding<'_>> = BTreeMap::new();
     for statement in &document.statements {
         let StatementKind::Use(import) = &statement.kind else {
@@ -597,14 +613,14 @@ fn resolve_imports<'a, E>(
         let id = import.value.as_str();
         let name = id.split_once('#').map_or(id, |(_, name)| name);
         if let Some(previous) = imports.get(name) {
-            emit(Diagnostic {
+            diagnostics.push(Diagnostic {
                 kind: DiagnosticKind::ConflictingImports(
                     id.to_owned(),
                     previous.target.value.clone(),
                 ),
                 primary: SourceRange::new(source, &import.span),
                 related: Some(SourceRange::new(source, &previous.target.span)),
-            })?;
+            });
             continue;
         }
         let kind = lookup_root(id, namespace, declarations);
@@ -616,14 +632,14 @@ fn resolve_imports<'a, E>(
             },
         );
         if kind.is_none() {
-            emit(Diagnostic {
+            diagnostics.push(Diagnostic {
                 kind: DiagnosticKind::UnknownImport(id.to_owned()),
                 primary: SourceRange::new(source, &import.span),
                 related: None,
-            })?;
+            });
         }
     }
-    Ok(imports)
+    imports
 }
 
 /// Whether an absolute root ID is reserved by the prelude, including private shapes.

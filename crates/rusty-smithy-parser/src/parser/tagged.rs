@@ -11,6 +11,14 @@ impl Parser<'_> {
         let name = self.expect(Kind::Identifier, "expected tag name after #")?;
         let tag = StringTag::from_name(&self.source[name.clone()]);
         self.skip_space();
+        let start = self.current.span.start;
+        // Only ordinary strings fall back to an empty quoted token at a malformed block opener.
+        if self.current.kind == Kind::Quoted && self.source[start..].starts_with("\"\"\"") {
+            return Err(ParseError {
+                span: start..start + 3,
+                message: "raw text block must start with a newline",
+            });
+        }
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));
         }
@@ -62,17 +70,32 @@ fn hex_pair(high: u8, low: u8) -> Option<u8> {
 fn hex_bytes(content: &str) -> Option<Vec<u8>> {
     let mut result = Vec::new();
     for line in content.split_inclusive('\n') {
-        let mut bytes = line.bytes().peekable();
-        while let Some(high) = bytes.next() {
+        let mut bytes = line.bytes().enumerate();
+        while let Some((index, high)) = bytes.next() {
             match high {
                 b'#' => break,
-                b'/' if bytes.peek() == Some(&b'/') && line.ends_with('\n') => break,
+                b'/' if is_hex_slash_comment(&line[index..]) => break,
                 b' ' | b'\t' | b',' | b'\n' => {}
-                _ => result.push(hex_pair(high, bytes.next()?)?),
+                _ => result.push(hex_pair(high, bytes.next()?.1)?),
             }
         }
     }
     Some(result)
+}
+
+fn is_hex_slash_comment(text: &str) -> bool {
+    let Some(body) = text
+        .strip_prefix("//")
+        .and_then(|body| body.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    // Only LineComment restricts the first scalar; DocumentationComment starts with ///.
+    body.starts_with('/')
+        || body
+            .chars()
+            .next()
+            .is_none_or(|ch| matches!(ch, '\t' | ' '..='.' | '0'..='\u{10fff}'))
 }
 
 fn binary_bytes(content: &str) -> Option<Vec<u8>> {
@@ -247,6 +270,7 @@ mod tests {
 
     #[test_case("true#re$member"; "keyword namespace with qualified member")]
     #[test_case("1e2#b"; "exponent-like namespace without quote")]
+    #[test_case(r#"1e2#other"x""#; "exponent-like namespace before unknown tag name")]
     #[test_case(r#"true#regex"x""#; "tag name prefix in qualified ID")]
     #[test_case(r#"true.ns#re"x""#; "dotted namespace before quoted value")]
     #[test_case("String#re"; "tag name without body in qualified ID")]
@@ -260,8 +284,23 @@ mod tests {
         assert_eq!(preview_metadata(&source).unwrap(), *value);
     }
 
+    #[test]
+    fn lowers_tag_after_separated_exponent_marker() {
+        let source = r#"metadata x=[1 e#re"x"]"#;
+        let NodeKind::Array(values) = preview_metadata(source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let [number, id, regex] = values.as_slice() else {
+            panic!("expected number, shape ID, and regex");
+        };
+        assert_eq!(number.kind, NodeKind::Number("1".into()));
+        assert_eq!(id.kind, NodeKind::ShapeId("e".into()));
+        assert_eq!(regex.kind, NodeKind::String("x".into()));
+    }
+
     #[test_case(r#"#re"^\d+\"$""#, r#""^\\d+\\\"$""#; "raw regex retains escaped quote")]
     #[test_case("#re \t\"\"\" \r\n  ^\\d  \r\n  +$\r\n  \"\"\"", r#""^\\d+$""#; "regex block strips indentation and joins lines")]
+    #[test_case("#re\"\"\"\n  foo\n  \"\"\"", r#""foo""#; "regex block starts with LF")]
     #[test_case("#re \"x\ny\\n\"", r#""xy\\n""#; "quoted regex only strips actual newlines")]
     #[test_case(r#"#b "\x89PNG\015\n\032\n""#, r#""iVBORw0KGgo=""#; "binary png")]
     #[test_case(r#"#b "\a\b\f\n\r\t\v\0\\\"""#, r#""BwgMCg0JCwBcIg==""#; "named byte escapes")]
@@ -271,6 +310,10 @@ mod tests {
     #[test_case(r#"#hex "ff,00""#, r#""/wA=""#; "comma between hex pairs")]
     #[test_case("#hex \"ff // note\n00\"", r#""/wA=""#; "line comment between hex pairs")]
     #[test_case("#hex \"\"\"\r\n  ff /// note\r\n  00\r\n  \"\"\"", r#""/wA=""#; "documentation comment between hex pairs")]
+    #[test_case("#hex \"ff //\u{10fff}\n00\"", r#""/wA=""#; "line comment at first scalar limit")]
+    #[test_case("#hex \"ff // \u{11000}\n00\"", r#""/wA=""#; "line comment above limit after space")]
+    #[test_case("#hex \"ff ///\u{11000}\n00\"", r#""/wA=""#; "documentation comment above line comment limit")]
+    #[test_case("#hex \"ff //\n00\"", r#""/wA=""#; "empty line comment between hex pairs")]
     #[test_case("#hex \"\"\"\n  81 # array\n  c1\tfb\n  \"\"\"", r#""gcH7""#; "hex block resumes after comment")]
     #[test_case("#hex \"# nothing\"", "\"\""; "empty hex")]
     #[test_case(r#"#timestamp "2024-01-01T05:30:00.123999+05:30""#, "1704067200.123"; "offset truncated to millis")]
@@ -295,6 +338,9 @@ mod tests {
     #[test_case("#other \"x\"", "other", "unknown string tag"; "unknown tag")]
     #[test_case("# re \"x\"", " ", "expected tag name after #"; "space before name")]
     #[test_case("#re\n\"x\"", "\n", "expected string after tag"; "newline before quote")]
+    #[test_case("[#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed regex block in array")]
+    #[test_case("[String#re\"\"\"foo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "malformed block adjacent to shape ID")]
+    #[test_case("[#re \t\"\"\" \rfoo\"\"\"]", "\"\"\"", "raw text block must start with a newline"; "bare carriage return after block opener")]
     #[test_case("#re \"x\ry\"", "\"x\ry\"", "invalid raw string literal"; "bare carriage return")]
     #[test_case("#b \"a\\\nb\"", "\"a\\\nb\"", "invalid raw string literal"; "line continuation")]
     #[test_case(r#"#b "\x0""#, r#""\x0""#, "invalid binary escape"; "short hex escape")]
@@ -306,14 +352,31 @@ mod tests {
     #[test_case("#hex \"f,f\"", "\"f,f\"", "expected hexadecimal byte pairs"; "comma within hex pair")]
     #[test_case("#hex \"f// note\nf\"", "\"f// note\nf\"", "expected hexadecimal byte pairs"; "line comment within hex pair")]
     #[test_case("#hex \"ff // note\"", "\"ff // note\"", "expected hexadecimal byte pairs"; "unterminated hex line comment")]
+    #[test_case("#hex \"ff //\u{11000}\n00\"", "\"ff //\u{11000}\n00\"", "expected hexadecimal byte pairs"; "line comment first scalar above limit")]
     #[test_case("#hex \"ff / note\n00\"", "\"ff / note\n00\"", "expected hexadecimal byte pairs"; "single slash between hex pairs")]
     #[test_case("#hex \"é\"", "\"é\"", "expected hexadecimal byte pairs"; "nonhex utf8")]
+    #[test_case(r#"[1e#re"x"]"#, "1e", "expected node value"; "incomplete lowercase exponent before tag")]
+    #[test_case(r#"[1E#re"x"]"#, "1E", "expected node value"; "incomplete uppercase exponent before tag")]
     #[test_case("{#re \"key\":0}", "#", "expected identifier or quoted key"; "object key")]
     fn rejects_invalid_tagged_nodes(input: &str, token: &str, message: &str) {
         let source = format!("metadata x={input}");
         let error = preview_metadata(&source).unwrap_err();
         assert_eq!(error.message, message);
         assert_eq!(&source[error.span], token);
+    }
+
+    #[test]
+    fn preserves_separated_empty_tag_and_ordinary_strings() {
+        let source = "metadata x=[#re\"\" \"foo\" \"\"]";
+        let NodeKind::Array(values) = preview_metadata(source).unwrap().kind else {
+            panic!("expected array");
+        };
+        let [empty_tag, quoted, empty_quoted] = values.as_slice() else {
+            panic!("expected three strings");
+        };
+        assert_eq!(empty_tag.kind, NodeKind::String(String::new()));
+        assert_eq!(quoted.kind, NodeKind::String("foo".into()));
+        assert_eq!(empty_quoted.kind, empty_tag.kind);
     }
 
     #[test_case("2023-02-29T00:00:00Z"; "invalid day")]

@@ -87,9 +87,10 @@ impl Model {
         let ResolvedShape::Structure(members) = shape else {
             return Ok(());
         };
+        let namespace = root.split_once('#').map_or("", |(namespace, _)| namespace);
         for (i, member) in members.iter().enumerate() {
             if is_rejected(i, &member.target)
-                || self.is_invalid_structure_default_target(&member.target)
+                || self.is_invalid_structure_default_target(namespace, &member.target)
             {
                 continue;
             }
