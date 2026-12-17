@@ -7,10 +7,22 @@ use std::sync::LazyLock;
 use super::{Predicate, Selector, Step, graph, is_kind};
 
 // A member proves its owner is nonempty. An arbitrary structure does not.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Kind {
     pub name: &'static str,
     pub owner: Option<&'static str>,
     pub has_members: bool,
+}
+
+impl Kind {
+    pub(super) fn can_match(self, outputs: &BTreeSet<Self>) -> bool {
+        // A missing mixin can add members but cannot remove them.
+        let nonempty = Self {
+            has_members: true,
+            ..self
+        };
+        outputs.contains(&self) || (!self.has_members && outputs.contains(&nonempty))
+    }
 }
 
 pub(super) static DATA_KINDS: LazyLock<BTreeSet<&str>> = LazyLock::new(|| {
@@ -53,44 +65,101 @@ static KINDS: LazyLock<Vec<Kind>> = LazyLock::new(|| {
 
 static EDGES: LazyLock<Vec<(usize, &str, usize)>> = LazyLock::new(|| graph::kind_edges(&KINDS));
 
-// A possible return to the same kind need not reach the original vertex.
-// Guaranteed bits refer only to the input itself and its member/owner pair.
-#[derive(Clone, Copy, Default)]
+// The input and its member/owner pair exist together. A prelude witness
+// also exists independently of the input, but need not be the input.
+static FAMILY: LazyLock<Vec<u64>> = LazyLock::new(|| {
+    let mut family: Vec<_> = (0..KINDS.len()).map(|i| 1 << i).collect();
+    for &(owner, label, member) in EDGES.iter() {
+        if label == "member" {
+            family[owner] |= 1 << member;
+            family[member] |= 1 << owner;
+        }
+    }
+    family
+});
+
+static PRELUDE: LazyLock<u64> = LazyLock::new(|| {
+    let mut present = 0;
+    for (i, kind) in KINDS.iter().enumerate() {
+        if kind.owner.is_none()
+            && crate::prelude::SHAPES.iter().any(|shape| {
+                shape.kind == kind.name && shape.members.is_empty() != kind.has_members
+            })
+        {
+            present |= FAMILY[i];
+        }
+    }
+    present
+});
+
+// `same` and `other` distinguish the input vertex from peers of its kind.
+// A guarantee covers the input family or all vertices of a root-selected
+// kind, conditional on that kind existing.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Row {
-    ends: u64,
+    same: bool,
+    other: u64,
     guaranteed: u64,
 }
 
 impl Row {
     fn filter(i: usize, result: Option<bool>) -> Self {
         Self {
-            ends: if result == Some(false) { 0 } else { 1 << i },
+            same: result != Some(false),
+            other: 0,
             guaranteed: if result == Some(true) { 1 << i } else { 0 },
         }
     }
 
     fn predicate(self, i: usize, membership: bool) -> Option<bool> {
-        let mask = if membership { 1 << i } else { u64::MAX };
-        if self.guaranteed & mask != 0 {
+        let known = if membership {
+            1 << i
+        } else {
+            FAMILY[i] | *PRELUDE
+        };
+        if self.guaranteed & known != 0 {
             Some(true)
         } else {
-            (self.ends & mask == 0).then_some(false)
+            (!self.same && (membership || self.other == 0)).then_some(false)
         }
     }
 
     fn extend(&mut self, other: Self) {
-        self.ends |= other.ends;
+        self.same |= other.same;
+        self.other |= other.other;
         self.guaranteed |= other.guaranteed;
     }
 
-    fn then(self, next: &[Self]) -> Self {
-        let mut result = Self::default();
-        let mut via = self.ends;
+    fn ends(self, start: usize) -> u64 {
+        self.other | (u64::from(self.same) << start)
+    }
+
+    fn then(self, start: usize, next: &[Self]) -> Self {
+        let mut result = Self {
+            same: self.same && next[start].same,
+            ..Self::default()
+        };
+        let known = FAMILY[start] | *PRELUDE;
+        let mut via = self.ends(start);
         while via != 0 {
             let i = via.trailing_zeros() as usize;
-            result.ends |= next[i].ends;
+            let step = next[i];
+            result.other |= step.other;
+            if self.other & (1 << i) != 0 {
+                // A second move can return to the origin; a filter cannot.
+                result.same |= step.other & (1 << start) != 0;
+                if step.same {
+                    result.other |= 1 << i;
+                }
+            }
             if self.guaranteed & (1 << i) != 0 {
-                result.guaranteed |= next[i].guaranteed;
+                // An optional intermediate kind can guarantee its own family
+                // if present, but cannot unconditionally trigger another root.
+                result.guaranteed |= if known & (1 << i) != 0 {
+                    step.guaranteed
+                } else {
+                    step.guaranteed & FAMILY[i]
+                };
             }
             via &= via - 1;
         }
@@ -98,17 +167,16 @@ impl Row {
     }
 }
 
-pub(super) fn outputs(rule: &Selector<'_>) -> BTreeSet<(&'static str, Option<&'static str>)> {
-    let ends = destinations(&paths(rule));
+pub(super) fn outputs(rule: &Selector<'_>) -> BTreeSet<Kind> {
+    let ends = paths(rule)
+        .iter()
+        .enumerate()
+        .fold(0, |ends, (i, row)| ends | row.ends(i));
     KINDS
         .iter()
         .enumerate()
-        .filter_map(|(i, kind)| (ends & (1 << i) != 0).then_some((kind.name, kind.owner)))
+        .filter_map(|(i, &kind)| (ends & (1 << i) != 0).then_some(kind))
         .collect()
-}
-
-fn destinations(rows: &[Row]) -> u64 {
-    rows.iter().fold(0, |ends, row| ends | row.ends)
 }
 
 fn paths(rule: &Selector<'_>) -> Vec<Row> {
@@ -117,8 +185,8 @@ fn paths(rule: &Selector<'_>) -> Vec<Row> {
         .collect();
     for step in &rule.steps {
         let next = transitions(step);
-        for row in &mut rows {
-            *row = row.then(&next);
+        for (i, row) in rows.iter_mut().enumerate() {
+            *row = row.then(i, &next);
         }
     }
     rows
@@ -150,23 +218,25 @@ fn transitions(step: &Step<'_>) -> Vec<Row> {
             rows
         }
         Step::Root(_, arg, _) => {
-            let mut rows = paths(arg);
-            let ends = destinations(&rows);
-            // A global selection starts at the input and its known relatives.
-            for &(owner, label, member) in EDGES.iter() {
-                if label == "member" {
-                    let guaranteed = rows[owner].guaranteed | rows[member].guaranteed;
-                    rows[member].guaranteed = guaranteed;
-                    rows[owner].guaranteed = guaranteed;
-                }
-            }
-            for row in &mut rows {
-                row.ends = ends;
+            let rows = paths(arg);
+            let all = u64::MAX >> (u64::BITS as usize - KINDS.len());
+            let root = Row {
+                same: true,
+                other: all,
+                guaranteed: all,
+            };
+            (0..KINDS.len()).map(|i| root.then(i, &rows)).collect()
+        }
+        Step::Neighbor(reverse, labels) => neighbors(*reverse, labels),
+        Step::Closure => {
+            // Unlike :recursive, ~> removes the origin even after a cycle.
+            let mut rows = closure(neighbors(false, &[]));
+            for (i, row) in rows.iter_mut().enumerate() {
+                row.same = false;
+                row.guaranteed &= !(1 << i);
             }
             rows
         }
-        Step::Neighbor(reverse, labels) => neighbors(*reverse, labels),
-        Step::Closure => closure(neighbors(false, &[])),
         Step::Recursive(arg, _) => closure(paths(arg)),
         Step::TopDown(args) => top_down(args),
     }
@@ -198,13 +268,14 @@ fn top_down(args: &[Predicate<'_>]) -> Vec<Row> {
     // Descendants can qualify independently, even below an excluded parent.
     // Only inherited matches must pass every intervening exclusion.
     let mut starts = closure(children.clone());
-    for row in &mut children {
-        row.ends &= allowed;
+    for (i, row) in children.iter_mut().enumerate() {
+        row.same &= allowed & (1 << i) != 0;
+        row.other &= allowed;
         row.guaranteed &= allowed;
     }
     let inherited = closure(children);
-    for row in &mut starts {
-        *row = row.then(&seeds).then(&inherited);
+    for (i, row) in starts.iter_mut().enumerate() {
+        *row = row.then(i, &seeds).then(i, &inherited);
     }
     starts
 }
@@ -218,30 +289,30 @@ fn neighbors(reverse: bool, labels: &[&str]) -> Vec<Row> {
             (source, target)
         };
         if graph::is_selected_label(KINDS[from].name, label, labels) {
-            rows[from].ends |= 1 << to;
+            rows[from].same |= from == to;
+            rows[from].other |= 1 << to;
             if label == "member" {
                 rows[from].guaranteed |= 1 << to;
             }
         }
         if label == "resource" && labels.contains(&"bound") {
-            rows[target].ends |= 1 << source;
+            rows[target].same |= source == target;
+            rows[target].other |= 1 << source;
         }
     }
     rows
 }
 
-// Positive transitive closure over kinds, including cycles but no empty path.
+// Double the path length until no possible or guaranteed endpoint is added.
 fn closure(mut rows: Vec<Row>) -> Vec<Row> {
-    for i in 0..rows.len() {
-        let via = rows[i];
-        for row in &mut rows {
-            if row.ends & (1 << i) != 0 {
-                row.ends |= via.ends;
-            }
-            if row.guaranteed & (1 << i) != 0 {
-                row.guaranteed |= via.guaranteed;
-            }
+    let mut previous = rows.clone();
+    loop {
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.extend(previous[i].then(i, &previous));
         }
+        if rows == previous {
+            return rows;
+        }
+        previous.copy_from_slice(&rows);
     }
-    rows
 }

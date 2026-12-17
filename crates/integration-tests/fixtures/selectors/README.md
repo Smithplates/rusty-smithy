@@ -83,6 +83,13 @@ On a service operation, Java rejects `:topdown(string)` and
 `service :topdown(operation, service)`. A child can qualify independently
 of an excluded parent.
 
+For `structure S { next: S }`, Java `4a9450b` rejects `:not(:root(string))`
+and `:not(:in(:root(string) :root(structure)))`. The prelude supplies
+strings, but `:not(:in(:root(string)))` still accepts `S`. Java rejects
+`:in(~>)` and accepts `:in(:recursive(>))` on the cycle. It rejects
+`:not(-[member]->)` and `:not(:in(-[member]-> <-[member]-))` on `S`
+and accepts both on an empty structure.
+
 Java `4a9450b` accepts a plain grandparent for both
 `structure:not(-[mixin]-> [trait|documentation])` and its equivalent
 `-[trait]-> [id=smithy.api#documentation]` check. It reports `TraitTarget`

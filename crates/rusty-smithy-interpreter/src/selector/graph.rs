@@ -309,7 +309,7 @@ impl<'a> Graph<'a> {
     }
 
     // Parse each definition once and share the allowed keys across open
-    // vertices of the same kind, distinguishing members by container.
+    // vertices with the same owner and known member presence.
     fn index_eligible_traits(&mut self) {
         if self.open_trait_sources.is_empty() {
             return;
@@ -321,7 +321,12 @@ impl<'a> Graph<'a> {
                 .neighbors(true, &["member"])
                 .next()
                 .map(|j| self.nodes[j].kind);
-            let (indices, _) = groups.entry((node.kind, owner)).or_default();
+            let kind = Kind {
+                name: node.kind,
+                owner,
+                has_members: node.neighbors(false, &["member"]).next().is_some(),
+            };
+            let (indices, _) = groups.entry(kind).or_default();
             indices.push(i);
         }
         for &i in &self.trait_definitions {
@@ -336,7 +341,7 @@ impl<'a> Graph<'a> {
                 .and_then(|s| super::parser::parse(s).ok())
                 .map(|rule| super::kinds::outputs(&rule));
             for (kind, (_, keys)) in &mut groups {
-                if outputs.as_ref().is_none_or(|kinds| kinds.contains(kind)) {
+                if outputs.as_ref().is_none_or(|kinds| kind.can_match(kinds)) {
                     let _ = keys.insert(id.clone());
                 }
             }

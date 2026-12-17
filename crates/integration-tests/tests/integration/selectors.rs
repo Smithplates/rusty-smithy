@@ -772,12 +772,42 @@ fn optional_trait_member_kinds(rule: &str, rejected: bool) {
 const OPEN_STRUCTURE: &str = "structure S with [Missing] {}";
 const OPEN_OPERATION: &str = "operation S with [Missing] {}";
 const OPEN_MEMBER: &str = "structure S with [Missing] { x: String }";
+const OPEN_CYCLE: &str = "structure S with [Missing] { next: S }";
+const NO_CUSTOM: &str = ":not([trait|example#custom])";
 const NO_CUSTOM_EDGE: &str = ":not(-[trait]-> [id=example#custom])";
 const NO_CUSTOM_REVERSE: &str = ":not(:root([id=example#custom]) <-[trait]- [id=example#S])";
 const NO_MEMBER_EDGE: &str = ":not(> member -[trait]-> [id=example#custom])";
 const NO_MEMBER_REVERSE: &str = ":not(:root([id=example#custom]) <-[trait]- [id='example#S$x'])";
 
-#[test_case(":not(:root(structure))", OPEN_STRUCTURE, ":not([trait|example#custom])", false; "root exclusion blocks named trait")]
+#[test_case(":not(:root(string))", OPEN_CYCLE, NO_CUSTOM, false; "prelude guarantees string existence")]
+#[test_case(":not(:in(:root(string) :root(structure)))", OPEN_CYCLE, NO_CUSTOM, false; "prelude unlocks root return")]
+#[test_case(":not(:in(:root(string)))", OPEN_CYCLE, NO_CUSTOM, true; "prelude witness is not the input")]
+#[test_case(":not(:root(string) structure)", OPEN_CYCLE, NO_CUSTOM, true; "incompatible filter removes prelude witness")]
+#[test_case(":not(:root(string[trait|example#custom]))", OPEN_CYCLE, NO_CUSTOM, true; "conditional prelude selection can fail")]
+#[test_case(":not(:root(operation))", OPEN_CYCLE, NO_CUSTOM, true; "nonprelude kind need not exist")]
+#[test_case(":not(:root(number) :is(integer, string))", OPEN_CYCLE, NO_CUSTOM, false; "prelude witnesses survive compatible union")]
+#[test_case(":not(:in(:is(:root(blob), operation) :root(aggregateType)))", OPEN_CYCLE, NO_CUSTOM, false; "union prelude seed permits guaranteed return")]
+#[test_case(":not(:in(:root(string) string :root(structure)))", OPEN_CYCLE, NO_CUSTOM, false; "prelude filter retains guaranteed return")]
+#[test_case(":not(:in(:root(string) operation :root(structure)))", OPEN_CYCLE, NO_CUSTOM, true; "empty root prefix prevents guaranteed return")]
+#[test_case(":in(~>)", OPEN_CYCLE, NO_CUSTOM, false; "closure excludes cycle origin")]
+#[test_case(":in(~> structure)", OPEN_CYCLE, NO_CUSTOM, false; "closure filter cannot restore origin")]
+#[test_case(":in(:is(~>, string))", OPEN_CYCLE, NO_CUSTOM, false; "closure union lacks returning alternative")]
+#[test_case(":in(:is(~>, *))", OPEN_CYCLE, NO_CUSTOM, true; "identity alternative restores origin")]
+#[test_case(":in(:recursive(>))", OPEN_CYCLE, NO_CUSTOM, true; "recursive traversal can return cycle origin")]
+#[test_case(":in(~> <-[member]-)", OPEN_CYCLE, NO_CUSTOM, true; "closure member can reach origin again")]
+#[test_case(":test(~> structure)", OPEN_CYCLE, NO_CUSTOM, true; "closure may reach another structure")]
+#[test_case(":not(-[member]->)", OPEN_CYCLE, NO_CUSTOM, false; "known structure member guarantees traversal")]
+#[test_case(":not(:in(-[member]-> <-[member]-))", OPEN_CYCLE, NO_CUSTOM, false; "known member guarantees owner round trip")]
+#[test_case(":not(-[member]->)", OPEN_STRUCTURE, NO_CUSTOM, true; "empty structure may lack members")]
+#[test_case(":not(:in(-[member]-> <-[member]-))", OPEN_STRUCTURE, NO_CUSTOM, true; "empty structure need not return through owner")]
+#[test_case(":not(-[member]->)", "structure S with [Mid] { next: S }\n@mixin structure Mid with [Missing] {}", NO_CUSTOM, false; "open empty parent cannot erase known member")]
+#[test_case(":not(:root(string))", OPEN_CYCLE, NO_CUSTOM_EDGE, false; "prelude blocks forward edge")]
+#[test_case(":not(:in(:root(string) :root(structure)))", OPEN_CYCLE, NO_CUSTOM_REVERSE, false; "prelude gated root blocks reverse edge")]
+#[test_case(":in(~>)", OPEN_CYCLE, NO_CUSTOM_EDGE, false; "closure blocks forward edge")]
+#[test_case(":in(~>)", OPEN_CYCLE, NO_CUSTOM_REVERSE, false; "closure blocks reverse edge")]
+#[test_case(":not(-[member]->)", OPEN_CYCLE, NO_CUSTOM_EDGE, false; "known member blocks forward edge")]
+#[test_case(":not(:in(-[member]-> <-[member]-))", OPEN_CYCLE, NO_CUSTOM_REVERSE, false; "known member blocks reverse edge")]
+#[test_case(":not(:root(structure))", OPEN_STRUCTURE, NO_CUSTOM, false; "root exclusion blocks named trait")]
 #[test_case(":not(:root(structure))", OPEN_STRUCTURE, NO_CUSTOM_EDGE, false; "root blocks forward edge")]
 #[test_case(":not(:root(structure))", OPEN_STRUCTURE, NO_CUSTOM_REVERSE, false; "root blocks reverse edge")]
 #[test_case(":not(:in(:root(structure)))", OPEN_STRUCTURE, NO_CUSTOM_EDGE, false; "root membership blocks forward edge")]
