@@ -994,13 +994,17 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         roots: &mut PreparedRoots,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        if self.use_local
-            && declarations.values().any(|d| {
-                d.has_kind_conflict
-                    || (!d.repeats.is_empty() && matches!(d.shape.kind, ShapeKind::Enum { .. }))
-            })
-        {
-            roots.sources.defaults.track_locals();
+        if self.use_local {
+            let defaults = &mut roots.sources.defaults;
+            defaults.contested_members = expansion.local_mixins.contested_member_targets();
+            if !defaults.contested_members.is_empty()
+                || declarations.values().any(|d| {
+                    d.has_kind_conflict
+                        || (!d.repeats.is_empty() && matches!(d.shape.kind, ShapeKind::Enum { .. }))
+                })
+            {
+                defaults.track_locals();
+            }
         }
         for (file_index, ((&(source, document), state), mut syntax)) in self
             .files
