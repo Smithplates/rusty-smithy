@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{
-    DiagnosticKind as Kind, MetadataValue as Value, ResolvedShape, assemble,
+    DiagnosticKind as Kind, MetadataValue as Value, Model, ResolvedShape, assemble,
     assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
@@ -2123,4 +2123,154 @@ fn failed_public_expansion_can_be_retried() {
             Value::String(expected.into())
         );
     }
+}
+
+fn expand_again(
+    model: &mut Model,
+    parents: &BTreeMap<String, Vec<String>>,
+    consume: bool,
+) -> Result<(), Kind> {
+    if consume {
+        *model = model.clone().into_expanded_mixins(parents)?;
+        Ok(())
+    } else {
+        model.expand_mixins(parents)
+    }
+}
+
+#[test_case(false, "assembled"; "mutable assembled")]
+#[test_case(true, "assembled"; "consuming assembled")]
+#[test_case(false, "json"; "mutable JSON reload")]
+#[test_case(true, "json"; "consuming JSON reload")]
+#[test_case(false, "idl"; "mutable IDL reload")]
+#[test_case(true, "idl"; "consuming IDL reload")]
+fn reexpansion_preserves_provenance(consume: bool, origin: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin @documentation(\"base\") structure Base {{ @required x: String, y: String }}\n\
+         structure Child with [Base] {{ local: String }}\napply Child$x @required"
+    ))
+    .unwrap();
+    let original = assemble(&[("original", &doc)]).unwrap();
+    let mut model = match origin {
+        "json" => from_json_ast(&to_json_ast(&original).unwrap()).unwrap(),
+        "idl" => {
+            let files = to_idl(&original).unwrap();
+            let text = &files["example.smithy"];
+            let doc = parse_document(text).unwrap();
+            assemble(&[("roundtrip", &doc)]).unwrap()
+        }
+        _ => original.clone(),
+    };
+    expand_again(&mut model, &original.mixins, consume).unwrap();
+    assert_eq!(model, original);
+    assert!(model.is_inherited_member("example#Child", "x"));
+    assert!(model.is_inherited_member("example#Child", "y"));
+    assert_eq!(model.introduced_traits("example#Child$x").count(), 1);
+    model.validate_mixins().unwrap();
+}
+
+#[test_case(false; "mutable")]
+#[test_case(true; "consuming")]
+fn reexpansion_replaces_members_and_applications(consume: bool) {
+    let source = format!(
+        "{HEADER}@mixin @documentation(\"old\") structure Old {{
+             plain: String, @documentation(\"gone\") removed: String,
+             @documentation(\"old\") changed: String, @required explicit: String
+         }}\n\
+         @mixin @documentation(\"new\") structure New {{
+             added: String, @documentation(\"new\") changed: Integer, explicit: String
+         }}\n\
+         @mixin @documentation(\"fixed\") string Root\n\
+         @mixin @documentation(\"different\") string Next\n\
+         @documentation(\"fixed\") string Scalar with [Root]\n\
+         structure Child with [Old] {{ local: Boolean }}\napply Child$explicit @required"
+    );
+    let doc = parse_document(&source).unwrap();
+    let mut model = assemble(&[("old", &doc)]).unwrap();
+    let expected_source = source
+        .replace("with [Old]", "with [New]")
+        .replace("with [Root]", "with [Next]");
+    let expected_doc = parse_document(&expected_source).unwrap();
+    let expected = assemble(&[("new", &expected_doc)]).unwrap();
+    expand_again(&mut model, &expected.mixins, consume).unwrap();
+    assert_eq!(model, expected);
+}
+
+#[test_case(false, false; "mutable absent")]
+#[test_case(true, false; "consuming absent")]
+#[test_case(false, true; "mutable empty list")]
+#[test_case(true, true; "consuming empty list")]
+fn reexpansion_flattens_only_removed_consumers(consume: bool, explicit_empty: bool) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin @documentation(\"old\") structure Old {{ @required x: String }}\n\
+         @mixin @documentation(\"new\") structure New {{ y: String }}\n\
+         @mixin structure Middle with [Old] {{}}\nstructure Child with [Middle] {{}}\n\
+         structure Retained with [Middle] {{}}"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("original", &doc)]).unwrap();
+    let raw = BTreeMap::from([
+        ("example#Middle".into(), vec!["example#New".into()]),
+        ("example#Retained".into(), vec!["example#Middle".into()]),
+    ]);
+    let mut parents = raw.clone();
+    if explicit_empty {
+        drop(parents.insert("example#Child".into(), vec![]));
+    }
+    expand_again(&mut model, &parents, consume).unwrap();
+    assert_eq!(model.mixins, raw);
+    assert_eq!(model.shapes["example#Child"].members()[0].name, "x");
+    assert!(!model.is_inherited_member("example#Child", "x"));
+    for target in ["example#Child", "example#Child$x"] {
+        assert_eq!(model.introduced_traits(target).count(), 1);
+    }
+    assert_eq!(model.shapes["example#Retained"].members()[0].name, "y");
+    assert!(model.is_inherited_member("example#Retained", "y"));
+    assert_eq!(
+        model.traits["example#Retained"]["smithy.api#documentation"],
+        Value::String("new".into())
+    );
+
+    let parents = if explicit_empty {
+        raw.into_keys().map(|id| (id, vec![])).collect()
+    } else {
+        BTreeMap::new()
+    };
+    let effective = model.clone();
+    expand_again(&mut model, &parents, consume).unwrap();
+    assert!(model.mixins.is_empty());
+    assert!(model.inherited.is_empty());
+    assert_eq!(model.shapes, effective.shapes);
+    assert_eq!(model.traits, effective.traits);
+}
+
+#[test_case(false, false; "mutable orphan")]
+#[test_case(true, false; "consuming orphan")]
+#[test_case(false, true; "mutable malformed provenance")]
+#[test_case(true, true; "consuming malformed provenance")]
+fn reexpansion_rejects_invalid_replay(consume: bool, malformed: bool) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin structure Base {{ @required x: String }}\n@mixin structure Empty {{}}\n\
+         structure Child with [Base] {{}}\napply Child$x @required"
+    ))
+    .unwrap();
+    let mut model = assemble(&[("original", &doc)]).unwrap();
+    let mut parents = BTreeMap::new();
+    if malformed {
+        assert!(
+            model
+                .inherited
+                .get_mut("example#Child$x")
+                .unwrap()
+                .insert("smithy.api#documentation".into())
+        );
+    } else {
+        drop(parents.insert("example#Child".into(), vec!["example#Empty".into()]));
+    }
+    let original = model.clone();
+    assert_eq!(
+        expand_again(&mut model, &parents, consume),
+        Err(Kind::MixinConflict("example#Child$x".into()))
+    );
+    assert_eq!(model, original);
 }
