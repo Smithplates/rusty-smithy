@@ -4,8 +4,8 @@ use rusty_smithy_ast::timestamp;
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
-    CheckedEnums, Diagnostic, DiagnosticKind as Kind, Emit, EnumValues, MetadataValue as Value,
-    Model, ResolvedShape, SourceRange,
+    CheckedEnums, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, EnumValues,
+    MetadataValue as Value, Model, ResolvedShape, SourceRange,
     aggregate::{Aggregate, Origin},
     metadata, prelude,
 };
