@@ -61,6 +61,10 @@ literal field `z`. Rust returns absence because the object is not a projection.
 are unordered, even when derived from arrays. Use `(first)` only when the
 projection is known to contain exactly one value.
 
+The [trait attribute](https://smithy.io/2.0/spec/selectors.html#trait-attribute)
+accepts `(keys)`, `(values)`, `(length)` or a trait ID. Rust and pinned Java
+reject `[trait|(first)]`. Use `[trait|(keys)|(first)]` to select a projected ID.
+
 For `@info(x: ["z","a"]) @mark string S`, pinned Java and Rust accept `@mark`
 with selector `[trait|example#info|x|(values)|(first) = z]` and reject it
 for `= a` (Java: `TraitTarget`). Both implementations flatten nested

@@ -207,7 +207,8 @@ impl<'a> Parser<'a> {
             )
         };
         let is_valid = match path.as_slice() {
-            [Key("service")] | [Key("trait"), ..] => true,
+            [Key("service")] => true,
+            [Key("trait"), tail @ ..] => !matches!(tail, [Segment::First, ..]),
             [Key("service"), Key("version"), tail @ ..] => is_scalar_path(tail),
             [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {
                 [Key("name" | "member" | "namespace"), rest @ ..] => is_scalar_path(rest),
