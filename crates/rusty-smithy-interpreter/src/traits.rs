@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
@@ -38,13 +38,13 @@ struct File<'a> {
 
 #[derive(Default)]
 struct Candidates<'a> {
-    annotations: Vec<(Option<&'a Node>, Scope<'a>)>,
-    effective: OnceCell<Option<operation::TraitValue>>,
+    annotations: Vec<(&'a [Trait], Scope<'a>)>,
+    effective: RefCell<BTreeMap<String, Option<operation::TraitValue>>>,
 }
 
 #[derive(Default)]
 pub(super) struct Relationships<'a> {
-    candidates: BTreeMap<String, BTreeMap<String, Candidates<'a>>>,
+    candidates: BTreeMap<String, Candidates<'a>>,
 }
 
 impl<'a> Relationships<'a> {
@@ -60,28 +60,17 @@ impl<'a> Relationships<'a> {
             file,
             scope,
             declarations,
-            |traits| traits.iter().any(is_relationship_spelling),
+            |traits| !traits.is_empty(),
             |root| {
                 let Ok(root) = root else { return };
                 if shape_id::is_member_id(&root.id) {
                     return;
                 }
-                for annotation in root.traits.iter().filter(|a| is_relationship_spelling(a)) {
-                    let (id, exists, _) =
-                        shape_id::resolve(&annotation.id.value, scope, declarations);
-                    if exists
-                        && operation::is_relationship_trait(&id)
-                        && !(id == TRAIT_ID && operation::is_operation(&root.id, declarations))
-                    {
-                        self.candidates
-                            .entry(root.id.clone())
-                            .or_default()
-                            .entry(id)
-                            .or_default()
-                            .annotations
-                            .push((annotation.value.as_ref(), scope));
-                    }
-                }
+                self.candidates
+                    .entry(root.id)
+                    .or_default()
+                    .annotations
+                    .push((root.traits, scope));
             },
         );
     }
@@ -95,27 +84,36 @@ impl<'a> Relationships<'a> {
         if declarations.get(target).and_then(|decl| decl.io_marker) == Some(id) {
             return Some(operation::TraitValue::Object);
         }
-        let candidates = self.candidates.get(target)?.get(id)?;
+        let candidates = self.candidates.get(target)?;
+        if id == TRAIT_ID && operation::is_operation(target, declarations) {
+            return None;
+        }
+        if let Some(value) = candidates.effective.borrow().get(id) {
+            return *value;
+        }
         // These prelude traits retain the first resolvable value. Lowering and
         // conflict diagnostics belong to the ordinary, source-ordered pass.
-        *candidates.effective.get_or_init(|| {
-            candidates.annotations.iter().find_map(|&(node, scope)| {
+        let short = id.strip_prefix("smithy.api#")?;
+        let value = candidates.annotations.iter().find_map(|&(traits, scope)| {
+            traits.iter().find_map(|annotation| {
+                let name = annotation.id.value.as_str();
+                if name != id && name != short {
+                    return None;
+                }
+                let (resolved, exists, _) = shape_id::resolve(name, scope, declarations);
+                if !exists || resolved != id {
+                    return None;
+                }
+                let node = annotation.value.as_ref();
                 if node.is_some_and(|node| !metadata::has_resolved_ids(node, scope, declarations)) {
                     return None;
                 }
                 Some(operation::TraitValue::of_node(id, node))
             })
-        })
+        });
+        let _ = candidates.effective.borrow_mut().insert(id.into(), value);
+        value
     }
-}
-
-fn is_relationship_spelling(annotation: &Trait) -> bool {
-    let name = annotation.id.value.as_str();
-    operation::is_relationship_trait(name)
-        || matches!(
-            name,
-            "trait" | "input" | "output" | "mixin" | "private" | "error"
-        )
 }
 
 fn index_trait(index: &SpannedText) -> Trait {
