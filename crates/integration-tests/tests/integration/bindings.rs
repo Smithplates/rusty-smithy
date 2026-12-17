@@ -708,9 +708,10 @@ fn recursive_resource_property_converges() {
     assert!(model.traits["ns#S"].contains_key("smithy.api#sensitive"));
 }
 
-#[test_case(""; "isolated cycle")]
-#[test_case("@mixin structure Base {}\nstructure A with [Base] {next: A}\n"; "unrelated stable recursion")]
-fn inconsistent_marker_cycle_terminates(prefix: &str) {
+#[test_case("", "$id"; "isolated cycle")]
+#[test_case("@mixin structure Base {}\nstructure A with [Base] {next: A}\n", "$id"; "unrelated stable recursion")]
+#[test_case("structure A { x: Missing }\n", "Missing"; "earlier unknown target")]
+fn inconsistent_marker_cycle_terminates(prefix: &str, first_span: &str) {
     let source = format!(
         "{HEADER}{prefix}@mixin @input structure Fields {{id: Integer}}\n\
          resource R {{identifiers: {{id: String}} properties: {{id: S}}}}\n\
@@ -720,10 +721,26 @@ fn inconsistent_marker_cycle_terminates(prefix: &str) {
     let files = [("api", &doc)];
     let report = assemble_with_diagnostics(&files);
     assert!(report.model.is_none(), "{report:?}");
-    let finding = &report.diagnostics[0];
-    assert_eq!(finding.kind, Kind::UnstableMixinTargets("ns#S".into()));
+    let finding = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == Kind::UnstableMixinTargets("ns#S".into()))
+        .unwrap();
     assert_eq!(&source[finding.primary.span.clone()], "S");
-    assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+    let first = &report.diagnostics[0];
+    assert_eq!(&source[first.primary.span.clone()], first_span);
+    assert!(
+        matches!(
+            (&first.kind, first_span),
+            (Kind::UnknownTarget(target), "Missing") if target == "ns#Missing"
+        ) || matches!(
+            (&first.kind, first_span),
+            (Kind::ConflictingElision { .. }, "$id")
+        )
+    );
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, first.primary.span);
+    assert_eq!(strict.message, first.kind.to_string());
 }
 
 #[test_case("private"; "shadowed private")]
@@ -793,6 +810,41 @@ fn conflicting_elision_blocks_inherited_input_trait(consumer: &str, related: &st
         &source[finding.related.as_ref().unwrap().span.clone()],
         related
     );
+}
+
+#[test_case("@streaming", &[]; "streaming keeps the index exemption")]
+#[test_case("", &[Kind::MissingIndex("ns#S$data".into())]; "nonstreaming still requires an index")]
+fn conflicting_elision_keeps_index_exemptions(marker: &str, remaining: &[Kind]) {
+    let source = format!(
+        "{HEADER}use smithy.protocols#idx\n\
+         @mixin {marker} union M {{ id: String }}\n\
+         @mixin union N {{ id: Integer }}\n\
+         union U with [M N] {{ $id }}\n\
+         structure S {{ @idx(1) id: String data: U }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let idx = parse_document(include_str!("../../fixtures/indexes/idx.smithy")).unwrap();
+    let files = [("idx", &idx), ("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let Some((finding, subsequent)) = report.diagnostics.split_first() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        finding.kind,
+        Kind::ConflictingElision {
+            member: "id".into(),
+            first: "smithy.api#String".into(),
+            second: "smithy.api#Integer".into(),
+        }
+    );
+    assert_eq!(&source[finding.primary.span.clone()], "$id");
+    assert!(
+        subsequent.iter().map(|d| &d.kind).eq(remaining),
+        "{report:?}"
+    );
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, finding.primary.span);
+    assert_eq!(strict.message, finding.kind.to_string());
 }
 
 #[test_case("structure S for R with [A] {$id}", None; "unresolved resource target")]

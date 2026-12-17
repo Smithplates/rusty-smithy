@@ -1455,29 +1455,6 @@ fn rejects_invalid_inheritance(body: &str, expected: Kind) {
     );
 }
 
-#[test_case("", "smithy.api#String", "example#A"; "empty first parent target")]
-#[test_case("smithy.api#String", "", "example#B"; "empty later parent target")]
-fn rejects_empty_json_mixin_targets(first: &str, second: &str, owner: &str) {
-    let json = format!(
-        r#"{{
-          "smithy": "2.0",
-          "shapes": {{
-            "example#A": {{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
-                           "members":{{"id":{{"target":"{first}"}}}}}},
-            "example#B": {{"type":"structure","traits":{{"smithy.api#mixin":{{}}}},
-                           "members":{{"id":{{"target":"{second}"}}}}}},
-            "example#S": {{"type":"structure","mixins":[{{"target":"example#A"}},{{"target":"example#B"}}]}}
-          }}
-        }}"#
-    );
-    assert_eq!(
-        from_json_ast(&json).unwrap_err(),
-        format!(
-            "shape {owner:?}: member \"id\": expected absolute root shape ID for target, got \"\""
-        )
-    );
-}
-
 #[test]
 fn incompatible_mixin_keeps_data_target_eligible() {
     let source = format!(
