@@ -633,6 +633,7 @@ struct ValidationSources {
     incomplete_traits: HashMap<String, HashSet<String>>,
     evidence: Vec<(String, String, traits::TraitEvidence)>,
     provisional_constraints: HashMap<String, HashSet<&'static str>>,
+    uncertain_member_suppliers: HashSet<String>,
     uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
