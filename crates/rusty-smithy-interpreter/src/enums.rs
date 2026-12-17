@@ -52,7 +52,8 @@ impl Model {
         locations: &BTreeMap<String, SourceRange>,
         failed_values: &HashSet<String>,
         emit: &mut Emit<'_, E>,
-    ) -> Result<(), E> {
+    ) -> Result<HashSet<String>, E> {
+        let mut incomplete = HashSet::new();
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
@@ -68,16 +69,24 @@ impl Model {
                 })
             };
             let mut values = EnumValues::new(*kind);
+            let mut names = HashSet::new();
             for (i, member) in members.iter().enumerate() {
+                if !names.insert(&member.name) {
+                    continue;
+                }
                 let id = format!("{root}${}", member.name);
                 let value = self
                     .traits
                     .get(&id)
                     .and_then(|traits| traits.get(ENUM_VALUE));
                 if value.is_none() && failed_values.contains(&id) {
+                    let _ = incomplete.insert(root.clone());
                     continue;
                 }
                 if let Err((kind, related)) = values.check(&id, value, i) {
+                    if matches!(kind, DiagnosticKind::InvalidEnumValue(..)) {
+                        let _ = incomplete.insert(root.clone());
+                    }
                     emit(Diagnostic {
                         kind,
                         primary: locate(i),
@@ -86,7 +95,7 @@ impl Model {
                 }
             }
         }
-        Ok(())
+        Ok(incomplete)
     }
 }
 

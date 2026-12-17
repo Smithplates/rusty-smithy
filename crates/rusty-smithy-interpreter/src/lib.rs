@@ -144,7 +144,10 @@ impl Model {
         if !has_trait_definition(&self.traits, id) {
             return None;
         }
-        self.shapes.get(id).map(ResolvedShape::keyword)
+        self.shapes
+            .get(id)
+            .filter(|shape| !matches!(shape, ResolvedShape::Operation(_)))
+            .map(ResolvedShape::keyword)
     }
 
     /// Whether the effective traits mark this shape as a mixin.
@@ -540,7 +543,7 @@ fn assemble_model<'d, E>(
     let effective = collect_applications(files, &mut file_state, &declarations, &order, &parents);
     let mut enum_values = BTreeMap::new();
     let mut mixin_locations = BTreeMap::new();
-    let (mut traits, defaults) = effective.finish(&mut enum_values, &mut mixin_locations);
+    let (mut traits, mut defaults) = effective.finish(&mut enum_values, &mut mixin_locations);
     let Ok(exclusions) = mixins::mixin_exclusions(&traits, |id, kind| {
         let (file_index, primary) = mixin_locations
             .remove(id)
@@ -594,7 +597,8 @@ fn assemble_model<'d, E>(
         aggregate.align_members(&model.shapes);
     }
     model.infer_enum_values(&defaults.failed_enum_values);
-    model.check_enums(&ordered, &enum_values, &defaults.failed_enum_values, emit)?;
+    defaults.incomplete_enums =
+        model.check_enums(&ordered, &enum_values, &defaults.failed_enum_values, emit)?;
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &defaults, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;

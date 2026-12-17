@@ -714,16 +714,21 @@ fn json_reader_and_both_writers_reject_mixin_targets(role: &str, field: &str, ma
     );
 }
 
-#[test_case("input: T", "input", "input", "{}"; "named input marker must be an object")]
-#[test_case("output: T", "output", "output", r#"{"note":true}"#; "named output marker must be an object")]
-#[test_case("errors: [T]", "errors", "error", r#""client""#; "error marker must classify the error")]
+#[test_case("input: T", "input", "input", "{}", ""; "named input marker must be an object")]
+#[test_case("output: T", "output", "output", r#"{"note":true}"#, ""; "named output marker must be an object")]
+#[test_case("errors: [T]", "errors", "error", r#""client""#, ""; "error marker must classify the error")]
+#[test_case("input: T", "input", "private", "{}", ""; "private input marker must be an object")]
+#[test_case("output: T", "output", "private", "{}", ""; "private output marker must be an object")]
+#[test_case("errors: [T]", "errors", "private", "{}", r#"@error("client") "#; "private error marker must be an object")]
 fn rejects_invalid_effective_operation_trait(
     body: &str,
     role: &'static str,
     id: &str,
     valid: &str,
+    annotations: &str,
 ) {
-    let source = format!("{HEADER}operation O {{ {body} }}\nstructure T {{}}\napply T @{id}");
+    let source =
+        format!("{HEADER}operation O {{ {body} }}\n{annotations}structure T {{}}\napply T @{id}");
     let valid_doc = parse_document(&format!("{source}({valid})")).unwrap();
     let mut model = assemble(&[("api", &valid_doc)]).unwrap();
     let json = to_json_ast(&model).unwrap();
@@ -755,6 +760,56 @@ fn rejects_invalid_effective_operation_trait(
     );
     let message = expected.to_string();
     assert_eq!(from_json_ast(&invalid_json).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+}
+
+#[test_case("@trait operation O {}\n@O string S", ""; "direct annotation")]
+#[test_case("operation O {}\n@O string S", "apply O @smithy.api#trait"; "later apply in another file")]
+fn rejects_operation_trait_definition(definitions: &str, application: &str) {
+    let definitions = format!("{HEADER}{definitions}");
+    let applied = format!("{HEADER}{application}");
+    let model = parse_document(&definitions).unwrap();
+    let apply = parse_document(&applied).unwrap();
+    let files = [("api", &model), ("apply", &apply)];
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let expected = DiagnosticKind::InvalidOperationTraitDefinition("ns#O".into());
+    let definition_error = report
+        .diagnostics
+        .iter()
+        .find(|finding| finding.kind == expected)
+        .unwrap();
+    let (file, source, annotation) = if application.is_empty() {
+        ("api", &definitions, "@trait")
+    } else {
+        ("apply", &applied, "@smithy.api#trait")
+    };
+    assert_eq!(definition_error.primary.source, file);
+    assert_eq!(&source[definition_error.primary.span.clone()], annotation);
+    assert!(report.diagnostics.iter().any(|finding| {
+        finding.kind == DiagnosticKind::NotATrait("ns#O".into())
+            && finding.primary.source == "api"
+            && &definitions[finding.primary.span.clone()] == "O"
+    }));
+    let strict = assemble(&files).unwrap_err();
+    assert_eq!(strict.span, report.diagnostics[0].primary.span);
+    assert_eq!(strict.source, report.diagnostics[0].primary.source);
+}
+
+#[test]
+fn json_reader_and_both_writers_reject_operation_trait_definition() {
+    let invalid = r#"{"smithy":"2.0","shapes":{"ns#O":{"type":"operation","traits":{"smithy.api#trait":{}}}}}"#;
+    let message = "smithy.api#trait cannot apply to operation ns#O";
+    assert_eq!(from_json_ast(invalid).unwrap_err(), message);
+
+    let mut model =
+        from_json_ast(r#"{"smithy":"2.0","shapes":{"ns#O":{"type":"operation"}}}"#).unwrap();
+    drop(model.traits.entry("ns#O".into()).or_default().insert(
+        "smithy.api#trait".into(),
+        MetadataValue::Object(BTreeMap::new()),
+    ));
+    assert_eq!(model.trait_kind("ns#O"), None);
     assert_eq!(to_json_ast(&model).unwrap_err(), message);
     assert_eq!(to_idl(&model).unwrap_err(), message);
 }

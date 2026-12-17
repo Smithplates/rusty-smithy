@@ -259,6 +259,7 @@ impl Model {
         };
         let is_enum = matches!(shape, ResolvedShape::Enum(..));
         let mut names = HashMap::new();
+        let mut reported_enum_defaults = HashSet::new();
         for (i, (member, traits)) in self.members_with_traits(id, shape).enumerate() {
             let target = &member.target;
             let name = member.name.as_str();
@@ -269,21 +270,25 @@ impl Model {
                     None
                 }
             };
-            let invalid_enum_target = is_enum && target != UNIT;
-            if invalid_enum_target {
+            if is_enum && target != UNIT {
                 errors.push((
                     Position::Member(i),
                     DiagnosticKind::InvalidEnumTarget(format!("{id}${name}")),
                 ));
             }
-            let kind = if let Some(earlier) = earlier {
-                DiagnosticKind::MemberCaseConflict(
-                    format!("{id}${name}"),
-                    format!("{id}${earlier}"),
-                )
-            } else if invalid_enum_target {
-                continue;
-            } else if !required.is_empty() && !required.contains(&name) {
+            if let Some(earlier) = earlier {
+                errors.push((
+                    Position::Member(i),
+                    DiagnosticKind::MemberCaseConflict(
+                        format!("{id}${name}"),
+                        format!("{id}${earlier}"),
+                    ),
+                ));
+                if !is_enum {
+                    continue;
+                }
+            }
+            let kind = if !required.is_empty() && !required.contains(&name) {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if target == UNIT && !is_enum && !matches!(shape, ResolvedShape::Union(_)) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
@@ -300,6 +305,7 @@ impl Model {
                 && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
                     || self.is_invalid_structure_default_target(namespace, target))
+                && (!is_enum || reported_enum_defaults.insert(name))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
             } else {

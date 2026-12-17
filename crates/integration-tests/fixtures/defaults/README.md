@@ -32,6 +32,10 @@ Differences observed with `$version: "2.0"`:
 - Both reject the misplaced leap second `"2000-01-01T12:15:60Z"` and
   accept `"2016-12-31T23:59:60Z"`. Java accepts `"2000-01-01T23:59:60Z"`
   even though no leap second occurred on that date.
+- Both accept up to nine fractional digits in a plain timestamp string and
+  reject ten, including trailing zeroes. Both require uppercase `Z` and accept
+  lowercase `t`. Java also accepts an empty fraction and `24:00:00`;
+  Rust requires RFC 3339 syntax.
 - Java accepts year `0000` and epochs outside the [Timestamp range],
   including `253402300800`. Rust checks both spellings from
   `0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z`.
@@ -54,9 +58,10 @@ default. Java reports `DefaultTrait` for `"HEADER"` and `PrivateAccess` for
 An unresolved default expression reports a reference error without a missing
 override error. Rust continues checking any resolved override; Java stops after
 `SyntacticShapeIdTarget`. Both suppress a default membership error when a
-compatible enum default could match an unresolved variant. Rust still reports
-an incompatible default type. A malformed Base64 override that differs from
-its target default produces both a warning and an inheritance error.
+compatible enum default could match a missing, unresolved, or invalid variant
+value. Rust still reports an incompatible default type. A malformed Base64
+override that differs from its target default produces both a warning and an
+inheritance error.
 
 Validation covers target types and root defaults. General constraint traits
 and format overrides are outside this increment.

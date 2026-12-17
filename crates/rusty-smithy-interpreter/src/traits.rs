@@ -7,7 +7,8 @@ use rusty_smithy_ast::{
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, MetadataValue as Value, Scope,
-    SourceRange, Traits, defaults, enums, metadata, mixins::MIXIN, namespace, prelude, shape_id,
+    SourceRange, TRAIT_ID, Traits, defaults, enums, metadata, mixins::MIXIN, namespace, prelude,
+    shape_id,
 };
 
 #[derive(Default)]
@@ -211,6 +212,7 @@ impl Applications {
             locations: BTreeMap::new(),
             unresolved: self.failed_values.remove(defaults::ID).unwrap_or_default(),
             failed_enum_values: self.failed_values.remove(ENUM_VALUE).unwrap_or_default(),
+            incomplete_enums: HashSet::new(),
         };
         let traits = self
             .values
@@ -248,6 +250,7 @@ impl File<'_> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
+        let mut enum_names = HashSet::new();
         for member in shape.kind.members() {
             let mut index = member.index.as_ref();
             let member_id = || format!("{id}${}", member.name.value);
@@ -258,6 +261,9 @@ impl File<'_> {
                         primary: SourceRange::new(self.source, &digits.span),
                         related: None,
                     });
+                }
+                if !enum_names.insert(member.name.value.as_str()) {
+                    continue;
                 }
             } else if let Target::EnumValue(value) = &member.target {
                 let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
@@ -381,6 +387,18 @@ impl File<'_> {
                 });
                 continue;
             };
+            if id == TRAIT_ID
+                && declarations
+                    .get(target)
+                    .is_some_and(|d| matches!(d.shape.kind, ShapeKind::Operation { .. }))
+            {
+                diagnostics.push(Diagnostic {
+                    kind: Kind::InvalidOperationTraitDefinition(target.into()),
+                    primary: SourceRange::new(source, &annotation.span),
+                    related: None,
+                });
+                continue;
+            }
             let Some(value) =
                 self.trait_value(target, &id, annotation.value.as_ref(), kind, diagnostics)
             else {
