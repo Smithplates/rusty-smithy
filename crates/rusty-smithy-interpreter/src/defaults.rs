@@ -1,20 +1,31 @@
 use std::collections::{BTreeMap, HashSet};
 
-use rusty_smithy_ast::timestamp;
+use rusty_smithy_ast::{EnumKind, timestamp};
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
     ResolvedShape, SourceRange,
     aggregate::{Aggregate, Origin},
-    member_traits, metadata, prelude,
+    enums, member_traits, metadata, prelude,
 };
 
 pub(super) const ID: &str = "smithy.api#default";
 
+#[derive(Default)]
 pub(super) struct Sources {
     pub(super) locations: BTreeMap<String, SourceRange>,
     pub(super) unresolved: HashSet<String>,
+    pub(super) failed_enum_values: HashSet<String>,
+}
+
+pub(super) fn check_number(id: &str, value: &Value) -> Option<Kind> {
+    if let Value::Number(text) = value
+        && !is_valid_number(text)
+    {
+        return Some(Kind::InvalidDefaultValue(id.to_owned()));
+    }
+    None
 }
 
 impl Model {
@@ -23,9 +34,9 @@ impl Model {
     /// # Errors
     /// Returns the first forbidden, incompatible or missing default.
     pub fn validate_defaults(&self) -> Result<(), Kind> {
-        let unresolved = HashSet::new();
+        let sources = Sources::default();
         for root in self.shapes.keys() {
-            self.visit_defaults(root, &unresolved, &[], |_, _, kind| match kind {
+            self.visit_defaults(root, &sources, &[], |_, _, kind| match kind {
                 Kind::InvalidBlobEncoding(_) => Ok(()),
                 _ => Err(kind),
             })?;
@@ -43,33 +54,28 @@ impl Model {
             let Some((root, Origin::Named(shape, rejected_members))) = &aggregate.definition else {
                 continue;
             };
-            self.visit_defaults(
-                root,
-                &defaults.unresolved,
-                rejected_members,
-                |index, id, kind| {
-                    let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
-                        let span =
-                            index.map_or(&shape.name.span, |i| &shape.kind.members()[i].name.span);
-                        SourceRange::new(source, span)
-                    });
-                    let related = if matches!(kind, Kind::DefaultMismatch(_)) {
-                        index.and_then(|i| {
-                            defaults
-                                .locations
-                                .get(&self.shapes[root].members()[i].target)
-                                .cloned()
-                        })
-                    } else {
-                        None
-                    };
-                    emit(Diagnostic {
-                        kind,
-                        primary,
-                        related,
+            self.visit_defaults(root, defaults, rejected_members, |index, id, kind| {
+                let primary = defaults.locations.get(id).cloned().unwrap_or_else(|| {
+                    let span =
+                        index.map_or(&shape.name.span, |i| &shape.kind.members()[i].name.span);
+                    SourceRange::new(source, span)
+                });
+                let related = if matches!(kind, Kind::DefaultMismatch(_)) {
+                    index.and_then(|i| {
+                        defaults
+                            .locations
+                            .get(&self.shapes[root].members()[i].target)
+                            .cloned()
                     })
-                },
-            )?;
+                } else {
+                    None
+                };
+                emit(Diagnostic {
+                    kind,
+                    primary,
+                    related,
+                })
+            })?;
         }
         Ok(())
     }
@@ -77,7 +83,7 @@ impl Model {
     fn visit_defaults<E>(
         &self,
         root: &str,
-        unresolved: &HashSet<String>,
+        sources: &Sources,
         rejected_members: &[usize],
         mut report: impl FnMut(Option<usize>, &str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -85,7 +91,7 @@ impl Model {
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
-            && let Some(kind) = self.default_finding(root, root, value)
+            && let Some(kind) = self.default_finding(root, root, value, &sources.failed_enum_values)
         {
             report(None, root, kind)?;
         }
@@ -101,12 +107,12 @@ impl Model {
             }
             let id = format!("{root}${}", member.name);
             let value = self.default_value(&id);
-            if value.is_none() && unresolved.contains(&id) {
+            if value.is_none() && sources.unresolved.contains(&id) {
                 continue;
             }
-            if let Some(kind) =
-                value.and_then(|value| self.default_finding(&id, &member.target, value))
-            {
+            if let Some(kind) = value.and_then(|value| {
+                self.default_finding(&id, &member.target, value, &sources.failed_enum_values)
+            }) {
                 let is_warning = matches!(kind, Kind::InvalidBlobEncoding(_));
                 report(Some(i), &id, kind)?;
                 if !is_warning {
@@ -151,7 +157,13 @@ impl Model {
         None
     }
 
-    fn default_finding(&self, id: &str, target: &str, value: &Value) -> Option<Kind> {
+    fn default_finding(
+        &self,
+        id: &str,
+        target: &str,
+        value: &Value,
+        failed_enum_values: &HashSet<String>,
+    ) -> Option<Kind> {
         let shape = self.shapes.get(target);
         let catalog = prelude::lookup(target);
         let keyword = shape
@@ -160,14 +172,28 @@ impl Model {
         if keyword == "operation" {
             return Some(Kind::InvalidDefaultTarget(id.to_owned()));
         }
+        if let Some(kind) = check_number(id, value) {
+            return Some(kind);
+        }
         let valid = match (value, shape) {
             (Value::Null, _) => id != target,
-            (Value::Number(text), _) if !is_valid_number(text) => false,
-            (_, Some(ResolvedShape::Enum(_, members))) => members.iter().any(|member| {
-                member_traits(&self.traits, target, &member.name)
-                    .and_then(|traits| traits.get(ENUM_VALUE))
-                    .is_some_and(|variant| metadata::are_equal(variant, value))
-            }),
+            (_, Some(ResolvedShape::Enum(kind, members))) => {
+                let fits_type = match kind {
+                    EnumKind::String => matches!(value, Value::String(text) if !text.is_empty()),
+                    EnumKind::Integer => enums::integer_value(id, Some(value)).is_ok(),
+                };
+                fits_type
+                    && members.iter().any(|member| {
+                        if let Some(variant) = member_traits(&self.traits, target, &member.name)
+                            .and_then(|traits| traits.get(ENUM_VALUE))
+                        {
+                            metadata::are_equal(variant, value)
+                        } else {
+                            // A failed value leaves membership undecidable, unless an apply supplied it.
+                            failed_enum_values.contains(&format!("{target}${}", member.name))
+                        }
+                    })
+            }
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
             (Value::Boolean(_), _) => matches!(keyword, "boolean" | "document"),

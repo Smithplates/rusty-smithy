@@ -581,9 +581,12 @@ impl FileResolver<'_, '_> {
                 lookup_root(&text.value, self.namespace, self.declarations),
                 None,
             )
-        } else if is_inline_leaf && text.value.contains('$') {
-            // Inline leaves retain the import location even for a rejected member ID.
-            let (id, _, import) = shape_id::resolve(&text.value, self.scope(), self.declarations);
+        } else if is_inline_leaf && let Some((name, member)) = text.value.split_once('$') {
+            // Qualify the rejected ID and retain the import span without looking up the member.
+            let (mut id, _, import) =
+                resolve_relative_root(name, self.namespace, self.imports, self.declarations);
+            id.push('$');
+            id.push_str(member);
             (id, None, import)
         } else {
             resolve_relative_root(&text.value, self.namespace, self.imports, self.declarations)
