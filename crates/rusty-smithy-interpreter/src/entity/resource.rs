@@ -26,35 +26,60 @@ impl ResolvedResource {
 }
 
 impl Model {
-    // Explicit bindings must be unique even when no resource selects the structure.
+    // Validate explicit bindings even when no resource selects the structure.
     pub(super) fn check_explicit_identifiers<E>(
         &self,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let mut seen = BTreeSet::new();
         for (id, traits) in &self.traits {
-            if let Some(MetadataValue::String(name)) = traits.get(RESOURCE_IDENTIFIER)
+            if let Some(value) = traits.get(RESOURCE_IDENTIFIER)
                 && let Some((structure, member)) = id.split_once('$')
                 && matches!(
                     self.shapes.get(structure),
                     Some(ResolvedShape::Structure(_))
                 )
-                && !seen.insert((structure, name))
             {
+                let invalid = match value {
+                    MetadataValue::String(name) if name.is_empty() => member.into(),
+                    MetadataValue::String(name) if seen.insert((structure, name)) => continue,
+                    MetadataValue::String(name) => name.clone(),
+                    _ => member.into(),
+                };
                 report(
                     structure,
                     Relationship::new(RESOURCE_IDENTIFIER, member),
-                    DiagnosticKind::InvalidResourceField(name.clone()),
+                    DiagnosticKind::InvalidResourceField(invalid),
                 )?;
             }
         }
         Ok(())
     }
 
+    // A shared child must bind every parent identifier, but each operation
+    // needs only one check regardless of the number of parents.
+    pub(super) fn parent_identifiers(&self) -> BTreeMap<&str, BTreeSet<&str>> {
+        let mut inherited = BTreeMap::<_, BTreeSet<_>>::new();
+        for (id, shape) in &self.shapes {
+            if let ResolvedShape::Resource(parent) = shape
+                && !self.is_mixin(id)
+            {
+                for child in &parent.resources {
+                    inherited
+                        .entry(child.as_str())
+                        .or_default()
+                        .extend(parent.identifiers.keys().map(String::as_str));
+                }
+            }
+        }
+        inherited
+    }
+
     pub(super) fn check_resource<E>(
         &self,
         id: &str,
         resource: &ResolvedResource,
+        inherited: Option<&BTreeSet<&str>>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let identifiers: BTreeSet<_> = resource
@@ -86,27 +111,18 @@ impl Model {
                         )?;
                     }
                 }
-                for edge in nested.bindings() {
-                    if let Some(ResolvedShape::Operation(operation)) = self.shapes.get(edge.target)
-                        && let Ok(bindings) =
-                            self.identifier_bindings(nested, &operation.input, false)
-                        && !resource
-                            .identifiers
-                            .keys()
-                            .all(|name| bindings.contains_key(name.as_str()))
-                    {
-                        report(
-                            child,
-                            edge,
-                            DiagnosticKind::InvalidRelationship {
-                                property: edge.role,
-                                target: edge.target.into(),
-                            },
-                        )?;
-                    }
-                }
             }
         }
+        self.check_operation_bindings(id, resource, inherited, report)
+    }
+
+    fn check_operation_bindings<E>(
+        &self,
+        id: &str,
+        resource: &ResolvedResource,
+        inherited: Option<&BTreeSet<&str>>,
+        report: &mut Report<'_, E>,
+    ) -> Result<(), E> {
         let mut unused: BTreeSet<_> = resource.properties.keys().map(String::as_str).collect();
         for edge in resource.bindings() {
             let Relationship { role, target, .. } = edge;
@@ -116,12 +132,16 @@ impl Model {
             let collection = matches!(role, "create" | "list" | "collectionOperations");
             let bindings = match self.identifier_bindings(resource, &op.input, false) {
                 Ok(bindings) => bindings,
-                Err(name) => {
+                Err(None) => continue,
+                Err(Some(name)) => {
                     report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
                     continue;
                 }
             };
             if (bindings.len() == resource.identifiers.len()) == collection
+                || (collection
+                    && inherited
+                        .is_some_and(|names| names.iter().any(|name| !bindings.contains_key(name))))
                 || !self.has_lifecycle_traits(role, target)
             {
                 report(
@@ -138,7 +158,7 @@ impl Model {
                 (&op.input, Ok(bindings), false),
                 (&op.output, output, role == "list"),
             ] {
-                if let Err(name) = identifiers.and_then(|bindings| {
+                if let Err(Some(name)) = identifiers.and_then(|bindings| {
                     self.bind_properties(resource, io, role, list_output, bindings, &mut unused)
                 }) {
                     report(id, edge, DiagnosticKind::InvalidResourceField(name))?;
@@ -173,7 +193,7 @@ impl Model {
         resource: &ResolvedResource,
         structure: &'a str,
         inferred: bool,
-    ) -> Result<BTreeMap<&'a str, &'a str>, String> {
+    ) -> Result<BTreeMap<&'a str, &'a str>, Option<String>> {
         let mut selected = BTreeMap::new();
         let mut explicit = BTreeMap::new();
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(structure) else {
@@ -183,13 +203,17 @@ impl Model {
             let required = traits.is_some_and(|values| values.contains_key("smithy.api#required"));
             if let Some(value) = traits.and_then(|values| values.get(RESOURCE_IDENTIFIER)) {
                 let MetadataValue::String(name) = value else {
-                    return Err(member.name.clone());
+                    // Already reported by check_explicit_identifiers.
+                    return Err(None);
                 };
+                if name.is_empty() {
+                    return Err(None);
+                }
                 if (!inferred && !resource.identifiers.contains_key(name))
                     || !required
                     || !self.is_string_target(namespace(structure), &member.target)
                 {
-                    return Err(name.clone());
+                    return Err(Some(name.clone()));
                 }
                 let _ = explicit.insert(name.as_str(), (member, required));
             } else {
@@ -214,7 +238,7 @@ impl Model {
         list_output: bool,
         bindings: BTreeMap<&str, &str>,
         unused: &mut BTreeSet<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Option<String>> {
         let Some(shape @ ResolvedShape::Structure(_)) = self.shapes.get(io) else {
             return Ok(());
         };
@@ -243,20 +267,29 @@ impl Model {
                 continue;
             }
             if nested.replace(target).is_some() {
-                return Err(member.name.clone());
+                return Err(Some(member.name.clone()));
             }
         }
         let (target, implicit) = match (nested, candidates.as_slice()) {
             (Some(Some(target)), _) => (target, false),
             // A collection marker without a list element suppresses inference.
             (None, _) if !collection => {
-                return self.bind_fields(resource, io, unused, false, bindings);
+                return self
+                    .bind_fields(resource, io, unused, false, bindings)
+                    .map_err(Some);
             }
             (None, [target]) if list_output => (*target, true),
             _ => return Ok(()),
         };
-        let bindings = self.identifier_bindings(resource, target, implicit)?;
+        // A nested structure supplies properties, not another set of IO
+        // identifiers. Collection elements can represent individual resources.
+        let bindings = if collection {
+            self.identifier_bindings(resource, target, implicit)?
+        } else {
+            BTreeMap::new()
+        };
         self.bind_fields(resource, target, unused, implicit, bindings)
+            .map_err(Some)
     }
 
     fn bind_fields(
@@ -273,6 +306,9 @@ impl Model {
         let identifiers: BTreeSet<_> = bindings.into_values().collect();
         let mut bound = BTreeSet::new();
         for (member, traits) in self.members_with_traits(id, shape) {
+            if identifiers.contains(member.name.as_str()) {
+                continue;
+            }
             let property = traits.and_then(|values| values.get("smithy.api#property"));
             let alias = match property {
                 Some(MetadataValue::Object(args)) => match args.get("name") {
@@ -284,20 +320,20 @@ impl Model {
                 _ => return Err(member.name.clone()),
             };
             if alias.is_none()
-                && ((property.is_none() && identifiers.contains(member.name.as_str()))
-                    || traits.is_some_and(|values| {
-                        values.keys().any(|key| {
-                            matches!(
-                                key.as_str(),
-                                "smithy.api#notProperty"
-                                    | "smithy.api#idempotencyToken"
-                                    | "smithy.api#nestedProperties"
-                            ) || self
-                                .traits
-                                .get(key)
-                                .is_some_and(|t| t.contains_key("smithy.api#notProperty"))
-                        })
-                    }))
+                && traits.is_some_and(|values| {
+                    values.keys().any(|key| {
+                        matches!(
+                            key.as_str(),
+                            "smithy.api#notProperty"
+                                | RESOURCE_IDENTIFIER
+                                | "smithy.api#idempotencyToken"
+                                | "smithy.api#nestedProperties"
+                        ) || self
+                            .traits
+                            .get(key)
+                            .is_some_and(|t| t.contains_key("smithy.api#notProperty"))
+                    })
+                })
             {
                 continue;
             }
