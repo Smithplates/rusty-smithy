@@ -852,6 +852,7 @@ impl Model {
             shapes: self.shapes.clone(),
             traits: self.traits.clone(),
             introduced_bindings: self.introduced_bindings.clone(),
+            inferred_enum_values: self.inferred_enum_values.clone(),
             ..Self::default()
         };
         for (target, names) in &self.inherited {
@@ -909,6 +910,7 @@ impl Model {
             introduced_bindings: self.introduced_bindings.clone(),
             mixins: self.mixins.clone(),
             inherited: self.inherited.clone(),
+            inferred_enum_values: self.inferred_enum_values.clone(),
             ..Self::default()
         };
         staged.replay_mixins(parents)?;
@@ -917,6 +919,7 @@ impl Model {
         self.mixins = staged.mixins;
         self.inherited = staged.inherited;
         self.introduced_bindings = staged.introduced_bindings;
+        self.inferred_enum_values = staged.inferred_enum_values;
         Ok(())
     }
 
@@ -999,6 +1002,9 @@ impl Model {
             |_, kind| Err(kind),
         )?;
         self.restore_introduced_bindings(&parents)?;
+        // Replay without materialized defaults, so they neither override a
+        // parent's assignment nor become explicit assignments on a mixin.
+        self.clear_inferred_enum_values();
         inherit_shape_traits(
             &mut self.traits,
             &ordered,

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
@@ -147,6 +148,7 @@ pub(super) struct Graph<'a> {
     pub ids: BTreeMap<String, usize>,
     pub root_count: usize,
     pub has_missing_errors: bool,
+    trait_definitions: OnceCell<Vec<usize>>,
     pub string_targets: Vec<usize>,
     missing: Vec<MissingEdge<'a>>,
 }
@@ -224,6 +226,21 @@ impl<'a> Graph<'a> {
         }
         graph.link_declared(recovery.map(|r| r.missing_members));
         graph
+    }
+
+    pub(super) fn trait_definitions(&self) -> &[usize] {
+        self.trait_definitions.get_or_init(|| {
+            self.nodes[..self.root_count]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, node)| {
+                    node.traits
+                        .as_ref()?
+                        .contains_key(super::TRAIT)
+                        .then_some(i)
+                })
+                .collect()
+        })
     }
 
     fn add(&mut self, id: &str, kind: &'static str, model: &'a Model) {

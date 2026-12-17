@@ -25,6 +25,8 @@ fn check_key(key: &str) -> Result<(), String> {
 ///
 /// Shapes and traits are ordered by ID, node object keys are sorted as in Java,
 /// and member and array order are preserved.
+/// With string enum mixins, inferred local values are omitted to preserve
+/// mixin replay. Otherwise, string enum values are written explicitly.
 ///
 /// # Errors
 ///

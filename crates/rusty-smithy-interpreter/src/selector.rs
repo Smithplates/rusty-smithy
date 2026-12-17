@@ -1110,11 +1110,21 @@ impl Graph<'_> {
             } else {
                 // Traversal starts a fresh choice. Group recursive fixed
                 // outputs by seed so each suffix runs once, not per input.
-                let output = if let Step::Recursive(arg, cache) = step {
+                let mut output = if let Step::Recursive(arg, cache) = step {
                     self.error_frontier(arg, cache, state, evidence)
                 } else {
                     self.advance_graph(step, Rc::new(Matches::from([state.0])), Goal::Set)
                 };
+                // The marker is guaranteed, but a missing mixin may carry
+                // other traits. Probe them only when testing possible paths.
+                if evidence == Evidence::Possible
+                    && self.nodes[state.0].required_trait == Some(crate::mixins::MIXIN)
+                    && let Step::Neighbor(false, labels) = step
+                    && labels.contains(&"trait")
+                {
+                    Rc::make_mut(&mut output.local)
+                        .extend(self.trait_definitions().iter().copied());
+                }
                 for (root, seed) in output.fixed {
                     let (sources, _) = roots.entry(root).or_insert_with(|| (States::new(), seed));
                     let _ = sources.insert(state);

@@ -2331,9 +2331,11 @@ fn json_expansion_keeps_inferred_enum_values_out_of_sparse_applies() {
         assert!(!idl.contains(&format!("apply {target} ")), "{idl}");
     }
     assert_eq!(from_json_ast(&json).unwrap(), model);
+    let implicit = r#""example#Old":{"type":"enum","members":{"A":{"target":"smithy.api#Unit"}"#;
+    assert!(json.contains(implicit), "{json}");
     let edited = json.replace(
-        r#""smithy.api#enumValue":"A""#,
-        r#""smithy.api#enumValue":"edited""#,
+        implicit,
+        r#""example#Old":{"type":"enum","members":{"A":{"target":"smithy.api#Unit","traits":{"smithy.api#enumValue":"edited"}}"#,
     );
     let reloaded = from_json_ast(&edited).unwrap();
     assert_eq!(
@@ -2361,6 +2363,55 @@ fn reexpansion_replaces_inherited_implicit_enum_values(consume: bool) {
         );
     }
     model.validate_mixins().unwrap();
+}
+
+#[test_case(false, "source"; "mutable assembled")]
+#[test_case(true, "source"; "consuming assembled")]
+#[test_case(false, "json"; "mutable sparse JSON")]
+#[test_case(true, "json"; "consuming sparse JSON")]
+#[test_case(false, "idl"; "mutable sparse IDL")]
+#[test_case(true, "idl"; "consuming sparse IDL")]
+fn reexpansion_distinguishes_local_inferred_and_assigned_enum_values(consume: bool, origin: &str) {
+    let source = format!(
+        "{HEADER}@mixin enum New {{ A = \"new\"\n TAIL }}\n\
+         @mixin enum Later {{ A = \"later\"\n TAIL\n LOCAL = \"local\"\n}}\n\
+         enum Child {{ @documentation(\"keep\") A\n LOCAL }}\n\
+         enum Explicit {{ A = \"A\"\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let before = assemble(&[("before", &doc)]).unwrap();
+    let mut model = match origin {
+        "json" => from_json_ast(&to_json_ast(&before).unwrap()).unwrap(),
+        "idl" => {
+            let files = to_idl(&before).unwrap();
+            let doc = parse_document(&files["example.smithy"]).unwrap();
+            assemble(&[("idl", &doc)]).unwrap()
+        }
+        _ => before.clone(),
+    };
+    assert_eq!(model, before);
+    let expanded_source = source
+        .replace("enum Child {", "enum Child with [New] {")
+        .replace("enum Explicit {", "enum Explicit with [New] {");
+    let doc = parse_document(&expanded_source).unwrap();
+    let expected = assemble(&[("fresh", &doc)]).unwrap();
+    expand_again(&mut model, &expected.mixins, consume).unwrap();
+    assert_eq!(model, expected);
+    assert_eq!(
+        model.traits["example#Child$A"]["smithy.api#enumValue"],
+        Value::String("new".into())
+    );
+    assert_eq!(
+        model.traits["example#Explicit$A"]["smithy.api#enumValue"],
+        Value::String("A".into())
+    );
+    model.validate_mixins().unwrap();
+
+    let later_source = expanded_source.replace("with [New]", "with [Later]");
+    let doc = parse_document(&later_source).unwrap();
+    let later = assemble(&[("later", &doc)]).unwrap();
+    expand_again(&mut model, &later.mixins, consume).unwrap();
+    assert_eq!(model, later);
 }
 
 #[test_case(false, "assembled"; "mutable assembled")]
