@@ -53,29 +53,30 @@ fn incomplete_decimal_stops_at_the_dot() {
     assert_eq!(error.message, "expected a line break");
 }
 
-#[test_case("metadata", "// gap", "\r\nx = 1"; "comment instead of required space")]
-#[test_case("metadata k\t", "\r\n", "=1"; "line break before equals")]
-#[test_case("metadata k=1\t", ",", "\r\n"; "comma before statement break")]
-#[test_case("metadata k=", "\"\\u0é\"", ""; "non hex unicode escape")]
-#[test_case("metadata ", "\"\\q\"", "=1"; "invalid key escape")]
-#[test_case("metadata k=", "\"\"\"\r\n  \\q\r\n  \"\"\"", ""; "invalid text block escape")]
-#[test_case("metadata k=[1 // 💧", "", ""; "array ends in comment")]
-#[test_case("metadata k={a:1", "", ""; "unclosed object")]
-#[test_case("namespace x\r\nstructure S {a:", "/// gap", "\r\nString}"; "comment before target")]
-#[test_case("namespace x\r\nstring\t__9", "é", ""; "non ascii identifier suffix")]
+#[test_case("metadata", "// gap", "\r\nx = 1", "expected space after metadata"; "comment instead of required space")]
+#[test_case("metadata k\t", "\r\n", "=1", "expected = after metadata key"; "line break before equals")]
+#[test_case("metadata k=1\t", ",", "\r\n", "expected a line break"; "comma before statement break")]
+#[test_case("metadata k=", "\"\\u0é\"", "", "invalid string literal"; "non hex unicode escape")]
+#[test_case("metadata ", "\"\\q\"", "=1", "expected identifier or quoted key"; "invalid key escape")]
+#[test_case("metadata k=", "\"\"\"\r\n  \\q\r\n  \"\"\"", "", "invalid string literal"; "invalid text block escape")]
+#[test_case("metadata k=\"\"", "\"é\"", "\"\"", "expected a line break"; "text block missing opening newline")]
+#[test_case("metadata k=", "\"\"\"\r\né\r\n\"\"", "", "expected node value"; "text block with two quote closer")]
+#[test_case("metadata k=[1 // 💧", "", "", "expected node value"; "array ends in comment")]
+#[test_case("metadata k={a:1", "", "", "expected whitespace or } after object value"; "unclosed object")]
+#[test_case("namespace x\r\nstructure S {a:", "/// gap", "\r\nString}", "expected member target"; "comment before target")]
+#[test_case("namespace x\r\nstring\t__9", "é", "", "expected a line break"; "non ascii identifier suffix")]
 fn reports_invalid_separators_and_literals_at_utf8_boundaries(
     before: &str,
     bad: &str,
     after: &str,
+    message: &str,
 ) {
     let prefix = "$version: \"2.0\"\r\n// café\r\n";
     let source = format!("{prefix}{before}{bad}{after}");
     let start = prefix.len() + before.len();
-    assert_eq!(
-        parse_document(&source).unwrap_err().span,
-        start..start + bad.len(),
-        "{source:?}"
-    );
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.span, start..start + bad.len(), "{source:?}");
+    assert_eq!(error.message, message, "{source:?}");
 }
 
 const RETAINED: &[&str] = &["/// café", "/// EOF"];
