@@ -28,6 +28,8 @@ separate lines, then the indicated body:
 | `operation O { input := String }` | Expected `{` at 3:24 | Same token |
 | `operation O {input: String }` | `Target` error at operation | Invalid target at `String` |
 | `operation O {errors: [E] }` then `structure E {}` | `Target` error: missing `@error` | Invalid target at `E` |
+| Error target with `@error("oops")` | Error trait must be `client` or `server` | Invalid operation target at the reference |
+| Named input with `@input("oops")` or named output with `@output("oops")` | Annotation must be an object | Invalid operation target at the reference |
 | `operation O { output := {} }` then `string OOutput` | Conflicting definitions | Duplicate ID with both locations |
 | `operation Read { input := {} }` and `structure READINPUT {}` in either order | `ShapeIdConflict` | Duplicate ID at the second declaration, related to the first |
 | `operation O {input := {} }` then `structure OInput {}` | Equivalent duplicate accepted | Strict duplicate policy until model reconciliation |
