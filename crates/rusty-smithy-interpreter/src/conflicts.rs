@@ -24,10 +24,13 @@ impl Model {
                 let Some(Value::Array(conflicts)) = definition.get("conflicts") else {
                     continue;
                 };
+                if !self.is_applicable_trait(id) {
+                    continue;
+                }
                 for other in conflicts {
                     if let Value::String(name) = other
                         && traits.contains_key(name)
-                        && self.is_trait(name)
+                        && self.is_applicable_trait(name)
                     {
                         pairs.push((id.clone(), name.clone()));
                     }

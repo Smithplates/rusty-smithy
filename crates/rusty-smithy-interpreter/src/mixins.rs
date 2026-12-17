@@ -300,10 +300,10 @@ impl<'a> TraitOrigins<'a> {
     }
 
     pub(super) fn get(&self, target: &str, id: &str) -> Option<&'a Origin> {
-        self.applied
+        self.inherited
             .get(target)
-            .and_then(|traits| traits.get(id))
-            .or_else(|| self.inherited.get(target)?.get(id).copied())
+            .and_then(|traits| traits.get(id).copied())
+            .or_else(|| self.applied.get(target)?.get(id))
     }
 }
 
@@ -334,13 +334,27 @@ impl<'a> InheritedTraits<'a> {
             return;
         }
         let values = traits.entry(target.clone()).or_default();
+        let local = origins.applied.get(&target);
         let mut locations = BTreeMap::new();
         for (id, (value, origin)) in self.0 {
-            if let Entry::Vacant(entry) = values.entry(id) {
-                if let Some(origin) = origin {
-                    let _ = locations.insert(entry.key().clone(), origin);
+            match values.entry(id) {
+                Entry::Vacant(entry) => {
+                    if let Some(origin) = origin {
+                        let _ = locations.insert(entry.key().clone(), origin);
+                    }
+                    let _ = entry.insert(value);
                 }
-                let _ = entry.insert(value);
+                Entry::Occupied(entry) => {
+                    // A matching inherited annotation can supply a synthetic marker's span.
+                    if let Some(origin) = origin.filter(|origin| !origin.is_synthetic)
+                        && entry.get() == &value
+                        && local
+                            .and_then(|traits| traits.get(entry.key()))
+                            .is_some_and(|origin| origin.is_synthetic)
+                    {
+                        let _ = locations.insert(entry.key().clone(), origin);
+                    }
+                }
             }
         }
         if !locations.is_empty() {

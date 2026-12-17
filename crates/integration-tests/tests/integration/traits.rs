@@ -262,6 +262,66 @@ fn explicit_inline_io_preserves_marker_conflicts(
     assert_eq!(&annotated[explicit.span.clone()], marker);
 }
 
+#[test_case("input", "Input", "output", "@mixin", "structure", true; "inherited input")]
+#[test_case("output", "Output", "input", "@mixin", "structure", true; "inherited output")]
+#[test_case("input", "Input", "output", "@mixin(localTraits: [input])", "structure", false; "local only marker")]
+#[test_case("input", "Input", "output", "@mixin", "operation", false; "rejected parent")]
+fn inherited_inline_io_preserves_marker_conflicts(
+    role: &str,
+    suffix: &str,
+    opposite: &str,
+    mixin: &str,
+    kind: &str,
+    inherited: bool,
+) {
+    let source = format!(
+        "{HEADER}{mixin} @{role} {kind} Marker {{}}\n\
+         operation Op {{ {role} := @{opposite} with [Marker] {{}} }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let target = format!("example.traits#Op{suffix}");
+    let [relationship, remaining @ ..] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(
+        &relationship.kind,
+        DiagnosticKind::InvalidOperationTarget { property, target: id }
+            if *property == role && id == &target
+    ));
+    if inherited {
+        let [conflict] = remaining else {
+            panic!("{report:?}")
+        };
+        assert_eq!(
+            conflict.kind,
+            DiagnosticKind::ConflictingTraits {
+                target,
+                pairs: vec![
+                    ("smithy.api#input".into(), "smithy.api#output".into()),
+                    ("smithy.api#output".into(), "smithy.api#input".into()),
+                ],
+            }
+        );
+        assert_eq!(
+            &source[conflict.primary.span.clone()],
+            format!("@{opposite}")
+        );
+        let related = conflict.related.as_ref().unwrap();
+        assert_eq!(&source[related.span.clone()], format!("@{role}"));
+    } else if kind == "operation" {
+        let [rejected] = remaining else {
+            panic!("{report:?}")
+        };
+        assert_eq!(
+            rejected.kind,
+            DiagnosticKind::MixinKind("example.traits#Marker".into())
+        );
+    } else {
+        assert!(remaining.is_empty(), "{report:?}");
+    }
+}
+
 #[test_case("union", "other: String", false; "rejected inherited member")]
 #[test_case("structure", "", true; "resolved inherited member")]
 #[test_case("union", "x: String", true; "local member despite rejected edge")]
@@ -491,15 +551,21 @@ fn cyclic_mixin_owners_keep_valid_parents_and_diagnostics(loop_parent: &str, oth
     );
 }
 
-#[test_case("", &DiagnosticKind::NotATrait("example.traits#b".into()); "rejected application")]
-#[test_case("@trait", &DiagnosticKind::ConflictingTraits {
+#[test_case("", "structure b {}", &DiagnosticKind::NotATrait("example.traits#b".into()); "rejected application")]
+#[test_case("", "@trait @mixin structure b {}", &DiagnosticKind::MixinTrait("example.traits#b".into()); "rejected mixin on matched side")]
+#[test_case("@mixin", "@trait structure b {}", &DiagnosticKind::MixinTrait("example.traits#a".into()); "rejected mixin on declaring side")]
+#[test_case("", "@trait structure b {}", &DiagnosticKind::ConflictingTraits {
     target: "example.traits#Item".into(),
     pairs: vec![("example.traits#a".into(), "example.traits#b".into())],
 }; "valid conflicting application")]
-fn conflicts_require_trait_definitions(definition: &str, expected: &DiagnosticKind) {
+#[test_case("", "@trait @mixin structure Base {}\nstructure b with [Base] {}", &DiagnosticKind::ConflictingTraits {
+    target: "example.traits#Item".into(),
+    pairs: vec![("example.traits#a".into(), "example.traits#b".into())],
+}; "valid derived trait application")]
+fn conflicts_require_trait_definitions(declaring: &str, matched: &str, expected: &DiagnosticKind) {
     let source = format!(
-        "{HEADER}@trait(conflicts: [b]) structure a {{}}\n\
-         {definition} structure b {{}}\n\
+        "{HEADER}{declaring} @trait(conflicts: [b]) structure a {{}}\n\
+         {matched}\n\
          @a @b string Item"
     );
     let doc = parse_document(&source).unwrap();
@@ -508,6 +574,41 @@ fn conflicts_require_trait_definitions(definition: &str, expected: &DiagnosticKi
         panic!("{report:?}")
     };
     assert_eq!(&diagnostic.kind, expected);
+}
+
+#[test_case("absent", Some("absent"); "unknown relative syntactic ID")]
+#[test_case("example.traits#absent", Some("example.traits#absent"); "unknown absolute syntactic ID")]
+#[test_case(r#""example.traits#absent""#, None; "unknown quoted ID")]
+fn unknown_conflict_ids_preserve_known_declarations(id: &str, missing: Option<&str>) {
+    let source = format!(
+        "{HEADER}@trait(conflicts: [{id}, b]) structure a {{}}\n\
+         @trait structure b {{}}\n\
+         @a @b string Item"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    let [earlier @ .., conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        conflict.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#Item".into(),
+            pairs: vec![("example.traits#a".into(), "example.traits#b".into())],
+        }
+    );
+    if let Some(missing) = missing {
+        let [diagnostic] = earlier else {
+            panic!("{report:?}")
+        };
+        assert_eq!(
+            diagnostic.kind,
+            DiagnosticKind::UnknownTraitValueTarget("example.traits#absent".into())
+        );
+        assert_eq!(&source[diagnostic.primary.span.clone()], missing);
+    } else {
+        assert!(earlier.is_empty(), "{report:?}");
+    }
 }
 
 #[test_case(r#""b""#, true; "quoted relative ID")]

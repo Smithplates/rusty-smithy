@@ -194,7 +194,16 @@ impl Applications {
                 continue;
             };
             let value = if let Some(node) = &annotation.value {
-                let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
+                // Missing syntactic IDs are diagnosed, but conflicts may name absent traits.
+                let retain_missing_in = (id == "smithy.api#trait").then_some("conflicts");
+                let Some(value) = metadata::resolve_node(
+                    source,
+                    node,
+                    scope,
+                    declarations,
+                    retain_missing_in,
+                    emit,
+                )?
                 else {
                     continue;
                 };
@@ -217,7 +226,8 @@ impl Applications {
             _ => m.default.as_ref().map(|node| (crate::defaults::ID, node)),
         });
         if let Some((id, node)) = assignment
-            && let Some(value) = metadata::resolve_node(source, node, scope, declarations, emit)?
+            && let Some(value) =
+                metadata::resolve_node(source, node, scope, declarations, None, emit)?
         {
             self.insert(
                 target,

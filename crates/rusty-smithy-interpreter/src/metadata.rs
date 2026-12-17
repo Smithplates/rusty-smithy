@@ -33,7 +33,8 @@ pub(super) fn assemble_metadata<E>(
             let StatementKind::Metadata { key, value } = &statement.kind else {
                 continue;
             };
-            let Some(resolved) = resolve_node(source, value, Scope::Metadata, shapes, emit)? else {
+            let Some(resolved) = resolve_node(source, value, Scope::Metadata, shapes, None, emit)?
+            else {
                 // An invalid value cannot establish a definition or cause a conflict.
                 continue;
             };
@@ -79,48 +80,73 @@ pub(super) fn resolve_node<E>(
     node: &Node,
     scope: Scope<'_>,
     shapes: &Declarations<'_>,
+    retain_missing_in: Option<&str>,
     emit: &mut Emit<'_, E>,
 ) -> Result<Option<MetadataValue>, E> {
     let mut valid = true;
-    let value = lower_node(node, &mut |value, span| {
-        let (id, _) = ShapeId::split(value).resolve(scope, shapes);
-        if !ShapeId::split(&id).exists(shapes) {
-            valid = false;
-            let kind = match scope {
-                Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
-                Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
-            };
-            emit(Diagnostic {
-                kind,
-                primary: SourceRange::new(source, span),
-                related: None,
-            })?;
-        }
-        Ok::<_, E>(id)
-    })?;
+    let value = lower_node(
+        node,
+        retain_missing_in,
+        &mut |value, span, retain_missing| {
+            let (id, _) = ShapeId::split(value).resolve(scope, shapes);
+            if !ShapeId::split(&id).exists(shapes) {
+                valid &= retain_missing;
+                let kind = match scope {
+                    Scope::Metadata => DiagnosticKind::UnknownMetadataTarget(id.clone()),
+                    Scope::File { .. } => DiagnosticKind::UnknownTraitValueTarget(id.clone()),
+                };
+                emit(Diagnostic {
+                    kind,
+                    primary: SourceRange::new(source, span),
+                    related: None,
+                })?;
+            }
+            Ok::<_, E>(id)
+        },
+    )?;
     Ok(valid.then_some(value))
 }
 
 fn lower_node<E>(
     node: &Node,
-    resolve: &mut impl FnMut(&str, &std::ops::Range<usize>) -> Result<String, E>,
+    retain_missing_in: Option<&str>,
+    resolve: &mut impl FnMut(&str, &std::ops::Range<usize>, bool) -> Result<String, E>,
 ) -> Result<MetadataValue, E> {
     Ok(match &node.kind {
         NodeKind::String(value) => MetadataValue::String(value.clone()),
         NodeKind::Number(value) => MetadataValue::Number(value.clone()),
         NodeKind::Boolean(value) => MetadataValue::Boolean(*value),
         NodeKind::Null => MetadataValue::Null,
-        NodeKind::ShapeId(value) => MetadataValue::String(resolve(value, &node.span)?),
+        NodeKind::ShapeId(value) => MetadataValue::String(resolve(value, &node.span, false)?),
         NodeKind::Array(values) => MetadataValue::Array(
             values
                 .iter()
-                .map(|value| lower_node(value, resolve))
+                .map(|value| lower_node(value, None, resolve))
                 .collect::<Result<_, _>>()?,
         ),
         NodeKind::Object(entries) => MetadataValue::Object(
             entries
                 .iter()
-                .map(|(key, value)| Ok((key.value.clone(), lower_node(value, resolve)?)))
+                .map(|(key, value)| {
+                    let lowered = if retain_missing_in == Some(key.value.as_str())
+                        && let NodeKind::Array(items) = &value.kind
+                    {
+                        MetadataValue::Array(
+                            items
+                                .iter()
+                                .map(|item| match &item.kind {
+                                    NodeKind::ShapeId(id) => {
+                                        resolve(id, &item.span, true).map(MetadataValue::String)
+                                    }
+                                    _ => lower_node(item, None, resolve),
+                                })
+                                .collect::<Result<_, _>>()?,
+                        )
+                    } else {
+                        lower_node(value, None, resolve)?
+                    };
+                    Ok((key.value.clone(), lowered))
+                })
                 .collect::<Result<_, E>>()?,
         ),
     })

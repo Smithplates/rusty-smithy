@@ -106,3 +106,7 @@ type and range diagnostics.
 `ERROR TraitConflict` at 13:16, 16:23 and 19:28. Java anchors the target.
 Rust reports one finding per target in absolute ID order, with sorted
 directed pairs and the later application linked to the earlier one.
+
+Both retain known conflicts when a syntactic ID in `conflicts` is missing
+and report the missing reference. Rust omits pairs involving an application
+rejected because the trait definition is a mixin; Java also reports the conflict.

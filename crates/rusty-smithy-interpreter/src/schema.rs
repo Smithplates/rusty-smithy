@@ -142,7 +142,7 @@ impl Model {
         for (target, traits) in origins {
             for (id, origin) in traits {
                 // Invalid trait references already have a resolution diagnostic.
-                if self.is_trait(id) && !self.is_mixin(id) {
+                if self.is_applicable_trait(id) {
                     ordered.push((target, id, origin));
                 }
             }

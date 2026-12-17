@@ -128,6 +128,10 @@ impl Model {
             .is_some_and(|traits| traits.contains_key("smithy.api#trait"))
     }
 
+    fn is_applicable_trait(&self, id: &str) -> bool {
+        self.is_trait(id) && !self.is_mixin(id)
+    }
+
     /// Whether the effective traits mark this shape as a mixin.
     #[must_use]
     pub fn is_mixin(&self, id: &str) -> bool {
