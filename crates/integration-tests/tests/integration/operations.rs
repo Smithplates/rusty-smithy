@@ -154,6 +154,48 @@ fn unit_resolution(body: &str, expected: &str) {
     );
 }
 
+#[test_case(true; "first file import")]
+#[test_case(false; "later file import")]
+fn import_warning_preserves_cross_file_operation_error(first_file: bool) {
+    let api = "use defs#Failure\noperation O { errors: [Failure] }";
+    let defs = "structure Failure {}\napply Failure @error(\"client\")";
+    let missing = "use absent#Missing\n";
+    let (api_import, defs_import) = if first_file {
+        (missing, "")
+    } else {
+        ("", missing)
+    };
+    let api_source = format!("{HEADER}{api_import}{api}");
+    let defs_source = format!("$version: \"2.0\"\nnamespace defs\n{defs_import}{defs}");
+    let api = parse_document(&api_source).unwrap();
+    let defs = parse_document(&defs_source).unwrap();
+    let files = [("api", &api), ("defs", &defs)];
+
+    let report = assemble_with_diagnostics(&files);
+    let [warning] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        warning.kind,
+        DiagnosticKind::UnknownImport("absent#Missing".into())
+    );
+    let (file, source) = if first_file {
+        ("api", &api_source)
+    } else {
+        ("defs", &defs_source)
+    };
+    assert_eq!(warning.primary.source, file);
+    assert_eq!(&source[warning.primary.span.clone()], "absent#Missing");
+    assert_eq!(assemble(&files).unwrap_err(), warning.clone().into());
+    assert_eq!(
+        report.model.unwrap().shapes["ns#O"],
+        ResolvedShape::Operation(ResolvedOperation {
+            errors: ["defs#Failure".into()].into(),
+            ..ResolvedOperation::default()
+        })
+    );
+}
+
 #[test_case("@mixin ", "input := {}", "", "", "input", "input", "OInput"; "inline input")]
 #[test_case("", "output: Reply", "structure Reply {}", "apply O @mixin", "output", "Reply", "Reply"; "named output with cross-file apply")]
 #[test_case("@mixin ", "input: Unit", "structure Unit {}", "", "input", "Unit", "Unit"; "local Unit is not prelude Unit")]

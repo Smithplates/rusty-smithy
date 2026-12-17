@@ -432,11 +432,12 @@ struct FileState<'d> {
     diagnostics: Vec<Diagnostic>,
 }
 
-fn collect_file_state<'d>(
+fn collect_file_state<'d, E>(
     files: &[(&'d str, &'d Document)],
     declarations: &Declarations<'_>,
     effective: &mut traits::Applications,
-) -> Vec<FileState<'d>> {
+    emit: &mut Emit<'_, E>,
+) -> Result<Vec<FileState<'d>>, E> {
     let mut file_state = Vec::with_capacity(files.len());
     // A later `apply` can mark a trait used in an earlier file.
     let mut trait_definitions = HashSet::new();
@@ -444,6 +445,12 @@ fn collect_file_state<'d>(
         let namespace = namespace(document);
         let mut diagnostics = Vec::new();
         let imports = resolve_imports(source, document, namespace, declarations, &mut diagnostics);
+        // Only the first file's imports precede every file's syntax diagnostics.
+        if file_index == 0 {
+            for diagnostic in diagnostics.drain(..) {
+                emit(diagnostic)?;
+            }
+        }
         traits::discover_definitions(
             file_index,
             source,
@@ -483,7 +490,7 @@ fn collect_file_state<'d>(
     for (state, applications) in file_state.iter_mut().zip(applications) {
         effective.merge(applications, declarations, &mut state.diagnostics);
     }
-    file_state
+    Ok(file_state)
 }
 
 fn assemble_model<'d, E>(
@@ -492,7 +499,7 @@ fn assemble_model<'d, E>(
 ) -> Result<Model, E> {
     let declarations = index_declarations(files, emit)?;
     let mut effective = traits::Applications::default();
-    let file_state = collect_file_state(files, &declarations, &mut effective);
+    let file_state = collect_file_state(files, &declarations, &mut effective, emit)?;
     let mut resolved = BTreeMap::new();
     let mut aggregates = Vec::new();
     let mut insert = |id: String, file_index, source, shape: &'d Shape, definition| {
