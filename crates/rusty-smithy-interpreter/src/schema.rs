@@ -30,6 +30,7 @@ const RANGE: &str = "smithy.api#range";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
 type CompiledPattern = Result<regress::Regex, regress::Error>;
+type BoundsKey = (&'static str, Option<&'static str>, *const Value);
 
 #[derive(Default)]
 pub(super) struct ValidationCache<'a> {
@@ -39,7 +40,7 @@ pub(super) struct ValidationCache<'a> {
     // Effective trait nodes are immutable during a pass.
     pattern_nodes: HashMap<*const Value, Rc<CompiledPattern>>,
     legacy_enums: HashMap<*const Value, LegacyEnum<'a>>,
-    bounds: HashMap<(&'static str, *const Value), Option<Bounds<'a>>>,
+    bounds: HashMap<BoundsKey, Option<Bounds<'a>>>,
     members: HashMap<&'a str, Rc<MemberIndex<'a>>>,
 }
 
@@ -189,10 +190,15 @@ impl<'a> ValidationCache<'a> {
         self.member_index(model, shape).named(name)?.next()
     }
 
-    fn bounds(&mut self, constraint: &'static str, definition: &'a Value) -> Option<&Bounds<'a>> {
+    fn bounds(
+        &mut self,
+        constraint: &'static str,
+        kind: Option<&'static str>,
+        definition: &'a Value,
+    ) -> Option<&Bounds<'a>> {
         self.bounds
-            .entry((constraint, std::ptr::from_ref(definition)))
-            .or_insert_with(|| Bounds::read(constraint, definition))
+            .entry((constraint, kind, std::ptr::from_ref(definition)))
+            .or_insert_with(|| Bounds::read(constraint, kind, definition))
             .as_ref()
     }
 
@@ -424,10 +430,11 @@ impl Model {
             let kind = (constraint == RANGE)
                 .then(|| self.constraint_target_kind(target, visitor.cache))
                 .flatten();
-            if let Some(bounds) = visitor.cache.bounds(constraint, value)
-                && let Some(reason) = bounds.definition_error(constraint, kind)
+            if let Some(bounds) = visitor.cache.bounds(constraint, kind, value)
+                && let Some(reason) = &bounds.error
             {
-                visitor.invalid(format!("$: {reason}"))?;
+                let reason = format!("$: {reason}");
+                visitor.invalid(reason)?;
             }
         }
         if id == PATTERN
@@ -768,7 +775,7 @@ impl ConstraintError<'_> {
 pub(super) fn constraint_error<'a: 'value, 'value>(
     model: &'a Model,
     cache: &mut ValidationCache<'a>,
-    kind: &str,
+    kind: &'static str,
     value: &'value Value,
     effective: impl Fn(&'static str) -> Option<&'a Value>,
 ) -> Option<ConstraintError<'value>> {
@@ -813,7 +820,7 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
     };
     if let Some(length) = length {
         return cache
-            .bounds(LENGTH, effective(LENGTH)?)?
+            .bounds(LENGTH, None, effective(LENGTH)?)?
             .value_error(LENGTH, length.to_string().into());
     }
     let bounds = effective(RANGE)?;
@@ -832,7 +839,7 @@ pub(super) fn constraint_error<'a: 'value, 'value>(
         return None;
     }
     cache
-        .bounds(RANGE, bounds)?
+        .bounds(RANGE, Some(kind), bounds)?
         .value_error(RANGE, node_text(value)?.into())
 }
 
@@ -886,20 +893,25 @@ struct Bounds<'a> {
     min: Option<Bound<'a>>,
     max: Option<Bound<'a>>,
     has_malformed_limit: bool,
+    error: Option<String>,
 }
 
 impl<'a> Bounds<'a> {
-    fn read(constraint: &str, definition: &'a Value) -> Option<Self> {
+    fn read(constraint: &str, kind: Option<&str>, definition: &'a Value) -> Option<Self> {
         let Value::Object(bounds) = definition else {
             return None;
         };
         let [min, max] =
             ["min", "max"].map(|name| bounds.get(name).map(|value| Bound::read(constraint, value)));
-        Some(Self {
+        // An application can be visited before its constraint definition.
+        let mut parsed = Self {
             has_malformed_limit: matches!(min, Some(None)) || matches!(max, Some(None)),
             min: min.flatten(),
             max: max.flatten(),
-        })
+            error: None,
+        };
+        parsed.error = parsed.definition_error(constraint, kind);
+        Some(parsed)
     }
 
     fn definition_error(&self, constraint: &str, kind: Option<&str>) -> Option<String> {
@@ -940,7 +952,7 @@ impl<'a> Bounds<'a> {
     where
         'a: 'value,
     {
-        if self.has_malformed_limit {
+        if self.has_malformed_limit || self.error.is_some() {
             return None;
         }
         let mut number = None;
