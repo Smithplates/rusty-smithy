@@ -117,8 +117,12 @@ impl Model {
     /// Whether this ID defines a public prelude trait or a user trait.
     #[must_use]
     pub fn is_trait(&self, id: &str) -> bool {
+        self.is_trait_with_declaration(id, self.shapes.contains_key(id))
+    }
+
+    fn is_trait_with_declaration(&self, id: &str, is_declared: bool) -> bool {
         prelude::lookup(id).is_some_and(|shape| shape.is_public && shape.is_trait)
-            || self.shapes.contains_key(id)
+            || is_declared
                 && self
                     .traits
                     .get(id)

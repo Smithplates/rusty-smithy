@@ -10,6 +10,7 @@ rusty-smithy-ast = { path = "../rusty-smithy-ast" }
 rusty-smithy-interpreter = { path = "../rusty-smithy-interpreter" }
 rusty-smithy-parser = { path = "../rusty-smithy-parser" }
 rusty-smithy-serialization = { path = "../rusty-smithy-serialization" }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [lints]
 workspace = true

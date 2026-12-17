@@ -7,10 +7,11 @@ use std::process::Command;
 
 use rusty_smithy_ast::StatementKind;
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, Model, ResolvedShape, assemble, assemble_with_diagnostics,
+    DiagnosticKind, Model, ResolvedShape, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
+use serde_json::Value;
 use test_case::test_case;
 
 const FIXTURES: &str = "fixtures/assembly";
@@ -351,59 +352,34 @@ fn java(directory: &Path, inputs: &[(String, String)]) -> PathBuf {
     directory.join("out")
 }
 
-fn load_mixed_projection() -> Model {
+fn mixed_projection() -> (Model, Output) {
     let model = from_json_ast(MIXED).unwrap();
-    assert_eq!(
-        model.metadata.get("signature"),
-        Some(&MetadataValue::String("w6k=".into())),
-        "tagged signature metadata"
-    );
-    let input = &model.shapes["example.api#SearchInput"];
-    let output = &model.shapes["example.api#SearchOutput"];
-    let [filters, query] = input.members() else {
-        panic!("expected two request members");
-    };
-    let [results] = output.members() else {
-        panic!("expected one response member");
-    };
-    assert_eq!(
-        [filters.name.as_str(), query.name.as_str()],
-        ["filters", "query"]
-    );
-    assert_eq!(results.name, "results");
-    for (member, index) in [
-        ("example.api#SearchInput$filters", "2"),
-        ("example.api#SearchInput$query", "1"),
-        ("example.api#SearchOutput$results", "1"),
-    ] {
-        assert_eq!(
-            model.traits[member].get("smithy.protocols#idx"),
-            Some(&MetadataValue::Number(index.into())),
-            "wire index of {member}"
-        );
+    let output = Output::from_model(&model);
+    let expected: Value = serde_json::from_str(MIXED).unwrap();
+    let actual: Value = serde_json::from_str(&output.json).unwrap();
+    assert_eq!(actual, expected, "Rust JSON differs from the Java fixture");
+    // JSON object equality ignores key order, but Smithy aggregate members are ordered.
+    for (id, shape) in expected["shapes"].as_object().unwrap() {
+        if let Some(members) = shape["members"].as_object() {
+            let actual_members = actual["shapes"][id]["members"].as_object().unwrap();
+            assert!(
+                actual_members.keys().eq(members.keys()),
+                "member order of {id}"
+            );
+        }
     }
-    let map = &model.shapes[&filters.target];
-    let list = &model.shapes[&results.target];
-    assert_eq!(map.keyword(), "map");
-    assert_eq!(list.keyword(), "list");
-    assert_eq!(map.members()[0].target, "smithy.api#String");
-    assert_eq!(map.members()[1].target, results.target);
-    assert_eq!(list.members()[0].target, "example.types#Label");
-    assert_eq!(query.target, "example.types#Label");
-    model
+    (model, output)
 }
 
 #[test]
 fn reloads_mixed_version_java_projection_without_rewriting_headers() {
-    let model = load_mixed_projection();
-    let output = Output::from_model(&model);
+    let (model, output) = mixed_projection();
     assert_eq!(from_json_ast(&output.json).unwrap(), model);
     assert_eq!(load_idl(&output.idl, output.origin), model);
 }
 
 fn mixed_interchange(work: &Path) {
-    let expected = load_mixed_projection();
-    let rust = Output::from_model(&expected);
+    let (expected, rust) = mixed_projection();
     let java_idl = Output::read(&java(&work.join("mixed-idl"), &rust.idl));
     let java_json = Output::read(&java(
         &work.join("mixed-json"),

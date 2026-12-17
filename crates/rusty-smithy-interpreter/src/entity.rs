@@ -231,7 +231,8 @@ impl Model {
                     continue;
                 }
                 for (role, target) in relationships {
-                    if let Err(kind) = self.check_relationship(role, target) {
+                    let keyword = self.shapes.get(target).map(ResolvedShape::keyword);
+                    if let Err(kind) = self.check_relationship(role, target, keyword) {
                         report(id, role, target, kind)?;
                     }
                 }
@@ -250,36 +251,42 @@ impl Model {
         Ok(())
     }
 
-    fn check_relationship(
+    // During elision the declaration supplies the kind; resolved members are not needed.
+    pub(super) fn check_relationship(
         &self,
         property: &'static str,
         target: &str,
+        declared_kind: Option<&str>,
     ) -> Result<(), DiagnosticKind> {
-        let shape = self.shapes.get(target);
         if self.is_mixin(target) {
             return Err(DiagnosticKind::MixinTarget(target.into()));
         }
-        if shape.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
+        let Some(kind) = declared_kind.or_else(|| {
+            prelude::lookup(target)
+                .filter(|s| s.is_public)
+                .map(|s| s.kind)
+        }) else {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
-        }
+        };
+        let traits = self.traits.get(target);
         let valid = match property {
-            "resources" => matches!(shape, Some(ResolvedShape::Resource(_))),
+            "resources" => declared_kind == Some("resource"),
             "errors" => operation::validate_target(
                 property,
                 target,
-                shape.map(|s| matches!(s, ResolvedShape::Structure(_))),
-                self.traits.get(target),
+                declared_kind.map(|kind| kind == "structure"),
+                traits,
             )
             .is_ok(),
-            "identifiers" => !self.is_non_string_target(target),
+            "identifiers" => matches!(kind, "string" | "enum") && !operation::is_io(traits),
             "properties" => {
                 target != UNIT
-                    && !self.is_operation_or_io(target)
-                    && shape.and_then(ResolvedShape::entity).is_none()
+                    && !matches!(kind, "operation" | "service" | "resource")
+                    && !operation::is_io(traits)
             }
-            _ => matches!(shape, Some(ResolvedShape::Operation(_))),
+            _ => declared_kind == Some("operation"),
         };
-        if valid && !self.is_trait(target) {
+        if valid && !self.is_trait_with_declaration(target, declared_kind.is_some()) {
             Ok(())
         } else {
             Err(DiagnosticKind::InvalidRelationship {

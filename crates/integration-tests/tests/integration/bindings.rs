@@ -105,6 +105,17 @@ fn resolves_in_resource_scope(import: &str, target: &str) {
     assert_eq!(model.shapes["ns#S"].members()[0].target, target);
 }
 
+#[test_case("structure S for R {$id}\nresource R {identifiers: {id: Key}}\nenum Key { One = \"one\"\n}", "S", "Key"; "forward string enum identifier")]
+#[test_case("@readonly operation Read {\noutput := for R {$id}\n}\nresource R {properties: {id: Data} read: Read}\nstructure Data {}", "ReadOutput", "Data"; "forward aggregate property")]
+fn binds_eligible_targets_before_they_are_resolved(body: &str, shape: &str, target: &str) {
+    let doc = parse_document(&format!("{HEADER}{body}")).unwrap();
+    let model = assemble(&[("api", &doc)]).unwrap();
+    assert_eq!(
+        model.shapes[&format!("ns#{shape}")].members()[0].target,
+        format!("ns#{target}")
+    );
+}
+
 #[test_case("structure S for Missing {}", "Missing", &Kind::UnknownTarget("ns#Missing".into()); "missing without elisions")]
 #[test_case("structure S for String {$id}", "String", &Kind::InvalidRelationship { property: "for", target: "smithy.api#String".into() }; "prelude is not a resource")]
 #[test_case("structure S {$id}", "$id", &Kind::MissingElision("id".into()); "unbound")]
@@ -132,10 +143,9 @@ fn diagnoses_binding_or_member(body: &str, token: &str, kind: &Kind) {
     );
 }
 
-#[test_case("structure S for R {$id}\nresource R {identifiers: {id: Unit}}", "$id"; "inferred unit")]
-#[test_case("structure S for R {$missing, x: Unit}\nresource R {}", "Unit"; "explicit after failed elision")]
-fn locates_invalid_unit(body: &str, token: &str) {
-    let source = format!("{HEADER}{body}");
+#[test]
+fn locates_explicit_unit_after_failed_elision() {
+    let source = format!("{HEADER}structure S for R {{$missing, x: Unit}}\nresource R {{}}");
     let doc = parse_document(&source).unwrap();
     let report = assemble_with_diagnostics(&[("api", &doc)]);
     let finding = report
@@ -143,7 +153,7 @@ fn locates_invalid_unit(body: &str, token: &str) {
         .iter()
         .find(|d| matches!(d.kind, Kind::UnitTarget(_)))
         .unwrap();
-    assert_eq!(&source[finding.primary.span.clone()], token);
+    assert_eq!(&source[finding.primary.span.clone()], "Unit");
 }
 
 #[test_case("Integer", true; "contradictory candidates")]
@@ -205,6 +215,52 @@ fn locates_unknown_resource_candidates_at_the_declaration(identifier: &str, prop
         .filter(|&target| target != "String")
         .collect();
     assert_eq!(unknown, expected);
+}
+
+#[test_case("identifiers", "Op", "operation Op {}", &Kind::InvalidRelationship {property: "identifiers", target: "ns#Op".into()}; "forward operation identifier")]
+#[test_case("properties", "Op", "operation Op {}", &Kind::InvalidRelationship {property: "properties", target: "ns#Op".into()}; "forward operation property")]
+#[test_case("identifiers", "Integer", "", &Kind::InvalidRelationship {property: "identifiers", target: "smithy.api#Integer".into()}; "non-string prelude identifier")]
+#[test_case("identifiers", "Unit", "", &Kind::InvalidRelationship {property: "identifiers", target: "smithy.api#Unit".into()}; "unit identifier")]
+#[test_case("properties", "Unit", "", &Kind::InvalidRelationship {property: "properties", target: "smithy.api#Unit".into()}; "unit property")]
+#[test_case("properties", "Service", "service Service {}", &Kind::InvalidRelationship {property: "properties", target: "ns#Service".into()}; "forward service property")]
+#[test_case("properties", "Child", "resource Child {}", &Kind::InvalidRelationship {property: "properties", target: "ns#Child".into()}; "resource property")]
+#[test_case("properties", "OpOutput", "operation Op {output := {}}", &Kind::InvalidRelationship {property: "properties", target: "ns#OpOutput".into()}; "forward generated output property")]
+#[test_case("properties", "Input", "@mixin @input structure Base {}\nstructure Input with [Base] {}", &Kind::InvalidRelationship {property: "properties", target: "ns#Input".into()}; "forward inherited input property")]
+#[test_case("identifiers", "Input", "@input string Input", &Kind::InvalidRelationship {property: "identifiers", target: "ns#Input".into()}; "string marked as input")]
+#[test_case("properties", "M", "@mixin string M", &Kind::MixinTarget("ns#M".into()); "mixin property")]
+#[test_case("identifiers", "M", "@mixin string M", &Kind::MixinTarget("ns#M".into()); "mixin identifier")]
+#[test_case("properties", "required", "", &Kind::InvalidRelationship {property: "properties", target: "smithy.api#required".into()}; "prelude trait property")]
+#[test_case("identifiers", "Custom", "@trait string Custom", &Kind::InvalidRelationship {property: "identifiers", target: "ns#Custom".into()}; "forward trait identifier")]
+#[test_case("properties", "smithy.api#NonEmptyString", "", &Kind::UnknownTarget("smithy.api#NonEmptyString".into()); "private prelude property")]
+fn rejects_ineligible_resource_candidates(
+    role: &str,
+    target: &str,
+    definition: &str,
+    expected: &Kind,
+) {
+    let other_role = if role == "identifiers" {
+        "properties"
+    } else {
+        "identifiers"
+    };
+    let source = format!(
+        "{HEADER}structure S for R {{$id}}\nresource R {{{role}: {{id: {target}}} {other_role}: {{id: String}}}}\n{definition}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    assert!(report.model.is_none());
+    let first = &report.diagnostics[0];
+    assert_eq!(&first.kind, expected, "{report:?}");
+    assert_eq!(first.primary.source, "api");
+    assert_eq!(&source[first.primary.span.clone()], target);
+    assert_eq!(
+        assemble(&[("api", &doc)]).unwrap_err().span,
+        first.primary.span
+    );
+    assert!(!report.diagnostics.iter().any(|finding| matches!(
+        finding.kind,
+        Kind::ConflictingElision { .. } | Kind::MissingElision(_)
+    )));
 }
 
 #[test_case("string R", Severity::Error; "wrong kind")]

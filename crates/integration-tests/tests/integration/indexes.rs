@@ -150,24 +150,13 @@ fn missing_index_marks_elision(body: &str, file: &str) {
     let base = format!(
         "{header}resource Item {{identifiers: {{id: String}}}}\n@mixin structure Keys for Item {{$id}}"
     );
-    let record = parse_document(&source).unwrap();
-    let keys = parse_document(&base).unwrap();
-    let protocol = parse_document(PROTOCOL).unwrap();
-    let report = assemble_with_diagnostics(&[
-        ("record", &record),
-        ("keys", &keys),
-        ("protocol", &protocol),
-    ]);
-    let [error] = report.diagnostics.as_slice() else {
-        panic!("{report:?}")
-    };
-    assert_eq!(
-        error.kind,
-        DiagnosticKind::MissingIndex("example#Record$id".into())
+    assert_missing_index_location(
+        PROTOCOL,
+        &source,
+        ("keys", &base),
+        "example#Record$id",
+        (file, "$id"),
     );
-    assert_eq!(error.primary.source, file);
-    let input = if file == "record" { source } else { base };
-    assert_eq!(&input[error.primary.span.clone()], "$id");
 }
 
 #[test_case("", "1"; "shorthand alone")]
@@ -323,21 +312,44 @@ fn missing_index_exemptions(member: &str) {
 
 #[test]
 fn missing_inherited_index_points_at_defining_file() {
-    let base = "namespace base\n@mixin structure Fields { name: String }";
-    let fields = parse_document(base).unwrap();
-    let record = parse_document("namespace example\nstructure Record with [base#Fields] { @smithy.protocols#idx(1) value: String }").unwrap();
-    let idx = parse_document(IDX).unwrap();
-    let report =
-        assemble_with_diagnostics(&[("idx", &idx), ("record", &record), ("fields", &fields)]);
-    let [error] = report.diagnostics.as_slice() else {
-        panic!("expected missing index")
-    };
-    assert_eq!(
-        error.kind,
-        DiagnosticKind::MissingIndex("example#Record$name".into())
+    assert_missing_index_location(
+        IDX,
+        "namespace example\nstructure Record with [base#Fields] { @smithy.protocols#idx(1) value: String }",
+        (
+            "fields",
+            "namespace base\n@mixin structure Fields { name: String }",
+        ),
+        "example#Record$name",
+        ("fields", "name"),
     );
-    assert_eq!(error.primary.source, "fields");
-    assert_eq!(&base[error.primary.span.clone()], "name");
+}
+
+fn assert_missing_index_location(
+    protocol: &str,
+    source: &str,
+    (mixin_file, mixin_source): (&str, &str),
+    member: &str,
+    (file, token): (&str, &str),
+) {
+    let record = parse_document(source).unwrap();
+    let mixin = parse_document(mixin_source).unwrap();
+    let protocol = parse_document(protocol).unwrap();
+    let report = assemble_with_diagnostics(&[
+        ("protocol", &protocol),
+        ("record", &record),
+        (mixin_file, &mixin),
+    ]);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(error.kind, DiagnosticKind::MissingIndex(member.into()));
+    assert_eq!(error.primary.source, file);
+    let input = if file == "record" {
+        source
+    } else {
+        mixin_source
+    };
+    assert_eq!(&input[error.primary.span.clone()], token);
 }
 
 #[test]

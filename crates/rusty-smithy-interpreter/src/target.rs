@@ -80,14 +80,12 @@ impl<'a> Resolver<'a, '_> {
                     .declarations
                     .get(id)
                     .is_some_and(|d| d.inherited.contains_key(name.as_str()));
-                if let Some(value) = binding.target(self, name, inherited, source, span, emit)? {
-                    self.check_leaf(source, span, value, None, emit)?
-                } else if inherited {
+                let target = binding.target(self, name, inherited, source, span, emit)?;
+                if target.is_none() && inherited {
                     // The mixin pass supplies the effective slot, target and inherited traits.
                     continue;
-                } else {
-                    None
                 }
+                target
             } else {
                 self.resolve(source, namespace, imports, &member.target, 0, emit)?
             };
