@@ -34,16 +34,16 @@ pub(super) struct Comparison<'a> {
 
 #[derive(Clone, Copy)]
 enum Part<'a> {
-    Shape(&'a Vertex<'a>),
+    Shape(&'a Vertex<'a>, &'static str),
     Service(&'a Vertex<'a>),
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText(Option<usize>),
+    UnknownText,
     UnknownLength,
     PositiveLength,
     Traits(&'a Traits),
-    RequiredTrait(&'a str),
+    RequiredTrait(&'a str, &'static str),
     Node(&'a Value),
     Length(usize),
 }
@@ -59,43 +59,41 @@ fn trait_value<'a>(map: &'a Traits, name: &str) -> Option<&'a Value> {
 impl Part<'_> {
     fn descend(self, segment: Segment<'_>, out: &mut Vec<Self>) -> Option<()> {
         match (self, segment) {
-            (Self::Shape(vertex) | Self::Service(vertex), Key("id")) => {
+            (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(match &vertex.id {
                     VertexId::Known(id) => Self::Id(id),
                     VertexId::InheritedMember(owner) => Self::PartialId(Some(owner)),
                     VertexId::Anonymous => Self::PartialId(None),
                 });
             }
-            (Self::Shape(vertex), Key("trait")) => out.push(match vertex.required_trait {
-                Some(id) => Self::RequiredTrait(id),
+            (Self::Shape(vertex, value), Key("trait")) => out.push(match vertex.required_trait {
+                Some(id) => Self::RequiredTrait(id, value),
                 None => Self::Traits(vertex.traits?),
             }),
-            (Self::Shape(vertex), Key("service")) if vertex.kind == "service" => {
+            (Self::Shape(vertex, _), Key("service")) if vertex.kind == "service" => {
                 out.push(Self::Service(vertex));
             }
             (Self::Service(vertex), Key("version")) => out.extend(vertex.version.map(Self::Text)),
             (Self::Id(id) | Self::Text(id), Segment::Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::RequiredTrait(_), Segment::Length) => out.push(Self::PositiveLength),
-            (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
-            (Self::PartialId(_) | Self::UnknownText(None), Segment::Length) => {
+            (Self::RequiredTrait(..), Segment::Length) => out.push(Self::PositiveLength),
+            (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
-            (Self::RequiredTrait(id), Segment::Keys) => out.push(Self::Id(id)),
-            (Self::RequiredTrait(id), Key(_) | Segment::Values) => {
+            (Self::RequiredTrait(id, _), Segment::Keys) => out.push(Self::Id(id)),
+            (Self::RequiredTrait(id, value), Key(_) | Segment::Values) => {
                 if let Key(name) = segment
                     && id != name
                     && id.strip_prefix("smithy.api#") != Some(name)
                 {
                     return None;
                 }
-                // Both possible error values, client and server, have six characters.
-                out.push(Self::UnknownText(Some("client".len())));
+                out.push(Self::Text(value));
             }
             (Self::PartialId(Some(_)), Key("member"))
             | (Self::PartialId(None), Key("namespace" | "name")) => {
-                out.push(Self::UnknownText(None));
+                out.push(Self::UnknownText);
             }
             (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
                 Self::Id(owner).descend(segment, out)?;
@@ -148,12 +146,14 @@ impl Part<'_> {
 
     fn is_unknown(&self) -> bool {
         match self {
-            Self::Shape(vertex) | Self::Service(vertex) => !matches!(vertex.id, VertexId::Known(_)),
+            Self::Shape(vertex, _) | Self::Service(vertex) => {
+                !matches!(vertex.id, VertexId::Known(_))
+            }
             Self::PartialId(_)
-            | Self::UnknownText(_)
+            | Self::UnknownText
             | Self::UnknownLength
             | Self::PositiveLength
-            | Self::RequiredTrait(_) => true,
+            | Self::RequiredTrait(..) => true,
             _ => false,
         }
     }
@@ -180,7 +180,7 @@ impl Part<'_> {
             });
         }
         let text: &str = match self {
-            Self::Shape(vertex) | Self::Service(vertex) => match &vertex.id {
+            Self::Shape(vertex, _) | Self::Service(vertex) => match &vertex.id {
                 VertexId::Known(id) => id,
                 _ => return None,
             },
@@ -195,7 +195,7 @@ impl Part<'_> {
             }
             Self::Node(Value::Null)
             | Self::PartialId(_)
-            | Self::UnknownText(_)
+            | Self::UnknownText
             | Self::UnknownLength
             | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
@@ -234,10 +234,20 @@ impl<'a> Resolved<'a> {
             projected |= matches!(
                 (parts.first(), segment),
                 (
-                    Some(Part::Traits(_) | Part::RequiredTrait(_) | Part::Node(Value::Object(_))),
+                    Some(Part::Traits(_) | Part::RequiredTrait(..) | Part::Node(Value::Object(_))),
                     Segment::Keys | Segment::Values
                 ) | (Some(Part::Node(Value::Array(_))), Segment::Values)
             );
+            if projected
+                && matches!(parts.as_slice(), [Part::RequiredTrait(..)])
+                && path.iter().any(|s| matches!(s, Segment::First))
+            {
+                if matches!(segment, Segment::Values) {
+                    return None;
+                }
+                parts[0] = Part::PartialId(None);
+                continue;
+            }
             let mut next = Vec::new();
             for value in parts {
                 value.descend(segment, &mut next)?;
@@ -274,7 +284,12 @@ impl ProjectionIndex<'_> {
 
 impl Attribute<'_> {
     pub(super) fn matches(&self, vertex: &Vertex<'_>) -> bool {
-        let root = Part::Shape(vertex);
+        self.matches_shape(vertex, "client")
+            && (vertex.required_trait.is_none() || self.matches_shape(vertex, "server"))
+    }
+
+    fn matches_shape(&self, vertex: &Vertex<'_>, error: &'static str) -> bool {
+        let root = Part::Shape(vertex, error);
         match self {
             Self::Plain(path, comparison) => {
                 if let [Key("trait"), Key(id)] = path.as_slice()
@@ -322,7 +337,7 @@ impl Comparison<'_> {
         if self.operator == "!="
             && let [
                 unknown @ (Part::PartialId(_)
-                | Part::UnknownText(_)
+                | Part::UnknownText
                 | Part::UnknownLength
                 | Part::PositiveLength),
             ] = lhs.parts.as_slice()
