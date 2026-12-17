@@ -33,6 +33,8 @@ on separate lines unless noted. `/` separates files.
 | `map M {key:Key,value:String}` beside `string Key` in eight files / same map beside `integer Key` | `Key` conflict and equivalent `M` notes in both orders; integer-only control reports `Target` | `IncompatibleShape` on `Key`, and `InvalidMapKey` only in the integer-backed file, even past the graph budget |
 | Smithy 2.1 `structure S {field: {Key: String}}` beside `string Key` / same beside `integer Key` | `Key` conflict and equivalent `S` note in both orders; integer-only control reports `Target` | Public AST assembly retains the reused map's key span and reports `InvalidMapKey` only in the integer-backed file, plus `IncompatibleShape` on `Key` |
 | `structure S for R {$id}` in both files; only one `R` also defines property `id: Integer` beside identifier `id: String` | `R` conflict and equivalent `S` note in both orders; ambiguous-only control reports `ResourceIdentifier` and `ResourceOperationInputOutput` | `ConflictingElision` only at the ambiguous `$id`, and `IncompatibleShape` on `R` and `S` in both orders |
+| Repeated `M` with key `Key` or `R` with identifier `Key`, beside `string Key` / `operation Key {}`; repeated `O` with input `Key`, beside `structure Key {}` / `string Key` | `Key` conflict and equivalent dependent shapes; invalid-only controls report `Target` | The invalid file alone gets `InvalidMemberTarget`, `InvalidRelationship`, or `InvalidOperationTarget`, respectively, in both orders |
+| `S` elides the same private target through a resource and a mixin in one file and through just the mixin in another | Equivalent `S` note and one `PrivateAccess` | One `PrivateTarget` per `$x` in both orders |
 | `@documentation("a") string S` / same with `"b"` | Conflicting trait | `TraitConflict` |
 | `string Foo` / `string foo`, or `structure S { x: String X: String }` | `ShapeIdConflict` on each ID | One error linking both names |
 | `string Foo` twice in one file | Note | `DuplicateShape` |
@@ -112,7 +114,15 @@ always rejects the model. Further graph errors are supplementary.
   when all documents have participated or after eight passes. Disjoint
   changes share a pass instead of rescanning all services for each file.
 - Use the ordinary assembly checks for mixin cycles, dedicated I/O, entity
-  graphs and indexes on each selection. Indexed traversal stops at shapes
+  graphs, aggregate recursion and indexes on each selection. An `A`–`B` list
+  cycle split across files that disagree on a third list `C` does not survive
+  selection. If a single alternative supplies both cycle edges, Rust reports
+  recursion at `A` and `B`; the Java pin reports the definition conflicts in
+  both cases and reports `ShapeRecursion` for the cyclic file alone.
+  Resource-bound elisions use the selected resource for those graph checks.
+  When only one alternative defines a read, the read does not borrow the
+  other alternative's identifier type. Java and Rust report only the resource
+  conflict in both orders. Indexed traversal stops at shapes
   whose omitted mixins leave relationship eligibility uncertain, and still
   checks shapes reached by independent eligible paths. A map key and its
   target declared in the same file are checked independently of selection.

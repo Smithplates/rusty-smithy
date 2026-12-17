@@ -214,6 +214,7 @@ impl Locations {
     pub(super) fn check<E>(
         &self,
         declarations: &Declarations<'_>,
+        local_file: impl Fn(&str) -> Option<usize>,
         validate: impl FnOnce(&mut Report<'_, E>) -> Result<(), E>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
@@ -232,9 +233,9 @@ impl Locations {
                     |locations| locations.get(&(edge.role, edge.key.to_owned())).cloned(),
                 )
                 .unwrap_or_else(|| declaration.name_range());
-            let related = declarations
-                .get(edge.target)
-                .map(|d| SourceRange::new(d.source, &d.shape.name.span));
+            let related = declarations.get(edge.target).map(|d| {
+                d.name_range_from(local_file(id).map(|file| (file, primary.source.as_str())))
+            });
             emit(Diagnostic {
                 kind,
                 primary,
@@ -253,14 +254,14 @@ impl Model {
     /// Returns the first invalid trait definition, relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
         let report: &mut Report<'_, _> = &mut |_, _, kind| Err(kind);
-        self.check_entity_targets(|_| true, report)?;
+        self.check_entity_targets(None, report)?;
         self.check_entity_graph(None, report)?;
         self.check_resource_bindings(None, report)
     }
 
     pub(super) fn check_entity_targets<E>(
         &self,
-        declared: impl Fn(&str) -> bool,
+        source: Option<(&Declarations<'_>, bool)>,
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         for (id, shape) in &self.shapes {
@@ -283,7 +284,10 @@ impl Model {
                     report(id, edge, DiagnosticKind::MixinResource(id.clone()))?;
                     continue;
                 }
-                self.check_edges(id, relationships, &declared, report)?;
+                let declarations = source.map(|(declarations, _)| declarations);
+                let file = source
+                    .and_then(|(declarations, local)| local.then(|| declarations[id].file_index));
+                self.check_edges(id, relationships, (declarations, file), report)?;
             }
         }
         Ok(())
@@ -293,7 +297,7 @@ impl Model {
         &self,
         id: &str,
         definition: &ResolvedShape,
-        declarations: &Declarations<'_>,
+        (declarations, file): (&Declarations<'_>, Option<usize>),
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         let Some(entity) = definition.entity() else {
@@ -313,10 +317,19 @@ impl Model {
             }
             return Ok(());
         }
+        let canonical_file = file.map(|_| declarations[id].file_index);
+        let kind = |target: &str, file| {
+            declarations
+                .get(target)
+                .map(|d| d.shape_for(file).kind.keyword())
+        };
         self.check_edges(
             id,
-            edges.into_iter().filter(|edge| !canonical.contains(edge)),
-            |target| declarations.contains_key(target),
+            edges.into_iter().filter(|edge| {
+                !canonical.contains(edge)
+                    || kind(edge.target, file) != kind(edge.target, canonical_file)
+            }),
+            (Some(declarations), file),
             report,
         )
     }
@@ -325,13 +338,22 @@ impl Model {
         &self,
         id: &str,
         relationships: impl IntoIterator<Item = Relationship<'a>>,
-        declared: impl Fn(&str) -> bool,
+        (declarations, file): (Option<&Declarations<'_>>, Option<usize>),
         report: &mut Report<'_, E>,
     ) -> Result<(), E> {
         for edge in relationships {
-            if self.shapes.contains_key(edge.target) && !declared(edge.target) {
+            let declaration = declarations.and_then(|index| index.get(edge.target));
+            if self.shapes.contains_key(edge.target)
+                && declarations.is_some()
+                && declaration.is_none()
+            {
                 report(id, edge, DiagnosticKind::UnknownTarget(edge.target.into()))?;
-            } else if let Err(kind) = self.check_relationship(id, edge.role, edge.target) {
+                continue;
+            }
+            let local_kind = file
+                .and_then(|file| declaration?.in_file(file))
+                .map(|shape| shape.kind.keyword());
+            if let Err(kind) = self.check_relationship(id, edge.role, edge.target, local_kind) {
                 report(id, edge, kind)?;
             }
         }
@@ -375,12 +397,13 @@ impl Model {
         owner: &str,
         property: &'static str,
         target: &str,
+        local_kind: Option<&str>,
     ) -> Result<(), DiagnosticKind> {
-        let shape = self.shapes.get(target);
+        let kind = local_kind.or_else(|| self.shapes.get(target).map(ResolvedShape::keyword));
         if self.is_mixin(target) {
             return Err(DiagnosticKind::MixinTarget(target.into()));
         }
-        if shape.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
+        if kind.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
         }
         let namespace = crate::mixins::namespace(owner);
@@ -388,17 +411,22 @@ impl Model {
             return Err(DiagnosticKind::PrivateTarget(target.into()));
         }
         let valid = match property {
-            "resources" => matches!(shape, Some(ResolvedShape::Resource(_))),
+            "resources" => kind == Some("resource"),
             "errors" => self
-                .check_operation_target(namespace, property, target, false)
+                .check_operation_target(namespace, property, target, false, local_kind)
                 .is_ok(),
-            "identifiers" => self.is_string_target(namespace, target),
+            "identifiers" => local_kind.map_or_else(
+                || self.is_string_target(namespace, target),
+                |kind| {
+                    crate::aggregate::is_string_kind(kind) && !self.has_dedicated_io_marker(target)
+                },
+            ),
             "properties" => {
                 target != UNIT
-                    && !self.is_operation_or_io(target)
-                    && shape.and_then(ResolvedShape::entity).is_none()
+                    && !self.has_dedicated_io_marker(target)
+                    && !matches!(kind, Some("operation" | "service" | "resource"))
             }
-            _ => matches!(shape, Some(ResolvedShape::Operation(_))),
+            _ => kind == Some("operation"),
         };
         if valid && !self.is_trait(target) {
             Ok(())

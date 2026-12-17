@@ -14,7 +14,7 @@ use crate::{
 use crate::defaults::ID as DEFAULT;
 const REQUIRED: &str = "smithy.api#required";
 
-fn is_string_kind(kind: &str) -> bool {
+pub(super) fn is_string_kind(kind: &str) -> bool {
     matches!(kind, "string" | "enum")
 }
 
@@ -136,8 +136,10 @@ impl<'a, 'd> MapKeys<'a, 'd> {
         self,
         target: &str,
         syntax: Option<&Target>,
-        model_kind: impl FnOnce() -> Option<&'static str>,
+        model: &Model,
+        namespace: &str,
     ) -> Option<&'static str> {
+        let model_kind = || model.member_target_kind(namespace, target);
         let (declarations, file, witness) = match self {
             Self::Model => return model_kind(),
             Self::Local(declarations, file) => (declarations, file, false),
@@ -153,7 +155,13 @@ impl<'a, 'd> MapKeys<'a, 'd> {
                 .then(|| declaration.in_file(file))
                 .flatten();
             return match (local, witness) {
-                (Some(shape), false) => model_kind().map(|_| shape.kind.keyword()),
+                (Some(shape), false)
+                    if !model.is_trait(target)
+                        && !model.is_mixin(target)
+                        && !model.has_dedicated_io_marker(target) =>
+                {
+                    Some(shape.kind.keyword())
+                }
                 (None, true) => model_kind(),
                 _ => None,
             };
@@ -253,7 +261,7 @@ impl Model {
                 return Err(kind);
             }
         }
-        if let Some(id) = self.invalid_recursions(&HashSet::new()).first() {
+        if let Some(id) = self.invalid_recursions(|_| false).first() {
             return Err(DiagnosticKind::InvalidRecursion((*id).to_owned()));
         }
         Ok(())
@@ -264,9 +272,13 @@ impl Model {
         aggregates: &'a [(&str, Aggregate<'_>)],
         defaults: &crate::defaults::Sources,
         declarations: (&Declarations<'_>, Option<&[bool]>),
+        incomplete: Option<&BTreeSet<String>>,
         emit: &mut Emit<'_, E>,
     ) -> Result<MemberCaseConflicts<'a>, E> {
-        let recursive = self.invalid_recursions(&defaults.incomplete_mixins);
+        let recursive = self.invalid_recursions(|id| {
+            defaults.incomplete_mixins.contains(id)
+                || incomplete.is_some_and(|ids| ids.contains(id))
+        });
         let mut case_conflicts = MemberCaseConflicts::new();
         for (source, aggregate) in aggregates {
             self.check_aggregate(
@@ -570,14 +582,12 @@ impl Model {
             };
         }
         map_keys
-            .target_kind(target, syntax, || {
-                self.member_target_kind(namespace, target)
-            })
+            .target_kind(target, syntax, self, namespace)
             .filter(|kind| !is_string_kind(kind))
             .map(|_| target)
     }
 
-    fn invalid_recursions(&self, incomplete_mixins: &HashSet<String>) -> BTreeSet<&str> {
+    fn invalid_recursions(&self, is_incomplete: impl Fn(&str) -> bool) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
         let mut pending_unions = BTreeSet::new();
@@ -628,9 +638,7 @@ impl Model {
                         let _ = remaining.insert(id, count);
                     }
                 }
-                ResolvedShape::Union(fields)
-                    if fields.is_empty() || incomplete_mixins.contains(id) =>
-                {
+                ResolvedShape::Union(fields) if fields.is_empty() || is_incomplete(id) => {
                     // Empty unions are checked separately; incomplete ones may inherit an exit.
                     terminating.push(id);
                 }

@@ -288,6 +288,7 @@ impl Graph {
                 Kind::MissingIndex(_) | Kind::DuplicateIndex(..) | Kind::IndexGap(..) => {
                     self.late.push(d);
                 }
+                Kind::InvalidRecursion(_) if selected.is_some() => self.late.push(d),
                 Kind::InvalidMapKey(_) if selected.is_some() => self.map_keys.push(d),
                 _ => local(d),
             }
@@ -336,6 +337,7 @@ pub(super) fn validate<'a, E>(
             .map_keys
             .extend(local.extract_if(.., |d| is_contested_key(d)));
         drop(local.splice(position..position, graph.map_keys));
+        local.retain(|d| !matches!(d.kind, Kind::InvalidRecursion(_)));
     }
     for diagnostic in graph.early.into_iter().chain(local).chain(graph.late) {
         emit(diagnostic)?;
@@ -515,7 +517,7 @@ pub(super) fn compare(
                 model,
                 &id,
                 &edges,
-                (source, shape),
+                (source, shape, file_index),
                 (&mut local_rejected, Some(&mut candidate_rejections)),
                 (&mut findings, &mut expansion.failures),
             );
@@ -562,9 +564,12 @@ pub(super) fn compare(
                 related: Some(first.name_range()),
             });
         }
+        let local_file = selected.is_none().then_some(file_index);
+        let scope = (declarations, local_file);
         let Ok(()) = locations.check(
             declarations,
-            |report| model.check_candidate(&id, &definition, declarations, report),
+            |_| local_file,
+            |report| model.check_candidate(&id, &definition, scope, report),
             &mut |d| {
                 findings.push(d);
                 Ok::<_, Infallible>(())

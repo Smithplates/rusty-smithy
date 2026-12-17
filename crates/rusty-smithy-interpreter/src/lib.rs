@@ -421,8 +421,21 @@ impl<'a> Declaration<'a> {
         }
     }
 
+    fn shape_for(&self, file: Option<usize>) -> &'a Shape {
+        file.and_then(|file| self.in_file(file))
+            .unwrap_or(self.shape)
+    }
+
     fn name_range(&self) -> SourceRange {
         SourceRange::new(self.source, &self.shape.name.span)
+    }
+
+    fn name_range_from(&self, local: Option<(usize, &str)>) -> SourceRange {
+        local
+            .and_then(|(file, source)| {
+                Some(SourceRange::new(source, &self.in_file(file)?.name.span))
+            })
+            .unwrap_or_else(|| self.name_range())
     }
 }
 
@@ -617,6 +630,7 @@ impl FileState<'_> {
     ) -> FileResolver<'a, 'd> {
         FileResolver {
             file_index,
+            local_file: None,
             source,
             state: self,
             declarations,
@@ -864,50 +878,37 @@ fn assemble_pass<'d, E>(
     reconcile::propagate_omissions(&mut graph, &order, &parents);
     let relationships = traits::Relationships::index(files, &file_state, &declarations);
     let early = relationships.early_roots(&parents, &declarations);
+    // The first reconciliation pass validates co-located definitions. Witnesses
+    // resolve graph edges against the selected definitions.
     let pass = TargetPass {
         files,
         states: &file_state,
         early: &early,
         relationships: &relationships,
         order: &order,
+        use_local: graph
+            .as_ref()
+            .is_some_and(|checks| checks.selected.is_none()),
     };
     let ResolvedTargets {
         resolution: (mut model, mut ordered, entities, candidates, rejections),
         mut expansion,
         rejected,
-        roots,
+        mut roots,
     } = pass.resolve(&mut declarations, folded_ids, &mut parents);
+    pass.finish_files(
+        &declarations,
+        &model,
+        (&expansion, &rejected),
+        &mut roots,
+        emit,
+    )?;
     let PreparedRoots {
         exclusions,
         mut sources,
-        mut remaining,
-        syntax,
+        remaining,
         ..
     } = roots;
-    for (file_index, ((&(source, document), state), mut syntax)) in
-        files.iter().zip(&file_state).zip(syntax).enumerate()
-    {
-        for diagnostic in &state.diagnostics {
-            emit(diagnostic.clone())?;
-        }
-        let file = state.resolver(
-            file_index,
-            source,
-            &declarations,
-            &model.traits,
-            &relationships,
-        );
-        file.merge_applications(
-            document,
-            &early,
-            &rejected,
-            &mut remaining,
-            &mut sources,
-            &mut syntax,
-        );
-        expansion.locate_member_trait_diagnostics(&declarations, &rejected, &mut syntax);
-        emit_file_diagnostics(source, document, syntax, emit)?;
-    }
     for (target, values) in remaining.finish(&mut sources).0 {
         model.traits.entry(target).or_default().extend(values);
     }
@@ -921,7 +922,8 @@ fn assemble_pass<'d, E>(
         |id| !operation::is_relationship_trait(id),
     );
     let selected = graph.as_ref().and_then(|checks| checks.selected);
-    let mut comparisons = reconcile::compare(
+    let private_bindings = std::mem::take(&mut expansion.private_bindings);
+    let comparisons = reconcile::compare(
         candidates,
         &mut model,
         &parents,
@@ -931,11 +933,11 @@ fn assemble_pass<'d, E>(
             relationships: &relationships,
             exclusions: &exclusions,
             rejections: &rejections,
+            private_bindings: &private_bindings,
         },
         &rejected,
         (&sources.defaults, selected),
     );
-    expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
     let checks = validate_expansion(
         &mut model,
@@ -943,6 +945,7 @@ fn assemble_pass<'d, E>(
         &mut expansion,
         &mut sources,
         (&declarations, &rejected, selected),
+        graph.as_ref().map(|checks| &*checks.incomplete),
         emit,
     )?;
     comparisons.into_iter().try_for_each(&mut *emit)?;
@@ -965,6 +968,7 @@ struct TargetPass<'a, 'd> {
     early: &'a traits::EarlyRoots<'a>,
     relationships: &'a traits::Relationships<'a>,
     order: &'a [&'a str],
+    use_local: bool,
 }
 
 struct ResolvedTargets<'a> {
@@ -975,6 +979,45 @@ struct ResolvedTargets<'a> {
 }
 
 impl<'a, 'd: 'a> TargetPass<'a, 'd> {
+    fn finish_files<E>(
+        &self,
+        declarations: &Declarations<'d>,
+        model: &Model,
+        (expansion, rejected): (&mixins::Expansion<'d>, &HashSet<String>),
+        roots: &mut PreparedRoots,
+        emit: &mut Emit<'_, E>,
+    ) -> Result<(), E> {
+        for (file_index, ((&(source, document), state), mut syntax)) in self
+            .files
+            .iter()
+            .zip(self.states)
+            .zip(std::mem::take(&mut roots.syntax))
+            .enumerate()
+        {
+            for diagnostic in &state.diagnostics {
+                emit(diagnostic.clone())?;
+            }
+            let file = state.resolver(
+                file_index,
+                source,
+                declarations,
+                &model.traits,
+                self.relationships,
+            );
+            file.merge_applications(
+                document,
+                self.early,
+                rejected,
+                &mut roots.remaining,
+                &mut roots.sources,
+                &mut syntax,
+            );
+            expansion.locate_member_trait_diagnostics(declarations, rejected, &mut syntax);
+            emit_file_diagnostics(source, document, syntax, emit)?;
+        }
+        Ok(())
+    }
+
     fn resolve(
         &self,
         declarations: &mut Declarations<'d>,
@@ -996,10 +1039,10 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             let mut resolver = target::Resolver::new(
                 declarations,
                 folded_ids,
-                self.states,
-                self.files,
+                (self.states, self.files),
                 parents,
                 &roots.exclusions,
+                self.use_local,
             );
             for (file_index, ((&(source, document), state), findings)) in self
                 .files
@@ -1008,13 +1051,14 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 .zip(&mut roots.syntax)
                 .enumerate()
             {
-                let file = state.resolver(
+                let mut file = state.resolver(
                     file_index,
                     source,
                     declarations,
                     &roots.traits,
                     self.relationships,
                 );
+                file.local_file = self.use_local.then_some(file_index);
                 file.resolve_shapes(
                     document,
                     &mut resolver,
@@ -1032,7 +1076,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                 model,
                 self.order,
                 parents,
-                &roots.exclusions,
+                (&roots.exclusions, &roots.syntax),
                 declarations,
                 self.relationships,
                 (&mut rejected, rejections, !candidates.is_empty()),
@@ -1081,9 +1125,13 @@ fn validate_relationships<'a, E>(
     (expansion, rejected): (&mixins::Expansion<'a>, &HashSet<String>),
     emit: &mut Emit<'_, E>,
 ) -> Result<(), E> {
+    let use_local = graph
+        .as_ref()
+        .is_some_and(|checks| checks.selected.is_none());
     entities.check(
         declarations,
-        |report| model.check_entity_targets(|target| declarations.contains_key(target), report),
+        |id| use_local.then(|| declarations[id].file_index),
+        |report| model.check_entity_targets(Some((declarations, use_local)), report),
         emit,
     )?;
     let (incomplete, mut findings) = graph
@@ -1099,6 +1147,7 @@ fn validate_relationships<'a, E>(
     };
     entities.check(
         declarations,
+        |_| None,
         |report| model.check_entity_graph(incomplete.as_deref(), report),
         &mut |d| collect(d, emit),
     )?;
@@ -1113,6 +1162,7 @@ fn validate_relationships<'a, E>(
     model.check_trait_values(sources, checks.enums, emit)?;
     entities.check(
         declarations,
+        |_| None,
         |report| model.check_resource_bindings(incomplete.as_deref(), report),
         &mut |d| collect(d, emit),
     )?;
@@ -1125,6 +1175,7 @@ fn validate_expansion<'a, E>(
     expansion: &mut mixins::Expansion<'_>,
     sources: &mut ValidationSources,
     (declarations, rejected, selected): (&Declarations<'_>, &HashSet<String>, Option<&[bool]>),
+    incomplete: Option<&BTreeSet<String>>,
     emit: &mut Emit<'_, E>,
 ) -> Result<ExpansionChecks<'a>, E> {
     sources.defaults.incomplete_mixins = std::mem::take(&mut expansion.incomplete);
@@ -1137,8 +1188,12 @@ fn validate_expansion<'a, E>(
     let defaults = &sources.defaults;
     model.infer_enum_values(sources);
     let checked = model.check_enums(ordered, sources, emit)?;
-    let case_conflicts =
-        model.check_aggregates(ordered, defaults, (declarations, selected), &mut |mut d| {
+    let case_conflicts = model.check_aggregates(
+        ordered,
+        defaults,
+        (declarations, selected),
+        incomplete,
+        &mut |mut d| {
             if let DiagnosticKind::MemberCaseConflict(id, previous) = &d.kind
                 && id != previous
             {
@@ -1152,7 +1207,8 @@ fn validate_expansion<'a, E>(
                 d.related = Some(expansion.target_range(previous, declarations, rejected));
             }
             emit(d)
-        })?;
+        },
+    )?;
     model.check_defaults(ordered, sources, &checked, emit)?;
     Ok(ExpansionChecks {
         case_conflicts,
@@ -1191,6 +1247,7 @@ fn has_trait(traits: &BTreeMap<String, Traits>, id: &str, trait_id: &str) -> boo
 
 struct FileResolver<'a, 'd> {
     file_index: usize,
+    local_file: Option<usize>,
     source: &'d str,
     state: &'a FileState<'a>,
     declarations: &'a Declarations<'d>,
@@ -1322,6 +1379,11 @@ impl<'d> FileResolver<'_, 'd> {
         } else {
             resolve_relative_root(&text.value, self.state, self.declarations)
         };
+        let root = self
+            .local_file
+            .and_then(|file| self.declarations.get(&target)?.in_file(file))
+            .map(RootKind::of_declaration)
+            .or(root);
         let kind = match root.filter(|_| !is_member_id(&target)) {
             Some(_)
                 if self.has_trait(&target, "smithy.api#private")
