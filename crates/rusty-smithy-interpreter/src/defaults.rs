@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rusty_smithy_ast::Shape;
+use rusty_smithy_ast::{Shape, timestamp};
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, Emit, MetadataValue as Value, Model,
@@ -73,7 +73,12 @@ impl Model {
             return Ok(());
         };
         for (i, member) in members.iter().enumerate() {
-            if self.is_invalid_structure_default_target(&member.target) {
+            // Resolution owns operation member targets.
+            if matches!(
+                self.shapes.get(&member.target),
+                Some(ResolvedShape::Operation(_))
+            ) || self.is_invalid_structure_default_target(&member.target)
+            {
                 continue;
             }
             let id = format!("{root}${}", member.name);
@@ -141,11 +146,7 @@ impl Model {
                     return Some(Kind::InvalidBlobEncoding(id.to_owned()));
                 }
                 "string" | "blob" | "document" => true,
-                "timestamp" => {
-                    text.ends_with('Z')
-                        && matches!(text.as_bytes().get(10), Some(b'T' | b't'))
-                        && chrono::DateTime::parse_from_rfc3339(text).is_ok()
-                }
+                "timestamp" => is_timestamp_string(text),
                 "float" | "double" => matches!(text.as_str(), "Infinity" | "-Infinity" | "NaN"),
                 _ => false,
             },
@@ -155,11 +156,32 @@ impl Model {
                 "integer" => text.parse::<i32>().is_ok(),
                 "long" => text.parse::<i64>().is_ok(),
                 "bigInteger" => !text.contains(['.', 'e', 'E']),
-                "float" | "double" | "bigDecimal" | "timestamp" | "document" => true,
+                "float" => text.parse::<f32>().is_ok_and(f32::is_finite),
+                "double" => text.parse::<f64>().is_ok_and(f64::is_finite),
+                "timestamp" => {
+                    metadata::is_number_within_bounds(text, "-62135596800", "253402300799.999")
+                }
+                "bigDecimal" | "document" => true,
                 _ => false,
             },
         };
         (!valid).then(|| Kind::InvalidDefaultValue(id.to_owned()))
+    }
+}
+
+fn is_timestamp_string(text: &str) -> bool {
+    if !text.ends_with('Z') {
+        return false;
+    }
+    let Some((seconds, _)) = timestamp::parse_rfc3339(text) else {
+        return false;
+    };
+    match seconds {
+        -62_135_596_800..253_402_300_799 => true,
+        253_402_300_799 => text.split_once('.').is_none_or(|(_, fraction)| {
+            fraction.trim_end_matches('Z').trim_end_matches('0') <= "999"
+        }),
+        _ => false,
     }
 }
 

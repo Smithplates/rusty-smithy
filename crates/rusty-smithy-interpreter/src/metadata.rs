@@ -175,6 +175,37 @@ impl<'a> NumberParts<'a> {
             power_offset: trailing_zeros as i128 - fraction.len() as i128,
         }
     }
+
+    fn magnitude(&self) -> (i128, &str) {
+        let digits = self.coefficient.trim_matches('0');
+        if digits.is_empty() {
+            return (i128::MIN, digits);
+        }
+        let exponent = if self.exponent.is_empty() {
+            0
+        } else {
+            self.exponent.parse::<i128>().unwrap_or_else(|_| {
+                // An exponent this large cannot be offset by the coefficient.
+                if self.exponent.starts_with('-') {
+                    i128::MIN
+                } else {
+                    i128::MAX
+                }
+            })
+        };
+        // Compare the decimal point position first, then the significant digits.
+        (
+            exponent.saturating_add(self.power_offset + digits.len() as i128),
+            digits,
+        )
+    }
+}
+
+// The lower bound is negative and the upper bound is positive.
+pub(super) fn is_number_within_bounds(number: &str, lower: &str, upper: &str) -> bool {
+    let number = NumberParts::split(number);
+    let bound = NumberParts::split(if number.is_negative { lower } else { upper });
+    number.magnitude() <= bound.magnitude()
 }
 
 fn are_numbers_equal(left: &str, right: &str) -> bool {

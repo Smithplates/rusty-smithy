@@ -104,8 +104,18 @@ fn matches_java_errors(index: usize, token: &str) {
 #[test_case("BigInteger", "922337203685477580812345"; "arbitrary integer")]
 #[test_case("BigDecimal", "1.25e50"; "decimal")]
 #[test_case("Float", "\"NaN\""; "special float")]
+#[test_case("Float", "3.4028235e38"; "maximum finite float")]
+#[test_case("Double", "1.7976931348623157e308"; "maximum finite double")]
+#[test_case("Double", "\"Infinity\""; "positive infinity")]
+#[test_case("Double", "\"-Infinity\""; "negative infinity")]
 #[test_case("Timestamp", "\"2020-01-01T00:00:00Z\""; "timestamp")]
 #[test_case("Timestamp", "0.123"; "epoch")]
+#[test_case("Timestamp", "\"2016-12-31T23:59:60Z\""; "actual leap second")]
+#[test_case("Timestamp", "\"0001-01-01T00:00:00Z\""; "minimum timestamp string")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.999Z\""; "maximum timestamp string")]
+#[test_case("Timestamp", "-62135596800"; "minimum epoch")]
+#[test_case("Timestamp", "253402300799999e-3"; "maximum epoch in exponent form")]
+#[test_case("Timestamp", "1e-999999999999999999999999999999999999999"; "tiny epoch with wide exponent")]
 #[test_case("Blob", "\"AA==\""; "blob")]
 #[test_case("Blob", "\"AA\""; "unpadded blob")]
 #[test_case("Document", "{}"; "document object")]
@@ -120,6 +130,60 @@ fn equivalent_to_annotation(target: &str, value: &str) {
     let annotated = model(&format!("{header} {{ @default({value}) field: {target} }}"));
     assert_eq!(assigned, annotated);
     assert!(assigned.traits["a#S$field"].contains_key("smithy.api#default"));
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assigned).unwrap()).unwrap(),
+        assigned
+    );
+}
+
+#[test_case("null"; "null override")]
+#[test_case("1"; "non-null default")]
+fn operation_member_target_reports_only_resolution(value: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\noperation Op {{}}\nstructure S {{ field: Op = {value}\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none());
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(error.kind, Kind::InvalidMemberTarget("a#Op".into()));
+    assert_eq!(&source[error.primary.span.clone()], "Op");
+}
+
+#[test_case("Timestamp", "\"2000-01-01T12:15:60Z\""; "misplaced leap second")]
+#[test_case("Timestamp", "\"2000-01-01T23:59:60Z\""; "nonexistent leap second")]
+#[test_case("Timestamp", "\"0000-01-01T00:00:00Z\""; "year zero")]
+#[test_case("Timestamp", "\"9999-12-31T23:59:59.999000000001Z\""; "string above maximum")]
+#[test_case("Timestamp", "-62135596800.0000000000000000001"; "epoch below minimum")]
+#[test_case("Timestamp", "253402300799.9990000000000000001"; "epoch above maximum")]
+#[test_case("Timestamp", "253402300800"; "year 10000 epoch")]
+#[test_case("Timestamp", "1e999999999999999999999999999999999999999"; "epoch overflow with wide exponent")]
+#[test_case("Float", "1e40"; "float overflow")]
+#[test_case("Double", "1e400"; "double overflow")]
+#[test_case("Double", "-1e400"; "negative double overflow")]
+fn rejects_out_of_range_scalar_defaults(target: &str, value: &str) {
+    let source =
+        format!("$version: \"2.0\"\nnamespace a\nstructure S {{ field: {target} = {value}\n}}");
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("invalid", &doc)]);
+    assert!(report.model.is_none(), "accepted {value}");
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", report.diagnostics);
+    };
+    assert_eq!(error.kind, Kind::InvalidDefaultValue("a#S$field".into()));
+    assert_eq!(&source[error.primary.span.clone()], value);
+
+    let zero = model(&format!(
+        "namespace a\nstructure S {{ field: {target} = 0\n}}"
+    ));
+    let json = to_json_ast(&zero).unwrap();
+    let invalid = json.replace(
+        "\"smithy.api#default\":0",
+        &format!("\"smithy.api#default\":{value}"),
+    );
+    assert!(from_json_ast(&invalid).unwrap_err().contains("a#S$field"));
 }
 
 #[test_case("structure S { field: Byte = 128\n}"; "byte overflow")]

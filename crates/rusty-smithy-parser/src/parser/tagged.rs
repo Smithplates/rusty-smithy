@@ -1,6 +1,5 @@
 use base64::prelude::{BASE64_STANDARD, Engine};
-use chrono::{DateTime, Datelike};
-use rusty_smithy_ast::NodeKind;
+use rusty_smithy_ast::{NodeKind, timestamp};
 
 use super::{Kind, ParseError, Parser};
 use crate::lexer::StringTag;
@@ -110,52 +109,9 @@ fn binary_bytes(content: &str) -> Option<Vec<u8>> {
     Some(result)
 }
 
-// UTC insertion dates from IERS Bulletin C 72:
-// https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat
-const POSITIVE_LEAP_SECONDS: [(i32, u32, u32); 27] = [
-    (1972, 6, 30),
-    (1972, 12, 31),
-    (1973, 12, 31),
-    (1974, 12, 31),
-    (1975, 12, 31),
-    (1976, 12, 31),
-    (1977, 12, 31),
-    (1978, 12, 31),
-    (1979, 12, 31),
-    (1981, 6, 30),
-    (1982, 6, 30),
-    (1983, 6, 30),
-    (1985, 6, 30),
-    (1987, 12, 31),
-    (1989, 12, 31),
-    (1990, 12, 31),
-    (1992, 6, 30),
-    (1993, 6, 30),
-    (1994, 6, 30),
-    (1995, 12, 31),
-    (1997, 6, 30),
-    (1998, 12, 31),
-    (2005, 12, 31),
-    (2008, 12, 31),
-    (2012, 6, 30),
-    (2015, 6, 30),
-    (2016, 12, 31),
-];
-
 fn epoch_seconds(content: &str) -> Option<String> {
-    if !content.is_ascii() || !matches!(content.as_bytes().get(10), Some(b'T' | b't')) {
-        return None;
-    }
-    let instant = DateTime::parse_from_rfc3339(content).ok()?.to_utc();
-    let seconds = instant.timestamp();
-    let fraction = instant.timestamp_subsec_millis();
-    // Chrono represents :60 as :59 plus an extra second. Fold it onto :59 like Java.
-    if fraction >= 1000
-        && (seconds.rem_euclid(86400) != 86399
-            || !POSITIVE_LEAP_SECONDS.contains(&(instant.year(), instant.month(), instant.day())))
-    {
-        return None;
-    }
+    let (seconds, fraction) = timestamp::parse_rfc3339(content)?;
+    // Fold :60 onto :59 like Java.
     let millis = seconds * 1000 + i64::from(fraction % 1000);
     if millis % 1000 == 0 {
         return Some(seconds.to_string());
