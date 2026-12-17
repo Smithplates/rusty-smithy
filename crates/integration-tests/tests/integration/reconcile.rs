@@ -582,7 +582,7 @@ fn compatible_operation_mixins_use_first_error_order(reverse: bool) {
     let ResolvedShape::Operation(local) = &model.introduced_bindings["example#O"] else {
         panic!("expected introduced operation bindings");
     };
-    assert!(local.errors.is_empty());
+    assert_eq!(local.errors, Vec::<String>::new());
     let mut expanded = model.clone();
     expanded.expand_mixins(&model.mixins).unwrap();
     assert_eq!(expanded, model);
