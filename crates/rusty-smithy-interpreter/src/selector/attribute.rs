@@ -156,13 +156,13 @@ impl<'a> Resolved<'a> {
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
         for &segment in path {
-            if parts.is_empty() {
-                break;
-            }
             if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
                 parts.retain(|part| !matches!(part, Part::Node(Value::Null)));
                 projected = false;
+                continue;
+            }
+            if parts.is_empty() {
                 continue;
             }
             projected |= matches!(
@@ -246,6 +246,17 @@ impl Operand<'_> {
 
 impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
+        if self.operator == "="
+            && let Some(left) = lhs.index(self.insensitive)
+        {
+            // Scalar equality asks for any matching pair, not set equality.
+            return self.values.iter().any(|value| {
+                value.resolve(scope).parts.iter().any(|part| {
+                    let text = part.text(self.insensitive);
+                    text.is_some() && left.0.contains(&text)
+                })
+            });
+        }
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
             let left = lhs.index(self.insensitive);
             return self.values.iter().any(|value| {
