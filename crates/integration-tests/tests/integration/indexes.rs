@@ -4,7 +4,7 @@ use rusty_smithy_ast::{
     Document, OperationIo, OperationPropertyKind as Property, ShapeKind, SpannedText, StatementKind,
 };
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, assemble, assemble_with_diagnostics,
+    DiagnosticKind, MetadataValue, ResolvedShape, assemble, assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::to_json_ast;
@@ -16,6 +16,29 @@ const ELIDED: &str = include_str!("../../fixtures/protocol-index/elided.smithy")
 const ELIDED_JSON: &str = include_str!("../../fixtures/protocol-index/elided.json");
 const SHORT: &str = include_str!("../../fixtures/indexes/shorthand.smithy");
 const EXPLICIT: &str = include_str!("../../fixtures/indexes/explicit.smithy");
+
+#[test_case(false; "resolved target")]
+#[test_case(true; "empty target")]
+fn constructed_model_requires_index_with_or_without_target(empty: bool) {
+    let doc = parse_document(
+        "namespace example\nstructure S { @smithy.protocols#idx(1) id: String \
+         @smithy.protocols#idx(2) other: String }",
+    )
+    .unwrap();
+    let idx = parse_document(IDX).unwrap();
+    let mut model = assemble(&[("idx", &idx), ("doc", &doc)]).unwrap();
+    drop(model.traits.remove("example#S$other"));
+    if empty {
+        let Some(ResolvedShape::Structure(members)) = model.shapes.get_mut("example#S") else {
+            panic!("expected structure");
+        };
+        members[1].target.clear();
+    }
+    assert_eq!(
+        model.validate_indexes(),
+        Err(DiagnosticKind::MissingIndex("example#S$other".into()))
+    );
+}
 
 #[test_case("Missing", &DiagnosticKind::UnknownTarget("example#Missing".into()); "unknown field target")]
 #[test_case("Op", &DiagnosticKind::InvalidRelationship { property: "identifiers", target: "example#Op".into() }; "operation field target")]
@@ -579,6 +602,48 @@ fn diagnostics_follow_effective_member_origin(
     let start = source(expected_source).rfind(token).unwrap();
     assert_eq!(privacy.primary.source, expected_source);
     assert_eq!(privacy.primary.span, start..start + token.len());
+}
+
+#[test_case("id: Missing", "$id @idx(1) other: String", true, ("mixin", "id"), &DiagnosticKind::MissingIndex("example#S$id".into()); "failed resource elision uses defining span")]
+#[test_case("id: String", "$id @idx(1) other: String", false, ("doc", "$id"), &DiagnosticKind::MissingIndex("example#S$id".into()); "successful resource elision keeps local span")]
+#[test_case("other: String", "$id @idx(1) other: String", false, ("doc", "$id"), &DiagnosticKind::MissingIndex("example#S$id".into()); "successful mixin elision keeps local span")]
+#[test_case("id: Missing", "@idx(2) $id", true, ("doc", "@idx(2)"), &DiagnosticKind::IndexGap("example#S$id".into(), 1, 1); "failed resource elision keeps explicit index span")]
+fn direct_elision_index_diagnostic_location(
+    field: &str,
+    members: &str,
+    missing_target: bool,
+    (file, token): (&str, &str),
+    kind: &DiagnosticKind,
+) {
+    let source = format!(
+        "namespace example\nuse smithy.protocols#idx\nresource R {{ identifiers: {{ {field} }} }}\n\
+         structure S for R with [Good] {{ {members} }}"
+    );
+    let mixin = "namespace example\n@mixin structure Good { id: String }";
+    let doc = parse_document(&source).unwrap();
+    let good = parse_document(mixin).unwrap();
+    let idx = parse_document(IDX).unwrap();
+    let report = assemble_with_diagnostics(&[("idx", &idx), ("doc", &doc), ("mixin", &good)]);
+    assert!(report.model.is_none());
+    let (index, resource) = report.diagnostics.split_last().unwrap();
+    if missing_target {
+        let [error] = resource else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            error.kind,
+            DiagnosticKind::UnknownTarget("example#Missing".into())
+        );
+        assert_eq!(error.primary.source, "doc");
+        assert_eq!(&source[error.primary.span.clone()], "Missing");
+    } else {
+        assert!(resource.is_empty(), "{report:?}");
+    }
+    assert_eq!(&index.kind, kind);
+    assert_eq!(index.primary.source, file);
+    let input = if file == "doc" { &source } else { mixin };
+    let start = input.find(token).unwrap();
+    assert_eq!(index.primary.span, start..start + token.len());
 }
 
 #[test_case(false, "@idx(1)", None; "consumer apply completes inherited service closure")]

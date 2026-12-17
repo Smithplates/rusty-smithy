@@ -23,7 +23,7 @@ impl Model {
     /// # Errors
     /// Returns the first invalid application or non-contiguous member set.
     pub fn validate_indexes(&self) -> Result<(), Kind> {
-        self.visit_index_errors(&mut |_, kind| Err(kind))
+        self.visit_index_errors(|_| true, &mut |_, kind| Err(kind))
     }
 
     pub(super) fn check_indexes<E>(
@@ -32,7 +32,8 @@ impl Model {
         origins: &Origins,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_index_errors(&mut |id, kind| {
+        // Empty targets are IDL recovery placeholders with an earlier diagnostic.
+        self.visit_index_errors(|target| !target.is_empty(), &mut |id, kind| {
             let location = match kind {
                 Kind::IndexedTarget(_) => {
                     // Inherited applications already have a diagnostic on their mixin.
@@ -49,13 +50,21 @@ impl Model {
                 let (root, name) = id.split_once('$').unwrap_or((id, ""));
                 let declaration = &declarations[root];
                 let shape = declaration.shape;
-                let member = shape
-                    .kind
-                    .members()
-                    .iter()
-                    .find(|m| m.name.value == name)
-                    .map(|m| (declaration.source, m))
-                    .or_else(|| declaration.inherited.get(name).copied());
+                let inherited = declaration.inherited.get(name).copied();
+                let member = inherited
+                    .filter(|_| {
+                        matches!(kind, Kind::MissingIndex(_))
+                            && declaration.failed_elisions.contains_key(name)
+                    })
+                    .or_else(|| {
+                        shape
+                            .kind
+                            .members()
+                            .iter()
+                            .find(|m| m.name.value == name)
+                            .map(|m| (declaration.source, m))
+                    })
+                    .or(inherited);
                 let Some((source, member)) = member else {
                     return SourceRange::new(declaration.source, &shape.name.span);
                 };
@@ -75,6 +84,7 @@ impl Model {
 
     fn visit_index_errors<E>(
         &self,
+        include_unindexed_target: impl Fn(&str) -> bool,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeSet::new();
@@ -110,7 +120,7 @@ impl Model {
                 let traits = self.traits.get(&key);
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
                     if eligible
-                        && !member.target.is_empty()
+                        && include_unindexed_target(&member.target)
                         && !self.index_exempt(traits, &member.target)
                     {
                         missing.push(key);
