@@ -52,7 +52,9 @@ targets. Applications on unresolved members can also match through these
 concrete kinds directly. Recovery tries one kind at a time across generic
 data targets. Map keys and resource identifiers probe only strings and string
 enums. Error targets require `@error`, but the relationship does not specify
-`client` or `server`. Rust rejects `-[error]-> :not([trait|error])` even
+`client` or `server`. Their trait count is at least one, with no known
+upper bound. Rust rejects `-[error]-> :not([trait|error])` and
+`-[error]-> :not([trait|(length) >= 1])` even
 when the sole error is unresolved. Java `4a9450b` reports only the unresolved
 reference until the target is defined.
 

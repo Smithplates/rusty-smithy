@@ -122,7 +122,15 @@ impl<'a> Parser<'a> {
             "not" | "in" | "recursive" | "root" if arguments.len() != 1 => None,
             "not" => Some(Step::Not(Predicate::new(arguments.pop()?))),
             "in" => Some(Step::In(Predicate::new(arguments.pop()?))),
-            "recursive" => Some(Step::Recursive(arguments.pop()?, super::Cache::default())),
+            "recursive" => {
+                let mut arg = arguments.pop()?;
+                // A transitive closure is already transitive. Keep its cache and seed order.
+                if matches!(arg.steps.as_slice(), [Step::Recursive(..)]) {
+                    arg.steps.pop()
+                } else {
+                    Some(Step::Recursive(arg, super::Cache::default()))
+                }
+            }
             "root" => Some(Step::Root(self.0.len(), arguments.pop()?, OnceCell::new())),
             // Smithy requires unknown functions to yield the empty set.
             _ => Some(Step::Union(Vec::new())),
