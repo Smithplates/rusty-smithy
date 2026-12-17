@@ -568,7 +568,15 @@ impl ProjectionIndex<'_> {
         {
             return Some(false);
         }
-        (known_subset && !self.has_unknown && self.optional.is_empty()).then_some(true)
+        // An optional value needs no presence proof if every possible
+        // occurrence already has a required match on the right.
+        (known_subset
+            && !self.has_unknown
+            && self.optional.iter().all(|part| {
+                part.text(insensitive)
+                    .is_some_and(|text| other.texts.contains(&text))
+            }))
+        .then_some(true)
     }
 }
 

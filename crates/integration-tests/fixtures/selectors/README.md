@@ -431,6 +431,17 @@ after `operation $a(-[error]->)`:
 - `$c(:recursive(:is(operation [var|a|trait|error=client], operation)) $x(:not([var|x]))) [var|x]`.
   The second discovery adds only server. Each resolution toggles `x` once.
 
+With the same prefix, Java `4a9450b` rejects
+`$x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) [var|x]`
+only for client. The nested predicate clears `x` before failing.
+`:in(:is([var|a|trait|error=client], $x(*)))` writes `x` only for
+server. A different output vertex cannot stop the membership check.
+
+For `errors: [A, B, C]`, Java accepts
+`operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]`
+in all eight resolutions. Every possible client ID is in the known set.
+The proper subset comparison fails when all three errors are clients.
+
 With `a` bound to the sole error, Java `4a9450b` accepts
 `:test(${a} [trait|error=client], ${a} [trait|error=server])` for both
 values. In `:test([var|a|trait|error=client], $x(*)) [var|x]`, only a

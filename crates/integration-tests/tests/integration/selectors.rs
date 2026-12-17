@@ -554,6 +554,15 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) $c(:recursive(:is(operation [var|a|trait|error=client], operation)) $x(:not([var|x]))) [var|x]", false; "recursive overlap toggles once per resolution")]
 #[test_case("operation $a(-[error]->) $c(:recursive(:is(operation, operation [var|a|trait|error=client])) $x(:not([var|x]))) [var|x]", false; "recursive unconditional discovery subsumes client")]
 #[test_case("operation $a(-[error]->) $c(:recursive(:is(operation [var|a|trait|error=client], operation [var|a|trait|error=client])) $x(:not([var|x]))) [var|x]", true; "recursive repeated client misses server")]
+#[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) [var|x]", true; "nested negation clears client binding")]
+#[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) :not([var|x] [var|a|trait|error=client])", false; "nested clear cannot leave a client witness")]
+#[test_case("operation $a(-[error]->) $x(*) :test(:not([var|a|trait|error=client] $x(integer) integer)) :not([var|x] [var|a|trait|error=server])", true; "nested clear keeps server witness")]
+#[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)))", true; "nested negation excludes successful client")]
+#[test_case("operation $a(-[error]->) :in(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=client])", false; "membership stops before client store")]
+#[test_case("operation $a(-[error]->) :in(:is([var|a|trait|error=client], $x(*))) :not([var|x] [var|a|trait|error=server])", true; "membership reaches server store")]
+#[test_case("operation $a(-[error]->) :in(:is(${a} [trait|error=client], $x(*))) [var|x]", false; "other vertex cannot stop membership")]
+#[test_case("operation $a(-[error]->) :test(:in(:is([var|a|trait|error=client], $x(*)))) :not([var|x] [var|a|trait|error=client])", false; "nested membership stops before client store")]
+#[test_case("operation $a(-[error]->) :in(:is([var|a|trait|error=client], ${a}))", true; "server needs a witness at the original vertex")]
 fn conditional_endpoint(selector: &str, rejected: bool) {
     check_incomplete_relationship(selector, MISSING_ERROR, None, rejected);
 }
@@ -720,14 +729,29 @@ fn streaming_error_choices(second: &str, rejected: bool) {
 #[test_case("operation $e(-[error]-> [id|name=A] :recursive(:is(structure < operation -[error]-> [id|name=A] [trait|error=client] < operation, structure < operation -[error]-> [id|name=B] [trait|error=client] < operation, operation -[error]-> [id|name=B])) [id|name=B]) :not(${e} [trait|error=client] < operation -[error]-> [id|name=A] [trait|error=server])", true; "recursive revisit propagates second path to child")]
 #[test_case("operation :not(:recursive(:is(*, *)) $x(:not([var|x])) integer) [var|x]", false; "ordinary recursive duplicate emits only once")]
 fn conditional_error_pair(selector: &str, rejected: bool) {
-    let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
+    check_error_choices(selector, &["A", "B"], rejected);
+}
+
+#[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]", false; "optional client IDs are covered by all IDs")]
+#[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id|name} {<} @{var|all|id|name} i]", false; "folded names cover optional clients")]
+#[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<<} @{var|all|id}]", true; "all clients prevent proper subset")]
+#[test_case("operation $all(-[error]->) $c(-[error]-> [trait|error=client]) [@: @{var|all|id} {<} @{var|c|id}]", true; "optional right IDs cannot prove coverage")]
+#[test_case("operation $all(-[error]-> [id|name=A,B]) $c(-[error]-> [trait|error=client]) [@: @{var|c|id} {<} @{var|all|id}]", true; "optional C can fall outside known IDs")]
+fn conditional_subset(selector: &str, rejected: bool) {
+    check_error_choices(selector, &["A", "B", "C"], rejected);
+}
+
+fn check_error_choices(selector: &str, names: &[&str], rejected: bool) {
+    let body = format!("@mark operation S {{ errors: [{}] }}", names.join(", "));
+    let text = marked_selector_source(selector, &body);
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
-    let [a, b, rest @ ..] = report.diagnostics.as_slice() else {
-        panic!("{report:?}")
-    };
-    assert!(matches!(&a.kind, DiagnosticKind::UnknownTarget(id) if id == "example#A"));
-    assert!(matches!(&b.kind, DiagnosticKind::UnknownTarget(id) if id == "example#B"));
+    let (targets, rest) = report.diagnostics.split_at(names.len());
+    for (target, name) in targets.iter().zip(names) {
+        assert!(
+            matches!(&target.kind, DiagnosticKind::UnknownTarget(id) if id.strip_prefix("example#") == Some(*name))
+        );
+    }
     assert_eq!(rest.len(), usize::from(rejected), "{report:?}");
     if let Some(error) = rest.first() {
         assert!(matches!(

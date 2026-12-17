@@ -1117,7 +1117,7 @@ impl<'a> Context<'a> {
                     && self.graph.has_missing_errors
                     && args[0].selector.stream_len != 0
                 {
-                    self.guaranteed_test(i, &args[..1])
+                    self.guaranteed_witness(i, &args[..1], Check::Exists)
                 } else {
                     self.test(i, &args[0], Check::Exists)
                 };
@@ -1147,9 +1147,9 @@ impl<'a> Context<'a> {
         Some(Rc::clone(&self.bindings.choices))
     }
 
-    fn guaranteed_test(&mut self, i: usize, args: &'a [Predicate<'a>]) -> bool {
+    fn guaranteed_witness(&mut self, i: usize, args: &'a [Predicate<'a>], check: Check) -> bool {
         let mut probe = self.probe(&self.bindings, None);
-        let result = probe.witnesses(i, args, Check::Exists);
+        let result = probe.witnesses(i, args, check);
         let _ = self.apply_effects(probe);
         result.unconditional()
     }
@@ -1172,7 +1172,11 @@ impl<'a> Context<'a> {
                 graph.matches_filter(step, i)
             }
             _ if self.probe == Some(Evidence::Possible)
-                && (step.is_single_filter() || matches!(step, Step::Test(_))) =>
+                || (self.probe.is_none()
+                    && graph.has_missing_errors
+                    && matches!(step, Step::Test(_) | Step::In(_))
+                    && step.uses_variables()
+                    && !step.is_local()) =>
             {
                 let (args, check) = match step {
                     Step::Test(args) => (args.as_slice(), Check::Exists),
@@ -1180,20 +1184,17 @@ impl<'a> Context<'a> {
                     Step::Not(arg) => (std::slice::from_ref(arg), Check::Negated),
                     _ => unreachable!("local probes handled above"),
                 };
+                if self.probe.is_none() {
+                    return self.guaranteed_witness(i, args, check);
+                }
+                // Nested predicates keep the same guarded writes. Negation
+                // removes successful resolutions, not the effects of failures.
                 let conditions = self.witnesses(i, args, check);
                 if matches!(check, Check::Negated) {
                     self.exclude(&conditions)
                 } else {
                     self.accepts(&conditions)
                 }
-            }
-            Step::Test(args)
-                if self.probe.is_none()
-                    && graph.has_missing_errors
-                    && step.uses_variables()
-                    && !step.is_local() =>
-            {
-                self.guaranteed_test(i, args)
             }
             Step::Test(args) => {
                 let mut coverage = Coverage::default();
