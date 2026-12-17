@@ -519,6 +519,7 @@ fn rejects_invalid_values(body: &str, reason: &str) {
 #[test_case("@trait @idRef(failWhenMissing: true) string t\n@t(\"smithy.api#http$method\")"; "existing prelude idRef member")]
 #[test_case("@trait @idRef(failWhenMissing: true) string t\n@t(\"smithy.api#NonEmptyString\")"; "idRef existence includes private prelude shapes")]
 #[test_case("@mixin structure Base { a: String }\nstructure Root with [Base] {}\n@trait @idRef(failWhenMissing: true) string t\n@t(Root$a)"; "existing inherited idRef member")]
+#[test_case("@mixin structure Base {}\nstructure Root with [Base] {}\n@trait @idRef(selector:\"structure <-[mixin]- structure\") string t\n@t(Root)"; "idRef mixin consumer")]
 #[test_case("@trait @idRef(selector:\"integer\") string t\n@t(\"example.schema#Missing\")"; "idRef ignores absent optional target")]
 #[test_case("@trait @idRef(selector:\"structure > member\") string t\nstructure Root { x: String }\n@t(\"example.schema#Root$x\")"; "idRef uses traversal outputs")]
 #[test_case("@idRef(selector:\"integer\") string Ref\n@trait structure t { @idRef(selector:\"string\") v: Ref }\n@t(v:String)"; "member idRef replaces target selector")]

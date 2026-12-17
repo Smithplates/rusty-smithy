@@ -137,6 +137,10 @@ With `@trait @idRef(selector:"integer") string t`, pinned Java reports
 `DefaultTrait`. Rust diagnoses both through the same constraint check.
 `@idRef(selector:"???")` produces Java `Model` at the selector string;
 Rust reports the invalid selector once at `@idRef`, not at each application.
+
+For `@mixin structure Base {}` and `structure Root with [Base] {}`, both
+implementations accept `Root` under `@idRef(selector:"structure <-[mixin]- structure")`
+as a trait value and as an absolute ID in a string default.
 Like Java, `set` matches neither lists nor lists with `@uniqueItems`.
 
 Both accept `2016-12-31T23:59:60Z` and the following second as distinct list

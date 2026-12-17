@@ -887,6 +887,8 @@ fn assemble_pass<'d, E>(
         &rejected,
     );
     expansion.diagnostics.drain(..).try_for_each(&mut record)?;
+    // Defaults and trait values can traverse mixin edges through @idRef.
+    model.mixins = mixins::direct_parents(&parents);
     let checks = validate_expansion(
         &mut model,
         &mut ordered,
@@ -905,8 +907,6 @@ fn assemble_pass<'d, E>(
         (&expansion, &rejected),
         &mut record,
     )?;
-    // Selectors also need the identity and kind of unresolved direct parents.
-    model.mixins = mixins::direct_parents(&parents);
     if let Some(owner) = service
         && !blocked
         && errors == 1

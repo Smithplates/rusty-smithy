@@ -364,6 +364,7 @@ fn checks_enum_id_ref_defaults_at_public_boundaries(body: &str, target: &str) {
 #[test_case("@idRef(failWhenMissing: true) @default(\"smithy.api#NonEmptyString\") string T"; "idRef private prelude root")]
 #[test_case("@idRef(failWhenMissing: true) @default(\"smithy.api#http$method\") string T"; "idRef prelude member")]
 #[test_case("@mixin structure Base { inherited: String }\nstructure S with [Base] {}\n@idRef(failWhenMissing: true) @default(\"a#S$inherited\") string T"; "idRef inherited member")]
+#[test_case("@mixin structure Base {}\nstructure Root with [Base] {}\n@idRef(selector:\"structure <-[mixin]- structure\") @default(\"a#Root\") string T"; "idRef mixin consumer")]
 fn applies_effective_constraints(body: &str) {
     let assembled = model(&format!("$version: \"2.0\"\nnamespace a\n{body}"));
     assert_eq!(
