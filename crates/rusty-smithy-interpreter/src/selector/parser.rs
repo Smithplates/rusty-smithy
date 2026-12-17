@@ -177,15 +177,14 @@ impl<'a> Parser<'a> {
             Vec::new()
         } else {
             let first = Key(self.identifier()?);
-            let path = self.path(first)?;
-            validate_root(&path)?;
-            path
+            self.path(first)?
         };
+        let scope = PathKind::Shape.resolve(&path)?;
         let attribute = if scoped {
             self.take(":").then_some(())?;
             let mut assertions = Vec::new();
             loop {
-                assertions.push((self.operand(Some(&path))?, self.comparison(Some(&path))?));
+                assertions.push((self.operand(Some(scope))?, self.comparison(Some(scope))?));
                 if !self.take("&&") {
                     break;
                 }
@@ -230,18 +229,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn operand(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Operand<'a>> {
+    fn operand(&mut self, scope: Option<PathKind>) -> Option<Operand<'a>> {
         self.skip_space();
         let value = if self.take("@{") {
-            let prefix = scope?;
             let first = self.segment()?;
             let path = self.path(first)?;
             self.take("}").then_some(())?;
-            if prefix.is_empty() {
-                validate_root(&path)?;
-            } else if !matches!(prefix, [Key("trait"), ..]) {
-                validate_root(&[prefix, &path].concat())?;
-            }
+            let _ = scope?.resolve(&path)?;
             Operand::Path(path)
         } else {
             Operand::Literal(self.literal()?)
@@ -250,7 +244,7 @@ impl<'a> Parser<'a> {
         Some(value)
     }
 
-    fn comparison(&mut self, scope: Option<&[Segment<'_>]>) -> Option<Comparison<'a>> {
+    fn comparison(&mut self, scope: Option<PathKind>) -> Option<Comparison<'a>> {
         let operator = [
             "!=", "=", "^=", "$=", "*=", "?=", ">=", "<=", ">", "<", "{<}", "{<<}", "{=}", "{!=}",
         ]
@@ -298,23 +292,50 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn validate_root(path: &[Segment<'_>]) -> Option<()> {
-    // On a scalar, (first) and every subsequent lookup yield absence.
-    let scalar = |tail: &[Segment<'_>]| {
-        matches!(
-            tail,
-            [] | [Segment::Length] | [Segment::First, ..] | [Segment::Length, Segment::First, ..]
-        )
-        .then_some(())
-    };
-    match path {
-        [Key("service")] | [Key("trait" | "var"), ..] => Some(()),
-        [Key("service"), Key("version"), tail @ ..] => scalar(tail),
-        [Key("id"), tail @ ..] | [Key("service"), Key("id"), tail @ ..] => match tail {
-            [Key("name" | "member" | "namespace"), rest @ ..] => scalar(rest),
-            [] | [Segment::Length, ..] => scalar(tail),
-            _ => None,
-        },
-        _ => None,
+#[derive(Clone, Copy)]
+enum PathKind {
+    Shape,
+    Variables,
+    Service,
+    Traits,
+    Id,
+    Text,
+    Length,
+    Dynamic,
+    Absent,
+}
+
+impl PathKind {
+    // A scoped assertion starts on one element, not the enclosing projection.
+    fn resolve(mut self, path: &[Segment<'_>]) -> Option<Self> {
+        let mut projected = false;
+        for &segment in path {
+            if projected && matches!(segment, Segment::First) {
+                projected = false;
+                continue;
+            }
+            self = match (self, segment) {
+                (Self::Shape, Key("var")) => Self::Variables,
+                (Self::Variables, Key(_)) => {
+                    projected = true;
+                    Self::Shape
+                }
+                (Self::Shape, Key("service")) => Self::Service,
+                (Self::Shape, Key("trait")) => Self::Traits,
+                (Self::Traits, Segment::Keys) => {
+                    projected = true;
+                    Self::Id
+                }
+                (Self::Traits, _) => Self::Dynamic,
+                (Self::Shape | Self::Service, Key("id")) => Self::Id,
+                (Self::Service, Key("version"))
+                | (Self::Id, Key("name" | "member" | "namespace")) => Self::Text,
+                (Self::Id | Self::Text, Segment::Length) => Self::Length,
+                (Self::Text | Self::Length, Segment::First) => Self::Absent,
+                (Self::Dynamic | Self::Absent, _) => return Some(self),
+                _ => return None,
+            };
+        }
+        Some(self)
     }
 }

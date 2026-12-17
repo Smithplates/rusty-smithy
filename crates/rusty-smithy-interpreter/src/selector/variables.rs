@@ -2,7 +2,7 @@
 //! its siblings: merging intermediate vertices would lose their bindings.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use super::{Graph, Matches, Predicate, Selector, Shapes, Step, Walk, graph::Vertex, is_kind};
@@ -27,6 +27,7 @@ impl Step<'_> {
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
     bindings: BTreeMap<&'a str, Rc<Cow<'a, Matches>>>,
+    writes: usize,
 }
 
 // A union branch or recursive argument returns to its suspended producer.
@@ -40,6 +41,8 @@ struct Path<'a> {
 struct Frame<'a> {
     source: Source<'a>,
     tail: Path<'a>,
+    writes: usize,
+    seen: BTreeSet<(usize, usize)>,
 }
 
 enum Source<'a> {
@@ -50,17 +53,50 @@ enum Source<'a> {
 }
 
 impl<'a> Frame<'a> {
+    fn new(source: Source<'a>, tail: Path<'a>) -> Self {
+        Self {
+            source,
+            tail,
+            writes: 0,
+            seen: BTreeSet::new(),
+        }
+    }
+
+    // Each receiver owns one sequence at a time. Its remaining length
+    // identifies a continuation. Reads and roots ignore their input shape.
+    fn should_expand(
+        &mut self,
+        writes: usize,
+        step: &Step<'_>,
+        remaining: usize,
+        i: usize,
+    ) -> bool {
+        if self.writes != writes {
+            self.seen.clear();
+            self.writes = writes;
+        }
+        let input = if matches!(step, Step::Get(_) | Step::Root(..)) {
+            0
+        } else {
+            i
+        };
+        self.seen.insert((remaining, input))
+    }
+
     fn resume(&mut self, context: &mut Context<'a>, index: usize) -> Option<(usize, Path<'a>)> {
         let receiver = Some(index);
         match &mut self.source {
             Source::Shapes(values) => Some((values.next()?, self.tail)),
-            Source::Union(i, args) => Some((
-                *i,
-                Path {
-                    steps: args.next()?,
-                    receiver,
-                },
-            )),
+            Source::Union(i, args) => {
+                self.seen.clear();
+                Some((
+                    *i,
+                    Path {
+                        steps: args.next()?,
+                        receiver,
+                    },
+                ))
+            }
             Source::Recursive(steps, queue, _) => {
                 Some((queue.pop_front()?, Path { steps, receiver }))
             }
@@ -88,6 +124,7 @@ pub(super) fn evaluate(graph: &Graph<'_>, steps: &[Step<'_>], starts: &Matches) 
     let mut context = Context {
         graph,
         bindings: BTreeMap::new(),
+        writes: 0,
     };
     let mut result = Matches::new();
     for &start in starts {
@@ -146,13 +183,13 @@ impl<'a> Context<'a> {
         steps: &'a [Step<'a>],
         should_stop: &mut dyn FnMut(usize) -> bool,
     ) -> bool {
-        let mut pending = vec![Frame {
-            source: Source::Shapes(Box::new(std::iter::once(start))),
-            tail: Path {
+        let mut pending = vec![Frame::new(
+            Source::Shapes(Box::new(std::iter::once(start))),
+            Path {
                 steps,
                 receiver: None,
             },
-        }];
+        )];
         while !pending.is_empty() {
             let index = pending.len() - 1;
             let Some((i, mut path)) = pending[index].resume(self, index) else {
@@ -177,6 +214,7 @@ impl<'a> Context<'a> {
                     Step::Store(name, arg) => {
                         let values = self.capture(i, arg);
                         drop(self.bindings.insert(name, Rc::new(values)));
+                        self.writes += 1;
                         true
                     }
                     Step::Type(name) => is_kind(graph.nodes[i].kind, name),
@@ -185,8 +223,11 @@ impl<'a> Context<'a> {
                     Step::Not(arg) => !self.test(i, &arg.steps, false),
                     Step::In(arg) => self.test(i, &arg.steps, true),
                     _ => {
-                        if let Some(source) = self.source(i, step) {
-                            pending.push(Frame { source, tail: path });
+                        let owner = &mut pending[path.receiver.unwrap_or(0)];
+                        if owner.should_expand(self.writes, step, tail.len(), i)
+                            && let Some(source) = self.source(i, step)
+                        {
+                            pending.push(Frame::new(source, path));
                         }
                         break;
                     }

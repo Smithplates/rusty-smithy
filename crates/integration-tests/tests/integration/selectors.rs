@@ -219,6 +219,17 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case("[@:]"; "empty assertion")]
 #[test_case("[@: @{} = x]"; "empty relative path")]
 #[test_case("[@id: @{bogus} ?= false]"; "unknown relative id property")]
+#[test_case("[var|s|id|bogus ?= false]"; "unknown captured id property")]
+#[test_case("[var|s|bogus ?= false]"; "unknown captured shape property")]
+#[test_case("[var|s|service|bogus ?= false]"; "unknown captured service property")]
+#[test_case("[@var|s|trait|(keys): @{bogus} ?= false]"; "unknown captured trait id property")]
+#[test_case("[var|s|(first)|id|bogus ?= false]"; "unknown id property after first shape")]
+#[test_case("[var|s|id|(first)|bogus ?= false]"; "unknown property after first id")]
+#[test_case("[var|s|id|name|(first)|bogus ?= false]"; "unknown property after first projected text")]
+#[test_case("[@var|s: @{id|bogus} ?= false]"; "unknown scoped captured property")]
+#[test_case("[@var|s|id: @{name} = @{bogus}]"; "unknown scoped captured rhs")]
+#[test_case("[@var|s|id: @{(first)|name}=A]"; "scoped id already consumes projection")]
+#[test_case("[@: @{var|s|var|t|id|bogus} ?= false]"; "nested captured id property")]
 #[test_case("[@: @{id = x]"; "unclosed relative path")]
 #[test_case("[@: @{id|} = x]"; "trailing relative separator")]
 #[test_case("[@: @{id}]"; "missing assertion operator")]
@@ -342,6 +353,10 @@ fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
 #[test_case("integer:not(blob :root(string))", "@mark integer N\nstring S", true; "empty prefix does not restart at root")]
 #[test_case("integer:in(:root(number) integer)", "@mark integer N", true; "steps can filter cached root")]
 #[test_case("service :test(:topdown(*, $s(*) integer)) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", true; "topdown stops before child writes")]
+#[test_case("structure :test(~> :is([id|member=b], string) $s(*)) [var|s|id|member=b]", "@mark structure A { a: String, b: String }", true; "closure visits siblings before descendants")]
+#[test_case("structure $x(> member) :test(${x} $s(*) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", true; "write invalidates read continuation")]
+#[test_case("structure $x(> member) :test(${x} :test($s(*)) ${x} [var|s|id|member=b])", "@mark structure A { a: String, b: String }", true; "nested write invalidates read continuation")]
+#[test_case("structure $x(> member) :test(${x} ${x} :is([var|s] [id|member=a], $s(*) integer))", "@mark structure A { a: String, b: String }", true; "failed suffix writes require replay")]
 #[test_case("service :test(:topdown(*, $s(*) integer) operation) [var|s|id|name=Api]", "@mark service Api { operations: [Get] }\noperation Get {}", false; "topdown resumes after rejected parent")]
 #[test_case("structure $s(*) :root(string) :test([var|s|id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", true; "failed predicate on A cannot hide B")]
 #[test_case("structure $s(*) > member > string:test(${s} [id|name=B]) ${s}", "structure A { a: String }\n@mark structure B { b: String }", true; "shared string predicate retries for B")]
@@ -376,6 +391,10 @@ fn topdown_first_visit_fixes_qualification(qualifier: &str) {
 #[test_case("structure :test($s(*)) ${s}", true; "capture from predicate")]
 #[test_case("structure $fields(> member) [var|fields|id|member=a]", true; "variable projection")]
 #[test_case("structure $s(*) [@: @{var|s|id} = @{id}]", true; "scoped variable projection")]
+#[test_case("structure $s(*) [var|s|id|(first)|name=A]", true; "first projected id retains properties")]
+#[test_case("structure $s(*) [@var|s|(first): @{id|name}=A]", true; "first shape establishes scope")]
+#[test_case("structure $s(*) [var|s|id|name|(first)|(length)=1]", true; "first projected text retains length")]
+#[test_case("structure $s(*) [var|s|(first)|id|name|(first) ?= false]", true; "second first acts on scalar")]
 #[test_case("structure :is($s(*) > member, ${s})", true; "shared union context")]
 #[test_case("structure ${unknown}", false; "undefined capture yields no shapes")]
 #[test_case("structure $s(*) $s(> member) ${s}", false; "overwrite capture")]
@@ -550,6 +569,16 @@ fn cached_root_membership_across_many_applications(selector: &str) {
     let document = parse_document(&text).unwrap();
     let model = assemble(&[("test", &document)]).unwrap();
     assert_eq!(model.shapes.len(), 2049);
+}
+
+#[test]
+fn repeated_variable_reads_share_failed_continuations() {
+    let reads = "${x} ".repeat(40);
+    check_marked_selector(
+        &format!("structure $x(> member) :not({reads}integer)"),
+        "@mark structure A { a: String, b: String }",
+        true,
+    );
 }
 
 #[test]

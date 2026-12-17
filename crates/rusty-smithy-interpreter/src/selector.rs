@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
@@ -220,7 +220,9 @@ impl Graph<'_> {
         let mut walk = Walk::new(start);
         std::iter::from_fn(move || {
             let (i, _) = walk.next()?;
-            walk.descend(self.nodes[i].neighbors(false, &[]), false);
+            // Walker visits siblings before their descendants.
+            walk.pending
+                .push_back((Box::new(self.nodes[i].neighbors(false, &[])), false));
             Some(i)
         })
         .skip(1)
@@ -229,31 +231,31 @@ impl Graph<'_> {
 
 type Shapes<'a> = Box<dyn Iterator<Item = usize> + 'a>;
 
-// Keep one cursor per ancestor, even when the next predicate stops at
-// the first child of a wide graph.
+// Keep one cursor per open neighbor list, not one entry per edge.
 struct Walk<'a> {
-    pending: Vec<(Shapes<'a>, bool)>,
+    pending: VecDeque<(Shapes<'a>, bool)>,
     visited: Matches,
 }
 
 impl<'g> Walk<'g> {
     fn new(start: usize) -> Self {
+        let first: Shapes<'g> = Box::new(std::iter::once(start));
         Self {
-            pending: vec![(Box::new(std::iter::once(start)), false)],
+            pending: VecDeque::from([(first, false)]),
             visited: Matches::new(),
         }
     }
 
     fn descend(&mut self, children: impl Iterator<Item = usize> + 'g, matched: bool) {
-        self.pending.push((Box::new(children), matched));
+        self.pending.push_front((Box::new(children), matched));
     }
 
     fn next(&mut self) -> Option<(usize, bool)> {
-        while let Some((children, matched)) = self.pending.last_mut() {
+        while let Some((children, matched)) = self.pending.front_mut() {
             if let Some(i) = children.find(|&i| self.visited.insert(i)) {
                 return Some((i, *matched));
             }
-            drop(self.pending.pop());
+            drop(self.pending.pop_front());
         }
         None
     }

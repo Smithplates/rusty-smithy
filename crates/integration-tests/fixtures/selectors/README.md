@@ -150,3 +150,15 @@ child overwrites `s` only if the parent did not end the test.
 For `service :topdown(resource) operation`, binding `Get` directly to
 `Api` and through resource `R` leaves `Get` unqualified on its first visit.
 Java reports `TraitTarget` and `SingleOperationBinding` on `@mark operation Get {}`.
+
+With `@mark structure A { a: String, b: String }`, pinned Java accepts
+`structure :test(~> :is([id|member=b], string) $s(*)) [var|s|id|member=b]`.
+The [walker](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/neighbor/Walker.java#L158-L195)
+visits both members before `String`. `:topdown` instead visits descendants
+before siblings.
+
+`structure $s(*) [var|s|id|(first)|name=A]` selects `A`. Replacing
+`name=A` with `bogus ?= false` throws `SelectorException` in Java, as
+does `[@var|s: @{id|bogus} ?= false]`. Rust reports `InvalidTraitSelector`
+at definition time, even for an unset variable. Each scoped operand starts
+on one element, so `[@var|s|id: @{(first)|name}=A]` is invalid too.
