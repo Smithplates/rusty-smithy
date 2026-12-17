@@ -1,16 +1,111 @@
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, Emit, Model, ResolvedShape, SourceRange,
-    entity, mixins, namespace, operation, top_level_shapes,
+    entity, mixins, namespace, operation, shape_id, top_level_shapes,
 };
-use rusty_smithy_ast::{Document, Shape};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use rusty_smithy_ast::{
+    Document, EntityPropertyKind as Property, Shape, ShapeKind, SpannedText, Target,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
 pub(super) type Index<'a> = (Declarations<'a>, HashMap<String, String>);
 pub(super) type EntityChecks<'a> = (&'a mut BTreeSet<String>, &'a mut Vec<Diagnostic>);
 
-// A witness loses inherited edges before service traversal. Propagate only
-// omissions in this witness, in parent-first expansion order.
+// Resolve before pruning: a missing local name can fall back to the prelude.
+// Service traversal sees dangling entity IDs, but resolution can discard
+// members, inline collections, operation errors and resource elisions entirely.
+fn dropped_edges(
+    files: &[(&str, &Document)],
+    declarations: &Declarations<'_>,
+    omitted: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut parents = BTreeMap::new();
+    let Ok(states) = crate::collect_file_state(files, declarations, &mut parents, &mut |_| {
+        Ok::<_, Infallible>(())
+    });
+    let mut affected = BTreeSet::new();
+    let mut missing_fields = HashSet::new();
+    for (id, d) in declarations {
+        let (ShapeKind::Resource(properties) | ShapeKind::Service(properties)) = &d.shape.kind
+        else {
+            continue;
+        };
+        let scope = states[d.file_index].scope();
+        let missing = |text: &SpannedText| {
+            omitted.contains(&shape_id::resolve(&text.value, scope, declarations).0)
+        };
+        for property in properties {
+            let lost = match &property.kind {
+                Property::Identifiers(fields) | Property::Properties(fields) => {
+                    let before = missing_fields.len();
+                    missing_fields.extend(
+                        fields
+                            .iter()
+                            .filter(|(_, t)| missing(t))
+                            .map(|(name, _)| (id.as_str(), name.value.as_str())),
+                    );
+                    missing_fields.len() != before
+                }
+                Property::Errors(ids)
+                | Property::Operations(ids)
+                | Property::Resources(ids)
+                | Property::CollectionOperations(ids) => ids.iter().any(missing),
+                Property::Lifecycle(_, target) => missing(target),
+                Property::Version(_) | Property::Rename(_) => false,
+            };
+            if lost {
+                let _ = affected.insert(id.clone());
+            }
+        }
+    }
+    for (id, d) in declarations {
+        let scope = states[d.file_index].scope();
+        let resolve = |name: &str| shape_id::resolve(name, scope, declarations).0;
+        let missing = |text: &SpannedText| omitted.contains(&resolve(&text.value));
+        let lost = if let ShapeKind::Operation { properties, .. } = &d.shape.kind {
+            properties
+                .iter()
+                .any(|property| operation::references(property).0.iter().any(missing))
+        } else {
+            let resource = d.shape.resource.as_ref().map(|r| resolve(&r.target.value));
+            d.shape.kind.members().iter().any(|member| {
+                if matches!(member.target, Target::Elided(_)) {
+                    return resource.as_ref().is_some_and(|r| {
+                        omitted.contains(r)
+                            || missing_fields.contains(&(r.as_str(), member.name.value.as_str()))
+                    });
+                }
+                has_missing_target(&member.target, missing)
+            })
+        };
+        if lost
+            || parents
+                .get(id)
+                .is_some_and(|ids| ids.iter().any(|p| omitted.contains(p)))
+        {
+            let _ = affected.insert(id.clone());
+        }
+    }
+    affected
+}
+
+fn has_missing_target(target: &Target, missing: impl Fn(&SpannedText) -> bool) -> bool {
+    let mut pending = vec![target];
+    while let Some(target) = pending.pop() {
+        match target {
+            Target::Relative(text) | Target::Absolute(text) if missing(text) => return true,
+            Target::List { member, .. } => pending.push(member),
+            Target::Map { key, value, .. } => {
+                pending.push(key);
+                pending.push(value);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// Propagate lost edges in parent-first expansion order.
 pub(super) fn propagate_omissions(
     checks: &mut Option<EntityChecks<'_>>,
     order: &[&str],
@@ -130,7 +225,7 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
         let Ok(mut declarations) =
             crate::index_declarations(files, &mut folded, &mut |_| Ok::<_, Infallible>(()));
         let mut graph = Graph::default();
-        declarations.retain(|id, d| {
+        for (id, d) in &mut declarations {
             let generated = d.io_owner.is_some();
             let retained = d.select(files, |file, shape| {
                 include(file, shape)
@@ -139,8 +234,12 @@ fn witnesses(files: &[(&str, &Document)], conflicts: &BTreeSet<&str>) -> Graph {
             if !retained {
                 let _ = graph.incomplete.insert(id.clone());
             }
-            retained
-        });
+        }
+        if !graph.incomplete.is_empty() {
+            let affected = dropped_edges(files, &declarations, &graph.incomplete);
+            declarations.retain(|id, _| !graph.incomplete.contains(id));
+            graph.incomplete.extend(affected);
+        }
         folded.retain(|_, id| declarations.contains_key(id));
         drop(graph.collect(files, (declarations, folded), true, |_| {}));
         let mut fresh = HashSet::new();
