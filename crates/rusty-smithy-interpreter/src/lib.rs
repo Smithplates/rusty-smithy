@@ -989,6 +989,9 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
         roots: &mut PreparedRoots,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
+        if self.use_local && declarations.values().any(|d| d.has_kind_conflict) {
+            roots.sources.defaults.track_locals();
+        }
         for (file_index, ((&(source, document), state), mut syntax)) in self
             .files
             .iter()
