@@ -630,7 +630,7 @@ impl<'a> Part<'a> {
             });
         }
         if expected.is_empty() {
-            return self.has_nonempty_unknown_text();
+            return !self.may_lack_text();
         }
         match (self, operator) {
             (Self::PartialId(_), "*=") if expected == "#" => true,
@@ -1126,7 +1126,8 @@ impl Comparison<'_> {
         }
         if self.operator == "!="
             && let [unknown] = lhs.parts.as_slice()
-            && (matches!(unknown, Part::UnknownText) || unknown.has_nonempty_unknown_text())
+            && unknown.has_unknown_text()
+            && !unknown.may_lack_text()
         {
             // A required value cannot equal two distinct alternatives.
             let mut first = None;
@@ -1167,7 +1168,7 @@ impl Comparison<'_> {
                     }
                     self.operator == "!="
                         && part.has_unknown_text()
-                        && (count > 1 && part.has_nonempty_unknown_text()
+                        && (count > 1 && !part.may_lack_text()
                             || only_text.is_some_and(|text| {
                                 part.text_equals(text, self.insensitive) == Some(false)
                             }))

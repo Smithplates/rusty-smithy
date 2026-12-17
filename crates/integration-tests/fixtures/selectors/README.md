@@ -532,6 +532,10 @@ above the lower bound. Trait IDs still require a namespace and name,
 checked after case folding. Java `4a9450b` confirms these comparisons
 on resolved errors.
 
+A required enum field can render empty text. It still matches an empty
+prefix, suffix, or substring and differs from at least one of two distinct
+texts. An optional or possibly null field does not establish either match.
+
 A fragment of an unknown root ID must fit the namespace, `#`, and name
 grammar. For example, `example.` can start a key and `6#item` can end it,
 but `6` cannot start it, `#` cannot end it, and `$` and `##` cannot occur.
