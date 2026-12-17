@@ -41,7 +41,11 @@ enum Part<'a> {
     },
     EnumList,
     EnumEntry,
-    OptionalTraits,
+    OptionalTraits {
+        error_absent: bool,
+    },
+    NonErrorKey,
+    Tags,
     UnknownNode,
     Node(&'a Value),
     Length(usize),
@@ -121,6 +125,7 @@ impl Part<'_> {
         matches!(
             self,
             Self::PartialId(_)
+                | Self::NonErrorKey
                 | Self::NonemptyText
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace
@@ -131,6 +136,10 @@ impl Part<'_> {
     fn can_equal(self, expected: &str, insensitive: bool) -> bool {
         match self {
             Self::PartialId(None) => is_valid_absolute_root_id(expected),
+            Self::NonErrorKey => {
+                (insensitive || expected != crate::operation::ERROR)
+                    && is_valid_absolute_root_id(expected)
+            }
             Self::PartialId(Some(owner)) => {
                 expected.split_once('$').is_some_and(|(root, member)| {
                     (owner == root || insensitive && owner.eq_ignore_ascii_case(root))
@@ -150,7 +159,7 @@ impl Part<'_> {
             return self.has_nonempty_unknown_text();
         }
         match (self, operator) {
-            (Self::PartialId(_), "*=") if expected == "#" => true,
+            (Self::PartialId(_) | Self::NonErrorKey, "*=") if expected == "#" => true,
             (Self::PartialId(Some(owner)), "^=" | "*=") => {
                 let prefix = inherited_id_prefix(owner, insensitive);
                 matches_fragment(&prefix, expected, operator)
@@ -169,11 +178,23 @@ impl Part<'_> {
             Self::UnknownIdentifier | Self::UnknownNamespace => {
                 is_possible_id_fragment(expected, operator, matches!(self, Self::UnknownNamespace))
             }
-            Self::PartialId(None) => is_possible_root_id_fragment(expected, operator),
+            Self::PartialId(None) | Self::NonErrorKey => {
+                is_possible_root_id_fragment(expected, operator)
+            }
             Self::PartialId(Some(owner)) => {
                 is_possible_member_id_fragment(expected, operator, owner, insensitive)
             }
             _ => true,
+        }
+    }
+
+    fn optional_enum_field(key: &Segment<'_>) -> Option<Self> {
+        match key {
+            Segment::Name("documentation") | Segment::Values => Some(Self::UnknownText),
+            Segment::Name("deprecated") => Some(Self::Text("true")),
+            Segment::Name("tags") => Some(Self::Tags),
+            Segment::Keys => Some(Self::UnknownIdentifier),
+            _ => None,
         }
     }
 
@@ -196,6 +217,7 @@ impl Part<'_> {
             (Self::PartialId(None), Length) => out.push(Self::UnknownLength(3)),
             (
                 Self::EnumList
+                | Self::Tags
                 | Self::NonemptyText
                 | Self::UnknownIdentifier
                 | Self::UnknownNamespace,
@@ -208,7 +230,7 @@ impl Part<'_> {
             (Self::EnumEntry, Keys) => out.extend([Self::Text("name"), Self::Text("value")]),
             (Self::EnumEntry, Name("name")) => out.push(Self::UnknownIdentifier),
             (Self::EnumEntry, Values | Name("value")) => out.push(Self::NonemptyText),
-            (Self::UnknownText | Self::OptionalTraits | Self::UnknownNode, Length) => {
+            (Self::UnknownText | Self::OptionalTraits { .. } | Self::UnknownNode, Length) => {
                 out.push(Self::UnknownLength(0));
             }
             (Self::PartialId(Some(_)), Name("member")) | (Self::PartialId(None), Name("name")) => {
@@ -233,10 +255,17 @@ impl Part<'_> {
                 }
             }
             (Self::Traits(map), Keys) => out.extend(map.keys().map(|id| Self::Id(id))),
-            (Self::OptionalTraits, Keys) => out.push(Self::PartialId(None)),
-            (Self::UnknownNode, Keys) => out.push(Self::UnknownText),
-            (Self::OptionalTraits, Name(id)) if id.contains('$') => {}
-            (Self::OptionalTraits | Self::UnknownNode, Values | Name(_)) => {
+            (Self::OptionalTraits { error_absent }, Keys) => {
+                out.push(if error_absent {
+                    Self::NonErrorKey
+                } else {
+                    Self::PartialId(None)
+                });
+            }
+            (Self::NonErrorKey, _) => Self::PartialId(None).descend(key, out),
+            (Self::UnknownNode, Keys) | (Self::Tags, Values) => out.push(Self::UnknownText),
+            (Self::OptionalTraits { .. }, Name(id)) if id.contains('$') => {}
+            (Self::OptionalTraits { .. } | Self::UnknownNode, Values | Name(_)) => {
                 out.push(Self::UnknownNode);
             }
             (
@@ -400,7 +429,10 @@ impl Attribute<'_> {
             ("", _) => Some(true),
             (
                 "<" | "<=" | ">" | ">=",
-                Part::PartialId(_) | Part::UnknownIdentifier | Part::UnknownNamespace,
+                Part::PartialId(_)
+                | Part::NonErrorKey
+                | Part::UnknownIdentifier
+                | Part::UnknownNamespace,
             ) => Some(false),
             (">" | ">=", Part::UnknownLength(minimum)) => {
                 self.compare(&minimum.to_string()).then_some(true)
@@ -489,8 +521,18 @@ impl Attribute<'_> {
             }
             _ => return Some(false),
         };
-        let incomplete = matches!(first, Some(Part::PartialTraits { .. }));
-        let optional = (incomplete && !self.selects_error()).then_some(Part::OptionalTraits);
+        let optional = match first {
+            Some(Part::PartialTraits {
+                synthetic_enum: true,
+                ..
+            }) if matches!(path, [Name(id), ..] if Required::Enum.matches(id)) => None,
+            Some(Part::PartialTraits { error, .. }) if !self.selects_error() => {
+                Some(Part::OptionalTraits {
+                    error_absent: error.is_none(),
+                })
+            }
+            _ => None,
+        };
         self.matches_path(first, path, optional)
     }
 
@@ -526,6 +568,9 @@ impl Attribute<'_> {
                 optional = next.pop();
             }
             for value in parts {
+                if optional.is_none() && matches!(value, Part::EnumEntry) {
+                    optional = Part::optional_enum_field(key);
+                }
                 value.descend(key, &mut next);
             }
             parts = next;
@@ -569,6 +614,12 @@ impl Attribute<'_> {
             // Optional entries can rescue a miss only if their bounds allow it.
             if other.has_unknown_text() {
                 return self.bound_match(other).filter(|matched| !matched);
+            }
+            if let Part::Text(text) = other
+                && !self.operator.is_empty()
+                && !self.compare(text)
+            {
+                return Some(false);
             }
             return None;
         }
