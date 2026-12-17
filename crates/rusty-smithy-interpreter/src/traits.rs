@@ -208,8 +208,12 @@ impl Applications {
                 continue;
             };
             let mut values = EnumValues::new(*kind);
+            let mut names = HashSet::new();
             for member in members {
                 let name = &member.name;
+                if !names.insert(name.value.as_str()) {
+                    continue;
+                }
                 let id = format!("{root}${}", name.value);
                 let traits = self.values.entry(id.clone()).or_default();
                 let name_location = || SourceRange::new(source, &name.span);
@@ -263,6 +267,7 @@ impl File<'_> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let is_enum = matches!(shape.kind, ShapeKind::Enum { .. });
+        let mut enum_names = HashSet::new();
         for member in shape.kind.members() {
             let mut index = member.index.as_ref();
             let member_id = || format!("{id}${}", member.name.value);
@@ -273,6 +278,9 @@ impl File<'_> {
                         primary: SourceRange::new(self.source, &digits.span),
                         related: None,
                     });
+                }
+                if !enum_names.insert(member.name.value.as_str()) {
+                    continue;
                 }
             } else if let Target::EnumValue(value) = &member.target {
                 let span = value.as_ref().map_or(&member.name.span, |node| &node.span);
