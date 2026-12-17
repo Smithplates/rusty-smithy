@@ -485,7 +485,7 @@ impl<'a> Frame<'a> {
                 let i = walk.top_down(
                     context.graph,
                     args,
-                    context.probe.unwrap_or(Evidence::Definite),
+                    context.probe.unwrap_or(Evidence::Ordinary),
                     |arg, j, exclude| {
                         let check = if exclude {
                             Check::Negated
@@ -619,7 +619,7 @@ impl<'a> Context<'a> {
         if let Some(hit) = conditions.satisfied(|identity| self.choice(identity)) {
             return hit;
         }
-        if self.probe != Some(Evidence::Possible) {
+        if !self.probe.is_some_and(Evidence::is_possible) {
             return false;
         }
         let mut narrowed = Conditions(Vec::new());
@@ -723,7 +723,7 @@ impl<'a> Context<'a> {
     fn binding(&mut self, i: usize, arg: &'a Selector<'a>) -> Capture {
         // Record path choices before the producer backtracks. Nested stores
         // must run in this probe so later reads can restore those choices.
-        if self.probe == Some(Evidence::Possible) {
+        if self.probe.is_some_and(Evidence::is_possible) {
             let mut values = Candidates::new();
             self.collect_candidates(i, &arg.steps, &mut values);
             let definite: Matches = values
@@ -761,7 +761,7 @@ impl<'a> Context<'a> {
             output
         };
         self.graph
-            .evaluate(selector, Rc::new(starts), Goal::Set, Evidence::Definite)
+            .evaluate(selector, Rc::new(starts), Goal::Set, Evidence::Ordinary)
             .collect()
     }
 
@@ -779,9 +779,9 @@ impl<'a> Context<'a> {
                 return arg.check(self.graph, (i, None), Goal::Exists) != Some(false);
             }
             let evidence = if matches!(check, Check::Negated) {
-                self.graph.negated_evidence(Evidence::Definite)
+                self.graph.negated_evidence(Evidence::Ordinary)
             } else {
-                Evidence::Definite
+                Evidence::Ordinary
             };
             return arg.test(self.graph, i, membership, evidence);
         }
@@ -843,7 +843,7 @@ impl<'a> Context<'a> {
                     starts,
                     goal,
                     Some(selector),
-                    Evidence::Definite,
+                    Evidence::Ordinary,
                 )) {
                     return true;
                 }
@@ -888,15 +888,16 @@ impl<'a> Context<'a> {
         loop {
             let endpoint = OnceCell::new();
             let outcomes = choices(Some(self), &endpoint, |scope| step.local_match(node, scope));
-            let [client, server] =
-                outcomes.map(|hit| hit.unwrap_or(evidence == Evidence::Possible));
+            let allow_unknown = evidence.is_possible()
+                && (!evidence.is_ordinary() || node.required_trait.is_some());
+            let [client, server] = outcomes.map(|hit| hit.unwrap_or(allow_unknown));
             if client == server {
-                if evidence == Evidence::Possible && outcomes.contains(&None) {
+                if allow_unknown && outcomes.contains(&None) {
                     self.mark_incomplete();
                 }
                 return client;
             }
-            if evidence == Evidence::Definite {
+            if !evidence.is_possible() {
                 return false;
             }
             // A forced choice can expose the next scoped assertion.
@@ -968,13 +969,13 @@ impl<'a> Context<'a> {
                 && node.required_trait.is_some()
                 && !step.uses_variables() =>
             {
-                graph.matches_filter(step, i, Evidence::Definite)
+                graph.matches_filter(step, i, Evidence::Ordinary)
             }
-            _ if self.probe == Some(Evidence::Possible) && step.is_single_filter() => {
+            _ if self.probe.is_some_and(Evidence::is_possible) && step.is_single_filter() => {
                 let (args, check) = match step {
                     Step::Test(args) => (args.as_slice(), Check::Exists),
-                    Step::In(arg) => (std::slice::from_ref(arg), Check::Membership),
-                    Step::Not(arg) => (std::slice::from_ref(arg), Check::Negated),
+                    Step::In(arg) => (std::slice::from_ref(arg.as_ref()), Check::Membership),
+                    Step::Not(arg) => (std::slice::from_ref(arg.as_ref()), Check::Negated),
                     _ => unreachable!("local probes handled above"),
                 };
                 let conditions = self.witnesses(i, args, check);
@@ -1114,7 +1115,7 @@ impl<'a> Context<'a> {
         frames: &[Frame<'a>],
     ) -> Option<Source<'a>> {
         let graph = self.graph;
-        let evidence = self.probe.unwrap_or(Evidence::Definite);
+        let evidence = self.probe.unwrap_or(Evidence::Ordinary);
         Some(match step {
             Step::Get(name) => {
                 // A later store may replace this binding during iteration.
@@ -1146,11 +1147,11 @@ impl<'a> Context<'a> {
                     && path.steps.iter().all(Step::is_simple_filter) =>
             {
                 let start = Rc::new(Matches::from([i]));
-                let output = cache.ordinary[Evidence::Definite as usize].search(
+                let output = cache.ordinary[Evidence::Ordinary as usize].search(
                     start,
                     Goal::Set,
                     graph.nodes.len(),
-                    |starts, goal| graph.evaluate(arg, starts, goal, Evidence::Definite),
+                    |starts, goal| graph.evaluate(arg, starts, goal, Evidence::Ordinary),
                 );
                 // Independent filters commute with binding reads. Keep full
                 // closures for cycle detection and recheck bindings on emission.
@@ -1165,7 +1166,7 @@ impl<'a> Context<'a> {
                                 graph.apply_steps(
                                     std::slice::from_ref(step),
                                     current,
-                                    Evidence::Definite,
+                                    Evidence::Ordinary,
                                 )
                             })
                     });
@@ -1203,12 +1204,12 @@ impl<'a> Context<'a> {
                     .count();
                 let (filters, tail) = path.steps.split_at(count);
                 path.steps = tail;
-                let seeds = graph.root_seeds(arg, results, Evidence::Definite);
+                let seeds = graph.root_seeds(arg, results, Evidence::Ordinary);
                 let values = if filters.is_empty() {
                     seeds
                 } else {
                     results.filtered.get_or_init(|| {
-                        graph.apply_steps(filters, Rc::clone(seeds), Evidence::Definite)
+                        graph.apply_steps(filters, Rc::clone(seeds), Evidence::Ordinary)
                     })
                 };
                 Source::Shapes(Box::new(values.iter().copied()))

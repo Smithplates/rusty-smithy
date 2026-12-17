@@ -186,6 +186,31 @@ fn repeated_map_keys(reverse: bool, count: usize) {
     );
 }
 
+#[test_case(false; "string key declaration first")]
+#[test_case(true; "integer key declaration first")]
+fn checks_map_key_kind_in_compatible_files(reverse: bool) {
+    let map = "map M {key:Key,value:String}";
+    let valid = parse_document(&format!("{HEADER}string Key\n{map}")).unwrap();
+    let source = format!("{HEADER}integer Key\n{map}");
+    let invalid = parse_document(&source).unwrap();
+    let mut files = [("valid", &valid), ("invalid", &invalid)];
+    assert!(assemble(&files[..1]).is_ok());
+    let invalid_alone = assemble(&files[1..]).unwrap_err();
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    let [key, conflict] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(key.kind, Kind::InvalidMapKey("example#Key".into()));
+    assert_eq!(key.primary.source, "invalid");
+    assert_eq!(&source[key.primary.span.clone()], "Key");
+    assert_eq!(assemble(&files).unwrap_err(), invalid_alone);
+    assert_eq!(conflict.kind, Kind::IncompatibleShape("example#Key".into()));
+    assert_eq!(conflict.primary.source, files[1].0);
+}
+
 #[test_case(false, false; "identifier first")]
 #[test_case(true, false; "identifier last")]
 #[test_case(false, true; "nested list first")]
@@ -2162,13 +2187,16 @@ fn diagnoses_conflicting_resource_elision_in_repeats(reverse: bool) {
     assert_eq!(error.related.as_ref().unwrap().source, "base");
 }
 
-#[test_case(false; "accepted ancestry first")]
-#[test_case(true; "rejected ancestry first")]
-fn unknown_ancestry_is_local_to_each_declarations_accepted_parents(reverse: bool) {
-    let base = parse_document(&format!(
-        "{HEADER}@mixin structure A with [Unknown] {{}}\nstructure B with [A] {{}}"
-    ))
-    .unwrap();
+const INDIRECT: &str = "@mixin structure A with [Unknown] {}\nstructure B with [A] {}";
+const UNRESOLVED: &str = "@mixin(localTraits: [Unknown]) structure A {}\n\
+    @mixin(localTraits: [Unknown]) union B {x: String}";
+
+#[test_case(false, INDIRECT; "accepted ancestry first")]
+#[test_case(true, INDIRECT; "rejected ancestry first")]
+#[test_case(false, UNRESOLVED; "same kind unresolved first")]
+#[test_case(true, UNRESOLVED; "wrong kind unresolved first")]
+fn unknown_ancestry_is_local_to_each_declarations_accepted_parents(reverse: bool, parents: &str) {
+    let base = parse_document(&format!("{HEADER}{parents}")).unwrap();
     let accepted = parse_document(&format!("{HEADER}structure S with [A] {{$x}}")).unwrap();
     let source = format!("{HEADER}structure S with [B] {{$x}}");
     let rejected = parse_document(&source).unwrap();
@@ -2189,6 +2217,43 @@ fn unknown_ancestry_is_local_to_each_declarations_accepted_parents(reverse: bool
     assert_eq!(error.primary.source, "rejected");
     assert_eq!(&source[error.primary.span.clone()], "$x");
     assert!(missing.next().is_none(), "{report:?}");
+}
+
+#[test_case(false, "Integer"; "matching ambiguous overrides forward")]
+#[test_case(true, "Integer"; "matching ambiguous overrides reverse")]
+#[test_case(false, "Boolean"; "different ambiguous overrides forward")]
+#[test_case(true, "Boolean"; "different ambiguous overrides reverse")]
+fn ambiguous_resource_overrides_preserve_both_targets(reverse: bool, property: &str) {
+    let base = parse_document(&format!(
+        "{HEADER}@mixin structure M {{id: Long}}\n\
+         resource R {{identifiers: {{id: String}} properties: {{id: Integer}}}}\n\
+         resource Q {{identifiers: {{id: String}} properties: {{id: {property}}}}}"
+    ))
+    .unwrap();
+    let r = parse_document(&format!("{HEADER}structure S for R with [M] {{$id}}")).unwrap();
+    let q = parse_document(&format!("{HEADER}structure S for Q with [M] {{$id}}")).unwrap();
+    let mut files = [("r", &r), ("q", &q), ("base", &base)];
+    if reverse {
+        files.swap(0, 1);
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, Kind::ConflictingElision { .. }))
+            .count(),
+        2,
+        "{report:?}"
+    );
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == Kind::IncompatibleShape("example#S".into())),
+        property != "Integer",
+        "{report:?}"
+    );
 }
 
 #[test]

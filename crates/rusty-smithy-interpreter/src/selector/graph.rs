@@ -332,7 +332,7 @@ impl<'a> Graph<'a> {
         reverse: bool,
         evidence: Evidence,
     ) -> bool {
-        evidence == Evidence::Possible
+        evidence.is_possible()
             || self.uncertain_edges.is_empty()
             || !self.uncertain_edges.contains(&if reverse {
                 (next, label, index)

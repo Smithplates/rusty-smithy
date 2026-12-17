@@ -236,6 +236,76 @@ string Text
     check_errors(&source, &errors);
 }
 
+#[test_case(
+    "service:not(:root(service -[operation]-> :is([trait|documentation])))",
+    true, false; "layered optional attribute"
+)]
+#[test_case(
+    "service:not(:root(service -[operation]-> :is([trait|documentation])))",
+    false, false; "unlayered optional attribute"
+)]
+#[test_case(
+    "service:not(:root(service -[operation]-> [trait|documentation]))",
+    true, false; "optional attribute without a union"
+)]
+#[test_case(
+    "service:not(:root(service -[operation]-> :is(:test([trait|documentation]))))",
+    true, false; "layered nested optional predicate"
+)]
+#[test_case(
+    "service:not(:root(service -[operation]-> :is(:topdown([trait|documentation]))))",
+    true, false; "layered topdown qualifier"
+)]
+#[test_case(
+    "service:is(:test(-[operation]-> operation):test(-[resource]-> string), :not(:root(service -[operation]-> :is(operation))))",
+    true, true; "layered negation still sees the excluded operation"
+)]
+fn unrelated_missing_error_preserves_ordinary_evidence(
+    selector: &str,
+    missing_error: bool,
+    rejected: bool,
+) {
+    let read = if missing_error {
+        "operation Read { errors: [Absent] }"
+    } else {
+        ""
+    };
+    let source = format!(
+        r#"$version: "2.0"
+namespace example
+@trait(selector: "{selector}") structure mark {{}}
+@mark service Api {{ operations: [Missing], resources: [Text] }}
+string Text
+{read}
+"#
+    );
+    let mut errors = Vec::new();
+    if missing_error {
+        errors.push((Kind::UnknownTarget("example#Absent".into()), "Absent"));
+    }
+    errors.extend([
+        missing_operation(),
+        (
+            Kind::InvalidRelationship {
+                property: "resources",
+                target: "example#Text".into(),
+            },
+            "Text",
+        ),
+    ]);
+    if rejected {
+        errors.push((
+            Kind::InvalidTraitTarget {
+                target: "example#Api".into(),
+                trait_id: "example#mark".into(),
+                selector: selector.into(),
+            },
+            "@mark",
+        ));
+    }
+    check_errors(&source, &errors);
+}
+
 #[test]
 fn same_selector_checks_placeholder_dependence_per_target() {
     let selector = "service:test(-[operation]-> operation) -[resource]-> string";

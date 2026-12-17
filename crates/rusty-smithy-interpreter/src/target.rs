@@ -113,11 +113,11 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         } else {
             file.state.scope().parents(shape, self.declarations)
         };
-        let (fields, aggregate, mut rejections) =
+        let (fields, mut aggregate, mut rejections) =
             self.resolve_members(file, &id, shape, (!first).then_some(&parents), diagnostics);
+        aggregate.file_index = file.file_index;
         let definition = match &shape.kind {
             ShapeKind::Resource(_) if first => {
-                let mut aggregate = aggregate;
                 aggregate.definition = Some((id, Origin::Named(NamedOrigin::new(shape))));
                 self.ordered.push((file.source, aggregate));
                 return;
@@ -161,7 +161,6 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             ShapeKind::Map { .. } => ResolvedShape::Map(fields),
             ShapeKind::Union { .. } => ResolvedShape::Union(fields),
         };
-        let mut aggregate = aggregate;
         // Reconciliation checks repeats after composition. Keep their inline
         // descendants in the ordinary aggregate traversal.
         if !first && is_indexed_declaration(self.declarations.get(&id), file.file_index, shape) {
@@ -169,13 +168,14 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 rejections,
                 id,
                 source: file.source,
+                file_index: file.file_index,
                 shape,
                 definition,
                 parents,
                 locations,
             });
         } else if first && let Entry::Vacant(entry) = self.model.shapes.entry(id) {
-            if self.has_repeats && rejections != Rejections::default() {
+            if rejections != Rejections::default() {
                 drop(self.rejections.insert(entry.key().clone(), rejections));
             }
             aggregate.definition =
@@ -194,7 +194,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
     ) -> (HashSet<&'a str>, bool) {
         let edges = mixins::distinct(parents, |p| self.cyclic_parents.contains(p));
         mixins::inherited_names(&edges, self.declarations, |parent, kind| {
-            mixins::accepts_parent(
+            mixins::parent_status(
                 id,
                 shape.kind.keyword(),
                 parent,
@@ -203,6 +203,26 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 self.exclusions,
             )
         })
+    }
+
+    fn record_missing_member(
+        &mut self,
+        id: &str,
+        name: &str,
+        target: &Target,
+        diagnostic: Option<&Diagnostic>,
+    ) {
+        if !matches!(target, Target::List { .. } | Target::Map { .. })
+            && let Some(Diagnostic {
+                kind: DiagnosticKind::UnknownTarget(missing),
+                ..
+            }) = diagnostic
+        {
+            let _ = self
+                .missing_members
+                .entry(format!("{id}${name}"))
+                .or_insert_with(|| missing.clone());
+        }
     }
 
     fn resolve_members(
@@ -217,8 +237,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
-        let is_mixed = !shape.mixins.is_empty()
-            && is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let indexed = is_indexed_declaration(self.declarations.get(id), file.file_index, shape);
+        let is_mixed = !shape.mixins.is_empty() && indexed;
         let repeat_names = parents
             .filter(|_| is_mixed && !members.is_empty())
             .map(|raw| self.repeated_inherited_names(file, id, shape, raw));
@@ -246,12 +266,11 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     inherited || unknown,
                     |target| {
                         if parents.is_none()
-                            && inherited
+                            && indexed
                             && !local_names.contains_key(name)
                             && let Some((&target, _)) = self.parents.get_key_value(target)
-                            && let Some((&owner, _)) = self.parents.get_key_value(id)
                         {
-                            let _ = self.candidates.insert((owner, name, target));
+                            let _ = self.candidates.insert((id.to_owned(), name, target));
                         }
                     },
                     diagnostics,
@@ -259,6 +278,13 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 let (target, rejected) = match result {
                     Elision::Resolved(id) => (id, false),
                     Elision::Inherited => (String::new(), false),
+                    Elision::Ambiguous(fields) => {
+                        if inherited && !local_names.contains_key(name) {
+                            let _ = rejections.ambiguous.insert(name.to_owned());
+                        }
+                        rejected_fields = fields;
+                        (String::new(), true)
+                    }
                     Elision::Failed(fields) => {
                         rejected_fields = fields;
                         (String::new(), true)
@@ -273,17 +299,8 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             } else {
                 self.resolve(file, &member.target, 0, diagnostics)
             };
-            if parents.is_none()
-                && !matches!(member.target, Target::List { .. } | Target::Map { .. })
-                && let Some(Diagnostic {
-                    kind: DiagnosticKind::UnknownTarget(target),
-                    ..
-                }) = diagnostics.get(start)
-            {
-                let _ = self
-                    .missing_members
-                    .entry(format!("{id}${name}"))
-                    .or_insert_with(|| target.clone());
+            if parents.is_none() {
+                self.record_missing_member(id, name, &member.target, diagnostics.get(start));
             }
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it
