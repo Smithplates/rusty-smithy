@@ -50,7 +50,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
         io_uses: &mut operation::IoUses,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let (fields, aggregate, rejected) = self.resolve_members(file, shape, diagnostics);
+        let (fields, aggregate) = self.resolve_members(file, shape, diagnostics);
         let definition = match &shape.kind {
             ShapeKind::Operation { properties, .. } => {
                 ResolvedShape::Operation(operation::resolve(
@@ -58,15 +58,13 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     file,
                     io_uses,
                     &mut |id, shape, diagnostics| {
-                        let (fields, aggregate, rejected) =
-                            self.resolve_members(file, shape, diagnostics);
+                        let (fields, aggregate) = self.resolve_members(file, shape, diagnostics);
                         self.insert_shape(
                             file,
                             id,
                             shape,
                             ResolvedShape::Structure(fields),
                             aggregate,
-                            rejected,
                         );
                     },
                     diagnostics,
@@ -88,7 +86,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 related: None,
             });
         }
-        self.insert_shape(file, id, shape, definition, aggregate, rejected);
+        self.insert_shape(file, id, shape, definition, aggregate);
     }
 
     fn insert_shape(
@@ -98,17 +96,14 @@ impl<'a, 'd> Resolver<'a, 'd> {
         shape: &'a Shape,
         definition: ResolvedShape,
         mut aggregate: Aggregate<'a>,
-        rejected: Vec<usize>,
     ) {
         // Only the indexed named definition is checked. Keep inline descendants
         // of duplicates for diagnostics.
         if is_indexed_declaration(self.declarations.get(&id), file.file_index, shape)
             && let Entry::Vacant(entry) = self.model.shapes.entry(id)
         {
-            aggregate.definition = Some((
-                entry.key().clone(),
-                Origin::Named(NamedOrigin::new(shape, rejected)),
-            ));
+            aggregate.definition =
+                Some((entry.key().clone(), Origin::Named(NamedOrigin::new(shape))));
             let _ = entry.insert(definition);
         }
         self.ordered.push((file.source, aggregate));
@@ -119,13 +114,12 @@ impl<'a, 'd> Resolver<'a, 'd> {
         file: &FileResolver<'_, 'a>,
         shape: &'a Shape,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> (Vec<ResolvedMember>, Aggregate<'a>, Vec<usize>) {
+    ) -> (Vec<ResolvedMember>, Aggregate<'a>) {
         let members = shape.kind.members();
         let mut fields = Vec::with_capacity(members.len());
         let mut aggregate = Aggregate::default();
-        let mut rejected = Vec::new();
         for (index, member) in members.iter().enumerate() {
-            let (target, is_rejected, inline) = if matches!(member.target, Target::EnumValue(_))
+            let (target, _, inline) = if matches!(member.target, Target::EnumValue(_))
                 && !matches!(shape.kind, ShapeKind::Enum { .. })
             {
                 // Preserve a malformed member without inventing a Unit edge.
@@ -134,15 +128,12 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 self.resolve(file, &member.target, 0, diagnostics)
             };
             aggregate.add_inline(index, inline);
-            if is_rejected {
-                rejected.push(index);
-            }
             fields.push(ResolvedMember {
                 name: member.name.value.clone(),
                 target,
             });
         }
-        (fields, aggregate, rejected)
+        (fields, aggregate)
     }
 
     fn reserve(

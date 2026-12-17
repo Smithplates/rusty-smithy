@@ -137,7 +137,9 @@ impl Applications {
                 continue;
             }
             // Numeric trait equality can discard the original spelling.
-            if id == ENUM_VALUE
+            let invalid = if id == defaults::ID {
+                defaults::check_number(&target, &value).map(|kind| (defaults::ID, kind))
+            } else if id == ENUM_VALUE
                 && let Some((root, _)) = target.split_once('$')
                 && let Some(declaration) = declarations.get(root)
                 && matches!(
@@ -147,8 +149,14 @@ impl Applications {
                         ..
                     }
                 )
-                && let Err(kind) = enums::integer_value(&target, Some(&value))
             {
+                enums::integer_value(&target, Some(&value))
+                    .err()
+                    .map(|kind| (ENUM_VALUE, kind))
+            } else {
+                None
+            };
+            if let Some((trait_id, kind)) = invalid {
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: location,
@@ -156,7 +164,7 @@ impl Applications {
                 });
                 let _ = self
                     .failed_values
-                    .entry(ENUM_VALUE)
+                    .entry(trait_id)
                     .or_default()
                     .insert(target);
                 continue;
@@ -185,10 +193,11 @@ impl Applications {
         mut self,
         enum_values: &mut BTreeMap<String, SourceRange>,
         mixin_locations: &mut BTreeMap<String, SourceRange>,
-    ) -> (BTreeMap<String, Traits>, defaults::Sources, HashSet<String>) {
+    ) -> (BTreeMap<String, Traits>, defaults::Sources) {
         let mut defaults = defaults::Sources {
             locations: BTreeMap::new(),
             unresolved: self.failed_values.remove(defaults::ID).unwrap_or_default(),
+            failed_enum_values: self.failed_values.remove(ENUM_VALUE).unwrap_or_default(),
         };
         let traits = self
             .values
@@ -213,11 +222,7 @@ impl Applications {
                 )
             })
             .collect();
-        (
-            traits,
-            defaults,
-            self.failed_values.remove(ENUM_VALUE).unwrap_or_default(),
-        )
+        (traits, defaults)
     }
 }
 

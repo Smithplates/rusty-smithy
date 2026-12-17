@@ -154,8 +154,8 @@ Java can also report a value conflict for such uses.
 Trait selectors and value constraints are deferred to #38.
 
 [JSON AST `apply`](https://smithy.io/2.0/spec/json-ast.html#ast-apply-type)
-entries use the same conflict rules. The decoder merges inline member values
-before external applications. Java uses JSON entry order; the specification
+entries use the same conflict rules. Rust and pinned Java merge inline and
+external applications in JSON entry order; the specification
 leaves concatenation order unspecified. Both serializers emit effective traits.
 
 - [IdlModelLoader](https://github.com/smithy-lang/smithy/blob/4a9450b5a32d46e16cec876c0c1c0ec0948d593a/smithy-model/src/main/java/software/amazon/smithy/model/loader/IdlModelLoader.java#L121-L140)

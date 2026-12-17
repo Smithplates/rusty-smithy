@@ -23,24 +23,14 @@ pub(super) enum Origin<'a> {
 pub(super) struct NamedOrigin<'a> {
     shape: &'a Shape,
     mixed_members: OnceCell<HashMap<&'a str, &'a Member>>,
-    rejected: Vec<usize>,
 }
 
 impl<'a> NamedOrigin<'a> {
-    pub(super) const fn new(shape: &'a Shape, rejected: Vec<usize>) -> Self {
+    pub(super) const fn new(shape: &'a Shape) -> Self {
         Self {
             shape,
             mixed_members: OnceCell::new(),
-            rejected,
         }
-    }
-
-    pub(super) fn is_rejected(&self, index: usize) -> bool {
-        self.rejected.binary_search(&index).is_ok()
-    }
-
-    pub(super) fn rejected(&self) -> &[usize] {
-        &self.rejected
     }
 
     fn local_member(&self, shape: &ResolvedShape, index: usize) -> Option<&'a Member> {
@@ -87,8 +77,7 @@ impl Aggregate<'_> {
         let Some((id, Origin::Named(origin))) = &mut self.definition else {
             return;
         };
-        if (self.inline.is_empty() && origin.rejected.is_empty()) || origin.shape.mixins.is_empty()
-        {
+        if self.inline.is_empty() || origin.shape.mixins.is_empty() {
             return;
         }
         let positions: HashMap<_, _> = shapes[id]
@@ -97,17 +86,11 @@ impl Aggregate<'_> {
             .enumerate()
             .map(|(i, member)| (member.name.as_str(), i))
             .collect();
-        for index in self
-            .inline
-            .iter_mut()
-            .map(|(index, _)| index)
-            .chain(&mut origin.rejected)
-        {
+        for (index, _) in &mut self.inline {
             let name = &origin.shape.kind.members()[*index].name.value;
             *index = positions[name.as_str()];
         }
         self.inline.sort_by_key(|(index, _)| *index);
-        origin.rejected.sort_unstable();
     }
 }
 
@@ -185,7 +168,7 @@ impl Model {
                 return Err(kind);
             }
         }
-        if let Some(id) = self.invalid_recursions(&HashMap::new()).first() {
+        if let Some(id) = self.invalid_recursions().first() {
             return Err(DiagnosticKind::InvalidRecursion((*id).to_owned()));
         }
         Ok(())
@@ -196,17 +179,7 @@ impl Model {
         aggregates: &[(&str, Aggregate<'_>)],
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        // Named members retain rejected IDs for local diagnostics, not graph edges.
-        let rejected_members = aggregates
-            .iter()
-            .filter_map(|(_, aggregate)| match &aggregate.definition {
-                Some((id, Origin::Named(origin))) if !origin.rejected.is_empty() => {
-                    Some((id.as_str(), origin.rejected.as_slice()))
-                }
-                _ => None,
-            })
-            .collect();
-        let recursive = self.invalid_recursions(&rejected_members);
+        let recursive = self.invalid_recursions();
         for (source, aggregate) in aggregates {
             self.check_aggregate(source, aggregate, &recursive, emit)?;
         }
@@ -318,8 +291,7 @@ impl Model {
             } else if !matches!(origin, Some(Origin::Inline { .. }))
                 && traits.is_some_and(|traits| traits.contains_key(DEFAULT))
                 && (!matches!(shape, ResolvedShape::Structure(_))
-                    || !matches!(origin, Some(Origin::Named(origin)) if origin.is_rejected(i))
-                        && self.is_invalid_structure_default_target(namespace, target))
+                    || self.is_invalid_structure_default_target(namespace, target))
             {
                 DiagnosticKind::InvalidDefaultTarget(format!("{id}${name}"))
             } else {
@@ -383,7 +355,7 @@ impl Model {
             .map(|_| target)
     }
 
-    fn invalid_recursions(&self, rejected_members: &HashMap<&str, &[usize]>) -> BTreeSet<&str> {
+    fn invalid_recursions(&self) -> BTreeSet<&str> {
         let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut remaining = HashMap::new();
         let mut pending_unions = BTreeSet::new();
@@ -391,8 +363,6 @@ impl Model {
         let mut terminating = Vec::new();
         'shapes: for (id, shape) in &self.shapes {
             let id = id.as_str();
-            let rejected = rejected_members.get(id).copied().unwrap_or_default();
-            let is_rejected = |index| rejected.binary_search(&index).is_ok();
             match shape {
                 ResolvedShape::List(fields) | ResolvedShape::Map(fields) => {
                     let name = if matches!(shape, ResolvedShape::List(_)) {
@@ -400,9 +370,7 @@ impl Model {
                     } else {
                         "value"
                     };
-                    if let Some((index, field)) =
-                        fields.iter().enumerate().find(|(_, m)| m.name == name)
-                        && !is_rejected(index)
+                    if let Some(field) = fields.iter().find(|m| m.name == name)
                         && matches!(
                             self.user_data_target(&field.target),
                             Some(ResolvedShape::List(_) | ResolvedShape::Map(_))
@@ -413,9 +381,8 @@ impl Model {
                 }
                 ResolvedShape::Structure(_) => {
                     let mut count = 0;
-                    for (index, (field, traits)) in self.members_with_traits(id, shape).enumerate()
-                    {
-                        if is_rejected(index) || !is_required(traits) {
+                    for (field, traits) in self.members_with_traits(id, shape) {
+                        if !is_required(traits) {
                             continue;
                         }
                         match self.user_data_target(&field.target) {
@@ -439,13 +406,11 @@ impl Model {
                     terminating.push(id);
                 }
                 ResolvedShape::Union(fields) => {
-                    for (index, field) in fields.iter().enumerate() {
-                        if is_rejected(index)
-                            || !matches!(
-                                self.user_data_target(&field.target),
-                                Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
-                            )
-                        {
+                    for field in fields {
+                        if !matches!(
+                            self.user_data_target(&field.target),
+                            Some(ResolvedShape::Union(_) | ResolvedShape::Structure(_))
+                        ) {
                             terminating.push(id);
                             continue 'shapes;
                         }

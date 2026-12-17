@@ -534,8 +534,7 @@ fn assemble_model<'d, E>(
     let effective = collect_applications(files, &mut file_state, &declarations, &order, &parents);
     let mut enum_values = BTreeMap::new();
     let mut mixin_locations = BTreeMap::new();
-    let (mut traits, defaults, failed_values) =
-        effective.finish(&mut enum_values, &mut mixin_locations);
+    let (mut traits, defaults) = effective.finish(&mut enum_values, &mut mixin_locations);
     let exclusions = mixins::mixin_exclusions(&traits, |id, kind| {
         emit(Diagnostic {
             kind,
@@ -584,8 +583,8 @@ fn assemble_model<'d, E>(
     for (_, aggregate) in &mut ordered {
         aggregate.align_members(&model.shapes);
     }
-    model.infer_enum_values(&failed_values);
-    model.check_enums(&ordered, &enum_values, &failed_values, emit)?;
+    model.infer_enum_values(&defaults.failed_enum_values);
+    model.check_enums(&ordered, &enum_values, &defaults.failed_enum_values, emit)?;
     model.check_aggregates(&ordered, emit)?;
     model.check_defaults(&ordered, &defaults, emit)?;
     model.metadata = metadata::assemble_metadata(files, &declarations, emit)?;
@@ -684,9 +683,12 @@ impl FileResolver<'_, '_> {
                 lookup_root(&text.value, self.namespace, self.declarations),
                 None,
             )
-        } else if is_inline_leaf && text.value.contains('$') {
-            // Inline leaves retain the import location even for a rejected member ID.
-            let (id, _, import) = shape_id::resolve(&text.value, self.scope(), self.declarations);
+        } else if is_inline_leaf && let Some((name, member)) = text.value.split_once('$') {
+            // Qualify the rejected ID and retain the import span without looking up the member.
+            let (mut id, _, import) =
+                resolve_relative_root(name, self.namespace, self.imports, self.declarations);
+            id.push('$');
+            id.push_str(member);
             (id, None, import)
         } else {
             resolve_relative_root(&text.value, self.namespace, self.imports, self.declarations)
