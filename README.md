@@ -182,6 +182,12 @@ same resolver. A missing import never falls back to a local or prelude shape.
 
 ## Exchange assembled models
 
+When upgrading hand-built models, add `..Model::default()` to struct literals
+to initialize the new `introduced_bindings` field. For models with mixins,
+start with local declarations and call `model.expand_mixins(&parents)?`.
+This records local service bindings and operation errors before inheritance.
+Setting `model.mixins` on already expanded shapes cannot recover that information.
+
 `Model::visit` lends metadata and all assembled shapes, including synthetic
 collections, to a fallible visitor. The writers in `rusty_smithy_serialization`
 use `Model::visit_introduced_bindings` to borrow local service bindings and
