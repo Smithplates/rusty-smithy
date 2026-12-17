@@ -1163,6 +1163,9 @@ impl Model {
         inheritance: &Inheritance<'_>,
         sources: &mut ValidationSources,
     ) {
+        if sources.io_uses.missing_errors.is_empty() && sources.missing_members.is_empty() {
+            return;
+        }
         for parent in &inheritance.parents {
             let base = &self.shapes[*parent];
             // Preserve unresolved edge identities for selectors only. Parents

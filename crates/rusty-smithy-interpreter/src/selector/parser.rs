@@ -404,7 +404,7 @@ impl PathKind {
                 Self::Text
             }
             (Self::Id | Self::Text | Self::Traits | Self::Length, Segment::Length) => Self::Length,
-            (Self::Text | Self::Length, Segment::First) => Self::Absent,
+            (Self::Text | Self::Length, _) => Self::Absent,
             (Self::Dynamic | Self::Absent, _) => self,
             _ => return None,
         })
