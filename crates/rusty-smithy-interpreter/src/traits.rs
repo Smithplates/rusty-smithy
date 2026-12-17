@@ -481,7 +481,7 @@ fn check_before_merge(
     id: &str,
     target: &str,
     value: Option<&Value>,
-    declarations: &Declarations<'_>,
+    (declarations, file): (&Declarations<'_>, usize),
 ) -> Option<Kind> {
     match id {
         IDX if matches!(value, Some(Value::Number(text)) if !is_valid_number(text)) => {
@@ -492,7 +492,7 @@ fn check_before_merge(
             let member_shape = target
                 .split_once('$')
                 .and_then(|(root, _)| declarations.get(root))
-                .map(|declaration| &declaration.shape.kind);
+                .map(|declaration| &declaration.shape_for(Some(file)).kind);
             match member_shape {
                 Some(ShapeKind::Enum { kind, .. }) => {
                     enums::wire_key(*kind, target, Some(value?)).err()
@@ -502,6 +502,38 @@ fn check_before_merge(
         }
         _ => None,
     }
+}
+
+fn record_local_enum_wire(
+    application: &Application,
+    file: usize,
+    declarations: &Declarations<'_>,
+    wires: &mut enums::LocalWires,
+) -> bool {
+    if application.id != ENUM_VALUE {
+        return false;
+    }
+    let Some(declaration) = application
+        .target
+        .split_once('$')
+        .and_then(|(root, _)| declarations.get(root))
+        .filter(|declaration| declaration.has_kind_conflict)
+    else {
+        return false;
+    };
+    let occurrence = declaration.in_file(file);
+    if occurrence.is_none_or(|shape| matches!(shape.kind, ShapeKind::Enum { .. })) {
+        wires.record(
+            occurrence.map(|_| file),
+            &application.target,
+            match &application.value {
+                ApplicationValue::Complete(value) => Some(value),
+                ApplicationValue::Partial(_) | ApplicationValue::Failed => None,
+            },
+        );
+    }
+    // A wire for a different kind must stay out of the merged traits.
+    occurrence.is_some_and(|shape| shape.kind.keyword() != declaration.shape.kind.keyword())
 }
 
 impl Applications {
@@ -808,17 +840,26 @@ impl Applications {
             if application.is_user_trait_reference && !is_trait(&application.id) {
                 continue;
             }
+            let local_only_wire = record_local_enum_wire(
+                &application,
+                file_index,
+                declarations,
+                &mut sources.defaults.enum_wires,
+            );
             if let Some(kind) = check_before_merge(
                 &application.id,
                 &application.target,
                 application.value.known_root(),
-                declarations,
+                (declarations, file_index),
             ) {
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: application.location.clone(),
                     related: None,
                 });
+                if local_only_wire {
+                    continue;
+                }
                 // Partial containers still contribute settled paths. A rejected
                 // complete wire cannot settle them or displace a valid assignment.
                 if matches!(application.value, ApplicationValue::Complete(_)) {
@@ -829,6 +870,9 @@ impl Applications {
                     }
                     continue;
                 }
+            }
+            if local_only_wire {
+                continue;
             }
             self.record_evidence(&mut application, file_index, sources, diagnostics);
             let Application {
