@@ -827,23 +827,19 @@ impl<'a> Parser<'a> {
         let mut recoverable = duplicate;
         let value = self.parse_control_delimiter().and_then(|()| {
             let end = self.current.span.end;
-            // Only defer a malformed number if it is the entire value.
-            let bounded_number = self.current.kind == Kind::Invalid
-                && matches!(self.text().as_bytes().first(), Some(b'-' | b'0'..=b'9'))
-                && self
-                    .require_statement_end_at(&next_token(
-                        self.source,
-                        end,
-                        self.supports_2_1_syntax(),
-                    ))
-                    .is_ok();
-            // An unterminated quote consumes the rest of the source.
-            if matches!(self.current.kind, Kind::Quoted | Kind::TextBlock)
-                || bounded_number
-                || (self.current.kind == Kind::Invalid
-                    && end < self.source.len()
-                    && self.text().starts_with('"'))
-            {
+            // Unterminated quotes consume the rest of the source. Other
+            // invalid tokens must occupy the entire value to be recoverable.
+            let bounded_invalid = self.current.kind == Kind::Invalid
+                && end < self.source.len()
+                && (self.text().starts_with('"')
+                    || self
+                        .require_statement_end_at(&next_token(
+                            self.source,
+                            end,
+                            self.supports_2_1_syntax(),
+                        ))
+                        .is_ok());
+            if matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) || bounded_invalid {
                 recovery_start = end;
                 recoverable = true;
             } else if self.current.kind.is_statement_end()

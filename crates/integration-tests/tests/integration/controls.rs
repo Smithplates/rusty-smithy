@@ -379,6 +379,9 @@ fn ordinary_control_recovery_bounds_container_depth(depth: usize, message: &str,
 #[test_case("$x:#re\"ok\"\n$y: // empty\r\n", "2", 15..23, "expected node value"; "empty value before comment and bare major")]
 #[test_case("$x:#re\"ok\"\n$y:\t\r\n$z:true\n", "2", 15..17, "expected node value"; "empty value before CRLF and valid control")]
 #[test_case("$x:#re\"ok\"\n$y:/// doc\n", "2.1", 14..21, "expected node value"; "empty value before documentation")]
+#[test_case("$x:#re\"ok\"\n$y:!\n", "2.1", 14..15, "expected node value"; "invalid punctuation before explicit minor")]
+#[test_case("$x:#re\"ok\"\n$y:é // invalid\r\n", "2", 14..16, "expected node value"; "invalid multibyte token before bare major")]
+#[test_case("$x:#re\"ok\"\n$y:___\n", "2", 14..17, "expected node value"; "invalid identifier before bare major")]
 fn diagnostic_survives_control_value_recovery(
     controls: &str,
     version: &str,
@@ -629,6 +632,9 @@ fn duplicate_recovery_does_not_promote_version_text_in_a_block(delimiter: &str) 
 #[test_case("$x:#re\"ok\"\n$y:\n$z:01\n"; "empty value then invalid number")]
 #[test_case("$x:#re\"ok\"\n$z:01\n$y:\n"; "invalid number then empty value")]
 #[test_case("$x:#re\"ok\"\n$y: $z:true\n"; "same-line control is not an empty value boundary")]
+#[test_case("$x:#re\"ok\"\n$y:! $z:true\n"; "same-line control after invalid punctuation")]
+#[test_case("$x:#re\"ok\"\n$y:!\n$z:é\n"; "unrelated second invalid token")]
+#[test_case("$x:#re\"ok\"\n$y:! true\n"; "invalid punctuation is not the entire value")]
 #[test_case("$x: #re \"ok\"\n$x: [01\n"; "unclosed duplicate body")]
 #[test_case("$x: #re \"ok\"\n$x: [01}\n"; "mismatched duplicate delimiters")]
 #[test_case("$x: #re \"ok\"\n$x true $other: 1\n"; "same-line control after missing colon")]
