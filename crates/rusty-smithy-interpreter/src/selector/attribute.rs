@@ -96,7 +96,10 @@ impl Part<'_> {
             (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
-            (Self::RequiredTrait(id), Segment::Keys) => out.push(Self::Id(id)),
+            (Self::RequiredTrait(id), Segment::Keys) => {
+                // Additional keys may be present and can sort before this ID.
+                out.extend([Self::Unavailable, Self::Id(id)]);
+            }
             (Self::RequiredTrait(id), Key(name)) => {
                 if id != name && id.strip_prefix("smithy.api#") != Some(name) {
                     out.push(Self::Unavailable);
@@ -359,42 +362,23 @@ impl Operand<'_> {
 impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
         let mut values = self.values.iter().filter_map(|value| value.resolve(scope));
-        if self.operator == "!=" && matches!(lhs.parts.as_slice(), [Part::PositiveLength]) {
-            // A single count cannot equal two distinct alternatives.
-            let mut first = None;
-            return values.any(|rhs| {
-                rhs.parts.iter().any(|part| {
-                    let Some(text) = part.text(self.insensitive) else {
-                        return false;
-                    };
-                    if let Some(previous) = &first {
-                        return previous != &text;
-                    }
-                    first = Some(text.into_owned());
-                    compare(&Part::PositiveLength, part, "!=", self.insensitive)
-                })
-            });
+        if self.operator == "!=" {
+            let has_positive_length = lhs
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::PositiveLength));
+            if lhs.projected || has_positive_length {
+                return self.matches_inequality(lhs, values, has_positive_length);
+            }
         }
-        if matches!(self.operator, "=" | "!=")
+        if self.operator == "="
             && let Some(left) = lhs.index(self.insensitive)
         {
-            // With two distinct texts, at least one differs from any right text.
-            let count = left.distinct_text_count();
-            if count == 0 {
-                return false;
-            }
-            return values.any(|value| {
-                value
-                    .parts
+            return values.any(|rhs| {
+                rhs.parts
                     .iter()
                     .filter_map(|part| part.text(self.insensitive))
-                    .any(|text| {
-                        if self.operator == "=" {
-                            left.0.contains(&Some(text))
-                        } else {
-                            count > 1 || !left.0.contains(&Some(text))
-                        }
-                    })
+                    .any(|text| left.0.contains(&Some(text)))
             });
         }
         if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
@@ -434,6 +418,55 @@ impl Comparison<'_> {
             }),
         })
     }
+
+    fn matches_inequality<'a>(
+        &self,
+        lhs: &Resolved<'_>,
+        mut values: impl Iterator<Item = Resolved<'a>>,
+        has_positive_length: bool,
+    ) -> bool {
+        let left = lhs.index(self.insensitive);
+        let count = left
+            .as_ref()
+            .map_or(0, ProjectionIndex::distinct_text_count);
+        if count == 0 && !has_positive_length {
+            return false;
+        }
+        let mut first = None;
+        let mut differs_from_positive_length = None;
+        values.any(|rhs| {
+            rhs.parts.iter().any(|part| {
+                if matches!(part, Part::PositiveLength) {
+                    return *differs_from_positive_length.get_or_insert_with(|| {
+                        count > 1
+                            || left.as_ref().is_some_and(|index| {
+                                index
+                                    .0
+                                    .iter()
+                                    .flatten()
+                                    .any(|text| !is_positive_length_text(text))
+                            })
+                    });
+                }
+                let Some(text) = part.text(self.insensitive) else {
+                    return false;
+                };
+                // An exact value cannot equal two distinct texts.
+                count > 1
+                    || (has_positive_length
+                        && (!is_positive_length_text(&text)
+                            || first.get_or_insert_with(|| text.to_string()) != text.as_ref()))
+                    || (count == 1
+                        && left
+                            .as_ref()
+                            .is_some_and(|index| !index.0.contains(&Some(text))))
+            })
+        })
+    }
+}
+
+fn is_positive_length_text(text: &str) -> bool {
+    matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
@@ -447,9 +480,9 @@ fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> boo
     if operator == "!="
         && let (Part::PositiveLength, other) | (other, Part::PositiveLength) = (a, b)
     {
-        return other.text(insensitive).is_some_and(|text| {
-            !matches!(text.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
-        });
+        return other
+            .text(insensitive)
+            .is_some_and(|text| !is_positive_length_text(&text));
     }
     if matches!(operator, "<" | "<=" | ">" | ">=") {
         let (Some(left), Some(right)) = (a.number(), b.number()) else {

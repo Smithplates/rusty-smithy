@@ -27,8 +27,7 @@ impl Step<'_> {
 
 type Bindings<'a> = BTreeMap<&'a str, Rc<Matches>>;
 
-// Keep recurring inputs even when siblings alternate writes. Once full,
-// evaluate new states normally rather than retaining every combination.
+// Bound remembered effects; an input can depend on many binding combinations.
 const MAX_EFFECTS: usize = 64;
 
 struct BindingEffect<'a> {
@@ -60,7 +59,7 @@ pub(super) struct Context<'a> {
     bindings: Rc<Bindings<'a>>,
     writes: usize,
     // Predicate addresses are stable for the lifetime of the borrowed selector.
-    predicates: BTreeMap<*const Predicate<'a>, Vec<PredicateEffect<'a>>>,
+    predicates: BTreeMap<*const Predicate<'a>, VecDeque<PredicateEffect<'a>>>,
 }
 
 // A union branch or recursive argument returns to its suspended producer.
@@ -245,13 +244,16 @@ impl<'a> Context<'a> {
         let generation = self.writes;
         arg.cached(i, generation, || {
             let key = std::ptr::from_ref(arg);
-            if let Some(effect) = self.predicates.get(&key).and_then(|effects| {
-                effects.iter().find(|effect| {
+            if let Some(effects) = self.predicates.get_mut(&key)
+                && let Some(index) = effects.iter().rposition(|effect| {
                     effect.input == i
                         && effect.bindings.replay(&mut self.bindings, &mut self.writes)
                 })
-            }) {
-                return (effect.matched, self.writes == generation);
+                && let Some(effect) = effects.remove(index)
+            {
+                let matched = effect.matched;
+                effects.push_back(effect);
+                return (matched, self.writes == generation);
             }
             let before = Rc::clone(&self.bindings);
             let graph = self.graph;
@@ -265,16 +267,17 @@ impl<'a> Context<'a> {
             });
             if self.writes != generation {
                 let effects = self.predicates.entry(key).or_default();
-                if effects.len() < MAX_EFFECTS {
-                    effects.push(PredicateEffect {
-                        input: i,
-                        bindings: BindingEffect {
-                            before,
-                            after: Rc::clone(&self.bindings),
-                        },
-                        matched,
-                    });
+                if effects.len() == MAX_EFFECTS {
+                    drop(effects.pop_front());
                 }
+                effects.push_back(PredicateEffect {
+                    input: i,
+                    bindings: BindingEffect {
+                        before,
+                        after: Rc::clone(&self.bindings),
+                    },
+                    matched,
+                });
             }
             (matched, self.writes == generation)
         })

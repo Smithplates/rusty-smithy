@@ -255,6 +255,64 @@ fn mixed_target_projection(assertion: &str, rejected: bool) {
     );
 }
 
+#[test_case("[var|e|trait|(length) != 0]", false; "projected count retains its lower bound")]
+#[test_case("[var|e|trait|(length) > 0]", false; "projected ordering uses its lower bound")]
+#[test_case("[@var|e: @{trait|(length)} != 0]", false; "scoped count retains its lower bound")]
+#[test_case("[@: 0 != @{var|e|trait|(length)}]", false; "right projected count retains its lower bound")]
+#[test_case("[@: @{var|input|trait|(length)} != @{var|e|trait|(length)}]", false; "two projections retain the right lower bound")]
+fn projected_missing_error_count(assertion: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!(
+            "operation $e(-[input,error]->) $input(-[input]->) [var|e|id|name=Missing] {assertion}"
+        ),
+        "structure Input {}\n@mark operation S { input: Input, errors: [Missing] }",
+        None,
+        rejected,
+    );
+}
+
+#[test_case("1", true; "lower bound cannot distinguish a possible count")]
+#[test_case("1, 2", false; "distinct alternatives cover every positive count")]
+#[test_case("1, 0", false; "later alternative is outside the lower bound")]
+fn projected_required_trait_count_inequality(alternatives: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("operation $e(-[error]->) [var|e|trait|(length) != {alternatives}]"),
+        "@mark operation S { errors: [Missing] }",
+        None,
+        rejected,
+    );
+}
+
+const ERROR_KEY_SCOPE: &str = "operation $e(-[error]->) $known(:root([id=example#OnlyError]))";
+const ERROR_KEY_COMPARISON: &str = "[@: @{var|e|trait|(keys)} {=} @{var|known|trait|(keys)}]";
+
+#[test_case("[var|e|trait|(keys) = smithy.api#error]", false; "required key witnesses scalar equality")]
+#[test_case("[var|e|trait|(keys)|name = error]", false; "required key retains ID properties")]
+#[test_case("[var|e|trait|(keys)|(first) = smithy.api#error]", true; "required key need not be first")]
+#[test_case(ERROR_KEY_COMPARISON, true; "unknown additional trait keys prevent exact set equality")]
+fn missing_error_trait_keys(assertion: &str, rejected: bool) {
+    check_incomplete_relationship(
+        &format!("{ERROR_KEY_SCOPE} {assertion}"),
+        "@error(\"client\") structure OnlyError {}\n@mark operation S { errors: [Missing] }",
+        None,
+        rejected,
+    );
+}
+
+#[test_case("", None; "resolved singleton keys match")]
+#[test_case("@sensitive", Some("example#S"); "resolved extra key breaks equality")]
+fn resolved_error_trait_key_sets(extra: &str, rejected: Option<&str>) {
+    check_marked_selector(
+        &format!("{ERROR_KEY_SCOPE} {ERROR_KEY_COMPARISON}"),
+        &format!(
+            "@error(\"client\") structure OnlyError {{}}\n\
+             @error(\"client\") {extra} structure Failure {{}}\n\
+             @mark operation S {{ errors: [Failure] }}"
+        ),
+        rejected,
+    );
+}
+
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Missing }", false; "compatible input and member share the missing structure")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: Other }", true; "different missing IDs are disconnected")]
 #[test_case("operation -[input]-> structure < member", "operation Go { input: example#Missing }", false; "absolute and relative references share the missing ID")]
@@ -1142,6 +1200,32 @@ fn nested_failed_predicates_restore_last_member(depth: usize) {
     check_marked_selector(
         &format!("structure $x(> member) :not({nested}) [var|s|id|member=b]"),
         "@mark structure A { a: String, b: String }",
+        None,
+    );
+}
+
+#[test_case(32; "first sixty four predicate effects")]
+#[test_case(33; "recurring states after saturation")]
+#[test_case(128; "repeat eviction preserves final writes")]
+fn nested_failed_predicates_reuse_late_effects(members: usize) {
+    let mut body = String::from("@mark structure A {\n");
+    for i in 0..members {
+        writeln!(body, "m{i:03}: String").unwrap();
+    }
+    body.push('}');
+    let depth = 26;
+    let nested = format!(
+        "{}integer{}",
+        ":test(${x} $s(*) ".repeat(depth),
+        ")".repeat(depth)
+    );
+    check_marked_selector(
+        &format!(
+            "structure $x(> member [id|member=m000,m001]) \
+             :not(> member $m(*) {nested}) [var|s|id|member=m001] [var|m|id|member=m{:03}]",
+            members - 1
+        ),
+        &body,
         None,
     );
 }
