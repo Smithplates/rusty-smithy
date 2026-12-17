@@ -168,6 +168,10 @@ The required trait rules out counts `< 1`, `<= 0` and `= 0`
 without fixing the count. Java accepts all three negations on errors with
 one or two traits. `[trait|error|(length)|(length)=1]` matches both values:
 the decimal text `6` has one digit. Java rejects `=6` at the second length.
+Java `4a9450b` accepts `operation:test(-[error]-> [trait|(keys)|name|missing ?= false])`
+for client and server errors with `@documentation`, also with `namespace`
+instead of `name`. It rejects `?= true` for `name`. Additional trait keys
+cannot supply fields on either scalar, even during Rust recovery.
 
 Recovery does not search every model repair, infer missing attribute
 values, or start selectors at placeholders. Pinned Java skips some independent
@@ -302,6 +306,29 @@ With `errors: [A, B]`, Java reports two unresolved references for
 `operation $a(-[error]-> [id|name=A]) $b(-[error]-> [id|name=B]) :not([var|a|trait|error=client] [var|b|trait|error=server] $x(*))`.
 Rust also rejects the target: A and B can differ. Capturing A twice
 instead rules out the mixed choice.
+
+Java `4a9450b` reports only `Target.UnresolvedShape` for the following
+cases. Rust agrees on the first two:
+
+- `operation $s(*) :not(:not(${s}))` on `@mark operation S {}` with
+  `operation Other { errors: [Missing] }`.
+- `operation :not(:root(operation -[error]-> [trait|error=client]) $x(*) [trait|error=server])`
+  on `@mark operation S { errors: [Missing] }`. The same endpoint cannot
+  be both client and server.
+- On that same operation, Rust also reports `InvalidTraitTarget` for
+  `operation $e(-[error]-> [trait|error=client])` followed by `:not(${e})`
+  or `[var|e ?= false]`, and for `operation :not($e(-[error]-> [trait|error=client]) ${e})`.
+  Possible membership prevents proving absence. With `Missing` resolved,
+  both implementations reject these selectors for client and accept for server.
+
+Java `4a9450b` also reports only `Target.UnresolvedShape` for these two
+selectors on the same operation:
+
+- `operation :not(:root(operation $e(-[error]-> [trait|error=client]) ${e}) $x(*) [trait|error=server])`
+  Rust agrees. The capture emits only clients. Both accept either resolution.
+- `operation $e(-[error]-> [trait|error=client]) :topdown(*, ${e})`
+  Rust also reports `InvalidTraitTarget` because a client could disqualify
+  the operation. Both reject a resolved client and accept a resolved server.
 
 The [named probes](../../tests/integration/selectors.rs) use this body
 under `$version: "2.0"` and `namespace example`:
