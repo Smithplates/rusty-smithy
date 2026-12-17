@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
-use rusty_smithy_ast::Shape;
+use rusty_smithy_ast::{Shape, ShapeKind};
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, FileResolver, Model, ResolvedResource, ResolvedShape,
@@ -146,7 +146,6 @@ impl FileResolver<'_, '_> {
     pub(super) fn binding<'a>(
         &self,
         shape: &'a Shape,
-        model: &Model,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Binding<'a> {
         let Some(binding) = &shape.resource else {
@@ -158,7 +157,12 @@ impl FileResolver<'_, '_> {
         let definition = self.declarations.get(&id);
         let kind = if self.has_trait(&id, mixins::MIXIN) {
             Kind::MixinTarget(id)
-        } else if matches!(model.shapes.get(&id), Some(ResolvedShape::Resource(_))) {
+        } else if definition.is_some_and(|d| {
+            matches!(
+                d.in_file(self.file_index).unwrap_or(d.shape).kind,
+                ShapeKind::Resource(_)
+            )
+        }) {
             if !self.is_private_from(&id, self.state.namespace) {
                 return Binding::Resource(id, &text.span);
             }
@@ -209,10 +213,10 @@ impl FileResolver<'_, '_> {
         })
     }
 
-    pub(super) fn elide(
+    pub(super) fn elide<'a>(
         &self,
         binding: &Binding<'_>,
-        model: &Model,
+        resource: impl FnOnce(&str) -> Option<&'a ResolvedShape>,
         (name, span): (&str, &Range<usize>),
         inherited: bool,
         mut participate: impl FnMut(&str),
@@ -230,11 +234,11 @@ impl FileResolver<'_, '_> {
             Binding::Invalid => return Elision::Failed(Vec::new()),
             Binding::Unbound => {}
             Binding::Resource(id, reference) => {
-                let ResolvedShape::Resource(ResolvedResource {
+                let Some(ResolvedShape::Resource(ResolvedResource {
                     identifiers,
                     properties,
                     ..
-                }) = &model.shapes[id]
+                })) = resource(id)
                 else {
                     return Elision::Failed(Vec::new());
                 };

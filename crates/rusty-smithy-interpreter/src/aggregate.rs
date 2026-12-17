@@ -7,7 +7,8 @@ use rusty_smithy_ast::{Member, Shape, SimpleType, Target};
 use crate::graph::add_cycles;
 use crate::shape_id::root_case_collision;
 use crate::{
-    Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits, UNIT, prelude,
+    Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, SourceRange, Traits,
+    UNIT, prelude,
 };
 
 use crate::defaults::ID as DEFAULT;
@@ -23,6 +24,7 @@ pub(super) enum Origin<'a> {
         target: &'a Target,
         span: &'a std::ops::Range<usize>,
         rejected: Option<ResolvedShape>,
+        reused: bool,
     },
 }
 
@@ -110,6 +112,56 @@ enum Position {
 
 pub(super) type MemberCaseConflicts<'a> = BTreeMap<&'a str, BTreeSet<usize>>;
 
+#[derive(Clone, Copy)]
+pub(super) enum MapKeys<'a, 'd> {
+    Model,
+    Local(&'a Declarations<'d>, usize),
+    Witness(&'a Declarations<'d>, usize),
+    Skip,
+}
+
+impl<'a, 'd> MapKeys<'a, 'd> {
+    pub(super) fn for_file(
+        (declarations, selected): (&'a Declarations<'d>, Option<&[bool]>),
+        file: usize,
+    ) -> Self {
+        match selected {
+            None => Self::Local(declarations, file),
+            Some(files) if files[file] => Self::Witness(declarations, file),
+            Some(_) => Self::Skip,
+        }
+    }
+
+    fn target_kind(
+        self,
+        target: &str,
+        syntax: Option<&Target>,
+        model_kind: impl FnOnce() -> Option<&'static str>,
+    ) -> Option<&'static str> {
+        let (declarations, file, witness) = match self {
+            Self::Model => return model_kind(),
+            Self::Local(declarations, file) => (declarations, file, false),
+            Self::Witness(declarations, file) => (declarations, file, true),
+            Self::Skip => return None,
+        };
+        if let Some(declaration) = declarations.get(target)
+            && declaration.has_kind_conflict
+        {
+            // A direct key and its target declaration in one document need no
+            // graph selection. Inherited or external targets still do.
+            let local = matches!(syntax, Some(Target::Absolute(_) | Target::Relative(_)))
+                .then(|| declaration.in_file(file))
+                .flatten();
+            return match (local, witness) {
+                (Some(shape), false) => model_kind().map(|_| shape.kind.keyword()),
+                (None, true) => model_kind(),
+                _ => None,
+            };
+        }
+        model_kind()
+    }
+}
+
 impl ResolvedShape {
     const fn collection_member_names(&self) -> &'static [&'static str] {
         match self {
@@ -194,7 +246,7 @@ impl Model {
                 return Err(DiagnosticKind::ShapeCaseCollision(id.clone(), previous));
             }
             if let Some((_, kind)) = self
-                .aggregate_errors(id, &self.shapes[id], None, true, true)
+                .aggregate_errors(id, &self.shapes[id], None, true, MapKeys::Model)
                 .into_iter()
                 .next()
             {
@@ -211,7 +263,7 @@ impl Model {
         &self,
         aggregates: &'a [(&str, Aggregate<'_>)],
         defaults: &crate::defaults::Sources,
-        selected: Option<&[bool]>,
+        declarations: (&Declarations<'_>, Option<&[bool]>),
         emit: &mut Emit<'_, E>,
     ) -> Result<MemberCaseConflicts<'a>, E> {
         let recursive = self.invalid_recursions(&defaults.incomplete_mixins);
@@ -220,7 +272,7 @@ impl Model {
             self.check_aggregate(
                 (
                     source,
-                    selected.is_none_or(|files| files[aggregate.file_index]),
+                    MapKeys::for_file(declarations, aggregate.file_index),
                 ),
                 aggregate,
                 &recursive,
@@ -234,14 +286,14 @@ impl Model {
 
     fn check_aggregate<'a, E>(
         &self,
-        file: (&str, bool),
+        file: (&str, MapKeys<'_, '_>),
         aggregate: &'a Aggregate<'_>,
         recursive: &BTreeSet<&str>,
         defaults: &crate::defaults::Sources,
         case_conflicts: &mut MemberCaseConflicts<'a>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        let (source, check_map_keys) = file;
+        let (source, map_keys) = file;
         let mut inline = aggregate.inline.iter().peekable();
         if let Some((id, origin)) = &aggregate.definition {
             let rejected = match origin {
@@ -254,9 +306,12 @@ impl Model {
                 shape,
                 Some(origin),
                 !defaults.incomplete_mixins.contains(id),
-                check_map_keys,
+                map_keys,
             );
-            if rejected.is_none() && recursive.contains(id.as_str()) {
+            if matches!(origin, Origin::Inline { reused: true, .. }) {
+                // Interning retains one graph shape, but each map key has a source.
+                errors.retain(|(_, kind)| matches!(kind, DiagnosticKind::InvalidMapKey(_)));
+            } else if rejected.is_none() && recursive.contains(id.as_str()) {
                 errors.push((Position::End, DiagnosticKind::InvalidRecursion(id.clone())));
             }
             for (position, kind) in errors {
@@ -313,13 +368,13 @@ impl Model {
         id: &str,
         definition: &ResolvedShape,
         (source, shape): (&str, &Shape),
-        (complete, check_map_keys): (bool, bool),
+        (complete, map_keys): (bool, MapKeys<'_, '_>),
         defaults: &crate::defaults::Sources,
         findings: &mut Vec<Diagnostic>,
     ) {
         let origin = Origin::Named(NamedOrigin::new(shape));
         for (position, kind) in
-            self.aggregate_errors(id, definition, Some(&origin), complete, check_map_keys)
+            self.aggregate_errors(id, definition, Some(&origin), complete, map_keys)
         {
             let related = match &kind {
                 // Resolution and cross-declaration comparison already link these spans.
@@ -343,7 +398,7 @@ impl Model {
         shape: &ResolvedShape,
         origin: Option<&Origin<'_>>,
         has_complete_members: bool,
-        check_map_keys: bool,
+        map_keys: MapKeys<'_, '_>,
     ) -> Vec<(Position, DiagnosticKind)> {
         let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
         let mut errors = Vec::new();
@@ -398,12 +453,13 @@ impl Model {
                 DiagnosticKind::UnexpectedMember(format!("{id}${name}"))
             } else if shape.is_invalid_unit_target(target) {
                 DiagnosticKind::UnitTarget(format!("{id}${name}"))
-            } else if check_map_keys
+            } else if !matches!(map_keys, MapKeys::Skip)
                 && shape.is_map_key(name)
                 && let Some(non_string) = self.non_string_target(
                     namespace,
                     target,
                     origin.and_then(|o| o.member_target(shape, i)),
+                    map_keys,
                 )
             {
                 DiagnosticKind::InvalidMapKey(non_string.to_owned())
@@ -503,6 +559,7 @@ impl Model {
         namespace: &str,
         target: &'target str,
         syntax: Option<&Target>,
+        map_keys: MapKeys<'_, '_>,
     ) -> Option<&'target str> {
         if target.is_empty() {
             // A failed collection still has a known type even without a graph edge.
@@ -512,7 +569,10 @@ impl Model {
                 _ => None,
             };
         }
-        self.member_target_kind(namespace, target)
+        map_keys
+            .target_kind(target, syntax, || {
+                self.member_target_kind(namespace, target)
+            })
             .filter(|kind| !is_string_kind(kind))
             .map(|_| target)
     }
