@@ -59,7 +59,7 @@ impl Model {
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
         let defaults = &sources.defaults;
-        let mut cache = schema::ValidationCache::for_assembly(self, sources);
+        let mut cache = schema::ValidationCache::for_assembly(sources);
         for (source, aggregate) in ordered {
             let Some((root, Origin::Named(origin))) = &aggregate.definition else {
                 continue;
@@ -227,12 +227,14 @@ impl Model {
                 id.to_owned(),
             )));
         }
-        let member = (id != target).then(|| self.schema_traits(id));
-        let target = self.schema_traits(target);
+        let member =
+            (id != target).then(|| (self.schema_traits(id), cache.has_incomplete_enum(id)));
+        let target = (
+            self.schema_traits(target),
+            cache.has_incomplete_enum(target),
+        );
         let error = schema::constraint_error(self, cache, keyword, value, |key| {
-            member
-                .and_then(|traits| traits.get(key))
-                .or_else(|| target.get(key))
+            schema::effective_constraint(key, member, target)
         })?;
         if matches!(error, schema::ConstraintError::InvalidBlobEncoding)
             || matches!(value, Value::Number(number) if metadata::compare_numbers(number, "0").is_eq())

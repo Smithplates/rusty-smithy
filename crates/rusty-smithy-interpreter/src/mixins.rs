@@ -23,7 +23,7 @@ pub(super) type Exclusions = HashMap<String, Option<HashSet<String>>>;
 type InheritedTraits<'a> = BTreeMap<&'a str, Option<Candidate<'a>>>;
 
 struct Candidate<'a> {
-    value: &'a Value,
+    value: Option<&'a Value>,
     location: Option<&'a Origin>,
     incomplete: bool,
 }
@@ -1251,15 +1251,15 @@ impl InheritedApplications {
                 .or_default()
                 .extend(self.locations);
         }
-        if self.values.is_empty() {
-            return;
-        }
         if !self.incomplete.is_empty() {
             sources
                 .incomplete_arrays
                 .entry(target.clone())
                 .or_default()
-                .extend(self.incomplete);
+                .extend(self.incomplete.into_iter().map(|id| (id, None)));
+        }
+        if self.values.is_empty() {
+            return;
         }
         traits.entry(target).or_default().extend(self.values);
     }
@@ -1292,7 +1292,13 @@ fn resolve_inherited_traits(
     }
     let mut applications = InheritedApplications::default();
     for (id, candidate) in inherited {
-        if sources.is_disputed(target, id) {
+        if sources.is_disputed(target, id)
+            || sources
+                .incomplete_arrays
+                .get(target)
+                .and_then(|arrays| arrays.get(id))
+                .is_some_and(Option::is_some)
+        {
             continue;
         }
         let has_local = local.is_some_and(|local| local.contains_key(id));
@@ -1308,17 +1314,22 @@ fn resolve_inherited_traits(
             continue;
         };
         if has_local {
-            // Keep the seeded IO value but prefer an explicit inherited site.
-            if !sources
-                .origins
-                .get(target)
-                .and_then(|values| values.get(id))
-                .is_some_and(|site| site.is_synthetic)
+            // Keep the seeded IO value. Only an inherited marker object can
+            // replace its site; unknown fields still warn on the mixin.
+            if !matches!(value, Some(Value::Object(_)))
+                || location.is_none_or(|site| site.is_synthetic)
+                || !sources
+                    .origins
+                    .get(target)
+                    .and_then(|values| values.get(id))
+                    .is_some_and(|site| site.is_synthetic)
             {
                 continue;
             }
         } else {
-            drop(applications.values.insert(id.to_owned(), value.clone()));
+            if let Some(value) = value {
+                drop(applications.values.insert(id.to_owned(), value.clone()));
+            }
             if incomplete {
                 let _ = applications.incomplete.insert(id.to_owned());
             }
@@ -1349,11 +1360,23 @@ fn merge_candidates<'a>(
                 .get(parent)
                 .and_then(|values| values.get(id));
             let candidate = is_constructible_trait(id, value).then_some(Candidate {
-                value,
+                value: Some(value),
                 location,
-                incomplete: incomplete.is_some_and(|ids| ids.contains(id)),
+                incomplete: incomplete.is_some_and(|ids| ids.contains_key(id)),
             });
             let _ = inherited.insert(id, candidate);
+        }
+    }
+    for id in incomplete.into_iter().flat_map(|arrays| arrays.keys()) {
+        if include(id) && !values.is_some_and(|traits| traits.contains_key(id)) {
+            let _ = inherited.insert(
+                id,
+                Some(Candidate {
+                    value: None,
+                    location: None,
+                    incomplete: true,
+                }),
+            );
         }
     }
     // An unresolved winner masks earlier parents, but a later parent or

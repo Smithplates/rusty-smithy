@@ -51,17 +51,20 @@ pub(super) fn add_cyclic_nodes<'a>(
     let mut component = Vec::new();
     let mut pending = Vec::new();
     for &root in finished.iter().rev() {
-        if !unvisited.contains(root) {
+        if !unvisited.remove(root) {
             continue;
         }
         component.clear();
         pending.push(root);
         while let Some(id) = pending.pop() {
-            if unvisited.remove(id) {
-                component.push(id);
-                if let Some(parents) = reverse.get(id) {
-                    pending.extend(parents);
-                }
+            component.push(id);
+            if let Some(parents) = reverse.get(id) {
+                pending.extend(
+                    parents
+                        .iter()
+                        .copied()
+                        .filter(|parent| unvisited.remove(parent)),
+                );
             }
         }
         if component.len() > 1 || reverse.get(root).is_some_and(|next| next.contains(&root)) {
