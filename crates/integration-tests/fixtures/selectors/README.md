@@ -68,6 +68,11 @@ Java dispatches them as functions even when quoted and rejects whitespace
 inside attribute-function parentheses or after `:` before a selector-function
 name. The grammar permits whitespace between those tokens.
 
+For quoted selector literals, Rust follows Java `4a9450b` rather than the
+grammar's nonempty character range. Both accept empty text, backslashes
+and control characters. The IDL reader decodes escapes once. The selector
+then compares the text up to the matching quote without decoding it again.
+
 Declared edges participate in traversal before negation. Rust rejects
 `member:not(>)` on a structure member and `resource:not(-[put]-> operation)`
 on a resource declaring `put`, even if their targets are missing. Java
