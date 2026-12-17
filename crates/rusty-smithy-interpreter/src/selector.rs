@@ -41,10 +41,11 @@ struct Selector<'a> {
     continuations: Cache,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Output {
     local: Rc<Matches>,
     fixed: Fixed,
+    has_declared_neighbor: bool,
 }
 
 impl Output {
@@ -109,7 +110,9 @@ impl Goal {
     }
 
     fn satisfied(self, output: &Output) -> bool {
-        self.accepts(&output.local) || output.fixed.values().any(|set| self.accepts(set))
+        (matches!(self, Self::Exists) && output.has_declared_neighbor)
+            || self.accepts(&output.local)
+            || output.fixed.values().any(|set| self.accepts(set))
     }
 }
 
@@ -245,7 +248,11 @@ impl Graph<'_> {
                 break;
             }
             let tail = &steps[index + 1..];
-            if tail.is_empty() {
+            // A wildcard suffix needs only the existence of its input.
+            if tail.is_empty()
+                || (matches!(goal, Goal::Exists)
+                    && tail.iter().all(|step| matches!(step, Step::Type("*"))))
+            {
                 let mut output = self.advance(step, current, goal);
                 output.fixed.extend(fixed);
                 return output;
@@ -263,6 +270,7 @@ impl Graph<'_> {
                         return Output {
                             local: Rc::default(),
                             fixed,
+                            has_declared_neighbor: false,
                         };
                     }
                 }
@@ -271,6 +279,7 @@ impl Graph<'_> {
         Output {
             local: current,
             fixed,
+            has_declared_neighbor: false,
         }
     }
 
@@ -391,6 +400,7 @@ impl Graph<'_> {
                             return Output {
                                 local: current,
                                 fixed,
+                                has_declared_neighbor: false,
                             };
                         }
                     } else {
@@ -410,6 +420,7 @@ impl Graph<'_> {
         Output {
             local: Rc::new(visited),
             fixed,
+            has_declared_neighbor: false,
         }
     }
 
@@ -434,6 +445,16 @@ impl Graph<'_> {
             }
             Step::Store(..) | Step::Get(_) => unreachable!("evaluated per path"),
             Step::Neighbor(reverse, labels) => {
+                if matches!(goal, Goal::Exists)
+                    && !reverse
+                    && self.has_declared_missing_neighbor(&current, labels)
+                {
+                    // A declared edge can prove existence without yielding a shape.
+                    return Output {
+                        has_declared_neighbor: true,
+                        ..Output::default()
+                    };
+                }
                 current = Rc::new(
                     current
                         .iter()
@@ -508,6 +529,7 @@ impl Graph<'_> {
         Output {
             local: current,
             fixed,
+            has_declared_neighbor: false,
         }
     }
 

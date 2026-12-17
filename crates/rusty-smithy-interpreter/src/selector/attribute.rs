@@ -41,7 +41,7 @@ enum Part<'a> {
     Id(&'a str),
     PartialId(Option<&'a str>),
     Text(&'a str),
-    UnknownText,
+    UnknownText(Option<usize>),
     UnknownLength,
     Unavailable,
     PositiveLength,
@@ -93,23 +93,31 @@ impl Part<'_> {
                 out.push(Self::Length(id.chars().count()));
             }
             (Self::RequiredTrait(_), Segment::Length) => out.push(Self::PositiveLength),
-            (Self::PartialId(_) | Self::UnknownText, Segment::Length) => {
+            (Self::UnknownText(Some(length)), Segment::Length) => out.push(Self::Length(length)),
+            (Self::PartialId(_) | Self::UnknownText(None), Segment::Length) => {
                 out.push(Self::UnknownLength);
             }
             (Self::RequiredTrait(id), Segment::Keys) => {
                 // Additional keys may be present and can sort before this ID.
                 out.extend([Self::Unavailable, Self::Id(id)]);
             }
-            (Self::RequiredTrait(id), Key(name)) => {
-                if id != name && id.strip_prefix("smithy.api#") != Some(name) {
+            (Self::RequiredTrait(id), Key(_) | Segment::Values) => {
+                if matches!(segment, Segment::Values) {
                     out.push(Self::Unavailable);
-                } else {
-                    out.push(Self::UnknownText);
+                } else if let Key(name) = segment
+                    && id != name
+                    && id.strip_prefix("smithy.api#") != Some(name)
+                {
+                    out.push(Self::Unavailable);
+                    return;
                 }
+                // Both possible error values, client and server, have six characters.
+                out.push(Self::UnknownText(Some("client".len())));
             }
-            (Self::RequiredTrait(_), Segment::Values)
-            | (Self::PartialId(Some(_)), Key("member"))
-            | (Self::PartialId(None), Key("namespace" | "name")) => out.push(Self::UnknownText),
+            (Self::PartialId(Some(_)), Key("member"))
+            | (Self::PartialId(None), Key("namespace" | "name")) => {
+                out.push(Self::UnknownText(None));
+            }
             (Self::PartialId(Some(owner)), Key("namespace" | "name")) => {
                 Self::Id(owner).descend(segment, out);
             }
@@ -164,7 +172,7 @@ impl Part<'_> {
                 !matches!(vertex.id, VertexId::Known(_))
             }
             Self::PartialId(_)
-            | Self::UnknownText
+            | Self::UnknownText(_)
             | Self::UnknownLength
             | Self::PositiveLength
             | Self::RequiredTrait(_) => true,
@@ -210,7 +218,7 @@ impl Part<'_> {
             Self::Node(Value::Null)
             | Self::Unavailable
             | Self::PartialId(_)
-            | Self::UnknownText
+            | Self::UnknownText(_)
             | Self::UnknownLength
             | Self::PositiveLength => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
@@ -367,7 +375,7 @@ impl Comparison<'_> {
                 matches!(
                     part,
                     Part::PartialId(_)
-                        | Part::UnknownText
+                        | Part::UnknownText(_)
                         | Part::UnknownLength
                         | Part::PositiveLength
                 )
