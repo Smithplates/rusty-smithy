@@ -989,6 +989,39 @@ fn local_traits_json(local: &str) -> String {
     )
 }
 
+#[test_case("", "structure S with [First, Later] {}", "later", "later member"; "later parent wins for shape and member")]
+#[test_case(
+    "",
+    "@documentation(\"local\") structure S with [First, Later] {}\napply S$x @documentation(\"local member\")",
+    "local", "local member";
+    "local traits win for shape and member"
+)]
+#[test_case("(localTraits: [documentation])", "structure S with [First, Later] {}", "first", "later member"; "localTraits filters shapes only")]
+fn chooses_effective_mixin_documentation(
+    config: &str,
+    consumer: &str,
+    shape_doc: &str,
+    member_doc: &str,
+) {
+    let source = format!(
+        "{HEADER}@mixin @documentation(\"first\") structure First {{
+            @documentation(\"first member\") x: String
+        }}
+        @mixin{config} @documentation(\"later\") structure Later {{
+            @documentation(\"later member\") x: String
+        }}
+        {consumer}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let model = assemble(&[("traits", &doc)]).unwrap();
+    for (id, expected) in [("example#S", shape_doc), ("example#S$x", member_doc)] {
+        assert_eq!(
+            model.traits[id]["smithy.api#documentation"],
+            Value::String(expected.into())
+        );
+    }
+}
+
 #[test_case("enum", "\"first\"", ""; "all string members inherited")]
 #[test_case("intEnum", "42", ""; "all integer members inherited")]
 #[test_case("enum", "\"first\"", "A B"; "redeclared string keeps inherited value")]

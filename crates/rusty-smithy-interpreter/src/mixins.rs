@@ -11,6 +11,7 @@ use crate::{
 
 pub(super) const MIXIN: &str = "smithy.api#mixin";
 pub(super) type Parents<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
+type InheritedTraits<'a> = BTreeMap<&'a str, &'a Value>;
 
 pub(super) struct Parent<'a> {
     pub(super) id: &'a str,
@@ -252,7 +253,7 @@ pub(super) fn inherit_shape_traits(
         let Some(local_kind) = keyword(id) else {
             continue;
         };
-        let mut inherited = Traits::new();
+        let mut inherited = InheritedTraits::new();
         for &Parent { id: parent, .. } in &parents[id] {
             if let Some(local) = exclusions.get(parent)
                 && let Some(parent_kind) = keyword(parent)
@@ -263,17 +264,23 @@ pub(super) fn inherit_shape_traits(
                     values
                         .iter()
                         .filter(|(trait_id, _)| *trait_id != MIXIN && !local.contains(*trait_id))
-                        .map(|(trait_id, value)| (trait_id.clone(), value.clone())),
+                        .map(|(trait_id, value)| (trait_id.as_str(), value)),
                 );
             }
         }
+        let inherited = clone_missing_traits(inherited, traits.get(id));
         if !inherited.is_empty() {
-            let local = traits.entry(id.into()).or_default();
-            for (name, value) in inherited {
-                let _ = local.entry(name).or_insert(value);
-            }
+            traits.entry(id.into()).or_default().extend(inherited);
         }
     }
+}
+
+fn clone_missing_traits(inherited: InheritedTraits<'_>, local: Option<&Traits>) -> Traits {
+    inherited
+        .into_iter()
+        .filter(|(id, _)| !local.is_some_and(|local| local.contains_key(*id)))
+        .map(|(id, value)| (id.to_owned(), value.clone()))
+        .collect()
 }
 
 impl Model {
@@ -394,7 +401,7 @@ impl Model {
             .shapes
             .get(id)
             .ok_or_else(|| (0, Kind::UnknownTarget(id.into())))?;
-        let mut member_traits = BTreeMap::<String, Traits>::new();
+        let mut member_traits = BTreeMap::<String, InheritedTraits<'_>>::new();
         let mut fields = Vec::<ResolvedMember>::new();
         let mut errors = Vec::new();
         let mut seen_errors = HashSet::new();
@@ -475,22 +482,26 @@ impl Model {
                 .into_iter()
                 .filter(|target| !crate::has_trait(&self.traits, target, ENUM_VALUE)),
         );
-        for (target, inherited) in member_traits {
-            let values = self.traits.entry(target).or_default();
-            for (name, value) in inherited {
-                let _ = values.entry(name).or_insert(value);
-            }
+        let member_traits: Vec<_> = member_traits
+            .into_iter()
+            .map(|(target, inherited)| {
+                let traits = clone_missing_traits(inherited, self.traits.get(&target));
+                (target, traits)
+            })
+            .collect();
+        for (target, traits) in member_traits {
+            self.traits.entry(target).or_default().extend(traits);
         }
         Ok(complete)
     }
 }
 
-fn merge_member_traits(
+fn merge_member_traits<'a>(
     target: String,
     base: &ResolvedShape,
-    values: Option<&Traits>,
+    values: Option<&'a Traits>,
     failed: bool,
-    inherited: &mut BTreeMap<String, Traits>,
+    inherited: &mut BTreeMap<String, InheritedTraits<'a>>,
     inherited_failed_values: &mut HashSet<String>,
 ) {
     if let ResolvedShape::Enum(kind, _) = base {
@@ -499,7 +510,7 @@ fn merge_member_traits(
         if (failed || (*kind == EnumKind::String && !has_explicit))
             && let Some(previous) = inherited.get_mut(&target)
         {
-            drop(previous.remove(ENUM_VALUE));
+            let _ = previous.remove(ENUM_VALUE);
         }
         if failed {
             let _ = inherited_failed_values.insert(target.clone());
@@ -512,7 +523,7 @@ fn merge_member_traits(
             values
                 .iter()
                 .filter(|(id, _)| *id != MIXIN && !(failed && *id == ENUM_VALUE))
-                .map(|(id, value)| (id.clone(), value.clone())),
+                .map(|(id, value)| (id.as_str(), value)),
         );
     }
 }
