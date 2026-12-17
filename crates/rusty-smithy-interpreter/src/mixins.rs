@@ -323,7 +323,7 @@ pub(super) struct Expansion<'a> {
     pub(super) origins: MemberOrigins<'a>,
     pub(super) conflicts: HashSet<(&'a str, &'a str)>,
     pub(super) failures: Failures,
-    pub(super) conflicting_elisions: HashSet<(&'a str, &'a str)>,
+    conflicting_elisions: Vec<(&'a str, &'a str, &'a str)>,
 }
 
 pub(super) type Failures = HashSet<(String, Vec<String>, Kind, Option<String>)>;
@@ -354,28 +354,28 @@ impl<'a> Expansion<'a> {
         &self,
         model: &Model,
         declarations: &Declarations<'a>,
-        parents: &Parents<'a>,
-        contributions: &mut HashMap<(&'a str, &'a str), HashSet<&'a str>>,
-        candidates: &mut crate::binding::Candidates<'a>,
+        contributions: &mut crate::binding::Contributions<'a>,
     ) {
+        use crate::binding::Contribution;
+        contributions.extend(
+            self.conflicting_elisions
+                .iter()
+                .map(|&(owner, name, parent)| Contribution::Conflict(owner, name, parent)),
+        );
         for &(id, ref inheritance) in &self.members {
-            let names = &declarations[id].inherited;
-            for (parent, field) in inheritance.supplied_targets(model, |parent| {
-                self.local_mixins
-                    .definition(parent, declarations[id].file_index)
-            }) {
-                if let Some(&name) = names.get(field.name.as_str()) {
-                    let _ = contributions.entry((id, name)).or_default().insert(parent);
-                    if namespace(id) != namespace(&field.target)
-                        && let Some((&target, _)) = parents.get_key_value(field.target.as_str())
-                    {
-                        let _ = candidates.insert((
-                            id.into(),
-                            name,
-                            target,
-                            crate::binding::Decision::Visibility,
-                        ));
-                    }
+            let declaration = &declarations[id];
+            let local_parent =
+                |parent: &str| self.local_mixins.definition(parent, declaration.file_index);
+            for (parent, field) in inheritance.supplied_targets(model, local_parent) {
+                if declaration.inherited.contains(field.name.as_str())
+                    || local_parent(parent).is_some()
+                {
+                    let _ = contributions.insert(Contribution::Inherited {
+                        owner: id,
+                        name: field.name.clone(),
+                        parent,
+                        target: field.target.clone(),
+                    });
                 }
             }
         }
@@ -467,7 +467,7 @@ pub(super) fn expand<'a>(
     let mut origins = MemberOrigins::new();
     let mut conflicts = HashSet::new();
     let mut failures = Failures::default();
-    let mut conflicting_elisions = HashSet::new();
+    let mut conflicting_elisions = Vec::new();
     let mut private_bindings = PrivateBindings::new();
     for (file, diagnostics) in syntax.iter().enumerate() {
         for diagnostic in diagnostics {
@@ -524,7 +524,7 @@ pub(super) fn expand<'a>(
                     && let Some((&name, _)) = elisions.get_key_value(field.name.as_str())
                 {
                     let _ = conflicts.insert((id, parent));
-                    let _ = conflicting_elisions.insert((id, name));
+                    conflicting_elisions.push((id, name, parent));
                 }
             }
         }

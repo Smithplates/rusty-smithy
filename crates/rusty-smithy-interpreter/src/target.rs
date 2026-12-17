@@ -7,7 +7,7 @@ use crate::{
     Declarations, Diagnostic, DiagnosticKind, FileResolver, MetadataValue, Model, ResolvedMember,
     ResolvedShape, SourceRange, UNIT,
     aggregate::{Aggregate, NamedOrigin, Origin},
-    binding::Elision,
+    binding::{Contribution, Contributions, Elision},
     is_indexed_declaration, mixins, operation,
     reconcile::{Candidate, Rejections},
     root_case_collision,
@@ -38,7 +38,7 @@ pub(super) struct Resolver<'a: 'p, 'd, 'p> {
     alternate_files: HashSet<usize>,
     rejections: HashMap<String, Rejections>,
     parents: &'d mixins::Parents<'p>,
-    pub(super) candidates: crate::binding::Candidates<'p>,
+    pub(super) contributions: Contributions<'p>,
 }
 
 impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
@@ -114,7 +114,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             },
             rejections: HashMap::new(),
             parents,
-            candidates: HashSet::new(),
+            contributions: HashSet::new(),
         }
     }
 
@@ -310,6 +310,9 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     || self.declarations[id].inherited.contains(name),
                     |(names, _)| names.contains(name),
                 );
+            let graph = (parents.is_none() && indexed && !local_names.contains_key(name))
+                .then_some(self.parents);
+            let contribution = member_target_contribution(graph, (id, name, file.state.namespace));
             let mut rejected_fields = Vec::new();
             let (target, rejected, inline) = if let Target::Elided(span) = &member.target {
                 let result = file.elide(
@@ -322,17 +325,7 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                     },
                     (name, span),
                     inherited || unknown,
-                    |target, decision| {
-                        if parents.is_none()
-                            && indexed
-                            && !local_names.contains_key(name)
-                            && let Some((&target, _)) = self.parents.get_key_value(target)
-                        {
-                            let _ = self
-                                .candidates
-                                .insert((id.to_owned(), name, target, decision));
-                        }
-                    },
+                    |target, foreign| self.contributions.extend(contribution(target, foreign)),
                     diagnostics,
                 );
                 let (target, rejected) = match result {
@@ -357,7 +350,11 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
                 // Preserve a malformed member without inventing a Unit edge.
                 (String::new(), true, Aggregate::default())
             } else {
-                self.resolve(file, &member.target, 0, diagnostics)
+                let (target, rejected, inline) = self.resolve(file, &member.target, 0, diagnostics);
+                if !rejected {
+                    self.contributions.extend(contribution(&target, false));
+                }
+                (target, rejected, inline)
             };
             aggregate.add_inline(index, inline);
             // A caller-edited AST may repeat a local declaration. Diagnose it
@@ -533,6 +530,21 @@ impl<'a: 'p, 'd, 'p> Resolver<'a, 'd, 'p> {
             },
         ));
         (resolved, !complete, aggregate)
+    }
+}
+
+fn member_target_contribution<'s, 'p: 's>(
+    parents: Option<&'s mixins::Parents<'p>>,
+    (owner, name, namespace): (&'s str, &'p str, &'s str),
+) -> impl Fn(&str, bool) -> Option<Contribution<'p>> + 's {
+    move |target, foreign_resource| {
+        let (&target, _) = parents?.get_key_value(target)?;
+        Some(Contribution::Target {
+            owner: owner.to_owned(),
+            name,
+            target,
+            crosses_namespace: foreign_resource || mixins::namespace(target) != namespace,
+        })
     }
 }
 

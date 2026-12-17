@@ -1070,7 +1070,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
             }
             // Settle targets before merging local annotations and independent applies.
             let mut rejected = std::mem::take(&mut resolver.rejected_overrides);
-            let participating = std::mem::take(&mut resolver.candidates);
+            let contributions = std::mem::take(&mut resolver.contributions);
             let mut resolution = resolver.finish();
             let (model, _, _, candidates, rejections) = &mut resolution;
             model.traits.append(&mut roots.traits);
@@ -1099,7 +1099,7 @@ impl<'a, 'd: 'a> TargetPass<'a, 'd> {
                     &expansion,
                     model,
                     declarations,
-                    participating,
+                    contributions,
                     marker_edges,
                 )
             {
