@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
 use super::{IdContext, Kind, ParseError, Parser, next_token};
+use crate::lexer::after_trivia;
 use crate::literal::decode_string;
 
 impl Parser<'_> {
@@ -164,11 +165,7 @@ impl Parser<'_> {
     }
 
     fn is_followed_by_colon(&self, end: usize) -> bool {
-        let mut next = next_token(self.source, end);
-        while next.kind.is_whitespace() {
-            next = next_token(self.source, next.span.end);
-        }
-        next.kind == Kind::Colon
+        after_trivia(&self.source[end..]).starts_with(':')
     }
 
     fn parse_shorthand_value(&mut self, depth: usize) -> Result<Node, ParseError> {

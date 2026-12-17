@@ -501,6 +501,7 @@ fn rejects_duplicate_decoded_argument() {
 :0)"#, r#""\q""#, "expected identifier or quoted key"; "shorthand key")]
 #[test_case(r#"@t("\q")"#, r#""\q""#, "invalid string literal"; "positional string")]
 #[test_case("@t(a#B:0)", ":", "expected ) after trait value"; "qualified ID is not a key")]
+#[test_case("@t(x:1e, /// : café\r\n \"unterminated", "1e", "expected node value"; "invalid exponent before unrelated quote")]
 fn preserves_trait_argument_errors(annotation: &str, bad: &str, message: &str) {
     let source = format!("{HEADER}{annotation} string S");
     let error = parse_document(&source).unwrap_err();
