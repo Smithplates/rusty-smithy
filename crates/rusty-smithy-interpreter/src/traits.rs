@@ -89,6 +89,16 @@ pub(super) fn location(origins: &Origins, target: &str, id: &str) -> Option<Sour
     Some(origins.get(target)?.get(id)?.first.clone())
 }
 
+pub(super) fn declaration_location(
+    declarations: &Declarations<'_>,
+    target: &str,
+) -> Option<SourceRange> {
+    let root = target.split_once('$').map_or(target, |(root, _)| root);
+    declarations
+        .get(root)
+        .map(|d| SourceRange::new(d.source, &d.shape.name.span))
+}
+
 impl Applications {
     fn attach<E>(
         &mut self,

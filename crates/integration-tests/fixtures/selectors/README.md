@@ -30,7 +30,9 @@ forward and reverse neighbors, `~>`, and basic `id`, `service` and `trait`
 paths including `(keys)`, `(values)` and `(length)`. Unknown functions
 yield no shapes as specified. Variables, scoped assertions, other attribute
 functions and unsupported relationship labels are errors. Java accepts
-unknown labels with a warning. Nesting is capped at 64 levels including
+unknown labels with a warning. The resolved model expands mixins without
+retaining mixin edges, so `>`, `<` and `~>` cannot traverse them.
+Nesting is capped at 64 levels including
 the outer expression (Java: 100). Traversal uses visited sets, not recursion
 over the model. The prelude catalog excludes documentation and synthetic
 traits, so they are unavailable on prelude shapes.

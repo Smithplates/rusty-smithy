@@ -1,3 +1,5 @@
+use rusty_smithy_ast::lexical::is_valid_number;
+
 use super::graph::Vertex;
 use crate::{MetadataValue as Value, Traits};
 
@@ -50,11 +52,17 @@ impl Part<'_> {
                 out.extend(items.iter().map(Self::Node));
             }
             (Self::Node(Value::Array(items)), "(length)") => out.push(Self::Length(items.len())),
-            (Self::Traits(map), name) if !name.contains('#') => {
-                out.extend(map.get(&format!("smithy.api#{name}")).map(Self::Node));
-            }
-            (Self::Traits(map) | Self::Node(Value::Object(map)), name) => {
-                out.extend(map.get(name).map(Self::Node));
+            (ref part @ (Self::Traits(map) | Self::Node(Value::Object(map))), name) => {
+                let node = if matches!(part, Self::Traits(_)) && !name.contains('#') {
+                    map.get(&format!("smithy.api#{name}"))
+                } else {
+                    map.get(name)
+                };
+                // A null field is absent; a projection can still contain null elements.
+                out.extend(
+                    node.filter(|node| !matches!(node, Value::Null))
+                        .map(Self::Node),
+                );
             }
             _ => {}
         }
@@ -90,6 +98,7 @@ impl Attribute<'_> {
                 Part::Id(s) | Part::Text(s) => self.compare(s),
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
+                Part::Node(Value::Null) => false,
                 Part::Length(n) => self.compare(&n.to_string()),
                 _ => self.compare(""),
             }),
@@ -113,10 +122,7 @@ impl Attribute<'_> {
                 "$=" => left.ends_with(right),
                 "*=" => left.contains(right),
                 op => {
-                    if ![left, right]
-                        .iter()
-                        .all(|s| serde_json::from_str::<serde_json::Number>(s).is_ok())
-                    {
+                    if ![left, right].into_iter().all(is_valid_number) {
                         return false;
                     }
                     let order = crate::metadata::compare_numbers(left, right);

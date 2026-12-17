@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use rusty_smithy_interpreter::{DiagnosticKind, assemble, assemble_with_diagnostics};
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -200,6 +202,9 @@ fn custom_selector_matches_root(selector: &str) {
 #[test_case(":not(string, blob)"; "incorrect arity")]
 #[test_case("structure > member["; "truncated")]
 #[test_case("[trait|foo =]"; "missing value")]
+#[test_case("[id|name = _]"; "underscore only identifier")]
+#[test_case("[id = example#1]"; "qualified id starts with digit")]
+#[test_case("[trait|range|min > 01]"; "leading zero in number")]
 #[test_case("$x(*)"; "unsupported variable")]
 #[test_case("[@: @{id} = 'a#B']"; "unsupported scoped assertion")]
 #[test_case("operation -[bogus]->"; "unknown relationship")]
@@ -254,7 +259,6 @@ fn unresolved_member_has_no_secondary_selector_error() {
 }
 
 #[test_case("service[service|version='1'] -[resource]-> resource -[read]-> operation"; "service and lifecycle")]
-#[test_case("service :topdown([id|name=Api]) operation"; "inherited qualifier")]
 #[test_case("operation :not(-[input,output]->)"; "omitted io excludes unit")]
 #[test_case("operation :not(> [trait|trait])"; "unlabeled traversal excludes traits")]
 fn service_graph_selects_operation(selector: &str) {
@@ -268,6 +272,81 @@ fn service_graph_selects_operation(selector: &str) {
             .traits
             .contains_key("example#Get")
     );
+}
+
+#[test_case("service :topdown([id|name=Api]) operation", "Get", true; "ordinary operation inherits qualification")]
+#[test_case("service :topdown(*) operation", "Read", false; "lifecycle operation excluded from topdown")]
+#[test_case("service :topdown(*) operation", "Query", false; "collection operation excluded from topdown")]
+#[test_case("resource -[collectionOperation]-> operation", "Query", true; "direct collection operation edge")]
+#[test_case("resource -[operation]-> operation", "Query", false; "collection edge is not ordinary operation edge")]
+fn service_containment_selector(selector: &str, marked: &str, accepted: bool) {
+    let body = format!(
+        "service Api {{ resources: [R] }}\nresource R {{ identifiers: {{ id: String }} operations: [Get] read: Read collectionOperations: [Query] }}\n\
+         operation Get {{ input := {{ @required id: String }} }}\n\
+         @readonly operation Read {{ input := {{ @required id: String }} }}\n\
+         operation Query {{ input := {{}} }}\napply {marked} @mark",
+    );
+    check_marked_selector(selector, &body, accepted);
+}
+
+#[test_case("enum > member :not(>)", "enum E { @mark X }", true; "enum member has no outgoing target")]
+#[test_case("enum > member :test(> [id=smithy.api#Unit])", "enum E { @mark X }", false; "enum unit edge absent and application checked")]
+#[test_case("intEnum > member :not(>)", "intEnum E { @mark X = 1\n}", true; "intEnum member has no outgoing target")]
+#[test_case("[id=smithy.api#Unit] < member", "intEnum E { @mark X = 1\n}", false; "intEnum unit reverse edge absent")]
+#[test_case("union > member :test(> [id=smithy.api#Unit])", "union U { @mark x: Unit }", true; "ordinary unit edge retained")]
+#[test_case("[trait|range|min > 1]", "@mark @range(min: 1e401) bigDecimal N", true; "large number attribute")]
+#[test_case("[trait|range|min > 1e400]", "@mark @range(min: 1e401) bigDecimal N", true; "large number literal")]
+#[test_case("[trait|range|min < ' 2 ']", "@mark @range(min: 1) bigDecimal N", false; "space padded comparison operand")]
+#[test_case("[id|name = _1]", "@mark string _1", true; "underscore followed by digit")]
+#[test_case("[id = example#__9_]", "@mark string __9_", true; "qualified underscore digit identifier")]
+#[test_case("[service|id|name|(length) = 3]", "@mark service Api {}", true; "service name length")]
+#[test_case("[service|id|namespace|(length) = 7]", "@mark service Api {}", true; "service namespace length")]
+#[test_case("[service|version = '']", "@mark service Api {}", true; "omitted service version is empty")]
+#[test_case("[service|version ?= false]", "@mark string S", true; "nonservice has no version")]
+#[test_case("[trait|example#info|x ?= false]", "@trait structure info { x: Document }\n@info(x: null) @mark string S", true; "null field is absent")]
+#[test_case("[trait|example#info|x = '']", "@trait structure info { x: Document }\n@info(x: null) @mark string S", false; "null field is not empty text")]
+#[test_case("[trait|example#info|x|(values)]", "@trait structure info { x: Document }\n@info(x: [null]) @mark string S", true; "null element keeps projection present")]
+#[test_case("[trait|example#info|x|(values) = '']", "@trait structure info { x: Document }\n@info(x: [null]) @mark string S", false; "null element is not empty text")]
+#[test_case("[trait|example#info|x|(values) = 'yes']", "@trait structure info { x: Document }\n@info(x: [null, \"yes\"]) @mark string S", true; "nonnull projected value still matches")]
+#[test_case("integer:in(:root(string))", "@mark integer N\nstring S", false; "root existence differs from membership")]
+#[test_case("integer:test(:root(string))", "@mark integer N\nstring S", true; "root existence ignores input membership")]
+#[test_case("integer:not(blob :root(string))", "@mark integer N\nstring S", true; "empty prefix does not restart at root")]
+#[test_case("integer:in(:root(number) integer)", "@mark integer N", true; "steps can filter cached root")]
+fn selector_review_boundaries(selector: &str, body: &str, accepted: bool) {
+    check_marked_selector(selector, body, accepted);
+}
+
+fn check_marked_selector(selector: &str, body: &str, accepted: bool) {
+    let text = format!(
+        "$version: \"2.0\"\nnamespace example\n@trait(selector: \"{selector}\") structure mark {{}}\n{body}"
+    );
+    let document = parse_document(&text).unwrap();
+    let report = assemble_with_diagnostics(&[("test", &document)]);
+    if accepted {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+        let model = report.model.unwrap();
+        assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    } else {
+        let [error] = report.diagnostics.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert!(
+            matches!(&error.kind, DiagnosticKind::InvalidTraitTarget { trait_id, .. } if trait_id == "example#mark"),
+            "{error:?}",
+        );
+        assert_eq!(&text[error.primary.span.clone()], "@mark");
+    }
+}
+
+#[test]
+fn cached_root_membership_across_many_applications() {
+    let mut text = "$version: \"2.0\"\nnamespace example\n@trait(selector: \"string:in(:root(string))\") structure mark {}\n".to_owned();
+    for index in 0..2048 {
+        writeln!(text, "@mark string S{index}").unwrap();
+    }
+    let document = parse_document(&text).unwrap();
+    let model = assemble(&[("test", &document)]).unwrap();
+    assert_eq!(model.shapes.len(), 2049);
 }
 
 #[test]

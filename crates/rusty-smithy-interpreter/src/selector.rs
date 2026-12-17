@@ -1,11 +1,12 @@
 //! Trait targets are the *outputs* of selectors over the complete model.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, SourceRange, Traits,
-    defaults, indexes, traits,
+    Declarations, Diagnostic, DiagnosticKind, Emit, MetadataValue, Model, Traits, defaults,
+    indexes, traits,
 };
 use graph::Graph;
 
@@ -53,7 +54,7 @@ impl<'a> Predicate<'a> {
 
     fn test(&self, graph: &Graph<'_>, i: usize, membership: bool) -> bool {
         *self.results.borrow_mut().entry(i).or_insert_with(|| {
-            let output = graph.select(&self.steps, Matches::from([i]));
+            let output = graph.select(&self.steps, Cow::Owned(Matches::from([i])));
             if membership {
                 output.contains(&i)
             } else {
@@ -92,7 +93,11 @@ fn is_kind(kind: &str, selector: &str) -> bool {
 }
 
 impl Graph<'_> {
-    fn targets(&self, steps: &[Step<'_>], applications: &[(&str, &str)]) -> Matches {
+    fn targets<'s>(
+        &self,
+        steps: &'s [Step<'_>],
+        applications: &[(&str, &str)],
+    ) -> Cow<'s, Matches> {
         // Filters preserve their inputs. Traversals can select a target from
         // an unrelated starting shape and must start with the whole graph.
         if steps.iter().all(|step| {
@@ -105,59 +110,71 @@ impl Graph<'_> {
                 .iter()
                 .filter_map(|&(target, _)| self.ids.get(target).copied())
                 .collect();
-            self.select(steps, candidates)
+            self.select(steps, Cow::Owned(candidates))
         } else {
             self.all(steps)
         }
     }
 
-    fn select(&self, selector: &[Step<'_>], mut current: Matches) -> Matches {
+    fn select<'s>(
+        &self,
+        selector: &'s [Step<'_>],
+        mut current: Cow<'s, Matches>,
+    ) -> Cow<'s, Matches> {
         for step in selector {
             if current.is_empty() {
                 break;
             }
             match step {
-                Step::Type(name) => current.retain(|&i| is_kind(self.nodes[i].kind, name)),
-                Step::Attribute(attr) => current.retain(|&i| attr.matches(&self.nodes[i])),
+                Step::Type(name) => current
+                    .to_mut()
+                    .retain(|&i| is_kind(self.nodes[i].kind, name)),
+                Step::Attribute(attr) => current.to_mut().retain(|&i| attr.matches(&self.nodes[i])),
                 Step::Neighbor(reverse, labels) => {
-                    current = current
-                        .into_iter()
-                        .flat_map(|i| self.nodes[i].neighbors(*reverse, labels))
-                        .collect();
+                    current = Cow::Owned(
+                        current
+                            .iter()
+                            .flat_map(|&i| self.nodes[i].neighbors(*reverse, labels))
+                            .collect(),
+                    );
                 }
                 Step::Closure => {
-                    current = current.into_iter().flat_map(|i| self.closure(i)).collect();
+                    current = Cow::Owned(current.iter().flat_map(|&i| self.closure(i)).collect());
                 }
                 Step::Union(args) => {
-                    current = args
-                        .iter()
-                        .flat_map(|arg| self.select(arg, current.clone()))
-                        .collect();
+                    let mut union = Matches::new();
+                    for arg in args {
+                        union.extend(self.select(arg, current.clone()).iter().copied());
+                    }
+                    current = Cow::Owned(union);
                 }
                 Step::Test(args) => {
-                    current.retain(|&i| args.iter().any(|arg| arg.test(self, i, false)));
+                    current
+                        .to_mut()
+                        .retain(|&i| args.iter().any(|arg| arg.test(self, i, false)));
                 }
-                Step::Not(arg) => current.retain(|&i| !arg.test(self, i, false)),
-                Step::In(arg) => current.retain(|&i| arg.test(self, i, true)),
+                Step::Not(arg) => current.to_mut().retain(|&i| !arg.test(self, i, false)),
+                Step::In(arg) => current.to_mut().retain(|&i| arg.test(self, i, true)),
                 Step::Root(arg, results) => {
-                    current.clone_from(results.get_or_init(|| self.all(arg)));
+                    // Terminal predicates can test the cached set without copying it.
+                    current = Cow::Borrowed(results.get_or_init(|| self.all(arg).into_owned()));
                 }
                 Step::Recursive(arg) => {
                     let mut visited = Matches::new();
                     while !current.is_empty() {
                         current = self.select(arg, current);
-                        current.retain(|&i| visited.insert(i));
+                        current.to_mut().retain(|&i| visited.insert(i));
                     }
-                    current = visited;
+                    current = Cow::Owned(visited);
                 }
-                Step::TopDown(args) => current = self.top_down(args, current),
+                Step::TopDown(args) => current = Cow::Owned(self.top_down(args, &current)),
             }
         }
         current
     }
 
-    fn all(&self, steps: &[Step<'_>]) -> Matches {
-        self.select(steps, (0..self.nodes.len()).collect())
+    fn all<'s>(&self, steps: &'s [Step<'_>]) -> Cow<'s, Matches> {
+        self.select(steps, Cow::Owned((0..self.nodes.len()).collect()))
     }
 
     fn closure(&self, start: usize) -> Matches {
@@ -174,8 +191,8 @@ impl Graph<'_> {
         visited
     }
 
-    fn top_down(&self, args: &[Predicate<'_>], current: Matches) -> Matches {
-        let mut pending: Vec<_> = current.into_iter().map(|i| (i, false)).collect();
+    fn top_down(&self, args: &[Predicate<'_>], current: &Matches) -> Matches {
+        let mut pending: Vec<_> = current.iter().map(|&i| (i, false)).collect();
         let mut visited = BTreeSet::new();
         let mut result = Matches::new();
         while let Some((i, inherited)) = pending.pop() {
@@ -188,7 +205,10 @@ impl Graph<'_> {
             if matched {
                 let _ = result.insert(i);
             }
-            pending.extend(node.neighbors(false, &[]).map(|next| (next, matched)));
+            pending.extend(
+                node.neighbors(false, &["resource", "operation"])
+                    .map(|next| (next, matched)),
+            );
         }
         result
     }
@@ -250,12 +270,8 @@ impl Model {
             {
                 return Ok(());
             }
-            let primary = traits::location(origins, target, id).or_else(|| {
-                let root = target.split_once('$').map_or(target, |(root, _)| root);
-                declarations
-                    .get(root)
-                    .map(|d| SourceRange::new(d.source, &d.shape.name.span))
-            });
+            let primary = traits::location(origins, target, id)
+                .or_else(|| traits::declaration_location(declarations, target));
             if let Some(primary) = primary {
                 emit(Diagnostic {
                     kind,
@@ -319,8 +335,7 @@ impl Model {
                 let Some(&index) = graph.ids.get(target) else {
                     continue;
                 };
-                let node = &graph.nodes[index];
-                if node.kind == "member" && node.neighbors(false, &[]).next().is_none() {
+                if graph.nodes[index].unresolved_member {
                     continue; // Unresolved target already diagnosed.
                 }
                 if !matches.contains(&index) {

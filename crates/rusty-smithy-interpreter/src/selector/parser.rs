@@ -1,3 +1,4 @@
+use rusty_smithy_ast::lexical::{identifier_prefix, is_valid_identifier, is_valid_number};
 use rusty_smithy_ast::{Lifecycle, SimpleType};
 
 use super::{Predicate, Selector, Step, attribute::Attribute};
@@ -27,13 +28,12 @@ impl<'a> Parser<'a> {
     }
 
     fn identifier(&mut self) -> Option<&'a str> {
-        let text = self.0;
-        let start = text.trim_start_matches('_');
-        if !start.as_bytes().first()?.is_ascii_alphabetic() {
+        let name = identifier_prefix(self.0);
+        if !is_valid_identifier(name) {
             return None;
         }
-        self.0 = start.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        text.get(..text.len() - self.0.len())
+        self.0 = &self.0[name.len()..];
+        Some(name)
     }
 
     fn sequence(&mut self, depth: usize) -> Option<Selector<'a>> {
@@ -172,13 +172,16 @@ impl<'a> Parser<'a> {
             self.skip_space();
         }
         match path.as_slice() {
-            ["service" | "id"]
-            | ["service", "version" | "id"]
+            ["service"]
+            | ["service", "version"]
             | ["service", "version", "(length)"]
-            | ["service", "id", "name" | "namespace" | "(length)"]
-            | ["id", "name" | "member" | "namespace" | "(length)"]
-            | ["id", "name" | "member" | "namespace", "(length)"]
             | ["trait", ..] => {}
+            ["id", tail @ ..] | ["service", "id", tail @ ..]
+                if matches!(
+                    tail,
+                    [] | ["(length)" | "name" | "member" | "namespace"]
+                        | ["name" | "member" | "namespace", "(length)"]
+                ) => {}
             _ => return None,
         }
         let mut attr = Attribute {
@@ -219,9 +222,7 @@ impl<'a> Parser<'a> {
                 c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E')
             });
             let value = text.get(..text.len() - self.0.len())?;
-            return serde_json::from_str::<serde_json::Number>(value)
-                .ok()
-                .map(|_| value);
+            return is_valid_number(value).then_some(value);
         }
         let _ = self.identifier()?;
         let qualified = self.0.starts_with('.');

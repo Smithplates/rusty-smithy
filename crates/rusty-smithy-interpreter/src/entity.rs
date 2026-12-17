@@ -88,7 +88,7 @@ impl<'a> EntityRef<'a> {
         }
     }
 
-    fn relationships(self) -> Vec<(&'static str, &'a str)> {
+    pub(super) fn relationships(self) -> Vec<(&'static str, &'a str)> {
         let mut edges = Vec::new();
         let resources = match self {
             Self::Service(s) => {
