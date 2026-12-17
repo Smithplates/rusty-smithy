@@ -848,6 +848,10 @@ const RETURNED_OPERATION: &str = "operation $e(-[error]-> [trait|error=client] <
 #[test_case("operation $a(-[error]->) :is(:not([var|a|trait|error=client] $x(*)), [var|x])", false; "unwrapped union sibling can read guarded introduction")]
 #[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*))), [var|x])", false; "enclosing union sibling can read guarded introduction")]
 #[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) integer)) [var|x ?= false], [var|unset])", false; "enclosing arm cannot expose nested speculative store")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) integer)) :not([var|x]), [var|unset])", false; "later negation cannot project private capture")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) integer)) :not(${x}), [var|unset])", false; "later negation cannot replay private capture")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) ${x})), [var|unset])", true; "originating negation can replay its own write")]
+#[test_case("operation $a(-[error]->) :is(:is(:not([var|a|trait|error=client] $x(*) :test(${x}))), [var|unset])", true; "nested predicate inherits originating probe visibility")]
 #[test_case("operation $a(-[error]->) $x(:is(*, ${a})) :is(:not([var|a|trait|error=client] $private(*) integer) ${x} $s(*) ${x} $s(*) integer, [var|s|id|name=Missing])", false; "cached private arm leaves the last overwrite for its sibling")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=server] $x(*)) $x(*) integer, ${x}) [var|x]", false; "nested sibling replay establishes reversed stores")]
 #[test_case("operation $a(-[error]->) :test(:not([var|a|trait|error=client] $x(*)), [var|x])", false; "nested sibling sees excluded client store")]
@@ -3167,6 +3171,61 @@ fn captured_optional_error_coverage(function: &str, unrelated: bool, exhaustive:
     );
 }
 
+#[test_case("=client", None, false, true; "missing optional endpoint can clear on client")]
+#[test_case("=client", None, true, true; "unrelated error does not change client overwrite")]
+#[test_case("=client", Some("client"), false, true; "resolved client clears the capture")]
+#[test_case("=client", Some("server"), false, false; "resolved server retains the capture")]
+#[test_case("=client", Some(""), false, false; "resolved absence retains the capture")]
+#[test_case("?=false", None, false, true; "missing optional endpoint can clear on absence")]
+#[test_case("?=false", None, true, true; "unrelated error does not change absence overwrite")]
+#[test_case("?=false", Some(""), false, true; "resolved absence clears the capture")]
+#[test_case("?=false", Some("client"), false, false; "resolved presence retains the capture")]
+#[test_case("?=false", Some("server"), false, false; "resolved server retains the capture for absence guard")]
+fn guarded_optional_overwrite(guard: &str, class: Option<&str>, unrelated: bool, rejected: bool) {
+    let selector = format!(
+        "structure $d(> member >) $x(*) :is([var|d|trait|error{guard}] $x(integer) integer, [var|x])"
+    );
+    let mut body = String::from("@mark structure S { x: Missing }");
+    if let Some(class) = class {
+        if !class.is_empty() {
+            write!(body, "\n@error(\"{class}\")").unwrap();
+        }
+        body.push_str("\nstructure Missing {}");
+    }
+    if unrelated {
+        body.push_str("\noperation Other { errors: [UnresolvedError] }");
+    }
+    check_guarded_selection(
+        &selector,
+        &body,
+        usize::from(class.is_none()) + usize::from(unrelated),
+        rejected.then_some("example#S"),
+    );
+}
+
+#[test_case("[@var|d|trait: client = @{smithy.api#error}]"; "relative scoped alias")]
+#[test_case("[@var: @{d|trait|error} = client]"; "capture scoped error path")]
+fn scoped_optional_overwrite_enters_guarded_stream(guard: &str) {
+    check_guarded_selection(
+        &format!("structure $d(> member >) $x(*) :is({guard} $x(integer) integer, [var|x])"),
+        "@mark structure S { x: Missing }",
+        1,
+        Some("example#S"),
+    );
+}
+
+#[test_case("[var|d|trait|error ?= false] $x(*) integer, [var|d|trait|error] $x(*) integer, [var|x]", false; "absence and presence writes establish the capture")]
+#[test_case("[var|d|trait|error ?= false] $x(*) integer, [var|x]", true; "absence alone cannot establish the capture")]
+#[test_case("[var|d|trait|error] $x(*) integer, [var|x]", true; "presence alone cannot establish the capture")]
+fn guarded_optional_introduction(arms: &str, rejected: bool) {
+    check_guarded_selection(
+        &format!("structure $d(> member >) $x(integer) :is({arms})"),
+        "@mark structure S { x: Missing }",
+        1,
+        rejected.then_some("example#S"),
+    );
+}
+
 #[test]
 fn local_test_keeps_later_endpoint_coverage() {
     let names = (0..12).map(|i| format!("E{i}")).collect::<Vec<_>>();
@@ -3354,26 +3413,27 @@ fn combined_overwrite_fanout(members: usize, missing: bool) {
     assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
 }
 
-#[test_case(16, false; "sixteen without guarded write")]
-#[test_case(18, false; "eighteen without guarded write")]
-#[test_case(20, false; "twenty without guarded write")]
-#[test_case(16, true; "sixteen with private guarded write")]
-#[test_case(18, true; "eighteen with private guarded write")]
-#[test_case(20, true; "twenty with private guarded write")]
-fn pending_capture_read_fanout(reads: usize, guarded: bool) {
-    let prefix = if guarded {
-        ":not([var|a|trait|error=client] $private(*) integer) "
-    } else {
-        ""
-    };
+const PRIVATE_WRITE: &str = ":not([var|a|trait|error=client] $private(*) integer) ";
+const PRIVATE_READ: &str = ":not(${private}) ";
+
+#[test_case(16, "", ""; "sixteen without guarded write")]
+#[test_case(18, "", ""; "eighteen without guarded write")]
+#[test_case(20, "", ""; "twenty without guarded write")]
+#[test_case(16, PRIVATE_WRITE, ""; "sixteen with private guarded write")]
+#[test_case(18, PRIVATE_WRITE, ""; "eighteen with private guarded write")]
+#[test_case(20, PRIVATE_WRITE, ""; "twenty with private guarded write")]
+#[test_case(16, PRIVATE_WRITE, PRIVATE_READ; "sixteen with a later negated private read")]
+#[test_case(18, PRIVATE_WRITE, PRIVATE_READ; "eighteen with a later negated private read")]
+#[test_case(20, PRIVATE_WRITE, PRIVATE_READ; "twenty with a later negated private read")]
+fn pending_capture_read_fanout(reads: usize, write: &str, read: &str) {
     let reads_sequence = "${x} $s(*) ".repeat(reads);
     let selector = format!(
-        "operation $a(-[error]->) $x(:is(*, ${{a}})) :is({prefix}{reads_sequence}integer, operation)"
+        "operation $a(-[error]->) $x(:is(*, ${{a}})) :is({write}{read}{reads_sequence}integer, operation)"
     );
     let start = std::time::Instant::now();
     check_unknown_targets(&selector, MISSING_ERROR, 1);
     let elapsed = start.elapsed();
-    eprintln!("{reads} reads, guarded={guarded}: {elapsed:?}");
+    eprintln!("{reads} reads, write={write:?}, later probe={read:?}: {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
 }
 

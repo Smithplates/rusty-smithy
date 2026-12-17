@@ -254,6 +254,13 @@ arms cover a captured optional error when they include absence and both
 classes; omitting server leaves the selector unproven. Java `4a9450b`
 agrees for the resolved controls.
 
+A guarded overwrite on a missing data target can clear an established
+capture on client or on absence, even without an unrelated missing error.
+Java confirms the overwrite on each resolved alternative. On the recovery
+path, a probe can read its own new name, but later negations in the same arm
+cannot read that private name through either `${x}` or `[var|x]`. With a
+resolved client error, Java sees the concrete write in both forms.
+
 For errors `A` and `B`, Java rejects all four client/server assignments
 for `operation:test(operation :not(-[error]-> [trait|error=client]), service)
 :not(-[error]-> [id|name=B][trait|error=server])`. The inner `operation`

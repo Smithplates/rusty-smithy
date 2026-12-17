@@ -7,25 +7,34 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
-    ErrorValue, Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step, Walk,
+    AttributeReads, ErrorValue, Evidence, Goal, Graph, Matches, Predicate, Selector, Shapes, Step,
+    Walk,
     attribute::{Scope, alternatives, choices},
     graph::{Vertex, VertexId},
     is_kind,
 };
 
 impl Step<'_> {
-    pub(super) fn reads_attributes(&self) -> bool {
+    pub(super) fn attribute_reads(&self) -> AttributeReads {
         match self {
-            Self::Attribute(_) | Self::Local(_) => true,
+            Self::Attribute(attr) if attr.may_read_optional_error() => AttributeReads::Error,
+            Self::Attribute(_) => AttributeReads::Other,
+            Self::Local(_) => AttributeReads::Error,
             Self::Store(_, arg) | Self::Root(_, arg, _) | Self::Recursive(arg, _) => {
-                arg.reads_attributes
+                arg.attribute_reads
             }
-            Self::Test(args) | Self::TopDown(args) => {
-                args.iter().any(|arg| arg.selector.reads_attributes)
-            }
-            Self::In(arg) | Self::Not(arg) => arg.selector.reads_attributes,
-            Self::Union(arms) => arms.iter().any(|arm| arm.reads_attributes),
-            _ => false,
+            Self::Test(args) | Self::TopDown(args) => args
+                .iter()
+                .map(|arg| arg.selector.attribute_reads)
+                .max()
+                .unwrap_or_default(),
+            Self::In(arg) | Self::Not(arg) => arg.selector.attribute_reads,
+            Self::Union(arms) => arms
+                .iter()
+                .map(|arm| arm.attribute_reads)
+                .max()
+                .unwrap_or_default(),
+            _ => AttributeReads::None,
         }
     }
 
@@ -457,6 +466,7 @@ struct Snapshot<'a> {
     unions: UnionScopes<'a>,
     witness: Option<Check>,
     evidence: Option<Evidence>,
+    negation_depth: usize,
 }
 
 impl Hash for Snapshot<'_> {
@@ -466,6 +476,7 @@ impl Hash for Snapshot<'_> {
         self.unions.hash(state);
         self.witness.hash(state);
         self.evidence.hash(state);
+        self.negation_depth.hash(state);
         self.bindings.choices.hash(state);
         for (name, capture) in &self.bindings.captures {
             let values = &capture.definite;
@@ -603,6 +614,7 @@ pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
     probe: Option<Evidence>,
     witness: Option<Check>,
+    negation_depth: usize,
     anchor: Option<(OnceCell<*const ()>, &'static str)>,
     bindings: Rc<Bindings<'a>>,
     writes: usize,
@@ -616,8 +628,15 @@ type UnionScopes<'a> = Rc<Vec<UnionEffects<'a>>>;
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct UnionEffects<'a> {
     choices: Choices,
-    // A speculative introduction remains private until the next arm.
-    introduced: BTreeMap<&'a str, bool>,
+    introduced: BTreeMap<&'a str, Introduction>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Introduction {
+    // Only the creating probe and its descendants can read a private name.
+    // Clear the origin before another probe can reuse its stack depth.
+    origin: Option<usize>,
+    private: bool,
 }
 
 // A union branch or recursive argument returns to its suspended producer.
@@ -813,11 +832,11 @@ impl<'a> Frame<'a> {
                     && context
                         .unions
                         .last()
-                        .is_some_and(|scope| scope.introduced.values().any(|&private| private))
+                        .is_some_and(|scope| scope.introduced.values().any(|entry| entry.private))
                     && let Some(union) = Rc::make_mut(&mut context.unions).last_mut()
                 {
-                    for private in union.introduced.values_mut() {
-                        if std::mem::take(private) {
+                    for entry in union.introduced.values_mut() {
+                        if std::mem::take(&mut entry.private) {
                             context.writes += 1;
                         }
                     }
@@ -976,6 +995,7 @@ impl<'a> Context<'a> {
             graph,
             probe,
             witness: None,
+            negation_depth: 0,
             anchor: None,
             bindings: Rc::default(),
             writes: 0,
@@ -1001,6 +1021,7 @@ impl<'a> Context<'a> {
             graph: self.graph,
             probe: Some(Evidence::Possible),
             witness: None,
+            negation_depth: self.negation_depth,
             anchor: value.map(|error| (OnceCell::new(), error)),
             bindings: Rc::clone(before),
             writes: 0,
@@ -1097,11 +1118,12 @@ impl<'a> Context<'a> {
         self.bindings.captures.get(name).filter(|capture| {
             !capture.speculative
                 || (self.probe.is_some()
-                    && (matches!(self.witness, Some(Check::Negated))
-                        || !self
-                            .unions
-                            .iter()
-                            .any(|scope| scope.introduced.get(name) == Some(&true))))
+                    && !self.unions.iter().any(|scope| {
+                        scope
+                            .introduced
+                            .get(name)
+                            .is_some_and(|entry| entry.private && entry.origin.is_none())
+                    }))
         })
     }
 
@@ -1111,6 +1133,7 @@ impl<'a> Context<'a> {
             unions: Rc::clone(&self.unions),
             witness: self.witness,
             evidence: self.probe,
+            negation_depth: self.negation_depth,
         }
     }
 
@@ -1118,7 +1141,7 @@ impl<'a> Context<'a> {
         let Some(scope) = Rc::make_mut(&mut self.unions).pop() else {
             return;
         };
-        for name in scope.introduced.into_keys() {
+        for (name, mut introduction) in scope.introduced {
             if let Some(capture) = self.bindings.captures.get(name)
                 && capture.speculative
             {
@@ -1128,7 +1151,8 @@ impl<'a> Context<'a> {
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         parent.introduced.entry(name)
                     {
-                        let _ = entry.insert(true);
+                        introduction.private = true;
+                        let _ = entry.insert(introduction);
                         self.writes += 1;
                     }
                     continue;
@@ -1145,6 +1169,28 @@ impl<'a> Context<'a> {
                 self.writes += 1;
             }
         }
+    }
+
+    fn leave_negation(&mut self) {
+        let depth = self.negation_depth;
+        let originated_here = |entry: &Introduction| entry.origin == Some(depth);
+        if self
+            .unions
+            .iter()
+            .any(|scope| scope.introduced.values().any(originated_here))
+        {
+            for scope in Rc::make_mut(&mut self.unions) {
+                for entry in scope
+                    .introduced
+                    .values_mut()
+                    .filter(|entry| originated_here(entry))
+                {
+                    entry.origin = None;
+                }
+            }
+            self.writes += 1;
+        }
+        self.negation_depth -= 1;
     }
 
     // Each start has independent captures. Only its emissions escape.
@@ -1191,7 +1237,13 @@ impl<'a> Context<'a> {
             && previous.is_none()
             && let Some(scope) = Rc::make_mut(&mut self.unions).last_mut()
         {
-            let _ = scope.introduced.insert(name, true);
+            let _ = scope.introduced.insert(
+                name,
+                Introduction {
+                    origin: (self.negation_depth != 0).then_some(self.negation_depth),
+                    private: true,
+                },
+            );
         }
         if previous != Some(&values) {
             drop(
@@ -1207,7 +1259,9 @@ impl<'a> Context<'a> {
         if !self.graph.has_partial_vertices() {
             return false;
         }
-        if selector.reads_attributes || !self.bindings.choices.unconditional() {
+        if selector.attribute_reads != AttributeReads::None
+            || !self.bindings.choices.unconditional()
+        {
             return true;
         }
         let is_conditional =
@@ -1361,7 +1415,9 @@ impl<'a> Context<'a> {
             if let Some(evidence) = ctx.probe {
                 // A possible negation needs only the absence of a definite
                 // witness. A definite negation must exclude even possible ones.
-                if matches!(check, Check::Negated) {
+                let negated = matches!(check, Check::Negated);
+                if negated {
+                    ctx.negation_depth += 1;
                     ctx.probe = Some(match evidence {
                         Evidence::Possible => Evidence::Definite,
                         Evidence::Ordinary | Evidence::Definite => Evidence::Possible,
@@ -1369,6 +1425,9 @@ impl<'a> Context<'a> {
                 }
                 let matched = ctx.run(i, &selector.steps, &mut |j, _| !membership || i == j);
                 ctx.probe = Some(evidence);
+                if negated {
+                    ctx.leave_negation();
+                }
                 return matched;
             }
             // Keep the entire pure suffix together: a captured error must
@@ -1485,6 +1544,10 @@ impl<'a> Context<'a> {
     }
 
     fn witnesses(&mut self, i: usize, args: &'a [Predicate<'a>], check: Check) -> Conditions {
+        let negated = matches!(check, Check::Negated);
+        if negated {
+            self.negation_depth += 1;
+        }
         let parent = self.witness;
         if !matches!(parent, Some(Check::Negated)) {
             self.witness = Some(check);
@@ -1512,7 +1575,9 @@ impl<'a> Context<'a> {
         }
         self.set_choices(initial);
         self.witness = parent;
-        if parent.is_none() && !matches!(check, Check::Negated) {
+        if negated {
+            self.leave_negation();
+        } else if parent.is_none() {
             self.discard_speculative_names();
         }
         result

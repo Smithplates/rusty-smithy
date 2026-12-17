@@ -97,7 +97,7 @@ impl ErrorCache {
 }
 
 struct Selector<'a> {
-    reads_attributes: bool,
+    attribute_reads: AttributeReads,
     is_local: bool,
     steps: Vec<Step<'a>>,
     // Stream through the last binding access. Only the remaining steps
@@ -105,6 +105,14 @@ struct Selector<'a> {
     stream_len: usize,
     continuations: Cache,
     error_continuations: RefCell<ErrorCache>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum AttributeReads {
+    #[default]
+    None,
+    Other,
+    Error,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1367,10 +1375,11 @@ impl Graph<'_> {
         let (stream, tail) = selector.steps.split_at(selector.stream_len);
         if !stream.is_empty() {
             // Complementary emissions can converge in the read-only suffix.
-            if self.has_missing_errors
-                && selector.reads_attributes
-                && stream.iter().any(Step::is_conditional_producer)
-            {
+            let can_read_uncertain = (self.has_missing_errors
+                && selector.attribute_reads != AttributeReads::None)
+                || (self.has_partial_vertices()
+                    && selector.attribute_reads == AttributeReads::Error);
+            if can_read_uncertain && stream.iter().any(Step::is_conditional_producer) {
                 return variables::guaranteed_outputs(self, &selector.steps, &current);
             }
             current = Rc::new(variables::evaluate(self, stream, &current, None));

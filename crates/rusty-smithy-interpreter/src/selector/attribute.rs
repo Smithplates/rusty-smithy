@@ -1141,12 +1141,32 @@ impl Attribute<'_> {
     }
 
     pub(super) fn reads_error_value(&self) -> bool {
-        self.reads_trait_path(|path| {
-            matches!(
-                path,
-                [Segment::Keys | Segment::Values | Segment::Length, ..]
-            ) || matches!(path, [Key(name), ..] if trait_alias(name) == ERROR)
-        })
+        self.reads_trait_path(|path| path.first().is_some_and(Self::is_error_lookup))
+    }
+
+    fn is_error_lookup(segment: &Segment<'_>) -> bool {
+        matches!(segment, Segment::Keys | Segment::Values | Segment::Length)
+            || matches!(segment, Key(name) if trait_alias(name) == ERROR)
+    }
+
+    pub(super) fn may_read_optional_error(&self) -> bool {
+        let reads_error = |path: &[Segment<'_>]| {
+            path.windows(2)
+                .any(|pair| pair[0] == Key("trait") && Self::is_error_lookup(&pair[1]))
+        };
+        match self {
+            Self::Plain(path, _) => reads_error(path),
+            Self::Scoped(path, assertions) => {
+                let reads = |operand: &Operand<'_>| {
+                    matches!(operand, Operand::Path(segments) if reads_error(segments)
+                        || path.last() == Some(&Key("trait")) && segments.first().is_some_and(Self::is_error_lookup))
+                };
+                reads_error(path)
+                    || assertions
+                        .iter()
+                        .any(|(lhs, test)| reads(lhs) || test.values.iter().any(reads))
+            }
+        }
     }
 
     pub(super) fn reads_traits(&self) -> bool {
