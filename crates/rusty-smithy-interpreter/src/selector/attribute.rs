@@ -47,7 +47,10 @@ impl Part<'_> {
             (Self::Id(id) | Self::Text(id), Length) => {
                 out.push(Self::Length(id.chars().count()));
             }
-            (Self::PartialTraits(Some(_)), Length) => out.push(Self::PositiveLength),
+            (Self::Length(n), Length) => out.push(Self::Length(n.to_string().len())),
+            (Self::PartialTraits(Some(_)) | Self::UnknownLength | Self::PositiveLength, Length) => {
+                out.push(Self::PositiveLength);
+            }
             (Self::PartialTraits(None) | Self::PartialId(_) | Self::UnknownText, Length) => {
                 out.push(Self::UnknownLength);
             }
@@ -110,6 +113,23 @@ impl Part<'_> {
 }
 
 impl Attribute<'_> {
+    fn positive_length_match(&self) -> Option<bool> {
+        let possible = |value: &&str| matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit));
+        // One is the minimum, not an estimate of the actual count.
+        match self.operator {
+            ">" | ">=" => self.compare("1").then_some(true),
+            "<" | "<=" => (!self.compare("1")).then_some(false),
+            "=" => (!self.values.iter().any(possible)).then_some(false),
+            "!=" => self
+                .values
+                .first()
+                .and_then(|first| (!possible(first) || self.compare(first)).then_some(true)),
+            "" => Some(true),
+            "?=" => Some(self.values.contains(&"true")),
+            _ => None,
+        }
+    }
+
     fn selects_error(&self) -> bool {
         use Segment::Name;
         matches!(
@@ -118,19 +138,7 @@ impl Attribute<'_> {
         )
     }
 
-    pub(super) fn error_match(&self, vertex: &Vertex<'_>, error: &str) -> Option<bool> {
-        let matched = self.matches(vertex, Some(error));
-        // Other traits can supply additional keys, values and fields.
-        if !matched
-            && matches!(self.path.as_slice(), [Segment::Name("trait"), ..])
-            && !self.selects_error()
-        {
-            return None;
-        }
-        Some(matched)
-    }
-
-    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> bool {
+    pub(super) fn matches(&self, vertex: &Vertex<'_>, error: Option<&str>) -> Option<bool> {
         use Segment::Name;
 
         let id = match &vertex.id {
@@ -142,7 +150,7 @@ impl Attribute<'_> {
             && let Some(traits) = vertex.traits
             && self.operator.is_empty()
         {
-            return trait_value(traits, id).is_some();
+            return Some(trait_value(traits, id).is_some());
         }
         let (first, path) = match self.path.as_slice() {
             [Name("id"), rest @ ..] => (Some(id), rest),
@@ -157,7 +165,7 @@ impl Attribute<'_> {
             [Name("service"), Name("id"), rest @ ..] | [Name("service"), rest @ ..] => {
                 ((vertex.kind == "service").then_some(id), rest)
             }
-            _ => return false,
+            _ => return Some(false),
         };
         let mut parts: Vec<_> = first.into_iter().collect();
         for key in path {
@@ -174,9 +182,13 @@ impl Attribute<'_> {
             && parts.is_empty()
             && self.operator == "?="
         {
-            return self.values.contains(&"true") && self.values.contains(&"false");
+            return (self.values.contains(&"true") && self.values.contains(&"false"))
+                .then_some(true);
         }
-        match self.operator {
+        if let [Part::PositiveLength] = parts.as_slice() {
+            return self.positive_length_match();
+        }
+        let matched = match self.operator {
             "" => !parts.is_empty(),
             "?=" => self
                 .values
@@ -192,20 +204,23 @@ impl Attribute<'_> {
                 Part::Node(Value::String(s) | Value::Number(s)) => self.compare(s),
                 Part::Node(Value::Boolean(b)) => self.compare(if *b { "true" } else { "false" }),
                 Part::Node(Value::Null) => false,
-                Part::PartialId(_) | Part::UnknownText | Part::UnknownLength | Part::PositiveLength => match self.operator {
-                    ">" | ">=" if matches!(part, Part::PositiveLength) => self.compare("1"),
-                    // All alternatives can fail only if they equal the same possible value.
-                    "!=" => self.values.first().is_some_and(|first| {
-                        self.compare(first)
-                            || (matches!(part, Part::PositiveLength)
-                                && !matches!(first.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit)))
-                    }),
-                    _ => false,
-                },
+                Part::PartialId(_) | Part::UnknownText | Part::UnknownLength => {
+                    self.operator == "!="
+                        && self.values.first().is_some_and(|first| self.compare(first))
+                }
                 Part::Length(n) => self.compare(&n.to_string()),
                 _ => self.compare(""),
             }),
+        };
+        // Other traits can supply additional keys, values and fields.
+        if !matched
+            && vertex.traits.is_none()
+            && matches!(self.path.as_slice(), [Name("trait"), ..])
+            && !self.selects_error()
+        {
+            return None;
         }
+        Some(matched)
     }
 
     fn compare(&self, text: &str) -> bool {
