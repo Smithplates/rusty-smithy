@@ -172,13 +172,17 @@ a member annotation with `TraitTarget` and checks the target's wire values.
 With `@enum([{value:"x"}])` on `M$v` and
 `apply M$v @enum([{value:"y",documentation:Missing}])`, Java also reports
 `SyntacticShapeIdTarget`. Rust reports the unresolved ID and defers membership
-against the partial list through mixins. A complete override restores the check.
+against the partial list through mixins. An unresolved winning annotation still
+masks earlier parents and target fallback. A complete override restores the check.
 
 For `@trait union t with [Missing] { a: String }` and `@t(v:"y") string S`,
 both report only the missing mixin. The same holds for a structure.
 For `@length(max:1)` on a list trait, `@t(["x"]) string S` followed by
 `apply S @t(["y"])` exceeds the limit. Java points at the first annotation;
 Rust points at the application contributing the first excess item.
+The same applies when some or all list applications fail to resolve: both count
+`[Missing]`, `["a"]`, and `["b"]` as three items. Rust points at the `["a"]`
+application when `[Missing]` comes first.
 
 Both enforce range on `intEnum` trait nodes. For
 `@range(min:1)` on a member targeting an `intEnum` with `@range(min:2)`,
