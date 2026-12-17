@@ -159,6 +159,20 @@ enum Step<'a> {
     TopDown(Vec<Predicate<'a>>),
 }
 
+// A true alternative decides a union; a false filter decides a sequence.
+fn local_result(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> Option<bool> {
+    let mut result = Some(!decisive);
+    for value in results {
+        if value == Some(decisive) {
+            return value;
+        }
+        if value.is_none() {
+            result = None;
+        }
+    }
+    result
+}
+
 impl Step<'_> {
     fn is_filter(&self) -> bool {
         matches!(
