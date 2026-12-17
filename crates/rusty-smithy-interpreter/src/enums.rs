@@ -300,6 +300,10 @@ impl<T> EnumValues<T> {
         }
     }
 
+    pub(super) fn keyword(&self) -> &'static str {
+        self.kind.keyword()
+    }
+
     pub(super) fn allows_value(&self, id: &str, value: &MetadataValue) -> bool {
         wire_key(self.kind, id, Some(value))
             .is_ok_and(|key| self.incomplete || self.seen.contains_key(key.as_ref()))

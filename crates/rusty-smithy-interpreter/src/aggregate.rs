@@ -147,6 +147,13 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         Some((file, declaration.in_file(file)?))
     }
 
+    pub(super) fn file_index(self) -> Option<usize> {
+        match self {
+            Self::Local(_, file, _) => Some(file),
+            _ => None,
+        }
+    }
+
     pub(super) fn contested_kind(self, target: &str) -> Option<&'static str> {
         let (file, declaration) = self.local_declaration(target)?;
         declaration
@@ -172,10 +179,20 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         id: &str,
         target: &str,
         syntax: Option<&Target>,
+        model: &Model,
+        defaults: Option<&crate::defaults::Sources>,
     ) -> Option<&'static str> {
-        self.has_local_member_target(id, syntax)
-            .then(|| self.contested_kind(target))
-            .flatten()
+        if !self.has_local_member_target(id, syntax) {
+            return None;
+        }
+        self.contested_kind(target).or_else(|| {
+            if !defaults.is_some_and(|defaults| defaults.contested_members.contains(id)) {
+                return None;
+            }
+            self.local_shape(target)
+                .map(|(_, shape)| shape.kind.keyword())
+                .or_else(|| model.default_target_kind(target))
+        })
     }
 
     pub(super) fn local_defaults<'s>(
@@ -420,7 +437,7 @@ impl Model {
                                 None
                             }
                         }
-                        DiagnosticKind::InvalidDefaultTarget(target) => Self::default_origin(
+                        DiagnosticKind::InvalidDefaultTarget(target) => self.default_origin(
                             map_keys,
                             defaults,
                             (origin, shape),
@@ -432,7 +449,7 @@ impl Model {
                     kind,
                 })?;
             }
-            crate::defaults::check_local_values(id, shape, origin, map_keys, defaults, emit)?;
+            crate::defaults::check_local_values(self, id, shape, origin, map_keys, defaults, emit)?;
         }
         for (_, child) in inline {
             self.check_aggregate(file, child, recursive, defaults, case_conflicts, emit)?;
@@ -460,13 +477,9 @@ impl Model {
             let related = match &kind {
                 // Resolution and cross-declaration comparison already link these spans.
                 DiagnosticKind::MemberCaseConflict(..) => continue,
-                DiagnosticKind::InvalidDefaultTarget(target) => Self::default_origin(
-                    map_keys,
-                    defaults,
-                    (&origin, definition),
-                    position,
-                    target,
-                ),
+                DiagnosticKind::InvalidDefaultTarget(target) => {
+                    self.default_origin(map_keys, defaults, (&origin, definition), position, target)
+                }
                 _ => None,
             };
             findings.push(Diagnostic {
@@ -476,6 +489,7 @@ impl Model {
             });
         }
         let Ok(()) = crate::defaults::check_local_values(
+            self,
             id,
             definition,
             &origin,
@@ -599,7 +613,7 @@ impl Model {
     ) -> Option<String> {
         let member = format!("{id}${name}");
         if matches!(shape, ResolvedShape::Structure(_))
-            && let Some(kind) = scope.member_default_kind(&member, target, syntax)
+            && let Some(kind) = scope.member_default_kind(&member, target, syntax, self, defaults)
         {
             // A merged default may come from a file with a different target kind.
             return (is_invalid_structure_default_kind(kind)
@@ -612,6 +626,7 @@ impl Model {
     }
 
     fn default_origin(
+        &self,
         scope: TargetKinds<'_, '_>,
         defaults: &crate::defaults::Sources,
         (origin, shape): (&Origin<'_>, &ResolvedShape),
@@ -621,7 +636,13 @@ impl Model {
         let local_kind = match position {
             Position::Start => scope.contested_kind(id),
             Position::Member(index) => shape.members().get(index).and_then(|member| {
-                scope.member_default_kind(id, &member.target, origin.member_target(shape, index))
+                scope.member_default_kind(
+                    id,
+                    &member.target,
+                    origin.member_target(shape, index),
+                    self,
+                    Some(defaults),
+                )
             }),
             Position::End => None,
         };

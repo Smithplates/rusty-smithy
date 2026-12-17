@@ -38,6 +38,7 @@ pub(super) struct Sources {
     pub(super) incomplete_mixins: HashSet<String>,
     local: Option<HashMap<usize, HashMap<String, Vec<LocalDefault>>>>,
     pub(super) enum_wires: LocalWires,
+    pub(super) contested_members: HashSet<String>,
 }
 
 pub(super) struct LocalDefault {
@@ -104,6 +105,23 @@ impl Sources {
 
     fn checked_default(&self, id: &str, origins: Option<&traits::Origins>) -> Option<bool> {
         self.checked_at(id, origins?.get(id)?.get(ID)?)
+    }
+
+    fn wires_at(&self, target: &str, file: usize) -> Option<&EnumValues<usize>> {
+        self.enum_wires
+            .checked
+            .get(target)?
+            .get(&file)
+            .map(std::rc::Rc::as_ref)
+    }
+
+    fn application_wires(
+        &self,
+        id: &str,
+        target: &str,
+        origins: Option<&traits::Origins>,
+    ) -> Option<&EnumValues<usize>> {
+        self.wires_at(target, origins?.get(id)?.get(ID)?.order.0)
     }
 
     pub(super) fn has_unproven_relationships(
@@ -187,7 +205,11 @@ impl Model {
                                 id,
                                 member.unwrap_or(root),
                                 evidence.node.known_root(),
-                                enum_values,
+                                (
+                                    enum_values,
+                                    defaults
+                                        .wires_at(member.unwrap_or(root), evidence.origin.order.0),
+                                ),
                                 &mut cache,
                             )
                         };
@@ -249,7 +271,13 @@ impl Model {
             && let Some(value) = self.default_value(root)
             && sources.can_check_value(root, cache)
             && sources.checked_default(root, origins).is_none()
-            && let Some(kind) = self.default_finding(root, root, Some(value), enum_values, cache)
+            && let Some(kind) = self.default_finding(
+                root,
+                root,
+                Some(value),
+                (enum_values, sources.application_wires(root, root, origins)),
+                cache,
+            )
         {
             report(None, root, kind)?;
         }
@@ -273,7 +301,16 @@ impl Model {
             let finding = value
                 .filter(|_| local.is_none() && sources.can_check_value(&id, cache))
                 .and_then(|value| {
-                    self.default_finding(&id, &member.target, Some(value), enum_values, cache)
+                    self.default_finding(
+                        &id,
+                        &member.target,
+                        Some(value),
+                        (
+                            enum_values,
+                            sources.application_wires(&id, &member.target, origins),
+                        ),
+                        cache,
+                    )
                 });
             // Blob warnings precede a mismatch; zero warnings yield to it.
             let deferred = match finding {
@@ -328,14 +365,14 @@ impl Model {
         id: &str,
         target: &str,
         value: Option<&'a Value>,
-        enum_values: &BTreeMap<&str, EnumValues<T>>,
+        (enum_values, local_wires): (&BTreeMap<&str, EnumValues<T>>, Option<&EnumValues<usize>>),
         cache: &mut schema::ValidationCache<'a>,
     ) -> Option<DefaultFinding<'a>> {
         let shape = self.shapes.get(target);
         let catalog = prelude::lookup(target);
-        let keyword = shape
-            .map(ResolvedShape::keyword)
-            .or_else(|| catalog.map(|shape| shape.kind))?;
+        let keyword = local_wires
+            .map(EnumValues::keyword)
+            .or_else(|| self.default_target_kind(target))?;
         if matches!(keyword, "operation" | "service" | "resource") {
             return Some(DefaultFinding::Error(Kind::InvalidDefaultTarget(
                 id.to_owned(),
@@ -347,6 +384,7 @@ impl Model {
         }
         let valid = match (value, shape) {
             (Value::Null, _) => id != target,
+            _ if let Some(wires) = local_wires => wires.allows_value(id, value),
             (_, Some(ResolvedShape::Enum(..))) => enum_values
                 .get(target)
                 .is_some_and(|values| values.allows_value(id, value)),
@@ -385,9 +423,17 @@ impl Model {
             )))
         }
     }
+
+    pub(super) fn default_target_kind(&self, target: &str) -> Option<&'static str> {
+        self.shapes
+            .get(target)
+            .map(ResolvedShape::keyword)
+            .or_else(|| prelude::lookup(target).map(|shape| shape.kind))
+    }
 }
 
 pub(super) fn check_local_values<E>(
+    model: &Model,
     root: &str,
     definition: &ResolvedShape,
     origin: &Origin<'_>,
@@ -398,40 +444,38 @@ pub(super) fn check_local_values<E>(
     if !defaults.tracks_locals() {
         return Ok(());
     }
-    let check = |id: &str, target: &str, is_member, emit: &mut Emit<'_, E>| {
-        let applications = scope.local_defaults(defaults, id);
-        if !applications.is_empty()
-            && let Some((file, shape)) = scope.local_shape(target)
-        {
-            let keyword = shape.kind.keyword();
-            let values = defaults
-                .enum_wires
-                .checked
-                .get(target)
-                .and_then(|occurrences| occurrences.get(&file))
-                .map(std::rc::Rc::as_ref);
-            let is_enum = matches!(shape.kind, rusty_smithy_ast::ShapeKind::Enum { .. });
-            if values.is_none() && (is_enum || scope.contested_kind(target).is_none()) {
-                return Ok(());
-            }
-            let aggregate_reports_target = if is_member {
-                is_invalid_structure_default_kind(keyword)
-            } else {
-                matches!(keyword, "structure" | "union")
-            };
-            for local in applications {
-                local.check(
-                    id,
-                    target,
-                    (keyword, values),
-                    aggregate_reports_target,
-                    emit,
-                )?;
-            }
-        }
-        Ok(())
+    let Some(file) = scope.file_index() else {
+        return Ok(());
     };
-    check(root, root, false, emit)?;
+    let check =
+        |id: &str, target: &str, local_kind: Option<&str>, is_member, emit: &mut Emit<'_, E>| {
+            let applications = scope.local_defaults(defaults, id);
+            if !applications.is_empty() {
+                let values = defaults.wires_at(target, file);
+                let Some(keyword) = local_kind.or_else(|| values.map(EnumValues::keyword)) else {
+                    return Ok(());
+                };
+                if values.is_none() && matches!(keyword, "enum" | "intEnum") {
+                    return Ok(());
+                }
+                let aggregate_reports_target = if is_member {
+                    is_invalid_structure_default_kind(keyword)
+                } else {
+                    matches!(keyword, "structure" | "union")
+                };
+                for local in applications {
+                    local.check(
+                        id,
+                        target,
+                        (keyword, values),
+                        aggregate_reports_target,
+                        emit,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+    check(root, root, scope.contested_kind(root), false, emit)?;
     let ResolvedShape::Structure(members) = definition else {
         return Ok(());
     };
@@ -441,7 +485,14 @@ pub(super) fn check_local_values<E>(
         if scope.has_local_member_target(&id, origin.member_target(definition, index))
             && names.insert(member.name.to_ascii_lowercase())
         {
-            check(&id, &member.target, true, emit)?;
+            let kind = scope.member_default_kind(
+                &id,
+                &member.target,
+                origin.member_target(definition, index),
+                model,
+                Some(defaults),
+            );
+            check(&id, &member.target, kind, true, emit)?;
         }
     }
     Ok(())
