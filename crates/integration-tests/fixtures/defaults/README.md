@@ -104,6 +104,10 @@ defers that constraint and still checks unrelated constraints such as `@length`.
 For an integer default on a target with `[M, Missing]`, both defer the
 inherited range. Rust still checks explicit local ranges; Java reports only
 the missing mixin.
+For a default inherited from `M`, Java reports only the missing mixin in
+either order. Rust checks the default against an explicit root or member
+range for `[Missing, M]` and requires consumers to repeat the root default.
+For `[M, Missing]`, the missing mixin could override the default.
 
 For conflicting `@range(min: 2)` and `@range(min: 1)` applications, both
 report only the conflict in either order for a default of `1`. A member

@@ -25,11 +25,9 @@ pub(super) struct Sources {
 }
 
 impl Sources {
-    fn is_default_known(&self, root: &str, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
-        // A local application settles provisional inheritance, but not a conflict.
+    fn is_default_known(&self, id: &str, cache: &schema::ValidationCache<'_>) -> bool {
         !cache.constraint_status(id).is_unavailable(ID)
-            && (self.locations.contains_key(id)
-                || (!self.incomplete_mixins.contains(root) && !self.unresolved.contains(id)))
+            && (self.locations.contains_key(id) || !self.unresolved.contains(id))
     }
 }
 
@@ -116,7 +114,7 @@ impl Model {
         // Aggregate validation owns forbidden aggregate and member locations.
         if !matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_))
             && let Some(value) = self.default_value(root)
-            && sources.is_default_known(root, root, cache)
+            && sources.is_default_known(root, cache)
             && let Some(kind) = self.default_finding(root, root, value, enum_values, cache)
         {
             report(None, root, kind)?;
@@ -134,10 +132,13 @@ impl Model {
                 continue;
             }
             let id = format!("{root}${}", member.name);
-            if !sources.is_default_known(root, &id, cache) {
+            let value = self.default_value(&id);
+            // An invalid parent can hide an inherited default, so absence is uncertain.
+            if !sources.is_default_known(&id, cache)
+                || (value.is_none() && sources.incomplete_mixins.contains(root))
+            {
                 continue;
             }
-            let value = self.default_value(&id);
             let finding = value.and_then(|value| {
                 self.default_finding(&id, &member.target, value, enum_values, cache)
             });
@@ -156,7 +157,7 @@ impl Model {
                 }
             };
             let mismatch = sources
-                .is_default_known(&member.target, &member.target, cache)
+                .is_default_known(&member.target, cache)
                 .then(|| self.member_default_mismatch(&id, &member.target, value))
                 .flatten();
             if let Some(kind) = mismatch.map(DefaultFinding::Error).or(deferred) {
