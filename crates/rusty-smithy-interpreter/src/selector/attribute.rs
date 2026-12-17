@@ -34,7 +34,10 @@ enum Part<'a> {
     UnknownNamespace,
     UnknownLength(usize),
     Traits(&'a Traits),
-    PartialTraits(Option<Required<'a>>),
+    PartialTraits {
+        error: Option<&'a str>,
+        synthetic_enum: bool,
+    },
     EnumList,
     OptionalTraits,
     UnknownNode,
@@ -48,7 +51,20 @@ enum Required<'a> {
     Enum,
 }
 
-impl Required<'_> {
+impl<'a> Required<'a> {
+    fn project(self, key: &Segment<'_>) -> Option<Part<'a>> {
+        match key {
+            Segment::Keys => return Some(Part::Id(self.id())),
+            Segment::Values => {}
+            Segment::Name(name) if self.matches(name) => {}
+            _ => return None,
+        }
+        Some(match self {
+            Self::Error(value) => Part::Text(value),
+            Self::Enum => Part::EnumList,
+        })
+    }
+
     fn id(&self) -> &'static str {
         match self {
             Self::Error(_) => crate::operation::ERROR,
@@ -158,22 +174,12 @@ impl Part<'_> {
             }
             // An absolute ID contains at least a namespace, '#', and a name.
             (Self::PartialId(None), Length) => out.push(Self::UnknownLength(3)),
-            (
-                Self::EnumList
-                | Self::PartialTraits(Some(_))
-                | Self::UnknownIdentifier
-                | Self::UnknownNamespace,
-                Length,
-            ) => {
+            (Self::EnumList | Self::UnknownIdentifier | Self::UnknownNamespace, Length) => {
                 out.push(Self::UnknownLength(1));
             }
-            (
-                Self::PartialTraits(None)
-                | Self::UnknownText
-                | Self::OptionalTraits
-                | Self::UnknownNode,
-                Length,
-            ) => out.push(Self::UnknownLength(0)),
+            (Self::UnknownText | Self::OptionalTraits | Self::UnknownNode, Length) => {
+                out.push(Self::UnknownLength(0));
+            }
             (Self::PartialId(Some(_)), Name("member")) | (Self::PartialId(None), Name("name")) => {
                 out.push(Self::UnknownIdentifier);
             }
@@ -202,14 +208,24 @@ impl Part<'_> {
             (Self::OptionalTraits | Self::UnknownNode, Values | Name(_)) => {
                 out.push(Self::UnknownNode);
             }
-            (Self::PartialTraits(Some(required)), Keys) => out.push(Self::Id(required.id())),
-            (Self::PartialTraits(Some(required)), key)
-                if matches!(key, Values) || matches!(key, Name(name) if required.matches(name)) =>
-            {
-                out.push(match required {
-                    Required::Error(value) => Self::Text(value),
-                    Required::Enum => Self::EnumList,
-                });
+            (
+                Self::PartialTraits {
+                    error,
+                    synthetic_enum,
+                },
+                key,
+            ) => {
+                let entries = [
+                    error.map(Required::Error),
+                    synthetic_enum.then_some(Required::Enum),
+                ]
+                .into_iter()
+                .flatten();
+                if matches!(key, Length) {
+                    out.push(Self::UnknownLength(entries.count()));
+                } else {
+                    out.extend(entries.filter_map(|entry| entry.project(key)));
+                }
             }
             (Self::Node(Value::Object(map)), Keys) => {
                 out.extend(map.keys().map(|key| Self::Text(key)));
@@ -441,12 +457,10 @@ impl Attribute<'_> {
             [Name("trait"), rest @ ..] => {
                 let traits = match vertex.traits.as_deref() {
                     Some(map) => Part::Traits(map),
-                    // A concrete kind probe must not settle an independent
-                    // optional error lookup on the missing target.
-                    None if vertex.kind == "enum" && !self.selects_error() => {
-                        Part::PartialTraits(Some(Required::Enum))
-                    }
-                    None => Part::PartialTraits(error.map(Required::Error)),
+                    None => Part::PartialTraits {
+                        error,
+                        synthetic_enum: vertex.kind == "enum",
+                    },
                 };
                 (Some(traits), rest)
             }
@@ -456,7 +470,7 @@ impl Attribute<'_> {
             }
             _ => return Some(false),
         };
-        let incomplete = matches!(first, Some(Part::PartialTraits(_)));
+        let incomplete = matches!(first, Some(Part::PartialTraits { .. }));
         let optional = (incomplete && !self.selects_error()).then_some(Part::OptionalTraits);
         self.matches_path(first, path, optional)
     }
