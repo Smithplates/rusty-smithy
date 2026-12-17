@@ -1,6 +1,6 @@
 //! Resolve a parsed spelling before checking eligibility in its use site.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusty_smithy_ast::SpannedText;
 use rusty_smithy_parser::{is_valid_absolute_root_id, is_valid_identifier};
@@ -83,11 +83,18 @@ impl<'a> ShapeId<'a> {
         is_valid_absolute_root_id(self.root) && self.member.is_none_or(is_valid_identifier)
     }
 
-    pub(super) fn exists_in_model(&self, model: &Model) -> bool {
-        if let Some(shape) = model.shapes.get(self.root) {
-            return self
-                .member
-                .is_none_or(|name| shape.members().iter().any(|member| member.name == name));
+    pub(super) fn exists_in_model<'m>(
+        &self,
+        model: &'m Model,
+        member_names: &mut HashMap<&'m str, HashSet<&'m str>>,
+    ) -> bool {
+        if let Some((root, shape)) = model.shapes.get_key_value(self.root) {
+            return self.member.is_none_or(|name| {
+                member_names
+                    .entry(root)
+                    .or_insert_with(|| shape.members().iter().map(|m| m.name.as_str()).collect())
+                    .contains(name)
+            });
         }
         self.prelude_root().is_some()
     }

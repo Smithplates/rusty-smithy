@@ -26,6 +26,7 @@ pub(super) struct ValidationCache<'a> {
     // Key by trait node identity; the model is immutable during a pass.
     enum_values: HashMap<*const Value, HashSet<&'a str>>,
     prelude_definitions: HashMap<(&'static str, *const Value), bool>,
+    member_names: HashMap<&'a str, HashSet<&'a str>>,
 }
 
 struct Catalog {
@@ -405,7 +406,7 @@ pub(super) enum ConstraintError {
 }
 
 pub(super) fn constraint_error<'a>(
-    model: &Model,
+    model: &'a Model,
     cache: &mut ValidationCache<'a>,
     kind: &str,
     value: &Value,
@@ -436,7 +437,7 @@ pub(super) fn constraint_error<'a>(
             if kind == "string"
                 && let Some(definition @ Value::Object(config)) = effective(ID_REF)
                 && cache.is_valid_prelude_trait(ID_REF, definition)
-                && let Some(reason) = id_ref_error(model, text, config)
+                && let Some(reason) = cache.id_ref_error(model, text, config)
             {
                 return Some(ConstraintError::Violation(reason));
             }
@@ -537,20 +538,27 @@ impl<'a> ValidationCache<'a> {
         let _ = self.prelude_definitions.insert(key, valid);
         valid
     }
-}
 
-fn id_ref_error(model: &Model, text: &str, config: &BTreeMap<String, Value>) -> Option<String> {
-    let id = ShapeId::split(text);
-    if !id.is_absolute() {
-        return Some(format!("expected absolute shape ID, found {text:?}"));
+    fn id_ref_error(
+        &mut self,
+        model: &'a Model,
+        text: &str,
+        config: &BTreeMap<String, Value>,
+    ) -> Option<String> {
+        let id = ShapeId::split(text);
+        if !id.is_absolute() {
+            return Some(format!("expected absolute shape ID, found {text:?}"));
+        }
+        if config.get("failWhenMissing") == Some(&Value::Boolean(true))
+            && !id.exists_in_model(model, &mut self.member_names)
+        {
+            return Some(match config.get("errorMessage") {
+                Some(Value::String(message)) => message.clone(),
+                _ => format!("shape ID {text:?} does not exist"),
+            });
+        }
+        None
     }
-    if config.get("failWhenMissing") == Some(&Value::Boolean(true)) && !id.exists_in_model(model) {
-        return Some(match config.get("errorMessage") {
-            Some(Value::String(message)) => message.clone(),
-            _ => format!("shape ID {text:?} does not exist"),
-        });
-    }
-    None
 }
 
 fn node_text(value: &Value) -> Option<&str> {

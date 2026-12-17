@@ -247,10 +247,53 @@ fn repeated_deprecated_enum_hits_round_trip(wire: usize) {
     );
 }
 
+#[test]
+fn distinct_member_id_ref_defaults_round_trip() {
+    use std::fmt::Write;
+
+    let mut source = String::from(
+        "$version: \"2.0\"\nnamespace a\n@idRef(failWhenMissing: true) string T\nstructure S {\n",
+    );
+    for i in 0..256 {
+        writeln!(source, "m{i}: T = \"a#S$m{i}\"").unwrap();
+    }
+    source.push('}');
+    let assembled = model(&source);
+    assembled.validate_defaults().unwrap();
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+}
+
+#[test_case("a#S$other", "", r#"shape ID "a#S$other" does not exist"#; "member belongs to another shape")]
+#[test_case("smithy.api#http$missing", r#", errorMessage: "missing reference""#, "missing reference"; "missing prelude member with custom message")]
+fn id_ref_default_misses_preserve_diagnostics(reference: &str, config: &str, reason: &str) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace a\n\
+         @idRef(failWhenMissing: true{config}) string T\n\
+         structure Other {{ other: String }}\n\
+         structure S {{\nfirst: T = \"a#S$first\"\nsecond: T = \"{reference}\"\n}}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("constraints", &doc)]);
+    assert!(report.model.is_none());
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d]
+            if matches!(&d.kind, Kind::DefaultConstraint(id, message)
+                if id == "a#S$second" && message == reason)
+                && source[d.primary.span.clone()] == format!("\"{reference}\"")),
+        "{report:?}"
+    );
+}
+
 #[test_case("@length(max: 1) @default(\"AA==\") blob B"; "decoded bytes")]
 #[test_case("@length(max: 1) @default(\"🌷\") string S"; "unicode scalar")]
 #[test_case("@range(min: 2) integer N\nstructure S { @range(min: 1) n: N = 1\n}"; "member supersedes target range")]
 #[test_case("@idRef(failWhenMissing: true) string T\nstructure S { @idRef v: T = \"a#Missing\"\n}"; "member supersedes target idRef")]
+#[test_case("@idRef(failWhenMissing: true) @default(\"smithy.api#NonEmptyString\") string T"; "idRef private prelude root")]
+#[test_case("@idRef(failWhenMissing: true) @default(\"smithy.api#http$method\") string T"; "idRef prelude member")]
+#[test_case("@mixin structure Base { inherited: String }\nstructure S with [Base] {}\n@idRef(failWhenMissing: true) @default(\"a#S$inherited\") string T"; "idRef inherited member")]
 fn applies_effective_constraints(body: &str) {
     let assembled = model(&format!("$version: \"2.0\"\nnamespace a\n{body}"));
     assert_eq!(
