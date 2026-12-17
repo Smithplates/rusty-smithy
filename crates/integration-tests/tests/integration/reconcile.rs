@@ -124,10 +124,17 @@ fn preserves_first_member_order(left: &str, right: &str) {
     assert_ne!(forward.shapes, reverse.shapes);
 }
 
-#[test_case(false; "valid map first")]
-#[test_case(true; "duplicate key first")]
-fn compares_map_member_multiplicity(reverse: bool) {
-    let valid = parse_document(&format!("{HEADER}map S {{key: String value: String}}")).unwrap();
+#[test_case(false, ""; "valid map first")]
+#[test_case(true, ""; "duplicate key first")]
+#[test_case(false, " with [M]"; "valid mixed map first")]
+#[test_case(true, " with [M]"; "duplicate mixed key first")]
+fn compares_map_member_multiplicity(reverse: bool, mixin: &str) {
+    let text = format!("{HEADER}map S{mixin} {{key: String value: String}}");
+    let parents = parse_document(&format!(
+        "{HEADER}@mixin map M {{key: String value: String}}"
+    ))
+    .unwrap();
+    let valid = parse_document(&text).unwrap();
     let mut malformed = valid.clone();
     let members = malformed
         .statements
@@ -146,12 +153,29 @@ fn compares_map_member_multiplicity(reverse: bool) {
     if reverse {
         files.reverse();
     }
-    let report = assemble_with_diagnostics(&files);
+    let report = assemble_with_diagnostics(&[files[0], files[1], ("parents", &parents)]);
     assert!(report.model.is_none());
-    let error = &report.diagnostics[0];
-    assert_eq!(error.kind, Kind::IncompatibleShape("example#S".into()));
-    assert_eq!(error.primary.source, files[1].0);
-    assert_eq!(error.related.as_ref().unwrap().source, files[0].0);
+    if mixin.is_empty() {
+        let error = report
+            .diagnostics
+            .iter()
+            .find(|error| error.kind == Kind::IncompatibleShape("example#S".into()))
+            .unwrap();
+        assert_eq!(error.primary.source, files[1].0);
+        assert_eq!(error.related.as_ref().unwrap().source, files[0].0);
+    } else {
+        assert!(assemble(&[("valid", &valid), ("parents", &parents)]).is_ok());
+    }
+    let duplicate = report
+        .diagnostics
+        .iter()
+        .find(|error| error.kind == Kind::DuplicateShape("example#S$key".into()))
+        .unwrap();
+    assert_eq!(duplicate.primary.source, "malformed");
+    assert_eq!(&text[duplicate.primary.span.clone()], "value");
+    let related = duplicate.related.as_ref().unwrap();
+    assert_eq!(related.source, "malformed");
+    assert_eq!(&text[related.span.clone()], "key");
 }
 
 #[test_case("", ""; "empty version omitted")]
@@ -707,6 +731,125 @@ fn locates_invalid_repeated_entity_edges(
                 .any(|error| { error.kind == Kind::IncompatibleShape(format!("example#{name}")) })
         );
     }
+}
+
+#[test_case("", false; "rename on repeat")]
+#[test_case("", true; "rename on first")]
+#[test_case(r#"rename: {"example#Missing": "Alias"} operations: [O]"#, false; "shared rename failure across different closures")]
+fn locates_invalid_repeated_rename(first: &str, reverse: bool) {
+    let first = format!("{HEADER}operation O {{}}\nservice S {{{first}}}");
+    let bad = format!("{HEADER}service S {{rename: {{\"example#Missing\": \"Alias\"}}}}");
+    let a = parse_document(&first).unwrap();
+    let b = parse_document(&bad).unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let mut errors = report
+        .diagnostics
+        .iter()
+        .filter(|error| error.kind == Kind::InvalidRename("example#Missing".into()));
+    let error = errors.next().unwrap_or_else(|| panic!("{report:?}"));
+    assert!(errors.next().is_none());
+    let (source, text) = if first.contains("rename") {
+        ("a", &first)
+    } else {
+        ("b", &bad)
+    };
+    assert_eq!(error.primary.source, source);
+    assert!(text[error.primary.span.clone()].contains("example#Missing"));
+    assert!(error.related.is_none());
+}
+
+#[test_case(false; "repeat drops renamed shape from closure")]
+#[test_case(true; "repeat restores renamed shape to closure")]
+fn validates_rename_against_its_own_service_closure(reverse: bool) {
+    let base = format!(
+        "{HEADER}string Item\nstructure Input {{value: Item}}\noperation O {{input: Input}}"
+    );
+    let valid =
+        format!("{HEADER}service S {{operations: [O] rename: {{\"example#Item\": \"Alias\"}}}}");
+    let bad = format!("{HEADER}service S {{rename: {{\"example#Item\": \"Alias\"}}}}");
+    let base = parse_document(&base).unwrap();
+    let a = parse_document(&valid).unwrap();
+    let b = parse_document(&bad).unwrap();
+    let mut files = [("valid", &a), ("bad", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&[files[0], files[1], ("base", &base)]);
+    let mut errors = report
+        .diagnostics
+        .iter()
+        .filter(|error| error.kind == Kind::InvalidRename("example#Item".into()));
+    let error = errors.next().unwrap_or_else(|| panic!("{report:?}"));
+    assert!(errors.next().is_none());
+    assert_eq!(error.primary.source, "bad");
+    assert!(bad[error.primary.span.clone()].contains("example#Item"));
+}
+
+#[test_case("", false; "cycle on repeat")]
+#[test_case("", true; "cycle on first")]
+#[test_case("resources: [C D]", false; "shared cycle across different edges")]
+fn locates_repeated_resource_cycles(first: &str, reverse: bool) {
+    let first =
+        format!("{HEADER}resource C {{resources: [R]}}\nresource D {{}}\nresource R {{{first}}}");
+    let bad = format!("{HEADER}resource R {{resources: [C]}}");
+    let a = parse_document(&first).unwrap();
+    let b = parse_document(&bad).unwrap();
+    let mut files = [("a", &a), ("b", &b)];
+    if reverse {
+        files.reverse();
+    }
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    let mut errors = report
+        .diagnostics
+        .iter()
+        .filter(|error| error.kind == Kind::ResourceCycle("example#C".into()));
+    let error = errors.next().unwrap_or_else(|| panic!("{report:?}"));
+    assert!(errors.next().is_none());
+    let (source, text) = if first.contains("[C D]") {
+        ("a", &first)
+    } else {
+        ("b", &bad)
+    };
+    assert_eq!(error.primary.source, source);
+    assert_eq!(&text[error.primary.span.clone()], "C");
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "a");
+    assert_eq!(&first[related.span.clone()], "C");
+}
+
+#[test_case("input", false; "repeat introduces a second input owner")]
+#[test_case("input", true; "first declaration introduces a second input owner")]
+#[test_case("output", false; "repeat introduces a second output owner")]
+fn counts_distinct_dedicated_io_owners(role: &str, reverse: bool) {
+    let base = format!("{HEADER}@{role} structure I {{}}\noperation O {{{role}: I}}");
+    let empty = format!("{HEADER}operation P {{}}");
+    let bound = format!("{HEADER}operation P {{{role}: I}}");
+    let a = parse_document(&base).unwrap();
+    let b = parse_document(&empty).unwrap();
+    let c = parse_document(&bound).unwrap();
+    let mut repeats = [("empty", &b), ("bound", &c)];
+    if reverse {
+        repeats.reverse();
+    }
+    let report = assemble_with_diagnostics(&[("base", &a), repeats[0], repeats[1], ("again", &c)]);
+    assert!(report.model.is_none());
+    let mut errors = report
+        .diagnostics
+        .iter()
+        .filter(|error| error.kind == Kind::ReusedOperationIo("example#I".into()));
+    let error = errors.next().unwrap_or_else(|| panic!("{report:?}"));
+    assert!(errors.next().is_none());
+    assert_eq!(error.primary.source, "bound");
+    assert_eq!(&bound[error.primary.span.clone()], "I");
+    let related = error.related.as_ref().unwrap();
+    assert_eq!(related.source, "base");
+    assert_eq!(&base[related.span.clone()], "I");
 }
 
 #[test_case("M", "", false; "self cycle on repeat")]

@@ -17,25 +17,55 @@ mod parser;
 const TRAIT: &str = "smithy.api#trait";
 type Matches = BTreeSet<usize>;
 
+fn union_outputs(outputs: impl Iterator<Item = Rc<Matches>>) -> Rc<Matches> {
+    let mut outputs = outputs.filter(|set| !set.is_empty());
+    let mut combined = outputs.next().unwrap_or_default();
+    for output in outputs {
+        Rc::make_mut(&mut combined).extend(output.iter().copied());
+    }
+    combined
+}
+
 struct Selector<'a> {
     steps: Vec<Step<'a>>,
     cached_suffix: Option<(usize, OnceCell<Rc<Matches>>)>,
+    fixed_prefix: Option<OnceCell<Rc<Matches>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputDependence {
+    Fixed,
+    Mixed,
+    Varying,
 }
 
 impl<'a> Selector<'a> {
     fn new(steps: Vec<Step<'a>>) -> Self {
         let cached_suffix = steps
             .iter()
-            .position(Step::is_input_independent)
+            .position(|step| step.output_dependence() == OutputDependence::Fixed)
             .map(|start| (start, OnceCell::new()));
+        let fixed_prefix =
+            (steps[0].output_dependence() == OutputDependence::Mixed).then(OnceCell::new);
         Self {
             steps,
             cached_suffix,
+            fixed_prefix,
         }
     }
 
     fn is_input_independent(&self) -> bool {
         matches!(self.cached_suffix, Some((0, _)))
+    }
+
+    fn output_dependence(&self) -> OutputDependence {
+        if self.is_input_independent() {
+            OutputDependence::Fixed
+        } else if self.fixed_prefix.is_some() {
+            OutputDependence::Mixed
+        } else {
+            OutputDependence::Varying
+        }
     }
 }
 
@@ -55,18 +85,23 @@ enum Step<'a> {
     Not(Predicate<'a>),
     In(Predicate<'a>),
     Root(Selector<'a>),
-    Recursive(Selector<'a>),
+    Recursive(Selector<'a>, OnceCell<Rc<Matches>>),
     TopDown(Vec<Predicate<'a>>),
 }
 
 impl Step<'_> {
-    // These steps yield a fixed set when reached with any nonempty input.
-    fn is_input_independent(&self) -> bool {
+    // Fixed output is guaranteed only when reached with nonempty input.
+    fn output_dependence(&self) -> OutputDependence {
+        use OutputDependence::{Fixed, Mixed, Varying};
         match self {
-            Self::Root(_) => true,
-            Self::Union(args) => args.iter().all(Selector::is_input_independent),
-            Self::Recursive(arg) => arg.is_input_independent(),
-            _ => false,
+            Self::Root(_) => Fixed,
+            Self::Union(args) => args
+                .iter()
+                .map(Selector::output_dependence)
+                .reduce(|first, next| if first == next { first } else { Mixed })
+                .unwrap_or(Fixed),
+            Self::Recursive(arg, _) => arg.output_dependence(),
+            _ => Varying,
         }
     }
 }
@@ -99,10 +134,10 @@ fn is_kind(kind: &str, selector: &str) -> bool {
     let service = matches!(kind, "operation" | "service" | "resource");
     match selector {
         "*" => true,
-        "simpleType" => !aggregate && !service && !matches!(kind, "member" | ""),
+        "simpleType" => !aggregate && !service && !matches!(kind, "member" | "dataType"),
         "aggregateType" => aggregate,
         "serviceType" => service,
-        "dataType" => !service && !matches!(kind, "member" | ""),
+        "dataType" => !service && kind != "member",
         "collection" | "set" => kind == "list",
         "number" => matches!(
             kind,
@@ -130,23 +165,41 @@ impl Graph<'_> {
         i: usize,
         membership: bool,
     ) -> bool {
-        // A terminal union needs only one matching arm. Keep cached suffixes
-        // and unions that feed later steps on the set-producing path.
+        let accepts = |output: &Matches| {
+            if membership {
+                output.contains(&i)
+            } else {
+                !output.is_empty()
+            }
+        };
+        if current.is_empty() {
+            return false;
+        }
+        // Terminal unions and recursion can stop as soon as a result matches.
+        // Keep cached suffixes on the set-producing path.
         if selector.cached_suffix.is_none()
-            && let Some((Step::Union(args), prefix)) = selector.steps.split_last()
+            && let Some((last, prefix)) = selector.steps.split_last()
         {
-            let current = self.apply_steps(prefix, current);
-            return !current.is_empty()
-                && args
-                    .iter()
-                    .any(|arg| self.test(arg, Rc::clone(&current), i, membership));
+            match last {
+                Step::Union(args) => {
+                    let current = self.apply_steps(prefix, current);
+                    return !current.is_empty()
+                        && args
+                            .iter()
+                            .any(|arg| self.test(arg, Rc::clone(&current), i, membership));
+                }
+                Step::Recursive(arg, cache) => {
+                    let current = self.apply_steps(prefix, current);
+                    return accepts(&self.recursive(arg, cache, current, accepts));
+                }
+                _ => {}
+            }
         }
-        let output = self.select(selector, current);
-        if membership {
-            output.contains(&i)
-        } else {
-            !output.is_empty()
+        if selector.fixed_prefix.is_some() {
+            return accepts(&self.fixed(selector, &current))
+                || accepts(&self.varying(selector, current));
         }
+        accepts(&self.select(selector, current))
     }
 
     fn targets(&self, selector: &Selector<'_>, applications: &[(&str, &str)]) -> Rc<Matches> {
@@ -169,16 +222,124 @@ impl Graph<'_> {
     }
 
     fn select(&self, selector: &Selector<'_>, current: Rc<Matches>) -> Rc<Matches> {
+        self.select_from(selector, 0, current)
+    }
+
+    fn select_from(
+        &self,
+        selector: &Selector<'_>,
+        offset: usize,
+        current: Rc<Matches>,
+    ) -> Rc<Matches> {
         let Some((start, results)) = &selector.cached_suffix else {
-            return self.apply_steps(&selector.steps, current);
+            return self.apply_steps(&selector.steps[offset..], current);
         };
         let (prefix, suffix) = selector.steps.split_at(*start);
-        let current = self.apply_steps(prefix, current);
+        let current = self.apply_steps(&prefix[offset..], current);
         if current.is_empty() {
             current
         } else {
             Rc::clone(results.get_or_init(|| self.apply_steps(suffix, current)))
         }
+    }
+
+    // A leading union or recursion can guarantee output even when it also
+    // depends on its input. Later steps distribute over those two parts.
+    fn fixed(&self, selector: &Selector<'_>, current: &Rc<Matches>) -> Rc<Matches> {
+        if selector.is_input_independent() {
+            return self.select(selector, Rc::clone(current));
+        }
+        let Some(cache) = &selector.fixed_prefix else {
+            return Rc::default();
+        };
+        Rc::clone(cache.get_or_init(|| {
+            let fixed = match &selector.steps[0] {
+                Step::Union(args) => union_outputs(args.iter().map(|arg| self.fixed(arg, current))),
+                Step::Recursive(arg, baseline) => self.recursive_baseline(arg, baseline, current),
+                _ => unreachable!("only a union or recursion has mixed output"),
+            };
+            self.select_from(selector, 1, fixed)
+        }))
+    }
+
+    fn varying(&self, selector: &Selector<'_>, current: Rc<Matches>) -> Rc<Matches> {
+        if selector.is_input_independent() {
+            return Rc::default();
+        }
+        if selector.fixed_prefix.is_none() {
+            return self.select(selector, current);
+        }
+        let varying = match &selector.steps[0] {
+            Step::Union(args) => union_outputs(
+                args.iter()
+                    .map(|arg| self.varying(arg, Rc::clone(&current))),
+            ),
+            Step::Recursive(arg, baseline) => {
+                let baseline = self.recursive_baseline(arg, baseline, &current);
+                Rc::new(self.recursive_frontier(arg, current, &baseline, |_| false))
+            }
+            _ => unreachable!("only a union or recursion has mixed output"),
+        };
+        self.select_from(selector, 1, varying)
+    }
+
+    fn recursive_baseline(
+        &self,
+        arg: &Selector<'_>,
+        cache: &OnceCell<Rc<Matches>>,
+        current: &Rc<Matches>,
+    ) -> Rc<Matches> {
+        if arg.output_dependence() == OutputDependence::Varying {
+            return Rc::default();
+        }
+        Rc::clone(cache.get_or_init(|| {
+            let fixed = self.fixed(arg, current);
+            if arg.cached_suffix.is_some() {
+                return fixed;
+            }
+            let reached = self.recursive_frontier(arg, Rc::clone(&fixed), &fixed, |_| false);
+            union_outputs([fixed, Rc::new(reached)].into_iter())
+        }))
+    }
+
+    fn recursive(
+        &self,
+        arg: &Selector<'_>,
+        cache: &OnceCell<Rc<Matches>>,
+        current: Rc<Matches>,
+        stop: impl Fn(&Matches) -> bool,
+    ) -> Rc<Matches> {
+        if current.is_empty() || arg.cached_suffix.is_some() {
+            // Further iterations could only yield the same set or nothing.
+            return self.select(arg, current);
+        }
+        let baseline = self.recursive_baseline(arg, cache, &current);
+        if stop(&baseline) {
+            return baseline;
+        }
+        let reached = self.recursive_frontier(arg, current, &baseline, &stop);
+        if stop(&reached) {
+            return Rc::new(reached);
+        }
+        union_outputs([baseline, Rc::new(reached)].into_iter())
+    }
+
+    fn recursive_frontier(
+        &self,
+        arg: &Selector<'_>,
+        mut current: Rc<Matches>,
+        baseline: &Matches,
+        stop: impl Fn(&Matches) -> bool,
+    ) -> Matches {
+        let mut visited = Matches::new();
+        while !current.is_empty() {
+            current = self.varying(arg, current);
+            Rc::make_mut(&mut current).retain(|&i| !baseline.contains(&i) && visited.insert(i));
+            if arg.cached_suffix.is_some() || stop(&current) {
+                break;
+            }
+        }
+        visited
     }
 
     fn apply_steps(&self, steps: &[Step<'_>], mut current: Rc<Matches>) -> Rc<Matches> {
@@ -205,15 +366,8 @@ impl Graph<'_> {
                     current = Rc::new(self.closure(&current));
                 }
                 Step::Union(args) => {
-                    current = if let [arg] = args.as_slice() {
-                        self.select(arg, current)
-                    } else {
-                        let mut union = Matches::new();
-                        for arg in args {
-                            union.extend(self.select(arg, Rc::clone(&current)).iter().copied());
-                        }
-                        Rc::new(union)
-                    };
+                    current =
+                        union_outputs(args.iter().map(|arg| self.select(arg, Rc::clone(&current))));
                 }
                 Step::Test(args) => {
                     Rc::make_mut(&mut current)
@@ -222,17 +376,8 @@ impl Graph<'_> {
                 Step::Not(arg) => Rc::make_mut(&mut current).retain(|&i| !arg.test(self, i, false)),
                 Step::In(arg) => Rc::make_mut(&mut current).retain(|&i| arg.test(self, i, true)),
                 Step::Root(arg) => current = self.all(arg),
-                Step::Recursive(arg) if arg.cached_suffix.is_some() => {
-                    // Further iterations could only yield the same set or nothing.
-                    current = self.select(arg, current);
-                }
-                Step::Recursive(arg) => {
-                    let mut visited = Matches::new();
-                    while !current.is_empty() {
-                        current = self.select(arg, current);
-                        Rc::make_mut(&mut current).retain(|&i| visited.insert(i));
-                    }
-                    current = Rc::new(visited);
+                Step::Recursive(arg, cache) => {
+                    current = self.recursive(arg, cache, current, |_| false);
                 }
                 Step::TopDown(args) => current = Rc::new(self.top_down(args, &current)),
             }
