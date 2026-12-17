@@ -23,7 +23,6 @@ impl Parser<'_> {
     ) -> Result<NodeKind, ParseError> {
         let _ = self.advance();
         let name = self.expect(Kind::Identifier, "expected tag name after #")?;
-        let tag = StringTag::from_name(&self.source[name.clone()]);
         self.skip_space();
         let start = self.current.span.start;
         // A tagged block opener requires a newline.
@@ -36,6 +35,20 @@ impl Parser<'_> {
         if !matches!(self.current.kind, Kind::Quoted | Kind::TextBlock) {
             return Err(self.error("expected string after tag"));
         }
+        let result = self.decode_tag(name);
+        // Finish a control with a complete literal to discover its version.
+        // parse_controls rejects the attempt before returning any statements.
+        if self.control_version.is_none()
+            && let Err(error) = result
+        {
+            let _ = self.failed_tag.get_or_insert(error);
+            return Ok(NodeKind::String(String::new()));
+        }
+        result
+    }
+
+    fn decode_tag(&self, name: std::ops::Range<usize>) -> Result<NodeKind, ParseError> {
+        let tag = StringTag::from_name(&self.source[name.clone()]);
         let text = self.text();
         let content = raw_content(text)
             .filter(|_| is_valid_raw_text(text))

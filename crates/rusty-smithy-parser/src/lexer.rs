@@ -72,10 +72,24 @@ pub(super) fn tagged_literal_name(rest: &str) -> Option<&str> {
     .then_some(name)
 }
 
-pub(super) fn has_known_tagged_literal_prefix(rest: &str) -> bool {
-    tagged_literal_name(rest)
-        .and_then(StringTag::from_name)
-        .is_some()
+pub(super) fn adjacent_tag(rest: &str, after_keyword: bool) -> bool {
+    let Some(name) = tagged_literal_name(rest) else {
+        return false;
+    };
+    if StringTag::from_name(name).is_none() {
+        return false;
+    }
+    let body = &rest[1 + name.len()..];
+    if after_keyword || body.starts_with('"') {
+        return true;
+    }
+    // Prefer the qualified ID unless the spaced body needs raw decoding.
+    let quoted = body.trim_start_matches([' ', '\t']);
+    let token = next_token(quoted, 0, true);
+    let text = &quoted[token.span];
+    matches!(token.kind, Kind::Quoted | Kind::TextBlock)
+        && text.contains('\\')
+        && crate::literal::decode_string(text).is_none()
 }
 
 /// Reads one token at a UTF-8 character boundary, including the end of the source.
@@ -153,9 +167,8 @@ fn is_disallowed_control(ch: char) -> bool {
 }
 
 fn scan_number(rest: &str, allow_tags: bool) -> (Kind, usize) {
-    let (len, valid) = number_prefix_with_tags(rest, |after| {
-        allow_tags && has_known_tagged_literal_prefix(after)
-    });
+    let (len, valid) =
+        number_prefix_with_tags(rest, |after| allow_tags && adjacent_tag(after, false));
     (if valid { Kind::Number } else { Kind::Invalid }, len)
 }
 

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rusty_smithy_ast::{Node, NodeKind, SpannedText, Statement, StatementKind};
 
 use super::{Kind, ParseError, Parser, next_token};
-use crate::lexer::{StringTag, after_trivia, tagged_literal_name};
+use crate::lexer::{adjacent_tag, after_trivia, tagged_literal_name};
 use crate::literal::decode_string;
 
 pub(super) const MAX_RETRIES: usize = 64;
@@ -142,6 +142,7 @@ impl Parser<'_> {
         let dangling = self.dangling_documentation.len().saturating_sub(1);
         let last = self.dangling_documentation.last().cloned();
         let adjacent = self.adjacent_documentation;
+        let had_failed_tag = self.failed_tag.is_some();
         let mut choices = self.alternatives.remove(&start).unwrap_or_default();
         let mut first_error = None;
         let mut retries = 0;
@@ -176,6 +177,9 @@ impl Parser<'_> {
             self.dangling_documentation.truncate(dangling);
             self.dangling_documentation.extend(last.clone());
             self.adjacent_documentation = adjacent;
+            if !had_failed_tag {
+                self.failed_tag = None;
+            }
             self.current = next_token(self.source, start, self.supports_2_1_syntax());
         }
     }
@@ -251,7 +255,10 @@ impl Parser<'_> {
             Kind::Identifier
                 if context == NodeContext::ArrayElement
                     && self.supports_2_1_syntax()
-                    && self.has_adjacent_tag() =>
+                    && adjacent_tag(
+                        &self.source[self.current.span.end..],
+                        matches!(self.text(), "true" | "false" | "null"),
+                    ) =>
             {
                 identifier_kind(self.text())
             }
@@ -286,30 +293,6 @@ impl Parser<'_> {
         }
         let _ = self.advance();
         Ok(node)
-    }
-
-    fn has_adjacent_tag(&self) -> bool {
-        let tail = &self.source[self.current.span.end..];
-        let Some(name) = tagged_literal_name(tail) else {
-            return false;
-        };
-        let Some(tag) = StringTag::from_name(name) else {
-            return false;
-        };
-        let body = &tail[1 + name.len()..];
-        if matches!(self.text(), "true" | "false" | "null") || body.starts_with('"') {
-            return true;
-        }
-        // Prefer a qualified ID unless the spaced body requires raw escapes.
-        if !matches!(tag, StringTag::Regex | StringTag::Binary) {
-            return false;
-        }
-        let quoted = body.trim_start_matches([' ', '\t']);
-        let token = next_token(quoted, 0, true);
-        let text = &quoted[token.span];
-        matches!(token.kind, Kind::Quoted | Kind::TextBlock)
-            && text.contains('\\')
-            && decode_string(text).is_none()
     }
 
     pub(super) fn parse_trait_value(

@@ -53,6 +53,7 @@ fn preserves_qualified_ids_before_separate_strings(version: &str, name: &str, sp
 }
 
 #[test_case(r#"#re "\d""#, r"\d"; "regex escape")]
+#[test_case(r#"#hex "61 # \d""#, "YQ=="; "hex comment escape")]
 #[test_case("#b\t\"\\x00\"", "AA=="; "binary escape")]
 #[test_case("#re \"\"\"\n  \\d\"\"\"", r"\d"; "raw block escape")]
 fn spaced_tag_after_identifier_decodes_raw_only_escapes(tagged: &str, expected: &str) {
@@ -70,40 +71,53 @@ fn spaced_tag_after_identifier_decodes_raw_only_escapes(tagged: &str, expected: 
     assert_eq!(items[1].kind, NodeKind::String(expected.into()));
 }
 
-#[test]
-fn distinguishes_exponents_from_adjacent_shape_ids() {
-    for (number, id) in [
-        ("1", "example#City"),
-        ("1", "E_ns#City"),
-        ("1", "e.ns#City"),
-        ("1", "E#City"),
-        ("1", "e$member"),
-        ("1", "e2#City"),
-        ("-1.5", "E23.ns#City"),
-        ("1", "e2$member"),
-        ("1", "e2__#City"),
-        ("1e2", "_ns#City"),
-        ("1e2", "example#City"),
-        ("-1.2E+3", "E#City$member"),
-    ] {
-        let source = format!("metadata x=[{number}{id}]");
-        let document = parse_document(&source).unwrap_or_else(|error| panic!("{source}: {error}"));
-        let StatementKind::Metadata { value, .. } = &document.statements[0].kind else {
-            panic!("expected metadata");
-        };
-        let NodeKind::Array(items) = &value.kind else {
-            panic!("expected array");
-        };
-        let [number_node, id_node] = items.as_slice() else {
-            panic!("expected two values in {source}");
-        };
-        assert_eq!(
-            number_node.kind,
-            NodeKind::Number(number.into()),
-            "{source}"
-        );
-        assert_eq!(id_node.kind, NodeKind::ShapeId(id.into()), "{source}");
-    }
+#[test_case("61"; "valid hex")]
+#[test_case("hello"; "ordinary string")]
+fn spaced_string_keeps_exponent_like_namespace(body: &str) {
+    let source = format!("$version:\"2.1\"\nmetadata x=[1e2#hex \"{body}\"]");
+    let doc = parse_document(&source).unwrap();
+    let StatementKind::Metadata { value, .. } = &doc.statements[1].kind else {
+        panic!("expected metadata");
+    };
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].kind, NodeKind::Number("1".into()));
+    assert_eq!(items[1].kind, NodeKind::ShapeId("e2#hex".into()));
+    assert_eq!(items[2].kind, NodeKind::String(body.into()));
+}
+
+#[test_case("1", "example#City"; "namespace begins with e")]
+#[test_case("1", "E_ns#City"; "underscore after E")]
+#[test_case("1", "e.ns#City"; "dotted namespace")]
+#[test_case("1", "E#City"; "single letter namespace")]
+#[test_case("1", "e$member"; "single letter root")]
+#[test_case("1", "e2#City"; "exponent like namespace")]
+#[test_case("-1.5", "E23.ns#City"; "fraction before dotted namespace")]
+#[test_case("1", "e2$member"; "exponent like root")]
+#[test_case("1", "e2__#City"; "trailing underscores")]
+#[test_case("1e2", "_ns#City"; "exponent before underscore")]
+#[test_case("1e2", "example#City"; "exponent before namespace")]
+#[test_case("-1.2E+3", "E#City$member"; "signed exponent before member")]
+fn distinguishes_exponents_from_adjacent_shape_ids(number: &str, id: &str) {
+    let source = format!("metadata x=[{number}{id}]");
+    let document = parse_document(&source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    let StatementKind::Metadata { value, .. } = &document.statements[0].kind else {
+        panic!("expected metadata");
+    };
+    let NodeKind::Array(items) = &value.kind else {
+        panic!("expected array");
+    };
+    let [number_node, id_node] = items.as_slice() else {
+        panic!("expected two values in {source}");
+    };
+    assert_eq!(
+        number_node.kind,
+        NodeKind::Number(number.into()),
+        "{source}"
+    );
+    assert_eq!(id_node.kind, NodeKind::ShapeId(id.into()), "{source}");
 }
 
 #[test]

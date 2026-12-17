@@ -101,6 +101,15 @@ fn earlier_tagged_controls_require_a_real_version(tail: &str) {
 
 #[test_case("2.1"; "explicit minor")]
 #[test_case("2"; "bare major")]
+fn invalid_nested_tag_before_late_version(version: &str) {
+    let source = format!("$extra: [#hex \"zz\"]\n$version: \"{version}\"");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(error.message, "expected hexadecimal byte pairs");
+    assert_eq!(&source[error.span], "\"zz\"");
+}
+
+#[test_case("2.1"; "explicit minor")]
+#[test_case("2"; "bare major")]
 fn later_version_does_not_allow_legacy_tokenization(version: &str) {
     let source = format!("$extra: [String#hex\"zz\"]\n$version: \"{version}\"");
     let error = parse_document(&source).unwrap_err();
@@ -109,12 +118,23 @@ fn later_version_does_not_allow_legacy_tokenization(version: &str) {
 }
 
 #[test_case("$extra: #hex \"61\"\n$version: \"2.1\""; "tag before version")]
+#[test_case("$x:[#re\"\"\"\n\" \"\"\"\n]\n$version:\"2\"\n\"\"\"]\n$version:\"2\""; "same version after retry")]
 #[test_case("$x:[#re\"\"\"\n\" \"\"\"\n]\n$version:\"2.0\"\n\"\"\"]\n$version:\"2\""; "version after block retry")]
 fn late_version_preserves_the_following_syntax_error(controls: &str) {
     let source = format!("{controls}\nmetadata x = ]");
     let error = parse_document(&source).unwrap_err();
     assert_eq!(error.span, source.len() - 1..source.len());
     assert_eq!(error.message, "expected node value");
+}
+
+#[test_case("zz", "2.1", "\"zz\"", "expected hexadecimal byte pairs"; "invalid preceding hex")]
+#[test_case("61", "2.2", "\"2.2\"", "unsupported Smithy version"; "unsupported later version")]
+#[test_case("zz", "2.0", "#", "tagged string literals require Smithy 2.1"; "legacy invalid hex")]
+fn selects_late_control_diagnostic(hex: &str, version: &str, span: &str, message: &str) {
+    let source = format!("$extra: #hex \"{hex}\"\n$version: \"{version}\"");
+    let error = parse_document(&source).unwrap_err();
+    assert_eq!(&source[error.span], span);
+    assert_eq!(error.message, message);
 }
 
 #[test]
