@@ -241,7 +241,7 @@ impl Model {
         let Some(role) = Lifecycle::from_keyword(role) else {
             return true;
         };
-        let has = |key: &str| self.traits.get(target).is_some_and(|t| t.contains_key(key));
+        let has = |key| crate::has_trait(&self.traits, target, key);
         has("smithy.api#readonly") == matches!(role, Lifecycle::Read | Lifecycle::List)
             && (!matches!(role, Lifecycle::Put | Lifecycle::Delete) || has("smithy.api#idempotent"))
     }
@@ -448,10 +448,7 @@ impl Model {
                     | RESOURCE_IDENTIFIER
                     | "smithy.api#idempotencyToken"
                     | "smithy.api#nestedProperties"
-            ) || self
-                .traits
-                .get(key)
-                .is_some_and(|t| t.contains_key("smithy.api#notProperty"))
+            ) || crate::has_trait(&self.traits, key, "smithy.api#notProperty")
         })
     }
 }
