@@ -466,9 +466,7 @@ pub(super) fn expand<'a>(
             );
             conflicts.extend(failed);
         }
-        if diagnostics.len() == start
-            && inheritance.parents.len() == edges.len()
-            && edges.iter().all(|parent| !incomplete.contains(parent.id))
+        if diagnostics.len() == start && inheritance.is_complete(edges, |p| incomplete.contains(p))
         {
             let _ = incomplete.remove(id);
         }
@@ -606,6 +604,14 @@ impl Composition<'_, '_> {
     }
 }
 impl Inheritance<'_> {
+    pub(super) fn is_complete(
+        &self,
+        edges: &[Parent<'_>],
+        incomplete: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.parents.len() == edges.len() && edges.iter().all(|parent| !incomplete(parent.id))
+    }
+
     pub(super) fn member_origins<'d>(
         &self,
         model: &Model,

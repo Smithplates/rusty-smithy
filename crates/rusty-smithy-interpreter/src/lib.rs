@@ -899,6 +899,7 @@ fn assemble_pass<'d, E>(
             rejections: &rejections,
         },
         &rejected,
+        &sources.defaults,
     );
     expansion.prefer_resource_diagnostics(&mut comparisons);
     expansion.diagnostics.drain(..).try_for_each(&mut *emit)?;
