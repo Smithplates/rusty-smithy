@@ -133,7 +133,10 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         }
     }
 
-    fn local_declaration(self, target: &str) -> Option<(usize, &'a crate::Declaration<'d>)> {
+    pub(super) fn local_declaration(
+        self,
+        target: &str,
+    ) -> Option<(usize, &'a crate::Declaration<'d>)> {
         let Self::Local(declarations, file, _) = self else {
             return None;
         };
@@ -146,9 +149,11 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
         };
         match syntax {
             Some(Target::Absolute(_) | Target::Relative(_)) => true,
-            // Composition already resolved inherited members and elisions.
-            // Do not use a fallback target from a rejected elision.
-            None | Some(Target::Elided(_)) => !rejected.contains(id),
+            // Inherited members, elisions and inline collections can have a
+            // resolved target. A rejected override cannot borrow a fallback.
+            None | Some(Target::Elided(_) | Target::List { .. } | Target::Map { .. }) => {
+                !rejected.contains(id)
+            }
             _ => false,
         }
     }
@@ -168,34 +173,6 @@ impl<'a, 'd> TargetKinds<'a, 'd> {
             .any(|id| declarations.get(*id).is_some_and(|d| d.has_kind_conflict))
             || defaults.contested_members.contains(id)
             || defaults.enum_wires.checked.contains_key(target)
-    }
-
-    pub(super) fn default_applications<'s>(
-        self,
-        defaults: &'s crate::defaults::Sources,
-        id: &str,
-    ) -> impl Iterator<Item = (usize, &'s crate::defaults::LocalDefault)> {
-        let root = id.split_once('$').map_or(id, |(root, _)| root);
-        let owner = self.local_declaration(root);
-        defaults.applications(id).filter(move |(application, _)| {
-            owner.is_some_and(|(file, declaration)| {
-                *application == file
-                    || (file == declaration.file_index
-                        && declaration.in_file(*application).is_none())
-            })
-        })
-    }
-
-    pub(super) fn default_target_kind(
-        self,
-        model: &Model,
-        target: &str,
-        application: usize,
-    ) -> Option<&'static str> {
-        self.local_declaration(target)
-            .and_then(|(_, declaration)| declaration.in_file(application))
-            .map(|shape| shape.kind.keyword())
-            .or_else(|| model.default_target_kind(target))
     }
 
     fn map_key_kind(
@@ -260,6 +237,22 @@ impl ResolvedShape {
 }
 
 impl Origin<'_> {
+    pub(super) fn default_range(
+        &self,
+        source: &str,
+        shape: &ResolvedShape,
+        index: Option<usize>,
+    ) -> SourceRange {
+        let span = match self {
+            Self::Named(origin) => origin.member_name_span(shape, index),
+            Self::Inline { span, .. } => index
+                .and_then(|index| self.member_target(shape, index))
+                .and_then(Target::span)
+                .unwrap_or(span),
+        };
+        SourceRange::new(source, span)
+    }
+
     pub(super) fn member_target(&self, resolved: &ResolvedShape, index: usize) -> Option<&Target> {
         match self {
             Self::Named(origin) => origin.local_member(resolved, index).map(|m| &m.target),
@@ -431,19 +424,25 @@ impl Model {
                                 None
                             }
                         }
-                        DiagnosticKind::InvalidDefaultTarget(target) => self.default_origin(
-                            map_keys,
-                            defaults,
-                            (origin, shape),
-                            position,
-                            target,
-                        ),
+                        DiagnosticKind::InvalidDefaultTarget(target) => {
+                            defaults.locations.get(target).cloned()
+                        }
                         _ => None,
                     },
                     kind,
                 })?;
             }
-            crate::defaults::check_local_values(self, id, shape, origin, map_keys, checks, emit)?;
+            if rejected.is_none() && !matches!(origin, Origin::Inline { reused: true, .. }) {
+                crate::defaults::check_occurrence(
+                    self,
+                    id,
+                    shape,
+                    (source, origin),
+                    (map_keys, !defaults.incomplete_mixins.contains(id)),
+                    checks,
+                    emit,
+                )?;
+            }
         }
         for (_, child) in inline {
             self.check_aggregate(file, child, recursive, checks, case_conflicts, emit)?;
@@ -473,7 +472,7 @@ impl Model {
                 // Resolution and cross-declaration comparison already link these spans.
                 DiagnosticKind::MemberCaseConflict(..) => continue,
                 DiagnosticKind::InvalidDefaultTarget(target) => {
-                    self.default_origin(map_keys, defaults, (&origin, definition), position, target)
+                    defaults.locations.get(target).cloned()
                 }
                 _ => None,
             };
@@ -483,12 +482,12 @@ impl Model {
                 kind,
             });
         }
-        let Ok(()) = crate::defaults::check_local_values(
+        let Ok(()) = crate::defaults::check_occurrence(
             self,
             id,
             definition,
-            &origin,
-            map_keys,
+            (source, &origin),
+            (map_keys, complete),
             checks,
             &mut |diagnostic| {
                 findings.push(diagnostic);
@@ -512,10 +511,7 @@ impl Model {
             .get(id)
             .is_some_and(|traits| traits.contains_key(DEFAULT))
             && self.forbids_aggregate_default(shape, namespace, None)
-            && !defaults.is_some_and(|defaults| {
-                map_keys.uses_occurrence_default(id, id, defaults)
-                    && map_keys.default_applications(defaults, id).next().is_none()
-            })
+            && !defaults.is_some_and(|defaults| map_keys.uses_occurrence_default(id, id, defaults))
         {
             errors.push((
                 Position::Start,
@@ -575,7 +571,6 @@ impl Model {
                     (id, name),
                     shape,
                     (namespace, target),
-                    syntax,
                     (map_keys, defaults),
                 )
                 && (!is_enum || reported_enum_defaults.insert(name))
@@ -604,67 +599,12 @@ impl Model {
         (id, name): (&str, &str),
         shape: &ResolvedShape,
         (namespace, target): (&str, &str),
-        syntax: Option<&Target>,
         (scope, defaults): (TargetKinds<'_, '_>, Option<&crate::defaults::Sources>),
     ) -> Option<String> {
         let member = format!("{id}${name}");
-        if let Some(defaults) = defaults
-            && scope.uses_occurrence_default(&member, target, defaults)
-        {
-            return self
-                .forbidden_occurrence_default(scope, defaults, &member, shape, Some(target), syntax)
-                .is_some()
-                .then_some(member);
-        }
-        self.forbids_aggregate_default(shape, namespace, Some(target))
-            .then_some(member)
-    }
-
-    fn forbidden_occurrence_default<'s>(
-        &self,
-        scope: TargetKinds<'_, '_>,
-        defaults: &'s crate::defaults::Sources,
-        id: &str,
-        owner: &ResolvedShape,
-        target: Option<&str>,
-        syntax: Option<&Target>,
-    ) -> Option<&'s crate::defaults::LocalDefault> {
-        scope
-            .default_applications(defaults, id)
-            .find_map(|(file, application)| {
-                let kind = target
-                    .filter(|_| scope.has_local_member_target(id, syntax))
-                    .and_then(|target| scope.default_target_kind(self, target, file));
-                let forbidden =
-                    crate::defaults::forbids_occurrence_default(owner, target.is_some(), kind);
-                forbidden.then_some(application)
-            })
-    }
-
-    fn default_origin(
-        &self,
-        scope: TargetKinds<'_, '_>,
-        defaults: &crate::defaults::Sources,
-        (origin, shape): (&Origin<'_>, &ResolvedShape),
-        position: Position,
-        id: &str,
-    ) -> Option<SourceRange> {
-        let (target, syntax) = match position {
-            Position::Member(index) => (
-                shape
-                    .members()
-                    .get(index)
-                    .map(|member| member.target.as_str()),
-                origin.member_target(shape, index),
-            ),
-            Position::Start | Position::End => (None, None),
-        };
-        if scope.uses_occurrence_default(id, target.unwrap_or(id), defaults) {
-            return self
-                .forbidden_occurrence_default(scope, defaults, id, shape, target, syntax)
-                .map(|local| local.location.clone());
-        }
-        defaults.locations.get(id).cloned()
+        (!defaults.is_some_and(|defaults| scope.uses_occurrence_default(&member, target, defaults))
+            && self.forbids_aggregate_default(shape, namespace, Some(target)))
+        .then_some(member)
     }
 
     fn user_data_target(&self, target: &str) -> Option<&ResolvedShape> {
@@ -708,13 +648,11 @@ impl Model {
         namespace: &str,
         member_target: Option<&str>,
     ) -> bool {
-        match member_target {
-            None => matches!(shape, ResolvedShape::Structure(_) | ResolvedShape::Union(_)),
-            Some(target) => {
-                !matches!(shape, ResolvedShape::Structure(_))
-                    || self.is_invalid_structure_default_target(namespace, target)
-            }
-        }
+        crate::defaults::forbids_default(
+            shape,
+            member_target.is_some(),
+            member_target.and_then(|target| self.member_target_kind(namespace, target)),
+        )
     }
 
     pub(super) fn is_invalid_structure_default_target(

@@ -299,6 +299,20 @@ struct File<'a> {
     selection: Option<(&'a EarlyTraits, bool)>,
 }
 
+impl Application {
+    fn record_default(&self, file: usize, defaults: &mut defaults::Sources) {
+        if self.id == defaults::ID {
+            defaults.record_local(
+                file,
+                &self.target,
+                self.value.known_root(),
+                matches!(self.value, ApplicationValue::Complete(_)),
+                &self.location,
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct Candidates<'a> {
     annotations: Vec<(&'a [Trait], Scope<'a>)>,
@@ -867,6 +881,7 @@ impl Applications {
                 continue;
             }
             self.record_evidence(&mut application, file_index, sources, diagnostics);
+            application.record_default(file_index, &mut sources.defaults);
             let Application {
                 target,
                 id,
@@ -888,11 +903,6 @@ impl Applications {
                 continue;
             };
             let value = crate::normalize_trait_value(&id, value);
-            if id == defaults::ID {
-                sources
-                    .defaults
-                    .record_local(file_index, &target, &value, &location);
-            }
             match self.values.entry(target.clone()).or_default().entry(id) {
                 Entry::Vacant(entry) => {
                     if entry.key() == MIXIN && !shape_id::is_member_id(&target) {
