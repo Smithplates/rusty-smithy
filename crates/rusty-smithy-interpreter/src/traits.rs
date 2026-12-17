@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::convert::Infallible;
 
 use rusty_smithy_ast::{
-    Document, EnumKind, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
+    Document, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
 };
 use rusty_smithy_parser::is_valid_number;
 
@@ -14,7 +14,9 @@ use crate::{
     indexes::{IDX, INDEXED, classify_application},
     metadata::{self, GapStep, IdContext, LoweredNode},
     mixins::{MIXIN, Parents},
-    operation, prelude, shape_id,
+    operation, prelude,
+    schema::CONSTRAINTS,
+    shape_id,
 };
 
 pub(super) type MixinLocations = BTreeMap<String, (usize, SourceRange)>;
@@ -51,17 +53,52 @@ fn forbidden_trait_definition_kind(target: &str, declarations: &Declarations<'_>
 pub(super) struct Applications {
     values: BTreeMap<String, BTreeMap<String, (Value, Origin)>>,
     arrays: HashMap<String, HashMap<String, ArrayEvidence>>,
-    incomplete: IncompleteTraits,
+    incomplete: HashMap<String, HashMap<String, Vec<TraitEvidence>>>,
     mixin_locations: MixinLocations,
 }
 
 pub(super) type Origins = BTreeMap<String, BTreeMap<String, Origin>>;
-// Inherited failures and malformed values mask fallback without supplying local evidence.
-pub(super) type IncompleteTraits = HashMap<String, HashMap<String, Option<TraitEvidence>>>;
 
 pub(super) struct TraitEvidence {
     pub node: LoweredNode,
     pub origin: Origin,
+}
+
+impl TraitEvidence {
+    fn rejected(value: Value, location: SourceRange, file_index: usize) -> Self {
+        Self {
+            node: LoweredNode {
+                value,
+                gaps: Vec::new(),
+                malformed: false,
+            },
+            origin: Origin::new(location, file_index, false),
+        }
+    }
+}
+
+// Compare only settled fields. A placeholder is neither null nor a known value.
+fn contradicts_object(node: &LoweredNode, complete: &Value) -> bool {
+    let Value::Object(fields) = &node.value else {
+        return false;
+    };
+    let Value::Object(other) = complete else {
+        return true;
+    };
+    if fields.keys().ne(other.keys()) {
+        return true;
+    }
+    let unresolved: HashSet<_> = node
+        .gaps
+        .iter()
+        .filter_map(|path| match path.first() {
+            Some(GapStep::Field(name)) => Some(name),
+            _ => None,
+        })
+        .collect();
+    fields.iter().any(|(name, value)| {
+        !unresolved.contains(name) && !metadata::are_equal(value, &other[name])
+    })
 }
 
 struct ArrayEvidence {
@@ -117,6 +154,17 @@ pub(super) struct Origin {
 }
 
 impl Origin {
+    fn conflict(&self, target: &str, id: &str, location: &SourceRange) -> Diagnostic {
+        Diagnostic {
+            kind: Kind::TraitConflict {
+                target: target.into(),
+                trait_id: id.into(),
+            },
+            primary: location.clone(),
+            related: Some(self.first.clone()),
+        }
+    }
+
     fn new(first: SourceRange, file_index: usize, is_synthetic: bool) -> Self {
         let order = (file_index, first.span.start);
         Self {
@@ -142,9 +190,9 @@ impl Origin {
         &mut self,
         previous: &mut Value,
         value: Value,
-        location: SourceRange,
+        location: &SourceRange,
         kind: &str,
-    ) -> Result<(), SourceRange> {
+    ) -> Result<(), Value> {
         let start = match (&*previous, &value) {
             (Value::Array(items), Value::Array(new))
                 if matches!(kind, "list" | "set") && !new.is_empty() =>
@@ -153,11 +201,9 @@ impl Origin {
             }
             _ => None,
         };
-        if !previous.merge_trait(value, Some(kind)) {
-            return Err(location);
-        }
+        previous.merge(value, matches!(kind, "list" | "set"))?;
         if let Some(start) = start {
-            self.appended.push((start, location));
+            self.appended.push((start, location.clone()));
         }
         Ok(())
     }
@@ -390,14 +436,9 @@ fn check_before_merge(
                 .and_then(|(root, _)| declarations.get(root))
                 .map(|declaration| &declaration.shape.kind);
             match member_shape {
-                Some(ShapeKind::Enum {
-                    kind: EnumKind::Integer,
-                    ..
-                }) => enums::integer_value(target, Some(value)).err(),
-                Some(ShapeKind::Enum {
-                    kind: EnumKind::String,
-                    ..
-                }) => None,
+                Some(ShapeKind::Enum { kind, .. }) => {
+                    enums::wire_key(*kind, target, Some(value)).err()
+                }
                 _ => Some(Kind::InvalidEnumValueTarget(target.into())),
             }
         }
@@ -406,7 +447,52 @@ fn check_before_merge(
 }
 
 impl Applications {
-    fn record_evidence(&mut self, application: &mut Application, file_index: usize) {
+    fn incomplete_evidence(&mut self, target: String, id: String) -> &mut Vec<TraitEvidence> {
+        self.incomplete
+            .entry(target)
+            .or_default()
+            .entry(id)
+            .or_default()
+    }
+
+    fn partial_conflict(&self, application: &Application) -> Option<&Origin> {
+        let Application {
+            target, id, value, ..
+        } = application;
+        if !CONSTRAINTS.contains(&id.as_str()) {
+            return None;
+        }
+        let retained = self.values.get(target).and_then(|ids| ids.get(id));
+        match (value, retained) {
+            (ApplicationValue::Partial(node), Some((previous, origin)))
+                if !node.malformed && contradicts_object(node, previous) =>
+            {
+                Some(origin)
+            }
+            (ApplicationValue::Complete(value), None) => self
+                .incomplete
+                .get(target)?
+                .get(id)?
+                .iter()
+                .find(|partial| contradicts_object(&partial.node, value))
+                .map(|partial| &partial.origin),
+            _ => None,
+        }
+    }
+
+    fn record_evidence(
+        &mut self,
+        application: &mut Application,
+        file_index: usize,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(previous) = self.partial_conflict(application) {
+            diagnostics.push(previous.conflict(
+                &application.target,
+                &application.id,
+                &application.location,
+            ));
+        }
         let Application {
             target,
             id,
@@ -460,16 +546,13 @@ impl Applications {
             }
             array.length += len;
         } else if let Some(node) = partial {
-            let evidence = (!node.malformed).then(|| TraitEvidence {
-                node,
-                origin: Origin::new(location.clone(), file_index, false),
-            });
-            let _ = self
-                .incomplete
-                .entry(target.clone())
-                .or_default()
-                .entry(id.clone())
-                .or_insert(evidence);
+            let evidence = self.incomplete_evidence(target.clone(), id.clone());
+            if !node.malformed {
+                evidence.push(TraitEvidence {
+                    node,
+                    origin: Origin::new(location.clone(), file_index, false),
+                });
+            }
         }
     }
 
@@ -572,7 +655,7 @@ impl Applications {
             if application.is_user_trait_reference && !is_trait(&application.id) {
                 continue;
             }
-            self.record_evidence(&mut application, file_index);
+            self.record_evidence(&mut application, file_index, diagnostics);
             let Application {
                 target,
                 id,
@@ -583,18 +666,23 @@ impl Applications {
             } = application;
             let ApplicationValue::Complete(value) = value else {
                 if id == MIXIN {
+                    sources.dispute_exports(&target, None);
                     let _ = self
                         .mixin_locations
                         .entry(target)
                         .or_insert((file_index, location));
-                } else {
+                } else if !CONSTRAINTS.contains(&id.as_str()) {
                     sources.record_failure(&id, target);
                 }
                 continue;
             };
             let value = crate::normalize_trait_value(&id, value);
             if let Some(kind) = check_before_merge(&id, &target, &value, declarations) {
-                if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
+                if id == ENUM_VALUE {
+                    // An invalid scalar wire contributes no fields. A valid local
+                    // replacement can settle it, unlike two conflicting values.
+                    let _ = self.incomplete_evidence(target, id);
+                } else {
                     sources.record_failure(&id, target);
                 }
                 diagnostics.push(Diagnostic {
@@ -629,16 +717,20 @@ impl Applications {
                     let (previous, origin) = entry.get_mut();
                     if origin.is_synthetic && *previous == value {
                         *origin = Origin::new(location, file_index, false);
-                    } else if let Err(location) = origin.merge(previous, value, location, kind) {
-                        diagnostics.push(Diagnostic {
-                            kind: Kind::TraitConflict {
-                                target: target.clone(),
-                                trait_id: entry.key().clone(),
-                            },
-                            primary: location.clone(),
-                            related: Some(entry.get().1.first.clone()),
-                        });
+                    } else if let Err(value) = origin.merge(previous, value, &location, kind) {
+                        if entry.key() == MIXIN {
+                            sources.dispute_exports(&target, Some((&entry.get().0, &value)));
+                        }
+                        diagnostics.push(entry.get().1.conflict(&target, entry.key(), &location));
                         sources.dispute_trait(entry.key(), target.clone());
+                        if CONSTRAINTS.contains(&entry.key().as_str()) {
+                            sources.evidence.push((
+                                target,
+                                entry.key().clone(),
+                                TraitEvidence::rejected(value, location, file_index),
+                            ));
+                            continue;
+                        }
                         let conflicts = match entry.key().as_str() {
                             IDX => &mut sources.conflicting_indexes,
                             INDEXED => &mut sources.conflicting_policies,
@@ -664,31 +756,23 @@ impl Applications {
         self,
         sources: &mut ValidationSources,
     ) -> (BTreeMap<String, Traits>, MixinLocations) {
-        for (target, mut ids) in self.incomplete {
-            if let Some(values) = self.values.get(&target) {
-                ids.retain(|id, _| !values.contains_key(id));
-            }
-            if !ids.is_empty() {
-                sources
-                    .incomplete_traits
-                    .entry(target)
-                    .or_default()
-                    .extend(ids);
-            }
-        }
-        for (target, arrays) in self.arrays {
-            let values = self.values.get(&target);
-            for (id, array) in arrays {
-                if let Some(evidence) =
-                    array.finish(values.and_then(|ids| ids.get(&id)).map(|(value, _)| value))
+        for (target, ids) in self.incomplete {
+            for (id, evidence) in ids {
+                if (id == ENUM_VALUE || !CONSTRAINTS.contains(&id.as_str()))
+                    && self
+                        .values
+                        .get(&target)
+                        .is_some_and(|values| values.contains_key(&id))
                 {
-                    drop(
-                        sources
-                            .incomplete_traits
-                            .entry(target.clone())
-                            .or_default()
-                            .insert(id, Some(evidence)),
-                    );
+                    continue;
+                }
+                let _ = sources
+                    .incomplete_traits
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(id.clone());
+                for node in evidence {
+                    sources.evidence.push((target.clone(), id.clone(), node));
                 }
             }
         }
@@ -698,7 +782,7 @@ impl Applications {
             origins,
             ..
         } = sources;
-        let traits = self
+        let traits: BTreeMap<String, Traits> = self
             .values
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
@@ -725,9 +809,24 @@ impl Applications {
         defaults
             .unresolved
             .retain(|id| !defaults.locations.contains_key(id));
-        defaults
-            .failed_enum_values
-            .retain(|id| !enum_values.contains_key(id));
+        for (target, arrays) in self.arrays {
+            for (id, array) in arrays {
+                if let Some(evidence) =
+                    array.finish(traits.get(&target).and_then(|ids| ids.get(&id)))
+                {
+                    // The merged list includes every complete contribution.
+                    if let Some(local) = origins.get_mut(&target) {
+                        drop(local.remove(&id));
+                    }
+                    let _ = sources
+                        .incomplete_traits
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(id.clone());
+                    sources.evidence.push((target.clone(), id, evidence));
+                }
+            }
+        }
         (traits, self.mixin_locations)
     }
 }

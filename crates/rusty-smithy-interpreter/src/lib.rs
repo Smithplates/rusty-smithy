@@ -571,7 +571,7 @@ fn check_mixin_markers(
                     && sources
                         .incomplete_traits
                         .get(target)
-                        .is_some_and(|traits| traits.contains_key(id)))
+                        .is_some_and(|ids| ids.contains(id)))
         },
         |id| operation::is_operation(id, declarations),
         |id, kind| {
@@ -598,8 +598,10 @@ fn check_mixin_markers(
 #[derive(Default)]
 struct ValidationSources {
     origins: traits::Origins,
-    incomplete_traits: traits::IncompleteTraits,
+    incomplete_traits: HashMap<String, HashSet<String>>,
+    evidence: Vec<(String, String, traits::TraitEvidence)>,
     provisional_constraints: HashMap<String, HashSet<&'static str>>,
+    uncertain_exports: HashMap<String, HashSet<&'static str>>,
     defaults: defaults::Sources,
     enum_values: BTreeMap<String, SourceRange>,
     io_uses: operation::IoUses,
@@ -616,23 +618,18 @@ impl ValidationSources {
                 .incomplete_traits
                 .entry(target)
                 .or_default()
-                .entry(id.into())
-                .or_insert(None);
+                .insert(id.into());
         } else {
             self.dispute_index_trait(id, target);
         }
     }
 
     fn record_failure(&mut self, id: &str, target: String) {
-        let failed = match id {
-            defaults::ID => &mut self.defaults.unresolved,
-            ENUM_VALUE => &mut self.defaults.failed_enum_values,
-            _ => {
-                self.dispute_index_trait(id, target);
-                return;
-            }
-        };
-        let _ = failed.insert(target);
+        if id == defaults::ID {
+            let _ = self.defaults.unresolved.insert(target);
+        } else {
+            self.dispute_trait(id, target);
+        }
     }
 
     fn dispute_index_trait(&mut self, id: &str, target: String) {
@@ -865,19 +862,15 @@ fn validate_relationships<'a, E>(
         |report| model.check_entity_graph(report),
         emit,
     )?;
-    model.check_indexes(
-        |id| expansion.target_range(id, declarations, rejected),
-        sources,
-        &checks.case_conflicts,
-        emit,
-    )?;
+    let location = |id: &str| expansion.target_range(id, declarations, rejected);
+    model.check_indexes(location, sources, &checks.case_conflicts, emit)?;
     model.check_trait_values(sources, checks.enums, emit)?;
     entities.check(
         declarations,
         |report| model.check_resource_bindings(report),
         emit,
     )?;
-    model.check_conflicts(&sources.origins, declarations, &sources.io_uses, emit)
+    model.check_conflicts(location, sources, emit)
 }
 
 fn validate_expansion<'a, E>(
@@ -895,8 +888,8 @@ fn validate_expansion<'a, E>(
         aggregate.align_members(&model.shapes);
     }
     let defaults = &sources.defaults;
-    model.infer_enum_values(&defaults.failed_enum_values, &defaults.incomplete_mixins);
-    let checked = model.check_enums(ordered, &sources.enum_values, defaults, emit)?;
+    model.infer_enum_values(sources);
+    let checked = model.check_enums(ordered, sources, emit)?;
     let case_conflicts = model.check_aggregates(ordered, defaults, emit)?;
     model.check_defaults(ordered, defaults, &checked, emit)?;
     Ok(ExpansionChecks {

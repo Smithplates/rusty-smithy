@@ -4,7 +4,8 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use rusty_smithy_ast::{MAX_NODE_DEPTH, Node, NodeKind, StatementKind};
 use rusty_smithy_interpreter::{
-    DiagnosticKind, MetadataValue, ResolvedShape, Severity, assemble, assemble_with_diagnostics,
+    AssemblyReport, DiagnosticKind, MetadataValue, ResolvedShape, Severity, assemble,
+    assemble_with_diagnostics,
 };
 use rusty_smithy_parser::parse_document;
 use rusty_smithy_serialization::{from_json_ast, to_idl, to_json_ast};
@@ -534,6 +535,135 @@ fn disputed_constraints_preserve_independent_type_checks(
         matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { target, reason, .. }
         if target == "example.schema#Invalid" && reason.contains("expected integer"))
     );
+}
+
+#[test_case(false, "@trait @range(min:Missing,max:128) byte t\n@t(1) string S", "apply t @range(min:2)", "128 does not fit byte"; "partial range first")]
+#[test_case(true, "@trait @range(min:Missing,max:128) byte t\n@t(1) string S", "apply t @range(min:2)", "128 does not fit byte"; "partial range last")]
+#[test_case(false, "@mixin structure M { @length(min:Missing,max:-1) v: String }\n@trait structure t with [M] {}\n@t(v:\"x\") string S", "apply M$v @length(min:2)", "max must be nonnegative"; "partial inherited length first")]
+#[test_case(true, "@mixin structure M { @length(min:Missing,max:-1) v: String }\n@trait structure t with [M] {}\n@t(v:\"x\") string S", "apply M$v @length(min:2)", "max must be nonnegative"; "partial inherited length last")]
+fn disputed_partial_bounds(apply_first: bool, definition: &str, application: &str, expected: &str) {
+    let report = assemble_schema_pair(apply_first, definition, application);
+    let [first, second, invalid] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    let (missing, conflict) = if apply_first {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    assert!(
+        matches!(&missing.kind, DiagnosticKind::UnknownTraitValueTarget(id) if id == "example.schema#Missing")
+    );
+    assert!(matches!(
+        conflict.kind,
+        DiagnosticKind::TraitConflict { .. }
+    ));
+    assert_eq!(invalid.primary.source, "schema");
+    assert!(
+        matches!(&invalid.kind, DiagnosticKind::InvalidTraitValue { reason, .. } if reason.contains(expected)),
+        "{report:?}"
+    );
+}
+
+#[test_case(false, "@trait enum t { @enumValue(\"x\") X\n}\n@t(false) string Bad", "apply t$X @enumValue(\"y\")", "\"y\"", &["expected enum"]; "string wire first")]
+#[test_case(true, "@trait enum t { @enumValue(\"x\") X\n}\n@t(false) string Bad", "apply t$X @enumValue(\"y\")", "\"y\"", &["expected enum"]; "string wire last")]
+#[test_case(false, "@mixin intEnum M { X = 1\n}\n@trait intEnum t with [M] {}\n@t(false) string Bad", "apply M$X @enumValue(2)", "2", &["expected intEnum"]; "inherited integer wire first")]
+#[test_case(true, "@mixin intEnum M { X = 1\n}\n@trait intEnum t with [M] {}\n@t(false) string Bad", "apply M$X @enumValue(2)", "2", &["expected intEnum"]; "inherited integer wire last")]
+#[test_case(false, "@trait structure t { @required a: String }", "apply t$a @required(false)", "{}", &["expected structure"]; "required first")]
+#[test_case(true, "@trait structure t { @required a: String }", "apply t$a @required(false)", "{}", &["expected structure"]; "required last")]
+#[test_case(false, "@mixin structure M { @required a: Document }\n@trait structure t with [M] {}", "apply M$a @required(false)", "a:null", &["expected structure"]; "inherited required first")]
+#[test_case(true, "@mixin structure M { @required a: Document }\n@trait structure t with [M] {}", "apply M$a @required(false)", "a:null", &["expected structure"]; "inherited required last")]
+#[test_case(false, "@mixin @sparse list M { member: String }\n@trait list t with [M] {}", "apply M @sparse(false)", "[null,42]", &["expected string", "expected structure"]; "inherited sparse first")]
+#[test_case(true, "@mixin @sparse list M { member: String }\n@trait list t with [M] {}", "apply M @sparse(false)", "[null,42]", &["expected structure", "expected string"]; "inherited sparse last")]
+#[test_case(false, "@trait @uniqueItems list t { member: String }", "apply t @uniqueItems(false)", "[\"x\",\"x\"]", &["expected structure"]; "unique first")]
+#[test_case(true, "@trait @uniqueItems list t { member: String }", "apply t @uniqueItems(false)", "[\"x\",\"x\"]", &["expected structure"]; "unique last")]
+#[test_case(false, "@mixin @range(min:2) integer M\n@trait integer t with [M]", "apply M @mixin(localTraits:[range])", "1", &[]; "exported constraint first")]
+#[test_case(true, "@mixin @range(min:2) integer M\n@trait integer t with [M]", "apply M @mixin(localTraits:[range])", "1", &[]; "excluded constraint first")]
+#[test_case(false, "@mixin @range(min:2) @documentation(\"doc\") integer M\n@trait integer t with [M]", "apply M @mixin(localTraits:[documentation])", "1", &["range min 2"]; "unrelated exclusion last")]
+#[test_case(true, "@mixin @range(min:2) @documentation(\"doc\") integer M\n@trait integer t with [M]", "apply M @mixin(localTraits:[documentation])", "1", &["range min 2"]; "unrelated exclusion first")]
+#[test_case(false, "@trait @pattern(\"^x$\") @length(min:2) string t", "apply t @pattern(\"^y$\")", "\"y\"", &["length min 2"]; "disputed pattern first")]
+#[test_case(true, "@trait @pattern(\"^x$\") @length(min:2) string t", "apply t @pattern(\"^y$\")", "\"y\"", &["length min 2"]; "disputed pattern last")]
+#[test_case(false, "@trait @idRef(failWhenMissing:true) string t", "apply t @idRef", "\"example.schema#Absent\"", &[]; "strict reference first")]
+#[test_case(true, "@trait @idRef(failWhenMissing:true) string t", "apply t @idRef", "\"example.schema#Absent\"", &[]; "strict reference last")]
+fn disputed_schema_inputs(
+    apply_first: bool,
+    definition: &str,
+    application: &str,
+    wire: &str,
+    reasons: &[&str],
+) {
+    let report = assemble_schema_pair(
+        apply_first,
+        &format!("{definition}\n@t({wire}) string S"),
+        application,
+    );
+    let mut findings = report.diagnostics.iter();
+    let conflict = findings.next().unwrap();
+    assert!(
+        matches!(conflict.kind, DiagnosticKind::TraitConflict { .. }),
+        "{report:?}"
+    );
+    assert_eq!(
+        conflict.primary.source,
+        if apply_first { "schema" } else { "apply" }
+    );
+    assert_eq!(
+        conflict.related.as_ref().unwrap().source,
+        if apply_first { "apply" } else { "schema" }
+    );
+    assert_eq!(findings.len(), reasons.len(), "{report:?}");
+    for (finding, expected) in findings.zip(reasons) {
+        assert!(
+            matches!(&finding.kind, DiagnosticKind::InvalidTraitValue { reason, .. } if reason.contains(expected)),
+            "{report:?}"
+        );
+    }
+}
+
+#[test_case(false, "@mixin structure M { @required a: String }\n@trait structure t with [M] {}", "apply M$a @required(Missing)", "{}", None; "partial required last")]
+#[test_case(true, "@mixin structure M { @required a: String }\n@trait structure t with [M] {}", "apply M$a @required(Missing)", "{}", None; "partial required first")]
+#[test_case(false, "@mixin structure M { @required a: String }\n@trait structure t with [M] { @required a: String }", "apply M$a @required(Missing)", "{}", Some("missing required member a"); "local marker overrides partial last")]
+#[test_case(true, "@mixin structure M { @required a: String }\n@trait structure t with [M] { @required a: String }", "apply M$a @required(Missing)", "{}", Some("missing required member a"); "local marker overrides partial first")]
+#[test_case(false, "@mixin @range(min:2) integer M\n@trait integer t with [M]", "apply M @mixin(localTraits:[Missing])", "1", None; "partial exclusions last")]
+#[test_case(true, "@mixin @range(min:2) integer M\n@trait integer t with [M]", "apply M @mixin(localTraits:[Missing])", "1", None; "partial exclusions first")]
+#[test_case(false, "@trait @range(min:2) byte t", "apply t @range(min:Missing)", "1", None; "unknown minimum last")]
+#[test_case(true, "@trait @range(min:2) byte t", "apply t @range(min:Missing)", "1", None; "unknown minimum first")]
+fn partial_schema_markers(
+    apply_first: bool,
+    definition: &str,
+    application: &str,
+    wire: &str,
+    independent: Option<&str>,
+) {
+    let report = assemble_schema_pair(
+        apply_first,
+        &format!("{definition}\n@t({wire}) string S"),
+        application,
+    );
+    assert_eq!(
+        report.diagnostics.len(),
+        1 + usize::from(independent.is_some()),
+        "{report:?}"
+    );
+    assert!(
+        matches!(&report.diagnostics[0].kind, DiagnosticKind::UnknownTraitValueTarget(id) if id == "example.schema#Missing")
+    );
+    if let Some(expected) = independent {
+        assert!(
+            report.diagnostics[1].kind.to_string().contains(expected),
+            "{report:?}"
+        );
+    }
+}
+
+fn assemble_schema_pair(apply_first: bool, definition: &str, application: &str) -> AssemblyReport {
+    let schema = parse_document(&format!("{HEADER}{definition}")).unwrap();
+    let applied = parse_document(&format!("{HEADER}{application}")).unwrap();
+    let mut files = [("schema", &schema), ("apply", &applied)];
+    if apply_first {
+        files.reverse();
+    }
+    assemble_with_diagnostics(&files)
 }
 
 #[test_case(0, "first", "@records([Missing])"; "first excess is unresolved")]
