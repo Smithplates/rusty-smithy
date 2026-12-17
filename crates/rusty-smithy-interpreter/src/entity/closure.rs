@@ -4,8 +4,8 @@ use rusty_smithy_ast::SimpleType;
 
 use super::{Report, ResolvedService};
 use crate::{
-    DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, metadata, prelude,
-    schema,
+    DiagnosticKind, Model, ResolvedShape, UNIT, aggregate::MemberCaseConflicts, defaults, metadata,
+    prelude,
 };
 
 impl Model {
@@ -107,9 +107,18 @@ impl Model {
                         }),
                 );
             } else if let ResolvedShape::Operation(op) = shape {
+                let is_mixin = check_targets && self.is_mixin(id);
                 pending.extend(op.relationships().filter_map(|(role, target)| {
                     ((target != UNIT || role == "errors")
-                        && (!check_targets || self.check_operation_target(role, target).is_ok()))
+                        && (!check_targets
+                            || self
+                                .check_operation_target(
+                                    crate::mixins::namespace(id),
+                                    role,
+                                    target,
+                                    is_mixin,
+                                )
+                                .is_ok()))
                     .then_some(target)
                 }));
             } else if !matches!(shape, ResolvedShape::Enum(..)) {
@@ -246,25 +255,23 @@ impl Model {
     }
 
     fn matches_prelude_simple(&self, local: &str, builtin: &str, kind: &str) -> bool {
-        if !prelude::lookup(builtin)
-            .is_some_and(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
-        {
-            return false;
-        }
-        let Some(expected) = schema::prelude_traits(builtin) else {
+        let Some(shape) = prelude::lookup(builtin)
+            .filter(|shape| shape.is_public && !shape.is_trait && shape.kind == kind)
+        else {
             return false;
         };
-        self.traits.get(local).map_or_else(
-            || expected.is_empty(),
-            |actual| {
-                actual.len() == expected.len()
-                    && expected.iter().all(|(id, value)| {
-                        actual
-                            .get(id)
-                            .is_some_and(|other| metadata::are_equal(other, value))
-                    })
-            },
-        )
+        let traits = self.traits.get(local);
+        if shape.traits == "{}" {
+            return traits.is_none_or(BTreeMap::is_empty);
+        }
+        traits.is_some_and(|traits| {
+            traits.len() == 1
+                && traits.get(defaults::ID).is_some_and(|actual| {
+                    shape
+                        .primitive_default()
+                        .is_some_and(|expected| metadata::are_equal(actual, &expected))
+                })
+        })
     }
 }
 

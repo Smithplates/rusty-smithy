@@ -21,10 +21,13 @@ Differences under the [2.1 grammar](https://smithy.io/2.0/spec/idl.html#tagged-s
   Rust requires adjacent `HexPair` digits and accepts commas as `WS` between pairs.
   Both reject `#hex "f,f"`.
 - Rust accepts `//` and `///` as `WS` between hex pairs when terminated by LF
-  or CRLF. Java rejects `/` in hex contents. Both accept `#` comments through
-  the end of the literal.
+  or CRLF. `//` limits its first scalar to tab, U+0020–U+002E, or
+  U+0030–U+10FFF. Java rejects `/` in hex contents. Both accept `#` comments
+  through the end of the literal.
 - Java removes a backslash followed by LF in `#b` and strips bare CR in `#re`.
   Rust rejects both: `RawQuotedChar` excludes escaped newlines and `NL` requires LF.
+- Java rejects `#re """ \r\nfoo"""` with `Text block must start with a new line`.
+  Rust accepts it because `RawTextBlock` allows optional `SP` before `NL`.
 - Java accepts `2024-01-01T24:00:00Z` and `1970-06-30T23:59:60Z`.
   Rust requires hours 00–23 and checks UTC leap seconds against the pinned
   IERS Bulletin C 72 table, per [RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339#section-5.7).

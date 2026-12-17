@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusty_smithy_ast::{EntityProperty, EntityPropertyKind as Property, Lifecycle, SpannedText};
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
-    SourceRange, UNIT, mixins::is_private_from, prelude,
+    Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, SourceRange, UNIT,
+    has_trait_definition, prelude, shape_id,
 };
 
 mod closure;
@@ -123,7 +123,7 @@ impl Locations {
     ) -> ResolvedShape {
         let locations = self.0.entry(id.into()).or_default();
         let mut resolve = |role, text: &SpannedText| {
-            let (target, _) = ShapeId::split(&text.value).resolve(scope, declarations);
+            let (target, _, _) = shape_id::resolve(&text.value, scope, declarations);
             let _ = locations
                 .entry((role, target.clone()))
                 .or_insert_with(|| SourceRange::new(source, &text.span));
@@ -210,7 +210,7 @@ impl Model {
     /// Validate service and resource targets, bindings, cycles and contextual names.
     ///
     /// # Errors
-    /// Returns the first invalid relationship or closure.
+    /// Returns the first invalid trait definition, relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
         let report: &mut Report<'_, _> = &mut |_, _, _, kind| Err(kind);
         self.check_entity_graph(report)?;
@@ -220,6 +220,17 @@ impl Model {
     pub(super) fn check_entity_graph<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
         for (id, shape) in &self.shapes {
             if let Some(entity) = shape.entity() {
+                if has_trait_definition(&self.traits, id) {
+                    report(
+                        id,
+                        "trait",
+                        "",
+                        DiagnosticKind::InvalidEntityTraitDefinition {
+                            shape_kind: entity.keyword(),
+                            id: id.clone(),
+                        },
+                    )?;
+                }
                 let relationships = entity.relationships();
                 if matches!(entity, EntityRef::Resource(_))
                     && self.is_mixin(id)
@@ -268,17 +279,16 @@ impl Model {
         if shape.is_none() && !prelude::lookup(target).is_some_and(|s| s.is_public) {
             return Err(DiagnosticKind::UnknownTarget(target.into()));
         }
-        if self
-            .traits
-            .get(target)
-            .is_some_and(|traits| is_private_from(traits, target, owner))
-        {
+        let namespace = crate::mixins::namespace(owner);
+        if self.is_target_private_from(target, namespace) {
             return Err(DiagnosticKind::PrivateTarget(target.into()));
         }
         let valid = match property {
             "resources" => matches!(shape, Some(ResolvedShape::Resource(_))),
-            "errors" => self.check_operation_target(property, target).is_ok(),
-            "identifiers" => !self.is_non_string_target(owner, target),
+            "errors" => self
+                .check_operation_target(namespace, property, target, false)
+                .is_ok(),
+            "identifiers" => self.is_string_target(namespace, target),
             "properties" => {
                 target != UNIT
                     && !self.is_operation_or_io(target)
