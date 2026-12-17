@@ -183,6 +183,9 @@ const INVALID_ARRAY_STRING: &str = r#"$x:[#re"ok""\q"]"#;
 const INVALID_OBJECT_STRING: &str = r#"$x:{a:#re"ok" b:"\q"}"#;
 const INVALID_ARRAY_WITH_HIDDEN_VERSION: &str =
     "$x:[#re\"ok\" \"\\q\" \"\"\"\n]\n$version:\"2.1\"\n\"\"\"]";
+const SPLIT_MULTILINE_TAG: &str = "$x:[#re\"\"\"\nabc\" !]";
+const HIDDEN_VERSION_IN_COMPLETE_TAG: &str =
+    "$x:[#re\"ok\" ! #re\"\"\"\nabc\" !]\n$version:\"2.1\"\n\"\"\"]";
 
 #[test_case(INVALID_ARRAY_STRING, "2.1", r#""\q""#, "invalid string literal"; "invalid array string with explicit minor")]
 #[test_case(INVALID_ARRAY_STRING, "2", r#""\q""#, "invalid string literal"; "invalid array string with bare major")]
@@ -192,6 +195,10 @@ const INVALID_ARRAY_WITH_HIDDEN_VERSION: &str =
 #[test_case(r#"$x:[#re"ok" 01]"#, "2.1", "01", "expected node value"; "invalid number in array")]
 #[test_case(r#"$x:#re"ok" !"#, "2.1", "!", "expected a line break"; "trailing syntax after valid tag")]
 #[test_case(INVALID_ARRAY_WITH_HIDDEN_VERSION, "2", r#""\q""#, "invalid string literal"; "real declaration after hidden version")]
+#[test_case(SPLIT_MULTILINE_TAG, "2.1", "!", "expected node value"; "multiline split tag with explicit minor")]
+#[test_case(SPLIT_MULTILINE_TAG, "2", "!", "expected node value"; "multiline split tag with bare major")]
+#[test_case("$x:[#re \t\"\"\"\r\nabc\" !]", "2.1", "!", "expected node value"; "multiline split tag with gap and CRLF")]
+#[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, "2", "!", "expected node value"; "real declaration after complete tagged block")]
 fn ordinary_control_syntax_error_matches_early_version(
     control: &str,
     version: &str,
@@ -215,6 +222,9 @@ fn ordinary_control_syntax_error_matches_early_version(
 #[test_case("$x:[#re\"ok\" !", "$version:\"2.1\"\n"; "unclosed array before version")]
 #[test_case("$x:[#re\"ok\" !}", "$version:\"2.1\"\n"; "mismatched closer before version")]
 #[test_case("$x:[#re\"ok\" !] $other:1", "$version:\"2.1\"\n"; "same-line control after malformed array")]
+#[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, ""; "complete tagged block hides latest version")]
+#[test_case(HIDDEN_VERSION_IN_COMPLETE_TAG, "$version:\"2.0\"\n"; "complete tagged block before real legacy version")]
+#[test_case("$x:[#re\"ok\" \"\"\"\nabc\" !]", "$version:\"2.1\"\n"; "unterminated plain block does not split")]
 fn ordinary_control_recovery_requires_a_real_boundary(control: &str, tail: &str) {
     let error = parse_document(&format!("{control}\n{tail}")).unwrap_err();
     assert_eq!(error.message, "tagged string literals require Smithy 2.1");

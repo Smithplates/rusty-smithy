@@ -13,7 +13,7 @@ use rusty_smithy_ast::{
     Shape, ShapeKind, SimpleType, SpannedText, Statement, StatementKind, Target, Version,
 };
 
-use crate::lexer::{Kind, Token, next_token};
+use crate::lexer::{Kind, Token, next_token, tagged_literal_name};
 
 use self::node::{BlockChoices, NodeContext};
 
@@ -866,6 +866,7 @@ impl<'a> Parser<'a> {
     fn recover_control_boundary(&mut self, mut offset: usize) -> bool {
         let mut delimiters = Vec::new();
         let mut identifier_end = None;
+        let mut tag_body_start = None;
         loop {
             let token = next_token(self.source, offset, self.supports_2_1_syntax());
             offset = token.span.end;
@@ -894,6 +895,26 @@ impl<'a> Parser<'a> {
                         return false;
                     }
                     offset = member.span.end;
+                }
+                Kind::Hash
+                    if delimiters.last() == Some(&Kind::RightBracket)
+                        && identifier_end != Some(token.span.start) =>
+                {
+                    // A hash adjacent to an identifier may belong to a shape ID.
+                    tag_body_start =
+                        tagged_literal_name(&self.source[token.span.start..]).map(|name| {
+                            let body =
+                                self.source[offset + name.len()..].trim_start_matches([' ', '\t']);
+                            self.source.len() - body.len()
+                        });
+                }
+                Kind::UnterminatedTextBlock
+                    if tag_body_start == Some(token.span.start)
+                        && self.can_split_array_string(token.span.start + 2) =>
+                {
+                    // An unterminated tagged block can be an empty tag followed
+                    // by another array value. Leave complete blocks opaque.
+                    offset = token.span.start + 2;
                 }
                 Kind::Quoted if self.source[token.span.start..].starts_with("\"\"\"") => {
                     // Real blocks are already opaque to the lexer. Keep
