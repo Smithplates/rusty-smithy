@@ -422,6 +422,63 @@ impl Recursion {
 }
 
 impl Layer {
+    // A local layer contributes its entire forward frontier to the union
+    // over starts. Roots need a cache entry; choices need per-input results.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Paths(_) => true,
+            Self::Recursive(plan) => !plan.has_choices,
+            Self::Union(arms) => arms.iter().flatten().all(Self::is_local),
+            Self::Root(..) | Self::Choices(..) => false,
+        }
+    }
+
+    fn aggregate(
+        mut layers: &[Self],
+        suffix: &Results,
+        goal: Goal,
+        cache: &mut ErrorCache,
+    ) -> Output {
+        // A union arm may reach only part of the shared suffix. Keep its
+        // final layer to identify those exits, skipping local prefixes.
+        let mut outer_root = None;
+        while let [first, tail @ ..] = layers
+            && !tail.is_empty()
+        {
+            if let Self::Root(root, ..) = first {
+                // Only the outer root owns the shared continuation. A
+                // cached root is always terminal and handled by resolve.
+                outer_root = outer_root.or(Some(*root));
+            } else if !first.is_local() {
+                break;
+            }
+            layers = tail;
+        }
+        let output = match layers {
+            [Self::Recursive(plan)] if !plan.has_choices => {
+                Output::union(plan.ends.iter().map(|state| suffix[state].clone()))
+            }
+            [Self::Union(arms), tail @ ..] => {
+                let resolved = (!tail.is_empty()).then(|| Self::resolve(tail, suffix, goal, cache));
+                let outputs = resolved.as_ref().unwrap_or(suffix);
+                Output::union(
+                    arms.iter()
+                        .map(|arm| Self::aggregate(arm, outputs, goal, cache)),
+                )
+            }
+            _ => Output::union(Self::resolve(layers, suffix, goal, cache).into_values()),
+        };
+        if let Some(root) = outer_root {
+            let shared = cache.roots.entry(root).or_insert_with(|| output.collect());
+            Output {
+                local: Rc::default(),
+                fixed: Fixed::from([(root, Rc::clone(shared))]),
+            }
+        } else {
+            output
+        }
+    }
+
     fn has_choices(&self) -> bool {
         match self {
             Self::Choices(..) => true,
@@ -880,16 +937,7 @@ impl Graph<'_> {
         cache: &mut ErrorCache,
         index: impl Fn(ErrorState) -> usize,
     ) -> Output {
-        // We need the union over starts. Without a reachable choice the
-        // forward frontier already contains exactly that union. Avoid
-        // propagating every exit back to every ancestor on long chains.
-        let mut layers = layers;
-        while let [Layer::Recursive(plan), tail @ ..] = layers
-            && !plan.has_choices
-        {
-            layers = tail;
-        }
-        if layers.is_empty() {
+        if layers.iter().all(Layer::is_local) {
             return Output {
                 local: Rc::new(states.into_iter().map(index).collect()),
                 fixed: Fixed::new(),
@@ -907,7 +955,7 @@ impl Graph<'_> {
                 )
             })
             .collect();
-        Output::union(Layer::resolve(layers, &outputs, goal, cache).into_values())
+        Layer::aggregate(layers, &outputs, goal, cache)
     }
 
     fn split_errors(&self, states: &mut States, evidence: Evidence, layers: &mut Vec<Layer>) {

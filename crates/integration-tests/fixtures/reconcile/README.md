@@ -26,6 +26,8 @@ on separate lines unless noted. `/` separates files.
 | `structure S { z: String a: Integer }` / reversed members | `Model` error | Merge, first order |
 | `map S { value: Integer key: String }` / reversed members | Merge | Merge, first order |
 | `operation O { errors: [A B] }` / reversed errors | Merge, identical JSON in both orders | Merge, first error order |
+| `operation S with [b#M] {}` / same with `errors: [b#E]`, where `M` supplies private `b#E` | Equivalent duplicate note and `PrivateAccess` in both orders | `PrivateInheritedOperationError` and `UnknownTarget`, no conflict in either order |
+| Same pair with explicit private `b#Other` instead | `Model` conflict in both orders | Also `IncompatibleShape` in both orders |
 | `@documentation("a") string S` / same with `"b"` | Conflicting trait | `TraitConflict` |
 | `string Foo` / `string foo`, or `structure S { x: String X: String }` | `ShapeIdConflict` on each ID | One error linking both names |
 | `string Foo` twice in one file | Note | `DuplicateShape` |
