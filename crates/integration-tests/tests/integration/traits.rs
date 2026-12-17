@@ -60,6 +60,35 @@ fn groups_declared_conflicts_by_target_and_preserves_direction() {
     );
 }
 
+#[test_case(r#"@resourceIdentifier("id") @property(name: "title")"#, ""; "declared together")]
+#[test_case(r#"@resourceIdentifier("id")"#, r#"apply In$key @property(name: "title")"#; "applied property")]
+#[test_case(r#"@property(name: "title")"#, r#"apply In$key @resourceIdentifier("id")"#; "applied identifier")]
+fn bound_identifiers_retain_property_conflicts(markers: &str, apply: &str) {
+    let source = format!(
+        "{HEADER}resource R {{identifiers: {{id: String}} properties: {{title: String}} read: Get}}
+@readonly operation Get {{input: In output: Out}}
+structure In {{@required {markers} key: String}}
+structure Out {{title: String}}
+{apply}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let report = assemble_with_diagnostics(&[("resource", &doc)]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        finding.kind,
+        DiagnosticKind::ConflictingTraits {
+            target: "example.traits#In$key".into(),
+            pairs: vec![(
+                "smithy.api#property".into(),
+                "smithy.api#resourceIdentifier".into()
+            )],
+        }
+    );
+}
+
 #[test_case("@required", "@recommended"; "original required")]
 #[test_case("@recommended", "@required"; "original recommended")]
 fn conflicts_retain_cross_file_origins(original: &str, applied: &str) {

@@ -5,11 +5,13 @@ use std::convert::Infallible;
 use rusty_smithy_ast::{
     Document, EnumKind, Node, NodeKind, Shape, ShapeKind, SpannedText, StatementKind, Target, Trait,
 };
+use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Declarations, Diagnostic, DiagnosticKind as Kind, ENUM_VALUE, FileState,
     MetadataValue as Value, Scope, SourceRange, TRAIT_ID, Traits, ValidationSources, defaults,
     enums,
+    indexes::IDX,
     metadata::{self, IdContext},
     mixins::{MIXIN, Parents},
     operation, prelude, shape_id,
@@ -287,10 +289,15 @@ fn collect_local_traits(
     }
 }
 
-fn index_trait(index: &SpannedText) -> Trait {
-    Trait {
+fn index_trait(index: &SpannedText) -> Option<Trait> {
+    if !matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
+        || index.value.parse::<i32>().is_err()
+    {
+        return None;
+    }
+    Some(Trait {
         id: SpannedText {
-            value: "smithy.protocols#idx".into(),
+            value: IDX.into(),
             span: index.span.clone(),
         },
         value: Some(Node {
@@ -298,7 +305,7 @@ fn index_trait(index: &SpannedText) -> Trait {
             span: index.span.clone(),
         }),
         span: index.span.clone(),
-    }
+    })
 }
 
 impl Applications {
@@ -394,7 +401,7 @@ impl Applications {
         applications: impl IntoIterator<Item = Application>,
         mut is_trait: impl FnMut(&str) -> bool,
         declarations: &Declarations<'_>,
-        defaults: &mut defaults::Sources,
+        sources: &mut ValidationSources,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for Application {
@@ -417,37 +424,39 @@ impl Applications {
                         .entry(target)
                         .or_insert((file_index, location));
                 } else {
-                    defaults.record_failure(&id, target);
+                    sources.record_failure(&id, target);
                 }
                 continue;
             };
             let value = crate::normalize_trait_value(&id, value);
             // Numeric trait equality can discard the original spelling.
-            let invalid = if id == defaults::ID {
-                defaults::check_number(&target, &value).map(|kind| (defaults::ID, kind))
-            } else if id == ENUM_VALUE {
-                let member_shape = target
-                    .split_once('$')
-                    .and_then(|(root, _)| declarations.get(root))
-                    .map(|declaration| &declaration.shape.kind);
-                match member_shape {
-                    Some(ShapeKind::Enum {
-                        kind: EnumKind::Integer,
-                        ..
-                    }) => enums::integer_value(&target, Some(&value)).err(),
-                    Some(ShapeKind::Enum {
-                        kind: EnumKind::String,
-                        ..
-                    }) => None,
-                    _ => Some(Kind::InvalidEnumValueTarget(target.clone())),
-                }
-                .map(|kind| (ENUM_VALUE, kind))
-            } else {
-                None
-            };
-            if let Some((trait_id, kind)) = invalid {
+            let invalid =
+                if id == IDX && matches!(&value, Value::Number(text) if !is_valid_number(text)) {
+                    Some(Kind::IndexRange(target.clone()))
+                } else if id == defaults::ID {
+                    defaults::check_number(&target, &value)
+                } else if id == ENUM_VALUE {
+                    let member_shape = target
+                        .split_once('$')
+                        .and_then(|(root, _)| declarations.get(root))
+                        .map(|declaration| &declaration.shape.kind);
+                    match member_shape {
+                        Some(ShapeKind::Enum {
+                            kind: EnumKind::Integer,
+                            ..
+                        }) => enums::integer_value(&target, Some(&value)).err(),
+                        Some(ShapeKind::Enum {
+                            kind: EnumKind::String,
+                            ..
+                        }) => None,
+                        _ => Some(Kind::InvalidEnumValueTarget(target.clone())),
+                    }
+                } else {
+                    None
+                };
+            if let Some(kind) = invalid {
                 if !matches!(kind, Kind::InvalidEnumValueTarget(_)) {
-                    defaults.record_failure(trait_id, target);
+                    sources.record_failure(&id, target);
                 }
                 diagnostics.push(Diagnostic {
                     kind,
@@ -661,12 +670,7 @@ impl File<'_> {
                 is_user_trait_reference: false,
             });
         }
-        let shorthand = index
-            .filter(|index| {
-                matches!(index.value.as_bytes().first(), Some(b'1'..=b'9'))
-                    && index.value.parse::<i32>().is_ok()
-            })
-            .map(index_trait);
+        let shorthand = index.and_then(index_trait);
         for annotation in traits.iter().chain(&shorthand) {
             let (id, exists, import) = shape_id::resolve(&annotation.id.value, scope, declarations);
             if !self.includes(&id) {
@@ -717,7 +721,7 @@ impl File<'_> {
                 continue;
             }
             let value = self.trait_value(annotation.value.as_ref(), &id, kind, diagnostics);
-            if value.is_none() && !matches!(id.as_str(), defaults::ID | ENUM_VALUE | MIXIN) {
+            if value.is_none() && !matches!(id.as_str(), defaults::ID | ENUM_VALUE | IDX | MIXIN) {
                 continue;
             }
             applications.push(Application {
@@ -731,10 +735,21 @@ impl File<'_> {
             });
         }
         if let (Some(index), None) = (index, shorthand) {
+            let location = SourceRange::new(source, &index.span);
             diagnostics.push(Diagnostic {
                 kind: Kind::InvalidMemberIndex,
-                primary: SourceRange::new(source, &index.span),
+                primary: location.clone(),
                 related: None,
+            });
+            // Keep the failure subject to the same override filtering as a valid index.
+            applications.push(Application {
+                target: target.to_owned(),
+                id: IDX.into(),
+                value: None,
+                is_apply: false,
+                location,
+                kind: "integer",
+                is_user_trait_reference: false,
             });
         }
     }

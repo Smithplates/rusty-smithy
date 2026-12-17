@@ -1,12 +1,13 @@
 //! Protocol indexes apply to effective members, after mixin expansion.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_smithy_parser::is_valid_number;
 
 use crate::{
     Diagnostic, DiagnosticKind as Kind, Emit, MemberIter, MetadataValue, Model, ResolvedShape,
-    SourceRange, Traits, aggregate::MemberCaseConflicts, metadata::parse_exact_decimal_i32,
+    SourceRange, Traits, ValidationSources, aggregate::MemberCaseConflicts,
+    metadata::parse_exact_decimal_i32,
 };
 
 pub(super) const IDX: &str = "smithy.protocols#idx";
@@ -71,7 +72,7 @@ impl Model {
         self.visit_index_errors(
             true,
             &MemberCaseConflicts::new(),
-            &HashSet::new(),
+            &ValidationSources::default(),
             &mut |_, kind| Err(kind),
         )
     }
@@ -79,19 +80,18 @@ impl Model {
     pub(super) fn check_indexes<E>(
         &self,
         location: impl Fn(&str) -> SourceRange,
-        origins: &crate::traits::Origins,
+        sources: &ValidationSources,
         case_conflicts: &MemberCaseConflicts<'_>,
-        incomplete_mixins: &HashSet<String>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        self.visit_index_errors(false, case_conflicts, incomplete_mixins, &mut |id, kind| {
+        self.visit_index_errors(false, case_conflicts, sources, &mut |id, kind| {
             let marker = match kind {
                 Kind::IndexedTarget(_) | Kind::InvalidIndexedValue(_) => Some(INDEXED),
                 Kind::MissingIndex(_) => None,
                 _ => Some(IDX),
             };
             let primary = marker
-                .and_then(|marker| origins.get(id)?.get(marker))
+                .and_then(|marker| sources.origins.get(id)?.get(marker))
                 .map_or_else(|| location(id), |origin| origin.first.clone());
             emit(Diagnostic {
                 kind,
@@ -105,7 +105,7 @@ impl Model {
         &self,
         constructed: bool,
         case_conflicts: &MemberCaseConflicts<'_>,
-        incomplete_mixins: &HashSet<String>,
+        sources: &ValidationSources,
         emit: &mut impl FnMut(&str, Kind) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
@@ -136,7 +136,7 @@ impl Model {
             let is_structure = matches!(shape, Some(ResolvedShape::Structure(_)));
             let eligible = (is_structure || matches!(shape, Some(ResolvedShape::Union(_))))
                 && !self.is_mixin(id);
-            let has_complete_members = !incomplete_mixins.contains(id);
+            let has_complete_members = !sources.defaults.incomplete_mixins.contains(id);
             let check_continuity =
                 eligible && has_complete_members && !case_conflicts.contains_key(id);
             if !check_continuity && applications.is_empty() {
@@ -144,12 +144,18 @@ impl Model {
             }
             let mut indexes = Vec::new();
             let mut missing = Vec::new();
-            let mut invalid = false;
+            let mut has_unknown_index = false;
             let mut members = shape.map(|shape| self.members_with_traits(id, shape));
             while let Some((key, member, traits)) =
                 members.as_mut().and_then(MemberIter::next_keyed)
             {
                 let Some(value) = traits.and_then(|values| values.get(IDX)) else {
+                    // A failed application is not a missing index. Its correction
+                    // could fill a gap, but cannot resolve errors on siblings.
+                    if sources.failed_indexes.contains(key.as_str()) {
+                        has_unknown_index = true;
+                        continue;
+                    }
                     if check_continuity
                         && let Some(shape) = shape
                         && let Some(kind) = self
@@ -165,17 +171,17 @@ impl Model {
                 if let Some(index) = check_index(&key, value, eligible, emit)? {
                     indexes.push((index, key));
                 } else {
-                    invalid |= eligible;
+                    has_unknown_index = true;
                 }
             }
-            if has_complete_members {
+            if has_complete_members && !applications.is_empty() {
                 // Only applications matched to effective members can require continuity.
-                invalid |= !applications.is_empty();
                 for key in applications {
                     emit(key, Kind::IndexTarget(key.into()))?;
                 }
+                continue;
             }
-            if invalid || !check_continuity {
+            if !check_continuity {
                 continue;
             }
             missing.sort_unstable();
@@ -187,7 +193,7 @@ impl Model {
             for (index, key) in indexes {
                 if index == last {
                     emit(&key, Kind::DuplicateIndex(key.clone(), index))?;
-                } else if index > last + 1 {
+                } else if !has_unknown_index && index > last + 1 {
                     emit(&key, Kind::IndexGap(key.clone(), last + 1, index - 1))?;
                 }
                 last = index;
