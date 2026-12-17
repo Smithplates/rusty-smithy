@@ -524,6 +524,7 @@ fn assemble_model<'d, E>(
             let definition = match &shape.kind {
                 ShapeKind::Operation { properties, .. } => {
                     ResolvedShape::Operation(operation::resolve(
+                        &id,
                         properties,
                         &file,
                         &mut io_uses,

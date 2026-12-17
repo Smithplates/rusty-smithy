@@ -12,6 +12,7 @@ use crate::{
 
 const INPUT: &str = "smithy.api#input";
 const OUTPUT: &str = "smithy.api#output";
+const MIXIN: &str = "smithy.api#mixin";
 
 /// Absolute operation relationships, independent of inline or named syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +75,7 @@ fn validate_target<'a>(
     property: &'static str,
     target: &str,
     namespace: &str,
+    is_mixin: bool,
     structure: Option<bool>,
     trait_value: impl Fn(&str) -> Option<&'a MetadataValue>,
 ) -> Result<(), DiagnosticKind> {
@@ -102,7 +104,8 @@ fn validate_target<'a>(
     let error = trait_value("smithy.api#error");
     if is_structure
         && !has_trait(TRAIT_ID)
-        && !has_trait("smithy.api#mixin")
+        && !has_trait(MIXIN)
+        && (!is_mixin || property == "errors" || target == UNIT)
         && match property {
             "input" => {
                 error.is_none() && !has_trait(OUTPUT) && is_optional_marker(trait_value(INPUT))
@@ -126,7 +129,8 @@ impl Model {
     /// Validate operation declarations and relationships in a constructed or deserialized model.
     ///
     /// # Errors
-    /// Rejects operation trait definitions and missing, ineligible or shared dedicated targets.
+    /// Rejects operation trait definitions, non-Unit mixin I/O, and missing,
+    /// ineligible or shared dedicated targets.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
         for (id, shape) in &self.shapes {
@@ -136,6 +140,10 @@ impl Model {
             if has_trait_definition(&self.traits, id) {
                 return Err(DiagnosticKind::InvalidOperationTraitDefinition(id.clone()));
             }
+            let is_mixin = self
+                .traits
+                .get(id)
+                .is_some_and(|traits| traits.contains_key(MIXIN));
             let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let io = [("input", &operation.input), ("output", &operation.output)];
             for (property, target) in io
@@ -148,7 +156,14 @@ impl Model {
                     .shapes
                     .get(target)
                     .map(|s| matches!(s, ResolvedShape::Structure(_)));
-                validate_target(property, target, namespace, structure, trait_value)?;
+                validate_target(
+                    property,
+                    target,
+                    namespace,
+                    is_mixin,
+                    structure,
+                    trait_value,
+                )?;
                 if is_io(|id| trait_value(id).is_some()) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
                 }
@@ -169,6 +184,7 @@ impl Model {
 pub(super) type IoUses = BTreeMap<String, SourceRange>;
 
 pub(super) fn resolve<'d>(
+    operation_id: &str,
     properties: &'d [OperationProperty],
     file: &FileResolver<'_, '_>,
     used: &mut IoUses,
@@ -176,6 +192,7 @@ pub(super) fn resolve<'d>(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedOperation {
     let mut operation = ResolvedOperation::default();
+    let is_mixin = file.applications.has_trait(operation_id, MIXIN);
     for (role, property, first) in check_properties(properties) {
         if let Some(first) = first {
             diagnostics.push(Diagnostic {
@@ -202,7 +219,9 @@ pub(super) fn resolve<'d>(
             let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
             let trait_value = |trait_id: &str| file.applications.trait_value(&id, trait_id);
             let location = || SourceRange::new(file.source, &text.span);
-            if let Err(kind) = validate_target(role, &id, file.namespace, structure, trait_value) {
+            if let Err(kind) =
+                validate_target(role, &id, file.namespace, is_mixin, structure, trait_value)
+            {
                 diagnostics.push(Diagnostic {
                     kind,
                     primary: location(),

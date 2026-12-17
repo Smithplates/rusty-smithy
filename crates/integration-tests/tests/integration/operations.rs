@@ -132,6 +132,80 @@ fn unit_resolution(body: &str, expected: &str) {
     );
 }
 
+#[test_case("@mixin ", "input := {}", "", "", "input", "input", "OInput"; "inline input")]
+#[test_case("", "output: Reply", "structure Reply {}", "apply O @mixin", "output", "Reply", "Reply"; "named output with cross-file apply")]
+#[test_case("@mixin ", "input: Unit", "structure Unit {}", "", "input", "Unit", "Unit"; "local Unit is not prelude Unit")]
+fn operation_mixin_rejects_non_unit_io(
+    annotation: &str,
+    body: &str,
+    definitions: &str,
+    application: &str,
+    property: &'static str,
+    token: &str,
+    name: &str,
+) {
+    let operation = format!("operation O {{ {body} }}\n{definitions}");
+    let source = format!("{HEADER}{annotation}{operation}");
+    let doc = parse_document(&source).unwrap();
+    let applied = parse_document(&format!("{HEADER}{application}")).unwrap();
+    let files = [("api", &doc), ("apply", &applied)];
+    let kind = DiagnosticKind::InvalidOperationTarget {
+        property,
+        target: format!("ns#{name}"),
+    };
+    let report = assemble_with_diagnostics(&files);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.kind, kind);
+    assert_eq!(finding.primary.source, "api");
+    assert_eq!(&source[finding.primary.span.clone()], token);
+    assert!(report.model.is_none());
+    assert_eq!(assemble(&files).unwrap_err().span, finding.primary.span);
+}
+
+#[test_case("input", "OInput", r#","traits":{"smithy.api#input":{}}"#; "inline input graph")]
+#[test_case("output", "Reply", ""; "named output graph")]
+fn operation_mixin_rejects_non_unit_io_in_interchange(property: &str, target: &str, marker: &str) {
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{"ns#O":{{"type":"operation","{property}":{{"target":"ns#{target}"}}}},"ns#{target}":{{"type":"structure","members":{{}}{marker}}}}}}}"#,
+    );
+    let mut model = from_json_ast(&json).unwrap();
+    let invalid = json.replace(
+        r#""type":"operation""#,
+        r#""type":"operation","traits":{"smithy.api#mixin":{}}"#,
+    );
+    drop(model.traits.entry("ns#O".into()).or_default().insert(
+        "smithy.api#mixin".into(),
+        MetadataValue::Object(BTreeMap::new()),
+    ));
+    let message = format!("invalid operation {property} target ns#{target}");
+    assert_eq!(from_json_ast(&invalid).unwrap_err(), message);
+    assert_eq!(to_json_ast(&model).unwrap_err(), message);
+    assert_eq!(to_idl(&model).unwrap_err(), message);
+}
+
+#[test_case(""; "omitted Unit")]
+#[test_case("input: Unit output: smithy.api#Unit"; "explicit Unit")]
+fn operation_mixin_preserves_unit_and_errors(io: &str) {
+    let doc = parse_document(&format!(
+        "{HEADER}@mixin operation O {{ {io} errors: [E] }}\n@error(\"client\") structure E {{}}"
+    ))
+    .unwrap();
+    let model = assemble(&[("api", &doc)]).unwrap();
+    assert_eq!(
+        model.shapes["ns#O"],
+        ResolvedShape::Operation(ResolvedOperation {
+            errors: ["ns#E".into()].into(),
+            ..ResolvedOperation::default()
+        })
+    );
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+    let idl = to_idl(&model).unwrap();
+    let doc = parse_document(idl.values().next().unwrap()).unwrap();
+    assert_eq!(assemble(&[("idl", &doc)]).unwrap(), model);
+}
+
 #[test]
 fn errors_use_effective_traits_and_absolute_identity() {
     let document = parse_document(&format!(
