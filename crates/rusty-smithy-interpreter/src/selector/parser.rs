@@ -36,27 +36,59 @@ impl Effect {
     }
 }
 
+struct InputPrefix {
+    reads: usize,
+    preserves_input: bool,
+}
+
+impl InputPrefix {
+    fn sequence(steps: &[Step<'_>]) -> Self {
+        let mut reads = 0;
+        for step in steps {
+            let prefix = step.input_prefix();
+            reads += prefix.reads;
+            if !prefix.preserves_input {
+                return Self {
+                    reads,
+                    preserves_input: false,
+                };
+            }
+        }
+        Self {
+            reads,
+            preserves_input: true,
+        }
+    }
+}
+
 impl Step<'_> {
-    // Predicates retain the input. Only the prefix of their argument can
-    // observe its choice; traversing union arms end the enclosing group.
-    fn local_error_reads(&self) -> Option<usize> {
-        match self {
-            Self::Type(_) => Some(0),
-            Self::Attribute(attr) => Some(usize::from(attr.observes_error())),
-            Self::Local(_) => Some(1),
-            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => Some(
-                arg.steps
-                    .steps
-                    .iter()
-                    .map_while(Self::local_error_reads)
-                    .sum(),
-            ),
+    fn input_prefix(&self) -> InputPrefix {
+        let mut preserves_input = true;
+        let reads = match self {
+            Self::Type(_) => 0,
+            Self::Attribute(attr) => usize::from(attr.observes_error()),
+            Self::Local(_) => 1,
+            Self::Test(arg) | Self::Not(arg) | Self::In(arg) => {
+                InputPrefix::sequence(&arg.steps.steps).reads
+            }
+            // A traversing arm can read the input before leaving it. The
+            // enclosing predicate keeps that choice even though the union moves.
             Self::Union(arms) => arms
                 .iter()
-                .flat_map(|arm| &arm.steps)
-                .map(Self::local_error_reads)
+                .map(|arm| {
+                    let prefix = InputPrefix::sequence(&arm.steps);
+                    preserves_input &= prefix.preserves_input;
+                    prefix.reads
+                })
                 .sum(),
-            _ => None,
+            _ => {
+                preserves_input = false;
+                0
+            }
+        };
+        InputPrefix {
+            reads,
+            preserves_input,
         }
     }
 
@@ -276,8 +308,10 @@ impl<'a> Parser<'a> {
         while steps.peek().is_some() {
             let start = result.len();
             let mut reads = 0;
-            while let Some(count) = steps.peek().and_then(Step::local_error_reads) {
-                reads += count;
+            while let Some(prefix) = steps.peek().map(Step::input_prefix)
+                && prefix.preserves_input
+            {
+                reads += prefix.reads;
                 result.extend(steps.next());
             }
             // Collapse only repeated reads. Nested groups reuse the outer choice.
