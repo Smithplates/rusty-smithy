@@ -11,7 +11,7 @@ use super::{Object, VERSION};
 use crate::{Field, Fields};
 
 pub(super) fn prepare(model: &Model) -> Result<impl Serialize + '_, String> {
-    crate::validate_model(model)?;
+    crate::validate_model(model, &[])?;
     let mut output = JsonModel {
         smithy: VERSION,
         metadata: Object(Vec::new()),

@@ -24,11 +24,13 @@ pub(super) fn read(json: &str) -> Result<Model, String> {
         traits: BTreeMap::new(),
     };
     let mut parents = BTreeMap::new();
+    let mut empty_applies = Vec::new();
     for (id, raw) in root.object_or_empty("shapes")?.0 {
-        read_entry(raw.get(), &id, &mut model, &mut parents)
+        read_entry(raw.get(), &id, &mut model, &mut parents, &mut empty_applies)
             .map_err(|error| format!("shape {id:?}: {error}"))?;
     }
     model.expand_mixins(&parents).map_err(|e| e.to_string())?;
+    crate::validate_model(&model, &empty_applies)?;
     Ok(model)
 }
 
@@ -37,14 +39,18 @@ fn read_entry(
     id: &str,
     model: &mut Model,
     parents: &mut BTreeMap<String, Vec<String>>,
+    empty_applies: &mut Vec<String>,
 ) -> Result<(), String> {
     let shape: InputObject<'_> = parse(json)?;
     let kind: String = shape.require("type")?;
     let has_traits = shape.read_traits(id, &mut model.traits)?;
     if kind == "apply" {
         shape.check_fields(&["type", "traits"])?;
-        if !id.contains('$') || !has_traits {
-            return Err("apply requires a member ID and nonempty traits".into());
+        if !id.contains('$') {
+            return Err("apply requires a member ID".into());
+        }
+        if !has_traits {
+            empty_applies.push(id.to_owned());
         }
         return Ok(());
     }
