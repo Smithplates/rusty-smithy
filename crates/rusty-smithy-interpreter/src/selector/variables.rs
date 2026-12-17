@@ -28,6 +28,11 @@ impl Step<'_> {
 
 type Bindings<'a> = BTreeMap<&'a str, Rc<Matches>>;
 
+struct ReadEffect<'a> {
+    before: Rc<Bindings<'a>>,
+    after: Rc<Bindings<'a>>,
+}
+
 pub(super) struct Context<'a> {
     graph: &'a Graph<'a>,
     bindings: Rc<Bindings<'a>>,
@@ -45,7 +50,9 @@ struct Path<'a> {
 struct Frame<'a> {
     source: Source<'a>,
     tail: Path<'a>,
-    before_read: Option<Rc<Bindings<'a>>>,
+    before_read: Option<(Rc<Bindings<'a>>, usize)>,
+    reads: BTreeMap<usize, ReadEffect<'a>>,
+    received: usize,
     writes: usize,
     seen: BTreeSet<(usize, usize)>,
 }
@@ -63,6 +70,8 @@ impl<'a> Frame<'a> {
             source,
             tail,
             before_read: None,
+            reads: BTreeMap::new(),
+            received: 0,
             writes: 0,
             seen: BTreeSet::new(),
         }
@@ -92,23 +101,10 @@ impl<'a> Frame<'a> {
     fn resume(&mut self, context: &mut Context<'a>, index: usize) -> Option<(usize, Path<'a>)> {
         let receiver = Some(index);
         match &mut self.source {
-            Source::Shapes(values) => {
-                let i = values.next()?;
-                // A read ignores the sibling shape. Once a complete pass leaves
-                // the same bindings, replaying it cannot change the result.
-                // A suspended receiver can still observe new discoveries.
-                if self.tail.receiver.is_none()
-                    && matches!(self.tail.steps.first(), Some(Step::Get(_)))
-                {
-                    if self.before_read.as_ref() == Some(&context.bindings) {
-                        return None;
-                    }
-                    self.before_read = Some(Rc::clone(&context.bindings));
-                }
-                Some((i, self.tail))
-            }
+            Source::Shapes(values) => Some((values.next()?, self.tail)),
             Source::Union(i, args) => {
                 self.seen.clear();
+                self.reads.clear();
                 Some((
                     *i,
                     Path {
@@ -133,6 +129,7 @@ impl<'a> Frame<'a> {
     }
 
     fn receive(&mut self, i: usize) -> Option<Path<'a>> {
+        self.received += 1;
         if let Source::Recursive(_, queue, visited) = &mut self.source {
             if !visited.insert(i) {
                 return None;
@@ -140,6 +137,23 @@ impl<'a> Frame<'a> {
             queue.push_back(i);
         }
         Some(self.tail)
+    }
+
+    // Within a run, final emissions were already collected or failed to stop
+    // the predicate. A nested read can only be reused if it never reached its
+    // receiver: even a duplicate discovery can depend on recursive walk state.
+    fn finish(self, pending: &mut [Self], bindings: &Rc<Bindings<'a>>) {
+        let Some((before, received)) = self.before_read else {
+            return;
+        };
+        let owner = &mut pending[self.tail.receiver.unwrap_or(0)];
+        if owner.received == received {
+            let effect = ReadEffect {
+                before,
+                after: Rc::clone(bindings),
+            };
+            drop(owner.reads.insert(self.tail.steps.len(), effect));
+        }
     }
 }
 
@@ -189,6 +203,17 @@ impl<'a> Context<'a> {
         });
     }
 
+    fn replay(&mut self, effect: &ReadEffect<'a>) -> bool {
+        if self.bindings != effect.before {
+            return false;
+        }
+        if self.bindings != effect.after {
+            self.bindings = Rc::clone(&effect.after);
+            self.writes += 1;
+        }
+        true
+    }
+
     fn test(&mut self, i: usize, arg: &'a Predicate<'a>, membership: bool) -> bool {
         if !arg.selector.uses_variables {
             return arg.test(self.graph, i, membership);
@@ -231,7 +256,9 @@ impl<'a> Context<'a> {
         while !pending.is_empty() {
             let index = pending.len() - 1;
             let Some((i, mut path)) = pending[index].resume(self, index) else {
-                drop(pending.pop());
+                if let Some(frame) = pending.pop() {
+                    frame.finish(&mut pending, &self.bindings);
+                }
                 continue;
             };
             loop {
@@ -265,10 +292,22 @@ impl<'a> Context<'a> {
                     Step::In(arg) => self.test(i, arg, true),
                     _ => {
                         let owner = &mut pending[path.receiver.unwrap_or(0)];
+                        let read = matches!(step, Step::Get(_));
+                        if read
+                            && owner
+                                .reads
+                                .get(&tail.len())
+                                .is_some_and(|effect| self.replay(effect))
+                        {
+                            break;
+                        }
                         if owner.should_expand(self.writes, step, tail.len(), i)
                             && let Some(source) = self.source(i, step, &mut path)
                         {
-                            pending.push(Frame::new(source, path));
+                            let mut frame = Frame::new(source, path);
+                            frame.before_read =
+                                read.then(|| (Rc::clone(&self.bindings), owner.received));
+                            pending.push(frame);
                         }
                         break;
                     }

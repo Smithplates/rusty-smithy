@@ -60,7 +60,6 @@ impl Part<'_> {
             (Self::Shape(_, bindings), Key("var")) if out.is_empty() => {
                 out.push(Self::Variables(bindings));
             }
-            (Self::Shape(vertex, _), _) if vertex.id.is_empty() => {}
             (Self::Shape(vertex, _) | Self::Service(vertex), Key("id")) => {
                 out.push(Self::Id(&vertex.id));
             }
@@ -162,6 +161,8 @@ impl Part<'_> {
 struct Resolved<'a> {
     parts: Vec<Part<'a>>,
     projected: bool,
+    // Anonymous recovery vertices cannot establish that a property is absent.
+    unavailable: bool,
 }
 
 impl<'a> Resolved<'a> {
@@ -170,6 +171,7 @@ impl<'a> Resolved<'a> {
         // A projection stays projected through property lookups, even when
         // only one value survives. Selecting its first value consumes it.
         let mut projected = false;
+        let mut unavailable = false;
         for &segment in path {
             if projected && matches!(segment, Segment::First) {
                 parts.truncate(1);
@@ -190,11 +192,21 @@ impl<'a> Resolved<'a> {
             );
             let mut next = Vec::new();
             for value in parts {
-                value.descend(segment, &mut next);
+                if matches!(value, Part::Shape(vertex, _) if vertex.id.is_empty())
+                    && !matches!(segment, Key("var"))
+                {
+                    unavailable = true;
+                } else {
+                    value.descend(segment, &mut next);
+                }
             }
             parts = next;
         }
-        Self { parts, projected }
+        Self {
+            parts,
+            projected,
+            unavailable,
+        }
     }
 
     fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
@@ -291,6 +303,9 @@ impl Comparison<'_> {
             let left = lhs.index(self.insensitive);
             return self.values.iter().any(|value| {
                 let rhs = value.resolve(scope);
+                if lhs.unavailable || rhs.unavailable {
+                    return false;
+                }
                 let (Some(a), Some(b)) = (&left, rhs.index(self.insensitive)) else {
                     return self.operator == "{!=}";
                 };
@@ -306,6 +321,9 @@ impl Comparison<'_> {
             match self.operator {
                 "?=" => {
                     let expected = if lhs.parts.is_empty() {
+                        if lhs.unavailable {
+                            return false;
+                        }
                         "false"
                     } else {
                         "true"
