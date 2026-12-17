@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use rusty_smithy_ast::lexical::is_valid_number;
 
@@ -102,8 +103,8 @@ impl Part<'_> {
         }
     }
 
-    fn text(&self) -> Option<Cow<'_, str>> {
-        Some(Cow::Borrowed(match self {
+    fn text(&self, insensitive: bool) -> Option<Cow<'_, str>> {
+        let text: &str = match self {
             Self::Shape(vertex) | Self::Service(vertex) => &vertex.id,
             Self::Id(s) | Self::Text(s) => s,
             Self::Node(Value::String(s) | Value::Number(s)) => s,
@@ -117,7 +118,12 @@ impl Part<'_> {
             Self::Node(Value::Null) => return None,
             Self::Length(n) => return Some(Cow::Owned(n.to_string())),
             _ => "",
-        }))
+        };
+        Some(if insensitive {
+            Cow::Owned(text.to_lowercase())
+        } else {
+            Cow::Borrowed(text)
+        })
     }
 }
 
@@ -158,13 +164,24 @@ impl<'a> Resolved<'a> {
         Self { parts, projected }
     }
 
-    fn is_subset(&self, other: &Self, insensitive: bool) -> bool {
-        self.projected
-            && other.projected
-            && self
-                .parts
-                .iter()
-                .all(|a| other.parts.iter().any(|b| compare(a, b, "=", insensitive)))
+    fn index(&self, insensitive: bool) -> Option<ProjectionIndex<'_>> {
+        self.projected.then(|| {
+            ProjectionIndex(
+                self.parts
+                    .iter()
+                    .map(|part| part.text(insensitive))
+                    .collect(),
+            )
+        })
+    }
+}
+
+struct ProjectionIndex<'a>(HashSet<Option<Cow<'a, str>>>);
+
+impl ProjectionIndex<'_> {
+    fn is_subset(&self, other: &Self) -> bool {
+        // A projected null has no match, even against another null.
+        !self.0.contains(&None) && self.0.is_subset(&other.0)
     }
 }
 
@@ -204,45 +221,51 @@ impl Operand<'_> {
 
 impl Comparison<'_> {
     fn matches(&self, lhs: &Resolved<'_>, scope: Part<'_>) -> bool {
+        if matches!(self.operator, "{<}" | "{<<}" | "{=}" | "{!=}") {
+            let left = lhs.index(self.insensitive);
+            return self.values.iter().any(|value| {
+                let rhs = value.resolve(scope);
+                let (Some(a), Some(b)) = (&left, rhs.index(self.insensitive)) else {
+                    return self.operator == "{!=}";
+                };
+                match self.operator {
+                    "{<}" => a.is_subset(&b),
+                    "{<<}" => a.is_subset(&b) && !b.is_subset(a),
+                    _ => (a.is_subset(&b) && b.is_subset(a)) == (self.operator == "{=}"),
+                }
+            });
+        }
         self.values.iter().any(|value| {
             let rhs = value.resolve(scope);
-            let i = self.insensitive;
             match self.operator {
                 "?=" => {
                     !rhs.projected
-                        && rhs.parts.first().and_then(Part::text).as_deref()
+                        && rhs
+                            .parts
+                            .first()
+                            .and_then(|part| part.text(false))
+                            .as_deref()
                             == Some(if lhs.parts.is_empty() {
                                 "false"
                             } else {
                                 "true"
                             })
                 }
-                "{<}" => lhs.is_subset(&rhs, i),
-                "{<<}" => lhs.is_subset(&rhs, i) && !rhs.is_subset(lhs, i),
-                "{=}" | "{!=}" => {
-                    (lhs.is_subset(&rhs, i) && rhs.is_subset(lhs, i)) == (self.operator == "{=}")
-                }
-                op => lhs
-                    .parts
-                    .iter()
-                    .any(|a| rhs.parts.iter().any(|b| compare(a, b, op, i))),
+                op => lhs.parts.iter().any(|a| {
+                    rhs.parts
+                        .iter()
+                        .any(|b| compare(a, b, op, self.insensitive))
+                }),
             }
         })
     }
 }
 
 fn compare(a: &Part<'_>, b: &Part<'_>, operator: &str, insensitive: bool) -> bool {
-    let (Some(text), Some(expected)) = (a.text(), b.text()) else {
+    let (Some(text), Some(expected)) = (a.text(insensitive), b.text(insensitive)) else {
         return false;
     };
-    let (lower, pattern);
-    let (left, right) = if insensitive {
-        lower = text.to_lowercase();
-        pattern = expected.to_lowercase();
-        (lower.as_str(), pattern.as_str())
-    } else {
-        (text.as_ref(), expected.as_ref())
-    };
+    let (left, right) = (text.as_ref(), expected.as_ref());
     match operator {
         "=" => left == right,
         "!=" => left != right,

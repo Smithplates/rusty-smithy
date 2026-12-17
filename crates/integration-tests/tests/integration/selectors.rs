@@ -400,6 +400,7 @@ fn scoped_conjunction(value: &str, accepted: bool) {
 }
 
 #[test_case("@{a|(values)} {=} @{c|(values)} i", true; "set equality ignores duplicates")]
+#[test_case("@{a|(values)} {=} @{b|(values)}, @{c|(values)} i", true; "set membership reuses lhs across alternatives")]
 #[test_case("@{b|(values)} {=} @{d|(values)}", true; "set equality ignores order")]
 #[test_case("@{c|(values)} {!=} @{a|(values)} i", false; "equal projections fail inequality")]
 #[test_case("a {!=} a", true; "scalar operands are not equal sets")]
@@ -417,6 +418,45 @@ fn scoped_conjunction(value: &str, accepted: bool) {
 fn scoped_operands(assertion: &str, accepted: bool) {
     check_document_selector(
         r#"{a:["x","x"],b:["y","x"],c:["X"],d:["x","y"],empty:[]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+#[test_case("@{b|(values)} {=} @{b|(values)} i", false; "null never equals null")]
+#[test_case("@{b|(values)} {<} @{a|(values)} i", false; "null prevents subset")]
+#[test_case("@{a|(values)} {<<} @{b|(values)} i", true; "extra null prevents reverse subset")]
+#[test_case("@{b|(values)} {!=} @{b|(values)}", true; "null prevents case sensitive equality")]
+fn scoped_null_membership(assertion: &str, accepted: bool) {
+    check_document_selector(
+        r#"{a:["x"],b:[null,"X"]}"#,
+        &format!("[@trait|example#info|x: {assertion}]"),
+        accepted,
+    );
+}
+
+#[test]
+fn large_case_insensitive_projection_equality() {
+    let mut left = String::new();
+    let mut right = String::new();
+    for index in 0..8000 {
+        write!(left, "\"Item{index}\",").unwrap();
+        write!(right, "\"item{}\",", 7999 - index).unwrap();
+    }
+    check_document_selector(
+        &format!("{{a:[{left}],b:[{right}]}}"),
+        "[@trait|example#info|x: @{a|(values)} {=} @{b|(values)} i]",
+        true,
+    );
+}
+
+#[test_case("@{a|(values)} {=} @{b|(values)}", false; "set equality preserves number spelling")]
+#[test_case("@{a|(values)} = @{b|(values)}", false; "scalar equality preserves number spelling")]
+#[test_case("@{a|(values)} = 1e0 && @{b|(values)} = 1.0", true; "original exponent and decimal lexemes")]
+#[test_case("@{a|(values)} >= @{b|(values)} && @{a|(values)} <= @{b|(values)}", true; "numeric ordering ignores spelling")]
+fn scoped_number_lexemes(assertion: &str, accepted: bool) {
+    check_document_selector(
+        "{a:[1e0],b:[1.0]}",
         &format!("[@trait|example#info|x: {assertion}]"),
         accepted,
     );

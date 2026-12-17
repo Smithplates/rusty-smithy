@@ -88,3 +88,16 @@ whole projections: `{<}` subset, `{<<}` proper subset, `{=}` equality,
 `["x","y"]` and equal to `["X"]` with `i`. An empty projection is a subset;
 a missing field is not. Scalars never satisfy set equality, so `a {!=} a`
 matches in both implementations.
+
+Projected nulls never match, even against another null. With `a:["x"]`
+and `b:[null,"X"]`, both implementations accept `@{a|(values)} {<<}
+@{b|(values)} i` and reject equality of `b` with itself.
+
+### Numeric spelling
+
+For `x: {a:[1e0],b:[1.0]}`, pinned Java renders both numbers as `1.0`.
+It accepts `[@trait|example.weather#info|x: @{a|(values)} {=} @{b|(values)}]`
+and rejects `@{a|(values)} = 1e0`. Rust preserves the original number
+spelling, so both results reverse. Scalar `=` and projection membership
+compare text. Use numeric comparisons (`<=` and `>=`) to compare values
+independently of spelling.
