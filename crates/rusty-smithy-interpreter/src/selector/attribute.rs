@@ -1151,25 +1151,32 @@ impl Attribute<'_> {
     }
 
     pub(super) fn reads_error_value(&self) -> bool {
-        self.reads_trait_path(|path| path.first().is_some_and(Self::is_error_lookup))
+        self.reads_trait_path(Self::reads_error_lookup)
     }
 
-    fn is_error_lookup(segment: &Segment<'_>) -> bool {
-        matches!(segment, Segment::Keys | Segment::Values | Segment::Length)
-            || matches!(segment, Key(name) if trait_alias(name) == ERROR)
+    fn reads_error_lookup(path: &[Segment<'_>]) -> bool {
+        // (first) consumes the projection, preserving the selected trait map.
+        match path.iter().find(|&&segment| segment != Segment::First) {
+            Some(Segment::Keys | Segment::Values | Segment::Length) => true,
+            Some(Key(name)) => trait_alias(name) == ERROR,
+            _ => false,
+        }
     }
 
     pub(super) fn may_read_optional_error(&self) -> bool {
         let reads_error = |path: &[Segment<'_>]| {
-            path.windows(2)
-                .any(|pair| pair[0] == Key("trait") && Self::is_error_lookup(&pair[1]))
+            path.split(|segment| *segment == Key("trait"))
+                .skip(1)
+                .any(Self::reads_error_lookup)
         };
         match self {
             Self::Plain(path, _) => reads_error(path),
             Self::Scoped(path, assertions) => {
+                let trait_scope =
+                    path.iter().rfind(|&&segment| segment != Segment::First) == Some(&Key("trait"));
                 let reads = |operand: &Operand<'_>| {
                     matches!(operand, Operand::Path(segments) if reads_error(segments)
-                        || path.last() == Some(&Key("trait")) && segments.first().is_some_and(Self::is_error_lookup))
+                        || trait_scope && Self::reads_error_lookup(segments))
                 };
                 reads_error(path)
                     || assertions
@@ -1185,8 +1192,17 @@ impl Attribute<'_> {
             Self::Plain(path, comparison) => {
                 comparison.as_ref().is_some_and(|c| c.operator != "?=")
                     && match path.as_slice() {
-                        [Key("trait"), Key(name)] => trait_alias(name) == ERROR,
-                        [Key("trait"), Segment::Values] => true,
+                        [Key("trait"), rest @ ..] => {
+                            let mut lookup = rest
+                                .iter()
+                                .skip_while(|&&segment| segment == Segment::First);
+                            let class = match lookup.next() {
+                                Some(Key(name)) => trait_alias(name) == ERROR,
+                                Some(Segment::Values) => true,
+                                _ => false,
+                            };
+                            class && lookup.next().is_none()
+                        }
                         _ => false,
                     }
             }
@@ -1208,24 +1224,23 @@ impl Attribute<'_> {
         if reads_root_path(path) {
             return true;
         }
-        match path.as_slice() {
-            [] | [Key("trait")] => {
-                let reads_operand = |operand: &Operand<'_>| {
-                    let Operand::Path(segments) = operand else {
-                        return false;
-                    };
-                    if path.is_empty() {
-                        reads_root_path(segments)
-                    } else {
-                        reads_path(segments)
-                    }
-                };
-                assertions.iter().any(|(lhs, comparison)| {
-                    reads_operand(lhs) || comparison.values.iter().any(reads_operand)
-                })
+        let reads_operand = |operand: &Operand<'_>| {
+            let Operand::Path(segments) = operand else {
+                return false;
+            };
+            match path.as_slice() {
+                [] => reads_root_path(segments),
+                [Key("trait"), rest @ ..]
+                    if rest.iter().all(|&segment| segment == Segment::First) =>
+                {
+                    reads_path(segments)
+                }
+                _ => false,
             }
-            _ => false,
-        }
+        };
+        assertions.iter().any(|(lhs, comparison)| {
+            reads_operand(lhs) || comparison.values.iter().any(reads_operand)
+        })
     }
 
     fn matches_root<'a>(&'a self, vertex: &'a Vertex<'a>, scope: Scope<'a>) -> Option<bool> {
