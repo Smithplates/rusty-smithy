@@ -153,6 +153,145 @@ fn generated_name_collides_across_files() {
     assert_eq!(first.related.as_ref().unwrap().source, "types");
 }
 
+#[test_case(false; "generated first")]
+#[test_case(true; "explicit first")]
+fn generated_case_collision(explicit_first: bool) {
+    let api_source = format!("{HEADER}operation Read {{ input := {{}} }}");
+    let types_source = format!("{HEADER}structure READINPUT {{}}");
+    let api = parse_document(&api_source).unwrap();
+    let types = parse_document(&types_source).unwrap();
+    let mut files = [
+        (("api", &api), &api_source, "input", "ns#ReadInput"),
+        (
+            ("types", &types),
+            &types_source,
+            "READINPUT",
+            "ns#READINPUT",
+        ),
+    ];
+    if explicit_first {
+        files.swap(0, 1);
+    }
+    let [
+        (first, first_source, first_token, _),
+        (second, second_source, second_token, id),
+    ] = files;
+    let report = assemble_with_diagnostics(&[first, second]);
+    assert!(report.model.is_none());
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(finding.kind, DiagnosticKind::DuplicateShape(id.into()));
+    assert_eq!(finding.primary.source, second.0);
+    assert_eq!(&second_source[finding.primary.span.clone()], second_token);
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(related.source, first.0);
+    assert_eq!(&first_source[related.span.clone()], first_token);
+}
+
+#[test]
+fn json_rejects_case_collision_with_operation_io() {
+    let doc = parse_document(&format!("{HEADER}operation Read {{ input := {{}} }}")).unwrap();
+    let mut model = assemble(&[("api", &doc)]).unwrap();
+    let json = to_json_ast(&model).unwrap();
+    let conflicting = json.replacen(
+        r#""shapes":{"#,
+        r#""shapes":{"ns#READINPUT":{"type":"structure","members":{}},"#,
+        1,
+    );
+    assert!(
+        from_json_ast(&conflicting)
+            .unwrap_err()
+            .contains("duplicate shape ID")
+    );
+    assert!(
+        model
+            .shapes
+            .insert("ns#READINPUT".into(), ResolvedShape::Structure(vec![]))
+            .is_none()
+    );
+    assert!(
+        to_json_ast(&model)
+            .unwrap_err()
+            .contains("duplicate shape ID")
+    );
+    assert!(to_idl(&model).unwrap_err().contains("duplicate shape ID"));
+}
+
+#[test_case("smithy.api", true; "own namespace")]
+#[test_case("ns", false; "external namespace")]
+fn operation_private_prelude_visibility(namespace: &str, visible: bool) {
+    let source = format!(
+        "$version: \"2.0\"\nnamespace {namespace}\noperation Read {{ input: smithy.api#TraitDiffRule }}"
+    );
+    let doc = parse_document(&source).unwrap();
+    let json = format!(
+        r#"{{"smithy":"2.0","shapes":{{"{namespace}#Read":{{"type":"operation","input":{{"target":"smithy.api#TraitDiffRule"}}}}}}}}"#
+    );
+    let report = assemble_with_diagnostics(&[("api", &doc)]);
+    if visible {
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+        let model = report.model.unwrap();
+        assert_eq!(from_json_ast(&json).unwrap(), model);
+        assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
+        let files = to_idl(&model).unwrap();
+        let doc = parse_document(files.values().next().unwrap()).unwrap();
+        assert_eq!(assemble(&[("idl", &doc)]).unwrap(), model);
+    } else {
+        let kind = DiagnosticKind::UnknownTarget("smithy.api#TraitDiffRule".into());
+        assert_eq!(report.diagnostics[0].kind, kind);
+        assert_eq!(from_json_ast(&json).unwrap_err(), kind.to_string());
+    }
+}
+
+#[test_case("input := { bad: First } output: Second"; "inline before named")]
+#[test_case("errors: [First] output := { bad: Second }"; "error before inline")]
+#[test_case("output := { bad: First } input := { bad: Second }"; "reversed inline roles")]
+fn operation_target_diagnostic_order(body: &str) {
+    let source = format!("{HEADER}operation Read {{ {body} }}");
+    let doc = parse_document(&source).unwrap();
+    let files = [("api", &doc)];
+    let report = assemble_with_diagnostics(&files);
+    let [first, second] = report.diagnostics.as_slice() else {
+        panic!("{report:?}")
+    };
+    for (finding, name) in [(first, "First"), (second, "Second")] {
+        assert_eq!(
+            finding.kind,
+            DiagnosticKind::UnknownTarget(format!("ns#{name}"))
+        );
+        assert_eq!(&source[finding.primary.span.clone()], name);
+    }
+    assert_eq!(assemble(&files).unwrap_err().span, first.primary.span);
+}
+
+#[test]
+fn suffix_overrides_apply_only_to_inline_io_in_their_file() {
+    let custom = parse_document(
+        "$operationInputSuffix: \"Request\"\n$unknown: true\n$operationOutputSuffix: \"Reply\"\n\
+         namespace ns\noperation Read { input := {} output := {} }\n\
+         operation Named { input: Request output: Reply }\nstructure Request {}\nstructure Reply {}",
+    )
+    .unwrap();
+    let defaults =
+        parse_document("namespace ns\noperation Write { input := {} output := {} }").unwrap();
+    let model = assemble(&[("custom", &custom), ("defaults", &defaults)]).unwrap();
+    for (name, input, output) in [
+        ("Read", "ReadRequest", "ReadReply"),
+        ("Named", "Request", "Reply"),
+        ("Write", "WriteInput", "WriteOutput"),
+    ] {
+        assert_eq!(
+            model.shapes[&format!("ns#{name}")],
+            ResolvedShape::Operation(ResolvedOperation {
+                input: format!("ns#{input}"),
+                output: format!("ns#{output}"),
+                ..ResolvedOperation::default()
+            })
+        );
+    }
+}
+
 #[test_case("", "input := {}", "input"; "empty suffix collides with operation")]
 #[test_case("Output", "input := {} output := {}", "output"; "generated siblings collide")]
 fn generated_collision(suffix: &str, body: &str, token: &str) {

@@ -5,7 +5,7 @@ use rusty_smithy_ast::{
 };
 
 use crate::{
-    Declarations, Diagnostic, DiagnosticKind, Emit, Model, ResolvedShape, Scope, ShapeId,
+    Diagnostic, DiagnosticKind, Emit, FileResolver, Model, ResolvedMember, ResolvedShape, ShapeId,
     SourceRange, Traits, UNIT, prelude,
 };
 
@@ -55,12 +55,13 @@ pub(super) fn is_io(traits: Option<&Traits>) -> bool {
 fn validate_target(
     property: &'static str,
     target: &str,
+    namespace: &str,
     structure: Option<bool>,
     traits: Option<&Traits>,
 ) -> Result<(), DiagnosticKind> {
     let Some(is_structure) = structure.or_else(|| {
         prelude::lookup(target)
-            .filter(|s| s.is_public)
+            .filter(|s| s.is_visible_from(namespace))
             .map(|s| s.kind == "structure" && !s.is_trait)
     }) else {
         return Err(DiagnosticKind::UnknownTarget(target.into()));
@@ -91,10 +92,11 @@ impl Model {
     /// Returns the first missing, ineligible or shared dedicated target.
     pub fn validate_operation_targets(&self) -> Result<(), DiagnosticKind> {
         let mut used = BTreeSet::new();
-        for shape in self.shapes.values() {
+        for (id, shape) in &self.shapes {
             let ResolvedShape::Operation(operation) = shape else {
                 continue;
             };
+            let namespace = id.split_once('#').map_or("", |(namespace, _)| namespace);
             let io = [("input", &operation.input), ("output", &operation.output)];
             for (property, target) in io
                 .into_iter()
@@ -105,7 +107,7 @@ impl Model {
                     .shapes
                     .get(target)
                     .map(|s| matches!(s, ResolvedShape::Structure(_)));
-                validate_target(property, target, structure, traits)?;
+                validate_target(property, target, namespace, structure, traits)?;
                 if is_io(traits) && !used.insert(target) {
                     return Err(DiagnosticKind::ReusedOperationIo(target.clone()));
                 }
@@ -124,64 +126,66 @@ impl Model {
 
 pub(super) type IoUses = BTreeMap<String, SourceRange>;
 
-pub(super) fn resolve<E>(
-    properties: &[OperationProperty],
-    source: &str,
-    scope: Scope<'_>,
-    declarations: &Declarations<'_>,
-    traits: &BTreeMap<String, Traits>,
+pub(super) fn resolve<'d, E>(
+    properties: &'d [OperationProperty],
+    file: &FileResolver<'_, '_>,
     used: &mut IoUses,
+    inline_shape: &mut impl FnMut(String, &'d Shape, Vec<ResolvedMember>),
     emit: &mut Emit<'_, E>,
 ) -> Result<ResolvedOperation, E> {
     let mut operation = ResolvedOperation::default();
-    let mut resolve = |property, text: &rusty_smithy_ast::SpannedText, inline| {
-        let (id, import) = match scope {
-            Scope::File { namespace, .. } if inline => {
-                (format!("{namespace}#{}", text.value), None)
-            }
-            _ => ShapeId::split(&text.value).resolve(scope, declarations),
-        };
-        let definition = declarations.get(&id);
-        let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
-        let values = traits.get(&id);
-        let location = || SourceRange::new(source, &text.span);
-        if let Err(kind) = validate_target(property, &id, structure, values) {
-            emit(Diagnostic {
-                kind,
-                primary: location(),
-                related: import
-                    .map(|binding| SourceRange::new(source, &binding.target.span))
-                    .or_else(|| {
-                        definition.map(|(file, shape)| SourceRange::new(file, &shape.name.span))
-                    }),
-            })?;
-        } else if is_io(values) {
-            if let Some(first) = used.get(&id) {
-                emit(Diagnostic {
-                    kind: DiagnosticKind::ReusedOperationIo(id.clone()),
-                    primary: location(),
-                    related: Some(first.clone()),
-                })?;
+    let mut resolve =
+        |property, text: &rusty_smithy_ast::SpannedText, inline: Option<&'d Shape>| {
+            let (id, import) = if inline.is_some() {
+                (format!("{}#{}", file.namespace, text.value), None)
             } else {
-                drop(used.insert(id.clone(), location()));
+                ShapeId::split(&text.value).resolve(file.scope(), file.declarations)
+            };
+            let definition = file.declarations.get(&id);
+            let structure = definition.map(|(_, s)| matches!(s.kind, ShapeKind::Structure { .. }));
+            let values = file.traits.get(&id);
+            let location = || SourceRange::new(file.source, &text.span);
+            if let Err(kind) = validate_target(property, &id, file.namespace, structure, values) {
+                emit(Diagnostic {
+                    kind,
+                    primary: location(),
+                    related: import
+                        .map(|binding| SourceRange::new(file.source, &binding.target.span))
+                        .or_else(|| {
+                            definition.map(|(file, shape)| SourceRange::new(file, &shape.name.span))
+                        }),
+                })?;
+            } else if is_io(values) {
+                if let Some(first) = used.get(&id) {
+                    emit(Diagnostic {
+                        kind: DiagnosticKind::ReusedOperationIo(id.clone()),
+                        primary: location(),
+                        related: Some(first.clone()),
+                    })?;
+                } else {
+                    drop(used.insert(id.clone(), location()));
+                }
             }
-        }
-        Ok::<_, E>(id)
-    };
+            if let Some(shape) = inline {
+                file.check_import_collision(shape, &id, emit)?;
+                inline_shape(id.clone(), shape, file.resolve_members(shape, emit)?);
+            }
+            Ok::<_, E>(id)
+        };
     for property in properties {
         let (role, target, slot) = match &property.kind {
             Property::Input(target) => ("input", target, &mut operation.input),
             Property::Output(target) => ("output", target, &mut operation.output),
             Property::Errors(errors) => {
                 for error in errors {
-                    let _ = operation.errors.insert(resolve("errors", error, false)?);
+                    let _ = operation.errors.insert(resolve("errors", error, None)?);
                 }
                 continue;
             }
         };
         *slot = match target {
-            OperationIo::Named(text) => resolve(role, text, false)?,
-            OperationIo::Inline(shape) => resolve(role, &shape.name, true)?,
+            OperationIo::Named(text) => resolve(role, text, None)?,
+            OperationIo::Inline(shape) => resolve(role, &shape.name, Some(shape))?,
         };
     }
     Ok(operation)

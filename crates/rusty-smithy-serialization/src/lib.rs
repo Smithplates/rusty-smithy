@@ -33,6 +33,7 @@ fn validate_model(model: &Model) -> Result<(), String> {
     model
         .validate_operation_targets()
         .map_err(|error| error.to_string())?;
+    let mut root_ids = HashSet::new();
     let mut member_ids = HashSet::new();
     for (id, shape) in &model.shapes {
         let Some((namespace, name)) = id.split_once('#') else {
@@ -43,6 +44,9 @@ fn validate_model(model: &Model) -> Result<(), String> {
             || is_prelude_id(id)
         {
             return Err(format!("invalid user shape ID: {id}"));
+        }
+        if !root_ids.insert(id.to_ascii_lowercase()) {
+            return Err(format!("duplicate shape ID {id}"));
         }
         if let ResolvedShape::Enum(kind, members) = shape {
             if members.is_empty() {
