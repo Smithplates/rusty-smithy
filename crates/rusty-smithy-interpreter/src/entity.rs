@@ -74,6 +74,24 @@ impl ResolvedShape {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Relationship<'a> {
+    role: &'static str,
+    target: &'a str,
+    // Resource fields can share a target. Locate them by name instead.
+    key: &'a str,
+}
+
+impl<'a> Relationship<'a> {
+    fn new(role: &'static str, target: &'a str) -> Self {
+        Self {
+            role,
+            target,
+            key: target,
+        }
+    }
+}
+
 impl<'a> EntityRef<'a> {
     /// Smithy shape keyword.
     #[must_use]
@@ -84,26 +102,38 @@ impl<'a> EntityRef<'a> {
         }
     }
 
-    fn relationships(self) -> Vec<(&'static str, &'a str)> {
+    fn relationships(self) -> Vec<Relationship<'a>> {
         let mut edges = Vec::new();
         let resources = match self {
             Self::Service(s) => {
-                edges.extend(s.errors.iter().map(|id| ("errors", id.as_str())));
-                edges.extend(s.operations.iter().map(|id| ("operations", id.as_str())));
+                edges.extend(s.errors.iter().map(|id| Relationship::new("errors", id)));
+                edges.extend(
+                    s.operations
+                        .iter()
+                        .map(|id| Relationship::new("operations", id)),
+                );
                 &s.resources
             }
             Self::Resource(r) => {
-                edges.extend(
-                    r.identifiers
-                        .values()
-                        .map(|id| ("identifiers", id.as_str())),
-                );
-                edges.extend(r.properties.values().map(|id| ("properties", id.as_str())));
+                for (role, fields) in [
+                    ("identifiers", &r.identifiers),
+                    ("properties", &r.properties),
+                ] {
+                    edges.extend(fields.iter().map(|(key, target)| Relationship {
+                        role,
+                        target,
+                        key,
+                    }));
+                }
                 edges.extend(r.bindings());
                 &r.resources
             }
         };
-        edges.extend(resources.iter().map(|id| ("resources", id.as_str())));
+        edges.extend(
+            resources
+                .iter()
+                .map(|id| Relationship::new("resources", id)),
+        );
         edges
     }
 }
@@ -122,10 +152,10 @@ impl Locations {
         is_service: bool,
     ) -> ResolvedShape {
         let locations = self.0.entry(id.into()).or_default();
-        let mut resolve = |role, text: &SpannedText| {
+        let mut resolve_target = |role, text: &SpannedText, field: Option<&str>| {
             let (target, _, _) = shape_id::resolve(&text.value, scope, declarations);
             let _ = locations
-                .entry((role, target.clone()))
+                .entry((role, field.unwrap_or(&target).to_owned()))
                 .or_insert_with(|| SourceRange::new(source, &text.span));
             target
         };
@@ -137,6 +167,7 @@ impl Locations {
             (&mut resource.operations, &mut resource.resources)
         };
         for property in properties {
+            let mut resolve = |role, text: &SpannedText| resolve_target(role, text, None);
             match &property.kind {
                 Property::Version(text) => service.version = Some(text.value.clone()),
                 Property::Operations(ids) => {
@@ -153,16 +184,18 @@ impl Locations {
                         .iter()
                         .map(|(k, v)| (resolve("rename", k), v.value.clone())),
                 ),
-                Property::Identifiers(entries) => resource.identifiers.extend(
-                    entries
-                        .iter()
-                        .map(|(k, v)| (k.value.clone(), resolve("identifiers", v))),
-                ),
-                Property::Properties(entries) => resource.properties.extend(
-                    entries
-                        .iter()
-                        .map(|(k, v)| (k.value.clone(), resolve("properties", v))),
-                ),
+                Property::Identifiers(entries) | Property::Properties(entries) => {
+                    let (role, fields) = if matches!(property.kind, Property::Identifiers(_)) {
+                        ("identifiers", &mut resource.identifiers)
+                    } else {
+                        ("properties", &mut resource.properties)
+                    };
+                    fields.extend(
+                        entries.iter().map(|(k, v)| {
+                            (k.value.clone(), resolve_target(role, v, Some(&k.value)))
+                        }),
+                    );
+                }
                 Property::Lifecycle(role, t) => {
                     drop(resource.lifecycle.insert(*role, resolve(role.keyword(), t)));
                 }
@@ -184,16 +217,16 @@ impl Locations {
         declarations: &Declarations<'_>,
         emit: &mut Emit<'_, E>,
     ) -> Result<(), E> {
-        model.check_entities(&mut |id, role, target, kind| {
+        model.check_entities(&mut |id, edge, kind| {
             let declaration = &declarations[id];
             let primary = self.0[id]
-                .get(&(role, target.to_owned()))
+                .get(&(edge.role, edge.key.to_owned()))
                 .cloned()
                 .unwrap_or_else(|| {
                     SourceRange::new(declaration.source, &declaration.shape.name.span)
                 });
             let related = declarations
-                .get(target)
+                .get(edge.target)
                 .map(|d| SourceRange::new(d.source, &d.shape.name.span));
             emit(Diagnostic {
                 kind,
@@ -204,7 +237,7 @@ impl Locations {
     }
 }
 
-type Report<'a, E> = dyn FnMut(&str, &'static str, &str, DiagnosticKind) -> Result<(), E> + 'a;
+type Report<'a, E> = dyn FnMut(&str, Relationship<'_>, DiagnosticKind) -> Result<(), E> + 'a;
 
 impl Model {
     /// Validate service and resource targets, bindings, cycles and contextual names.
@@ -212,7 +245,7 @@ impl Model {
     /// # Errors
     /// Returns the first invalid trait definition, relationship or closure.
     pub fn validate_entities(&self) -> Result<(), DiagnosticKind> {
-        self.check_entities(&mut |_, _, _, kind| Err(kind))
+        self.check_entities(&mut |_, _, kind| Err(kind))
     }
 
     fn check_entities<E>(&self, report: &mut Report<'_, E>) -> Result<(), E> {
@@ -221,8 +254,7 @@ impl Model {
                 if has_trait_definition(&self.traits, id) {
                     report(
                         id,
-                        "trait",
-                        "",
+                        Relationship::new("trait", ""),
                         DiagnosticKind::InvalidEntityTraitDefinition {
                             shape_kind: entity.keyword(),
                             id: id.clone(),
@@ -232,14 +264,14 @@ impl Model {
                 let relationships = entity.relationships();
                 if matches!(entity, EntityRef::Resource(_))
                     && self.is_mixin(id)
-                    && let Some(&(role, target)) = relationships.first()
+                    && let Some(&edge) = relationships.first()
                 {
-                    report(id, role, target, DiagnosticKind::MixinResource(id.clone()))?;
+                    report(id, edge, DiagnosticKind::MixinResource(id.clone()))?;
                     continue;
                 }
-                for (role, target) in relationships {
-                    if let Err(kind) = self.check_relationship(id, role, target) {
-                        report(id, role, target, kind)?;
+                for edge in relationships {
+                    if let Err(kind) = self.check_relationship(id, edge.role, edge.target) {
+                        report(id, edge, kind)?;
                     }
                 }
             }
