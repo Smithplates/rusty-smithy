@@ -191,7 +191,8 @@ fn rejects_indexed_outside_service() {
 }
 
 #[test_case(include_str!("../../fixtures/protocol-index/service.smithy"), "example#Catalog"; "before checking service closure")]
-#[test_case("namespace example\nuse smithy.protocols#indexed\n@mixin @indexed service Parent {}\nservice Child with [Parent] {}", "example#Parent"; "only at original mixin")]
+#[test_case("namespace example\nuse smithy.protocols#indexed\n@mixin @indexed service Parent {}\nservice Child with [Parent] {}", "example#Parent"; "only at original mixin shape")]
+#[test_case("namespace example\nuse smithy.protocols#indexed\n@mixin structure Z { @indexed x: String }\nstructure A with [Z] {}", "example#Z$x"; "only at original mixin member")]
 fn rejects_numeric_indexed_in_idl(source: &str, target: &str) {
     let source = source.replace("@indexed", "@indexed(7)");
     let doc = parse_document(&source).unwrap();
@@ -209,9 +210,27 @@ fn rejects_numeric_indexed_in_idl(source: &str, target: &str) {
     assert_eq!(&source[error.primary.span.clone()], "@indexed(7)");
 }
 
-#[test_case("", ""; "direct service")]
-#[test_case(r#""smithy.api#mixin": {},"#, r#","example#Child": {"type": "service", "mixins": [{"target": "example#Parent"}]}"#; "only at original mixin")]
-fn rejects_numeric_indexed_in_json(mixin: &str, consumer: &str) {
+#[test_case(r#"
+    "example#Parent": {"type": "service", "traits": {"smithy.protocols#indexed": 7}}
+"#, "example#Parent"; "direct service")]
+#[test_case(r#"
+    "example#Parent": {
+        "type": "service",
+        "traits": {"smithy.api#mixin": {}, "smithy.protocols#indexed": 7}
+    },
+    "example#Child": {"type": "service", "mixins": [{"target": "example#Parent"}]}
+"#, "example#Parent"; "only at original mixin shape")]
+#[test_case(r#"
+    "example#Z": {
+        "type": "structure",
+        "traits": {"smithy.api#mixin": {}},
+        "members": {
+            "x": {"target": "smithy.api#String", "traits": {"smithy.protocols#indexed": 7}}
+        }
+    },
+    "example#A": {"type": "structure", "mixins": [{"target": "example#Z"}]}
+"#, "example#Z$x"; "only at original mixin member")]
+fn rejects_numeric_indexed_in_json(shapes: &str, target: &str) {
     let json = format!(
         r#"{{
         "smithy": "2.0",
@@ -220,16 +239,13 @@ fn rejects_numeric_indexed_in_json(mixin: &str, consumer: &str) {
                 "type": "structure",
                 "traits": {{"smithy.api#trait": {{"selector": "service"}}}}
             }},
-            "example#Parent": {{
-                "type": "service",
-                "traits": {{{mixin} "smithy.protocols#indexed": 7}}
-            }}{consumer}
+            {shapes}
         }}
     }}"#
     );
     assert_eq!(
         rusty_smithy_serialization::from_json_ast(&json).unwrap_err(),
-        "indexed on example#Parent must be an object"
+        format!("indexed on {target} must be an object")
     );
 }
 
