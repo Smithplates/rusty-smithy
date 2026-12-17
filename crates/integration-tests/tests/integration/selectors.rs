@@ -190,6 +190,18 @@ fn unresolved_lifecycle_binding_limits_selector_diagnostics(
 #[test_case("operation:test(-[error]-> :not(:is([trait|error=other], < operation)))", "@mark operation S { errors: [Missing] }", true; "local miss cannot negate reverse traversal")]
 #[test_case("operation:test(-[error]-> :not(< service))", "@mark operation S { errors: [Missing] }", false; "negated traversal still checks graph")]
 #[test_case("operation:test(-[error]-> :not(< operation))", "@mark operation S { errors: [Missing] }", true; "negated traversal finds operation")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=client] < operation, [trait|error=server] < operation)))", "@mark operation S { errors: [Missing] }", true; "both error prefixes reach declaring operation")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] < operation, [trait|error=server] < operation) [id|name=S])", "@mark operation S { errors: [Missing] }", false; "both prefixes emit the same operation")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=client] < operation, [trait|error=server] < service)))", "@mark operation S { errors: [Missing] }", true; "one possible traversal prevents definite negation")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=client] < service, [trait|error=server] < service)))", "@mark operation S { errors: [Missing] }", false; "both prefixed traversals miss")]
+#[test_case("operation:test(-[error]-> :test([trait|error=client] < operation, [trait|error=server] -[trait]->))", "@mark operation S { errors: [Missing] }", false; "predicate witnesses may differ by choice")]
+#[test_case("operation:test(-[error]-> :is([trait|error=client] < operation, [trait|error=server] -[trait]->))", "@mark operation S { errors: [Missing] }", false; "existence permits different union witnesses")]
+#[test_case("operation:test(-[error]-> :in(:is([trait|error=client] < operation, [trait|error=server])))", "@mark operation S { errors: [Missing] }", true; "membership requires the starting endpoint for both choices")]
+#[test_case("operation:test(-[error]-> :not(:is([trait|error=client], [trait|error=server] < operation) operation))", "@mark operation S { errors: [Missing] }", true; "mixed suffix checks traversed result under negation")]
+#[test_case("operation:test(-[error]-> :not([trait|documentation] < operation))", "@mark operation S { errors: [Missing] }", true; "unknown prefix cannot prove traversal miss")]
+#[test_case("operation:test(-[error]-> :not(:not(< operation)))", "@mark operation S { errors: [Missing] }", false; "double negation preserves reverse operation")]
+#[test_case("operation:test(-[error]-> :not(:not(< service)))", "@mark operation S { errors: [Missing] }", true; "double negation preserves reverse miss")]
+#[test_case("operation:test(-[error]-> :not(:not([trait|documentation])))", "@mark operation S { errors: [Missing] }", true; "double negation preserves uncertainty")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], > [trait|error=server]))", "@mark operation S { errors: [Missing] }", true; "traversal cannot complete local error coverage")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server], <) operation)", "@mark operation S { errors: [Missing] }", false; "mixed union still emits reverse neighbors")]
 #[test_case(&format!("operation:test(-[error]-> {}:is([trait|error=client], [trait|error=server]){})", ":test(".repeat(55), ")".repeat(55)), "@mark operation S { errors: [Missing] }", false; "deep local tests share one error choice")]
@@ -272,12 +284,10 @@ fn incomplete_relationship_preserves_independent_errors(
     check_incomplete_relationship(selector, body, None, rejected);
 }
 
-#[test]
-fn separate_errors_cannot_complete_each_others_union() {
-    let text = marked_selector_source(
-        "operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))",
-        "@mark operation S { errors: [A, B] }",
-    );
+#[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client], [id|name=B][trait|error=server]))"; "local arms")]
+#[test_case("operation:test(-[error]-> :is([id|name=A][trait|error=client] < operation, [id|name=B][trait|error=server] < operation))"; "distinct prefixes reach same operation")]
+fn separate_errors_cannot_complete_each_others_union(selector: &str) {
+    let text = marked_selector_source(selector, "@mark operation S { errors: [A, B] }");
     let document = parse_document(&text).unwrap();
     let report = assemble_with_diagnostics(&[("test", &document)]);
     let [first, second, error] = report.diagnostics.as_slice() else {
@@ -696,6 +706,14 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 }
 
 #[test_case("enum > member :not(>)", "enum E { @mark X }", None; "enum member has no outgoing target")]
+#[test_case("[trait|enum]", "@mark enum E { X }", None; "enum exposes synthetic trait")]
+#[test_case("[trait|smithy.api#enum|(values)|value=x]", "@mark enum E { X = \"x\"\n}", None; "qualified enum projects explicit value")]
+#[test_case("[trait|(length)=1]", "@mark enum E { X }", Some("example#E"); "synthetic trait contributes to count")]
+#[test_case("[trait|(keys)=smithy.synthetic#enum][trait|(length)=2]", "@mark enum E { X }", None; "synthetic key counted once")]
+#[test_case("[trait|enum]", "@mark intEnum E { X = 1\n}", Some("example#E"); "integer enum has no synthetic trait")]
+#[test_case("[id|name|(length)|(length)=1]", "@mark string S", None; "repeated name length")]
+#[test_case("[id|name|(length)|(length)=1]", "@mark string LongShapeName", Some("example#LongShapeName"); "two digit name length")]
+#[test_case("[service|version|(length)|(length)=1]", "@mark service S { version: \"v1\" }", None; "repeated version length")]
 #[test_case("enum > member :test(> [id=smithy.api#Unit])", "enum E { @mark X }", Some("example#E$X"); "enum unit edge absent and application checked")]
 #[test_case("intEnum > member :not(>)", "intEnum E { @mark X = 1\n}", None; "intEnum member has no outgoing target")]
 #[test_case("[id=smithy.api#Unit] < member", "intEnum E { @mark X = 1\n}", Some("example#E$X"); "intEnum unit reverse edge absent")]
@@ -741,6 +759,11 @@ fn number_node_comparisons(selector: &str, number: &str, rejected: Option<&str>)
 #[test_case("operation:test(-[error]-> [trait|error|(length)|(length)=1])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", None; "resolved error length has one digit")]
 #[test_case("operation:test(-[error]-> [trait|error|(length)|(length)=6])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "length of length differs from original length")]
 #[test_case("[trait|documentation|(length)|(length)=2]", "@mark @documentation(\"0123456789\") string S", None; "two digit documentation length")]
+#[test_case("[trait|documentation|(length)|(length)=2]", "@mark @documentation(\"😀😀😀😀😀\") string S", None; "five supplementary characters have two digit UTF16 length")]
+#[test_case("[trait|documentation|(length)=5]", "@mark @documentation(\"😀😀😀😀😀\") string S", Some("example#S"); "selector length does not count Unicode scalars")]
+#[test_case("member:in(:recursive(>))", "structure S { @mark next: S }", None; "recursive membership expands a nonmatching frontier")]
+#[test_case("member:in(> <-[trait]-)", "structure S { @mark next: String }", Some("example#S$next"); "reverse membership respects relationship labels")]
+#[test_case("member:in(< -[member]->)", "structure S { @mark next: String }", None; "forward membership respects relationship labels")]
 #[test_case("operation:test(-[error]-> :is([trait|error=client], [trait|error=server])[trait|error|foo ?= false])", "@mark operation S { errors: [E] }\n@error(\"server\") structure E {}", None; "resolved server matches error union and lacks fields")]
 #[test_case("operation:test(-[error]-> [trait|error=server])", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "resolved client cannot match server")]
 #[test_case("operation:test(-[error]-> :not([trait|error]))", "@mark operation S { errors: [E] }\n@error(\"client\") structure E {}", Some("example#S"); "resolved error fails negated presence")]
@@ -780,6 +803,19 @@ fn marked_selector_source(selector: &str, body: &str) -> String {
     format!(
         "$version: \"2.0\"\nnamespace example\n@trait(selector: \"{selector}\") structure mark {{}}\n{body}"
     )
+}
+
+#[test]
+fn inherited_enum_projection_stays_out_of_model() {
+    let text = marked_selector_source(
+        "[trait|enum|(values)|name=X][trait|enum|(values)|tags|(values)=internal]",
+        "@mixin enum Base { @internal X }\n@mark enum E with [Base] {}",
+    );
+    let document = parse_document(&text).unwrap();
+    let model = assemble(&[("test", &document)]).unwrap();
+    assert_eq!(model.traits["example#E"].len(), 1);
+    assert!(model.traits["example#E"].contains_key("example#mark"));
+    assert_eq!(from_json_ast(&to_json_ast(&model).unwrap()).unwrap(), model);
 }
 
 fn check_marked_selector(selector: &str, body: &str, rejected: Option<&str>) {
@@ -824,6 +860,21 @@ fn cached_root_membership_across_many_applications(selector: &str) {
     for index in 0..2048 {
         writeln!(body, "@mark string S{index}").unwrap();
     }
+    check_marked_selector(selector, &body, None);
+}
+
+#[test_case(1024, "member:test(> <)"; "existence 1024")]
+#[test_case(4096, "member:test(> <)"; "existence 4096")]
+#[test_case(1024, "member:in(> <)"; "reverse membership 1024")]
+#[test_case(4096, "member:in(> <)"; "reverse membership 4096")]
+#[test_case(1024, "member:in(< >)"; "forward membership 1024")]
+#[test_case(4096, "member:in(< >)"; "forward membership 4096")]
+fn terminal_neighbor(count: usize, selector: &str) {
+    let mut body = String::from("structure S {\n");
+    for index in 0..count {
+        writeln!(body, "@mark m{index}: String").unwrap();
+    }
+    body.push('}');
     check_marked_selector(selector, &body, None);
 }
 
