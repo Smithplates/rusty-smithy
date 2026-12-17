@@ -117,6 +117,28 @@ fn validates_generated_structure_members(role: &str) {
     assert_eq!(&source[report.diagnostics[0].primary.span.clone()], "Unit");
 }
 
+#[test_case("input", "OInput"; "request")]
+#[test_case("output", "OOutput"; "response")]
+fn non_trait_reference_links_generated_member(role: &str, shape: &str) {
+    let api_source = format!("{HEADER}operation O {{ {role} := {{ field: String }} }}");
+    let reference = format!("ns#{shape}$field");
+    let caller_source = format!("{HEADER}@{reference} string S");
+    let api = parse_document(&api_source).unwrap();
+    let caller = parse_document(&caller_source).unwrap();
+    let files = [("caller", &caller), ("api", &api)];
+    let report = assemble_with_diagnostics(&files);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(finding.kind, DiagnosticKind::NotATrait(reference.clone()));
+    assert_eq!(finding.primary.source, "caller");
+    assert_eq!(&caller_source[finding.primary.span.clone()], reference);
+    let related = finding.related.as_ref().unwrap();
+    assert_eq!(related.source, "api");
+    assert_eq!(&api_source[related.span.clone()], "field");
+    assert_eq!(assemble(&files).unwrap_err(), finding.clone().into());
+}
+
 #[test_case("operation O {}", "smithy.api#Unit"; "omitted bypasses shadow")]
 #[test_case("operation O { input: Unit }", "ns#Unit"; "explicit local shadow")]
 #[test_case("operation O { input: smithy.api#Unit errors: [] }", "smithy.api#Unit"; "absolute prelude")]
