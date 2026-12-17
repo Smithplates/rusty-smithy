@@ -13,6 +13,7 @@ use crate::{
     ResolvedMember, Traits, defaults, metadata, prelude, traits::Origins,
 };
 
+const LENGTH: &str = "smithy.api#length";
 const PATTERN: &str = "smithy.api#pattern";
 const UNIQUE_ITEMS: &str = "smithy.api#uniqueItems";
 
@@ -226,7 +227,11 @@ impl<E> Visitor<'_, E> {
         if !valid {
             return self.invalid(format!("{path}: expected {} value for {id}", shape.kind));
         }
-        if let Some(reason) = constraint_error(shape.kind, value, shape.traits, member) {
+        if let Some(error) = constraint_error(shape.kind, value, shape.traits, member) {
+            let reason = match error {
+                ConstraintError::InvalidBlobEncoding => "invalid Base64 blob".into(),
+                ConstraintError::Violation(reason) => reason,
+            };
             self.invalid(format!("{path}: {reason}"))?;
         }
         if id == PATTERN
@@ -353,41 +358,44 @@ impl<E> Visitor<'_, E> {
     }
 }
 
+pub(super) enum ConstraintError {
+    InvalidBlobEncoding,
+    Violation(String),
+}
+
 pub(super) fn constraint_error(
     kind: &str,
     value: &Value,
     target: &Traits,
     member: Option<&Traits>,
-) -> Option<String> {
+) -> Option<ConstraintError> {
     let effective = |id: &str| {
         member
             .and_then(|traits| traits.get(id))
             .or_else(|| target.get(id))
     };
     let length = match (kind, value) {
-        ("blob", Value::String(text)) => match defaults::base64_len(text) {
+        ("blob", Value::String(text)) => match base64_len(text) {
             Some(length) => Some(length),
-            None => return Some("invalid Base64 blob".into()),
+            None => return Some(ConstraintError::InvalidBlobEncoding),
         },
         ("string" | "enum", Value::String(text)) => {
             if let Some(Value::String(pattern)) = effective(PATTERN)
                 && let Ok(regex) = compile_pattern(pattern)
                 && regex.find(text).is_none()
             {
-                return Some(format!("does not match pattern {pattern:?}"));
+                return Some(ConstraintError::Violation(format!(
+                    "does not match pattern {pattern:?}"
+                )));
             }
-            effective("smithy.api#length").map(|_| text.chars().count())
+            effective(LENGTH).map(|_| text.chars().count())
         }
         ("list", Value::Array(items)) => Some(items.len()),
         ("map", Value::Object(entries)) => Some(entries.len()),
         _ => None,
     };
     if let Some(length) = length {
-        return bound_error(
-            "smithy.api#length",
-            effective("smithy.api#length")?,
-            &length.to_string(),
-        );
+        return bound_error(LENGTH, effective(LENGTH)?, &length.to_string());
     }
     let bounds = effective("smithy.api#range")?;
     if !matches!(
@@ -407,6 +415,17 @@ pub(super) fn constraint_error(
     bound_error("smithy.api#range", bounds, node_text(value)?)
 }
 
+// The Java decoder allows omitted padding but rejects partial or extra padding.
+fn base64_len(text: &str) -> Option<usize> {
+    let data = text.trim_end_matches('=');
+    let padding = text.len() - data.len();
+    (matches!((data.len() % 4, padding), (0, 0) | (2, 0 | 2) | (3, 0 | 1))
+        && data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
+    .then(|| data.len() / 4 * 3 + data.len() % 4 * 3 / 4)
+}
+
 fn compile_pattern(pattern: &str) -> Result<regress::Regex, regress::Error> {
     regress::Regex::with_flags(pattern, "u")
 }
@@ -418,18 +437,19 @@ fn node_text(value: &Value) -> Option<&str> {
     }
 }
 
-fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<String> {
+fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<ConstraintError> {
     let Value::Object(bounds) = bounds else {
         return None;
     };
     if actual == "NaN" {
-        return Some(format!(
+        return Some(ConstraintError::Violation(format!(
             "{constraint} requires an ordered number, found NaN"
-        ));
+        )));
     }
     for (name, invalid) in [("min", Ordering::Less), ("max", Ordering::Greater)] {
         if let Some(limit) = bounds
             .get(name)
+            .filter(|value| constraint != LENGTH || defaults::is_scalar_value("long", value))
             .and_then(node_text)
             .filter(|s| is_valid_number(s))
             && match actual {
@@ -438,7 +458,9 @@ fn bound_error(constraint: &str, bounds: &Value, actual: &str) -> Option<String>
                 _ => metadata::compare_numbers(actual, limit) == invalid,
             }
         {
-            return Some(format!("{constraint} {name} {limit}, found {actual}"));
+            return Some(ConstraintError::Violation(format!(
+                "{constraint} {name} {limit}, found {actual}"
+            )));
         }
     }
     None

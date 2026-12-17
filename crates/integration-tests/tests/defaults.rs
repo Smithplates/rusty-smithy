@@ -38,6 +38,8 @@ fn model(source: &str) -> Model {
 #[test_case("@range(min: 2) @default(1) intEnum E { ONE = 1\n}"; "integer enum range")]
 #[test_case("@pattern(\"^B\") @default(\"A\") enum E { A }"; "string enum pattern")]
 #[test_case("@range(max: 1.00000000000000001) @default(1.00000000000000002) bigDecimal D"; "exact decimal")]
+#[test_case("@range(max: \"1.00000000000000001\") @default(1.00000000000000002) bigDecimal D"; "quoted exact range bound")]
+#[test_case("@length(max: 1) @default(\"AAA\") blob B"; "unpadded blob exceeds decoded length")]
 #[test_case("@pattern(\"^B\") string T\nstructure S { @length(min: 1) v: T = \"A\"\n}"; "unrelated constraint retains target pattern")]
 fn rejects_constrained_default(body: &str) {
     let source = format!("$version: \"2.0\"\nnamespace a\n{body}");
@@ -46,6 +48,27 @@ fn rejects_constrained_default(body: &str) {
     assert!(report.model.is_none());
     assert!(
         matches!(report.diagnostics.as_slice(), [d] if matches!(d.kind, Kind::DefaultConstraint(..))),
+        "{report:?}"
+    );
+}
+
+#[test_case("\"2\""; "quoted minimum")]
+#[test_case("1.5"; "fractional minimum")]
+#[test_case("9223372036854775808"; "overflowing minimum")]
+fn malformed_length_bound_reports_only_trait_error(bound: &str) {
+    let length = format!("@length(min: {bound})");
+    let source = format!("$version: \"2.0\"\nnamespace a\n{length} @default(\"x\") string T");
+    let doc = parse_document(&source).unwrap();
+    let files = [("constraints", &doc)];
+    let error = assemble(&files).unwrap_err();
+    assert!(error.message.contains("$.min: expected long"), "{error:?}");
+    assert_eq!(&source[error.span], length);
+    let report = assemble_with_diagnostics(&files);
+    assert!(report.model.is_none());
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d]
+            if matches!(&d.kind, Kind::InvalidTraitValue { trait_id, .. }
+                if trait_id == "smithy.api#length")),
         "{report:?}"
     );
 }
@@ -127,6 +150,23 @@ fn matches_java_blob_warning_without_losing_model() {
     assert_eq!(
         format!("{} DefaultTrait {line}:{column}\n", warning.severity()),
         include_str!("../fixtures/defaults/blob.txt")
+    );
+    let assembled = report.model.unwrap();
+    assert_eq!(
+        from_json_ast(&to_json_ast(&assembled).unwrap()).unwrap(),
+        assembled
+    );
+}
+
+#[test]
+fn malformed_blob_with_length_warns_and_round_trips() {
+    let doc =
+        parse_document("$version: \"2.0\"\nnamespace a\n@length(min: 2) @default(\"AA=\") blob B")
+            .unwrap();
+    let report = assemble_with_diagnostics(&[("blob", &doc)]);
+    assert!(
+        matches!(report.diagnostics.as_slice(), [d] if matches!(d.kind, Kind::InvalidBlobEncoding(_))),
+        "{report:?}"
     );
     let assembled = report.model.unwrap();
     assert_eq!(

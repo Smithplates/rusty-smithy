@@ -122,16 +122,19 @@ impl Model {
             (_, Some(ResolvedShape::Enum(_, members))) => self.matches_enum(target, members, value),
             (Value::Array(items), _) => items.is_empty() && matches!(keyword, "list" | "document"),
             (Value::Object(items), _) => items.is_empty() && matches!(keyword, "map" | "document"),
-            (Value::String(text), _) if keyword == "blob" && base64_len(text).is_none() => {
-                return Some(Kind::InvalidBlobEncoding(id.to_owned()));
-            }
             _ => is_scalar_value(keyword, value),
         };
         if !valid {
             return Some(Kind::InvalidDefaultValue(id.to_owned()));
         }
         let member = (id != target).then(|| self.schema_traits(id));
-        let reason = schema::constraint_error(keyword, value, self.schema_traits(target), member)?;
+        let reason =
+            match schema::constraint_error(keyword, value, self.schema_traits(target), member)? {
+                schema::ConstraintError::InvalidBlobEncoding => {
+                    return Some(Kind::InvalidBlobEncoding(id.to_owned()));
+                }
+                schema::ConstraintError::Violation(reason) => reason,
+            };
         Some(match value {
             Value::Number(number) if metadata::compare_numbers(number, "0").is_eq() => {
                 Kind::ZeroDefaultOutOfRange(id.to_owned(), reason)
@@ -169,15 +172,4 @@ pub(super) fn parse_timestamp(text: &str) -> Option<chrono::DateTime<chrono::Fix
     } else {
         None
     }
-}
-
-// The Java decoder allows omitted padding but rejects partial or extra padding.
-pub(super) fn base64_len(text: &str) -> Option<usize> {
-    let data = text.trim_end_matches('=');
-    let padding = text.len() - data.len();
-    (matches!((data.len() % 4, padding), (0, 0) | (2, 0 | 2) | (3, 0 | 1))
-        && data
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
-    .then(|| data.len() / 4 * 3 + data.len() % 4 * 3 / 4)
 }
