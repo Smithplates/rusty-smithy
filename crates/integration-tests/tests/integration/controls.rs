@@ -153,11 +153,14 @@ fn malformed_block_before_version(tail: &str, span: &str, message: &str) {
     assert_eq!(&source[error.span], span);
 }
 
-#[test_case("zz", "2.1", "\"zz\"", "expected hexadecimal byte pairs"; "invalid preceding hex")]
-#[test_case("61", "2.2", "\"2.2\"", "unsupported Smithy version"; "unsupported later version")]
-#[test_case("zz", "2.0", "#", "tagged string literals require Smithy 2.1"; "legacy invalid hex")]
+#[test_case("zz", "\"2.1\"", "\"zz\"", "expected hexadecimal byte pairs"; "invalid preceding hex")]
+#[test_case("61", "\"2.2\"", "\"2.2\"", "unsupported Smithy version"; "unsupported later version")]
+#[test_case("zz", "\"2.0\"", "#", "tagged string literals require Smithy 2.1"; "legacy invalid hex")]
+#[test_case("61", "42", "42", "expected quoted version string"; "numeric later version")]
+#[test_case("61", r#""\q""#, r#""\q""#, "expected quoted version string"; "invalid later version escape")]
+#[test_case("61", "", "", "expected quoted version string"; "missing later version value")]
 fn selects_late_control_diagnostic(hex: &str, version: &str, span: &str, message: &str) {
-    let source = format!("$extra: #hex \"{hex}\"\n$version: \"{version}\"");
+    let source = format!("$extra: #hex \"{hex}\"\n$version: {version}");
     let error = parse_document(&source).unwrap_err();
     assert_eq!(&source[error.span], span);
     assert_eq!(error.message, message);

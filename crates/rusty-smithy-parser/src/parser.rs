@@ -747,12 +747,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_version(&mut self) -> Result<SpannedText, ParseError> {
-        let value = self.decode_current_string("expected quoted version string")?;
-        let version = select_version(&value);
-        self.control_version = Some(ControlVersion {
+        // A malformed value still identifies the version declaration on retry.
+        let value = self.decode_current_string("expected quoted version string");
+        let decision = self.control_version.insert(ControlVersion {
             offset: self.current.span.start,
-            version: version.ok(),
+            version: None,
         });
+        let value = value?;
+        let version = select_version(&value);
+        decision.version = version.ok();
         self.effective_version = version.map_err(|message| self.error(message))?;
         Ok(SpannedText {
             value,
