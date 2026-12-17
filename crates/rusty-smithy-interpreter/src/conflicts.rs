@@ -12,7 +12,7 @@ impl Model {
         &self,
         mut report: impl FnMut(&str, Vec<(String, String)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut member_names = HashMap::<_, HashSet<_>>::new();
+        let mut resolved_members = HashMap::<_, HashSet<_>>::new();
         let mut conflict_counts = HashMap::<_, HashMap<_, usize>>::new();
         for (target, traits) in &self.traits {
             let mut pairs = Vec::new();
@@ -65,12 +65,13 @@ impl Model {
                 continue;
             };
             if let Some(name) = id.member
-                && !member_names
+                && !resolved_members
                     .entry(id.root)
                     .or_insert_with(|| {
                         shape
                             .members()
                             .iter()
+                            .filter(|field| !field.target.is_empty())
                             .map(|field| field.name.as_str())
                             .collect()
                     })

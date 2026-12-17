@@ -222,7 +222,8 @@ impl Part<'_> {
             }
             (Self::RequiredTrait(id, ..), Segment::Keys) => {
                 // A first key exists, but additional keys can sort before this ID.
-                out.extend([Self::PartialId(None), Self::Unavailable, Self::Id(id)]);
+                // Unknown keys are still IDs, not arbitrary object values.
+                out.extend([Self::PartialId(None), Self::Id(id)]);
             }
             (Self::RequiredTrait(id, vertex, scope), Key(_) | Segment::Values) => {
                 if matches!(segment, Segment::Values) {
